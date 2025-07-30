@@ -35,3 +35,7 @@ class FileIO(ABC):
     @abstractmethod
     def list_status(self, path: Path):
         """"""
+
+    @abstractmethod
+    def mkdirs(self, path: Path) -> bool:
+        """"""
