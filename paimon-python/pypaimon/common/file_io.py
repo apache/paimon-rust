@@ -51,3 +51,7 @@ class FileIO(ABC):
     @abstractmethod
     def new_input_stream(self, path: Path):
         """"""
+
+    @abstractmethod
+    def get_file_size(self, path: Path):
+        """"""
