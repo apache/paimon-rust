@@ -18,7 +18,7 @@
 from pypaimon import Catalog
 from pypaimon.api import CatalogOptions
 from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-from pypaimon.rest.rest_catalog import RESTCatalog
+from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 
 
 class CatalogFactory:
