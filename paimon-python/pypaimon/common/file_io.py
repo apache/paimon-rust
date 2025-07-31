@@ -39,3 +39,15 @@ class FileIO(ABC):
     @abstractmethod
     def mkdirs(self, path: Path) -> bool:
         """"""
+
+    @abstractmethod
+    def write_file(self, path: Path, content: str, overwrite: bool = False):
+        """"""
+
+    @abstractmethod
+    def delete_quietly(self, path: Path):
+        """"""
+
+    @abstractmethod
+    def new_input_stream(self, path: Path):
+        """"""
