@@ -15,18 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.globalindex.tantivy.tantivy_full_text_global_index_reader import (
-    TantivyFullTextGlobalIndexReader,
-    TantivyFullTextIndexOptions,
-    TANTIVY_FULLTEXT_IDENTIFIER,
+from pypaimon.globalindex.full_text.native_full_text_global_index_reader import (
+    NativeFullTextGlobalIndexReader,
+    NativeFullTextIndexOptions,
+    FULL_TEXT_IDENTIFIER,
 )
-from pypaimon.globalindex.tantivy.tantivy_full_text_index_writer import (
-    TantivyFullTextIndexWriter,
+from pypaimon.globalindex.full_text.native_full_text_index_writer import (
+    NativeFullTextIndexWriter,
 )
 
 __all__ = [
-    'TantivyFullTextGlobalIndexReader',
-    'TantivyFullTextIndexOptions',
-    'TantivyFullTextIndexWriter',
-    'TANTIVY_FULLTEXT_IDENTIFIER',
+    'NativeFullTextGlobalIndexReader',
+    'NativeFullTextIndexOptions',
+    'NativeFullTextIndexWriter',
+    'FULL_TEXT_IDENTIFIER',
 ]

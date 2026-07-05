@@ -21,21 +21,21 @@ from typing import List, Mapping
 
 from pypaimon.globalindex.index_file_utils import new_global_index_file_name
 from pypaimon.globalindex.result_entry import ResultEntry
-from pypaimon.globalindex.tantivy.tantivy_full_text_global_index_reader import (
-    TantivyFullTextIndexOptions,
+from pypaimon.globalindex.full_text.native_full_text_global_index_reader import (
+    NativeFullTextIndexOptions,
 )
 from pypaimon.schema.data_types import AtomicType, DataType
 
 
-_FILE_NAME_PREFIX = "tantivy"
+_FILE_NAME_PREFIX = "full-text"
 
 
-class TantivyFullTextIndexWriter:
-    """Writer for one Tantivy full-text global index file.
+class NativeFullTextIndexWriter:
+    """Writer for one native full-text global index file.
 
     Row IDs are local to the manifest row range, matching the Java generic
     global index writer contract. Null text values increase row_count but are
-    not added to the Tantivy index.
+    not added to the native full-text index.
     """
 
     def __init__(
@@ -49,18 +49,18 @@ class TantivyFullTextIndexWriter:
         self.file_name = new_global_index_file_name(_FILE_NAME_PREFIX)
         self._file_io = file_io
         self._index_path = index_path.rstrip("/")
-        self._index_options = TantivyFullTextIndexOptions.from_options(options)
+        self._index_options = NativeFullTextIndexOptions.from_options(options)
         self._row_count = 0
         self._native_writer = None
         self._closed = False
 
     @property
-    def index_options(self) -> TantivyFullTextIndexOptions:
+    def index_options(self) -> NativeFullTextIndexOptions:
         return self._index_options
 
     def write(self, text, relative_row_id: int) -> None:
         if self._closed:
-            raise RuntimeError("TantivyFullTextIndexWriter is already closed.")
+            raise RuntimeError("NativeFullTextIndexWriter is already closed.")
 
         self._row_count += 1
         if text is None:
@@ -72,7 +72,7 @@ class TantivyFullTextIndexWriter:
 
     def finish(self) -> List[ResultEntry]:
         if self._closed:
-            raise RuntimeError("TantivyFullTextIndexWriter is already closed.")
+            raise RuntimeError("NativeFullTextIndexWriter is already closed.")
         self._closed = True
 
         file_path = self._file_path()
@@ -134,7 +134,7 @@ class TantivyFullTextIndexWriter:
 def validate_text_type(data_type: DataType) -> None:
     if not isinstance(data_type, AtomicType):
         raise ValueError(
-            "Tantivy full-text index requires string type, but got: %s"
+            "Native full-text index requires string type, but got: %s"
             % data_type
         )
 
@@ -146,7 +146,7 @@ def validate_text_type(data_type: DataType) -> None:
     ):
         return
     raise ValueError(
-        "Tantivy full-text index requires string type, but got: %s"
+        "Native full-text index requires string type, but got: %s"
         % data_type
     )
 
