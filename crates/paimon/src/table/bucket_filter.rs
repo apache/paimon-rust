@@ -73,6 +73,14 @@ impl BucketSelector {
         if keys.is_empty() || bucket_fields.len() != keys.len() {
             return Ok(None);
         }
+        // Fixed buckets hash the stored instants, before ORC applies a legacy zone.
+        if options.orc_legacy_ltz_zone().is_some()
+            && bucket_fields
+                .iter()
+                .any(|field| field.data_type().contains_ltz())
+        {
+            return Ok(None);
+        }
         let bucket_mapping = field_idx_to_partition_idx(fields, &keys);
         let partition_mapping = field_idx_to_partition_idx(fields, table.schema().partition_keys());
         let mut referenced = HashSet::new();
