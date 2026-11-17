@@ -19,7 +19,7 @@
 
 use crate::spec::{
     eval_row, field_idx_to_partition_idx, BinaryRow, BucketFunctionType, CoreOptions, DataField,
-    DataType, Datum, Predicate, PredicateOperator,
+    DataType, Datum, Predicate, PredicateOperator, TableSchema,
 };
 use crate::table::bucket_function::bucket_for_datums;
 use crate::table::Table;
@@ -73,8 +73,16 @@ impl BucketSelector {
         if keys.is_empty() || bucket_fields.len() != keys.len() {
             return Ok(None);
         }
+        // Fixed buckets hash the stored instants, before ORC applies a legacy zone.
+        if options.orc_legacy_ltz_zone().is_some()
+            && bucket_fields
+                .iter()
+                .any(|field| field.data_type().contains_ltz())
+        {
+            return Ok(None);
+        }
         let bucket_mapping = field_idx_to_partition_idx(fields, &keys);
-        let partition_mapping = field_idx_to_partition_idx(fields, table.schema().partition_keys());
+        let partition_mapping = scan_partition_mapping(table.schema());
         let mut referenced = HashSet::new();
         predicate.collect_leaf_field_indices(&mut referenced);
         let partition_dependent = partition_mapping
@@ -224,12 +232,26 @@ fn project_bucket_predicate(predicate: &Predicate, mapping: &[Option<usize>]) ->
     (!projected.is_empty()).then(|| Predicate::and(projected))
 }
 
+// A partition row holds the stored instant. A file can supply its own LTZ
+// column, whose visible value depends on its format and the reader's zone.
+// Keep that comparison as a residual, preserving the other partition positions.
+fn scan_partition_mapping(schema: &TableSchema) -> Vec<Option<usize>> {
+    let mut mapping = field_idx_to_partition_idx(schema.fields(), schema.partition_keys());
+    if schema.core_options().orc_legacy_ltz_zone().is_some() {
+        for (position, field) in mapping.iter_mut().zip(schema.fields()) {
+            if position.is_some() && field.data_type().contains_ltz() {
+                *position = None;
+            }
+        }
+    }
+    mapping
+}
+
 pub(super) fn split_partition_and_data_predicates(
     filter: Predicate,
-    fields: &[DataField],
-    partition_keys: &[String],
+    schema: &TableSchema,
 ) -> (Option<Predicate>, Vec<Predicate>) {
-    let mapping = field_idx_to_partition_idx(fields, partition_keys);
+    let mapping = scan_partition_mapping(schema);
     let mut partition_predicates = Vec::new();
     let mut data_predicates = Vec::new();
 

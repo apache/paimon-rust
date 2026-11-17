@@ -20,7 +20,9 @@
 use super::*;
 use crate::table::global_index_scanner::GlobalIndexScanner;
 use crate::table::global_index_schema::GlobalIndexSchema;
-use crate::table::global_index_search_filter::matching_row_ids_for_filter;
+use crate::table::global_index_search_filter::{
+    historical_ltz_fields, matching_row_ids_for_filter,
+};
 use crate::table::global_index_types::normalize_queryable_global_index_type;
 
 pub(super) fn intersect_include(
@@ -201,9 +203,17 @@ pub(super) async fn matching_indexed_rows(
                 crate::fm_index::FMReadOptions::default()
             },
         )?;
+        let historical_ltz = match evaluation.table {
+            Some(table) if scanner.is_some() => {
+                historical_ltz_fields(table, std::slice::from_ref(filter)).await
+            }
+            _ => HashSet::new(),
+        };
+        let refine = !historical_ltz.is_empty() || core.global_index_filter_refine_from_data();
         let answer = match scanner {
             Some(scanner) => {
                 scanner
+                    .with_historical_ltz(historical_ltz)
                     .with_field_options(evaluation.table_options, &scalar_entries)?
                     .matching_ranges_with_exactness(filter)
                     .await?
@@ -229,7 +239,7 @@ pub(super) async fn matching_indexed_rows(
                         matching_rows(evaluation, &Predicate::AlwaysTrue, ranges(&proven)?).await?
                     };
                 }
-                if !candidates.is_empty() && core.global_index_filter_refine_from_data() {
+                if !candidates.is_empty() && refine {
                     matched |= matching_rows(evaluation, filter, ranges(&candidates)?).await?;
                 }
             }

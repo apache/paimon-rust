@@ -101,11 +101,7 @@ pub(super) async fn global_search_splits(
         return Ok((vec![], vec![]));
     }
     let row_filter = filter.and_then(|filter| {
-        let (_, data) = split_partition_and_data_predicates(
-            filter.clone(),
-            table.schema().fields(),
-            table.schema().partition_keys(),
-        );
+        let (_, data) = split_partition_and_data_predicates(filter.clone(), table.schema());
         (!data.is_empty()).then(|| Predicate::and(data))
     });
     let scalar_files = entries

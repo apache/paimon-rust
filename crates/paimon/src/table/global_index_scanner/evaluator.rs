@@ -64,9 +64,8 @@ pub(super) struct GlobalIndexScanResult {
     /// False when an AND conjunct was declined or only some constraints were
     /// selected for a field. Contributing field IDs alone cannot prove exactness.
     pub(super) fully_evaluated: bool,
-    /// Rows in `row_ranges` that are only candidates: a bitmap answers floating
-    /// ranges and negations with every non-null row. Callers check this against
-    /// the rows they actually use.
+    /// Rows in `row_ranges` that still need a data check, e.g. bitmap floating
+    /// ranges or a timestamp index with an unknown build zone.
     pub(super) candidate_ranges: Vec<RowRange>,
 }
 
@@ -399,7 +398,7 @@ impl GlobalIndexScanner {
                     }
                     let predicates = [(*op, literals.as_slice(), data_type)];
                     let selected_entries = select_entries_for_predicates(entries, &predicates);
-                    self.evaluate_leaf(&selected_entries, &predicates)
+                    self.evaluate_leaf(field_id, &selected_entries, &predicates)
                         .await
                         .map(|result| {
                             result.map(
@@ -521,7 +520,11 @@ impl GlobalIndexScanner {
                             let fully_evaluated = selected_predicates.len() == predicates.len();
                             leaf_futures.push(async move {
                                 let result = self
-                                    .evaluate_leaf(&selected_entries, &selected_predicates)
+                                    .evaluate_leaf(
+                                        field_id,
+                                        &selected_entries,
+                                        &selected_predicates,
+                                    )
                                     .await?;
                                 Ok((field_id, result, fully_evaluated))
                             });
@@ -682,6 +685,7 @@ impl GlobalIndexScanner {
     /// Detects between patterns (GtEq/Gt + LtEq/Lt) and merges them into a single range query.
     async fn evaluate_leaf(
         &self,
+        field_id: i32,
         entries: &[&GlobalIndexEntry],
         predicates: &[(PredicateOperator, &[Datum], &DataType)],
     ) -> Result<Option<LeafResult>> {
@@ -736,6 +740,19 @@ impl GlobalIndexScanner {
                     .collect(),
             )
         };
+        // Row-ID indexes record neither the source format nor the build
+        // zone. Even a UTC reader can see keys built with a legacy ORC override.
+        // Keep coverage for FAST prefilters, but verify these rows against data
+        // before accepting or rejecting them. Nullness is zone-independent.
+        if !self.verified_source
+            && predicates.iter().any(|(op, _, ty)| {
+                !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull)
+                    && (ty.contains_ltz() || self.historical_ltz.contains(&field_id))
+            })
+        {
+            let ranges = coverage();
+            return Ok(Some((ranges.clone(), ranges.clone(), true, ranges)));
+        }
         if between.as_ref().is_some_and(|range| range.is_empty()) {
             return Ok(Some((Vec::new(), coverage(), true, Vec::new())));
         }

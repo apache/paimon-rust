@@ -58,11 +58,7 @@ impl PlanContext {
             });
         }
         let has_row_filter = config.filter.as_ref().is_some_and(|filter| {
-            let (_, data) = split_partition_and_data_predicates(
-                filter.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
-            );
+            let (_, data) = split_partition_and_data_predicates(filter.clone(), table.schema());
             !data.is_empty()
         });
         if has_row_filter && !core.data_evolution_enabled() {
@@ -243,8 +239,7 @@ impl FullTextScan {
             if partition_filter.is_some() {
                 let (partition, _) = split_partition_and_data_predicates(
                     self.context.filter.clone().unwrap(),
-                    table.schema().fields(),
-                    table.schema().partition_keys(),
+                    table.schema(),
                 );
                 let fields = table.schema().partition_fields();
                 let pruner = PartitionFilter::from_predicate(partition.unwrap(), &fields);
@@ -278,11 +273,7 @@ pub(super) fn bind_filters(
     let Some(filter) = filter else {
         return Ok((None, None));
     };
-    let (partition, data) = split_partition_and_data_predicates(
-        filter.clone(),
-        table.schema().fields(),
-        table.schema().partition_keys(),
-    );
+    let (partition, data) = split_partition_and_data_predicates(filter.clone(), table.schema());
     let partition = partition
         .map(|partition| {
             let mapping = table

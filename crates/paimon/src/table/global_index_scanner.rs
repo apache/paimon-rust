@@ -125,6 +125,8 @@ pub(crate) struct GlobalIndexScanner {
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
     field_read_options: HashMap<String, Arc<FieldReadOptions>>,
+    verified_source: bool,
+    historical_ltz: HashSet<i32>,
     /// Global index entries grouped by field_id.
     entries_by_field: Vec<(i32, Vec<GlobalIndexEntry>)>,
     /// Composite BTree files grouped by the full ordered definition. These
@@ -383,6 +385,8 @@ impl GlobalIndexScanner {
             bitmap_fallback_scan_max_size,
             fm_read_options,
             field_read_options: HashMap::new(),
+            verified_source: false,
+            historical_ltz: HashSet::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
             composite_entries: composite_entries.into_iter().collect(),
             #[cfg(test)]
@@ -434,6 +438,18 @@ impl GlobalIndexScanner {
             }
         }
         Ok(defaults)
+    }
+
+    /// Source-backed PK lookups check the physical file and reader zone
+    /// before consulting their scanner. Row-ID indexes lack that provenance.
+    pub(super) fn with_verified_source(mut self) -> Self {
+        self.verified_source = true;
+        self
+    }
+
+    pub(super) fn with_historical_ltz(mut self, fields: HashSet<i32>) -> Self {
+        self.historical_ltz = fields;
+        self
     }
 
     /// Resolve column-specific read settings once per profile.
@@ -645,19 +661,21 @@ pub(crate) struct GlobalIndexEvaluation<'a> {
 pub(crate) async fn evaluate_global_index(
     evaluation: GlobalIndexEvaluation<'_>,
 ) -> Result<Option<Vec<RowRange>>> {
-    evaluate_global_index_impl(evaluation, None).await
+    evaluate_global_index_impl(evaluation, None, HashSet::new()).await
 }
 
 pub(crate) async fn evaluate_global_index_with_options(
     evaluation: GlobalIndexEvaluation<'_>,
     options: &HashMap<String, String>,
+    historical_ltz: HashSet<i32>,
 ) -> Result<Option<Vec<RowRange>>> {
-    evaluate_global_index_impl(evaluation, Some(options)).await
+    evaluate_global_index_impl(evaluation, Some(options), historical_ltz).await
 }
 
 async fn evaluate_global_index_impl(
     evaluation: GlobalIndexEvaluation<'_>,
     options: Option<&HashMap<String, String>>,
+    historical_ltz: HashSet<i32>,
 ) -> Result<Option<Vec<RowRange>>> {
     let scanner = match GlobalIndexScanner::create_with_fm_options(
         evaluation.file_io,
@@ -677,7 +695,8 @@ async fn evaluate_global_index_impl(
             }
         }
         None => return Ok(None),
-    };
+    }
+    .with_historical_ltz(historical_ltz);
     let combined = Predicate::and(evaluation.predicates.to_vec());
 
     let scan_result = match scanner.evaluate(&combined).await? {

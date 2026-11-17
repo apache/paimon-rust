@@ -627,6 +627,15 @@ impl CompactExecutor {
             } else {
                 split
             };
+        let mut orc_schemas: HashSet<_> = task
+            .files
+            .iter()
+            .filter(|file| file.is_orc())
+            .map(|file| file.schema_id)
+            .collect();
+        if !orc_schemas.is_empty() && !matches!(round, CompactRound::PrimaryKey(_)) {
+            validate_orc_ltz_output(&table, &orc_schemas, false).await?;
+        }
         if matches!(round, CompactRound::DataEvolution) {
             let files = data_evolution::execute(
                 &table,
@@ -678,6 +687,12 @@ impl CompactExecutor {
                 if history.is_empty() {
                     None
                 } else {
+                    orc_schemas.extend(
+                        history
+                            .iter()
+                            .filter(|file| file.is_orc())
+                            .map(|file| file.schema_id),
+                    );
                     let (provider, collected) = primary_key::lookup_store::provider(
                         &table,
                         &split,
@@ -693,6 +708,12 @@ impl CompactExecutor {
             } else {
                 None
             };
+            if !orc_schemas.is_empty() {
+                let writes_changelog = self.emit_changelog
+                    && (full_compaction
+                        || options.try_changelog_producer()? == ChangelogProducer::Lookup);
+                validate_orc_ltz_output(&table, &orc_schemas, writes_changelog).await?;
+            }
             let (files, changelog_files) = primary_key::execute(
                 &table,
                 task,
@@ -1511,6 +1532,104 @@ async fn read_snapshot_indexes(
         }
     }
     Ok(entries)
+}
+
+/// A writer materializes LTZ values when the output no longer decodes them
+/// as ORC timestamps, including after a type change. Only the catalog's
+/// interpretation is durable across a reload. A caller can override either
+/// the zone or legacy mode, including disabling a persisted non-UTC zone.
+async fn validate_orc_ltz_output(
+    table: &Table,
+    orc_schemas: &HashSet<i64>,
+    writes_changelog: bool,
+) -> Result<()> {
+    let schema = table.schema();
+    let options = schema.core_options();
+    let orc_output = options.file_format() == "orc";
+    let mixed_output = writes_changelog && orc_output != (options.changelog_file_format() == "orc");
+    // ORC normalizes the physical column before schema reconciliation. A
+    // surviving field may now be BIGINT or have a different name.
+    let mut ltz_ids = HashSet::new();
+    for &id in orc_schemas {
+        let historical;
+        let input = if id == schema.id() {
+            schema
+        } else {
+            historical = table.schema_manager().schema(id).await?;
+            &historical
+        };
+        ltz_ids.extend(
+            input
+                .fields()
+                .iter()
+                .filter(|f| f.data_type().contains_ltz())
+                .map(|f| f.id()),
+        );
+    }
+    // Only columns that remain ORC LTZ can be decoded again on the next read.
+    // An ORC BIGINT is just as permanent as a Parquet value.
+    let preserves_ltz = orc_output && !mixed_output;
+    ltz_ids.retain(|id| {
+        schema
+            .fields()
+            .iter()
+            .any(|field| field.id() == *id && !(preserves_ltz && field.data_type().contains_ltz()))
+    });
+    if ltz_ids.is_empty() {
+        return Ok(());
+    }
+    // SchemaManager shares cached versions across tasks, including schemas
+    // resolved by a REST catalog before dynamic read options were applied.
+    let stored = table.schema_manager().schema(schema.id()).await?;
+    let zone = options.orc_legacy_ltz_zone();
+    if zone != stored.core_options().orc_legacy_ltz_zone() {
+        return Err(Error::Unsupported {
+            message: "Cannot rewrite ORC LTZ values with a temporary time-zone or legacy-mode override. Compact with the stored table options".into(),
+        });
+    }
+    if zone.is_none() {
+        return Ok(());
+    }
+    if mixed_output {
+        return Err(Error::Unsupported {
+            message: "Legacy ORC LTZ data and changelog outputs require different timestamp representations".into(),
+        });
+    }
+    if preserves_ltz
+        && schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type().contains_ltz())
+    {
+        // Compaction has one conversion policy per batch. Keeping raw LTZ
+        // alongside an already converted payload would require two policies.
+        return Err(Error::Unsupported {
+            message: "Cannot rewrite both stored and converted legacy ORC LTZ columns in one batch"
+                .into(),
+        });
+    }
+    if !schema.primary_keys().is_empty() {
+        primary_key::validate_legacy_ltz_ordering(schema, &ltz_ids)?;
+    }
+    // Compaction always writes back to the input partition and bucket.
+    // Materializing a different value would invalidate routing metadata.
+    let mut routing = schema.partition_keys().to_vec();
+    if options.bucket() > 0 || options.bucket() == -2 {
+        routing.extend(schema.bucket_keys());
+    }
+    if let Some(field) = schema
+        .fields()
+        .iter()
+        .find(|f| ltz_ids.contains(&f.id()) && routing.iter().any(|key| key == f.name()))
+    {
+        return Err(Error::Unsupported {
+            message: format!(
+                "Cannot rewrite legacy ORC LTZ partition or bucket key '{}' in place",
+                field.name()
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_file(file: &DataFileMeta, primary_key: bool) -> Result<()> {

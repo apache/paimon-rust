@@ -420,6 +420,35 @@ async fn incremental_lookup_allows_safe_rewrites_of_unselected_history() {
 }
 
 #[tokio::test]
+async fn lookup_compaction_keeps_the_kv_layout_after_an_orc_rename() {
+    let original = table(&[
+        ("changelog-producer", "lookup"),
+        ("file.format", "orc"),
+        ("file.compression", "none"),
+        ("orc.timestamp-ltz.legacy.time-zone", "America/New_York"),
+    ])
+    .await;
+    seed(&original).await;
+    write_batch(&original, &make_batch(vec![42], vec![4200])).await;
+    let schema = original
+        .schema()
+        .apply_changes(vec![paimon::spec::SchemaChange::rename_column(
+            "value".into(),
+            "renamed".into(),
+        )])
+        .unwrap();
+    persist_table_schema(original.file_io(), original.location(), &schema).await;
+    let renamed = original.copy_with_resolved_schema(schema, "main").unwrap();
+    assert!(!compact(&renamed).await.is_empty());
+    let batches = read(&renamed, Some(&["id", "renamed"])).await;
+    assert!(batches.iter().any(|batch| {
+        let keys = batch.column(0).as_primitive::<Int32Type>();
+        let values = batch.column(1).as_primitive::<Int32Type>();
+        (0..batch.num_rows()).any(|row| keys.value(row) == 42 && values.value(row) == 4200)
+    }));
+}
+
+#[tokio::test]
 async fn incremental_lookup_prunes_old_schema_history_by_unchanged_keys() {
     use paimon::spec::SchemaChange;
     for change in [

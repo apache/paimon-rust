@@ -75,11 +75,8 @@ fn has_data_filter(table: &Table, filter: Option<&Predicate>) -> bool {
     let Some(filter) = filter else {
         return false;
     };
-    let (_partition_predicate, data_predicates) = split_partition_and_data_predicates(
-        filter.clone(),
-        table.schema().fields(),
-        table.schema().partition_keys(),
-    );
+    let (_partition_predicate, data_predicates) =
+        split_partition_and_data_predicates(filter.clone(), table.schema());
     !data_predicates.is_empty()
 }
 
@@ -415,11 +412,8 @@ impl PkVectorScan {
         // still match.
         let mut has_data_predicates = false;
         let partition_filter = self.filter.as_ref().and_then(|filter| {
-            let (partition_predicate, data_predicates) = split_partition_and_data_predicates(
-                filter.clone(),
-                self.table.schema().fields(),
-                self.table.schema().partition_keys(),
-            );
+            let (partition_predicate, data_predicates) =
+                split_partition_and_data_predicates(filter.clone(), self.table.schema());
             has_data_predicates = !data_predicates.is_empty();
             partition_predicate.map(|predicate| {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
@@ -735,14 +729,7 @@ pub(super) fn plan_from_search_splits(
     let field_id = crate::table::find_field_id_by_name(table.schema().fields(), column)
         .ok_or_else(|| data_invalid("PK-vector column does not exist"))?;
     let partition = filter
-        .and_then(|filter| {
-            split_partition_and_data_predicates(
-                filter.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
-            )
-            .0
-        })
+        .and_then(|filter| split_partition_and_data_predicates(filter.clone(), table.schema()).0)
         .map(|filter| PartitionFilter::from_predicate(filter, &table.schema().partition_fields()));
     let mut data = Vec::new();
     let mut entries = Vec::new();
