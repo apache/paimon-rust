@@ -368,14 +368,28 @@ fn read_type(table: &Table) -> Vec<DataField> {
     fields
 }
 
+// A historical LTZ cast to BIGINT must keep its catalog-visible value,
+// even in ORC. Lookup SSTs must use the same representation as this reader.
+fn preserve_stored_ltz(table: &Table) -> bool {
+    let schema = table.schema();
+    schema.core_options().file_format() == "orc"
+        && schema.fields().iter().any(|f| f.data_type().contains_ltz())
+}
+
 fn new_reader(table: &Table, resources: Option<ResourceContext>) -> Result<KeyValueFileReader> {
-    new_reader_with_projection(table, resources, read_type(table))
+    new_reader_with_projection(
+        table,
+        resources,
+        read_type(table),
+        preserve_stored_ltz(table),
+    )
 }
 
 fn new_reader_with_projection(
     table: &Table,
     resources: Option<ResourceContext>,
     mut read_type: Vec<DataField>,
+    preserve_stored: bool,
 ) -> Result<KeyValueFileReader> {
     let schema = table.schema();
     let options = schema.core_options();
@@ -391,11 +405,17 @@ fn new_reader_with_projection(
         &mut read_type,
         delete_not_null_fields.as_ref(),
     )?;
+    // Physical indexes and ORC output consume stored values. Other writers
+    // persist the value a scan sees, since their readers do not apply an offset.
+    let mut table_options = schema.options().clone();
+    if preserve_stored {
+        table_options.remove("orc.timestamp-ltz.legacy.time-zone");
+    }
     Ok(KeyValueFileReader::new(
         table.file_io().clone(),
         KeyValueReadConfig {
             table_name: table.identifier().full_name(),
-            table_options: schema.options().clone(),
+            table_options,
             schema_manager: table.schema_manager().clone(),
             table_schema_id: schema.id(),
             table_fields: schema.fields().to_vec(),
@@ -423,6 +443,116 @@ fn new_reader_with_projection(
 pub(super) enum RewriteMode {
     Standard { drop_delete: bool },
     FullChangelog,
+}
+
+/// ORC-to-ORC compaction merges stored instants. Across a backward clock
+/// transition, both the ordering and equality of visible LTZ values can change.
+pub(super) fn aggregate_compares_ltz(schema: &crate::spec::TableSchema) -> Result<bool> {
+    let options = schema.core_options();
+    let compares_ltz = |field: &DataField, function: &str| match function {
+        "min" | "max" => matches!(field.data_type(), DataType::LocalZonedTimestamp(_)),
+        // DISTINCT compares the whole element before applying count-limit.
+        // A map compares only its keys, even when the values contain LTZ.
+        "collect" => crate::table::aggregator::collect_distinct(field.name(), schema.options()),
+        "merge_map" | "merge_map_with_keytime" => {
+            matches!(field.data_type(), DataType::Map(map) if map.key_type().contains_ltz())
+        }
+        "nested_update" | "nested_partial_update" => {
+            let DataType::Array(array) = field.data_type() else {
+                return false;
+            };
+            let DataType::Row(row) = array.element_type() else {
+                return false;
+            };
+            // A payload-only timestamp does not participate in the comparison.
+            ["nested-key", "nested-sequence-field"]
+                .iter()
+                .filter_map(|suffix| {
+                    schema
+                        .options()
+                        .get(&format!("fields.{}.{suffix}", field.name()))
+                })
+                .flat_map(|names| names.split(',').map(str::trim))
+                .any(|name| {
+                    row.fields()
+                        .iter()
+                        .any(|child| child.name() == name && child.data_type().contains_ltz())
+                })
+        }
+        _ => false,
+    };
+    let mut fields = schema.fields().iter().filter(|field| {
+        field.data_type().contains_ltz()
+            && !schema
+                .primary_keys()
+                .iter()
+                .any(|name| name == field.name())
+    });
+    match options.merge_engine()? {
+        MergeEngine::Aggregation => {
+            let aggregation = crate::spec::AggregationConfig::new(schema.options());
+            let sequence_fields = options.sequence_fields();
+            Ok(fields.any(|field| {
+                // Only the aggregation engine forces global sequence fields to last_value.
+                !sequence_fields.contains(&field.name())
+                    && aggregation
+                        .agg_function_for_field(field.name())
+                        .or_else(|| aggregation.default_agg_function())
+                        .is_some_and(|f| compares_ltz(field, f))
+            }))
+        }
+        MergeEngine::PartialUpdate => {
+            // A global sequence field can itself be protected by a sequence
+            // group and receive a default aggregate such as MAX.
+            let functions = crate::spec::PartialUpdateConfig::new(schema.options())
+                .validated_aggregate_functions(schema.fields(), schema.primary_keys())?;
+            Ok(fields.any(|field| {
+                functions
+                    .get(field.name())
+                    .is_some_and(|f| compares_ltz(field, f))
+            }))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// A non-ORC output column can carry the visible LTZ value or the original
+/// ordering instant. During a DST fold the former cannot recover the latter.
+/// Keep the source files if a subsequent merge would need both.
+pub(super) fn validate_legacy_ltz_ordering(
+    schema: &crate::spec::TableSchema,
+    ltz_ids: &std::collections::HashSet<i32>,
+) -> Result<()> {
+    let options = schema.core_options();
+    let groups = if options.merge_engine()? == MergeEngine::PartialUpdate {
+        crate::spec::PartialUpdateConfig::new(schema.options()).sequence_groups()?
+    } else {
+        vec![]
+    };
+    let keys = schema.trimmed_primary_keys();
+    let mut ordering = keys
+        .iter()
+        .map(String::as_str)
+        .chain(options.sequence_fields())
+        .chain(
+            groups
+                .iter()
+                .flat_map(|group| group.sequence_fields.iter().map(String::as_str)),
+        );
+    if let Some(name) = ordering.find(|&name| {
+        schema
+            .fields()
+            .iter()
+            .any(|f| f.name() == name && ltz_ids.contains(&f.id()))
+    }) {
+        return Err(crate::Error::Unsupported {
+            message: format!(
+                "Cannot rewrite legacy ORC LTZ ordering field '{name}' to {} while preserving both its stored instant and its visible value",
+                options.file_format()
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub(super) async fn execute(

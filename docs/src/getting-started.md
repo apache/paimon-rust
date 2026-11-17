@@ -757,6 +757,96 @@ Quantized indexes and DiskANN with float16 vectors use approximate distances,
 so rows near a boundary can be included or missed. Top-K refinement factors
 do not apply to range queries.
 
+### Legacy ORC timestamps
+
+For legacy ORC `TIMESTAMP_LTZ` values, set `orc.timestamp-ltz.legacy.time-zone`
+to the Java reader's JVM time zone. Rust defaults to UTC. The reader adds the
+offset at the stored instant. For example, with `America/New_York`, a stored
+`2024-11-03T06:00:00Z` reads as `2024-11-03 01:00:00`. Set
+`orc.timestamp-ltz.legacy.type=false` to read the stored instant directly.
+Fixed zero-offset aliases such as `Etc/UTC`, `GMT`, and `GMT+00:00` behave like
+UTC during reads and compaction. A region such as `Europe/London` can have
+different offsets over time, so its conversion rules still apply.
+
+Rust uses the time-zone database bundled with Jiff. A JVM with a different
+database release can resolve the same zone and instant to a different offset.
+For example, at `2040-07-01T00:00:00Z` in `Africa/Casablanca`, Jiff with
+2026c returned UTC while Corretto 17.0.13 with 2024a returned UTC+01:00.
+Check offsets for the dates in your data before comparing readers or rewriting
+ORC files. A Parquet rewrite can persist the value computed at rewrite time.
+Use the stored table options for compaction. Compaction checks the original
+ORC file schemas even after a column type change. It rejects rewrites that
+would persist a temporary time-zone override or move a file-derived bucket
+key to another bucket. This includes Parquet-to-ORC rewrites when the stored
+zone would shift a timestamp after reopening the table. Data Evolution updates
+copy untouched rows using the stored table options.
+Changing an ORC column from `TIMESTAMP_LTZ` to
+`BIGINT` materializes the visible seconds even when the output is ORC. With
+a legacy offset, a rewrite that must also preserve the same field's raw
+ordering value, or another raw LTZ column in the batch, is rejected. This also
+applies inside a ROW. If only one of two LTZ children changes to BIGINT,
+compaction cannot both convert that child and keep its sibling's raw instant
+in the same ORC batch. The reverse change also matters. If an existing
+`TIMESTAMP` becomes `TIMESTAMP_LTZ`, rewriting it as ORC can apply an extra
+offset the next time the table is read. Compaction rejects that rewrite
+when a legacy offset applies. Lookup changelogs use the same conversion
+as compaction. When the last LTZ column becomes `BIGINT`, a shared lookup
+cache rebuilds the affected entries from ORC instead of reusing raw instants.
+
+Under the same conditions, ORC-to-ORC compaction rejects aggregates that
+compare LTZ values. This includes `MIN`, `MAX`, nested keys and sequence
+fields, distinct `collect` elements, and keys in `merge_map` and
+`merge_map_with_keytime`. During a clock change, two different instants
+can display as the same time. Counting both toward a collection limit
+can discard a later element. Retaining both as map keys can create
+duplicate keys on read.
+
+With `partial-update`, a global `sequence.field` can also be a value
+protected by another column's sequence group. If that value uses `MAX`,
+compaction must preserve the maximum displayed time even when it belongs
+to the earlier instant. Unsafe rewrites are rejected before writing.
+
+Ordinary `collect` without `distinct` remains eligible. An LTZ value used
+only as a map value or a nested payload does not trigger this check.
+
+Partition columns come from the split. Projection and partition filters use the
+same split value, including during compaction. Incremental Diff matches primary
+keys by stored instant, then compares the visible row. If only the displayed
+key changes, Diff returns the new row and Audit returns both update images. Sparse
+reads that require the offset use the ORC file instead of its ROW sidecar.
+For a fixed
+bucket key with a legacy offset, the stored instant used for hashing can differ
+from the visible value, so the scan skips bucket pruning on that key.
+
+Row-ID indexes may lack the source file format and build time zone. When these
+are unknown, scans keep candidates for `TIMESTAMP_LTZ` comparisons and check
+the values in the data files. This includes multivalue indexes over LTZ fields
+in `ARRAY<ROW>` and scalar filters in full-text and vector searches. Vector
+searches can read additional data before ranking. With
+`scalar-index.prefilter.search-mode=fast`, refinement stays within the
+coverage of applicable scalar indexes. Other index keys can
+still narrow the scan. After an ALTER, a `BIGINT`, `STRING`, or `TIMESTAMP`
+key may come from a former `TIMESTAMP_LTZ` column. Data Evolution compaction
+can retain the index after replacing the source files. Readers follow the
+field ID through schema history and check uncertain matches against the
+selected snapshot, including when an older schema is unavailable.
+An exact BTree or Bitmap lookup cannot verify candidates against the data.
+If the lookup key may have been converted from `TIMESTAMP_LTZ`, use an
+ordinary join. Even a UTC reader cannot infer the index build zone.
+The first lookup can read all versions back to field creation, with up to
+eight reads in flight. The schema manager caches conclusive results by
+schema and field ID. A missing version is retried on the next lookup.
+This applies to primitive array elements and individual children of
+`ARRAY<ROW>`. Full-text searches on a string converted from LTZ read the
+visible text in each selected range because the indexed terms can reflect
+another zone. Each shard uses its own stored analyzer options, including
+overrides supplied only when building that index.
+
+Keep `global-index.filter.refine-from-data=true` (the default) for exact
+full-text filters. With `false`, the search can drop unverified candidates,
+including LTZ comparisons. A matching row can then disappear when a
+scalar index covers the filter column.
+
 ## Building from Source
 
 ```bash

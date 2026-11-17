@@ -292,7 +292,8 @@ impl Group {
                 table.schema().fields(),
                 crate::fm_index::FMReadOptions::default(),
                 Arc::clone(index_context),
-            )?;
+            )?
+            .map(GlobalIndexScanner::with_verified_source);
         }
         match &self.scanner {
             Some(scanner) => scanner.matching_ranges(predicate).await,
@@ -376,15 +377,19 @@ impl Evaluation<'_> {
         column: &str,
         predicate: &Predicate,
     ) -> Result<Option<Vec<RowRange>>> {
-        let Some(field) = self
-            .table
-            .schema()
-            .fields()
-            .iter()
-            .find(|field| field.name() == column)
-        else {
+        let schema = self.table.schema();
+        let Some(field) = schema.fields().iter().find(|field| field.name() == column) else {
             return Ok(None);
         };
+        // A source-backed index holds the stored instant. The same index can
+        // cover both ORC and Parquet files, so decide per file and predicate
+        // before consulting the shared query cache. None keeps the residual.
+        if file.is_orc()
+            && field.data_type().contains_ltz()
+            && schema.core_options().orc_legacy_ltz_zone().is_some()
+        {
+            return Ok(None);
+        }
         let key = (
             split.partition().to_serialized_bytes(),
             split.bucket(),

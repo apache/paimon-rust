@@ -184,7 +184,13 @@ impl IndexedLookup {
             Default::default(),
         )?
         .ok_or_else(missing)?
-        .with_field_options(schema.options(), &entries)?;
+        .with_field_options(schema.options(), &entries)?
+        // A key cast from LTZ needs data refinement. Exact lookup cannot
+        // verify candidates, so matching_exact_ranges must reject the plan.
+        .with_historical_ltz(
+            super::global_index_search_filter::historical_ltz_keys(table, [field.id()].into())
+                .await,
+        );
         Ok(Self {
             table: table.clone(),
             snapshot,

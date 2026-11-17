@@ -83,7 +83,7 @@ fn batches(
                 crate::table::source::exclude_row_ranges(&whole, &deleted)
             } else { whole };
             let reader = super::super::new_reader_with_projection(
-                &table, resources.clone(), vec![field.clone()],
+                &table, resources.clone(), vec![field.clone()], true,
             )?;
             let selection = deletions.contains_key(&file.file_name).then(|| ranges.clone());
             let mut stream = reader.read_physical_file_with_ranges(split.clone(), file.clone(), selection)?;

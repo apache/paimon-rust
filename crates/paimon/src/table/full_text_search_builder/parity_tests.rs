@@ -144,6 +144,39 @@ fn ids(result: crate::table::GlobalIndexResult) -> Vec<u64> {
     ids
 }
 
+#[tokio::test]
+async fn full_text_match_after_option_only_schema_changes() {
+    use crate::catalog::Catalog;
+    use crate::spec::SchemaChange;
+
+    let (catalog, table) = crate::table::legacy_orc_tests::catalog_table(new_schema(false)).await;
+    for version in 1..=32 {
+        catalog
+            .alter_table(
+                table.identifier(),
+                vec![SchemaChange::set_option(
+                    "history.version".into(),
+                    version.to_string(),
+                )],
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let table = catalog.get_table(table.identifier()).await.unwrap();
+    append(&table, 0, 1).await;
+    index(&table, "full-text", "text").await;
+    let reopened = catalog.get_table(table.identifier()).await.unwrap();
+    assert_eq!(reopened.schema().id(), 32);
+    assert!(reopened.schema_manager().cached_schema(0).is_none());
+    for _ in 0..2 {
+        assert_eq!(
+            ids(query(&reopened).with_limit(1).execute().await.unwrap()),
+            vec![0]
+        );
+    }
+}
+
 async fn matching_ids(table: &Table, predicate: Predicate) -> Vec<i32> {
     let mut builder = table.new_read_builder();
     builder.with_filter(predicate);

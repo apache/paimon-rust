@@ -1378,6 +1378,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_lookup_after_last_orc_ltz_becomes_bigint_matches_cold_lookup() {
+        use crate::catalog::Catalog;
+        use crate::spec::{BigIntType, DataType, SchemaChange};
+        use crate::table::compact::primary_key;
+        use crate::table::kv_file_reader::ltz_events;
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+
+        let instant = 1_730_613_600;
+        let (catalog, original) = ltz_events(
+            &[("changelog-producer", "lookup")],
+            Some("America/New_York"),
+            &[(instant, 99)],
+        )
+        .await;
+        let id = original.identifier();
+        catalog
+            .alter_table(
+                id,
+                vec![SchemaChange::update_column_type(
+                    "event_time".into(),
+                    DataType::BigInt(BigIntType::new()),
+                )],
+                false,
+            )
+            .await
+            .unwrap();
+        let table = catalog.get_table(id).await.unwrap();
+        let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+        let split = &plan.splits()[0];
+        let mut file = split.data_files()[0].clone();
+        file.level = 0;
+
+        // Reproduce the pre-upgrade v1 identity independently of the current
+        // provider. The physical file is shared when it moves up a level.
+        let path = split.data_file_path(&file);
+        let reader = table
+            .file_io()
+            .new_input(&path)
+            .unwrap()
+            .reader_with_size(file.file_size as u64)
+            .await
+            .unwrap();
+        let namespace = reader.cache_key().unwrap_or(&path);
+        let schema = table.schema();
+        let options = schema.options().iter().collect::<BTreeMap<_, _>>();
+        let mut digest = Sha256::new();
+        digest.update(b"paimon-lookup-sst-v1");
+        digest.update((namespace.len() as u64).to_le_bytes());
+        digest.update(namespace.as_bytes());
+        digest.update(serde_json::to_vec(&file).unwrap());
+        digest.update(
+            serde_json::to_vec(&(
+                schema.fields(),
+                schema.primary_keys(),
+                schema.partition_keys(),
+                options,
+            ))
+            .unwrap(),
+        );
+        let legacy = hex::encode(digest.finalize());
+
+        let seconds = |row: &RecordBatch| {
+            row.column_by_name("event_time")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let shared = || local(Some(directory.path()), true, "4mb");
+        let old = LookupFileCache::new(shared(), schema.options()).unwrap();
+        let raw = old
+            .lookup(&legacy, &key(1), &[2], || {
+                primary_key::new_reader_with_projection(
+                    &table,
+                    None,
+                    primary_key::read_type(&table),
+                    true,
+                )?
+                .read_physical_file(split.clone(), file.clone())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seconds(&raw), instant);
+        drop(old);
+
+        file.level = 1;
+        let lookup = async |cache: LookupFileCache| {
+            let (provider, _) = primary_key::lookup_store::provider(
+                &table,
+                split,
+                vec![file.clone()],
+                Arc::new(cache),
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+            provider.lookup(&key(1)).await.unwrap().unwrap()
+        };
+        let warm = LookupFileCache::new(shared(), schema.options()).unwrap();
+        // Prove the old entry survived reopening before exercising the new reader.
+        assert!(descriptor(&warm, &legacy).await.is_some());
+        let upgraded = lookup(warm).await;
+        let cold =
+            lookup(LookupFileCache::new(local(None, false, "4mb"), schema.options()).unwrap())
+                .await;
+        assert_eq!(seconds(&cold), instant - 5 * 3600);
+        assert_eq!(upgraded, cold);
+    }
+
+    #[tokio::test]
     async fn shared_head_build_does_not_hold_a_colliding_source_download_stripe() {
         let directory = tempfile::tempdir().unwrap();
         let local = local_with_whitelist(Some(directory.path()), true, "4mb", "data");

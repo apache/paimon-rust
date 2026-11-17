@@ -51,6 +51,8 @@ pub struct SchemaManager {
     table_path: String,
     /// Shared cache of loaded schemas by ID.
     cache: Arc<Mutex<HashMap<i64, Arc<TableSchema>>>>,
+    /// Conclusive LTZ history by (current schema ID, index field ID).
+    ltz_history: Arc<Mutex<HashMap<(i64, i32), bool>>>,
     /// Per-ID locks that coalesce concurrent cache misses across clones.
     loading: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
 }
@@ -223,6 +225,7 @@ impl SchemaManager {
             file_io,
             table_path,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            ltz_history: Arc::default(),
             loading: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -252,6 +255,25 @@ impl SchemaManager {
 
     pub(super) fn cached_schema(&self, schema_id: i64) -> Option<Arc<TableSchema>> {
         self.cache.lock().unwrap().get(&schema_id).cloned()
+    }
+
+    pub(super) fn cached_ltz_history(&self, schema_id: i64, field_id: i32) -> Option<bool> {
+        self.ltz_history
+            .lock()
+            .unwrap()
+            .get(&(schema_id, field_id))
+            .copied()
+    }
+
+    pub(super) fn cache_ltz_history(
+        &self,
+        schema_id: i64,
+        results: impl Iterator<Item = (i32, bool)>,
+    ) {
+        self.ltz_history
+            .lock()
+            .unwrap()
+            .extend(results.map(|(field_id, had_ltz)| ((schema_id, field_id), had_ltz)));
     }
 
     /// Carry immutable, already loaded metadata to a same-table read view.
@@ -569,6 +591,74 @@ mod tests {
             }
         });
         assert!(manager.loading.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cold_string_history_bounds_reads_and_caches_by_schema_and_field() {
+        use crate::spec::{DataType, VarCharType};
+        use crate::table::global_index_search_filter::historical_ltz_keys;
+        use crate::table::Table;
+
+        let (manager, provider) = counting_schema_manager();
+        let schema = Schema::builder()
+            .column("body", DataType::VarChar(VarCharType::string_type()))
+            .build()
+            .unwrap();
+        let table = |version| {
+            Table::new(
+                manager.file_io.clone(),
+                crate::catalog::Identifier::new("db", "history"),
+                manager.table_path.clone(),
+                TableSchema::new(version, &schema),
+                None,
+            )
+        };
+        let mut current = table(32);
+        current.schema_manager = manager.clone();
+        let id = current.schema().fields()[0].id();
+        for version in 0..32 {
+            provider
+                .operator
+                .write(
+                    &format!("table/schema/schema-{version}"),
+                    serde_json::to_vec(&TableSchema::new(version, &schema)).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // The provider blocks every read until released. A serial walk
+        // starts only one read, and an unbounded one starts all 32.
+        let mut cold = Box::pin(historical_ltz_keys(&current, [id].into()));
+        assert!(futures::poll!(&mut cold).is_pending());
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 8);
+        provider.gate.add_permits(32);
+        assert!(cold.await.is_empty());
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 32);
+
+        // Evict the raw schemas so a second traversal would block.
+        manager.cache.lock().unwrap().clear();
+        let clone = current.clone();
+        let mut warm = Box::pin(historical_ltz_keys(&clone, [id].into()));
+        assert!(matches!(futures::poll!(&mut warm), std::task::Poll::Ready(ids) if ids.is_empty()));
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 32);
+        assert_eq!(manager.cached_ltz_history(32, id), Some(false));
+        assert_eq!(manager.cached_ltz_history(32, id + 1), None);
+
+        // A newer view must check its own history. Missing version 32
+        // keeps the candidate but must not poison the next lookup.
+        let mut newer = table(33);
+        newer.schema_manager = manager.clone();
+        provider.gate.add_permits(33);
+        assert!(historical_ltz_keys(&newer, [id].into()).await.contains(&id));
+        assert_eq!(manager.cached_ltz_history(33, id), None);
+        let former = Schema::builder()
+            .column("body", DataType::LocalZonedTimestamp(Default::default()))
+            .build()
+            .unwrap();
+        manager.cache_resolved_schema(TableSchema::new(32, &former));
+        assert!(historical_ltz_keys(&newer, [id].into()).await.contains(&id));
+        assert_eq!(manager.cached_ltz_history(33, id), Some(true));
     }
 
     #[tokio::test]
