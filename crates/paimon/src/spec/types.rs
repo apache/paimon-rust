@@ -249,6 +249,20 @@ impl DataType {
         matches!(self, Self::Geometry(_) | Self::Geography(_))
     }
 
+    pub(crate) fn contains_ltz(&self) -> bool {
+        match self {
+            Self::LocalZonedTimestamp(_) => true,
+            Self::Array(t) => t.element_type().contains_ltz(),
+            Self::Multiset(t) => t.element_type().contains_ltz(),
+            Self::Map(t) => t.key_type().contains_ltz() || t.value_type().contains_ltz(),
+            Self::Row(t) => t
+                .fields()
+                .iter()
+                .any(|field| field.data_type().contains_ltz()),
+            _ => false,
+        }
+    }
+
     /// Whether this type or a nested field is GEOMETRY or GEOGRAPHY.
     pub fn contains_geospatial(&self) -> bool {
         match self {

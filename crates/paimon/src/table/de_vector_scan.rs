@@ -22,7 +22,7 @@ use crate::spec::{
     SCALAR_INDEX_MAX_SELECTION_RANGES,
 };
 use crate::table::bucket_filter::split_partition_and_data_predicates;
-use crate::table::global_index_search_filter::matching_row_ids_for_filter;
+use crate::table::global_index_search_filter::{matching_row_ids_for_filter, needs_ltz_refinement};
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::vector_scan::Scan;
 use crate::table::Table;
@@ -115,6 +115,12 @@ impl Table {
         else {
             return Ok(None);
         };
+        // A prepared allow-list replaces the predicate for all later batches.
+        // An index built before an LTZ cast (or in another zone) cannot prove
+        // the visible value, even when the current field is no longer LTZ.
+        if needs_ltz_refinement(Some(table), &filter).await {
+            return Ok(None);
+        }
         let Some(ranges) = scanner
             .matching_exact_ranges(&filter, &[super::RowRange::new(0, next_row_id - 1)])
             .await?

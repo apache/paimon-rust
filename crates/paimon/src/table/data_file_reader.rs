@@ -361,6 +361,7 @@ impl DataFileReader {
                             &reader.table_fields,
                             file_fields,
                             &file_index_predicates,
+                            core_options.orc_legacy_ltz(),
                         )
                         .await?
                     } else {
@@ -646,6 +647,23 @@ impl DataFileReader {
                     .iter()
                     .any(|(name, _)| crate::spec::is_row_tracking_column(name)));
         let post_read_filter = requires_unfiltered_read || partition_predicate;
+        // A ROW sidecar stores the original instant. Only the ORC reader
+        // applies the legacy offset, including before an evolution cast.
+        // Check physical types and unprojected predicate dependencies too.
+        let needs_orc_ltz = sidecar_ranges.is_some()
+            && file_meta.is_orc()
+            && crate::spec::CoreOptions::new(&self.table_options)
+                .orc_legacy_ltz_zone()
+                .is_some()
+            && data_schema_fields.iter().any(|source| {
+                source.data_type().contains_ltz()
+                    && !partition_fields.iter().any(|p| p.id() == source.id())
+                    && (read_type.iter().any(|f| f.id() == source.id())
+                        || refs.iter().any(|(_, i)| {
+                            table_fields.get(*i).is_some_and(|f| f.id() == source.id())
+                        })
+                        || self.row_filter_factory.is_some())
+            });
         if post_read_filter {
             // Include predicate-only columns in the reconciled batch used for
             // exact filtering.
@@ -770,9 +788,13 @@ impl DataFileReader {
         Ok(try_stream! {
             let schema_open_start = read_timing.as_ref().map(|_| Instant::now());
             let options = crate::spec::CoreOptions::new(&table_options);
-            let sidecar_ranges = super::row_sidecar::supports_read_type(
+            let sidecar_ranges = if !needs_orc_ltz && super::row_sidecar::supports_read_type(
                 &read_type, blob_as_descriptor || options.blob_as_descriptor(),
-            ).then_some(sidecar_ranges.as_deref()).flatten();
+            ) {
+                sidecar_ranges.as_deref()
+            } else {
+                None
+            };
             let (read_path, read_size) = super::row_sidecar::read_target(
                 &file_io, &file_meta, split.bucket_path(), sidecar_ranges, &options,
             ).await?;

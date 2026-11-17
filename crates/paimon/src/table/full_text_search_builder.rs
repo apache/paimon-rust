@@ -419,7 +419,32 @@ async fn evaluate_full_text_search_with_executor(
                 }
             }
         }
-        let results = if let Some(executor) = executor {
+        // A STRING cast from legacy ORC LTZ can have different terms in each
+        // reader zone. Use the planned shards for coverage (including FAST),
+        // but rebuild their documents from the visible text. Keep each shard's
+        // scoring corpus and the same row filters as the indexed search.
+        let read_visible_text = match evaluation.table {
+            Some(table) if !plans.is_empty() && table.schema().id() > 0 => {
+                super::global_index_search_filter::historical_ltz_keys(
+                    table,
+                    HashSet::from([field_id]),
+                )
+                .await
+                .contains(&field_id)
+            }
+            _ => false,
+        };
+        let results = if read_visible_text {
+            let mut results = Vec::with_capacity(plans.len());
+            for plan in plans {
+                let meta = plan.entry.index_file.global_index_meta.as_ref().unwrap();
+                let range = RowRange::new(meta.row_range_start, meta.row_range_end);
+                results.push(
+                    search_visible_rows(&evaluation, &indexed_search, &[range], executor).await?,
+                );
+            }
+            results
+        } else if let Some(executor) = executor {
             let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
                 message: "Scheduled full-text search requires table context".into(),
                 source: None,
@@ -507,10 +532,6 @@ async fn evaluate_full_text_search_with_executor(
             )
         };
         if !raw_ranges.is_empty() {
-            let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
-                message: "Full-text raw search requires table context".to_string(),
-                source: None,
-            })?;
             let mut raw_search = search.clone();
             if let Some(filter) = evaluation.row_filter {
                 let matched =
@@ -520,26 +541,8 @@ async fn evaluate_full_text_search_with_executor(
                     matched,
                 ));
             }
-            let raw_result = if let Some(executor) = executor {
-                execution::search_raw_rows(
-                    table,
-                    &raw_search,
-                    &raw_ranges,
-                    evaluation.table_options,
-                    evaluation.partition_filter,
-                    executor,
-                )
-                .await?
-            } else {
-                read_raw_full_text_search_filtered(
-                    table,
-                    &raw_search,
-                    &raw_ranges,
-                    evaluation.table_options,
-                    evaluation.partition_filter,
-                )
-                .await?
-            };
+            let raw_result =
+                search_visible_rows(&evaluation, &raw_search, &raw_ranges, executor).await?;
             merged = merged.without_row_ranges(&raw_ranges)?;
             merged = merged.or(&raw_result);
         }
@@ -556,6 +559,38 @@ struct FullTextIndexSearchPlan {
     entry: IndexManifestEntry,
     local_filter: Option<RoaringTreemap>,
     top_k: Option<usize>,
+}
+
+async fn search_visible_rows(
+    evaluation: &FullTextSearchEvaluation<'_>,
+    search: &FullTextSearch,
+    ranges: &[RowRange],
+    executor: Option<&dyn crate::table::SearchTaskExecutor>,
+) -> crate::Result<SearchResult> {
+    let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
+        message: "Full-text raw search requires table context".to_string(),
+        source: None,
+    })?;
+    if let Some(executor) = executor {
+        execution::search_raw_rows(
+            table,
+            search,
+            ranges,
+            evaluation.table_options,
+            evaluation.partition_filter,
+            executor,
+        )
+        .await
+    } else {
+        read_raw_full_text_search_filtered(
+            table,
+            search,
+            ranges,
+            evaluation.table_options,
+            evaluation.partition_filter,
+        )
+        .await
+    }
 }
 
 fn disjoint_full_text_ranges(plans: &[FullTextIndexSearchPlan]) -> bool {
