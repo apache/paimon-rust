@@ -265,6 +265,14 @@ impl LookupProvider for LevelLookup {
                         physical.level = 0;
                         let mut digest = Sha256::new();
                         digest.update(b"paimon-lookup-sst-v1");
+                        // Previous caches stored raw ORC payloads even for non-ORC output.
+                        let options = self.table.schema().core_options();
+                        if file.meta.is_orc()
+                            && options.orc_legacy_ltz_zone().is_some()
+                            && options.file_format() != "orc"
+                        {
+                            digest.update(b"legacy-orc-visible-ltz");
+                        }
                         digest.update((namespace.len() as u64).to_le_bytes());
                         digest.update(namespace.as_bytes());
                         digest.update(serde_json::to_vec(&physical).map_err(invalid)?);

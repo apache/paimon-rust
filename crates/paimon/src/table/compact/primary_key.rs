@@ -334,13 +334,15 @@ fn read_type(table: &Table) -> Vec<DataField> {
 }
 
 fn new_reader(table: &Table, resources: Option<ResourceContext>) -> Result<KeyValueFileReader> {
-    new_reader_with_projection(table, resources, read_type(table))
+    let preserve_stored = table.schema().core_options().file_format() == "orc";
+    new_reader_with_projection(table, resources, read_type(table), preserve_stored)
 }
 
 fn new_reader_with_projection(
     table: &Table,
     resources: Option<ResourceContext>,
     read_type: Vec<DataField>,
+    preserve_stored: bool,
 ) -> Result<KeyValueFileReader> {
     let schema = table.schema();
     let options = schema.core_options();
@@ -350,11 +352,17 @@ fn new_reader_with_projection(
         Some(resources) => Arc::new(budget.with_resources(resources.clone()).without_prefetch()),
         None => Arc::new(budget.without_prefetch()),
     };
+    // Physical indexes and ORC output consume stored values. Other writers
+    // persist the value a scan sees, since their readers do not apply an offset.
+    let mut table_options = schema.options().clone();
+    if preserve_stored {
+        table_options.remove("orc.timestamp-ltz.legacy.time-zone");
+    }
     Ok(KeyValueFileReader::new(
         table.file_io().clone(),
         KeyValueReadConfig {
             table_name: table.identifier().full_name(),
-            table_options: schema.options().clone(),
+            table_options,
             schema_manager: table.schema_manager().clone(),
             table_schema_id: schema.id(),
             table_fields: schema.fields().to_vec(),
@@ -375,6 +383,59 @@ fn new_reader_with_projection(
             mosaic_prefetch: configured_mosaic_prefetch(table)?,
         },
     ))
+}
+
+/// A non-ORC output column can carry the visible LTZ value or the original
+/// ordering instant. During a DST fold the former cannot recover the latter.
+/// Keep the source files if a subsequent merge would need both.
+pub(super) fn validate_legacy_ltz_rewrite(table: &Table, emit_changelog: bool) -> Result<()> {
+    let schema = table.schema();
+    let options = schema.core_options();
+    if options.orc_legacy_ltz_zone().is_none()
+        || !schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type().contains_ltz())
+    {
+        return Ok(());
+    }
+    let orc_output = options.file_format() == "orc";
+    if emit_changelog
+        && options.try_changelog_producer()? == ChangelogProducer::Lookup
+        && orc_output != (options.changelog_file_format() == "orc")
+    {
+        return Err(crate::Error::Unsupported {
+            message: "Legacy ORC LTZ data and lookup changelog outputs require different timestamp representations".into(),
+        });
+    }
+    if !orc_output {
+        let groups = if options.merge_engine()? == MergeEngine::PartialUpdate {
+            crate::spec::PartialUpdateConfig::new(schema.options()).sequence_groups()?
+        } else {
+            vec![]
+        };
+        let keys = schema.trimmed_primary_keys();
+        let mut ordering = keys
+            .iter()
+            .map(String::as_str)
+            .chain(options.sequence_fields())
+            .chain(
+                groups
+                    .iter()
+                    .flat_map(|group| group.sequence_fields.iter().map(String::as_str)),
+            );
+        if let Some(name) = ordering.find(|&name| {
+            schema
+                .fields()
+                .iter()
+                .any(|f| f.name() == name && f.data_type().contains_ltz())
+        }) {
+            return Err(crate::Error::Unsupported {
+                message: format!("Cannot rewrite legacy ORC LTZ ordering field '{name}' to {} while preserving both its stored instant and its visible value", options.file_format()),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn execute(

@@ -644,6 +644,7 @@ impl CompactExecutor {
             });
         }
         if let CompactRound::PrimaryKey(maintenance) = round {
+            let mut reads_orc = task.files.iter().any(DataFileMeta::is_orc);
             let mut deletions = None;
             let lookup = if let Some(cache) = &self.lookup_cache {
                 let history = active
@@ -659,6 +660,7 @@ impl CompactExecutor {
                 if history.is_empty() {
                     None
                 } else {
+                    reads_orc |= history.iter().any(DataFileMeta::is_orc);
                     let (provider, collected) = primary_key::lookup_store::provider(
                         &table,
                         &split,
@@ -674,6 +676,9 @@ impl CompactExecutor {
             } else {
                 None
             };
+            if reads_orc {
+                primary_key::validate_legacy_ltz_rewrite(&table, self.emit_changelog)?;
+            }
             let (files, changelog_files) = primary_key::execute(
                 &table,
                 task,
