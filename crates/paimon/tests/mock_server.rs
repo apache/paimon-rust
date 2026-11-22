@@ -23,7 +23,7 @@
 use axum::{
     extract::{Extension, Json, OriginalUri, Path, Query},
     http::{HeaderMap, StatusCode, Uri},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     serve, Router,
 };
@@ -36,13 +36,14 @@ use tokio::task::JoinHandle;
 use paimon::api::{
     AlterDatabaseRequest, AlterTableRequest, AuditRESTResponse, AuthTableQueryResponse,
     ConfigResponse, CreateBranchRequest, CreateFunctionRequest, CreatePartitionsRequest,
-    CreateTagRequest, CreateViewRequest, DataPolicy, DropPartitionsRequest, DropPolicyRequest,
-    ErrorResponse, GetDatabaseResponse, GetFunctionResponse, GetTableResponse, GetTagResponse,
-    GetViewResponse, ListBranchesResponse, ListDatabasesResponse, ListFunctionsResponse,
-    ListPartitionsByFilterRequest, ListPartitionsByNamesRequest, ListPartitionsResponse,
-    ListPermissionsResponse, ListPoliciesResponse, ListTablesResponse, ListViewsResponse,
-    PermissionAssignment, PermissionResource, PolicyRequest, PolicyType, RESTUtil,
-    RenameTableRequest, ResourcePaths, ResourceType, RevokePermissionRequest, RollbackTableRequest,
+    CreateTableRequest, CreateTagRequest, CreateViewRequest, DataPolicy, DropPartitionsRequest,
+    DropPolicyRequest, ErrorResponse, GetDatabaseResponse, GetFunctionResponse, GetTableResponse,
+    GetTagResponse, GetViewResponse, ListBranchesResponse, ListDatabasesResponse,
+    ListFunctionsResponse, ListPartitionsByFilterRequest, ListPartitionsByNamesRequest,
+    ListPartitionsResponse, ListPermissionsResponse, ListPoliciesResponse, ListTablesResponse,
+    ListViewsResponse, PermissionAssignment, PermissionResource, PolicyRequest, PolicyType,
+    RESTUtil, RenameTableRequest, ResourcePaths, ResourceType, RevokePermissionRequest,
+    RollbackTableRequest,
 };
 use paimon::catalog::{Function, Identifier};
 use paimon::spec::{CommitKind, Partition, Snapshot};
@@ -220,7 +221,7 @@ fn paginate<T: Clone>(
 #[derive(Clone)]
 pub struct RESTServer {
     warehouse: String,
-    _data_path: String,
+    data_path: String,
     config: ConfigResponse,
     inner: Arc<Mutex<MockState>>,
     resource_paths: ResourcePaths,
@@ -233,7 +234,7 @@ impl RESTServer {
     /// Create a new RESTServer with initial databases.
     pub fn new(
         warehouse: String,
-        _data_path: String,
+        data_path: String,
         config: ConfigResponse,
         initial_dbs: Vec<String>,
     ) -> Self {
@@ -255,7 +256,7 @@ impl RESTServer {
             .collect();
 
         RESTServer {
-            _data_path,
+            data_path,
             config,
             warehouse,
             inner: Arc::new(Mutex::new(MockState {
@@ -784,33 +785,38 @@ impl RESTServer {
         Extension(state): Extension<Arc<RESTServer>>,
         Json(payload): Json<serde_json::Value>,
     ) -> impl IntoResponse {
-        // Extract table name from payload
-        let table_name = payload
-            .get("identifier")
-            .and_then(|id| id.get("object"))
-            .and_then(|o| o.as_str())
-            .map(|s| s.to_string());
+        Self::create_table_response(&db, &state, payload, false)
+    }
 
-        let table_name = match table_name {
-            Some(name) => name,
-            None => {
-                let err = ErrorResponse::new(
-                    None,
-                    None,
-                    Some("Missing table name in identifier".to_string()),
-                    Some(400),
-                );
+    pub async fn create_table_exclusive(
+        Path(db): Path<String>,
+        Extension(state): Extension<Arc<RESTServer>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        Self::create_table_response(&db, &state, payload, true)
+    }
+
+    fn create_table_response(
+        db: &str,
+        state: &RESTServer,
+        payload: serde_json::Value,
+        exclusive: bool,
+    ) -> Response {
+        let request = match serde_json::from_value::<CreateTableRequest>(payload) {
+            Ok(request) => request,
+            Err(error) => {
+                let err = ErrorResponse::new(None, None, Some(error.to_string()), Some(400));
                 return (StatusCode::BAD_REQUEST, Json(err)).into_response();
             }
         };
-
+        let table_name = request.identifier.object().to_string();
         let mut s = state.inner.lock().unwrap();
 
         // Check database exists
-        if !s.databases.contains_key(&db) {
+        if !s.databases.contains_key(db) {
             let err = ErrorResponse::new(
                 Some("database".to_string()),
-                Some(db.clone()),
+                Some(db.to_string()),
                 Some("Not Found".to_string()),
                 Some(404),
             );
@@ -828,19 +834,24 @@ impl RESTServer {
             return (StatusCode::CONFLICT, Json(err)).into_response();
         }
 
-        // Create table response
+        let path = format!("{}/{db}.db/{table_name}", state.data_path);
         let response = GetTableResponse::new(
-            Some(table_name.clone()),
-            Some(db.clone()),
+            Some(uuid::Uuid::new_v4().to_string()),
+            Some(db.to_string()),
             Some(table_name),
-            None,
-            Some(true),
-            None,
-            None,
+            Some(path),
+            Some(!exclusive),
+            Some(0),
+            Some(request.schema),
             AuditRESTResponse::new(None, None, None, None, None),
         );
+        let reply = if exclusive {
+            (StatusCode::CREATED, Json(&response)).into_response()
+        } else {
+            (StatusCode::OK, Json(serde_json::json!(""))).into_response()
+        };
         s.tables.insert(key, response);
-        (StatusCode::OK, Json(serde_json::json!(""))).into_response()
+        reply
     }
 
     /// Load a registered catalog snapshot, or use the filesystem fixtures.
@@ -2939,6 +2950,10 @@ pub async fn start_mock_server(
         .route(
             &format!("{prefix}/databases/:db/tables"),
             get(RESTServer::list_tables).post(RESTServer::create_table),
+        )
+        .route(
+            &format!("{prefix}/databases/:db/exclusive-tables"),
+            post(RESTServer::create_table_exclusive),
         )
         .route(
             &format!("{prefix}/databases/:db/tables/:table"),

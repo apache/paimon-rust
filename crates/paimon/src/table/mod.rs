@@ -333,6 +333,7 @@ pub struct Table {
     location: String,
     schema: TableSchema,
     schema_manager: SchemaManager,
+    creation_lifecycle: Option<&'static tokio::sync::RwLock<()>>,
     branch: String,
     branch_reference: bool,
     /// Minted only by [`RESTEnv::build_table`]; a [`Table::new`] handle cannot
@@ -368,6 +369,7 @@ impl Table {
             location,
             schema,
             schema_manager,
+            creation_lifecycle: None,
             branch,
             branch_reference: false,
             query_auth_session: None,
@@ -412,6 +414,7 @@ impl Table {
             location,
             schema,
             schema_manager,
+            creation_lifecycle: None,
             branch,
             branch_reference,
             query_auth_session: None,
@@ -431,6 +434,54 @@ impl Table {
     /// Get the table's location.
     pub fn location(&self) -> &str {
         &self.location
+    }
+
+    pub(crate) fn with_creation_identity(
+        mut self,
+        uuid: String,
+        lifecycle: Option<&'static tokio::sync::RwLock<()>>,
+    ) -> Self {
+        self.schema.set_creation_uuid(uuid);
+        self.creation_lifecycle = lifecycle;
+        self
+    }
+
+    /// Incarnation ID returned by an exclusive create.
+    pub fn creation_uuid(&self) -> Option<&str> {
+        self.schema.creation_uuid()
+    }
+
+    /// Validate that this exclusive-create handle still owns its destination.
+    pub async fn check_creation_identity(&self) -> Result<()> {
+        let Some(expected) = self.schema.creation_uuid() else {
+            return Ok(());
+        };
+        if let Some(env) = &self.rest_env {
+            env.current_table_identity_checked().await?;
+        } else {
+            let manager = SchemaManager::new(self.file_io.clone(), self.location.clone());
+            if manager.creation_uuid().await?.as_deref() != Some(expected) {
+                return Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Table '{}' changed after exclusive creation",
+                        self.identifier
+                    ),
+                    source: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn guard_creation_publication(
+        &self,
+    ) -> Result<Option<tokio::sync::RwLockReadGuard<'static, ()>>> {
+        let guard = match self.creation_lifecycle {
+            Some(lifecycle) => Some(lifecycle.read().await),
+            None => None,
+        };
+        self.check_creation_identity().await?;
+        Ok(guard)
     }
 
     /// Root for bucket data. Metadata continues to use `location()`.
@@ -796,6 +847,7 @@ impl Table {
             location: self.location.clone(),
             schema: self.schema.copy_with_options(extra),
             schema_manager: self.schema_manager.clone(),
+            creation_lifecycle: self.creation_lifecycle,
             branch: self.branch.clone(),
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
@@ -1202,6 +1254,7 @@ impl Table {
             schema: schema.copy_with_replaced_options(options),
             schema_manager,
             branch,
+            creation_lifecycle: self.creation_lifecycle,
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),

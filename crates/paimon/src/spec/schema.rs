@@ -53,6 +53,8 @@ pub struct TableSchema {
     options: HashMap<String, String>,
     comment: Option<String>,
     time_millis: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creation_uuid: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for TableSchema {
@@ -80,6 +82,7 @@ impl<'de> Deserialize<'de> for TableSchema {
             comment: Option<String>,
             #[serde(default)]
             time_millis: i64,
+            creation_uuid: Option<String>,
         }
 
         let stored = StoredSchema::deserialize(deserializer)?;
@@ -102,6 +105,7 @@ impl<'de> Deserialize<'de> for TableSchema {
             options,
             comment: stored.comment,
             time_millis: stored.time_millis,
+            creation_uuid: stored.creation_uuid,
         })
     }
 }
@@ -126,7 +130,16 @@ impl TableSchema {
             options: schema.options().clone(),
             comment: schema.comment().map(|s| s.to_string()),
             time_millis: chrono::Utc::now().timestamp_millis(),
+            creation_uuid: None,
         }
+    }
+
+    pub(crate) fn set_creation_uuid(&mut self, uuid: String) {
+        self.creation_uuid = Some(uuid);
+    }
+
+    pub(crate) fn creation_uuid(&self) -> Option<&str> {
+        self.creation_uuid.as_deref()
     }
 
     /// Get the highest field ID from a list of fields, including fields nested
@@ -5016,6 +5029,7 @@ mod tests {
             options: HashMap::new(),
             comment: None,
             time_millis: 0,
+            creation_uuid: None,
         }
     }
 

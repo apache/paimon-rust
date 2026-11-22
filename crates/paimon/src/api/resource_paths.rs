@@ -28,6 +28,11 @@ pub struct ResourcePaths {
 }
 
 impl ResourcePaths {
+    /// Exclusive creation is a separate operation so older servers cannot
+    /// silently accept it as an ordinary create.
+    pub fn exclusive_tables(&self, database_name: &str) -> String {
+        format!("{}/exclusive-tables", self.database(database_name))
+    }
     const V1: &'static str = "v1";
     const DATABASES: &'static str = "databases";
     const TABLES: &'static str = "tables";

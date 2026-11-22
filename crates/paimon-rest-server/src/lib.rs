@@ -21,7 +21,7 @@
 //! Paimon REST protocol onto a real [`FileSystemCatalog`], so the client-side
 //! [`RESTCatalog`](paimon::catalog::RESTCatalog) can be exercised end to end:
 //! metadata CRUD, plus append write + commit + read back (the commit endpoint
-//! persists the posted snapshot via [`SnapshotManager`]).
+//! persists the posted snapshot through the filesystem catalog).
 //!
 //! Because both the server and the client point at the *same* local warehouse,
 //! the client writes data files directly while the server only persists the
@@ -58,8 +58,7 @@ use paimon::api::{
 };
 use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
 use paimon::common::{CatalogOptions, Options};
-use paimon::spec::{Schema, Snapshot};
-use paimon::table::SnapshotManager;
+use paimon::spec::{Schema, Snapshot, TableSchema};
 use paimon::{Error, FileSystemCatalog};
 
 /// Convenience boxed error type for server construction (covers both
@@ -161,6 +160,10 @@ fn build_router(prefix: &str, state: Arc<AppState>) -> Router {
         .route(
             &format!("{base}/databases/:db/tables"),
             get(list_tables).post(create_table),
+        )
+        .route(
+            &format!("{base}/databases/:db/exclusive-tables"),
+            post(create_table_exclusive),
         )
         .route(
             &format!("{base}/databases/:db/tables/:table"),
@@ -445,42 +448,77 @@ async fn create_table(
 }
 
 async fn get_table(path: RestPath, Extension(state): Extension<Arc<AppState>>) -> Response {
-    let table = path.get("table");
-    let identifier = Identifier::new(path.get("db"), table.clone());
+    let identifier = Identifier::new(path.get("db"), path.get("table"));
     // Raw metadata, not a constructed table: engine-served types must stay
     // describable so clients can route them.
-    let (location, loaded_schema) = match state.catalog.fetch_table_schema(&identifier).await {
+    let (location, schema, uuid) = match state.catalog.fetch_table_schema_with_id(&identifier).await
+    {
         Ok(loaded) => loaded,
         Err(e) => return error_response(e),
     };
-    let table_schema = &loaded_schema;
+    match table_metadata(&identifier, location, &schema, uuid) {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn create_table_exclusive(
+    path: RestPath,
+    Extension(state): Extension<Arc<AppState>>,
+    Json(request): Json<CreateTableRequest>,
+) -> Response {
+    let identifier = Identifier::new(path.get("db"), request.identifier.object());
+    let table = match state
+        .catalog
+        .create_table_exclusive(&identifier, request.schema)
+        .await
+    {
+        Ok(table) => table,
+        Err(error) => return error_response(error),
+    };
+    let Some(uuid) = table.creation_uuid() else {
+        return error_response(Error::DataInvalid {
+            message: "Exclusive creation did not produce a table identity".to_string(),
+            source: None,
+        });
+    };
+    match table_metadata(
+        &identifier,
+        table.location().to_string(),
+        table.schema(),
+        uuid.to_owned(),
+    ) {
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+fn table_metadata(
+    identifier: &Identifier,
+    location: String,
+    table_schema: &TableSchema,
+    uuid: String,
+) -> Result<GetTableResponse, Error> {
     // Convert the stored `TableSchema` into the DDL `Schema` the response
     // carries. `Schema` is a field subset of `TableSchema` (both camelCase),
     // and serde ignores the extra keys, preserving field ids exactly.
-    let schema: Schema =
-        match serde_json::to_value(table_schema).and_then(serde_json::from_value::<Schema>) {
-            Ok(s) => s,
-            Err(e) => {
-                return error_response(Error::DataInvalid {
-                    message: format!("Failed to convert table schema: {e}"),
-                    source: Some(Box::new(e)),
-                })
-            }
-        };
+    let schema = serde_json::to_value(table_schema)
+        .and_then(serde_json::from_value::<Schema>)
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Failed to convert table schema: {error}"),
+            source: Some(Box::new(error)),
+        })?;
 
-    let response = GetTableResponse::new(
-        // FileSystemCatalog has no UUID concept; the full name is a stable id
-        // that satisfies the client's RESTEnv requirement.
-        Some(identifier.full_name()),
+    Ok(GetTableResponse::new(
+        Some(uuid),
         Some(identifier.database().to_string()),
-        Some(table),
+        Some(identifier.object().to_string()),
         Some(location),
         Some(false),
         Some(table_schema.id()),
         Some(schema),
         empty_audit(),
-    );
-    (StatusCode::OK, Json(response)).into_response()
+    ))
 }
 
 async fn drop_table(path: RestPath, Extension(state): Extension<Arc<AppState>>) -> Response {
@@ -526,11 +564,10 @@ async fn rename_table(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommitRequest {
-    #[serde(default)]
-    table_uuid: Option<String>,
+    #[serde(default, alias = "tableUuid")]
+    table_id: Option<String>,
+    base_snapshot_uuid: Option<String>,
     snapshot: Snapshot,
-    #[serde(default)]
-    statistics: serde_json::Value,
 }
 
 async fn commit(
@@ -538,17 +575,18 @@ async fn commit(
     Extension(state): Extension<Arc<AppState>>,
     Json(request): Json<CommitRequest>,
 ) -> Response {
-    let _ = (request.table_uuid, request.statistics);
     let identifier = Identifier::new(path.get("db"), path.get("table"));
 
-    // Resolve the table's FileIO and on-disk location, then persist the posted
-    // snapshot exactly like the filesystem catalog's own commit path does.
-    let resolved = match state.catalog.get_table(&identifier).await {
-        Ok(t) => t,
-        Err(e) => return error_response(e),
-    };
-    let manager = SnapshotManager::new(resolved.file_io().clone(), resolved.location().to_string());
-    match manager.commit_snapshot(&request.snapshot).await {
+    match state
+        .catalog
+        .commit_snapshot_for_table(
+            &identifier,
+            request.table_id.as_deref(),
+            request.base_snapshot_uuid.as_deref(),
+            &request.snapshot,
+        )
+        .await
+    {
         Ok(success) => (StatusCode::OK, Json(json!({ "success": success }))).into_response(),
         Err(e) => error_response(e),
     }

@@ -1100,7 +1100,9 @@ impl TableCommit {
                 .abort(commit_messages)
                 .await;
         }
-        self.delete_new_files(commit_messages).await?;
+        for failure in self.delete_new_files(commit_messages).await? {
+            log::warn!("Failed to discard uncommitted file: {failure}");
+        }
         Ok(())
     }
 
@@ -1381,15 +1383,20 @@ impl TableCommit {
         commit_identifier: i64,
     ) -> Result<CommitAttemptResult> {
         let mut created_files = Vec::new();
-        let prepared = self
-            .prepare_snapshot(
-                &mut resolved,
-                latest_snapshot,
-                commit_identifier,
-                &mut created_files,
-            )
-            .await;
-        let (snapshot, statistics) = match prepared {
+        let prepared = async {
+            let (snapshot, statistics) = self
+                .prepare_snapshot(
+                    &mut resolved,
+                    latest_snapshot,
+                    commit_identifier,
+                    &mut created_files,
+                )
+                .await?;
+            let guard = self.table.guard_creation_publication().await?;
+            Ok((snapshot, statistics, guard))
+        }
+        .await;
+        let (snapshot, statistics, creation_guard) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 for path in created_files {
@@ -1401,7 +1408,7 @@ impl TableCommit {
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
-        let publication_error = match self
+        let publication = self
             .snapshot_commit
             .commit(
                 base_snapshot_uuid,
@@ -1409,8 +1416,9 @@ impl TableCommit {
                 self.table.branch(),
                 &statistics,
             )
-            .await
-        {
+            .await;
+        drop(creation_guard);
+        let publication_error = match publication {
             Ok(true) => {
                 if !self.commit_callbacks.is_empty() {
                     self.notify_commit_callbacks(snapshot.clone(), resolved.entries)

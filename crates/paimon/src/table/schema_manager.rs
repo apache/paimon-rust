@@ -109,6 +109,26 @@ impl SchemaManager {
         format!("{}/{}{}", self.schema_directory(), SCHEMA_PREFIX, schema_id)
     }
 
+    /// The initial schema identifies an incarnation even after schema evolution.
+    pub(crate) async fn creation_uuid(&self) -> crate::Result<Option<String>> {
+        let path = self.schema_path(0);
+        let bytes = match self.file_io.new_input(&path)?.read_uncached().await {
+            Ok(bytes) => bytes,
+            Err(crate::Error::IoUnexpected { source, .. })
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let schema: TableSchema =
+            serde_json::from_slice(&bytes).map_err(|error| crate::Error::DataInvalid {
+                message: format!("Failed to parse schema file: {path}"),
+                source: Some(Box::new(error)),
+            })?;
+        Ok(schema.creation_uuid().map(str::to_owned))
+    }
+
     /// List all schema ids sorted ascending. Returns an empty vector if the
     /// schema directory is missing or empty.
     ///
