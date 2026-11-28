@@ -1948,6 +1948,271 @@ async fn test_alter_column_preserves_quoted_identifier() {
 }
 
 #[tokio::test]
+async fn test_alter_table_rename_spaced_sequence_group_member() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.test_db",
+        "CREATE TABLE paimon.test_db.events (
+            id BIGINT, ts BIGINT, a BIGINT, b BIGINT, PRIMARY KEY (id)
+        ) WITH ('bucket' = '1', 'merge-engine' = 'partial-update', 'fields.ts.sequence-group' = 'a, b')",
+        "INSERT INTO paimon.test_db.events VALUES (1, 100, 3, 7)",
+        "ALTER TABLE paimon.test_db.events RENAME COLUMN b TO c",
+    ] {
+        ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+
+    let reopened = create_sql_context(catalog).await;
+    reopened
+        .sql("INSERT INTO paimon.test_db.events VALUES (1, 80, 4, 8)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values = collect_i64_column(&reopened, "SELECT c FROM paimon.test_db.events", "c").await;
+    assert_eq!(values, vec![7]);
+}
+
+#[tokio::test]
+async fn test_alter_table_rename_ambiguous_sequence_group_field() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    ctx.sql("CREATE SCHEMA paimon.test_db").await.unwrap();
+    ctx.sql(r#"CREATE TABLE paimon.test_db.events (
+        id BIGINT, ts BIGINT, " ts " BIGINT, channel STRING, " channel " STRING, PRIMARY KEY (id)
+    ) WITH (
+        'bucket' = '1', 'merge-engine' = 'partial-update', 'fields. ts .sequence-group' = ' channel '
+    )"#).await.unwrap();
+
+    ctx.sql("INSERT INTO paimon.test_db.events VALUES (1, 100, 10, 'organic', 'first')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    for name in [" channel ", "channel", " ts ", "ts"] {
+        let sql = format!(r#"ALTER TABLE paimon.test_db.events RENAME COLUMN "{name}" TO aux"#);
+        assert_sql_error_contains(&ctx, &sql, "ambiguous").await;
+    }
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "events"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().id(), 0);
+
+    ctx.sql("INSERT INTO paimon.test_db.events VALUES (1, 80, 20, 'older', 'later')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let batches = ctx
+        .sql(r#"SELECT channel, " channel " AS padded FROM paimon.test_db.events"#)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+--------+",
+            "| channel | padded |",
+            "+---------+--------+",
+            "| organic | later  |",
+            "+---------+--------+",
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
+async fn test_alter_table_rename_cannot_overwrite_sequence_group() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.test_db",
+        "CREATE TABLE paimon.test_db.events (
+            id BIGINT, ts BIGINT, a BIGINT, b BIGINT, PRIMARY KEY (id)
+        ) WITH ('bucket' = '1', 'merge-engine' = 'partial-update',
+                'fields.ts.sequence-group' = 'a', 'fields. ts .sequence-group' = 'b')",
+        "INSERT INTO paimon.test_db.events VALUES (1, 100, 11, 22)",
+        "INSERT INTO paimon.test_db.events VALUES (1, 80, 31, 42)",
+    ] {
+        ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+
+    let id = Identifier::new("test_db", "events");
+    let before = catalog.get_table(&id).await.unwrap();
+    assert_sql_error_contains(
+        &ctx,
+        "ALTER TABLE paimon.test_db.events RENAME COLUMN ts TO ver",
+        "option 'fields.ver.sequence-group' already exists",
+    )
+    .await;
+    let after = catalog.get_table(&id).await.unwrap();
+    assert_eq!(after.schema(), before.schema());
+
+    let reopened = create_sql_context(catalog).await;
+    let rows = reopened
+        .sql("SELECT a, b FROM paimon.test_db.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| a  | b  |",
+            "+----+----+",
+            "| 11 | 22 |",
+            "+----+----+"
+        ],
+        &rows
+    );
+}
+
+#[tokio::test]
+async fn test_rename_preserves_sequence_group_retraction_order() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.db",
+        "CREATE TABLE paimon.db.t (id INT, a BIGINT, b BIGINT, v INT, op STRING, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'rowkind.field'='op',
+               'fields. a .sequence-group'='b', 'fields.b.sequence-group'='v')",
+        "INSERT INTO paimon.db.t VALUES (1, 10, 10, 7, '+I')",
+        "INSERT INTO paimon.db.t VALUES (1, 20, 20, NULL, '-D')",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+    let query = "SELECT b FROM paimon.db.t";
+    assert_eq!(collect_i64_column(&ctx, query, "b").await, vec![20]);
+    assert_sql_error_contains(
+        &ctx,
+        "ALTER TABLE paimon.db.t RENAME COLUMN a TO z",
+        "retraction order",
+    )
+    .await;
+    let id = Identifier::new("db", "t");
+    assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
+
+    let restored = catalog
+        .alter_table(
+            &id,
+            vec![
+                SchemaChange::rename_column("a".into(), "z".into()),
+                SchemaChange::remove_option("fields.z.sequence-group".into()),
+                SchemaChange::set_option("fields.z.sequence-group".into(), "b".into()),
+            ],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        restored.to_string().contains("retraction order"),
+        "{restored}"
+    );
+
+    // Only the final keys are published. Both groups can move together.
+    catalog
+        .alter_table(
+            &id,
+            vec![
+                SchemaChange::rename_column("a".into(), "z".into()),
+                SchemaChange::rename_column("b".into(), "zz".into()),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let reopened = create_sql_context(catalog).await;
+    assert_eq!(
+        collect_i64_column(&reopened, "SELECT zz FROM paimon.db.t", "zz").await,
+        vec![20]
+    );
+}
+
+#[tokio::test]
+async fn test_rename_cannot_capture_a_dropped_sequence_group_field() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.db",
+        "CREATE TABLE paimon.db.t (id INT, x INT, y INT, v BIGINT, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.x, y.sequence-group'='v')",
+        "INSERT INTO paimon.db.t VALUES (1, 100, 10, 7)",
+        "INSERT INTO paimon.db.t VALUES (1, 80, 20, 9)",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+    let id = Identifier::new("db", "t");
+    let group = "fields.x, y.sequence-group";
+    for mut changes in [
+        vec![],
+        vec![
+            SchemaChange::remove_option(group.into()),
+            SchemaChange::set_option(group.into(), "v".into()),
+        ],
+    ] {
+        changes.extend([
+            SchemaChange::drop_column("x".into()),
+            SchemaChange::rename_column("y".into(), "x".into()),
+        ]);
+        let err = catalog.alter_table(&id, changes, false).await.unwrap_err();
+        assert!(err.to_string().contains("field ID"), "{err}");
+    }
+    assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
+    let reopened = create_sql_context(catalog).await;
+    assert_eq!(
+        collect_i64_column(&reopened, "SELECT v FROM paimon.db.t", "v").await,
+        vec![7]
+    );
+}
+
+#[tokio::test]
+async fn test_rename_preserves_whole_row_delete_group() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.db",
+        "CREATE TABLE paimon.db.t (id INT, a INT, c INT, b INT, x INT, y INT, op STRING, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'rowkind.field'='op',
+               'fields.a, c.sequence-group'='x', 'fields.b.sequence-group'='y',
+               'partial-update.remove-record-on-sequence-group'='c')",
+        "INSERT INTO paimon.db.t VALUES (1,100,10,10,3,7,'+I')",
+        "INSERT INTO paimon.db.t VALUES (1,80,20,30,4,8,'-D')",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+    let query = "SELECT id FROM paimon.db.t";
+    assert_eq!(collect_ids(&ctx, query).await, vec![1]);
+    let id = Identifier::new("db", "t");
+    catalog
+        .alter_table(
+            &id,
+            vec![
+                SchemaChange::rename_column("b".into(), "temp".into()),
+                SchemaChange::rename_column("c".into(), "b".into()),
+                SchemaChange::rename_column("temp".into(), "c".into()),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let reopened = create_sql_context(catalog).await;
+    assert_eq!(collect_ids(&reopened, query).await, vec![1]);
+    common::exec(
+        &reopened,
+        "INSERT INTO paimon.db.t VALUES (1,101,10,1,4,8,'-D')",
+    )
+    .await;
+    assert!(collect_ids(&reopened, query).await.is_empty());
+}
+
+#[tokio::test]
 async fn test_alter_table_rename() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
