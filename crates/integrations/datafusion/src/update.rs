@@ -25,8 +25,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, RecordBatch};
-use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Column;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::{Expr, ExprSchemable};
@@ -311,10 +312,20 @@ async fn execute_cow_update_once(
         return ok_result(ctx.ctx(), 0);
     }
 
+    // The read schema permits runtime NULLs. Validate assignments against the
+    // declared write schema before staging rewritten files.
+    let target_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
+        .map_err(to_datafusion_error)?;
+    let update_indices = columns
+        .iter()
+        .map(|column| target_schema.index_of(column))
+        .collect::<Result<Vec<_>, _>>()?;
+    let update_schema = Arc::new(target_schema.project(&update_indices)?);
+
     let cow_target_name = cow_table_name;
     let result = execute_cow_update_inner(
         ctx.ctx(),
-        &columns,
+        update_schema,
         &exprs,
         &cow_target_name,
         update,
@@ -337,19 +348,25 @@ async fn execute_cow_update_once(
 
 async fn execute_cow_update_inner(
     ctx: &SessionContext,
-    columns: &[String],
+    update_schema: SchemaRef,
     exprs: &[String],
     cow_table_name: &str,
     update: &Update,
     writer: &mut CopyOnWriteMergeWriter,
 ) -> DFResult<u64> {
-    let select_parts: Vec<String> =
-        std::iter::once("\"__paimon_file_idx\"".to_string())
-            .chain(std::iter::once("\"__paimon_row_offset\"".to_string()))
-            .chain(columns.iter().zip(exprs.iter()).map(|(col, expr)| {
-                format!("{expr} AS {}", quote_identifier(&format!("__upd_{col}")))
-            }))
-            .collect();
+    let select_parts: Vec<String> = std::iter::once("\"__paimon_file_idx\"".to_string())
+        .chain(std::iter::once("\"__paimon_row_offset\"".to_string()))
+        .chain(
+            update_schema
+                .fields()
+                .iter()
+                .zip(exprs)
+                .map(|(field, expr)| {
+                    let name = quote_identifier(&format!("__upd_{}", field.name()));
+                    format!("{expr} AS {name}")
+                }),
+        )
+        .collect();
 
     let table_ref = update.table.to_string();
     let selection_clause = build_dml_selection_clause(
@@ -376,22 +393,15 @@ async fn execute_cow_update_inner(
 
         let (file_idx_col, row_offset_col) = extract_tracking_columns(batch)?;
 
-        let mut upd_fields = Vec::new();
-        let mut upd_columns: Vec<Arc<dyn Array>> = Vec::new();
-        for col in columns {
-            let prefixed = format!("__upd_{col}");
+        let mut upd_columns = Vec::with_capacity(update_schema.fields().len());
+        for field in update_schema.fields() {
+            let prefixed = format!("__upd_{}", field.name());
             let idx = batch.schema().index_of(&prefixed).map_err(|e| {
                 DataFusionError::Internal(format!("Column {prefixed} not found: {e}"))
             })?;
-            upd_fields.push(Field::new(
-                col,
-                batch.schema().field(idx).data_type().clone(),
-                true,
-            ));
-            upd_columns.push(batch.column(idx).clone());
+            upd_columns.push(cast(batch.column(idx).as_ref(), field.data_type())?);
         }
-        let upd_schema = Arc::new(Schema::new(upd_fields));
-        let upd_batch = RecordBatch::try_new(upd_schema, upd_columns)?;
+        let upd_batch = RecordBatch::try_new(Arc::clone(&update_schema), upd_columns)?;
 
         let current_batch_idx = batch_counter;
         update_value_batches.push(upd_batch);
