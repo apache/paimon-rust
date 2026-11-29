@@ -45,6 +45,12 @@ pub trait SnapshotCommit: Send + Sync {
         branch: &str,
         statistics: &[PartitionStatistics],
     ) -> Result<bool>;
+
+    /// Whether every `Ok(false)` guarantees this call never published the snapshot.
+    /// Publishers that can replay a successful request must treat its conflict as uncertain.
+    fn conflict_is_definite(&self) -> bool {
+        false
+    }
 }
 
 /// A SnapshotCommit using atomic file publication without replacing an existing snapshot.
@@ -62,6 +68,12 @@ impl RenamingSnapshotCommit {
 
 #[async_trait]
 impl SnapshotCommit for RenamingSnapshotCommit {
+    fn conflict_is_definite(&self) -> bool {
+        self.snapshot_manager
+            .file_io()
+            .atomic_write_conflict_is_definite()
+    }
+
     async fn commit(
         &self,
         _base_snapshot_uuid: Option<&str>,

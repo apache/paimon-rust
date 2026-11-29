@@ -67,9 +67,9 @@ promoted in place. Overlapping runs, retracts and files requiring index
 maintenance are merged before publication.
 A lookup stream starting from that snapshot sees the replacement rows in its
 initial state. Later compaction uses those rows as the before state for updates.
-If the committer finds the snapshot ID already taken before submission, it
-discards its newly generated files and retries with the staged inputs. A conflict
-reported after submission can be a replay of a successful write. Those outputs
+If publication is definitely rejected, the committer discards its newly
+generated files and retries with the staged inputs. A conflict from a publisher
+that can replay a successful write leaves the outcome uncertain. Its outputs
 and any consumed staging files are eligible for orphan-file cleanup after the
 retention window, once no branch or tag references them.
 As in Java, overwriting partitions being consumed by streaming readers is unsupported;

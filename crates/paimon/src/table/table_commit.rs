@@ -1414,13 +1414,10 @@ impl TableCommit {
                 .snapshot_id_taken(snapshot.id())
                 .await
                 .unwrap_or(false);
-        let publication_error = if snapshot_id_taken {
-            self.discard_unpublished_files(created_payloads, created_manifests)
-                .await;
-            None
+        let published = if snapshot_id_taken {
+            Ok(false)
         } else {
-            match self
-                .snapshot_commit
+            self.snapshot_commit
                 .commit(
                     latest_snapshot.as_ref().and_then(Snapshot::uuid),
                     &snapshot,
@@ -1428,25 +1425,30 @@ impl TableCommit {
                     &statistics,
                 )
                 .await
-            {
-                Ok(true) => {
-                    if !self.commit_callbacks.is_empty() {
-                        self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
-                            .await?;
-                    }
-                    return Ok(CommitAttemptResult::Success(Box::new(snapshot)));
+        };
+        let publication_error = match published {
+            Ok(true) => {
+                if !self.commit_callbacks.is_empty() {
+                    self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
+                        .await?;
                 }
-                // A replay can collide after a rollback reused this ID. A branch or
-                // tag can still reference the first publication even if main moved.
-                Ok(false) => Some(crate::Error::UnexpectedError {
-                    message: format!(
-                        "Snapshot {} may have been published before the conflict was reported",
-                        snapshot.id()
-                    ),
-                    source: None,
-                }),
-                Err(error) => Some(error),
+                return Ok(CommitAttemptResult::Success(Box::new(snapshot)));
             }
+            Ok(false) if snapshot_id_taken || self.snapshot_commit.conflict_is_definite() => {
+                self.discard_unpublished_files(created_payloads, created_manifests)
+                    .await;
+                None
+            }
+            // A replay can collide after a rollback reused this ID while a branch still
+            // references the first publication. Retain its files and prevent DML replanning.
+            Ok(false) => Some(crate::Error::UnexpectedError {
+                message: format!(
+                    "Snapshot {} may have been published before the conflict was reported",
+                    snapshot.id()
+                ),
+                source: None,
+            }),
+            Err(error) => Some(error),
         };
         Ok(CommitAttemptResult::Retry(Box::new(RetryState {
             latest_snapshot: latest_snapshot.clone(),
@@ -4026,7 +4028,7 @@ enum CommitAttemptResult {
 struct RetryState {
     latest_snapshot: Option<Snapshot>,
     base_data_files: Option<Vec<ManifestEntry>>,
-    /// None only when this attempt was never submitted to the publisher.
+    /// None when this attempt is known to be unpublished.
     publication_error: Option<crate::Error>,
 }
 

@@ -71,6 +71,25 @@ async fn test_retry_limits_and_non_conflict_errors() {
     }
 }
 
+#[test]
+fn row_id_replan_requires_a_top_level_existence_conflict() {
+    let conflict = || paimon::Error::RowIdExistenceConflict {
+        file_name: "staged.parquet".into(),
+        first_row_id: Some(0),
+        row_count: 10,
+        bucket: 0,
+        current_first_row_id: None,
+        current_row_count: None,
+    };
+    assert!(is_row_id_conflict(&to_datafusion_error(conflict())));
+
+    let uncertain = paimon::Error::UnexpectedError {
+        message: "Commit outcome may be unknown".into(),
+        source: Some(Box::new(conflict())),
+    };
+    assert!(!is_row_id_conflict(&to_datafusion_error(uncertain)));
+}
+
 async fn setup_sql_context() -> (TempDir, SQLContext) {
     let temp_dir = TempDir::new().unwrap();
     let warehouse = format!("file://{}", temp_dir.path().display());

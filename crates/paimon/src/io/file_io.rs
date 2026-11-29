@@ -942,6 +942,21 @@ impl FileIO {
         Ok(())
     }
 
+    /// The built-in filesystem and memory publishers do not retry their atomic operation.
+    /// A custom operator can install retries even when it reports the same storage scheme.
+    pub(crate) fn atomic_write_conflict_is_definite(&self) -> bool {
+        let FileIOBackend::Storage(storage) = &self.backend else {
+            return false;
+        };
+        match storage.as_ref() {
+            #[cfg(feature = "storage-fs")]
+            Storage::LocalFs { .. } => true,
+            #[cfg(feature = "storage-memory")]
+            Storage::Memory { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Publish a complete immutable file only if the target does not exist.
     /// Returns `false` if the target already exists, including after a replay
     /// of this write. Errors must never trigger an unconditional write.
