@@ -755,6 +755,7 @@ impl MergeFunction for PartialUpdateMergeFunction {
             source_output_col_indices,
             output_schema,
             true,
+            false,
         )
         .map(Some)
     }
@@ -774,10 +775,32 @@ impl PartialUpdateMergeFunction {
             source_output_col_indices,
             output_schema,
             false,
+            false,
         )? {
             PickedMerge::Result(result) => Ok(result),
             PickedMerge::Picked(_) => unreachable!("picked rows are only returned when requested"),
         }
+    }
+
+    /// Fails when the table does not support this retraction. Only the
+    /// support is checked, so the row starts from the retracted value and
+    /// its retraction cannot overflow a sum.
+    pub(super) fn validate_retract(
+        &self,
+        row: &MergeRow,
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<()> {
+        self.merge_rows(
+            std::slice::from_ref(row),
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            false,
+            true,
+        )
+        .map(|_| ())
     }
 
     /// With `pick`, a live row is returned as the input rows its columns come from.
@@ -788,6 +811,7 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
         pick: bool,
+        validate_only: bool,
     ) -> crate::Result<PickedMerge> {
         if rows.is_empty() {
             return Err(Error::UnexpectedError {
@@ -834,7 +858,7 @@ impl PartialUpdateMergeFunction {
                     continue;
                 }
                 if !initialized {
-                    if self.sequence_group_enabled && !self.ignore_delete {
+                    if self.sequence_group_enabled && !self.ignore_delete && !validate_only {
                         // The retraction is applied to the groups below, so
                         // seed only the required fields, with aggregates
                         // empty: seeding the retracted value would let the
@@ -1111,6 +1135,19 @@ impl PartialUpdateMergeFunction {
 
         let only_retractions =
             self.sequence_group_enabled && !saw_add && !current_delete_row && !self.ignore_delete;
+        // A later merge retracts this result again, so aggregates are written
+        // as values to retract. When one has no such value, the accumulated
+        // retractions are written as an add instead.
+        let retraction_cells = match aggregators.as_ref() {
+            Some(aggregators) if only_retractions => retraction_cells(aggregators)?,
+            _ => None,
+        };
+        let (result_kind, deleted) =
+            if only_retractions && aggregators.is_some() && retraction_cells.is_none() {
+                (RowKind::Insert, false)
+            } else {
+                (result_kind, deleted)
+            };
         let output_columns: Vec<ArrayRef> = output_schema
             .fields()
             .iter()
@@ -1124,9 +1161,13 @@ impl PartialUpdateMergeFunction {
                     .and_then(|aggregators| aggregators.get(output_col_idx))
                     .and_then(Option::as_ref)
                 {
-                    // A later merge retracts this result again.
-                    Some(aggregator) if only_retractions => aggregator.retraction_result()?,
-                    Some(aggregator) => aggregator.result()?,
+                    Some(aggregator) => match retraction_cells
+                        .as_ref()
+                        .and_then(|cells| cells[output_col_idx].clone())
+                    {
+                        Some(cell) => cell,
+                        None => aggregator.result()?,
+                    },
                     None => match selected_by_col[output_col_idx] {
                         Some((batch_idx, row_idx)) => batch_buffer[batch_idx]
                             .column_for_output(output_col_idx, source_output_col_indices)
@@ -1164,6 +1205,23 @@ impl PartialUpdateMergeFunction {
             Ok(PickedMerge::Result(MergeResult::MaterializedRow(batch)))
         }
     }
+}
+
+/// Each aggregate's value to retract, or `None` when one has none.
+fn retraction_cells(
+    aggregators: &[Option<Box<dyn FieldAggregator>>],
+) -> crate::Result<Option<Vec<Option<ArrayRef>>>> {
+    let mut cells = Vec::with_capacity(aggregators.len());
+    for aggregator in aggregators {
+        cells.push(match aggregator {
+            Some(aggregator) => match aggregator.retraction_result()? {
+                Some(cell) => Some(cell),
+                None => return Ok(None),
+            },
+            None => None,
+        });
+    }
+    Ok(Some(cells))
 }
 
 fn compare_sequence_group_rows(

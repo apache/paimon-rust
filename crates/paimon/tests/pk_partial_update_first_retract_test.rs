@@ -33,9 +33,12 @@ use paimon::table::{CompactResult, Table};
 use RowKind::{Insert, UpdateAfter, UpdateBefore};
 
 async fn table(required: bool) -> Table {
-    let schema = Schema::builder()
+    table_with(required, &[("bucket", "1")]).await
+}
+
+async fn table_with(required: bool, options: &[(&str, &str)]) -> Table {
+    let mut schema = Schema::builder()
         .primary_key(["id"])
-        .option("bucket", "1")
         .option("merge-engine", "partial-update")
         .option("fields.seq.sequence-group", "amount")
         .option("fields.amount.aggregate-function", "sum")
@@ -44,9 +47,11 @@ async fn table(required: bool) -> Table {
             "amount",
             DataType::BigInt(BigIntType::with_nullable(!required)),
         )
-        .column("seq", DataType::Int(IntType::new()))
-        .build()
-        .unwrap();
+        .column("seq", DataType::Int(IntType::new()));
+    for (key, value) in options {
+        schema = schema.option(*key, *value);
+    }
+    let schema = schema.build().unwrap();
     let path = format!("memory:/pu-first-retract-{}", uuid::Uuid::new_v4());
     let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
     setup_dirs(&file_io, &path).await;
@@ -55,13 +60,24 @@ async fn table(required: bool) -> Table {
 }
 
 async fn write(table: &Table, rows: &[(RowKind, i64, Option<i32>)], required: bool) {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&batch(rows, required))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+}
+
+fn batch(rows: &[(RowKind, i64, Option<i32>)], required: bool) -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", ArrowType::Int32, false),
         Field::new("amount", ArrowType::Int64, !required),
         Field::new("seq", ArrowType::Int32, true),
         Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
     ]));
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         schema,
         vec![
             Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
@@ -76,12 +92,7 @@ async fn write(table: &Table, rows: &[(RowKind, i64, Option<i32>)], required: bo
             )),
         ],
     )
-    .unwrap();
-    let builder = table.new_write_builder();
-    let mut writer = builder.new_write().unwrap();
-    writer.write_arrow_batch(&batch).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    builder.new_commit().commit(messages).await.unwrap();
+    .unwrap()
 }
 
 async fn compact(table: &Table) {
@@ -194,4 +205,63 @@ async fn required_sum_with_skipped_sequence_group() {
     )
     .await;
     assert_eq!(amounts(&table).await, vec![Some(22)]);
+}
+
+/// Retractions that sum to the minimum of a checked sum have no value to
+/// retract, so they are kept as an add of their sum.
+#[tokio::test]
+async fn checked_sum_retracted_to_its_minimum() {
+    let inserts = [
+        (Insert, -1, Some(1)),
+        (Insert, i64::MAX, Some(2)),
+        (Insert, 1, Some(3)),
+    ];
+    let retractions = [
+        (UpdateBefore, i64::MAX, Some(4)),
+        (UpdateBefore, 1, Some(5)),
+    ];
+    for required in [false, true] {
+        for split in [false, true] {
+            let table = table_with(
+                required,
+                &[
+                    ("bucket", "1"),
+                    ("fields.amount.sum.fail-on-overflow", "true"),
+                ],
+            )
+            .await;
+            if split {
+                write(&table, &inserts, required).await;
+                write(&table, &retractions, required).await;
+            } else {
+                write(&table, &[&inserts[..], &retractions[..]].concat(), required).await;
+            }
+            assert_eq!(amounts(&table).await, vec![Some(-1)]);
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(-1)]);
+            write(&table, &[(UpdateBefore, -1, Some(6))], required).await;
+            assert_eq!(amounts(&table).await, vec![Some(0)]);
+        }
+    }
+}
+
+/// The postpone writer checks that a retraction is supported without summing it.
+#[tokio::test]
+async fn postpone_writer_keeps_a_retraction_of_the_minimum() {
+    let table = table_with(
+        true,
+        &[
+            ("bucket", "-2"),
+            ("fields.amount.sum.fail-on-overflow", "true"),
+        ],
+    )
+    .await;
+    write(&table, &[(Insert, i64::MIN, Some(1))], true).await;
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    writer
+        .write_arrow_batch(&batch(&[(UpdateBefore, i64::MIN, Some(2))], true))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    assert_eq!(messages[0].new_files[0].delete_row_count, Some(1));
 }
