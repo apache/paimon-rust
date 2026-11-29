@@ -647,21 +647,21 @@ impl<'a> PaimonTableRead<'a> {
                 })
             })
             .transpose()?;
-        let output_budget_active = self.limit.is_none()
-            && blob_output_budget.as_ref().is_some_and(|budget| {
-                super::read_execution::blob_budget_applies_to_splits(&splits, budget)
-            });
-        // Independent file groups have separate schedulers. Keep all BLOB
-        // reservations in one scheduler when the output budget applies.
-        let file_groups = if options.data_evolution_enabled()
-            && !self.update_read
-            && !budget.has_resources()
-            && !output_budget_active
-        {
-            super::read_execution::independent_file_groups(&splits, parallelism)
-        } else {
-            None
-        };
+        let blob_output_budget = blob_output_budget.filter(|budget| {
+            self.limit.is_none()
+                && super::read_execution::blob_budget_applies_to_splits(&splits, budget)
+        });
+        let output_budget_active = blob_output_budget.is_some();
+        let file_groups =
+            if options.data_evolution_enabled() && !self.update_read && !budget.has_resources() {
+                super::read_execution::independent_file_groups(
+                    &splits,
+                    parallelism,
+                    blob_output_budget.as_ref(),
+                )
+            } else {
+                None
+            };
         let work_count = file_groups
             .as_ref()
             .map(|groups| groups.iter().map(Vec::len).sum())
@@ -679,9 +679,13 @@ impl<'a> PaimonTableRead<'a> {
             .min((MAX_TOTAL_BLOB_READS / workers).max(1));
         let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
         Ok(match file_groups {
-            Some(groups) => {
-                super::read_execution::execute_file_groups(groups, ordered, self.limit, factory)
-            }
+            Some(groups) => super::read_execution::execute_file_groups(
+                groups,
+                ordered,
+                self.limit,
+                factory,
+                blob_output_budget,
+            ),
             None => super::read_execution::execute(
                 splits.into_owned(),
                 parallelism,

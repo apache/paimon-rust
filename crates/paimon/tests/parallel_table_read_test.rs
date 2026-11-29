@@ -20,7 +20,7 @@ mod common;
 use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray, RecordBatch, StringArray};
 use bytes::Bytes;
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
 use paimon::io::FileBlockCache;
 use paimon::resource::ResourceContext;
@@ -1121,30 +1121,7 @@ async fn write_partitioned_blobs(
     batch_size: usize,
     output_budget: Option<&str>,
 ) -> (paimon::io::FileIO, Table) {
-    let mut schema = Schema::builder()
-        .column("p", DataType::Int(IntType::new()))
-        .column("id", DataType::Int(IntType::new()))
-        .column("payload", DataType::Blob(BlobType::new()))
-        .partition_keys(["p"])
-        .option("read.batch-size", batch_size.to_string());
-    if mode == "pk" {
-        schema = schema.primary_key(["p", "id"]).option("bucket", "1");
-    } else {
-        schema = schema
-            .option("data-evolution.enabled", "true")
-            .option("row-tracking.enabled", "true")
-            .option("data-evolution.write-cols-optimization.enabled", "true");
-    }
-    if let Some(output_budget) = output_budget {
-        schema = schema.option("read.blob.output.max-buffered-bytes", output_budget);
-    }
-    let schema = schema.build().unwrap();
-    let (io, table) = memory_table(
-        &format!("memory:/parallel_blobs_{mode}"),
-        TableSchema::new(0, &schema),
-    );
-    setup_dirs(&io, table.location()).await;
-    persist_table_schema(&io, table.location(), table.schema()).await;
+    let (io, table) = partitioned_blob_table(mode, batch_size, output_budget).await;
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     for partition in 0..partitions {
@@ -1171,6 +1148,241 @@ async fn write_partitioned_blobs(
         .await
         .unwrap();
     (io, table)
+}
+
+async fn partitioned_blob_table(
+    mode: &str,
+    batch_size: usize,
+    output_budget: Option<&str>,
+) -> (paimon::io::FileIO, Table) {
+    let mut schema = Schema::builder()
+        .column("p", DataType::Int(IntType::new()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .partition_keys(["p"])
+        .option("read.batch-size", batch_size.to_string());
+    if mode == "pk" {
+        schema = schema.primary_key(["p", "id"]).option("bucket", "1");
+    } else {
+        schema = schema
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.write-cols-optimization.enabled", "true");
+    }
+    if let Some(output_budget) = output_budget {
+        schema = schema.option("read.blob.output.max-buffered-bytes", output_budget);
+    }
+    let schema = schema.build().unwrap();
+    let (io, table) = memory_table(
+        &format!("memory:/parallel_blobs_{mode}"),
+        TableSchema::new(0, &schema),
+    );
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    (io, table)
+}
+
+async fn write_blob_partition(table: &Table, partition: i32, id: i32, payload: Option<&[u8]>) {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    let mut columns = vec![
+        ("p", Arc::new(Int32Array::from(vec![partition])) as ArrayRef),
+        ("id", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
+    ];
+    if let Some(payload) = payload {
+        columns.push(("payload", Arc::new(LargeBinaryArray::from(vec![payload]))));
+    } else {
+        writer
+            .with_write_type(vec!["p".into(), "id".into()])
+            .unwrap();
+    }
+    writer
+        .write_arrow_batch(&RecordBatch::try_from_iter(columns).unwrap())
+        .await
+        .unwrap();
+    builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn blob_budget_reserves_only_the_active_split_in_each_group() {
+    use std::time::Duration;
+
+    let (io, table) = partitioned_blob_table("de", 2048, Some("4mb")).await;
+    let small = vec![1; 512 * 1024];
+    let large = vec![2; 2560 * 1024];
+    for (p, payload) in [large.as_slice(), &small, &small, &large]
+        .into_iter()
+        .enumerate()
+    {
+        write_blob_partition(&table, p as i32, 0, Some(payload)).await;
+    }
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    assert_eq!(splits.len(), 4);
+    splits.sort_by_key(|split| split.partition().get_int(0).unwrap());
+    let parquet_name = |index: usize| {
+        splits[index]
+            .data_files()
+            .iter()
+            .find(|file| file.file_name.ends_with(".parquet"))
+            .unwrap()
+            .file_name
+            .clone()
+    };
+    let gate = Arc::new(BlockFirstIndependentFile {
+        first: parquet_name(0),
+        later: parquet_name(3),
+        first_started: AtomicBool::new(false),
+        later_started: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+        release: Notify::new(),
+    });
+    let gated = Table::new(
+        io.with_file_block_cache(gate.clone(), 64 * 1024, "data")
+            .unwrap(),
+        table.identifier().clone(),
+        table.location().into(),
+        table.schema().clone(),
+        None,
+    );
+    let mut output = gated
+        .new_read_builder()
+        .new_read()
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_ordered(false)
+        .to_arrow(&splits)
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("the smaller split could not use the remaining budget")
+        .unwrap()
+        .unwrap();
+    assert_eq!(blob_rows(&first), vec![(2, 0, Some(small.len()))]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), output.next())
+            .await
+            .is_err()
+    );
+    assert!(gate.first_started.load(Ordering::SeqCst));
+    assert!(!gate.later_started.load(Ordering::SeqCst));
+    gate.released.store(true, Ordering::SeqCst);
+    gate.release.notify_waiters();
+    let rest = tokio::time::timeout(Duration::from_secs(5), output.try_collect::<Vec<_>>())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rows = rest.iter().flat_map(blob_rows).collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            (0, 0, Some(large.len())),
+            (1, 0, Some(small.len())),
+            (3, 0, Some(large.len()))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn blob_budget_preserves_parallel_files_in_splits_without_blobs() {
+    let (io, table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+    write_blob_partition(&table, 0, 0, None).await;
+    write_blob_partition(&table, 0, 1, None).await;
+    write_blob_partition(&table, 1, 2, Some(b"blob")).await;
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    assert_eq!(splits.len(), 2);
+    splits.sort_by_key(|split| split.partition().get_int(0).unwrap());
+    let files = splits[0].data_files();
+    assert_eq!(files.len(), 2);
+    assert!(files
+        .iter()
+        .all(|file| file.file_name.ends_with(".parquet")));
+    assert!(splits[1]
+        .data_files()
+        .iter()
+        .any(|file| file.file_name.ends_with(".blob")));
+
+    for ordered in [false, true] {
+        let gate = Arc::new(DelayedFirstFile::new(
+            &files[0].file_name,
+            &files[1].file_name,
+        ));
+        let gated = Table::new(
+            io.clone()
+                .with_file_block_cache(gate.clone(), 64 * 1024, "data")
+                .unwrap(),
+            table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            None,
+        );
+        let output = gated
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .with_parallelism(3)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(&splits)
+            .unwrap();
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the BLOB split prevented the independent Parquet files from reading in parallel")
+        .unwrap();
+        assert!(gate.first_waited.load(Ordering::SeqCst));
+        assert!(gate.later_data_started.load(Ordering::SeqCst));
+        let actual = batches.iter().flat_map(blob_rows).collect::<Vec<_>>();
+        let expected = [(0, 0, None), (0, 1, None), (1, 2, Some(4))];
+        if ordered {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(actual
+                .iter()
+                .copied()
+                .filter(|row| row.0 == 0)
+                .eq(expected[..2].iter().copied()));
+            assert!(actual
+                .iter()
+                .copied()
+                .filter(|row| row.0 == 1)
+                .eq([expected[2]]));
+        }
+    }
+}
+
+fn blob_rows(batch: &RecordBatch) -> Vec<(i32, i32, Option<usize>)> {
+    let [partitions, ids] = ["p", "id"].map(|name| {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+    });
+    let payloads = batch
+        .column_by_name("payload")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<LargeBinaryArray>()
+        .unwrap();
+    partitions
+        .values()
+        .iter()
+        .copied()
+        .zip(ids.values().iter().copied())
+        .zip(payloads.iter())
+        .map(|((p, id), payload)| (p, id, payload.map(<[u8]>::len)))
+        .collect()
 }
 
 #[tokio::test]
@@ -1384,8 +1596,6 @@ async fn check_de_blob_projection_budget(historical_name: bool) {
         let (send_first, first_batch) = tokio::sync::oneshot::channel();
         let (resume, wait) = tokio::sync::oneshot::channel();
         let result = tokio::spawn(async move {
-            use futures::StreamExt;
-
             let first = output.next().await.unwrap().unwrap();
             send_first.send(first).unwrap();
             wait.await.unwrap();
@@ -1452,7 +1662,6 @@ async fn ordered_blob_read_starts_before_later_split_loads_its_schema() {
 }
 
 async fn check_blob_read_with_delayed_schema(old_partitions: i32, ordered: bool) {
-    use futures::StreamExt;
     use std::time::Duration;
 
     let old_blob = vec![1; 1536 * 1024];
@@ -1618,8 +1827,6 @@ async fn ordered_single_blob_split_runs_without_tokio() {
 
 #[tokio::test]
 async fn unordered_de_keeps_reservation_between_source_batch_slices() {
-    use futures::StreamExt;
-
     let large = vec![42; 1536 * 1024];
     let mut payloads = vec![b"x".as_slice(); 1024];
     payloads.push(&large);
