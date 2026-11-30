@@ -2109,12 +2109,12 @@ impl OutputFile {
         }
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let writer: Box<dyn FileWrite> = if local {
-            // Once open, batch small headers and trailers on ordinary writes.
-            // Larger payload slices bypass the buffer.
+            // Once open, batch small payloads with their record framing.
+            // Larger payload slices can bypass the buffer.
             let capacity = if require_flush {
                 FILE_WRITE_CHUNK_SIZE
             } else {
-                8 * 1024
+                256 * 1024
             };
             let mut writer = LocalFileWriter::new(&op, &relative_path, capacity)?;
             if require_flush {
