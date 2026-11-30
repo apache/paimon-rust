@@ -190,7 +190,15 @@ impl PyVideoFormatWriter {
 #[pymethods]
 impl PyVideoFormatWriter {
     #[new]
-    #[pyo3(signature = (output_stream, *, uri_reader_factory=None, copy_buffer_size=4096))]
+    #[pyo3(
+        signature = (
+            output_stream,
+            *,
+            uri_reader_factory=None,
+            copy_buffer_size=PackedVideoWriter::DEFAULT_COPY_BUFFER_SIZE
+        ),
+        text_signature = "(output_stream, *, uri_reader_factory=None, copy_buffer_size=262144)"
+    )]
     fn new(
         py: Python<'_>,
         output_stream: Py<PyAny>,

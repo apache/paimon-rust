@@ -18,6 +18,7 @@
 use super::*;
 use crate::io::FileIOBuilder;
 use arrow_array::ArrayRef;
+use futures::future::BoxFuture;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -47,9 +48,11 @@ impl FileWrite for RecordingOutput {
         Ok(())
     }
 
-    async fn write_slice(&mut self, bytes: &[u8]) -> Result<()> {
-        self.record(bytes);
-        Ok(())
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(bytes);
+            Ok(())
+        })
     }
 
     async fn flush(&mut self) -> Result<()> {
@@ -313,6 +316,47 @@ async fn inline_payload_chunks_borrow_the_sliced_arrow_buffer() {
         &output.bytes[19..],
         &crc32fast::hash(&output.bytes[..19]).to_le_bytes()
     );
+}
+
+#[cfg(feature = "storage-fs")]
+#[tokio::test]
+async fn local_blob_writers_flush_without_a_consumer() {
+    let directory = tempfile::tempdir().unwrap();
+    let io = FileIOBuilder::new("file").build().unwrap();
+    let payload = b"inline payload";
+    let batch = RecordBatch::try_from_iter([(
+        "payload",
+        Arc::new(LargeBinaryArray::from_iter_values([payload])) as ArrayRef,
+    )])
+    .unwrap();
+    for managed in [false, true] {
+        let path = directory.path().join(if managed {
+            "managed.blob"
+        } else {
+            "append.blob"
+        });
+        let output = io.new_output(path.to_str().unwrap()).unwrap();
+        let mut writer: Box<dyn FormatFileWriter> = if managed {
+            Box::new(
+                BlobFormatWriter::new(&output, Some(io.clone()), None)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            BlobWriterFactory::new(Some(io.clone()), None, None)
+                .unwrap()
+                .create_writer(&output, "none")
+                .await
+                .unwrap()
+        };
+
+        writer.write(&batch).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[4..4 + payload.len()], payload);
+        writer.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

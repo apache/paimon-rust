@@ -30,6 +30,7 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use opendal::raw::{new_std_io_error, normalize_path, normalize_root};
@@ -1515,8 +1516,8 @@ pub trait FileWrite: Send + Unpin + 'static {
 
     /// Write a borrowed slice. Outputs that buffer beyond this call can take
     /// ownership of a copy of the slice through the default implementation.
-    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        self.write(Bytes::copy_from_slice(bytes)).await
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        self.write(Bytes::copy_from_slice(bytes))
     }
 
     /// Drain stream-level buffering without closing or publishing the file.
@@ -1553,7 +1554,11 @@ struct CacheInvalidatingWriter {
 struct LocalFileWriter(tokio::io::BufWriter<tokio::fs::File>);
 
 impl LocalFileWriter {
-    async fn new(op: &Operator, relative_path: &str) -> crate::Result<Self> {
+    async fn new(
+        op: &Operator,
+        relative_path: &str,
+        buffer_capacity: usize,
+    ) -> crate::Result<Self> {
         let relative_path = normalize_path(relative_path);
         let relative = std::path::Path::new(relative_path.trim_end_matches('/'));
         if relative
@@ -1580,7 +1585,7 @@ impl LocalFileWriter {
             .await
             .map_err(new_std_io_error)?;
         Ok(Self(tokio::io::BufWriter::with_capacity(
-            8 * 1024 * 1024,
+            buffer_capacity,
             file,
         )))
     }
@@ -1593,9 +1598,11 @@ impl FileWrite for LocalFileWriter {
         Ok(())
     }
 
-    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        self.0.write_all(bytes).await.map_err(new_std_io_error)?;
-        Ok(())
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        Box::pin(async move {
+            self.0.write_all(bytes).await.map_err(new_std_io_error)?;
+            Ok(())
+        })
     }
 
     async fn flush(&mut self) -> crate::Result<()> {
@@ -1661,8 +1668,8 @@ impl FileWrite for CacheInvalidatingWriter {
         self.delegate.write(bs).await
     }
 
-    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        self.delegate.write_slice(bytes).await
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        self.delegate.write_slice(bytes)
     }
 
     async fn flush(&mut self) -> crate::Result<()> {
@@ -1982,21 +1989,33 @@ impl OutputFile {
         Ok(self.with_cache_invalidation(writer, cache_path))
     }
 
-    /// A stream-level flush is needed by BlobConsumer. Keep the ordinary
-    /// bulk output path unchanged; do not install OpenDAL's fixed-size chunk
-    /// queue here because it cannot drain a partial chunk before close.
-    pub(crate) async fn flushable_writer(&self) -> crate::Result<Box<dyn FileWrite>> {
+    /// Built-in local files can consume borrowed BLOB slices directly. A BLOB
+    /// consumer needs a stream that can drain a partial chunk before close.
+    pub(crate) async fn blob_writer(
+        &self,
+        require_flush: bool,
+    ) -> crate::Result<Box<dyn FileWrite>> {
+        let local = matches!(self.source, FileSource::Static { local_fs: true, .. });
+        if !local && !require_flush {
+            return self.writer().await;
+        }
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let writer: Box<dyn FileWrite> =
-            if matches!(self.source, FileSource::Static { local_fs: true, .. }) {
-                Box::new(LocalFileWriter::new(&op, &relative_path).await?)
+        let writer: Box<dyn FileWrite> = if local {
+            // Batch the small record headers and trailers on ordinary writes.
+            // Larger payload slices bypass this buffer.
+            let capacity = if require_flush {
+                8 * 1024 * 1024
             } else {
-                Box::new(FlushableFileWriter {
-                    delegate: op.writer(&relative_path).await?,
-                    pending: Vec::new(),
-                    pending_bytes: 0,
-                })
+                8 * 1024
             };
+            Box::new(LocalFileWriter::new(&op, &relative_path, capacity).await?)
+        } else {
+            Box::new(FlushableFileWriter {
+                delegate: op.writer(&relative_path).await?,
+                pending: Vec::new(),
+                pending_bytes: 0,
+            })
+        };
         Ok(self.with_cache_invalidation(writer, cache_path))
     }
 
@@ -2993,7 +3012,7 @@ mod input_output_test {
             let mut writer = io
                 .new_output(&path)
                 .unwrap()
-                .flushable_writer()
+                .blob_writer(true)
                 .await
                 .unwrap();
             writer.write(Bytes::new()).await.unwrap();

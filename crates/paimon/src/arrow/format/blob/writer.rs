@@ -114,11 +114,7 @@ impl FormatWriterFactory for BlobWriterFactory {
         output: &OutputFile,
         _compression: &str,
     ) -> Result<Box<dyn FormatFileWriter>> {
-        let stream = if self.consumer.is_some() {
-            output.flushable_writer().await?
-        } else {
-            output.writer().await?
-        };
+        let stream = output.blob_writer(self.consumer.is_some()).await?;
         Ok(Box::new(
             BlobFormatWriter::from_stream(
                 stream,
@@ -162,7 +158,7 @@ impl BlobFormatWriter {
         file_io: Option<FileIO>,
         field: Option<&DataField>,
     ) -> Result<Self> {
-        Self::from_stream(output.writer().await?, output, file_io, field)
+        Self::from_stream(output.blob_writer(false).await?, output, file_io, field)
     }
 
     fn from_stream(
