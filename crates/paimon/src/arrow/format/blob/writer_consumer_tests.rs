@@ -24,18 +24,31 @@ use std::sync::Mutex;
 struct OutputState {
     bytes: Vec<u8>,
     writes: Vec<usize>,
+    write_addresses: Vec<usize>,
     flushes: Vec<usize>,
     fail_flush: bool,
 }
 
 struct RecordingOutput(Arc<Mutex<OutputState>>);
 
+impl RecordingOutput {
+    fn record(&self, bytes: &[u8]) {
+        let mut output = self.0.lock().unwrap();
+        output.writes.push(bytes.len());
+        output.write_addresses.push(bytes.as_ptr() as usize);
+        output.bytes.extend_from_slice(bytes);
+    }
+}
+
 #[async_trait]
 impl FileWrite for RecordingOutput {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
-        let mut output = self.0.lock().unwrap();
-        output.writes.push(bytes.len());
-        output.bytes.extend_from_slice(&bytes);
+        self.record(&bytes);
+        Ok(())
+    }
+
+    async fn write_slice(&mut self, bytes: &[u8]) -> Result<()> {
+        self.record(bytes);
         Ok(())
     }
 
@@ -265,6 +278,41 @@ async fn callback_and_flush_errors_stop_writing() {
         assert_eq!(*calls.lock().unwrap(), 1);
         assert_eq!(writer.lengths, [17]);
     }
+}
+
+#[tokio::test]
+async fn inline_payload_chunks_borrow_the_sliced_arrow_buffer() {
+    let output = Arc::new(Mutex::new(OutputState::default()));
+    let mut writer = writer(BlobFieldKind::Scalar, &output).with_copy_buffer_size(3);
+    let payload = b"payload";
+    let batch = RecordBatch::try_from_iter([(
+        "payload",
+        Arc::new(LargeBinaryArray::from(vec![
+            Some(b"prefix".as_slice()),
+            Some(payload.as_slice()),
+            Some(b"suffix".as_slice()),
+        ])) as ArrayRef,
+    )])
+    .unwrap()
+    .slice(1, 1);
+    let address = blob_values(batch.column(0).as_ref())
+        .unwrap()
+        .value(0)
+        .as_ptr() as usize;
+
+    writer.write(&batch).await.unwrap();
+
+    let output = output.lock().unwrap();
+    assert_eq!(output.writes, [4, 3, 3, 1, 8, 4]);
+    assert_eq!(
+        output.write_addresses[1..4],
+        [address, address + 3, address + 6]
+    );
+    assert_eq!(&output.bytes[4..11], payload);
+    assert_eq!(
+        &output.bytes[19..],
+        &crc32fast::hash(&output.bytes[..19]).to_le_bytes()
+    );
 }
 
 #[tokio::test]

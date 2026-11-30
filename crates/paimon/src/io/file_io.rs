@@ -1513,6 +1513,12 @@ impl FileRead for InputFileReader {
 pub trait FileWrite: Send + Unpin + 'static {
     async fn write(&mut self, bs: Bytes) -> crate::Result<()>;
 
+    /// Write a borrowed slice. Outputs that buffer beyond this call can take
+    /// ownership of a copy of the slice through the default implementation.
+    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        self.write(Bytes::copy_from_slice(bytes)).await
+    }
+
     /// Drain stream-level buffering without closing or publishing the file.
     /// Writers whose `write` already drains their stream need no extra work.
     async fn flush(&mut self) -> crate::Result<()> {
@@ -1587,6 +1593,11 @@ impl FileWrite for LocalFileWriter {
         Ok(())
     }
 
+    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        self.0.write_all(bytes).await.map_err(new_std_io_error)?;
+        Ok(())
+    }
+
     async fn flush(&mut self) -> crate::Result<()> {
         self.0.flush().await.map_err(new_std_io_error)?;
         Ok(())
@@ -1648,6 +1659,10 @@ impl FileWrite for FlushableFileWriter {
 impl FileWrite for CacheInvalidatingWriter {
     async fn write(&mut self, bs: Bytes) -> crate::Result<()> {
         self.delegate.write(bs).await
+    }
+
+    async fn write_slice(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        self.delegate.write_slice(bytes).await
     }
 
     async fn flush(&mut self) -> crate::Result<()> {

@@ -245,11 +245,14 @@ impl BlobFormatWriter {
         ))
     }
 
+    fn checked_write_end(&self, len: usize) -> Result<u64> {
+        self.bytes_written
+            .checked_add(len as u64)
+            .ok_or_else(|| invalid("BLOB file size overflows u64"))
+    }
+
     async fn write_bytes(&mut self, bytes: Bytes, hasher: &mut Hasher) -> Result<()> {
-        let end = self
-            .bytes_written
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| invalid("BLOB file size overflows u64"))?;
+        let end = self.checked_write_end(bytes.len())?;
         hasher.update(&bytes);
         self.writer.write(bytes).await?;
         self.bytes_written = end;
@@ -296,8 +299,10 @@ impl BlobFormatWriter {
     async fn write_payload(&mut self, value: &[u8], hasher: &mut Hasher) -> Result<i64> {
         if !BlobDescriptor::is_blob_descriptor(value) {
             for chunk in value.chunks(self.copy_buffer_size) {
-                self.write_bytes(Bytes::copy_from_slice(chunk), hasher)
-                    .await?;
+                let end = self.checked_write_end(chunk.len())?;
+                hasher.update(chunk);
+                self.writer.write_slice(chunk).await?;
+                self.bytes_written = end;
             }
             return i64::try_from(value.len()).map_err(|_| invalid("BLOB payload exceeds i64"));
         }
