@@ -1559,19 +1559,30 @@ impl LocalFileWriter {
         relative_path: &str,
         buffer_capacity: usize,
     ) -> crate::Result<Self> {
+        use std::path::{Component, Path};
+
         let relative_path = normalize_path(relative_path);
-        let relative = std::path::Path::new(relative_path.trim_end_matches('/'));
-        if relative
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        if relative_path.ends_with('/') {
             return Err(opendal::Error::new(
-                opendal::ErrorKind::NotFound,
-                "path escapes the configured root via `..`",
+                opendal::ErrorKind::IsADirectory,
+                "write path is a directory",
             )
             .into());
         }
-        let path = std::path::Path::new(&op.info().root()).join(relative);
+        let relative = Path::new(&relative_path);
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::NotFound,
+                "path escapes the configured root",
+            )
+            .into());
+        }
+        let path = Path::new(&op.info().root()).join(relative);
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -2990,6 +3001,20 @@ mod input_output_test {
 
     fn setup_fs_file_io() -> FileIO {
         FileIOBuilder::new("file").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_local_blob_writer_rejects_directory_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.blob");
+        let io = setup_fs_file_io();
+        let output = io
+            .new_output(&format!("{}/", path.to_string_lossy()))
+            .unwrap();
+
+        assert!(output.writer().await.is_err());
+        assert!(output.blob_writer(false).await.is_err());
+        assert!(!path.exists());
     }
 
     #[tokio::test]
