@@ -47,8 +47,8 @@ struct BlobUpdateRows {
     next_position: Arc<AtomicUsize>,
 }
 
-// Remote FileRead ranges open new requests. Keep read-ahead independent of
-// the Java-sized copy buffer so a 4 KiB buffer does not mean 4 KiB GETs.
+// Remote FileRead ranges open new requests. Use a separate read-ahead size
+// to amortize request overhead when the configured copy buffer is small.
 const SOURCE_READ_SIZE: u64 = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -187,7 +187,7 @@ impl BlobFormatWriter {
             consumer: None,
             uri_reader_factory: None,
             reference_streams: ReusingBlobRefStreamProvider::default(),
-            copy_buffer_size: 4 * 1024,
+            copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
             bytes_written: 0,
             lengths: Vec::new(),
             update_rows: None,

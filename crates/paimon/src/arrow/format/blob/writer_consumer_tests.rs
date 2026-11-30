@@ -66,7 +66,7 @@ fn writer(kind: BlobFieldKind, output: &Arc<Mutex<OutputState>>) -> BlobFormatWr
         consumer: None,
         uri_reader_factory: None,
         reference_streams: ReusingBlobRefStreamProvider::default(),
-        copy_buffer_size: 4 * 1024,
+        copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
         bytes_written: 0,
         lengths: Vec::new(),
     }
@@ -299,7 +299,7 @@ fn copy_buffer_size_matches_java_default_and_positive_int_bounds() {
     let defaults = HashMap::new();
     assert_eq!(
         CoreOptions::new(&defaults).blob_copy_buffer_size().unwrap(),
-        4096
+        256 * 1024
     );
     for (text, bytes) in [
         ("1 B", 1),

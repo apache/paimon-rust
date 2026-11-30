@@ -178,7 +178,7 @@ impl ManagedBlobWriter {
             bucket_dir,
             file_prefix: file_prefix.to_string(),
             target_file_size,
-            copy_buffer_size: 4 * 1024,
+            copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
             uri_reader_factory: None,
             fields: fields
                 .into_iter()
