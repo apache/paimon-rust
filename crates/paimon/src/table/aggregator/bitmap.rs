@@ -29,7 +29,15 @@ use crate::Error;
 #[derive(Debug)]
 pub(crate) struct Roaring32Agg {
     field_name: String,
-    value: Option<Vec<u8>>,
+    value: Option<Accumulator>,
+}
+
+/// The first input is kept as bytes, and returned unchanged when it is the
+/// only one. Later inputs are unioned into a bitmap that is serialized once.
+#[derive(Debug)]
+enum Accumulator {
+    Bytes(Vec<u8>),
+    Bitmap(RoaringBitmap),
 }
 
 impl Roaring32Agg {
@@ -69,30 +77,27 @@ impl FieldAggregator for Roaring32Agg {
                 source: None,
             })?
             .value(row_idx);
-        let Some(accumulator) = self.value.as_ref() else {
+        let Some(accumulator) = self.value.as_mut() else {
             // Java returns the first non-null value unchanged.
-            self.value = Some(bytes.to_vec());
+            self.value = Some(Accumulator::Bytes(bytes.to_vec()));
             return Ok(());
         };
-        let mut current = RoaringBitmap::deserialize_from(accumulator.as_slice()).map_err(|e| {
-            Error::DataInvalid {
-                message: format!("Invalid rbm32 accumulator for '{}': {e}", self.field_name),
-                source: Some(Box::new(e)),
-            }
-        })?;
+        if let Accumulator::Bytes(first) = accumulator {
+            let bitmap = RoaringBitmap::deserialize_from(first.as_slice()).map_err(|e| {
+                Error::DataInvalid {
+                    message: format!("Invalid rbm32 accumulator for '{}': {e}", self.field_name),
+                    source: Some(Box::new(e)),
+                }
+            })?;
+            *accumulator = Accumulator::Bitmap(bitmap);
+        }
         let incoming = RoaringBitmap::deserialize_from(bytes).map_err(|e| Error::DataInvalid {
             message: format!("Invalid rbm32 input for '{}': {e}", self.field_name),
             source: Some(Box::new(e)),
         })?;
-        current |= incoming;
-        let mut result = Vec::new();
-        current
-            .serialize_into(&mut result)
-            .map_err(|e| Error::UnexpectedError {
-                message: format!("Failed to serialize rbm32 for '{}': {e}", self.field_name),
-                source: Some(Box::new(e)),
-            })?;
-        self.value = Some(result);
+        if let Accumulator::Bitmap(current) = accumulator {
+            *current |= incoming;
+        }
         Ok(())
     }
 
@@ -101,7 +106,24 @@ impl FieldAggregator for Roaring32Agg {
     }
 
     fn result(&self) -> crate::Result<ArrayRef> {
-        Ok(Arc::new(BinaryArray::from(vec![self.value.as_deref()])))
+        let bytes = match &self.value {
+            None => None,
+            Some(Accumulator::Bytes(bytes)) => Some(bytes.clone()),
+            Some(Accumulator::Bitmap(bitmap)) => {
+                let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+                bitmap
+                    .serialize_into(&mut bytes)
+                    .map_err(|e| Error::UnexpectedError {
+                        message: format!(
+                            "Failed to serialize rbm32 for '{}': {e}",
+                            self.field_name
+                        ),
+                        source: Some(Box::new(e)),
+                    })?;
+                Some(bytes)
+            }
+        };
+        Ok(Arc::new(BinaryArray::from(vec![bytes.as_deref()])))
     }
 }
 
@@ -135,5 +157,45 @@ mod tests {
         let result = result.as_any().downcast_ref::<BinaryArray>().unwrap();
         let bitmap = RoaringBitmap::deserialize_from(result.value(0)).unwrap();
         assert_eq!(bitmap.iter().collect::<Vec<_>>(), vec![1, 3, 4, 65537]);
+    }
+
+    fn single(agg: &Roaring32Agg) -> Option<Vec<u8>> {
+        let result = agg.result().unwrap();
+        let result = result.as_any().downcast_ref::<BinaryArray>().unwrap();
+        (!result.is_null(0)).then(|| result.value(0).to_vec())
+    }
+
+    #[test]
+    fn keeps_a_lone_input_and_resets_the_union() {
+        let java = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, JAVA_BITMAP)
+            .unwrap();
+        let mut other = Vec::new();
+        RoaringBitmap::from_iter([2u32, 70000])
+            .serialize_into(&mut other)
+            .unwrap();
+        let input = BinaryArray::from(vec![Some(java.as_slice()), Some(other.as_slice())]);
+        let mut agg = Roaring32Agg::new(
+            "bitmap",
+            &DataType::VarBinary(VarBinaryType::new(32).unwrap()),
+        )
+        .unwrap();
+        agg.agg(&input, 0).unwrap();
+        assert_eq!(single(&agg), Some(java.clone()));
+
+        agg.agg(&input, 1).unwrap();
+        let union = single(&agg).unwrap();
+        assert_eq!(single(&agg), Some(union.clone()));
+        let values = |bytes: &[u8]| {
+            RoaringBitmap::deserialize_from(bytes)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&union), vec![1, 2, 3, 65537, 70000]);
+
+        agg.reset();
+        assert_eq!(single(&agg), None);
+        agg.agg(&input, 1).unwrap();
+        assert_eq!(single(&agg), Some(other));
     }
 }
