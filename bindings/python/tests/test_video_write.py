@@ -16,6 +16,7 @@
 # under the License.
 
 import gc
+import inspect
 import io
 import struct
 import threading
@@ -140,6 +141,40 @@ def test_custom_sources_are_bounded_deduplicated_and_closed_once():
     assert output.result.startswith(b'234')
     assert writer.num_bytes() == len(output.result)
     assert factory.opens == factory.closes == 1
+
+
+@pytest.mark.parametrize('options, chunk_size', [
+    ({}, 256 * 1024),
+    ({'copy_buffer_size': 64 * 1024}, 64 * 1024),
+])
+def test_low_level_writer_copy_buffer_default_and_override(options, chunk_size):
+    signature = inspect.signature(VideoFormatWriter)
+    assert signature.parameters['copy_buffer_size'].default == 256 * 1024
+    data = b'x' * (256 * 1024)
+    payload = fixture('video-v1-moov.hex')[:24] + struct.pack('>I4s', len(data) + 8, b'mdat') + data
+    requests = []
+
+    class Stream(io.BytesIO):
+        def read(self, length=-1):
+            requests.append(length)
+            return super().read(length)
+
+    class Factory:
+        def create(self, uri):
+            assert uri == 'custom://source'
+            return self
+
+        def new_input_stream(self, uri):
+            return Stream(payload)
+
+    output = Output()
+    writer = VideoFormatWriter(output, uri_reader_factory=Factory(), **options)
+    writer.write_frames([VideoFrameDescriptor('custom://source', 0, len(payload), 7).serialize()])
+    writer.close()
+
+    full_chunks, tail = divmod(len(payload), chunk_size)
+    assert requests == [chunk_size] * full_chunks + [tail]
+    assert output.result.startswith(payload)
 
 
 def test_source_failure_preserves_python_exception_and_closes_output():

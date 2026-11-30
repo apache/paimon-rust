@@ -26,11 +26,11 @@ use arrow_array::{
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::spec::{
-    ArrayType, BlobDescriptor, BlobType, DataType, IntType, MapType, Schema, TableSchema,
-    VarCharType,
+    ArrayType, BlobDescriptor, BlobType, CoreOptions, DataType, IntType, MapType, Schema,
+    TableSchema, VarCharType,
 };
 use paimon::table::Table;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -794,7 +794,10 @@ struct BlobSourceStream {
 #[async_trait::async_trait]
 impl paimon::io::UriInputStream for BlobSourceStream {
     async fn read(&mut self, length: usize) -> paimon::Result<bytes::Bytes> {
-        assert!(length <= 4096);
+        let copy_buffer_size = CoreOptions::new(&HashMap::new())
+            .blob_copy_buffer_size()
+            .unwrap();
+        assert!((1..=copy_buffer_size).contains(&length));
         let bytes = bytes::Bytes::from_static(b"streamed value");
         let end = (self.position + length).min(bytes.len());
         let result = bytes.slice(self.position..end);

@@ -47,8 +47,8 @@ struct BlobUpdateRows {
     next_position: Arc<AtomicUsize>,
 }
 
-// Remote FileRead ranges open new requests. Keep read-ahead independent of
-// the Java-sized copy buffer so a 4 KiB buffer does not mean 4 KiB GETs.
+// Remote FileRead ranges open new requests. Use a separate read-ahead size
+// to amortize request overhead when the configured copy buffer is small.
 const SOURCE_READ_SIZE: u64 = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -114,11 +114,7 @@ impl FormatWriterFactory for BlobWriterFactory {
         output: &OutputFile,
         _compression: &str,
     ) -> Result<Box<dyn FormatFileWriter>> {
-        let stream = if self.consumer.is_some() {
-            output.flushable_writer().await?
-        } else {
-            output.writer().await?
-        };
+        let stream = output.blob_writer(self.consumer.is_some()).await?;
         Ok(Box::new(
             BlobFormatWriter::from_stream(
                 stream,
@@ -162,7 +158,7 @@ impl BlobFormatWriter {
         file_io: Option<FileIO>,
         field: Option<&DataField>,
     ) -> Result<Self> {
-        Self::from_stream(output.writer().await?, output, file_io, field)
+        Self::from_stream(output.blob_writer(false).await?, output, file_io, field)
     }
 
     fn from_stream(
@@ -187,7 +183,7 @@ impl BlobFormatWriter {
             consumer: None,
             uri_reader_factory: None,
             reference_streams: ReusingBlobRefStreamProvider::default(),
-            copy_buffer_size: 4 * 1024,
+            copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
             bytes_written: 0,
             lengths: Vec::new(),
             update_rows: None,
@@ -245,11 +241,14 @@ impl BlobFormatWriter {
         ))
     }
 
+    fn checked_write_end(&self, len: usize) -> Result<u64> {
+        self.bytes_written
+            .checked_add(len as u64)
+            .ok_or_else(|| invalid("BLOB file size overflows u64"))
+    }
+
     async fn write_bytes(&mut self, bytes: Bytes, hasher: &mut Hasher) -> Result<()> {
-        let end = self
-            .bytes_written
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| invalid("BLOB file size overflows u64"))?;
+        let end = self.checked_write_end(bytes.len())?;
         hasher.update(&bytes);
         self.writer.write(bytes).await?;
         self.bytes_written = end;
@@ -296,8 +295,10 @@ impl BlobFormatWriter {
     async fn write_payload(&mut self, value: &[u8], hasher: &mut Hasher) -> Result<i64> {
         if !BlobDescriptor::is_blob_descriptor(value) {
             for chunk in value.chunks(self.copy_buffer_size) {
-                self.write_bytes(Bytes::copy_from_slice(chunk), hasher)
-                    .await?;
+                let end = self.checked_write_end(chunk.len())?;
+                hasher.update(chunk);
+                self.writer.write_slice(chunk).await?;
+                self.bytes_written = end;
             }
             return i64::try_from(value.len()).map_err(|_| invalid("BLOB payload exceeds i64"));
         }

@@ -385,6 +385,8 @@ pub(crate) enum TimeTravelSelector<'a> {
 }
 
 impl<'a> CoreOptions<'a> {
+    pub(crate) const DEFAULT_BLOB_COPY_BUFFER_SIZE: usize = 256 * 1024;
+
     pub fn new(options: &'a HashMap<String, String>) -> Self {
         Self { options }
     }
@@ -1852,7 +1854,7 @@ impl<'a> CoreOptions<'a> {
         let raw = self.options.get("blob.copy-buffer-size");
         let bytes = raw
             .map(|value| parse_memory_size(value))
-            .unwrap_or(Some(4 * 1024))
+            .unwrap_or(Some(Self::DEFAULT_BLOB_COPY_BUFFER_SIZE as i64))
             .filter(|size| (1..=i64::from(i32::MAX)).contains(size))
             .ok_or_else(|| crate::Error::ConfigInvalid {
                 message: format!(

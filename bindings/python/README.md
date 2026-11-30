@@ -335,7 +335,7 @@ output stream and accepts the same descriptor bytes as PyPaimon:
 from pypaimon_rust.data import VideoFormatWriter, VideoFrameDescriptor
 
 output = open("packed.video", "wb")
-writer = VideoFormatWriter(output, copy_buffer_size=4096)
+writer = VideoFormatWriter(output)
 try:
     frames = [VideoFrameDescriptor("file:///data/source.mp4", 0, -1, i).serialize()
               for i in range(100)]
@@ -345,6 +345,9 @@ except BaseException:
     writer.abort()
     raise
 ```
+
+The copy buffer uses the same default as `blob.copy-buffer-size`. Pass
+`copy_buffer_size` in bytes to override it.
 
 `write_arrow(batch)` accepts one `large_binary` column of descriptors and NULLs.
 The same video URI/range is copied once per output file, and consecutive frame
