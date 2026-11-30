@@ -487,6 +487,48 @@ async fn test_update_in_subquery() {
 // ======================= NULL handling =======================
 
 #[tokio::test]
+async fn test_copy_on_write_update_rejects_null_in_not_null_column() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t (id INT, name VARCHAR, age INT NOT NULL)",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t VALUES (1, 'a', 10), (2, 'b', 20)",
+    )
+    .await;
+    let before = query(&ctx).await;
+
+    for sql in [
+        "UPDATE paimon.test_db.t SET age = NULL WHERE id = 1",
+        "UPDATE paimon.test_db.t SET age = CASE WHEN id = 1 THEN 99 ELSE NULL END",
+        "UPDATE paimon.test_db.t SET age = 'invalid' WHERE id = 1",
+    ] {
+        assert_sql_error(&ctx, sql, "Column 'age' is declared as non-nullable").await;
+        assert_eq!(query(&ctx).await, before, "{sql}");
+    }
+
+    assert_eq!(
+        dml_count(&ctx, "UPDATE paimon.test_db.t SET age = NULL WHERE id = 3").await,
+        0
+    );
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET age = CAST(99 AS BIGINT) WHERE id = 1",
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        query(&ctx).await,
+        [(1, "a".into(), 99), (2, "b".into(), 20)]
+    );
+}
+
+#[tokio::test]
 async fn test_update_with_null_values() {
     let (tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog).await;
