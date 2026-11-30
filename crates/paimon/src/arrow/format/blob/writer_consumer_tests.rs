@@ -350,7 +350,9 @@ async fn local_blob_writers_flush_without_a_consumer() {
                 .unwrap()
         };
 
+        assert!(!path.exists());
         writer.write(&batch).await.unwrap();
+        assert!(!path.exists());
         writer.flush().await.unwrap();
 
         let bytes = std::fs::read(path).unwrap();

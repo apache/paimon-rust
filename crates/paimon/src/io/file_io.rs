@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -34,7 +35,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use opendal::raw::{new_std_io_error, normalize_path, normalize_root};
-use opendal::Operator;
+use opendal::{Buffer, Operator};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
@@ -1510,6 +1511,8 @@ impl FileRead for InputFileReader {
     }
 }
 
+const FILE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
 #[async_trait::async_trait]
 pub trait FileWrite: Send + Unpin + 'static {
     async fn write(&mut self, bs: Bytes) -> crate::Result<()>;
@@ -1551,14 +1554,26 @@ struct CacheInvalidatingWriter {
 /// OpenDAL's local position writer retains its last write until close. Use a
 /// flushable stream for the built-in local filesystem only; custom operators
 /// and providers must continue to execute their own storage implementations.
-struct LocalFileWriter(tokio::io::BufWriter<tokio::fs::File>);
+struct LocalFileWriter {
+    path: PathBuf,
+    state: LocalFileWriteState,
+    staged: Vec<Bytes>,
+    staged_bytes: usize,
+    buffer_capacity: usize,
+}
+
+enum LocalFileWriteState {
+    Unopened,
+    Opening(BoxFuture<'static, std::io::Result<tokio::fs::File>>),
+    Open {
+        file: tokio::io::BufWriter<tokio::fs::File>,
+        pending: Buffer,
+    },
+    Closed,
+}
 
 impl LocalFileWriter {
-    async fn new(
-        op: &Operator,
-        relative_path: &str,
-        buffer_capacity: usize,
-    ) -> crate::Result<Self> {
+    fn new(op: &Operator, relative_path: &str, buffer_capacity: usize) -> crate::Result<Self> {
         use std::path::{Component, Path};
 
         let relative_path = normalize_path(relative_path);
@@ -1582,52 +1597,134 @@ impl LocalFileWriter {
             )
             .into());
         }
-        let path = Path::new(&op.info().root()).join(relative);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+        Ok(Self {
+            path: Path::new(&op.info().root()).join(relative),
+            state: LocalFileWriteState::Unopened,
+            staged: Vec::new(),
+            staged_bytes: 0,
+            buffer_capacity,
+        })
+    }
+
+    async fn open_and_drain(
+        &mut self,
+    ) -> crate::Result<&mut tokio::io::BufWriter<tokio::fs::File>> {
+        if matches!(self.state, LocalFileWriteState::Unopened) {
+            let path = self.path.clone();
+            // Retain the in-flight open if a caller cancels the drain and later retries.
+            self.state = LocalFileWriteState::Opening(Box::pin(async move {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                    .await
+            }));
+        }
+        if let LocalFileWriteState::Opening(open) = &mut self.state {
+            self.state = match open.await {
+                Ok(file) => {
+                    self.staged_bytes = 0;
+                    LocalFileWriteState::Open {
+                        file: tokio::io::BufWriter::with_capacity(self.buffer_capacity, file),
+                        pending: std::mem::take(&mut self.staged).into(),
+                    }
+                }
+                Err(error) => {
+                    self.state = LocalFileWriteState::Unopened;
+                    return Err(new_std_io_error(error).into());
+                }
+            };
+        }
+        let LocalFileWriteState::Open { file, pending } = &mut self.state else {
+            return Err(new_std_io_error(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "local BLOB writer is closed",
+            ))
+            .into());
+        };
+        if !pending.is_empty() {
+            // The buffer advances after each write so a resumed drain keeps its position.
+            file.get_mut()
+                .write_all_buf(pending)
+                .await
+                .map_err(new_std_io_error)?;
+            *pending = Buffer::default();
+        }
+        Ok(file)
+    }
+
+    fn can_stage(&self, length: usize) -> bool {
+        // Keep a full chunk staged until the next nonempty write, like OpenDAL.
+        matches!(self.state, LocalFileWriteState::Unopened)
+            && length <= FILE_WRITE_CHUNK_SIZE - self.staged_bytes
+    }
+
+    fn stage(&mut self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            self.staged_bytes += bytes.len();
+            self.staged.push(bytes);
+        }
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        if !bytes.is_empty() {
+            self.open_and_drain()
+                .await?
+                .write_all(bytes)
                 .await
                 .map_err(new_std_io_error)?;
         }
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .await
-            .map_err(new_std_io_error)?;
-        Ok(Self(tokio::io::BufWriter::with_capacity(
-            buffer_capacity,
-            file,
-        )))
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl FileWrite for LocalFileWriter {
     async fn write(&mut self, bytes: Bytes) -> crate::Result<()> {
-        self.0.write_all(&bytes).await.map_err(new_std_io_error)?;
-        Ok(())
+        if self.can_stage(bytes.len()) {
+            self.stage(bytes);
+            Ok(())
+        } else {
+            self.write_bytes(&bytes).await
+        }
     }
 
     fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
         Box::pin(async move {
-            self.0.write_all(bytes).await.map_err(new_std_io_error)?;
-            Ok(())
+            if self.can_stage(bytes.len()) {
+                self.stage(Bytes::copy_from_slice(bytes));
+                Ok(())
+            } else {
+                self.write_bytes(bytes).await
+            }
         })
     }
 
     async fn flush(&mut self) -> crate::Result<()> {
-        self.0.flush().await.map_err(new_std_io_error)?;
+        if matches!(self.state, LocalFileWriteState::Closed)
+            || matches!(self.state, LocalFileWriteState::Unopened) && self.staged.is_empty()
+        {
+            return Ok(());
+        }
+        self.open_and_drain()
+            .await?
+            .flush()
+            .await
+            .map_err(new_std_io_error)?;
         Ok(())
     }
 
     async fn close(&mut self) -> crate::Result<()> {
-        self.flush().await?;
-        self.0
-            .get_ref()
-            .sync_all()
-            .await
-            .map_err(new_std_io_error)?;
+        if !matches!(self.state, LocalFileWriteState::Closed) {
+            let file = self.open_and_drain().await?;
+            file.flush().await.map_err(new_std_io_error)?;
+            file.get_ref().sync_all().await.map_err(new_std_io_error)?;
+            self.state = LocalFileWriteState::Closed;
+        }
         Ok(())
     }
 }
@@ -1650,7 +1747,7 @@ impl FileWrite for FlushableFileWriter {
         }
         self.pending_bytes += bytes.len();
         self.pending.push(bytes);
-        if self.pending_bytes >= 8 * 1024 * 1024 {
+        if self.pending_bytes >= FILE_WRITE_CHUNK_SIZE {
             self.flush().await?;
         }
         Ok(())
@@ -1994,7 +2091,7 @@ impl OutputFile {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let writer: Box<dyn FileWrite> = Box::new(
             op.writer_with(&relative_path)
-                .chunk(8 * 1024 * 1024)
+                .chunk(FILE_WRITE_CHUNK_SIZE)
                 .await?,
         );
         Ok(self.with_cache_invalidation(writer, cache_path))
@@ -2012,14 +2109,19 @@ impl OutputFile {
         }
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let writer: Box<dyn FileWrite> = if local {
-            // Batch the small record headers and trailers on ordinary writes.
-            // Larger payload slices bypass this buffer.
+            // Once open, batch small headers and trailers on ordinary writes.
+            // Larger payload slices bypass the buffer.
             let capacity = if require_flush {
-                8 * 1024 * 1024
+                FILE_WRITE_CHUNK_SIZE
             } else {
                 8 * 1024
             };
-            Box::new(LocalFileWriter::new(&op, &relative_path, capacity).await?)
+            let mut writer = LocalFileWriter::new(&op, &relative_path, capacity)?;
+            if require_flush {
+                // A consumer can receive a descriptor before it requests a flush.
+                writer.open_and_drain().await?;
+            }
+            Box::new(writer)
         } else {
             Box::new(FlushableFileWriter {
                 delegate: op.writer(&relative_path).await?,
@@ -3018,8 +3120,78 @@ mod input_output_test {
     }
 
     #[tokio::test]
+    async fn test_local_blob_writer_defers_open_until_drain_or_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let io = setup_fs_file_io();
+        let path = directory.path().join("buffered.blob");
+        let mut writer = io
+            .new_output(path.to_str().unwrap())
+            .unwrap()
+            .blob_writer(false)
+            .await
+            .unwrap();
+
+        writer.flush().await.unwrap();
+        assert!(!path.exists());
+
+        let prefix = vec![1; 16 * 1024];
+        writer.write_slice(&prefix).await.unwrap();
+        assert!(!path.exists());
+
+        let remaining = 8 * 1024 * 1024 - prefix.len();
+        writer.write(Bytes::from(vec![2; remaining])).await.unwrap();
+        assert!(!path.exists());
+        writer.write_slice(b"tail").await.unwrap();
+        assert!(path.is_file());
+        writer.close().await.unwrap();
+
+        let contents = std::fs::read(path).unwrap();
+        assert_eq!(&contents[..prefix.len()], &prefix);
+        let (middle, tail) = contents[prefix.len()..].split_at(remaining);
+        assert!(middle.iter().all(|&byte| byte == 2));
+        assert_eq!(tail, b"tail");
+
+        for payload in [b"".as_slice(), b"small"] {
+            let path = directory
+                .path()
+                .join(format!("close-{}.blob", payload.len()));
+            let mut writer = io
+                .new_output(path.to_str().unwrap())
+                .unwrap()
+                .blob_writer(false)
+                .await
+                .unwrap();
+            writer.write_slice(payload).await.unwrap();
+            assert!(!path.exists());
+            writer.close().await.unwrap();
+            writer.close().await.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_blob_writer_keeps_buffer_after_open_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("output");
+        std::fs::write(&parent, b"blocking directory creation").unwrap();
+        let path = parent.join("retry.blob");
+        let io = setup_fs_file_io();
+        let output = io.new_output(path.to_str().unwrap()).unwrap();
+        assert!(output.blob_writer(true).await.is_err());
+        let mut writer = output.blob_writer(false).await.unwrap();
+
+        writer.write_slice(b"before").await.unwrap();
+        assert!(writer.flush().await.is_err());
+        std::fs::remove_file(parent).unwrap();
+        writer.flush().await.unwrap();
+        writer.write_slice(b"after").await.unwrap();
+        writer.close().await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"beforeafter");
+    }
+
+    #[tokio::test]
     async fn test_flushable_local_output_drains_before_close_and_invalidates_cache() {
-        for cached in [false, true] {
+        for (cached, require_flush) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir().unwrap();
             let io = if cached {
                 setup_cached_fs_file_io(&directory.path().join("cache"))
@@ -3037,11 +3209,14 @@ mod input_output_test {
             let mut writer = io
                 .new_output(&path)
                 .unwrap()
-                .blob_writer(true)
+                .blob_writer(require_flush)
                 .await
                 .unwrap();
             writer.write(Bytes::new()).await.unwrap();
             writer.write(Bytes::from_static(b"first")).await.unwrap();
+            if !require_flush {
+                assert_eq!(std::fs::read(&path).unwrap(), b"stale payload");
+            }
             writer.flush().await.unwrap();
             assert_eq!(input.read().await.unwrap().as_ref(), b"first");
             writer.write(Bytes::new()).await.unwrap();
