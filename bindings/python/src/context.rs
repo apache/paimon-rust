@@ -200,11 +200,12 @@ fn build_paimon_catalog(
         let options = Options::from_map(catalog_options);
         let catalog: Arc<dyn Catalog> =
             if !config_required && options.get("metastore").map(String::as_str) == Some("rest") {
-                Arc::new(
-                    paimon::catalog::RESTCatalog::new(options, false)
-                        .await
-                        .map_err(to_catalog_py_err)?,
-                )
+                let catalog = paimon::catalog::RESTCatalog::new(options, false)
+                    .await
+                    .map_err(to_catalog_py_err)?;
+                let options = catalog.options().clone();
+                paimon::catalog::CachingCatalog::wrap(Arc::new(catalog), &options)
+                    .map_err(to_catalog_py_err)?
             } else {
                 CatalogFactory::create(options)
                     .await

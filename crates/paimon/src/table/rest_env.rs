@@ -34,6 +34,13 @@ use crate::Result;
 use std::sync::Arc;
 
 impl Table {
+    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<crate::catalog::TagCache>>) -> Self {
+        if let Some(env) = &mut self.rest_env {
+            env.tag_cache = cache;
+        }
+        self
+    }
+
     /// Reuse the matching REST response and merged catalog options without config/get-table requests.
     /// Preserves snapshot ownership, credential refresh and local caching.
     pub async fn from_rest_response(
@@ -70,6 +77,7 @@ impl Table {
             create_local_cache_with_namespace_async(&rest_options, api.options()).await?;
         let file_io_cache = FileIOCacheContext::from_props(api.options().to_map())?;
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
+        let tag_cache = crate::catalog::TagCache::from_options(api.options())?;
         RESTEnv::build_table_with_token(
             &identifier,
             response,
@@ -82,6 +90,7 @@ impl Table {
             fuse_resolver,
         )
         .await
+        .map(|table| table.with_tag_cache(tag_cache))
     }
 }
 
@@ -97,6 +106,7 @@ pub struct RESTEnv {
     local_cache: Option<Arc<LocalCache>>,
     file_io_cache: FileIOCacheContext,
     fuse_resolver: Arc<FusePathResolver>,
+    tag_cache: Option<Arc<crate::catalog::TagCache>>,
 }
 
 impl std::fmt::Debug for RESTEnv {
@@ -129,6 +139,7 @@ impl RESTEnv {
             local_cache,
             file_io_cache,
             fuse_resolver,
+            tag_cache: None,
         }
     }
 
@@ -629,7 +640,12 @@ impl RESTEnv {
         tag_name: &str,
     ) -> Result<Option<crate::api::GetTagResponse>> {
         let identifier = self.identifier.with_branch(branch)?;
-        match self.api.get_tag(&identifier, tag_name).await {
+        let load = || self.api.get_tag(&identifier, tag_name);
+        let result = match &self.tag_cache {
+            Some(cache) => cache.get(&identifier, tag_name, load).await,
+            None => load().await,
+        };
+        match result {
             Ok(response) => Ok(Some(response)),
             Err(Error::RestApi {
                 source: RestError::NoSuchResource { resource_type, .. },

@@ -6069,3 +6069,6 @@ mod auto_compact_review;
 
 #[path = "rest_catalog/row_id_schema.rs"]
 mod row_id_schema;
+
+#[path = "rest_catalog/caching_tags.rs"]
+mod caching_tags;

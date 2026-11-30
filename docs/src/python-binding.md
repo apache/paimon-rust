@@ -881,3 +881,39 @@ for batch in read.read(splits):
 for batch in ctx.sql("SELECT id, name FROM paimon.wdb.t ORDER BY id"):
     print(batch)
 ```
+
+### Cache REST catalog tag lookups
+
+Repeated native reads using `scan.tag-name` can resolve the same tag repeatedly.
+Enable the catalog's tag cache in the catalog options (not table scan options):
+
+```python
+options = {
+    # Existing REST URI, warehouse and authentication options ...
+    "cache.enabled": "true",
+    "cache.expire-after-write": "1 min",
+    "cache.tag.max-num": "1024",
+}
+```
+
+Rust's `CachingCatalog` delegates other metadata operations and shares successful
+GetTag results with REST-backed tables it loads. The Python native bridge's
+`Table.from_rest_response` path also retains this cache with its native table;
+reuse that table across batches. Constructing a fresh native table for every
+batch creates a fresh cache. Neither table definitions nor query authorization
+are cached by this wrapper.
+
+Caching is opt-in (`cache.enabled` defaults to `false`). When enabled, the
+default capacity is 1024 tags and expiration is one minute after a successful
+load, regardless of hits. Zero capacity or zero expiration disables caching.
+Keys include database, table, branch and tag, and entries are not shared across
+catalog instances/credentials. Concurrent misses for the same key share a load;
+errors are not cached.
+
+Mutations through `CachingCatalog` invalidate its tag cache, including results
+being loaded concurrently. Rust callers can use `catalog.invalidate_table(&id)`
+to refresh before expiration. Changes through another client become visible
+after expiration; a cached tag may remain visible until then even if it was
+deleted remotely. This is bounded metadata caching, not a frozen read view or
+an extension of tag/snapshot retention. Keep tags and referenced data available
+while reading, and leave caching disabled when every lookup must be fresh.
