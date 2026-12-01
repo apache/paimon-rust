@@ -21,7 +21,9 @@ use super::{
     timestamp_millis_schema, FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult,
     FormatWriterFactory,
 };
-use crate::arrow::filtering::{predicates_may_match_with_schema, StatsAccessor};
+use crate::arrow::filtering::{
+    build_field_mapping, predicates_may_match_with_schema, StatsAccessor,
+};
 use crate::arrow::read_budget::ReadPermit;
 use crate::arrow::shredding::map::MapShreddingReadPlan;
 use crate::arrow::shredding::ShreddingReadPlan;
@@ -82,9 +84,11 @@ impl MergedReadMetadata {
 }
 
 pub(crate) struct SelectedRowsFilter<'a> {
-    pub(crate) span: &'a RowRange,
+    /// Sorted, coalesced file-local row ranges with inclusive endpoints.
+    pub(crate) ranges: &'a [RowRange],
     pub(crate) predicates: &'a [Predicate],
     pub(crate) file_fields: &'a [DataField],
+    pub(crate) read_fields: &'a [DataField],
 }
 
 #[derive(PartialEq, Eq)]
@@ -161,77 +165,63 @@ impl ParquetFormatReader {
         let mut reader = ArrowFileReader::new(file_size, reader.into())
             .with_metadata_cache_enabled(self.metadata_cache_enabled);
         let mut fetch = ParquetMetadataFetch::new(&mut reader);
-        let has_selection = selected_filter.is_some();
-        let offset_options = self.reader_options(false, has_selection);
+        let mut options = self.reader_options(true, selected_filter.is_some());
+        let mut use_statistics = true;
         let mut offset_metadata = None;
-        let (use_statistics, load_column_index) =
-            match selected_filter.filter(|_| self.page_index_enabled) {
-                Some(filter) => {
-                    let footer = fetch.load(None).await?;
-                    let group = selected_row_group(&footer, filter.span);
-                    let row_group_match = group
-                        .as_ref()
-                        .map_or(RowGroupMatch::Unknown, |(_, group, _)| {
-                            selected_row_group_match(group, &filter)
+        if let Some(filter) = selected_filter.filter(|_| self.page_index_enabled) {
+            let footer = fetch.load(None).await?;
+            let groups = selected_row_group_spans(footer.row_groups(), filter.ranges);
+            let group_match = selected_row_groups_match(&footer, &groups, &filter);
+            let offset_options = self.reader_options(false, true);
+            let is_point = matches!(filter.ranges, [range] if range.from() == range.to());
+            use_statistics = match group_match {
+                RowGroupMatch::AllRows => false,
+                RowGroupMatch::NoRows => {
+                    let arrow = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new())?;
+                    let mut referenced = HashSet::new();
+                    if filter.predicates.iter().all(|predicate| {
+                        predicate_physical_types_match(
+                            predicate,
+                            filter.file_fields,
+                            arrow.schema(),
+                            &mut referenced,
+                        )
+                    }) {
+                        return Ok(MergedReadMetadata {
+                            arrow,
+                            use_statistics: true,
+                            verify_page_rows: false,
                         });
-                    match row_group_match {
-                        RowGroupMatch::AllRows => (false, false),
-                        RowGroupMatch::NoRows => {
-                            let arrow =
-                                ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new())?;
-                            let mut referenced = HashSet::new();
-                            if filter.predicates.iter().all(|predicate| {
-                                predicate_physical_types_match(
-                                    predicate,
-                                    filter.file_fields,
-                                    arrow.schema(),
-                                    &mut referenced,
-                                )
-                            }) {
-                                return Ok(MergedReadMetadata {
-                                    arrow,
-                                    use_statistics: true,
-                                    verify_page_rows: false,
-                                });
-                            }
-                            (true, false)
-                        }
-                        RowGroupMatch::Unknown if filter.span.from() == filter.span.to() => {
-                            (false, false)
-                        }
-                        RowGroupMatch::Unknown => {
-                            let mut use_only_offsets = false;
-                            if let Some((index, group, span)) = group {
-                                let cost = estimate_page_index_read_cost(&footer, file_size);
-                                if cost.extra_column_bytes > group.compressed_size() as u64 {
-                                    // Probe page boundaries only when the footer read includes the offsets.
-                                    if cost.offset_bytes > 0 {
-                                        use_only_offsets = true;
-                                    } else {
-                                        let metadata = fetch.load(Some(&offset_options)).await?;
-                                        use_only_offsets = selected_rows_share_predicate_pages(
-                                            &metadata, index, &span, &filter,
-                                        );
-                                        offset_metadata = use_only_offsets.then_some(metadata);
-                                    }
-                                }
-                            }
-                            (!use_only_offsets, !use_only_offsets)
-                        }
+                    }
+                    true
+                }
+                RowGroupMatch::Unknown if is_point => false,
+                RowGroupMatch::Unknown if groups.is_empty() => true,
+                RowGroupMatch::Unknown => {
+                    let cost = estimate_page_index_read_cost(&footer, file_size);
+                    if cost.additional_column_index_bytes == 0
+                        || cost.additional_column_index_bytes
+                            <= projected_column_chunk_bytes(&footer, &groups, &filter)
+                    {
+                        true
+                    } else if cost.offset_bytes_outside_prefetch > 0 {
+                        false
+                    } else {
+                        // Check page boundaries when the footer prefetch covers the offsets.
+                        let metadata = fetch.load(Some(&offset_options)).await?;
+                        let fits = selected_spans_fit_predicate_pages(&metadata, &groups, &filter);
+                        offset_metadata = fits.then_some(metadata);
+                        !fits
                     }
                 }
-                None => (true, true),
             };
-        let (options, metadata) = if load_column_index {
-            let options = self.reader_options(true, has_selection);
-            let metadata = fetch.load(Some(&options)).await?;
-            (options, metadata)
-        } else {
-            let metadata = match offset_metadata {
-                Some(metadata) => metadata,
-                None => fetch.load(Some(&offset_options)).await?,
-            };
-            (offset_options, metadata)
+            if !use_statistics || group_match == RowGroupMatch::NoRows {
+                options = offset_options;
+            }
+        }
+        let metadata = match offset_metadata {
+            Some(metadata) => metadata,
+            None => fetch.load(Some(&options)).await?,
         };
         let arrow = ArrowReaderMetadata::try_new(metadata, options)?;
         Ok(MergedReadMetadata {
@@ -2478,28 +2468,70 @@ impl StatsAccessor for ParquetRowGroupStats<'_> {
     }
 }
 
-fn selected_row_group<'a>(
-    metadata: &'a ParquetMetaData,
-    span: &RowRange,
-) -> Option<(usize, &'a RowGroupMetaData, RowRange)> {
-    let mut start = 0_i64;
-    for (index, group) in metadata.row_groups().iter().enumerate() {
-        let end = start.saturating_add(group.num_rows());
-        if span.from() >= start && span.to() < end {
-            return Some((
-                index,
-                group,
-                RowRange::new(span.from() - start, span.to() - start),
-            ));
+/// Inclusive span of the selected rows within each touched row group.
+fn selected_row_group_spans(
+    row_groups: &[RowGroupMetaData],
+    mut ranges: &[RowRange],
+) -> Vec<(usize, RowRange)> {
+    let mut selected = Vec::new();
+    let mut group_start = 0_i64;
+    for (index, group) in row_groups.iter().enumerate() {
+        if ranges.is_empty() {
+            break;
         }
-        start = end;
+        let group_end = group_start.saturating_add(group.num_rows().max(0));
+        if group_end > group_start {
+            let overlap_count = ranges.partition_point(|range| range.from() < group_end);
+            if let Some(last) = ranges[..overlap_count].last() {
+                let first_row = ranges[0].from().max(group_start) - group_start;
+                let last_row = last.to().min(group_end - 1) - group_start;
+                selected.push((index, RowRange::new(first_row, last_row)));
+                let completed = overlap_count - usize::from(last.to() >= group_end);
+                ranges = &ranges[completed..];
+            }
+        }
+        group_start = group_end;
     }
-    None
+    selected
+}
+
+fn projected_column_chunk_bytes(
+    metadata: &ParquetMetaData,
+    groups: &[(usize, RowRange)],
+    filter: &SelectedRowsFilter<'_>,
+) -> u64 {
+    // Resolve projected names by field ID so renamed columns count toward data I/O.
+    let projected_names: HashSet<_> = build_field_mapping(filter.read_fields, filter.file_fields)
+        .into_iter()
+        .zip(filter.read_fields)
+        .map(|(index, read_field)| index.map_or(read_field, |i| &filter.file_fields[i]).name())
+        .collect();
+    let projected_columns: Vec<_> = metadata
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| {
+            let root = column.path().parts().first()?;
+            projected_names.contains(root.as_str()).then_some(index)
+        })
+        .collect();
+    groups
+        .iter()
+        .flat_map(|(index, _)| {
+            let group = metadata.row_group(*index);
+            projected_columns
+                .iter()
+                .map(move |&index| group.column(index))
+        })
+        .filter_map(|column| u64::try_from(column.compressed_size()).ok())
+        .fold(0, u64::saturating_add)
 }
 
 struct PageIndexReadCost {
-    offset_bytes: u64,
-    extra_column_bytes: u64,
+    offset_bytes_outside_prefetch: u64,
+    additional_column_index_bytes: u64,
 }
 
 fn estimate_page_index_read_cost(metadata: &ParquetMetaData, file_size: u64) -> PageIndexReadCost {
@@ -2526,60 +2558,92 @@ fn estimate_page_index_read_cost(metadata: &ParquetMetaData, file_size: u64) -> 
         }
     }
     PageIndexReadCost {
-        offset_bytes: footer_start - offset_start,
-        extra_column_bytes: offset_start.saturating_sub(column_start),
+        offset_bytes_outside_prefetch: footer_start - offset_start,
+        additional_column_index_bytes: offset_start.saturating_sub(column_start),
     }
 }
 
-fn selected_rows_share_predicate_pages(
+fn selected_spans_fit_predicate_pages(
     metadata: &ParquetMetaData,
-    group: usize,
-    span: &RowRange,
+    groups: &[(usize, RowRange)],
     filter: &SelectedRowsFilter<'_>,
 ) -> bool {
-    let Some(offsets) = metadata.offset_index().and_then(|groups| groups.get(group)) else {
+    let (Some(offset_index), Some((first_group, _))) = (metadata.offset_index(), groups.first())
+    else {
         return false;
     };
-    let columns =
-        build_row_group_column_indices(metadata.row_group(group).columns(), filter.file_fields);
+    let columns = build_row_group_column_indices(
+        metadata.row_group(*first_group).columns(),
+        filter.file_fields,
+    );
     let mut fields = HashSet::new();
     for predicate in filter.predicates {
         predicate.collect_leaf_field_indices(&mut fields);
     }
     !fields.is_empty()
-        && fields.iter().all(|&field| {
-            let Some(offset) = columns
-                .get(field)
-                .copied()
-                .flatten()
-                .and_then(|index| offsets.get(index))
-            else {
+        && groups.iter().all(|(group, span)| {
+            let Some(offsets) = offset_index.get(*group) else {
                 return false;
             };
-            let pages = offset.page_locations();
-            let next = pages.partition_point(|page| page.first_row_index <= span.from());
-            next > 0
-                && pages
-                    .get(next)
-                    .is_none_or(|page| span.to() < page.first_row_index)
+            fields.iter().all(|&field| {
+                let Some(offset) = columns
+                    .get(field)
+                    .copied()
+                    .flatten()
+                    .and_then(|index| offsets.get(index))
+                else {
+                    return false;
+                };
+                let pages = offset.page_locations();
+                let next = pages.partition_point(|page| page.first_row_index <= span.from());
+                next > 0
+                    && pages
+                        .get(next)
+                        .is_none_or(|page| span.to() < page.first_row_index)
+            })
         })
 }
 
-fn selected_row_group_match(
-    row_group: &RowGroupMetaData,
+fn selected_row_groups_match(
+    metadata: &ParquetMetaData,
+    groups: &[(usize, RowRange)],
     filter: &SelectedRowsFilter<'_>,
 ) -> RowGroupMatch {
-    let column_indices = build_row_group_column_indices(row_group.columns(), filter.file_fields);
-    let stats = ParquetRowGroupStats {
-        row_group,
-        column_indices: &column_indices,
+    let Some(((first, _), rest)) = groups.split_first() else {
+        return RowGroupMatch::Unknown;
     };
+    let column_indices =
+        build_row_group_column_indices(metadata.row_group(*first).columns(), filter.file_fields);
     let mapping: Vec<_> = (0..filter.file_fields.len()).map(Some).collect();
-    if !predicates_may_match_with_schema(filter.predicates, &stats, &mapping, filter.file_fields) {
+    let classify = |index| {
+        let stats = ParquetRowGroupStats {
+            row_group: metadata.row_group(index),
+            column_indices: &column_indices,
+        };
+        selected_row_group_match(&stats, &mapping, filter)
+    };
+    let first_match = classify(*first);
+    if first_match != RowGroupMatch::Unknown
+        && rest
+            .iter()
+            .all(|(index, _)| classify(*index) == first_match)
+    {
+        first_match
+    } else {
+        RowGroupMatch::Unknown
+    }
+}
+
+fn selected_row_group_match(
+    stats: &ParquetRowGroupStats<'_>,
+    mapping: &[Option<usize>],
+    filter: &SelectedRowsFilter<'_>,
+) -> RowGroupMatch {
+    if !predicates_may_match_with_schema(filter.predicates, stats, mapping, filter.file_fields) {
         return RowGroupMatch::NoRows;
     }
     let all_match = filter.predicates.iter().all(|predicate| {
-        if predicate_must_match_with_schema(predicate, &stats, &mapping, filter.file_fields) {
+        if predicate_must_match_with_schema(predicate, stats, mapping, filter.file_fields) {
             return true;
         }
         let mut referenced = HashSet::new();
@@ -2588,8 +2652,8 @@ fn selected_row_group_match(
             && predicate_accepts_null(predicate)
             && !predicates_may_match_with_schema(
                 &[Predicate::negate(predicate.clone())],
-                &stats,
-                &mapping,
+                stats,
+                mapping,
                 filter.file_fields,
             )
     });

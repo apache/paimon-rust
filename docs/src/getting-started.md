@@ -192,14 +192,19 @@ reader resumes that selection from whole column chunks using the cached footer.
 When every row group and page may match, the reader can use a valid offset
 index for the caller's requested ranges. Full merged reads decode from
 column chunks using the cached footer. Predicate-free row-ID selections load
-only the offset index. For a selection within one row group, the reader
-can skip both indexes if compatible footer statistics rule out the selection.
-It uses only the offset index if the footer shows that every row in the group
-matches or if an inconclusive footer leaves a single selected row. The
-reader can also skip a file-wide column index when its extra I/O exceeds
-the compressed size of the selected row group and offsets require their own
-request or put the selection within one page per predicate column. Decoded
-rows still go through the residual filter.
+only the offset index.
+
+Compatible footer statistics can reject all row groups touched by a sparse
+selection before the reader loads either page index. The reader uses only the
+offset index when every row in those groups matches or the footer is
+inconclusive for a single selected row. For larger selections with inconclusive
+footer statistics, the reader compares the extra I/O for the file-wide column
+index with the compressed size of the projected column chunks in those groups.
+It skips a costlier column index if the offset index requires a separate read
+or if prefetched offsets show that the selected rows fit within one page per
+predicate column in each touched group. The reader applies the residual filter
+to decoded rows.
+
 If a provider's row count disagrees with the manifest, the merge uses the
 original selection.
 Dedicated BLOB and vector groups, nested-field evolution and ROW sidecar reads

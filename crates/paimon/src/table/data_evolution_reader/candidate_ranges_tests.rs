@@ -399,10 +399,23 @@ async fn merged_candidates_share_pages_and_fall_back_to_row_groups_or_full_reads
             assert_eq!(on.source_rows, 0);
             assert_eq!(off.source_rows, rows as u64);
 
-            let selected = split
-                .clone()
-                .with_selected_row_ranges(vec![RowRange::new(FIRST + 2118, FIRST + 2119)]);
-            assert_candidates(&table, &selected, &predicate, &[], Some(0)).await;
+            let builder = PredicateBuilder::new(table.schema().fields());
+            for (value, first, last, expected) in
+                [(2117, 2118, 2119, &[][..]), (2049, 2047, 2049, &[2049][..])]
+            {
+                let selected = split
+                    .clone()
+                    .with_selected_row_ranges(vec![RowRange::new(FIRST + first, FIRST + last)]);
+                let predicate = builder.equal("rating", Datum::Int(value)).unwrap();
+                assert_candidates(
+                    &table,
+                    &selected,
+                    &predicate,
+                    expected,
+                    Some(2 * expected.len() as u64),
+                )
+                .await;
+            }
         }
         if stats != EnabledStatistics::None {
             assert!(on.total_bytes < off.total_bytes);
@@ -490,6 +503,8 @@ async fn nonselective_merged_stats_preserve_sparse_page_reads() {
 
 #[tokio::test]
 async fn sparse_merged_reads_avoid_expensive_column_indexes() {
+    let scattered_rows: Vec<_> = (1..=16).map(|group| group * 1024 + 1).collect();
+    let scattered_ranges: Vec<_> = scattered_rows.iter().map(|&row| (row, row)).collect();
     for (rows, page_rows, extra_columns) in [(32_768, 1, 0), (100_000, 64, 48)] {
         let (table, split) =
             fixture_with_score_columns(rows, EnabledStatistics::Page, page_rows, extra_columns)
@@ -499,47 +514,91 @@ async fn sparse_merged_reads_avoid_expensive_column_indexes() {
         let at_least = |value| p.greater_or_equal("rating", Datum::Int(value)).unwrap();
         let null_or_at_least =
             |value| Predicate::or(vec![p.is_null("rating").unwrap(), at_least(value)]);
+        let select = |ranges: &[(i32, i32)]| {
+            split.clone().with_selected_row_ranges(
+                ranges
+                    .iter()
+                    .map(|&(first, last)| {
+                        RowRange::new(FIRST + i64::from(first), FIRST + i64::from(last))
+                    })
+                    .collect(),
+            )
+        };
         let mut sparse_cases = vec![
-            (null_or_at_least(0), 2117, 2117, &[2117][..]),
-            (null_or_at_least(2048), 2056, 2056, &[2056][..]),
-            (null_or_at_least(2048), 2117, 2118, &[2117, 2118][..]),
+            (null_or_at_least(0), &[(2117, 2117)][..], &[2117][..]),
+            (null_or_at_least(2048), &[(2056, 2056)][..], &[2056][..]),
+            (
+                null_or_at_least(2048),
+                &[(2117, 2118)][..],
+                &[2117, 2118][..],
+            ),
+            (at_least(2047), &[(2047, 2048)][..], &[2047, 2048][..]),
+            (
+                null_or_at_least(0),
+                &[(2047, 2049)][..],
+                &[2047, 2048, 2049][..],
+            ),
         ];
         if extra_columns != 0 {
             sparse_cases.extend([
-                (at_least(2117), 2117, 2117, &[2117][..]),
-                (at_least(2118), 2117, 2117, &[][..]),
-                (at_least(2117), 2117, 2118, &[2117, 2118][..]),
-                (at_least(2118), 2117, 2118, &[2118][..]),
-                (at_least(2112), 2111, 2112, &[2112][..]),
+                (at_least(2117), &[(2117, 2117)][..], &[2117][..]),
+                (at_least(2118), &[(2117, 2117)][..], &[][..]),
+                (at_least(2117), &[(2117, 2118)][..], &[2117, 2118][..]),
+                (at_least(2118), &[(2117, 2118)][..], &[2118][..]),
+                (at_least(2112), &[(2111, 2112)][..], &[2112][..]),
+                (at_least(2048), &[(2047, 2048)][..], &[2048][..]),
+                (
+                    at_least(2047),
+                    &[(2047, 2047), (98_305, 98_305)][..],
+                    &[2047, 98_305][..],
+                ),
+                (
+                    at_least(1025),
+                    scattered_ranges.as_slice(),
+                    scattered_rows.as_slice(),
+                ),
             ]);
         }
-        for (predicate, first, last, expected) in sparse_cases {
-            let selected = split.clone().with_selected_row_ranges(vec![RowRange::new(
-                FIRST + i64::from(first),
-                FIRST + i64::from(last),
-            )]);
+        for (predicate, ranges, expected) in sparse_cases {
+            let selected = select(ranges);
+            let selected_rows = selected
+                .row_ranges()
+                .unwrap()
+                .iter()
+                .map(RowRange::count)
+                .sum::<i64>();
             let baseline = scan(&off, &selected, &predicate, None).await;
             let result = scan(&table, &selected, &predicate, None).await;
-            assert_eq!(result.ids, expected, "{predicate:?} for {first}..={last}");
+            assert_eq!(result.ids, expected, "{predicate:?} for {ranges:?}");
             assert_eq!(result.ids, baseline.ids);
-            assert_eq!(result.source_rows, 2 * (last - first + 1) as u64);
-            assert_eq!(result.data_bytes, baseline.data_bytes);
-            assert_eq!(result.total_bytes, baseline.total_bytes);
+            assert_eq!(
+                result.total_bytes, baseline.total_bytes,
+                "{predicate:?} for {ranges:?}"
+            );
+            assert_eq!(
+                result.data_bytes, baseline.data_bytes,
+                "{predicate:?} for {ranges:?}"
+            );
+            assert_eq!(result.separate_index_reads, baseline.separate_index_reads);
+            assert_eq!(result.source_rows, 2 * selected_rows as u64);
         }
 
         let predicate = p.equal("rating", Datum::Int(4095)).unwrap();
-        for end in [2117, 2118] {
-            let selected = split
-                .clone()
-                .with_selected_row_ranges(vec![RowRange::new(FIRST + 2117, FIRST + end)]);
+        for ranges in [
+            &[(2117, 2117)][..],
+            &[(2117, 2118)],
+            &[(2047, 2048)],
+            &[(2117, 2117), (4096, 4096)],
+        ] {
+            let selected = select(ranges);
             let baseline = scan(&off, &selected, &predicate, None).await;
             let result = scan(&table, &selected, &predicate, None).await;
             assert!(baseline.ids.is_empty());
             assert_eq!(result.ids, baseline.ids);
             assert_eq!(result.source_rows, 0);
-            assert_eq!(result.data_bytes, 0);
-            assert_eq!(result.separate_index_reads, 0);
-            assert!(result.total_bytes < baseline.total_bytes);
+            assert_eq!(result.data_bytes, 0, "{ranges:?}");
+            assert_eq!(result.separate_index_reads, 0, "{ranges:?}");
+            assert!(result.total_bytes < baseline.total_bytes, "{ranges:?}");
         }
     }
 }

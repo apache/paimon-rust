@@ -71,11 +71,16 @@ impl DataEvolutionReader {
             }
         }
         let reader = ParquetFormatReader::with_options(&self.table_options, None)?;
-        let selected_span = selected_ranges.and_then(|ranges| {
-            let first = ranges.first()?.from() - first_row_id;
-            let last = ranges.last()?.to() - first_row_id;
-            Some(RowRange::new(first, last))
-        });
+        let local_ranges = selected_ranges
+            .filter(|ranges| !ranges.is_empty())
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .map(|range| {
+                        RowRange::new(range.from() - first_row_id, range.to() - first_row_id)
+                    })
+                    .collect::<Vec<_>>()
+            });
         let mut candidates: Option<Vec<RowRange>> = None;
         let mut deferred_sources = Vec::new();
         let mut loaded_metadata = Vec::new();
@@ -127,10 +132,11 @@ impl DataEvolutionReader {
                     file,
                     &reader,
                     parquet_metadata,
-                    selected_span.as_ref().map(|span| SelectedRowsFilter {
-                        span,
+                    local_ranges.as_deref().map(|ranges| SelectedRowsFilter {
+                        ranges,
                         predicates: &predicates,
                         file_fields,
+                        read_fields,
                     }),
                 )
                 .await?;
