@@ -238,7 +238,10 @@ pub async fn collect_table_referenced_files_summary(
         schema.partition_keys(),
         &schema.partition_fields(),
         &schema.core_options(),
-        table.rest_env().cloned(),
+        // Reference accounting must not combine fresh tag names with cached
+        // snapshots: an external client may have deleted/recreated a tag.
+        // Only this collection view bypasses the cache; scans keep reusing it.
+        table.rest_env().cloned().map(RESTEnv::without_tag_cache),
     )
     .await
 }

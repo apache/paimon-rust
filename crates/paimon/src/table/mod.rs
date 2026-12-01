@@ -638,7 +638,8 @@ impl Table {
                 }
                 // A tag can retain a view after expiration or after rollback
                 // reuses its snapshot id for a different commit.
-                let retained = self.tag_manager().list_all().await;
+                // Cached tags cannot prove current snapshot retention.
+                let retained = self.tag_manager().without_tag_cache().list_all().await;
                 if retained.as_ref().is_ok_and(|tags| {
                     tags.iter()
                         .any(|(_, stored)| snapshot.has_same_read_metadata(stored))

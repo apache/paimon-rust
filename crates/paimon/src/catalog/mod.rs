@@ -20,6 +20,7 @@
 //! Design aligns with [Paimon Java Catalog](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/catalog/Catalog.java)
 //! and follows API patterns from Apache Iceberg Rust.
 
+mod caching_catalog;
 mod database;
 mod factory;
 mod filesystem;
@@ -32,6 +33,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::{Error, Result};
+pub use caching_catalog::CachingCatalog;
+pub(crate) use caching_catalog::{InvalidateOnDrop, TagCache};
 pub use database::*;
 pub use factory::*;
 pub use filesystem::*;
@@ -382,6 +385,9 @@ pub trait Catalog: Send + Sync {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+
+    /// Discard metadata cached for a table before the next lookup.
+    fn invalidate_table(&self, _identifier: &Identifier) {}
 
     // ======================= database methods ===============================
 

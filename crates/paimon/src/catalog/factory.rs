@@ -114,7 +114,8 @@ impl CatalogFactory {
     /// Create a REST catalog.
     async fn create_rest_catalog(options: Options) -> Result<Arc<dyn Catalog>> {
         let catalog = RESTCatalog::new(options, true).await?;
-        Ok(Arc::new(catalog))
+        let options = catalog.options().clone();
+        super::CachingCatalog::wrap(Arc::new(catalog), &options)
     }
 }
 
