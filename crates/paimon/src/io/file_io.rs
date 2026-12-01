@@ -88,7 +88,8 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)>;
 
     /// Return the current generation of reader credentials, refreshing them
-    /// first if needed. `None` disables cross-scan reader reuse for providers
+    /// first if needed. The generation must increase when existing handles
+    /// become stale. `None` disables cross-scan reader reuse for providers
     /// that cannot identify when their existing file handles become stale.
     async fn reader_cache_epoch(&self) -> crate::Result<Option<u64>> {
         Ok(None)

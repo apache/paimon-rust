@@ -4353,6 +4353,26 @@ async fn test_btree_reader_cache_reuses_opened_shard_across_scanners() {
         .with_reader_cache(Arc::clone(&cache), 1);
     scanner.evaluate(&int_eq("id", 0, 20)).await.unwrap();
     assert_eq!(cache.readers.lock().unwrap().0.len(), 1);
+
+    // A scan that observed epoch 0 before the refresh attaches after epoch 1
+    // has already populated the cache.
+    let delayed_scan =
+        GlobalIndexScanner::create(&io, &path, 4, i64::MAX, i64::MAX, &entries, &fields)
+            .unwrap()
+            .unwrap()
+            .with_reader_cache(Arc::clone(&cache), 0);
+    let result = delayed_scan
+        .evaluate(&int_eq("id", 0, 20))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(10, 10)]);
+    {
+        let state = cache.readers.lock().unwrap();
+        assert_eq!(state.2, 1);
+        assert_eq!(state.0.len(), 1);
+    }
+
     cache.data_block_cache(1);
     assert!(cache.readers.lock().unwrap().0.is_empty());
 }

@@ -113,7 +113,8 @@ impl SharedBTreeReaderCache {
 
     fn set_epoch(&self, epoch: u64) {
         let mut state = self.readers.lock().unwrap();
-        if state.2 != epoch {
+        // A scan can arrive late with a generation older than the one already in use.
+        if epoch > state.2 {
             state.0.clear();
             state.1 = 0;
             state.2 = epoch;
