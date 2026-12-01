@@ -27,7 +27,7 @@ use crate::spec::types::{ArrayType, DataType, MapType, MultisetType, RowType};
 use crate::spec::{
     remove_field_scoped_options, rename_field_scoped_options,
     validate_no_aggregation_on_sequence_field, AggregationConfig, BlobType, ColumnMove,
-    ColumnMoveType, PartialUpdateConfig,
+    ColumnMoveType, PartialUpdateConfig, TableType,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -801,6 +801,10 @@ impl TableSchema {
             });
         }
 
+        // Older tables may have an unsupported spelling. Keep unrelated ALTERs possible.
+        if new_schema.options.get(MERGE_ENGINE_OPTION) != self.options.get(MERGE_ENGINE_OPTION) {
+            Schema::validate_merge_engine(&new_schema.options)?;
+        }
         Schema::validate_final_schema(
             &new_schema.fields,
             &new_schema.partition_keys,
@@ -2117,6 +2121,20 @@ impl Schema {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn validate_merge_engine(options: &HashMap<String, String>) -> crate::Result<()> {
+        let core_options = CoreOptions::new(options);
+        let table_type = core_options.table_type()?;
+        // Only the Paimon file-store writer parses the merge engine.
+        if table_type == TableType::FormatTable || table_type.requires_table_engine() {
+            return Ok(());
+        }
+
+        core_options
+            .merge_engine()
+            .map(|_| ())
+            .map_err(Self::options_error_to_config_invalid)
     }
 
     fn validate_first_row_changelog_producer(

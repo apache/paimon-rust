@@ -468,6 +468,7 @@ impl Catalog for FileSystemCatalog {
         // todo: consider with lock
         if !table_exists {
             creation.validate_fields_for_create()?;
+            Schema::validate_merge_engine(creation.options())?;
             self.file_io.mkdirs(&table_path).await?;
             let table_schema = TableSchema::new(0, object_schema.as_ref().unwrap_or(&creation));
             self.save_table_schema(&table_path, &table_schema).await?;
@@ -1104,6 +1105,162 @@ mod tests {
             .await
             .is_ok());
         catalog.get_table(&identifier).await.unwrap();
+    }
+
+    fn merge_engine_schema(value: &str) -> Schema {
+        Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("merge-engine", value)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_merge_engine_before_publishing_schema() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "t");
+
+        for value in ["PARTIAL_UPDATE", " partial-update "] {
+            let error = catalog
+                .create_table(&id, merge_engine_schema(value), false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::ConfigInvalid { message } if message.contains("merge-engine"))
+            );
+            assert!(!catalog.table_exists(&id).await.unwrap());
+        }
+
+        catalog
+            .create_table(&id, merge_engine_schema("PARTIAL-UPDATE"), false)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert_eq!(table.schema().options()["merge-engine"], "PARTIAL-UPDATE");
+        table.new_write_builder().new_write().unwrap();
+    }
+
+    #[tokio::test]
+    async fn alter_rejects_invalid_merge_engine_before_publishing_schema() {
+        let catalog = create_memory_catalog();
+        let id = setup_table(&catalog, merge_engine_schema("deduplicate")).await;
+
+        for value in ["PARTIAL_UPDATE", " partial-update "] {
+            let change = SchemaChange::set_option("merge-engine".into(), value.into());
+            let error = catalog
+                .alter_table(&id, vec![change], false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::ConfigInvalid { message } if message.contains("merge-engine"))
+            );
+            let table = catalog.get_table(&id).await.unwrap();
+            assert_eq!(table.schema().id(), 0);
+            assert_eq!(table.schema().options()["merge-engine"], "deduplicate");
+        }
+    }
+
+    #[tokio::test]
+    async fn format_table_preserves_merge_engine_on_create_and_alter() {
+        let catalog = create_memory_catalog();
+        let schema = || {
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option("type", "format-table")
+                .option("file.format", "parquet")
+        };
+        let altered = setup_table(&catalog, schema().build().unwrap()).await;
+        let created = Identifier::new(altered.database(), "created");
+        let value = "PARTIAL_UPDATE";
+        let schema_with_option = schema().option("merge-engine", value).build().unwrap();
+        let create_result = catalog
+            .create_table(&created, schema_with_option, false)
+            .await;
+        let change = SchemaChange::set_option("merge-engine".into(), value.into());
+        let alter_result = catalog.alter_table(&altered, vec![change], false).await;
+        assert!(
+            create_result.is_ok() && alter_result.is_ok(),
+            "CREATE returned {create_result:?}, ALTER returned {alter_result:?}"
+        );
+
+        for id in [created, altered] {
+            let table = catalog.get_table(&id).await.unwrap();
+            assert_eq!(table.schema().options()["merge-engine"], value);
+            table.new_write_builder().new_write().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_tables_preserve_merge_engine_on_create_and_alter() {
+        for table_type in [
+            TableType::IcebergTable,
+            TableType::LanceTable,
+            TableType::ObjectTable,
+        ] {
+            let catalog = create_memory_catalog();
+            let schema = || {
+                Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .option("type", table_type.as_str())
+            };
+            let altered = setup_table(&catalog, schema().build().unwrap()).await;
+            let created = Identifier::new(altered.database(), "created");
+            let value = "PARTIAL_UPDATE";
+            let schema_with_option = schema().option("merge-engine", value).build().unwrap();
+            let create_result = catalog
+                .create_table(&created, schema_with_option, false)
+                .await;
+            let change = SchemaChange::set_option("merge-engine".into(), value.into());
+            let alter_result = catalog.alter_table(&altered, vec![change], false).await;
+            assert!(
+                create_result.is_ok() && alter_result.is_ok(),
+                "{table_type} CREATE returned {create_result:?}, ALTER returned {alter_result:?}"
+            );
+
+            for id in [created, altered] {
+                let (_, stored) = catalog.fetch_table_schema(&id).await.unwrap();
+                assert_eq!(stored.options()["merge-engine"], value);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_merge_engine_allows_unrelated_changes_and_correction() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "legacy");
+        let legacy = TableSchema::new(0, &merge_engine_schema("PARTIAL_UPDATE"));
+        catalog
+            .save_table_schema(&catalog.table_path(&id), &legacy)
+            .await
+            .unwrap();
+
+        let comment = SchemaChange::update_comment(Some("still accessible".into()));
+        catalog
+            .alter_table(&id, vec![comment], false)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert_eq!(table.schema().comment(), Some("still accessible"));
+        assert_eq!(table.schema().options()["merge-engine"], "PARTIAL_UPDATE");
+
+        let change = SchemaChange::set_option("merge-engine".into(), "PARTIAL-UPDATE".into());
+        catalog.alter_table(&id, vec![change], false).await.unwrap();
+        let corrected = catalog.get_table(&id).await.unwrap();
+        assert_eq!(
+            corrected.schema().options()["merge-engine"],
+            "PARTIAL-UPDATE"
+        );
+        corrected.new_write_builder().new_write().unwrap();
     }
 
     #[tokio::test]
