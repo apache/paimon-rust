@@ -31,7 +31,7 @@ use tempfile::TempDir;
 
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
 use paimon::common::{CatalogOptions, Options};
-use paimon::spec::{BigIntType, DataType, IntType, Schema, SchemaChange, VarCharType};
+use paimon::spec::{BigIntType, DataType, IntType, Schema, SchemaChange, Snapshot, VarCharType};
 
 use paimon_rest_server::FsRestCatalogServer;
 
@@ -244,6 +244,25 @@ async fn test_write_commit_read_roundtrip() {
     assert!(!messages.is_empty(), "expected at least one commit message");
     write_builder.new_commit().commit(messages).await.unwrap();
 
+    let snapshot = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    let env = table.rest_env().unwrap();
+    assert!(env
+        .api()
+        .commit_snapshot(
+            &ident,
+            env.uuid(),
+            None,
+            &proposed_snapshot(&snapshot, snapshot.id() + 1),
+            &[],
+        )
+        .await
+        .unwrap());
+
     // Read back.
     let table = cat.get_table(&ident).await.unwrap();
     let read_builder = table.new_read_builder();
@@ -256,6 +275,128 @@ async fn test_write_commit_read_roundtrip() {
         total += batch.num_rows();
     }
     assert_eq!(total, 3, "expected 3 rows read back, got {total}");
+}
+
+fn proposed_snapshot(snapshot: &Snapshot, id: i64) -> Snapshot {
+    let mut value = serde_json::to_value(snapshot).unwrap();
+    value["id"] = serde_json::json!(id);
+    value["uuid"] = serde_json::json!(format!("proposed-{id}"));
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn exclusive_create_and_commit_use_the_created_table_identity() {
+    let ctx = setup().await;
+    let catalog = &ctx.catalog;
+    catalog
+        .create_database("ctas_db", false, HashMap::new())
+        .await
+        .unwrap();
+    let identifier = Identifier::new("ctas_db", "target");
+    let (first, second) = tokio::join!(
+        catalog.create_table_exclusive(&identifier, append_only_schema()),
+        catalog.create_table_exclusive(&identifier, append_only_schema()),
+    );
+    let table = match (first, second) {
+        (Ok(table), Err(paimon::Error::TableAlreadyExist { .. }))
+        | (Err(paimon::Error::TableAlreadyExist { .. }), Ok(table)) => table,
+        results => panic!("expected one exclusive creator, got {results:?}"),
+    };
+    let uuid = table.creation_uuid().unwrap();
+    table.check_creation_identity().await.unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&sample_batch()).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    let snapshot = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    let api = table.rest_env().unwrap().api();
+    for (id, base_uuid) in [
+        (snapshot.id() + 1, Some("stale-base")),
+        (snapshot.id() + 1, None),
+        (snapshot.id() + 2, snapshot.uuid()),
+    ] {
+        let accepted = api
+            .commit_snapshot(
+                &identifier,
+                uuid,
+                base_uuid,
+                &proposed_snapshot(&snapshot, id),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!accepted, "accepted snapshot {id} with base {base_uuid:?}");
+    }
+    assert_eq!(
+        table
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        snapshot.id()
+    );
+
+    catalog
+        .alter_table(
+            &identifier,
+            vec![SchemaChange::update_column_comment(
+                "id".into(),
+                "row id".into(),
+            )],
+            false,
+        )
+        .await
+        .unwrap();
+    let reloaded = catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(reloaded.schema().id(), 1);
+    assert_eq!(reloaded.rest_env().unwrap().uuid(), uuid);
+    let builder = reloaded.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&sample_batch()).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    assert_eq!(
+        reloaded
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        snapshot.id() + 1
+    );
+
+    catalog.drop_table(&identifier, false).await.unwrap();
+    let replacement = catalog
+        .create_table_exclusive(&identifier, append_only_schema())
+        .await
+        .unwrap();
+    assert_ne!(replacement.creation_uuid(), Some(uuid));
+    assert!(table.check_creation_identity().await.is_err());
+    let error = api
+        .commit_snapshot(&identifier, uuid, None, &snapshot, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed before snapshot publication"),
+        "{error}"
+    );
+    assert!(replacement
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

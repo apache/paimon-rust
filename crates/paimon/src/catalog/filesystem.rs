@@ -20,13 +20,14 @@
 //! Reference: [org.apache.paimon.catalog.FileSystemCatalog](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/FileSystemCatalog.java)
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::api::GetTagResponse;
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
 use crate::common::{CatalogOptions, Options};
 use crate::error::{ConfigInvalidSnafu, Error, Result};
 use crate::io::cache::{create_local_cache, LocalCache};
-use crate::io::FileIO;
+use crate::io::{AtomicPublication, FileIO};
 use crate::spec::{
     CoreOptions, Schema, Snapshot, TableSchema, TableType, INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
     PRIMARY_KEY_NULLABLE_OPTION, TABLE_TYPE_OPTION,
@@ -43,8 +44,53 @@ const SCHEMA_DIR: &str = "schema";
 /// Prefix for schema files (under the schema directory).
 const SCHEMA_PREFIX: &str = "schema-";
 
+// Protect the generation check and snapshot publication from Rust catalog DDL
+// in this process, including DDL through a different catalog instance.
+static TABLE_LIFECYCLE: [tokio::sync::RwLock<()>; 64] =
+    [const { tokio::sync::RwLock::const_new(()) }; 64];
+
 fn make_path(parent: &str, child: &str) -> String {
     format!("{parent}/{child}")
+}
+
+fn serialize_table_schema(schema: &TableSchema) -> Result<Bytes> {
+    serde_json::to_vec(schema)
+        .map(Bytes::from)
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Failed to serialize schema: {error}"),
+            source: Some(Box::new(error)),
+        })
+}
+
+fn warehouse_lifecycle(file_io: &FileIO, warehouse: &str) -> &'static tokio::sync::RwLock<()> {
+    let mut hasher = DefaultHasher::new();
+    let local = warehouse.starts_with('/')
+        || warehouse.starts_with("file:")
+        || crate::io::looks_like_windows_drive_path(warehouse);
+    let local_warehouse = if local {
+        file_io.create_static(warehouse).ok()
+    } else {
+        None
+    };
+    if let Some((operator, relative_path)) = local_warehouse {
+        let relative = opendal::raw::normalize_path(&relative_path);
+        let path =
+            std::path::Path::new(&operator.info().root()).join(relative.trim_start_matches('/'));
+        // A new warehouse can start below an existing symlinked directory.
+        let canonical = path.ancestors().find_map(|parent| {
+            let prefix = parent.canonicalize().ok()?;
+            Some(prefix.join(path.strip_prefix(parent).ok()?))
+        });
+        canonical.as_deref().unwrap_or(&path).hash(&mut hasher);
+    } else if let Some((_, location)) = warehouse.split_once("://").filter(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("s3") || scheme.eq_ignore_ascii_case("s3a")
+    }) {
+        let location = opendal::raw::normalize_path(location);
+        ("s3", location.trim_end_matches('/')).hash(&mut hasher);
+    } else {
+        warehouse.trim_end_matches('/').hash(&mut hasher);
+    }
+    &TABLE_LIFECYCLE[hasher.finish() as usize % TABLE_LIFECYCLE.len()]
 }
 
 /// Filesystem catalog implementation.
@@ -73,6 +119,7 @@ pub struct FileSystemCatalog {
     warehouse: String,
     options: Options,
     local_cache: Option<std::sync::Arc<LocalCache>>,
+    lifecycle: &'static tokio::sync::RwLock<()>,
 }
 
 impl FileSystemCatalog {
@@ -116,12 +163,14 @@ impl FileSystemCatalog {
             file_io_builder = file_io_builder.with_local_cache(local_cache.clone());
         }
         let file_io = file_io_builder.build()?;
+        let lifecycle = warehouse_lifecycle(&file_io, &warehouse);
 
         Ok(Self {
             file_io,
             warehouse,
             options,
             local_cache,
+            lifecycle,
         })
     }
 
@@ -219,6 +268,60 @@ impl FileSystemCatalog {
         Ok((table_path, schema))
     }
 
+    /// Fetch catalog metadata and its REST identity from the same table incarnation.
+    pub async fn fetch_table_schema_with_id(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<(String, TableSchema, String)> {
+        let _lifecycle = self.lifecycle.read().await;
+        let (location, schema) = self.fetch_table_schema(identifier).await?;
+        let uuid = self
+            .table_creation_uuid(identifier)
+            .await?
+            .unwrap_or_else(|| identifier.full_name());
+        Ok((location, schema, uuid))
+    }
+
+    async fn table_creation_uuid(&self, identifier: &Identifier) -> Result<Option<String>> {
+        SchemaManager::new(self.file_io.clone(), self.table_path(identifier))
+            .creation_uuid()
+            .await
+    }
+
+    /// Publish a REST snapshot against the current table and snapshot identities.
+    pub async fn commit_snapshot_for_table(
+        &self,
+        identifier: &Identifier,
+        table_id: Option<&str>,
+        base_snapshot_uuid: Option<&str>,
+        snapshot: &Snapshot,
+    ) -> Result<bool> {
+        let _lifecycle = self.lifecycle.read().await;
+        let table = self.get_table(identifier).await?;
+        let creation_uuid = self.table_creation_uuid(identifier).await?;
+        let legacy_id = identifier.full_name();
+        let expected = creation_uuid.as_deref().unwrap_or(&legacy_id);
+        if table_id.unwrap_or(&legacy_id) != expected {
+            return Err(Error::DataInvalid {
+                message: format!("Table '{identifier}' changed before snapshot publication"),
+                source: None,
+            });
+        }
+        let manager = table.snapshot_manager();
+        let current = manager.get_latest_snapshot().await?;
+        let next_id = current
+            .as_ref()
+            .map_or(Some(1), |head| head.id().checked_add(1));
+        // Older REST clients can omit the base UUID for ordinary CREATE tables.
+        let check_base = creation_uuid.is_some() || base_snapshot_uuid.is_some();
+        if next_id != Some(snapshot.id())
+            || (check_base && base_snapshot_uuid != current.as_ref().and_then(Snapshot::uuid))
+        {
+            return Ok(false);
+        }
+        manager.commit_snapshot(snapshot).await
+    }
+
     fn build_table(
         &self,
         identifier: &Identifier,
@@ -259,15 +362,68 @@ impl FileSystemCatalog {
         self.file_io.mkdirs(&schema_dir).await?;
         let schema_path = self.schema_file_path(table_path, schema.id());
         let output_file = self.file_io.new_output(&schema_path)?;
-        let content =
-            Bytes::from(
-                serde_json::to_string(schema).map_err(|e| Error::DataInvalid {
-                    message: format!("Failed to serialize schema: {e}"),
-                    source: Some(Box::new(e)),
-                })?,
-            );
-        output_file.write(content).await?;
-        Ok(())
+        output_file.write(serialize_table_schema(schema)?).await
+    }
+
+    async fn create_table_with_publication(
+        &self,
+        identifier: &Identifier,
+        creation: Schema,
+        ignore_if_exists: bool,
+        publication: AtomicPublication,
+    ) -> Result<Option<TableSchema>> {
+        identifier.validate()?;
+        identifier.validate_new_table_name()?;
+        let declared = CoreOptions::new(creation.options()).table_type()?;
+
+        let table_path = self.table_path(identifier);
+        let object_schema = if declared == TableType::ObjectTable {
+            Some(ObjectTable::normalize_creation(&creation, &table_path)?)
+        } else {
+            None
+        };
+        let table_exists = self.table_exists(identifier).await?;
+
+        if !ignore_if_exists && table_exists {
+            return Err(Error::TableAlreadyExist {
+                full_name: identifier.full_name(),
+            });
+        }
+
+        if !self.database_exists(identifier.database()).await? {
+            return Err(Error::DatabaseNotExist {
+                database: identifier.database().to_string(),
+            });
+        }
+
+        if !table_exists {
+            creation.validate_fields_for_create()?;
+            // Another catalog may have dropped a table at this path with cached schema or snapshots.
+            self.file_io.invalidate_directory_cache(&table_path).await?;
+            self.file_io
+                .mkdirs(&self.schema_dir_path(&table_path))
+                .await?;
+            let mut table_schema = TableSchema::new(0, object_schema.as_ref().unwrap_or(&creation));
+            if publication == AtomicPublication::Required {
+                table_schema.set_creation_uuid(uuid::Uuid::new_v4().to_string());
+            }
+            let created = self
+                .file_io
+                .publish_new_file(
+                    &self.schema_file_path(&table_path, 0),
+                    serialize_table_schema(&table_schema)?,
+                    publication,
+                )
+                .await?;
+            if !created && !ignore_if_exists {
+                return Err(Error::TableAlreadyExist {
+                    full_name: identifier.full_name(),
+                });
+            }
+            return Ok(created.then_some(table_schema));
+        }
+
+        Ok(None)
     }
 
     /// Check if a database exists.
@@ -354,6 +510,7 @@ impl Catalog for FileSystemCatalog {
         cascade: bool,
     ) -> Result<()> {
         Identifier::validate_database_name(name)?;
+        let _lifecycle = self.lifecycle.write().await;
 
         let path = self.database_path(name);
 
@@ -377,6 +534,17 @@ impl Catalog for FileSystemCatalog {
 
         self.file_io.delete_dir(&path).await?;
         Ok(())
+    }
+
+    async fn check_table_exists(&self, identifier: &Identifier) -> Result<()> {
+        match self.fetch_table_schema(identifier).await {
+            Ok(_) => Ok(()),
+            Err(error @ Error::TableNotExist { .. }) => {
+                self.get_database(identifier.database()).await?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn get_table(&self, identifier: &Identifier) -> Result<Table> {
@@ -440,44 +608,39 @@ impl Catalog for FileSystemCatalog {
         creation: Schema,
         ignore_if_exists: bool,
     ) -> Result<()> {
-        identifier.validate()?;
-        identifier.validate_new_table_name()?;
-        // Never persist a type nothing can load.
-        let declared = CoreOptions::new(creation.options()).table_type()?;
+        self.create_table_with_publication(
+            identifier,
+            creation,
+            ignore_if_exists,
+            AtomicPublication::IfSupported,
+        )
+        .await
+        .map(|_| ())
+    }
 
-        let table_path = self.table_path(identifier);
-        let object_schema = if declared == TableType::ObjectTable {
-            Some(ObjectTable::normalize_creation(&creation, &table_path)?)
-        } else {
-            None
-        };
-        let table_exists = self.table_exists(identifier).await?;
-
-        if !ignore_if_exists && table_exists {
-            return Err(Error::TableAlreadyExist {
-                full_name: identifier.full_name(),
+    async fn create_table_exclusive(
+        &self,
+        identifier: &Identifier,
+        creation: Schema,
+    ) -> Result<Table> {
+        if CoreOptions::new(creation.options()).table_type()? != TableType::Table {
+            return Err(Error::Unsupported {
+                message: "Exclusive creation requires a native Paimon table".to_string(),
             });
         }
-
-        if !self.database_exists(identifier.database()).await? {
-            return Err(Error::DatabaseNotExist {
-                database: identifier.database().to_string(),
-            });
-        }
-
-        // todo: consider with lock
-        if !table_exists {
-            creation.validate_fields_for_create()?;
-            self.file_io.mkdirs(&table_path).await?;
-            let table_schema = TableSchema::new(0, object_schema.as_ref().unwrap_or(&creation));
-            self.save_table_schema(&table_path, &table_schema).await?;
-        }
-
-        Ok(())
+        let schema = self
+            .create_table_with_publication(identifier, creation, false, AtomicPublication::Required)
+            .await?
+            .expect("successful exclusive creation publishes the initial schema");
+        let uuid = schema.creation_uuid().unwrap().to_owned();
+        Ok(self
+            .build_table(identifier, self.table_path(identifier), schema)?
+            .with_creation_identity(uuid, Some(self.lifecycle)))
     }
 
     async fn drop_table(&self, identifier: &Identifier, ignore_if_not_exists: bool) -> Result<()> {
         identifier.validate()?;
+        let _lifecycle = self.lifecycle.write().await;
 
         let table_path = self.table_path(identifier);
 
@@ -506,6 +669,7 @@ impl Catalog for FileSystemCatalog {
         from.validate()?;
         to.validate()?;
         to.validate_new_table_name()?;
+        let _lifecycle = self.lifecycle.write().await;
 
         let from_path = self.table_path(from);
         let to_path = self.table_path(to);
@@ -861,19 +1025,113 @@ mod tests {
         FileSystemCatalog::new(options).unwrap()
     }
 
-    #[test]
-    fn test_filesystem_catalog_builds_local_cache_from_catalog_options() {
-        let warehouse = TempDir::new().unwrap();
+    #[tokio::test]
+    async fn test_cached_catalog_reads_the_recreated_table_schema() {
+        let (warehouse, other) = create_test_catalog();
+        let cache_dir = TempDir::new().unwrap();
         let mut options = Options::new();
         options.set(
             CatalogOptions::WAREHOUSE,
             warehouse.path().to_string_lossy(),
         );
         options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        options.set(
+            CatalogOptions::LOCAL_CACHE_DIR,
+            cache_dir.path().to_string_lossy(),
+        );
 
         let catalog = FileSystemCatalog::new(options).unwrap();
-
         assert!(catalog.file_io().has_local_cache());
+        let id = Identifier::new("db", "t");
+        other
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        other
+            .create_table(&id, testing_schema(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.get_table(&id).await.unwrap().schema().fields()[0].name(),
+            "id"
+        );
+
+        other.drop_table(&id, false).await.unwrap();
+        let schema = Schema::builder()
+            .column(
+                "replacement",
+                crate::spec::DataType::Int(crate::spec::IntType::new()),
+            )
+            .build()
+            .unwrap();
+        catalog.create_table_exclusive(&id, schema).await.unwrap();
+        assert_eq!(
+            catalog.get_table(&id).await.unwrap().schema().fields()[0].name(),
+            "replacement"
+        );
+    }
+
+    #[cfg(all(feature = "storage-fs", unix))]
+    #[tokio::test]
+    async fn exclusive_create_handle_rejects_publication_after_replacement() {
+        let warehouse_root = TempDir::new().unwrap();
+        let alias_root = TempDir::new().unwrap();
+        let alias = alias_root.path().join("root");
+        std::os::unix::fs::symlink(warehouse_root.path(), &alias).unwrap();
+        let mut options = Options::new();
+        options.set(
+            CatalogOptions::WAREHOUSE,
+            warehouse_root.path().join("warehouse").to_string_lossy(),
+        );
+        let catalog = FileSystemCatalog::new(options.clone()).unwrap();
+        options.set(
+            CatalogOptions::WAREHOUSE,
+            format!("file:{}", alias.join("warehouse").display()),
+        );
+        let alternate = FileSystemCatalog::new(options).unwrap();
+        assert!(std::ptr::eq(catalog.lifecycle, alternate.lifecycle));
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "target");
+        let table = catalog
+            .create_table_exclusive(&id, testing_schema())
+            .await
+            .unwrap();
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        let schema = crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![std::sync::Arc::new(arrow_array::Int32Array::from(vec![11]))],
+        )
+        .unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        writer.close().await;
+
+        alternate.drop_table(&id, false).await.unwrap();
+        alternate
+            .create_table(&id, testing_schema(), false)
+            .await
+            .unwrap();
+        let error = builder.new_commit().commit(messages).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed after exclusive creation"),
+            "{error}"
+        );
+        assert!(catalog
+            .get_table(&id)
+            .await
+            .unwrap()
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -889,6 +1147,17 @@ mod tests {
             &catalog.file_io().blob_index_cache(),
             &derived.blob_index_cache()
         ));
+    }
+
+    #[cfg(feature = "storage-s3")]
+    #[test]
+    fn s3_warehouse_scheme_aliases_share_the_lifecycle_lock() {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, "s3://bucket/warehouse");
+        let catalog = FileSystemCatalog::new(options.clone()).unwrap();
+        options.set(CatalogOptions::WAREHOUSE, "s3a://bucket//warehouse/");
+        let alternate = FileSystemCatalog::new(options).unwrap();
+        assert!(std::ptr::eq(catalog.lifecycle, alternate.lifecycle));
     }
 
     fn testing_schema() -> Schema {
@@ -1756,6 +2025,209 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn test_table_creation_without_atomic_publication() {
+        use futures::TryStreamExt;
+
+        let (temp, mut catalog) = create_test_catalog();
+        let mut config = opendal_service_fs::FsConfig::default();
+        config.root = Some("/".into());
+        let operator = opendal::Operator::from_config(config).unwrap().layer(
+            opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
+                cap.rename_with_if_not_exists = false;
+                cap.write_with_if_not_exists = false;
+                cap
+            }),
+        );
+        catalog.file_io = crate::io::FileIOBuilder::new("file")
+            .with_fs_operator(operator)
+            .build()
+            .unwrap();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+
+        let data = temp.path().join("existing");
+        std::fs::create_dir(&data).unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [42])).unwrap();
+        let file = std::fs::File::create(data.join("part.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let identifier = Identifier::new("db", "registered");
+        assert!(matches!(
+            catalog
+                .create_table_exclusive(&identifier, testing_schema())
+                .await,
+            Err(Error::IoUnsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.get_table(&identifier).await,
+            Err(Error::TableNotExist { .. })
+        ));
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .option("type", "format-table")
+            .option("file.format", "parquet")
+            .option("path", data.to_str().unwrap())
+            .build()
+            .unwrap();
+        catalog
+            .create_table(&identifier, schema, false)
+            .await
+            .unwrap();
+        catalog
+            .create_table(&identifier, testing_schema(), true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.create_table(&identifier, testing_schema(), false).await,
+            Err(Error::TableAlreadyExist { full_name }) if full_name == identifier.full_name()
+        ));
+        let table = catalog.get_table(&identifier).await.unwrap();
+        let builder = table.new_read_builder();
+        let plan = builder.new_scan().plan().await.unwrap();
+        let batches = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), batch.columns());
+
+        assert!(matches!(
+            catalog.create_table_exclusive(&identifier, testing_schema()).await,
+            Err(Error::TableAlreadyExist { full_name }) if full_name == identifier.full_name()
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_create_table_propagates_a_failed_conditional_rename() {
+        let (_warehouse, mut catalog) = create_test_catalog();
+        let operator = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
+            .unwrap()
+            .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
+                cap.rename = true;
+                cap.rename_with_if_not_exists = true;
+                cap
+            }));
+        catalog.file_io = crate::io::FileIOBuilder::new("file")
+            .with_fs_operator(operator)
+            .build()
+            .unwrap();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "t");
+        let schema_dir = catalog.schema_dir_path(&catalog.table_path(&id));
+        let other_staged_schema = format!("{schema_dir}/schema-0.tmp-other");
+        catalog
+            .file_io
+            .new_output(&other_staged_schema)
+            .unwrap()
+            .write(Bytes::from_static(b"other creator"))
+            .await
+            .unwrap();
+        for (exclusive, ignore) in [(false, false), (false, true), (true, false)] {
+            let result = if exclusive {
+                catalog
+                    .create_table_exclusive(&id, testing_schema())
+                    .await
+                    .map(|_| ())
+            } else {
+                catalog.create_table(&id, testing_schema(), ignore).await
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::IoUnexpected { ref source, .. } if source.kind() == opendal::ErrorKind::Unsupported)
+            );
+            assert!(matches!(
+                catalog.get_table(&id).await,
+                Err(Error::TableNotExist { .. })
+            ));
+            let files = catalog.file_io.list_status(&schema_dir).await.unwrap();
+            assert_eq!(
+                files.iter().map(|file| &file.path).collect::<Vec<_>>(),
+                [&other_staged_schema]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_atomically_rejects_a_raced_creator() {
+        #[derive(Debug)]
+        struct SharedMemoryStorage {
+            operator: opendal::Operator,
+            publication: tokio::sync::Barrier,
+        }
+
+        #[async_trait]
+        impl crate::io::FileIOProvider for SharedMemoryStorage {
+            async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
+                Ok((
+                    self.operator.clone(),
+                    path.trim_start_matches("memory:/").into(),
+                ))
+            }
+
+            async fn write_atomic_if_not_exists(
+                &self,
+                _path: &str,
+                _bytes: Bytes,
+            ) -> Result<Option<bool>> {
+                self.publication.wait().await;
+                Ok(None)
+            }
+        }
+
+        for ignore_if_exists in [false, true] {
+            let storage = std::sync::Arc::new(SharedMemoryStorage {
+                operator:
+                    opendal::Operator::from_config(opendal::services::MemoryConfig::default())
+                        .unwrap(),
+                publication: tokio::sync::Barrier::new(2),
+            });
+            let mut first = create_memory_catalog();
+            let mut second = create_memory_catalog();
+            first.file_io = first.file_io.clone().with_provider(storage.clone());
+            second.file_io = second.file_io.clone().with_provider(storage);
+            first
+                .create_database("db", false, HashMap::new())
+                .await
+                .unwrap();
+            let identifier = Identifier::new("db", "raced");
+            let schema = |name: &str| {
+                Schema::builder()
+                    .column(name, DataType::Int(IntType::new()))
+                    .build()
+                    .unwrap()
+            };
+            let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(
+                    first.create_table_exclusive(&identifier, schema("first")),
+                    second.create_table(&identifier, schema("second"), ignore_if_exists),
+                )
+            })
+            .await
+            .unwrap();
+            let winner = match (a, b) {
+                (Ok(_), Ok(())) if ignore_if_exists => "first",
+                (Ok(_), Err(Error::TableAlreadyExist { .. })) if !ignore_if_exists => "first",
+                (Err(Error::TableAlreadyExist { .. }), Ok(())) => "second",
+                results => panic!("unexpected creation results: {results:?}"),
+            };
+            let table = first.get_table(&identifier).await.unwrap();
+            assert_eq!(table.schema().fields()[0].name(), winner);
+        }
+    }
+
     #[tokio::test]
     async fn test_create_table_rejects_an_unknown_type() {
         let (_temp_dir, catalog) = create_test_catalog();
@@ -2195,13 +2667,20 @@ mod tests {
             "events$malformed$snapshots",
         ] {
             let identifier = Identifier::new("db1", name);
-            let result = catalog
-                .create_table(&identifier, testing_schema(), true)
-                .await;
-            assert!(
-                matches!(result, Err(Error::IdentifierInvalid { .. })),
-                "{result:?}"
-            );
+            for result in [
+                catalog
+                    .create_table(&identifier, testing_schema(), true)
+                    .await,
+                catalog
+                    .create_table_exclusive(&identifier, testing_schema())
+                    .await
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::IdentifierInvalid { .. })),
+                    "{result:?}"
+                );
+            }
             assert!(!catalog.table_exists(&identifier).await.unwrap());
         }
     }
