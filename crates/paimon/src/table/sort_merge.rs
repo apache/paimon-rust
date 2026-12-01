@@ -430,8 +430,8 @@ impl MergeFunction for FirstRowMergeFunction {
 /// group sequence is newer or equal and reversed accumulation when it is
 /// older, matching Java `PartialUpdateMergeFunction`.
 ///
-/// DELETE / UPDATE_BEFORE rows are ignored when `ignore-delete=true` and
-/// treated as unsupported otherwise.
+/// If a configured deletion group accepts a DELETE, remove the whole row
+/// and skip field-level retractions for that record.
 #[derive(Debug)]
 pub(crate) struct PartialUpdateMergeFunction {
     ignore_delete: bool,
@@ -779,7 +779,7 @@ impl PartialUpdateMergeFunction {
         let mut initialized = false;
         let mut latest_row = None;
 
-        for row_idx in ordered_row_indices {
+        'rows: for row_idx in ordered_row_indices {
             let row = &rows[row_idx];
             let kind = RowKind::from_value(row.value_kind)?;
             if !kind.is_add() {
@@ -806,17 +806,17 @@ impl PartialUpdateMergeFunction {
                 }
                 latest_row = Some(row);
                 if self.sequence_group_enabled {
-                    let mut full_delete = false;
-                    for (group_idx, group) in self.sequence_groups.iter().enumerate() {
+                    let group_order = |index: usize, current| -> crate::Result<_> {
+                        let group = &self.sequence_groups[index];
                         let sequence_is_empty = group.sequence_indices.iter().all(|&index| {
                             batch_buffer[row.batch_idx]
                                 .column_for_output(index, source_output_col_indices)
                                 .is_null(row.row_idx)
                         });
                         if sequence_is_empty {
-                            continue;
+                            return Ok(None);
                         }
-                        let ordering = match group_sequence_rows[group_idx] {
+                        let ordering = match current {
                             None => Ordering::Greater,
                             Some((current_batch, current_row)) => compare_sequence_group_rows(
                                 row.batch_idx,
@@ -828,17 +828,39 @@ impl PartialUpdateMergeFunction {
                                 source_output_col_indices,
                             )?,
                         };
-                        let advance = ordering.is_ge();
-                        if advance
-                            && kind == RowKind::Delete
-                            && group
+                        Ok(Some(ordering))
+                    };
+                    if kind == RowKind::Delete && !self.sequence_group_partial_delete.is_empty() {
+                        for (index, group) in self.sequence_groups.iter().enumerate() {
+                            if group
                                 .sequence_indices
                                 .iter()
-                                .any(|index| self.sequence_group_partial_delete.contains(index))
-                        {
-                            full_delete = true;
-                            break;
+                                .any(|field| self.sequence_group_partial_delete.contains(field))
+                                && group_order(index, group_sequence_rows[index])?
+                                    .is_some_and(|ord| ord.is_ge())
+                            {
+                                current_delete_row = true;
+                                meet_delete = true;
+                                Self::replace_with_source(
+                                    &mut selected_by_col,
+                                    aggregators.as_mut().map(|guard| guard.as_mut_slice()),
+                                    row.batch_idx,
+                                    row.row_idx,
+                                    batch_buffer,
+                                    source_output_col_indices,
+                                )?;
+                                group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
+                                continue 'rows;
+                            }
                         }
+                    }
+                    for (group_idx, group) in self.sequence_groups.iter().enumerate() {
+                        let Some(ordering) =
+                            group_order(group_idx, group_sequence_rows[group_idx])?
+                        else {
+                            continue;
+                        };
+                        let advance = ordering.is_ge();
                         if advance {
                             group_sequence_rows[group_idx] = Some((row.batch_idx, row.row_idx));
                             for &index in &group.sequence_indices {
@@ -858,19 +880,6 @@ impl PartialUpdateMergeFunction {
                                 selected_by_col[index] = None;
                             }
                         }
-                    }
-                    if full_delete {
-                        current_delete_row = true;
-                        meet_delete = true;
-                        Self::replace_with_source(
-                            &mut selected_by_col,
-                            aggregators.as_mut().map(|guard| guard.as_mut_slice()),
-                            row.batch_idx,
-                            row.row_idx,
-                            batch_buffer,
-                            source_output_col_indices,
-                        )?;
-                        group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
                     }
                     continue;
                 }
