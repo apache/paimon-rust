@@ -165,8 +165,7 @@ impl SnapshotManager {
         if let Some(hint_id) = self.read_hint(&hint_path).await {
             if hint_id > 0 {
                 let next_path = self.snapshot_path(hint_id + 1);
-                let next_input = self.file_io.new_input(&next_path)?;
-                if !next_input.exists().await? {
+                if !self.file_io.exists_file(&next_path).await? {
                     return Ok(Some(hint_id));
                 }
             }
@@ -184,8 +183,7 @@ impl SnapshotManager {
         let hint_path = self.earliest_hint_path();
         if let Some(hint_id) = self.read_hint(&hint_path).await {
             let snap_path = self.snapshot_path(hint_id);
-            let snap_input = self.file_io.new_input(&snap_path)?;
-            if snap_input.exists().await? {
+            if self.file_io.exists_file(&snap_path).await? {
                 return Ok(Some(hint_id));
             }
         }
@@ -229,7 +227,8 @@ impl SnapshotManager {
         let snap_input = self.file_io.new_input(&snapshot_path)?;
         // A block-cache hit can survive external snapshot expiration. Keep its
         // existence check, but let uncached reads detect absence in one request.
-        if self.file_io.local_cache().is_some() && !snap_input.exists().await? {
+        if self.file_io.local_cache().is_some() && !self.file_io.exists_file(&snapshot_path).await?
+        {
             return Err(crate::Error::SnapshotNotExist { snapshot_id });
         }
         let snap_bytes = snap_input.read().await.map_err(|error| match error {
