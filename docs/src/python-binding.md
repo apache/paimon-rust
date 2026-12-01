@@ -898,8 +898,9 @@ options = {
 }
 ```
 
-Rust's `CachingCatalog` delegates other metadata operations and shares successful
-GetTag results with REST-backed tables it loads. The Python native bridge's
+Rust's `CachingCatalog` owns a UUID-scoped tag cache shared by the REST-backed
+tables it loads. Direct `Catalog.get_tag` calls delegate without caching or
+loading a Table, preserving their original typed errors and one-request path. The Python native bridge's
 `Table.from_rest_response` path also retains this cache with its native table;
 reuse that table across batches. Constructing a fresh native table for every
 batch creates a fresh cache. Neither table definitions nor query authorization
@@ -916,7 +917,7 @@ values must be positive when caching is enabled. Zero capacity disables caching.
 Keys include database, table, branch, table UUID and tag, and entries are not shared across
 catalog instances/credentials. Concurrent misses for the same key share a load;
 errors are not cached. Branch table copies inherit the cache with their own UUID.
-Direct catalog GetTag calls resolve the current table first. Native cache misses
+Native cache misses
 check table identity before and after GetTag; a replaced table requires reloading
 the handle. Cache hits add no identity lookup. Existing handles may keep their
 own cached snapshots until expiration, but cannot share them with a new UUID.

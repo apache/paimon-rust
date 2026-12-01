@@ -34,25 +34,16 @@ SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManif
 
 
 @pytest.fixture
-def transport(tmp_path):
+def transport():
     class Handler(BaseHTTPRequestHandler):
         def operation(self):
             size = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(size)) if size else None
             self.server.requests.append((self.command, self.path, body))
             assert self.headers["Authorization"] == "Bearer token"
-            path = urlsplit(self.path).path
-            status, data = self.server.status, self.server.body
-            if self.command == "GET" and path.endswith("/tables/table"):
-                # GetTag caching resolves and checks the current table UUID.
-                # Version-operation errors must not be returned from GetTable.
-                status, data = 200, dict(
-                    id="table-incarnation", database="db", name="table",
-                    path=tmp_path.as_uri(), schemaId=2, isExternal=False,
-                    schema=dict(fields=[dict(id=0, name="id", type="BIGINT")],
-                                partitionKeys=[], primaryKeys=[], options={"bucket": "-1"}),
-                )
-            elif data is None and status == 200:
+            data = self.server.body
+            if data is None and self.server.status == 200:
+                path = urlsplit(self.path).path
                 if path.endswith("/snapshot"):
                     data = {"snapshot": dict(snapshot=SNAPSHOT, recordCount=0, fileCount=2,
                                              fileSizeInBytes=123, lastFileCreationTime=456)}
@@ -62,7 +53,7 @@ def transport(tmp_path):
                     data = dict(tagName="release", snapshot=SNAPSHOT, tagCreateTime=123,
                                 tagTimeRetained="2 d")
             output = data.encode() if isinstance(data, str) else json.dumps(data).encode()
-            self.send_response(status)
+            self.send_response(self.server.status)
             self.send_header("Content-Length", str(len(output)))
             self.end_headers()
             self.wfile.write(output)
@@ -106,12 +97,12 @@ def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport):
     assert json.loads(tag.to_json())["snapshot"]["properties"] == {"source": "test"}
     assert json.loads(tag.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(tag.to_json())["snapshot"]["deltaManifestListSize"] == 0
-    # Reusing the catalog still resolves current identity, but reuses GetTag.
+    # Direct catalog calls retain the lightweight, uncached REST contract.
     assert native.get_tag("db.table", "release").snapshot().id() == 7
     paths = [urlsplit(path).path for _, path, _ in server.requests]
-    assert sum(path.endswith("/snapshot") for path in paths) == 1
-    assert sum(path.endswith("/tags/release") for path in paths) == 1
-    assert sum(path.endswith("/tables/table") for path in paths) == 4
+    assert sum(path.endswith("/tags/release") for path in paths) == 2
+    assert not any(path.endswith("/tables/table") for path in paths)
+    assert len(paths) == 3
 
 
 def test_tag_page_uses_tuple_and_preserves_opaque_parameters(transport):
@@ -176,13 +167,7 @@ def test_structured_version_errors_preserve_missing_resource(transport, operatio
         getattr(native, operation)("db.table", *args)
     assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (
         server.status, resource, name)
-    if operation == "get_tag":
-        paths = [urlsplit(path).path for _, path, _ in server.requests]
-        assert paths[-1].endswith("/tags/release")
-        assert sum(path.endswith("/tables/table") for path in paths) == 2
-        assert len(paths) == 3
-    else:
-        assert len(server.requests) == 1
+    assert len(server.requests) == 1
 
 
 def test_native_tag_ignore_existing_is_the_core_catalog_contract(transport):

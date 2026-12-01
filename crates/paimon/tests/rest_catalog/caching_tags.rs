@@ -26,7 +26,7 @@ fn cache_options() -> Options {
 }
 
 #[tokio::test]
-async fn catalog_and_native_tag_readers_share_cache_and_invalidation() {
+async fn native_tables_share_catalog_cache_and_invalidation() {
     let ctx = setup_catalog(vec!["default"]).await;
     ctx.server.add_table_with_schema(
         "default",
@@ -42,13 +42,15 @@ async fn catalog_and_native_tag_readers_share_cache_and_invalidation() {
         .await
         .unwrap();
     let table = catalog.get_table(&id).await.unwrap();
+    let other = catalog.get_table(&id).await.unwrap();
     let tags = table.tag_manager();
-    let (a, b) = tokio::join!(catalog.get_tag(&id, "frozen"), tags.get("frozen"));
-    assert_eq!(a.unwrap().snapshot.id(), 1);
+    let other_tags = other.tag_manager();
+    let (a, b) = tokio::join!(other_tags.get("frozen"), tags.get("frozen"));
+    assert_eq!(a.unwrap().unwrap().id(), 1);
     assert_eq!(b.unwrap().unwrap().id(), 1);
     for _ in 0..4 {
         table.tag_manager().get("frozen").await.unwrap();
-        catalog.get_tag(&id, "frozen").await.unwrap();
+        other_tags.get("frozen").await.unwrap();
     }
     assert_eq!(ctx.server.get_tag_calls().len(), 1);
     catalog.delete_tag(&id, "frozen", false).await.unwrap();
@@ -60,7 +62,7 @@ async fn catalog_and_native_tag_readers_share_cache_and_invalidation() {
     assert!(table.tag_manager().get("frozen").await.unwrap().is_some());
     assert_eq!(ctx.server.get_tag_calls().len(), 3);
     catalog.invalidate_table(&id);
-    catalog.get_tag(&id, "frozen").await.unwrap();
+    tags.get("frozen").await.unwrap();
     assert_eq!(ctx.server.get_tag_calls().len(), 4);
 }
 
@@ -77,12 +79,14 @@ async fn cached_tag_errors_are_retryable_and_expire_without_sliding() {
     let mut options = cache_options();
     options.set("cache.expire-after-write", "20 ms");
     let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &options).unwrap();
-    assert!(catalog.get_tag(&id, "frozen").await.is_err());
+    let table = catalog.get_table(&id).await.unwrap();
+    let tags = table.tag_manager();
+    assert!(tags.get("frozen").await.unwrap().is_none());
     ctx.server.add_tag("default", "managed_table", "frozen");
-    assert!(catalog.get_tag(&id, "frozen").await.is_ok());
+    assert!(tags.get("frozen").await.unwrap().is_some());
     assert_eq!(ctx.server.get_tag_calls().len(), 2);
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-    catalog.get_tag(&id, "frozen").await.unwrap();
+    tags.get("frozen").await.unwrap();
     assert_eq!(ctx.server.get_tag_calls().len(), 3);
 }
 
@@ -104,10 +108,12 @@ async fn cached_tag_capacity_and_catalog_isolation() {
     let raw = Arc::new(ctx.catalog);
     let first = CachingCatalog::wrap(raw.clone(), &options).unwrap();
     let second = CachingCatalog::wrap(raw, &options).unwrap();
+    let first_table = first.get_table(&id).await.unwrap();
+    let second_table = second.get_table(&id).await.unwrap();
     for name in ["a", "b", "a"] {
-        first.get_tag(&id, name).await.unwrap();
+        first_table.tag_manager().get(name).await.unwrap();
     }
-    second.get_tag(&id, "a").await.unwrap();
+    second_table.tag_manager().get("a").await.unwrap();
     assert_eq!(ctx.server.get_tag_calls().len(), 4);
 }
 
@@ -363,4 +369,61 @@ async fn replacement_during_tag_load_is_not_cached() {
         new.tag_manager().get("release").await.unwrap();
     }
     assert_eq!(ctx.server.get_tag_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn direct_catalog_get_tag_preserves_not_found_type() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    ctx.server.add_table_with_schema(
+        "default",
+        "direct_tags",
+        test_schema(),
+        "file:///tmp/direct-tags",
+    );
+    let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
+    let error = catalog
+        .get_tag(&Identifier::new("default", "direct_tags"), "missing")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, paimon::Error::TagNotExist { ref tag_name } if tag_name == "missing"),
+        "{error:?}"
+    );
+    assert_eq!(ctx.server.table_get_call_count("default", "direct_tags"), 0);
+    assert_eq!(ctx.server.get_tag_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn direct_catalog_get_tag_does_not_load_table_even_when_native_cache_is_warm() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    ctx.server.add_table_with_schema(
+        "default",
+        "direct_tags",
+        test_schema(),
+        "file:///tmp/direct-tags",
+    );
+    ctx.server.add_tag("default", "direct_tags", "release");
+    let id = Identifier::new("default", "direct_tags");
+    let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
+    let table = catalog.get_table(&id).await.unwrap();
+    table.tag_manager().get("release").await.unwrap();
+    let table_calls = ctx.server.table_get_call_count("default", "direct_tags");
+    let tag_calls = ctx.server.get_tag_calls().len();
+    for _ in 0..3 {
+        catalog.get_tag(&id, "release").await.unwrap();
+    }
+    assert_eq!(
+        ctx.server.table_get_call_count("default", "direct_tags"),
+        table_calls
+    );
+    assert_eq!(ctx.server.get_tag_calls().len(), tag_calls + 3);
+    // Native hits remain cached and cause neither request.
+    for _ in 0..3 {
+        table.tag_manager().get("release").await.unwrap();
+    }
+    assert_eq!(
+        ctx.server.table_get_call_count("default", "direct_tags"),
+        table_calls
+    );
+    assert_eq!(ctx.server.get_tag_calls().len(), tag_calls + 3);
 }

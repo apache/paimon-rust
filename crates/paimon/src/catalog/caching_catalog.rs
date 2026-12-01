@@ -33,7 +33,8 @@ struct TagEntry {
     last_access: Instant,
 }
 
-/// A catalog wrapper caching successful tag lookups. Other reads are delegated.
+/// A catalog wrapper sharing cached tag lookups across native table reads.
+/// Direct catalog lookups are delegated without caching.
 ///
 /// Enabled by default, matching Java CatalogOptions (`cache-enabled`).
 /// Entries expire after access or write, so hot tags cannot hide external
@@ -320,13 +321,10 @@ impl Catalog for CachingCatalog {
     }
 
     async fn get_tag(&self, identifier: &Identifier, tag_name: &str) -> Result<GetTagResponse> {
-        // Resolve the current entity instead of reusing an identity by name.
-        // Native scans already have a bound RESTEnv and avoid this lookup.
-        let table = self.get_table(identifier).await?;
-        match table.rest_env() {
-            Some(env) => env.get_tag_response(identifier, tag_name).await,
-            None => self.wrapped.get_tag(identifier, tag_name).await,
-        }
+        // A direct catalog lookup has no bound table identity. Preserve the
+        // delegate's lightweight path and typed errors; only table-bound native
+        // reads use the UUID-scoped cache.
+        self.wrapped.get_tag(identifier, tag_name).await
     }
 
     async fn delete_tag(
