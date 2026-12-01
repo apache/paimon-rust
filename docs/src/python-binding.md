@@ -908,7 +908,7 @@ are cached by this wrapper. Referenced-file collection (`$referenced_files_size`
 also bypasses the tag cache so reference accounting uses fresh tag metadata.
 
 Caching is enabled by default (`cache-enabled=true`), matching Java catalog
-configuration. Set `cache-enabled=false` to disable it. When enabled, the
+configuration. Boolean values are case-insensitive, as in Java. Set `cache-enabled=false` to disable it. When enabled, the
 default capacity is 1024 tags. As in Java, entries expire after 10 minutes without
 access or 30 minutes after a successful load, whichever occurs first. Hits reset
 only the access deadline. `cache.expiration-interval` is the legacy fallback for
@@ -921,6 +921,8 @@ Native cache misses
 check table identity before and after GetTag; a replaced table requires reloading
 the handle. Cache hits add no identity lookup. Existing handles may keep their
 own cached snapshots until expiration, but cannot share them with a new UUID.
+
+SQL rollback resolves tag targets without the scan cache and invalidates shared table caches before and after each rollback attempt.
 
 Mutations through `CachingCatalog` invalidate its tag cache, including results
 being loaded concurrently. Rust callers can use `catalog.invalidate_table(&id)`

@@ -62,7 +62,7 @@ impl CachingCatalog {
     }
 }
 
-struct InvalidateOnDrop<'a>(&'a TagCache);
+pub(crate) struct InvalidateOnDrop<'a>(pub(crate) &'a TagCache);
 
 impl Drop for InvalidateOnDrop<'_> {
     fn drop(&mut self) {
@@ -83,7 +83,7 @@ impl TagCache {
         };
         let enabled = options
             .get("cache-enabled")
-            .map(|v| v.parse::<bool>())
+            .map(|v| v.to_ascii_lowercase().parse::<bool>())
             .transpose()
             .map_err(|_| invalid("cache-enabled"))?
             .unwrap_or(true);
@@ -654,6 +654,25 @@ mod tests {
                 .id(),
             2
         );
+    }
+
+    #[test]
+    fn cache_enabled_matches_java_case_insensitive_booleans() {
+        for value in [
+            "true", "TRUE", "True", "tRuE", "false", "FALSE", "False", "fAlSe",
+        ] {
+            let options =
+                Options::from_map(HashMap::from([("cache-enabled".into(), value.into())]));
+            assert_eq!(
+                TagCache::from_options(&options).unwrap().is_some(),
+                value.eq_ignore_ascii_case("true")
+            );
+        }
+        for value in ["1", "yes", " true", "false ", ""] {
+            let options =
+                Options::from_map(HashMap::from([("cache-enabled".into(), value.into())]));
+            assert!(TagCache::from_options(&options).is_err());
+        }
     }
 
     #[test]

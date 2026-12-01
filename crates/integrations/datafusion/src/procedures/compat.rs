@@ -136,16 +136,7 @@ async fn rollback_rest_tag(
     previous: i64,
 ) -> DFResult<i64> {
     let expected = resolve_rollback_target(table, tag).await?;
-    let apply = |instant: Instant| async move {
-        rest.api()
-            .rollback_to(
-                rest.identifier(),
-                &instant,
-                Some(previous),
-                Some(rest.uuid()),
-            )
-            .await
-    };
+    let apply = |instant: Instant| async move { rest.rollback_to(&instant, Some(previous)).await };
     match apply(Instant::snapshot(expected.id())).await {
         Ok(()) => return Ok(expected.id()),
         Err(paimon::Error::RestApi {

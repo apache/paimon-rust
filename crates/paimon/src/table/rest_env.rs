@@ -154,6 +154,22 @@ impl RESTEnv {
         self
     }
 
+    /// Roll back through this table handle, invalidating shared scan metadata
+    /// before and after the attempt, including errors and cancellation.
+    pub async fn rollback_to(
+        &self,
+        instant: &crate::table::Instant,
+        from_snapshot: Option<i64>,
+    ) -> Result<()> {
+        let _invalidate = self.tag_cache.as_ref().map(|cache| {
+            cache.invalidate_all();
+            crate::catalog::InvalidateOnDrop(cache)
+        });
+        self.api
+            .rollback_to(&self.identifier, instant, from_snapshot, Some(&self.uuid))
+            .await
+    }
+
     /// Get the REST API client.
     pub fn api(&self) -> &Arc<RESTApi> {
         &self.api

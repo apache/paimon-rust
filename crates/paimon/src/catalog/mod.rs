@@ -34,7 +34,7 @@ use std::fmt;
 
 use crate::{Error, Result};
 pub use caching_catalog::CachingCatalog;
-pub(crate) use caching_catalog::TagCache;
+pub(crate) use caching_catalog::{InvalidateOnDrop, TagCache};
 pub use database::*;
 pub use factory::*;
 pub use filesystem::*;
