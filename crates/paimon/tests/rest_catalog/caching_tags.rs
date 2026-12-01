@@ -532,3 +532,60 @@ async fn concurrent_missing_tags_share_requests_but_do_not_negative_cache() {
     assert!(tags.get("release").await.unwrap().is_some());
     assert_eq!(ctx.server.get_tag_calls().len(), 2);
 }
+
+#[tokio::test]
+async fn pinned_snapshot_authorization_rejects_stale_cached_tag() {
+    let g = written(
+        "retagged_auth",
+        people,
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    let raw = Arc::new(g.ctx.catalog);
+    raw.create_tag(&g.identifier, "release", Some(2), false)
+        .await
+        .unwrap();
+    let cached = CachingCatalog::wrap(raw.clone(), &cache_options()).unwrap();
+    let table = cached.get_table(&g.identifier).await.unwrap();
+    let snapshot = table.tag_manager().get("release").await.unwrap().unwrap();
+    assert_eq!(snapshot.id(), 2);
+
+    raw.delete_tag(&g.identifier, "release", false)
+        .await
+        .unwrap();
+    raw.create_tag(&g.identifier, "release", Some(1), false)
+        .await
+        .unwrap();
+    let first = table.snapshot_manager().get_snapshot(1).await.unwrap();
+    g.ctx
+        .server
+        .set_catalog_snapshot("default", "retagged_auth", first);
+    table
+        .file_io()
+        .delete_file(&table.snapshot_manager().snapshot_path(2))
+        .await
+        .unwrap();
+
+    // The supplied snapshot has never passed authorization on this handle.
+    let view = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let error = view.new_read_builder().new_scan().plan().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot verify the pinned snapshot"),
+        "{error}"
+    );
+    // Validation must not evict the independently retained scan cache.
+    let calls = g.ctx.server.get_tag_calls().len();
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    assert_eq!(g.ctx.server.get_tag_calls().len(), calls);
+}

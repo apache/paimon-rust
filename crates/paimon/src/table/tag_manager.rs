@@ -75,6 +75,13 @@ impl TagManager {
         self
     }
 
+    pub(crate) fn without_tag_cache(mut self) -> Self {
+        if let Some(rest) = self.rest.as_mut() {
+            rest.env = rest.env.clone().without_tag_cache();
+        }
+        self
+    }
+
     fn ensure_storage_owned(&self, action: &str) -> crate::Result<()> {
         if self.rest.is_some() {
             return Err(crate::Error::Unsupported {
@@ -257,10 +264,7 @@ impl TagManager {
         &self,
     ) -> crate::Result<Vec<(String, Snapshot, Option<i64>, Option<f64>)>> {
         // Listings need current details, not the scan cache's retained snapshots.
-        let mut fresh = self.clone();
-        if let Some(rest) = fresh.rest.as_mut() {
-            rest.env = rest.env.clone().without_tag_cache();
-        }
+        let fresh = self.clone().without_tag_cache();
         let manager = &fresh;
         let names = manager.list_readable_names().await?;
         stream::iter(names)
