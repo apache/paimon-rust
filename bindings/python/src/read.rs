@@ -26,7 +26,9 @@ use arrow::pyarrow::ToPyArrow;
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
-use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
+use paimon::spec::{
+    is_variant_extraction_row, DataField, DataType, Predicate, RowType, TableSchema,
+};
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, RowRange,
     StreamTableScan, Table,
@@ -996,18 +998,104 @@ const DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM: usize = 64;
 const DEFAULT_BLOB_SPLIT_PARALLELISM: usize = 32;
 
 fn default_split_parallelism(
-    split_count: usize,
-    resolves_blob: bool,
+    schema: &TableSchema,
+    has_rest_env: bool,
+    splits: &[DataSplit],
     filtered_without_limit: bool,
 ) -> usize {
-    let cap = if !filtered_without_limit {
-        1
-    } else if resolves_blob {
+    if !filtered_without_limit || splits.len() <= 1 {
+        return 1;
+    }
+    splits
+        .len()
+        .min(automatic_split_cap(schema, has_rest_env, splits))
+}
+
+fn automatic_split_cap(schema: &TableSchema, has_rest_env: bool, splits: &[DataSplit]) -> usize {
+    let options = schema.core_options();
+    let views = options.blob_view_fields();
+    let resolves_view = has_rest_env && options.blob_view_resolve_enabled() && !views.is_empty();
+    if options.blob_as_descriptor() {
+        // Keep the lower cap for REST view lookups in descriptor mode.
+        return if resolves_view {
+            DEFAULT_BLOB_SPLIT_PARALLELISM
+        } else {
+            DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM
+        };
+    }
+    // Projection and authorization can introduce hidden payload reads. Check
+    // the table's possible payload columns and the files in the supplied plan.
+    let mut blob_fields = options.blob_fields();
+    blob_fields.extend(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| is_managed_blob_type(field.data_type()))
+            .map(|field| field.name().to_owned()),
+    );
+    blob_fields.retain(|name| !views.contains(name));
+    if resolves_view || !options.blob_descriptor_fields().is_empty() {
+        // External payload lengths need not be covered by Core's default budget.
+        return 1;
+    }
+    if !views.is_empty()
+        && splits.iter().flat_map(DataSplit::data_files).any(|file| {
+            file.file_name.ends_with(".blob")
+                && (file.schema_id != schema.id()
+                    || file
+                        .write_cols
+                        .as_ref()
+                        .is_none_or(|cols| cols.iter().any(|name| views.contains(name))))
+        })
+    {
+        // A newly configured view can still have old materialized .blob data.
+        return 1;
+    }
+    if blob_fields.is_empty() {
+        return DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM;
+    }
+    if options.is_format_table() {
+        return 1;
+    }
+    let video_fields = options.video_frame_fields();
+    let implicit_payload = schema
+        .data_file_fields(None)
+        .iter()
+        .any(|field| blob_fields.contains(field.name()) && !video_fields.contains(field.name()));
+    let budget_covers_payloads = splits.iter().all(|split| {
+        !split.is_streaming()
+            && split.data_files().iter().all(|file| {
+                if file.file_name.ends_with(".blob") {
+                    return file.file_size > 0;
+                }
+                if file
+                    .file_name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("video"))
+                {
+                    return true;
+                }
+                file.schema_id == schema.id()
+                    && file
+                        .write_cols
+                        .as_ref()
+                        .map_or(!implicit_payload, |columns| {
+                            columns.iter().all(|column| !blob_fields.contains(column))
+                        })
+            })
+    });
+    if !budget_covers_payloads {
+        return 1;
+    }
+    if splits
+        .iter()
+        .flat_map(DataSplit::data_files)
+        .any(|file| file.file_name.ends_with(".blob"))
+    {
         DEFAULT_BLOB_SPLIT_PARALLELISM
     } else {
         DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM
-    };
-    split_count.min(cap).max(1)
+    }
 }
 
 fn is_managed_blob_type(data_type: &DataType) -> bool {
@@ -1028,29 +1116,15 @@ impl PyTableRead {
         ordered: bool,
     ) -> PyResult<ArrowRecordBatchStream> {
         let splits = extract_splits(splits)?;
-        let parallelism = parallelism.unwrap_or_else(|| {
-            let options = self.table.schema().core_options();
-            // Favor the payload cap whenever this table may resolve a BLOB.
-            // Projection and filters can introduce hidden BLOB operands, so a
-            // wider default is only safe for descriptor-only reads.
-            let has_blob = !options.blob_fields().is_empty()
-                || self
-                    .table
-                    .schema()
-                    .fields()
-                    .iter()
-                    .any(|field| is_managed_blob_type(field.data_type()));
-            let resolves_blob = (!options.blob_as_descriptor() && has_blob)
-                || (self.table.rest_env().is_some()
-                    && options.blob_view_resolve_enabled()
-                    && !options.blob_view_fields().is_empty());
-            default_split_parallelism(
-                splits.len(),
-                resolves_blob,
-                self.filter.is_some() && self.limit.is_none(),
-            )
-        });
         py.detach(|| {
+            let parallelism = parallelism.unwrap_or_else(|| {
+                default_split_parallelism(
+                    self.table.schema(),
+                    self.table.rest_env().is_some(),
+                    &splits,
+                    self.filter.is_some() && self.limit.is_none(),
+                )
+            });
             let mut builder = self.table.new_read_builder();
             apply_read_config(
                 &mut builder,
@@ -1093,9 +1167,9 @@ impl PyTableRead {
     /// Lazily read the given splits as PyArrow RecordBatches.
     /// Core owns split scheduling, the global row limit and cancellation.
     /// ordered=True retains the supplied split order; the default emits ready groups first.
-    /// Without an explicit parallelism, filtered reads without a limit use up
-    /// to 64 splits for descriptors or 32 for BLOB payloads. Other reads keep
-    /// the existing single-split default.
+    /// With parallelism=None, filtered reads without a limit use up to 64
+    /// workers for ordinary columns or descriptors and 32 for budgeted BLOBs
+    /// or REST descriptor lookups. Other reads default to one worker.
     #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read_arrow(
         &self,
@@ -1456,19 +1530,153 @@ mod tests {
 
     use paimon::catalog::Identifier;
     use paimon::io::FileIOBuilder;
-    use paimon::spec::{ArrayType, BlobType, IntType, MapType, Schema, TableSchema, VarCharType};
+    use paimon::spec::{
+        ArrayType, BinaryRow, BinaryTableStats, BlobType, DataFileMeta, IntType, MapType, Schema,
+        VarCharType,
+    };
+    use paimon::table::DataSplitBuilder;
     use pyo3::types::PyList;
 
     use super::*;
 
     #[test]
     fn default_parallelism_follows_split_count_and_payload_cap() {
-        assert_eq!(default_split_parallelism(0, false, true), 1);
-        assert_eq!(default_split_parallelism(20, false, true), 20);
-        assert_eq!(default_split_parallelism(100, false, true), 64);
-        assert_eq!(default_split_parallelism(20, true, true), 20);
-        assert_eq!(default_split_parallelism(100, true, true), 32);
-        assert_eq!(default_split_parallelism(100, false, false), 1);
+        let schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .build()
+                .unwrap(),
+        );
+        let splits = vec![policy_split(vec![policy_file("data.parquet", 1024, None)]); 100];
+        assert_eq!(default_split_parallelism(&schema, false, &[], true), 1);
+        assert_eq!(
+            default_split_parallelism(&schema, false, &splits[..20], true),
+            20
+        );
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 64);
+        assert_eq!(default_split_parallelism(&schema, false, &splits, false), 1);
+    }
+
+    fn policy_file(name: &str, size: i64, write_cols: Option<&[&str]>) -> DataFileMeta {
+        DataFileMeta {
+            file_name: name.into(),
+            file_size: size,
+            row_count: 1,
+            min_key: vec![],
+            max_key: vec![],
+            key_stats: BinaryTableStats::empty(),
+            value_stats: BinaryTableStats::empty(),
+            min_sequence_number: 0,
+            max_sequence_number: 0,
+            schema_id: 0,
+            level: 0,
+            extra_files: vec![],
+            creation_time: None,
+            delete_row_count: None,
+            embedded_index: None,
+            file_source: None,
+            value_stats_cols: None,
+            external_path: None,
+            first_row_id: Some(0),
+            write_cols: write_cols
+                .map(|columns| columns.iter().map(|name| name.to_string()).collect()),
+            column_max_sequence_numbers: None,
+        }
+    }
+
+    fn policy_split(files: Vec<DataFileMeta>) -> DataSplit {
+        DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_bucket(0)
+            .with_bucket_path("memory:/split".into())
+            .with_partition(BinaryRow::new(0))
+            .with_data_files(files)
+            .build()
+            .unwrap()
+    }
+
+    fn policy_blob_schema() -> TableSchema {
+        TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("image", DataType::Blob(BlobType::new()))
+                .option("data-evolution.enabled", "true")
+                .option("data-evolution.write-cols-optimization.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn automatic_blob_workers_require_budget_coverage_of_the_plan() {
+        let schema = policy_blob_schema();
+        let parquet = policy_file("data.parquet", 1024, None);
+        let blob = policy_file("image.blob", 1024, Some(&["image"]));
+        let split = policy_split(vec![parquet.clone(), blob.clone()]);
+        let mut splits = vec![split; 100];
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 32);
+        assert_eq!(
+            default_split_parallelism(&schema, false, &splits[..20], true),
+            20
+        );
+        assert_eq!(default_split_parallelism(&schema, false, &splits, false), 1);
+
+        let mut unknown = blob.clone();
+        unknown.file_size = 0;
+        splits[99] = policy_split(vec![parquet.clone(), unknown]);
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 1);
+
+        let mut old_parquet = parquet.clone();
+        old_parquet.schema_id = 1;
+        splits[99] = policy_split(vec![old_parquet, blob.clone()]);
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 1);
+
+        let inline = policy_file("inline.parquet", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![inline, blob]);
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 1);
+
+        let descriptors =
+            schema.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        assert_eq!(
+            default_split_parallelism(&descriptors, false, &splits, true),
+            64
+        );
+    }
+
+    #[test]
+    fn unresolved_views_get_the_descriptor_cap() {
+        let schema = policy_blob_schema()
+            .copy_with_options([("blob-view-field".into(), "image".into())].into());
+        let mut splits =
+            vec![policy_split(vec![policy_file("data.parquet", 1024, Some(&["image"]))]); 100];
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 64);
+        assert_eq!(default_split_parallelism(&schema, true, &splits, true), 1);
+        let disabled =
+            schema.copy_with_options([("blob-view.resolve.enabled".into(), "false".into())].into());
+        assert_eq!(
+            default_split_parallelism(&disabled, true, &splits, true),
+            64
+        );
+
+        let stored_blob = policy_file("old.blob", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![stored_blob]);
+        assert_eq!(default_split_parallelism(&disabled, true, &splits, true), 1);
+    }
+
+    #[test]
+    fn packed_video_descriptors_and_old_managed_blobs_use_different_caps() {
+        let schema = policy_blob_schema()
+            .copy_with_options([("video-frame-field".into(), "image".into())].into());
+        let normal = policy_file("data.parquet", 1024, None);
+        let video = policy_file("frames.video", 1024, Some(&["image"]));
+        let mut splits = vec![policy_split(vec![normal.clone(), video]); 100];
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 64);
+        let historical_blob = policy_file("image.blob", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![normal, historical_blob]);
+        assert_eq!(default_split_parallelism(&schema, false, &splits, true), 32);
     }
 
     #[test]

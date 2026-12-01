@@ -152,9 +152,10 @@ plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
 # Core schedules a bounded set of split readers and owns their global limit.
-# By default, filtered reads without a limit use up to 64 splits for
-# descriptors or 32 when the table may resolve BLOBs. Other reads retain
-# the single-split default. The split count always caps the worker count.
+# With parallelism=None, filtered reads without a limit can use up to 64
+# workers for ordinary columns or descriptors and 32 for budgeted BLOBs
+# or REST descriptor lookups. Other reads use one worker. The planned
+# split count caps automatic parallelism.
 # Set ordered=True to retain the supplied split order. The default emits
 # whichever split group is ready first. Ordered parallel reads disable background
 # Parquet row-group prefetch; split workers still read concurrently.

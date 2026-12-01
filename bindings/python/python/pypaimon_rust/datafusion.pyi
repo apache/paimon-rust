@@ -319,20 +319,23 @@ class RecordBatchReader:
         ...
 
 class TableRead:
-    def read_arrow(self, splits: Sequence[Split], *, parallelism: int = 1,
+    def read_arrow(self, splits: Sequence[Split], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Lazily read splits as PyArrow RecordBatches.
 
-        parallelism must be positive and bounds concurrent split groups.
+        Supply a positive parallelism to bound concurrent split groups.
+        With parallelism=None, filtered reads without LIMIT use up to 64
+        workers for ordinary columns or descriptors and 32 for budgeted
+        BLOBs or REST descriptor lookups. Other reads use one worker.
         ordered=True emits groups in the supplied split order; the default
         emits ready groups first. The row limit applies across the whole read.
         Ordered parallel reads disable background Parquet row-group prefetch.
         close() cancels all pending groups.
         """
         ...
-    def read(self, splits: Sequence[Split], *, parallelism: int = 1,
+    def read(self, splits: Sequence[Split], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
-        """Collect the same stream returned by read_arrow()."""
+        """Collect read_arrow() batches with the same automatic parallelism."""
         ...
 
 class ReadBuilder:

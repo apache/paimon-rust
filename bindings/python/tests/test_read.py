@@ -1203,6 +1203,23 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
 
 
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
+def test_filtered_read_accepts_automatic_parallelism(method):
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_partitioned_table(warehouse)
+        builder = table.new_read_builder().with_projection(["id", "dt"]).with_filter(
+            {"method": "greaterThan", "field": "id", "literals": [0]}
+        )
+        splits = list(reversed(builder.new_scan().plan().splits()))
+        assert len(splits) >= 3
+        read = builder.new_read()
+        expected = [row for batch in read.read(splits, parallelism=1, ordered=True)
+                    for row in batch.to_pylist()]
+        actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=True)
+                  for row in batch.to_pylist()]
+        assert actual == expected
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
 @pytest.mark.parametrize("ordered", [False, True])
 def test_parallel_read_preserves_rows_and_requested_split_order(method, ordered):
     with tempfile.TemporaryDirectory() as warehouse:
