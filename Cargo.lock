@@ -2734,6 +2734,9 @@ name = "fearless_simd"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "629c9d6b6f30b5604089e0980f4d924a013aacb1654a6cdf5d3d852224f68651"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "fearless_simd_macros"
@@ -4963,7 +4966,7 @@ dependencies = [
  "rand 0.8.7",
  "regex",
  "reqwest 0.12.28",
- "roaring",
+ "roaring 0.12.0",
  "ryu",
  "serde",
  "serde_bytes",
@@ -5051,7 +5054,7 @@ checksum = "4e1535389a0dc1c5ee3ff33db20e115bf9cf8eaec5566b7c72113073331b4f64"
 dependencies = [
  "icu_segmenter",
  "levenshtein_automata",
- "roaring",
+ "roaring 0.11.5",
  "serde",
  "serde_json",
  "tantivy",
@@ -5135,7 +5138,7 @@ dependencies = [
  "nalgebra",
  "rand 0.8.7",
  "rayon",
- "roaring",
+ "roaring 0.11.5",
 ]
 
 [[package]]
@@ -5717,7 +5720,7 @@ dependencies = [
  "paimon-datafusion",
  "paimon-vindex-core",
  "pyo3",
- "roaring",
+ "roaring 0.12.0",
  "serde_json",
  "tokio",
 ]
@@ -6293,12 +6296,24 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
 name = "roaring"
-version = "0.11.4"
+version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dedc5658c6ecb3bdb5ef5f3295bb9253f42dcf3fd1402c03f6b1f7659c3c4a9"
+checksum = "18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1"
 dependencies = [
  "bytemuck",
  "byteorder",
+]
+
+[[package]]
+name = "roaring"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eccfaa25083dbde9444486adda410c9cd23565d7f54a2df916c0bdf4bee44931"
+dependencies = [
+ "bytemuck",
+ "byteorder",
+ "fearless_simd",
+ "fearless_simd_macros",
 ]
 
 [[package]]
@@ -7644,7 +7659,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -8246,7 +8261,7 @@ dependencies = [
  "paste",
  "pin-project-lite",
  "prost 0.14.4",
- "roaring",
+ "roaring 0.11.5",
  "rustc-hash",
  "sketches-ddsketch",
  "smallvec",
@@ -8352,7 +8367,7 @@ checksum = "774b8e524c5b7ac5d849de8e011bc504d38432bfd93821d4a48a91ae9073de63"
 dependencies = [
  "async-trait",
  "futures",
- "roaring",
+ "roaring 0.11.5",
  "tracing",
  "vortex-array",
  "vortex-buffer",

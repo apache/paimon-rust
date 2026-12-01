@@ -113,7 +113,7 @@ pretty_assertions = "1"
 apache-avro = { version = "0.21", features = ["snappy", "zstandard", "bzip", "xz"] }
 indexmap = { version = "2.5.0", features = ["serde"] }
 lru = "0.18.2"
-roaring = "0.11"
+roaring = "0.12"
 datasketches = "0.2"
 num-bigint = "0.4"
 num-rational = "0.4"
