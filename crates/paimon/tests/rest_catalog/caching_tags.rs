@@ -427,3 +427,108 @@ async fn direct_catalog_get_tag_does_not_load_table_even_when_native_cache_is_wa
     );
     assert_eq!(ctx.server.get_tag_calls().len(), tag_calls + 3);
 }
+
+#[tokio::test]
+async fn tag_metadata_listing_bypasses_warm_scan_cache() {
+    let g = written(
+        "retagged_listing",
+        people,
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    g.ctx.server.add_table_with_schema(
+        "default",
+        "retagged_listing",
+        people(&[]),
+        g.table.location(),
+    );
+    let raw = Arc::new(g.ctx.catalog);
+    raw.create_tag(&g.identifier, "release", Some(2), false)
+        .await
+        .unwrap();
+    let catalog = CachingCatalog::wrap(raw.clone(), &cache_options()).unwrap();
+    let table = catalog.get_table(&g.identifier).await.unwrap();
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    raw.delete_tag(&g.identifier, "release", false)
+        .await
+        .unwrap();
+    raw.create_tag(&g.identifier, "release", Some(1), false)
+        .await
+        .unwrap();
+    let reloaded = catalog.get_table(&g.identifier).await.unwrap();
+    let metadata = reloaded
+        .tag_manager()
+        .list_all_with_metadata()
+        .await
+        .unwrap();
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0].1.id(), 1);
+    let batch = reloaded
+        .new_system_read("tags")
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch
+            .column_by_name("snapshot_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+    // Metadata reads must not evict the scan cache.
+    let calls = g.ctx.server.get_tag_calls().len();
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    assert_eq!(g.ctx.server.get_tag_calls().len(), calls);
+}
+
+#[tokio::test]
+async fn concurrent_missing_tags_share_requests_but_do_not_negative_cache() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    ctx.server.add_table_with_schema(
+        "default",
+        "missing_tags",
+        test_schema(),
+        "file:///tmp/missing-tags",
+    );
+    let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
+    let table = catalog
+        .get_table(&Identifier::new("default", "missing_tags"))
+        .await
+        .unwrap();
+    let tags = table.tag_manager();
+    let before = ctx.server.table_get_call_count("default", "missing_tags");
+    let results = futures::future::try_join_all((0..8).map(|_| tags.get("release")))
+        .await
+        .unwrap();
+    assert!(results.iter().all(Option::is_none));
+    assert_eq!(ctx.server.get_tag_calls().len(), 1);
+    assert_eq!(
+        ctx.server.table_get_call_count("default", "missing_tags"),
+        before + 1
+    );
+    ctx.server.add_tag("default", "missing_tags", "release");
+    assert!(tags.get("release").await.unwrap().is_some());
+    assert_eq!(ctx.server.get_tag_calls().len(), 2);
+}

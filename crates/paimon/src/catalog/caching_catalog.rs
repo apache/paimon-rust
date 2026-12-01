@@ -18,6 +18,7 @@
 //! Catalog wrapper sharing bounded tag metadata with native table reads.
 
 use super::*;
+use crate::api::RestError;
 use crate::common::Options;
 use lru::LruCache;
 use std::future::Future;
@@ -26,7 +27,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
-type TagLoad = Arc<OnceCell<(Instant, GetTagResponse)>>;
+type TagLoad = Arc<OnceCell<(Instant, CachedTag)>>;
+
+enum CachedTag {
+    Found(Box<GetTagResponse>),
+    Missing {
+        name: Option<String>,
+        message: String,
+    },
+}
 
 struct TagEntry {
     value: TagLoad,
@@ -152,22 +161,54 @@ impl TagCache {
                     entries.pop(&key);
                 }
             }
-            let entry = entries.get_or_insert_mut(key, || TagEntry {
+            let entry = entries.get_or_insert_mut(key.clone(), || TagEntry {
                 value: Arc::new(OnceCell::new()),
                 last_access: Instant::now(),
             });
             entry.last_access = Instant::now();
             entry.value.clone()
         };
-        // No map lock across IO. OnceCell coalesces only this key, does not cache
-        // errors, and remains retryable when the loading task is cancelled.
+        // Current waiters share missing results; later callers must retry.
         let (_, value) = entry
             .get_or_try_init(|| async {
-                let value = load().await?;
+                let value = match load().await {
+                    Ok(value) => CachedTag::Found(Box::new(value)),
+                    Err(Error::RestApi {
+                        source:
+                            RestError::NoSuchResource {
+                                resource_type,
+                                resource_name,
+                                message,
+                            },
+                    }) if resource_type.as_deref() == Some("TAG") => CachedTag::Missing {
+                        name: resource_name,
+                        message,
+                    },
+                    Err(error) => return Err(error),
+                };
                 Ok::<_, Error>((Instant::now(), value))
             })
             .await?;
-        Ok(value.clone())
+        match value {
+            CachedTag::Found(value) => Ok((**value).clone()),
+            CachedTag::Missing { name, message } => {
+                let mut entries = self.entries.lock().unwrap();
+                // An invalidated load must not remove its replacement.
+                if entries
+                    .peek(&key)
+                    .is_some_and(|current| Arc::ptr_eq(&current.value, &entry))
+                {
+                    entries.pop(&key);
+                }
+                Err(Error::RestApi {
+                    source: RestError::NoSuchResource {
+                        resource_type: Some("TAG".into()),
+                        resource_name: name.clone(),
+                        message: message.clone(),
+                    },
+                })
+            }
+        }
     }
 }
 
@@ -627,6 +668,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidated_missing_load_preserves_replacement() {
+        let cache = cache();
+        let id = Identifier::new("db", "table");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let (cache, id, started, finish) =
+                (cache.clone(), id.clone(), started.clone(), finish.clone());
+            tokio::spawn(async move {
+                cache
+                    .get(&id, "uuid", "tag", || async {
+                        started.notify_one();
+                        finish.notified().await;
+                        Err(Error::RestApi {
+                            source: RestError::NoSuchResource {
+                                resource_type: Some("TAG".into()),
+                                resource_name: Some("tag".into()),
+                                message: "missing tag".into(),
+                            },
+                        })
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        cache.invalidate_all();
+        cache
+            .get(&id, "uuid", "tag", || async { Ok(response(2)) })
+            .await
+            .unwrap();
+        finish.notify_one();
+        assert!(matches!(task.await.unwrap(), Err(Error::RestApi {
+            source: RestError::NoSuchResource { resource_name: Some(name), message, .. }
+        }) if name == "tag" && message == "missing tag"));
+        assert_eq!(
+            cache
+                .get(&id, "uuid", "tag", || async { panic!("cached") })
+                .await
+                .unwrap()
+                .snapshot
+                .id(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_load_can_be_retried() {
         let cache = cache();
         let id = Identifier::new("db", "table");
@@ -760,8 +847,12 @@ mod tests {
         // and frequently accessed past the maximum write age.
         for (written_age, access_age, expected) in [(1200, 60, 1), (1200, 660, 2), (1860, 0, 2)] {
             let cell = OnceCell::new();
-            cell.set((now - Duration::from_secs(written_age), response(1)))
-                .unwrap();
+            assert!(cell
+                .set((
+                    now - Duration::from_secs(written_age),
+                    CachedTag::Found(Box::new(response(1))),
+                ))
+                .is_ok());
             cache.entries.lock().unwrap().put(
                 key.clone(),
                 TagEntry {

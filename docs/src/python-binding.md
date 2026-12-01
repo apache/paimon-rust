@@ -904,8 +904,8 @@ loading a Table, preserving their original typed errors and one-request path. Th
 `Table.from_rest_response` path also retains this cache with its native table;
 reuse that table across batches. Constructing a fresh native table for every
 batch creates a fresh cache. Neither table definitions nor query authorization
-are cached by this wrapper. Referenced-file collection (`$referenced_files_size`)
-also bypasses the tag cache so reference accounting uses fresh tag metadata.
+are cached by this wrapper. Tag listings (`$tags`) and referenced-file collection
+(`$referenced_files_size`) bypass the scan cache to read current metadata.
 
 Caching is enabled by default (`cache-enabled=true`), matching Java catalog
 configuration. Boolean values are case-insensitive, as in Java. Set `cache-enabled=false` to disable it. When enabled, the
@@ -915,8 +915,10 @@ only the access deadline. `cache.expiration-interval` is the legacy fallback for
 `cache.expire-after-access`; the explicit option takes precedence. Expiration
 values must be positive when caching is enabled. Zero capacity disables caching.
 Keys include database, table, branch, table UUID and tag, and entries are not shared across
-catalog instances/credentials. Concurrent misses for the same key share a load;
-errors are not cached. Branch table copies inherit the cache with their own UUID.
+catalog instances/credentials. Concurrent lookups share a load, including a
+missing-tag result for current waiters. Missing results are then discarded so
+later calls can see newly created tags. Other errors remain retryable. Branch
+table copies inherit the cache with their own UUID.
 Native cache misses
 check table identity before and after GetTag; a replaced table requires reloading
 the handle. Cache hits add no identity lookup. Existing handles may keep their

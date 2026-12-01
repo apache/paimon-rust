@@ -256,10 +256,16 @@ impl TagManager {
     pub async fn list_all_with_metadata(
         &self,
     ) -> crate::Result<Vec<(String, Snapshot, Option<i64>, Option<f64>)>> {
-        let names = self.list_readable_names().await?;
+        // Listings need current details, not the scan cache's retained snapshots.
+        let mut fresh = self.clone();
+        if let Some(rest) = fresh.rest.as_mut() {
+            rest.env = rest.env.clone().without_tag_cache();
+        }
+        let manager = &fresh;
+        let names = manager.list_readable_names().await?;
         stream::iter(names)
             .map(|name| async move {
-                let (snapshot, create_time, retained) = self
+                let (snapshot, create_time, retained) = manager
                     .get_with_metadata(&name)
                     .await?
                     .ok_or_else(|| crate::Error::DataInvalid {
