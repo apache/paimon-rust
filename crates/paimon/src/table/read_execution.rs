@@ -42,7 +42,6 @@ pub(super) struct BlobOutputBudget {
     max_bytes: u64,
     fields: HashSet<String>,
     field_ids: HashSet<i32>,
-    unknown_external: bool,
     serialize_unknown: bool,
     table_schema_id: i64,
     file_schema_manager: Option<SchemaManager>,
@@ -56,7 +55,6 @@ impl BlobOutputBudget {
         fields: HashSet<String>,
         schema: &TableSchema,
         schema_manager: SchemaManager,
-        unknown_external: bool,
         serialize_unknown: bool,
     ) -> Self {
         let field_ids = schema
@@ -69,7 +67,6 @@ impl BlobOutputBudget {
             max_bytes,
             fields,
             field_ids,
-            unknown_external,
             serialize_unknown,
             table_schema_id: schema.id(),
             file_schema_manager: Some(schema_manager),
@@ -219,29 +216,42 @@ fn group_ranges(weights: &[u64], parallelism: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Divide independent DE files while retaining each supplied split's boundary.
-/// Return no plan when the existing splits already use the budget or cannot split.
+pub(super) struct IndependentFilePlan {
+    groups: Vec<IndependentFileGroup>,
+    extra_workers: usize,
+}
+
+impl IndependentFilePlan {
+    pub(super) fn worker_count(&self) -> usize {
+        self.groups.len() + self.extra_workers
+    }
+}
+
+struct IndependentFileGroup {
+    split: DataSplit,
+    max_workers: usize,
+}
+
+/// Plan worker capacity for disjoint files without changing split boundaries.
 pub(super) fn independent_file_groups(
     splits: &[DataSplit],
     parallelism: usize,
     blob_output_budget: Option<&BlobOutputBudget>,
-) -> Option<Vec<Vec<DataSplit>>> {
-    let initial_spare = parallelism.saturating_sub(splits.len());
-    let mut spare = initial_spare;
+) -> Option<IndependentFilePlan> {
+    let spare = parallelism.saturating_sub(splits.len());
     if spare == 0 {
         return None;
     }
-    let mut work = Vec::with_capacity(splits.len());
+    let mut groups = Vec::with_capacity(splits.len());
+    let mut possible_extra = 0_usize;
     for split in splits {
         let files = split.data_files();
         // Range coordinates and scores belong to the original selection. Updates
         // and overlapping column versions must retain their reconstruction group.
-        if spare == 0
-            || files.len() < 2
+        let max_workers = if files.len() < 2
             || split.is_streaming()
             || split.row_ranges().is_some()
             || split.scores().is_some()
-            || blob_output_budget.is_some_and(|budget| blob_split_cost(split, budget).is_some())
             || !files.iter().all(|file| {
                 file.row_count > 0
                     && file
@@ -250,37 +260,87 @@ pub(super) fn independent_file_groups(
                         .is_some()
             })
             || !super::data_evolution_reader::is_raw_convertible(files)
-        {
-            work.push(vec![split.clone()]);
-            continue;
-        }
-        let weights = files
-            .iter()
-            .map(|file| u64::try_from(file.file_size).unwrap_or(0).max(1))
-            .collect::<Vec<_>>();
-        let groups = group_ranges(&weights, spare + 1);
-        spare -= groups.len() - 1;
-        work.push(
-            groups
-                .into_iter()
-                .map(|(start, end)| split.for_data_evolution_files(files[start..end].to_vec()))
-                .collect(),
-        );
+            // A split that still needs its physical schema may turn out
+            // to have no payload. Decide its fanout only after preparation.
+            || blob_output_budget.is_some_and(|budget| {
+                blob_split_cost(split, budget).is_some()
+                    && budget.unresolved_file_schemas(std::slice::from_ref(split)).is_empty()
+            }) {
+            1
+        } else {
+            files.len()
+        };
+        possible_extra = possible_extra.saturating_add(max_workers - 1);
+        groups.push(IndependentFileGroup {
+            split: split.clone(),
+            max_workers,
+        });
     }
-    (spare < initial_spare).then_some(work)
+    let extra_workers = spare
+        .min(possible_extra)
+        .min(Semaphore::MAX_PERMITS)
+        .min(u32::MAX as usize);
+    (extra_workers > 0).then_some(IndependentFilePlan {
+        groups,
+        extra_workers,
+    })
+}
+
+fn split_independent_files(split: DataSplit, workers: usize) -> Vec<DataSplit> {
+    if workers == 1 {
+        return vec![split];
+    }
+    let files = split.data_files();
+    let weights = files
+        .iter()
+        .map(|file| u64::try_from(file.file_size).unwrap_or(0).max(1))
+        .collect::<Vec<_>>();
+    group_ranges(&weights, workers)
+        .into_iter()
+        .map(|(start, end)| split.for_data_evolution_files(files[start..end].to_vec()))
+        .collect()
 }
 
 /// Files can read concurrently, but only original splits may emit out of order.
 pub(super) fn execute_file_groups(
-    groups: Vec<Vec<DataSplit>>,
+    plan: IndependentFilePlan,
     ordered: bool,
     limit: Option<usize>,
     read: SplitReader,
     blob_output_budget: Option<BlobOutputBudget>,
 ) -> ArrowRecordBatchStream {
-    let read_files = move |files: Vec<DataSplit>| {
-        let parallelism = files.len();
-        execute(files, parallelism, true, limit, Arc::clone(&read), None)
+    let IndependentFilePlan {
+        groups,
+        extra_workers,
+    } = plan;
+    let slots = Arc::new(Semaphore::new(extra_workers));
+    let read_files = move |group: IndependentFileGroup, cost: Option<u32>| {
+        // Keep one worker for each original split. Only a group with zero
+        // payload cost can borrow additional workers for independent files.
+        let extra = slots.available_permits().min(group.max_workers - 1);
+        let permit = if cost.is_none() && extra > 0 {
+            Arc::clone(&slots).try_acquire_many_owned(extra as u32).ok()
+        } else {
+            None
+        };
+        let workers = if permit.is_some() { extra + 1 } else { 1 };
+        let mut stream = execute(
+            split_independent_files(group.split, workers),
+            workers,
+            true,
+            limit,
+            Arc::clone(&read),
+            None,
+        );
+        match permit {
+            None => stream,
+            Some(permit) => Box::pin(async_stream::try_stream! {
+                let _permit = permit;
+                while let Some(batch) = stream.next().await {
+                    yield batch?;
+                }
+            }),
+        }
     };
     if let Some(budget) = blob_output_budget {
         let parallelism = groups.len();
@@ -294,12 +354,14 @@ pub(super) fn execute_file_groups(
             parallelism,
             ordered,
             budget,
-            // The planner only subdivides splits with no BLOB reservation.
-            |files| (files.len() == 1).then(|| &files[0]),
+            |group| &group.split,
             read_files,
         );
     }
-    let streams = groups.into_iter().map(read_files).collect();
+    let streams = groups
+        .into_iter()
+        .map(|group| read_files(group, None))
+        .collect();
     merge_streams(streams, ordered, limit)
 }
 
@@ -323,8 +385,8 @@ pub(super) fn execute(
                 parallelism,
                 ordered,
                 budget,
-                |split| Some(split),
-                move |split| read_group(std::iter::once(split), Arc::clone(&read), None),
+                |split| split,
+                move |split, _| read_group(std::iter::once(split), Arc::clone(&read), None),
             );
         }
     }
@@ -345,13 +407,13 @@ fn execute_budgeted<T: Send + 'static>(
     parallelism: usize,
     ordered: bool,
     mut budget: BlobOutputBudget,
-    budget_split: impl Fn(&T) -> Option<&DataSplit> + Copy + Send + 'static,
-    make_stream: impl Fn(T) -> ArrowRecordBatchStream + Send + 'static,
+    budget_split: impl Fn(&T) -> &DataSplit + Copy + Send + 'static,
+    make_stream: impl Fn(T, Option<u32>) -> ArrowRecordBatchStream + Send + 'static,
 ) -> ArrowRecordBatchStream {
     let permits = budget_permits(budget.max_bytes) as usize;
     let manager = budget.file_schema_manager.take();
     let mut waiting = VecDeque::new();
-    let preparing = BudgetPreparations::new();
+    let mut preparing = BudgetPreparations::new();
     let mut loads = HashMap::new();
     let initial_slots = if ordered {
         parallelism.min(queues[0].len())
@@ -377,12 +439,12 @@ fn execute_budgeted<T: Send + 'static>(
             index
         };
         let split = budget_split(&item);
-        let preparation = manager.as_ref().zip(split).and_then(|(manager, split)| {
+        let preparation = manager.as_ref().and_then(|manager| {
             let ids = budget.unresolved_file_schemas(std::slice::from_ref(split));
             (!ids.is_empty()).then_some((manager, ids))
         });
         let Some((manager, ids)) = preparation else {
-            let cost = split.and_then(|split| blob_split_cost(split, &budget));
+            let cost = blob_split_cost(split, &budget);
             insert_budgeted_item(waiting, (index, item, cost));
             return true;
         };
@@ -411,7 +473,7 @@ fn execute_budgeted<T: Send + 'static>(
                         budget.register_file_schema(schema);
                     }
                 }
-                let cost = budget_split(&item).and_then(|split| blob_split_cost(split, &budget));
+                let cost = blob_split_cost(budget_split(&item), &budget);
                 (index, item, cost)
             }
             .boxed(),
@@ -420,6 +482,24 @@ fn execute_budgeted<T: Send + 'static>(
     };
     for index in 0..initial_slots {
         advance(index, &mut waiting, &preparing);
+    }
+
+    if parallelism == 1 {
+        // A single original split may still be subdivided. Resolve its
+        // cost before choosing the reader so an unsplit read can run on
+        // the caller's executor.
+        return Box::pin(async_stream::try_stream! {
+            let item = match waiting.pop_front() {
+                Some(item) => Some(item),
+                None => preparing.next().await,
+            };
+            if let Some((_, item, cost)) = item {
+                let mut stream = make_stream(item, cost);
+                while let Some(batch) = stream.next().await {
+                    yield batch?;
+                }
+            }
+        });
     }
 
     merge_budgeted_groups(
@@ -437,7 +517,7 @@ fn execute_budgeted<T: Send + 'static>(
 fn blob_split_cost(split: &DataSplit, budget: &BlobOutputBudget) -> Option<u32> {
     let permits = budget_permits(budget.max_bytes);
     let mut file_bytes = 0_u64;
-    let mut has_unknown = budget.unknown_external;
+    let mut has_unknown = false;
     for file in split.data_files() {
         if file.file_name.ends_with(".blob") {
             if file.write_cols.is_none() || budget.writes_blob_columns(file) {
@@ -547,7 +627,7 @@ fn schedule_budgeted<T, F>(
     make_stream: &F,
 ) where
     T: Send + 'static,
-    F: Fn(T) -> ArrowRecordBatchStream,
+    F: Fn(T, Option<u32>) -> ArrowRecordBatchStream,
 {
     while pending.len() < max_pending {
         let available = permits.available_permits();
@@ -577,8 +657,8 @@ fn schedule_budgeted<T, F>(
             }
             None => None,
         };
-        let (index, item, _) = waiting.remove(position).unwrap();
-        poll_budgeted(index, make_stream(item), permit, pending, handle);
+        let (index, item, cost) = waiting.remove(position).unwrap();
+        poll_budgeted(index, make_stream(item, cost), permit, pending, handle);
         if let Some(next) = next_admission {
             *next += 1;
         }
@@ -616,7 +696,7 @@ where
         permits,
         ordered,
         parallelism,
-        make_stream,
+        move |item, _| make_stream(item),
         |_, _, _| false,
     )
 }
@@ -634,7 +714,7 @@ fn merge_budgeted_groups<T, F>(
 ) -> ArrowRecordBatchStream
 where
     T: Send + 'static,
-    F: Fn(T) -> ArrowRecordBatchStream + Send + 'static,
+    F: Fn(T, Option<u32>) -> ArrowRecordBatchStream + Send + 'static,
 {
     Box::pin(async_stream::try_stream! {
         let handle = match tokio::runtime::Handle::try_current() {
@@ -1119,7 +1199,6 @@ mod tests {
             &current,
             SchemaManager::new(io, "memory:/blob-budget".into()),
             false,
-            false,
         );
         let selected = budget_split(vec![split_file(
             "old-image.blob",
@@ -1150,7 +1229,6 @@ mod tests {
             max_bytes: 64 * OUTPUT_BYTE_UNIT,
             fields: HashSet::from(["image".to_string()]),
             field_ids: HashSet::new(),
-            unknown_external: false,
             serialize_unknown: false,
             table_schema_id: 0,
             file_schema_manager: None,
@@ -1185,13 +1263,21 @@ mod tests {
                 Some(vec!["image"]),
             ),
         ]);
-        budget.unknown_external = true;
+        budget.fields.insert("preview".into());
         assert_eq!(blob_split_cost(&with_view, &budget), Some(17));
         assert_eq!(blob_split_cost(&mixed, &budget), Some(17));
         assert_eq!(blob_split_cost(&descriptor, &budget), None);
         budget.serialize_unknown = true;
         assert_eq!(blob_split_cost(&with_view, &budget), Some(64));
-        budget.unknown_external = false;
+        let absent_view = budget_split(vec![split_file(
+            "no-view.parquet",
+            1024,
+            Some(vec!["clip_id"]),
+        )]);
+        assert_eq!(blob_split_cost(&absent_view, &budget), None);
+        let unknown_view = budget_split(vec![split_file("unknown-view.parquet", 1024, None)]);
+        budget.implicit_blob_columns = true;
+        assert_eq!(blob_split_cost(&unknown_view, &budget), Some(64));
         assert_eq!(blob_split_cost(&descriptor, &budget), Some(64));
         assert_eq!(blob_split_cost(&mixed, &budget), Some(64));
     }
@@ -1243,7 +1329,6 @@ mod tests {
                 max_bytes: 2 * OUTPUT_BYTE_UNIT,
                 fields: HashSet::from(["image".to_string()]),
                 field_ids: HashSet::new(),
-                unknown_external: false,
                 serialize_unknown: false,
                 table_schema_id: 0,
                 file_schema_manager: None,
@@ -1306,7 +1391,6 @@ mod tests {
                 max_bytes: 64 * OUTPUT_BYTE_UNIT,
                 fields: HashSet::from(["image".to_string()]),
                 field_ids: HashSet::new(),
-                unknown_external: false,
                 serialize_unknown: false,
                 table_schema_id: 0,
                 file_schema_manager: None,
@@ -1373,7 +1457,6 @@ mod tests {
                 max_bytes: 2 * OUTPUT_BYTE_UNIT,
                 fields: HashSet::from(["image".to_string()]),
                 field_ids: HashSet::new(),
-                unknown_external: false,
                 serialize_unknown: false,
                 table_schema_id: 0,
                 file_schema_manager: None,
@@ -1441,7 +1524,6 @@ mod tests {
                 max_bytes,
                 fields: HashSet::from(["image".to_string()]),
                 field_ids: HashSet::new(),
-                unknown_external: false,
                 serialize_unknown: false,
                 table_schema_id: 0,
                 file_schema_manager: None,
@@ -1529,8 +1611,8 @@ mod tests {
         }
         let second = first.for_data_evolution_files(files);
         let work = independent_file_groups(&[first, second], 4, None).unwrap();
-        assert_eq!(work.len(), 2);
-        assert_eq!(work.iter().map(Vec::len).sum::<usize>(), 4);
+        assert_eq!(work.groups.len(), 2);
+        assert_eq!(work.worker_count(), 4);
         let (release, wait) = oneshot::channel();
         let wait = std::sync::Mutex::new(Some(wait));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1578,16 +1660,49 @@ mod tests {
     }
 
     #[test]
+    fn single_budgeted_file_group_can_read_on_the_caller_executor() {
+        let split = budget_split(vec![
+            split_file("data.parquet", 1024, Some(vec!["id"])),
+            split_file("image.blob", OUTPUT_BYTE_UNIT as i64, Some(vec!["image"])),
+        ]);
+        let plan = IndependentFilePlan {
+            groups: vec![IndependentFileGroup {
+                split,
+                max_workers: 2,
+            }],
+            extra_workers: 1,
+        };
+        let budget = BlobOutputBudget {
+            max_bytes: OUTPUT_BYTE_UNIT,
+            fields: HashSet::from(["image".into()]),
+            field_ids: HashSet::new(),
+            serialize_unknown: false,
+            table_schema_id: 0,
+            file_schema_manager: None,
+            implicit_blob_columns: false,
+            historical_schemas: HashMap::new(),
+        };
+        let read: SplitReader = Arc::new(|splits, _| {
+            assert_eq!(splits[0].data_files().len(), 2);
+            Ok(Box::pin(futures::stream::iter([Ok(batch(1))])))
+        });
+        let output = execute_file_groups(plan, true, None, read, Some(budget));
+        let values = futures::executor::block_on(
+            output.map_ok(|batch| value(&batch)).try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(values, [1]);
+    }
+
+    #[test]
     fn independent_file_work_preserves_merge_groups_and_selections() {
         let original = independent_split();
         assert!(independent_file_groups(std::slice::from_ref(&original), 1, None).is_none());
         let work = independent_file_groups(std::slice::from_ref(&original), 3, None).unwrap();
-        assert_eq!(work.len(), 1);
-        assert_eq!(work[0].len(), 3);
-        assert_eq!(
-            work[0].iter().map(|s| s.data_files().len()).sum::<usize>(),
-            5
-        );
+        assert_eq!(work.groups.len(), 1);
+        assert_eq!(work.worker_count(), 3);
+        let files = split_independent_files(work.groups[0].split.clone(), 3);
+        assert_eq!(files.iter().map(|s| s.data_files().len()).sum::<usize>(), 5);
         let mut files = original.data_files().to_vec();
         files[1].first_row_id = Some(0); // overlapping column versions need merging
         let overlap = original.for_data_evolution_files(files);
@@ -2063,7 +2178,6 @@ mod tests {
                 max_bytes: 4 * OUTPUT_BYTE_UNIT,
                 fields: HashSet::from(["image".to_string()]),
                 field_ids: HashSet::new(),
-                unknown_external: false,
                 serialize_unknown: false,
                 table_schema_id: 0,
                 file_schema_manager: None,
@@ -2134,7 +2248,7 @@ mod tests {
             1,
             false,
             2,
-            |()| {
+            |(), _| {
                 Box::pin(futures::stream::once(async {
                     Err(crate::Error::DataInvalid {
                         message: "BLOB read failed".into(),

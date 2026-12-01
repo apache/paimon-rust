@@ -19,6 +19,7 @@ mod common;
 
 use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray, RecordBatch, StringArray};
 use bytes::Bytes;
+use common::delayed_file::DelayedFirstFile;
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::{StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
@@ -734,57 +735,6 @@ async fn finite_blob_reads_do_not_open_payloads_in_later_splits() {
     }
 }
 
-/// Delay the first file's footer until a later file starts reading column data.
-/// A cache miss hook supplies this ordering without changing the storage backend.
-#[derive(Debug)]
-struct DelayedFirstFile {
-    first_file: String,
-    later_file: String,
-    first_waited: AtomicBool,
-    later_data_started: AtomicBool,
-    manually_released: AtomicBool,
-    release_first: Notify,
-}
-
-impl DelayedFirstFile {
-    fn new(first_file: &str, later_file: &str) -> Self {
-        Self {
-            first_file: first_file.into(),
-            later_file: later_file.into(),
-            first_waited: AtomicBool::new(false),
-            later_data_started: AtomicBool::new(false),
-            manually_released: AtomicBool::new(false),
-            release_first: Notify::new(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl FileBlockCache for DelayedFirstFile {
-    async fn get(&self, path: &str, range: Range<u64>) -> Option<Bytes> {
-        if path.ends_with(&self.later_file) && range.start == 0 {
-            self.later_data_started.store(true, Ordering::SeqCst);
-            self.release_first.notify_waiters();
-        }
-        if path.ends_with(&self.first_file) {
-            let released = self.release_first.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            self.first_waited.store(true, Ordering::SeqCst);
-            if !self.later_data_started.load(Ordering::SeqCst)
-                && !self.manually_released.load(Ordering::SeqCst)
-            {
-                released.await;
-            }
-        }
-        None
-    }
-
-    async fn put(&self, _path: &str, _offset: u64, _data: Bytes) {}
-    async fn invalidate_path(&self, _path: &str) {}
-    async fn invalidate_prefix(&self, _prefix: &str) {}
-}
-
 #[tokio::test]
 async fn ordered_split_reads_do_not_wait_on_a_later_row_groups_budget_permit() {
     const GROUP_ROWS: usize = 150_000;
@@ -1291,9 +1241,37 @@ async fn blob_budget_reserves_only_the_active_split_in_each_group() {
 
 #[tokio::test]
 async fn blob_budget_preserves_parallel_files_in_splits_without_blobs() {
-    let (io, table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+    check_parallel_files_without_blobs(false).await;
+}
+
+#[tokio::test]
+async fn blob_budget_preserves_parallel_files_written_before_blob_column() {
+    check_parallel_files_without_blobs(true).await;
+}
+
+async fn check_parallel_files_without_blobs(historical: bool) {
+    let (io, mut table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+    if historical {
+        let schema = table
+            .schema()
+            .apply_changes(vec![SchemaChange::drop_column("payload".into())])
+            .unwrap();
+        persist_table_schema(&io, table.location(), &schema).await;
+        table = table.copy_with_resolved_schema(schema, "main").unwrap();
+    }
     write_blob_partition(&table, 0, 0, None).await;
     write_blob_partition(&table, 0, 1, None).await;
+    if historical {
+        let schema = table
+            .schema()
+            .apply_changes(vec![SchemaChange::add_column(
+                "payload".into(),
+                DataType::Blob(BlobType::new()),
+            )])
+            .unwrap();
+        persist_table_schema(&io, table.location(), &schema).await;
+        table = table.copy_with_resolved_schema(schema, "main").unwrap();
+    }
     write_blob_partition(&table, 1, 2, Some(b"blob")).await;
     let plan = table.new_read_builder().new_scan().plan().await.unwrap();
     let mut splits = plan.splits().to_vec();
@@ -1357,6 +1335,102 @@ async fn blob_budget_preserves_parallel_files_in_splits_without_blobs() {
                 .filter(|row| row.0 == 1)
                 .eq([expected[2]]));
         }
+    }
+}
+
+#[tokio::test]
+async fn blob_budget_keeps_packed_video_descriptor_splits_parallel() {
+    use paimon::spec::VideoFrameDescriptor;
+
+    let (io, table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![
+            SchemaChange::set_option("data-evolution.row-sidecar.enabled".into(), "true".into()),
+            SchemaChange::set_option("video-frame-field".into(), "payload".into()),
+        ])
+        .unwrap();
+    persist_table_schema(&io, table.location(), &schema).await;
+    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+    io.new_output("memory:/source-video")
+        .unwrap()
+        .write(Bytes::from_static(b"packed-video"))
+        .await
+        .unwrap();
+    for p in 0..2 {
+        let descriptor = VideoFrameDescriptor::new("memory:/source-video".into(), 0, 12, p as i64)
+            .unwrap()
+            .serialize();
+        write_blob_partition(&table, p, p, Some(&descriptor)).await;
+    }
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    assert_eq!(splits.len(), 2);
+    splits.sort_by_key(|split| split.partition().get_int(0).unwrap());
+    assert!(splits.iter().all(|split| split
+        .data_files()
+        .iter()
+        .any(|file| file.file_name.ends_with(".video"))));
+    let parquet_name = |index: usize| {
+        &splits[index]
+            .data_files()
+            .iter()
+            .find(|file| file.file_name.ends_with(".parquet"))
+            .unwrap()
+            .file_name
+    };
+    for ordered in [false, true] {
+        let gate = Arc::new(DelayedFirstFile::new(parquet_name(0), parquet_name(1)));
+        let gated = Table::new(
+            io.clone()
+                .with_file_block_cache(gate.clone(), 64 * 1024, "data")
+                .unwrap(),
+            table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            None,
+        );
+        let output = gated
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .with_parallelism(2)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(&splits)
+            .unwrap();
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the BLOB budget serialized descriptor reads")
+        .unwrap();
+        assert!(gate.first_waited.load(Ordering::SeqCst));
+        assert!(gate.later_data_started.load(Ordering::SeqCst));
+        let mut frames = batches
+            .iter()
+            .flat_map(|batch| {
+                let payload = batch
+                    .column_by_name("payload")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .unwrap();
+                payload
+                    .iter()
+                    .map(|value| {
+                        VideoFrameDescriptor::deserialize(value.unwrap())
+                            .unwrap()
+                            .frame_index()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        if !ordered {
+            frames.sort_unstable();
+        }
+        assert_eq!(frames, [0, 1]);
     }
 }
 

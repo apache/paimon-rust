@@ -591,22 +591,10 @@ impl<'a> PaimonTableRead<'a> {
                 .map(|field| field.name().to_string()),
         );
         let views = options.blob_view_fields();
-        blob_fields.retain(|name| !views.contains(name));
         let operands = super::query_auth::leaf_names(&self.data_predicates);
-        // View descriptors still require REST resolution in descriptor mode.
-        let resolves_view = self.table.rest_env().is_some()
-            && options.blob_view_resolve_enabled()
-            && !views.is_empty()
-            && (grant.is_some()
-                || !views.is_disjoint(&operands)
-                || self
-                    .read_type
-                    .iter()
-                    .any(|field| views.contains(field.name())));
         // Captured masks and row policies may introduce hidden BLOB operands.
-        if grant.is_none() && !blob_fields.is_empty() {
-            // Projection names may be aliases. The split's write columns
-            // use the table names, so resolve the projection by field ID.
+        if grant.is_none() && (!blob_fields.is_empty() || !views.is_empty()) {
+            // Resolve projection aliases by field ID before comparing names.
             let projected_ids = projected_read_field_ids_from_fields(&self.read_type);
             let projected_names: std::collections::HashSet<_> = schema
                 .fields()
@@ -617,9 +605,20 @@ impl<'a> PaimonTableRead<'a> {
             blob_fields
                 .retain(|name| projected_names.contains(name.as_str()) || operands.contains(name));
         }
-        let resolves_blob =
-            (!options.blob_as_descriptor() && !blob_fields.is_empty()) || resolves_view;
-        let resolves_blob_payload = resolves_blob && !options.blob_as_descriptor();
+        if self.table.rest_env().is_none() || !options.blob_view_resolve_enabled() {
+            blob_fields.retain(|name| !views.contains(name));
+        }
+        // View descriptors still require REST resolution in descriptor mode.
+        let resolves_blob = if options.blob_as_descriptor() {
+            !blob_fields.is_disjoint(&views)
+        } else {
+            !blob_fields.is_empty()
+        };
+        // Packed video readers yield frame descriptors without materializing
+        // the video payload. Other projected BLOBs still use the byte budget.
+        let video_frames = options.video_frame_fields();
+        blob_fields.retain(|name| !video_frames.contains(name));
+        let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
         let parallelism = execution_parallelism(
             parallelism,
             self.limit,
@@ -641,7 +640,6 @@ impl<'a> PaimonTableRead<'a> {
                         blob_fields,
                         schema,
                         self.table.schema_manager().clone(),
-                        resolves_view,
                         options.blob_output_budget_serializes_unknown(),
                     )
                 })
@@ -664,7 +662,7 @@ impl<'a> PaimonTableRead<'a> {
             };
         let work_count = file_groups
             .as_ref()
-            .map(|groups| groups.iter().map(Vec::len).sum())
+            .map(super::read_execution::IndependentFilePlan::worker_count)
             .unwrap_or(splits.len());
         let workers = parallelism.min(work_count).max(1);
         // Prefetch slots must not be held across output-budget waits or

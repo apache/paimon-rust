@@ -20,12 +20,16 @@
 //! These tests use a mock server to verify the RESTCatalog behavior
 //! through the Catalog trait interface.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, Int32Array, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use axum::http::StatusCode;
+use common::delayed_file::DelayedFirstFile;
+use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::api::ConfigResponse;
 use paimon::api::{
@@ -895,6 +899,109 @@ async fn test_rest_env_get_table_reuses_catalog_environment() {
 // them back through RESTCatalog. FileSystemCatalog directory listing is skipped
 // on Windows elsewhere for the same opendal `fs` StripPrefixError.
 #[cfg(not(windows))]
+#[tokio::test]
+async fn test_blob_budget_skips_splits_without_rest_view() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    let schema = Schema::builder()
+        .column("p", DataType::Int(IntType::new()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("picture", DataType::Blob(BlobType::new()))
+        .partition_keys(["p"])
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.write-cols-optimization.enabled", "true")
+        .option("blob-view-field", "picture")
+        .option("read.blob.output.max-buffered-bytes", "2mb")
+        .build()
+        .unwrap();
+    let (io, table) = memory_table(
+        "memory:/absent-view",
+        paimon::spec::TableSchema::new(0, &schema),
+    );
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .with_write_type(vec!["p".into(), "id".into()])
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "p",
+            Arc::new(Int32Array::from(vec![0, 1])) as arrow_array::ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    assert_eq!(splits.len(), 2);
+    splits.sort_by_key(|split| split.partition().get_int(0).unwrap());
+    assert!(splits.iter().all(|split| split.data_files().len() == 1
+        && split.data_files()[0]
+            .write_cols
+            .as_ref()
+            .is_some_and(|cols| !cols.iter().any(|col| col == "picture"))));
+    let table_name = "absent_view";
+    add_internal_table_with_schema(&ctx.server, table_name, schema, table.location());
+    let rest_table = ctx
+        .catalog
+        .get_table(&Identifier::new("default", table_name))
+        .await
+        .unwrap();
+    let rest_env = rest_table
+        .rest_env()
+        .cloned()
+        .expect("fixture must be REST backed");
+    for ordered in [false, true] {
+        let gate = Arc::new(DelayedFirstFile::new(
+            &splits[0].data_files()[0].file_name,
+            &splits[1].data_files()[0].file_name,
+        ));
+        let gated = Table::new(
+            io.clone()
+                .with_file_block_cache(gate.clone(), 64 * 1024, "data")
+                .unwrap(),
+            rest_table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            Some(rest_env.clone()),
+        );
+        let output = gated
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .with_parallelism(2)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(&splits)
+            .unwrap();
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the absent BLOB View serialized the Parquet readers")
+        .unwrap();
+        use std::sync::atomic::Ordering;
+        assert!(gate.first_waited.load(Ordering::SeqCst));
+        assert!(gate.later_data_started.load(Ordering::SeqCst));
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert!(batches.iter().all(
+            |batch| batch.column_by_name("picture").unwrap().null_count() == batch.num_rows()
+        ));
+    }
+}
+
 #[tokio::test]
 async fn test_blob_view_limit_only_resolves_selected_references() {
     let tmp = tempfile::tempdir().unwrap();
