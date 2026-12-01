@@ -227,10 +227,19 @@ impl SnapshotManager {
     pub async fn get_snapshot(&self, snapshot_id: i64) -> crate::Result<Snapshot> {
         let snapshot_path = self.snapshot_path(snapshot_id);
         let snap_input = self.file_io.new_input(&snapshot_path)?;
-        if !snap_input.exists().await? {
+        // A block-cache hit can survive external snapshot expiration. Keep its
+        // existence check, but let uncached reads detect absence in one request.
+        if self.file_io.local_cache().is_some() && !snap_input.exists().await? {
             return Err(crate::Error::SnapshotNotExist { snapshot_id });
         }
-        let snap_bytes = snap_input.read().await?;
+        let snap_bytes = snap_input.read().await.map_err(|error| match error {
+            crate::Error::IoUnexpected { ref source, .. }
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                crate::Error::SnapshotNotExist { snapshot_id }
+            }
+            other => other,
+        })?;
         let snapshot: Snapshot =
             serde_json::from_slice(&snap_bytes).map_err(|e| crate::Error::DataInvalid {
                 message: format!("snapshot JSON invalid: {e}"),
@@ -849,6 +858,148 @@ mod tests {
         assert_eq!(pick_watermark(&sm, 150).await, Some(9));
         assert_eq!(pick_watermark(&sm, 300).await, Some(9));
         assert_eq!(pick_watermark(&sm, 301).await, None);
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn test_get_snapshot_reads_without_stat_and_preserves_errors() {
+        use axum::body::Body;
+        use axum::http::{Method, Response, StatusCode};
+        use axum::Router;
+        use opendal::{HttpTransporter, OperationContext, Operator};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct SnapshotProvider(Operator);
+
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for SnapshotProvider {
+            async fn create(&self, path: &str) -> crate::Result<(Operator, String)> {
+                Ok((self.0.clone(), path.strip_prefix("test:/").unwrap().into()))
+            }
+        }
+
+        for status in [
+            StatusCode::OK,
+            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = calls.clone();
+            let body = if status == StatusCode::OK {
+                serde_json::to_vec(&test_snapshot(1)).unwrap()
+            } else {
+                format!(
+                    "<Error><Code>{}</Code><Message>snapshot read failed</Message></Error>",
+                    match status {
+                        StatusCode::NOT_FOUND => "NoSuchKey",
+                        StatusCode::FORBIDDEN => "AccessDenied",
+                        _ => "InternalError",
+                    }
+                )
+                .into_bytes()
+            };
+            let app = Router::new().fallback(move |method: Method| {
+                recorded.lock().unwrap().push(method);
+                let body = body.clone();
+                async move {
+                    Response::builder()
+                        .status(status)
+                        .header("content-length", body.len())
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut config = opendal_service_oss::OssConfig::default();
+            config.endpoint = Some(endpoint);
+            config.bucket = "bucket".into();
+            config.addressing_style = Some("path".into());
+            config.skip_signature = true;
+            let operator = Operator::from_config(config).unwrap().with_context(
+                OperationContext::new().with_http_transport(HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                )),
+            );
+            let io = FileIOBuilder::new("memory")
+                .with_provider(Arc::new(SnapshotProvider(operator)))
+                .build()
+                .unwrap();
+            let manager = SnapshotManager::new(io, "test:/table".into());
+            let result = manager.get_snapshot(1).await;
+            server.abort();
+            match status {
+                StatusCode::OK => assert_eq!(result.unwrap(), test_snapshot(1)),
+                StatusCode::NOT_FOUND => assert!(matches!(
+                    result,
+                    Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+                )),
+                _ => match result.unwrap_err() {
+                    crate::Error::IoUnexpected { source, .. } => assert_eq!(
+                        source.kind(),
+                        if status == StatusCode::FORBIDDEN {
+                            opendal::ErrorKind::PermissionDenied
+                        } else {
+                            opendal::ErrorKind::Unexpected
+                        }
+                    ),
+                    other => panic!("storage error was changed: {other:?}"),
+                },
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![Method::GET],
+                "a snapshot read must not issue a preliminary HEAD ({status})"
+            );
+        }
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn test_get_snapshot_does_not_revive_deleted_cached_snapshot() {
+        use crate::common::{CatalogOptions, Options};
+
+        let source = tempfile::tempdir().unwrap();
+        let cache_directory = tempfile::tempdir().unwrap();
+        let mut options = Options::new();
+        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        options.set(
+            CatalogOptions::LOCAL_CACHE_DIR,
+            cache_directory.path().to_string_lossy(),
+        );
+        let cache = crate::io::cache::create_local_cache(&options)
+            .unwrap()
+            .unwrap();
+        let io = FileIOBuilder::new("file")
+            .with_local_cache(cache)
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io.clone(), format!("file:{}", source.path().display()));
+        let snapshot_path = source.path().join("snapshot/snapshot-1");
+        std::fs::create_dir(snapshot_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&test_snapshot(1)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manager.get_snapshot(1).await.unwrap(), test_snapshot(1));
+        // An independent snapshot-expiration worker does not invalidate this
+        // process's block cache. Prove it is populated before checking absence.
+        std::fs::remove_file(snapshot_path).unwrap();
+        assert!(!io
+            .new_input(&manager.snapshot_path(1))
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            manager.get_snapshot(1).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
     }
 
     #[tokio::test]
