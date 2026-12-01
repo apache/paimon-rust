@@ -26,12 +26,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
-type TagEntry = Arc<OnceCell<(Instant, GetTagResponse)>>;
+type TagLoad = Arc<OnceCell<(Instant, GetTagResponse)>>;
+
+struct TagEntry {
+    value: TagLoad,
+    last_access: Instant,
+}
 
 /// A catalog wrapper caching successful tag lookups. Other reads are delegated.
 ///
-/// Use `cache.enabled=true` to opt in. The bounded cache expires after write,
-/// not access, so hot tags cannot hide external changes indefinitely. Catalog
+/// Enabled by default, matching Java CatalogOptions (`cache-enabled`).
+/// Entries expire after access or write, so hot tags cannot hide external
+/// changes indefinitely. Catalog
 /// mutations and explicit invalidation discard in-flight entries as well.
 /// Query authorization is never cached. Instances do not share credentials or
 /// entries with other catalogs.
@@ -64,7 +70,8 @@ impl Drop for InvalidateOnDrop<'_> {
 }
 
 pub(crate) struct TagCache {
-    ttl: Duration,
+    expire_after_write: Duration,
+    expire_after_access: Duration,
     entries: Mutex<LruCache<(Identifier, String), TagEntry>>,
 }
 
@@ -74,21 +81,30 @@ impl TagCache {
             message: format!("Invalid catalog option '{key}'"),
         };
         let enabled = options
-            .get("cache.enabled")
+            .get("cache-enabled")
             .map(|v| v.parse::<bool>())
             .transpose()
-            .map_err(|_| invalid("cache.enabled"))?
-            .unwrap_or(false);
+            .map_err(|_| invalid("cache-enabled"))?
+            .unwrap_or(true);
         if !enabled {
             return Ok(None);
         }
-        let ttl = crate::spec::parse_duration_millis(
-            options
-                .get("cache.expire-after-write")
-                .map(String::as_str)
-                .unwrap_or("1 min"),
-        )
-        .ok_or_else(|| invalid("cache.expire-after-write"))?;
+        let duration = |key: &str, fallback: Option<&str>, default: &str| {
+            let value = options
+                .get(key)
+                .or_else(|| fallback.and_then(|k| options.get(k)));
+            let millis =
+                crate::spec::parse_duration_millis(value.map(String::as_str).unwrap_or(default))
+                    .filter(|millis| *millis > 0)
+                    .ok_or_else(|| invalid(key))?;
+            Ok::<_, Error>(Duration::from_millis(millis))
+        };
+        let expire_after_write = duration("cache.expire-after-write", None, "30 min")?;
+        let expire_after_access = duration(
+            "cache.expire-after-access",
+            Some("cache.expiration-interval"),
+            "10 min",
+        )?;
         let capacity = options
             .get("cache.tag.max-num")
             .map(|v| v.parse::<usize>())
@@ -98,11 +114,9 @@ impl TagCache {
         let Some(capacity) = NonZeroUsize::new(capacity) else {
             return Ok(None);
         };
-        if ttl == 0 {
-            return Ok(None);
-        }
         Ok(Some(Arc::new(Self {
-            ttl: Duration::from_millis(ttl),
+            expire_after_write,
+            expire_after_access,
             entries: Mutex::new(LruCache::new(capacity)),
         })))
     }
@@ -125,13 +139,19 @@ impl TagCache {
         let entry = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(entry) = entries.get(&key) {
-                if entry.get().is_some_and(|(at, _)| at.elapsed() >= self.ttl) {
+                if entry.value.get().is_some_and(|(written, _)| {
+                    written.elapsed() >= self.expire_after_write
+                        || entry.last_access.max(*written).elapsed() >= self.expire_after_access
+                }) {
                     entries.pop(&key);
                 }
             }
-            entries
-                .get_or_insert(key, || Arc::new(OnceCell::new()))
-                .clone()
+            let entry = entries.get_or_insert_mut(key, || TagEntry {
+                value: Arc::new(OnceCell::new()),
+                last_access: Instant::now(),
+            });
+            entry.last_access = Instant::now();
+            entry.value.clone()
         };
         // No map lock across IO. OnceCell coalesces only this key, does not cache
         // errors, and remains retryable when the loading task is cancelled.
@@ -533,7 +553,7 @@ mod tests {
 
     fn cache() -> Arc<TagCache> {
         TagCache::from_options(&Options::from_map(HashMap::from([(
-            "cache.enabled".into(),
+            "cache-enabled".into(),
             "true".into(),
         )])))
         .unwrap()
@@ -632,24 +652,24 @@ mod tests {
     }
 
     #[test]
-    fn cache_is_opt_in_and_configuration_is_validated() {
-        assert!(TagCache::from_options(&Options::new()).unwrap().is_none());
-        for (key, value) in [
-            ("cache.tag.max-num", "0"),
-            ("cache.expire-after-write", "0 ms"),
-        ] {
+    fn cache_is_enabled_by_default_and_configuration_is_validated() {
+        assert!(TagCache::from_options(&Options::new()).unwrap().is_some());
+        for (key, value) in [("cache-enabled", "false"), ("cache.tag.max-num", "0")] {
             let mut options =
-                Options::from_map(HashMap::from([("cache.enabled".into(), "true".into())]));
+                Options::from_map(HashMap::from([("cache-enabled".into(), "true".into())]));
             options.set(key, value);
             assert!(TagCache::from_options(&options).unwrap().is_none());
         }
         for (key, value) in [
-            ("cache.enabled", "invalid"),
+            ("cache-enabled", "invalid"),
             ("cache.tag.max-num", "-1"),
             ("cache.expire-after-write", "forever"),
+            ("cache.expire-after-write", "0 ms"),
+            ("cache.expire-after-access", "0 ms"),
+            ("cache.expire-after-access", "-1 min"),
         ] {
             let mut options =
-                Options::from_map(HashMap::from([("cache.enabled".into(), "true".into())]));
+                Options::from_map(HashMap::from([("cache-enabled".into(), "true".into())]));
             options.set(key, value);
             assert!(TagCache::from_options(&options).is_err());
         }
@@ -680,6 +700,66 @@ mod tests {
                     .unwrap(),
                 value
             );
+        }
+    }
+    #[test]
+    fn expiration_defaults_and_legacy_alias_match_java() {
+        let cache = cache();
+        assert_eq!(cache.expire_after_access, Duration::from_secs(600));
+        assert_eq!(cache.expire_after_write, Duration::from_secs(1800));
+        let mut options = Options::new();
+        options.set("cache.expiration-interval", "2 min");
+        assert_eq!(
+            TagCache::from_options(&options)
+                .unwrap()
+                .unwrap()
+                .expire_after_access,
+            Duration::from_secs(120)
+        );
+        options.set("cache.expire-after-access", "3 min");
+        assert_eq!(
+            TagCache::from_options(&options)
+                .unwrap()
+                .unwrap()
+                .expire_after_access,
+            Duration::from_secs(180)
+        );
+    }
+
+    #[tokio::test]
+    async fn access_refreshes_idle_deadline_but_not_write_deadline() {
+        let cache = cache();
+        let id = Identifier::new("db", "table");
+        let key = (id.clone(), "tag".to_owned());
+        let now = Instant::now();
+        // Seed timestamps instead of sleeping: old but recently accessed, idle,
+        // and frequently accessed past the maximum write age.
+        for (written_age, access_age, expected) in [(1200, 60, 1), (1200, 660, 2), (1860, 0, 2)] {
+            let cell = OnceCell::new();
+            cell.set((now - Duration::from_secs(written_age), response(1)))
+                .unwrap();
+            cache.entries.lock().unwrap().put(
+                key.clone(),
+                TagEntry {
+                    value: Arc::new(cell),
+                    last_access: now - Duration::from_secs(access_age),
+                },
+            );
+            let before = Instant::now();
+            let value = cache
+                .get(&id, "tag", || async { Ok(response(2)) })
+                .await
+                .unwrap();
+            assert_eq!(value.snapshot.id(), expected);
+            let mut entries = cache.entries.lock().unwrap();
+            let entry = entries.get(&key).unwrap();
+            assert!(entry.last_access >= before);
+            if expected == 1 {
+                assert_eq!(
+                    entry.value.get().unwrap().0,
+                    now - Duration::from_secs(written_age)
+                );
+            }
         }
     }
 }

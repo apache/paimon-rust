@@ -148,6 +148,12 @@ impl RESTEnv {
         self.local_cache.is_some()
     }
 
+    /// Bypass scan-oriented tag caching for authoritative metadata collection.
+    pub(crate) fn without_tag_cache(mut self) -> Self {
+        self.tag_cache = None;
+        self
+    }
+
     /// Get the REST API client.
     pub fn api(&self) -> &Arc<RESTApi> {
         &self.api

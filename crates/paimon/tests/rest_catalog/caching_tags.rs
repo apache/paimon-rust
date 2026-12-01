@@ -20,8 +20,8 @@ use paimon::catalog::CachingCatalog;
 
 fn cache_options() -> Options {
     Options::from_map(HashMap::from([
-        ("cache.enabled".into(), "true".into()),
-        ("cache.expire-after-write".into(), "1 min".into()),
+        ("cache-enabled".into(), "true".into()),
+        ("cache.expire-after-write".into(), "30 min".into()),
     ]))
 }
 
@@ -38,7 +38,6 @@ async fn catalog_and_native_tag_readers_share_cache_and_invalidation() {
     let id = Identifier::new("default", "managed_table");
     let mut options = ctx.catalog.options().clone();
     options.set("metastore", "rest");
-    options.set("cache.enabled", "true");
     let catalog = paimon::catalog::CatalogFactory::create(options)
         .await
         .unwrap();
@@ -110,8 +109,7 @@ async fn from_rest_response_repeated_scans_share_tag_cache() {
         .create_tag(&g.identifier, "frozen", Some(1), false)
         .await
         .unwrap();
-    let mut options = g.ctx.catalog.options().clone();
-    options.set("cache.enabled", "true");
+    let options = g.ctx.catalog.options().clone();
     let response = g
         .table
         .rest_env()
@@ -135,4 +133,76 @@ async fn from_rest_response_repeated_scans_share_tag_cache() {
         assert_eq!(id_names(&rows).len(), 2);
     }
     assert_eq!(g.ctx.server.get_tag_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn referenced_files_use_fresh_tags_after_external_retagging() {
+    use paimon::table::referenced_files::collect_table_referenced_files_summary;
+
+    let g = written(
+        "retagged_references",
+        people,
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    let raw = Arc::new(g.ctx.catalog);
+    raw.create_tag(&g.identifier, "release", Some(2), false)
+        .await
+        .unwrap();
+    let cached = CachingCatalog::wrap(raw.clone(), &cache_options()).unwrap();
+    let table = cached.get_table(&g.identifier).await.unwrap();
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+
+    // A different client retags after rollback and retirement of snapshot 2.
+    // The cache is still warm, while only snapshot 1 remains referenced.
+    raw.delete_tag(&g.identifier, "release", false)
+        .await
+        .unwrap();
+    let first = table.snapshot_manager().get_snapshot(1).await.unwrap();
+    g.ctx
+        .server
+        .set_catalog_snapshot("default", "retagged_references", first);
+    table
+        .file_io()
+        .delete_file(&table.snapshot_manager().snapshot_path(2))
+        .await
+        .unwrap();
+    raw.create_tag(&g.identifier, "release", Some(1), false)
+        .await
+        .unwrap();
+
+    let fresh = raw.get_table(&g.identifier).await.unwrap();
+    let expected = collect_table_referenced_files_summary(&fresh)
+        .await
+        .unwrap();
+    let actual = collect_table_referenced_files_summary(&table)
+        .await
+        .unwrap();
+    assert_eq!(expected[0].data_file_count, 1);
+    assert_eq!(actual[0].data_file_count, expected[0].data_file_count);
+    assert_eq!(actual[0].data_file_size, expected[0].data_file_size);
+    assert_eq!(
+        actual[0].manifest_file_count,
+        expected[0].manifest_file_count
+    );
+    // Reference collection bypasses, rather than discards, the scan cache.
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
 }

@@ -885,13 +885,15 @@ for batch in ctx.sql("SELECT id, name FROM paimon.wdb.t ORDER BY id"):
 ### Cache REST catalog tag lookups
 
 Repeated native reads using `scan.tag-name` can resolve the same tag repeatedly.
-Enable the catalog's tag cache in the catalog options (not table scan options):
+The catalog's tag cache is enabled by default. Configure it in the catalog options
+(not table scan options):
 
 ```python
 options = {
     # Existing REST URI, warehouse and authentication options ...
-    "cache.enabled": "true",
-    "cache.expire-after-write": "1 min",
+    "cache-enabled": "true",
+    "cache.expire-after-access": "10 min",
+    "cache.expire-after-write": "30 min",
     "cache.tag.max-num": "1024",
 }
 ```
@@ -901,11 +903,16 @@ GetTag results with REST-backed tables it loads. The Python native bridge's
 `Table.from_rest_response` path also retains this cache with its native table;
 reuse that table across batches. Constructing a fresh native table for every
 batch creates a fresh cache. Neither table definitions nor query authorization
-are cached by this wrapper.
+are cached by this wrapper. Referenced-file collection (`$referenced_files_size`)
+also bypasses the tag cache so reference accounting uses fresh tag metadata.
 
-Caching is opt-in (`cache.enabled` defaults to `false`). When enabled, the
-default capacity is 1024 tags and expiration is one minute after a successful
-load, regardless of hits. Zero capacity or zero expiration disables caching.
+Caching is enabled by default (`cache-enabled=true`), matching Java catalog
+configuration. Set `cache-enabled=false` to disable it. When enabled, the
+default capacity is 1024 tags. As in Java, entries expire after 10 minutes without
+access or 30 minutes after a successful load, whichever occurs first. Hits reset
+only the access deadline. `cache.expiration-interval` is the legacy fallback for
+`cache.expire-after-access`; the explicit option takes precedence. Expiration
+values must be positive when caching is enabled. Zero capacity disables caching.
 Keys include database, table, branch and tag, and entries are not shared across
 catalog instances/credentials. Concurrent misses for the same key share a load;
 errors are not cached.
