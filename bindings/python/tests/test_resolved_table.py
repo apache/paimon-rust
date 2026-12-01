@@ -320,3 +320,35 @@ def test_resolved_rest_response_rejects_missing_metadata(response):
             'uri': 'http://127.0.0.1:1', 'warehouse': 'test',
             'token.provider': 'bear', 'token': 'test-token',
         })
+
+
+def test_sql_registered_table_keeps_captured_snapshot(resolved_source):
+    root, schema = resolved_source
+    table = Table.from_resolved_schema(str(root), json.dumps(schema), database="db", table="t")
+    snapshot = (root / "snapshot" / "snapshot-1").read_text()
+    pinned = table.copy_with_pinned_snapshot(snapshot)
+    ctx = SQLContext()
+    ctx.register_table("source", pinned)
+    batches = ctx.sql("SELECT id, ARRAY[id, NULL] AS values FROM source WHERE id > 0")
+    assert pa.Table.from_batches(batches).to_pylist() == [{"id": 1, "values": [1, None]}]
+    with pytest.raises(ValueError, match="already exists"):
+        ctx.register_table("source", table)
+    ctx.register_table("empty_source", table.copy_with_pinned_snapshot(None))
+    assert ctx.sql("SELECT id FROM empty_source") == []
+    ctx.register_table("latest_source", table)
+    latest = pa.Table.from_batches(ctx.sql("SELECT id FROM latest_source")).to_pylist()
+    assert sorted(row["id"] for row in latest) == [1, 2]
+
+
+def test_sql_session_metadata_is_detached(resolved_source):
+    root, _ = resolved_source
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(root.parent.parent)}, default_database="db")
+    ctx.set_current_catalog("paimon")
+    ctx.set_current_database("db")
+    assert ctx.current_namespace == ("paimon", "db")
+    ctx.sql("SET 'paimon.scan.tag-name' = 'training'")
+    captured = ctx.table_options
+    ctx.sql("RESET 'paimon.scan.tag-name'")
+    assert captured == {"scan.tag-name": "training"}
+    assert ctx.table_options == {}

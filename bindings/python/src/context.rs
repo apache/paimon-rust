@@ -920,6 +920,35 @@ impl PySQLContext {
         })
     }
 
+    #[getter]
+    fn table_options(&self) -> HashMap<String, String> {
+        self.inner.table_options()
+    }
+
+    #[getter]
+    fn current_namespace(&self) -> (String, String) {
+        let state = self.inner.ctx().state();
+        let catalog = &state.config_options().catalog;
+        (
+            catalog.default_catalog.clone(),
+            catalog.default_schema.clone(),
+        )
+    }
+
+    /// Register an existing table handle without reloading its catalog metadata.
+    fn register_table(&self, name: String, table: &PyTable) -> PyResult<()> {
+        let provider = paimon_datafusion::PaimonTableProvider::try_new_with_blob_reader_registry(
+            table.inner.as_ref().clone(),
+            self.inner.blob_reader_registry(),
+        )
+        .map_err(df_to_py_err)?;
+        self.inner
+            .ctx()
+            .register_table(name.as_str(), Arc::new(provider))
+            .map_err(df_to_py_err)?;
+        Ok(())
+    }
+
     fn register_batch(&self, name: String, batch: Bound<'_, PyAny>) -> PyResult<()> {
         let batch = datafusion::arrow::record_batch::RecordBatch::from_pyarrow_bound(&batch)?;
         let schema = batch.schema();
