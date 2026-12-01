@@ -35,6 +35,9 @@ pub struct PackedVideoWriter {
 }
 
 impl PackedVideoWriter {
+    pub const DEFAULT_COPY_BUFFER_SIZE: usize =
+        crate::spec::CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE;
+
     pub fn new(
         output: Box<dyn crate::io::FileWrite>,
         file_io: Option<crate::io::FileIO>,

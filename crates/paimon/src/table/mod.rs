@@ -44,6 +44,7 @@ mod bucket_router;
 mod centroid_bitmap;
 mod centroid_index;
 mod chunk_shuffle;
+mod column_defaults;
 mod commit_callback;
 mod commit_message;
 mod compact;
@@ -65,13 +66,13 @@ mod dynamic_bucket_assigner;
 mod dynamic_bucket_assigner_router;
 mod dynamic_bucket_index;
 mod external_path;
+mod file_pruning;
 mod format_partition;
 mod format_partition_location;
 mod format_partition_stats;
 mod format_partition_truncate;
 mod format_read_builder;
 mod format_table_commit;
-mod format_table_defaults;
 mod format_table_read;
 mod format_table_scan;
 #[cfg(test)]
@@ -217,6 +218,7 @@ pub use batch_vector_search_builder::BatchVectorSearchBuilder;
 pub use blob_resolver::{BlobReader, BlobStream};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
+pub(crate) use column_defaults::validate_default_value;
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
 pub use commit_message::{CommitMessage, COMMIT_MESSAGE_SERIALIZER_VERSION};
 pub use compact::{
@@ -337,6 +339,7 @@ pub struct Table {
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    external_rest_uuid: Option<String>,
     /// True for a time-traveled or captured read view. Scans and row matching
     /// use its selected snapshot. Writers retain its schema; commits publish
     /// against latest state.
@@ -369,6 +372,7 @@ impl Table {
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
@@ -412,6 +416,7 @@ impl Table {
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
@@ -633,7 +638,8 @@ impl Table {
                 }
                 // A tag can retain a view after expiration or after rollback
                 // reuses its snapshot id for a different commit.
-                let retained = self.tag_manager().list_all().await;
+                // Cached tags cannot prove current snapshot retention.
+                let retained = self.tag_manager().without_tag_cache().list_all().await;
                 if retained.as_ref().is_ok_and(|tags| {
                     tags.iter()
                         .any(|(_, stored)| snapshot.has_same_read_metadata(stored))
@@ -659,7 +665,7 @@ impl Table {
         Ok(())
     }
 
-    /// Handed out once per catalog-loaded table; wraps only after 2^64 loads.
+    /// Handed out once per catalog-managed table; wraps only after 2^64 loads.
     pub(crate) fn with_query_auth_session(mut self) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         self.query_auth_session = Some(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -670,9 +676,16 @@ impl Table {
         self.query_auth_session
     }
 
-    /// Get the REST environment, if this table was loaded from a REST catalog.
+    /// Get the environment for a catalog-managed REST table.
     pub fn rest_env(&self) -> Option<&RESTEnv> {
         self.rest_env.as_ref()
+    }
+
+    /// The registration UUID supplied by a REST catalog, including for external tables.
+    pub fn rest_table_uuid(&self) -> Option<&str> {
+        self.rest_env()
+            .map(RESTEnv::uuid)
+            .or(self.external_rest_uuid.as_deref())
     }
 
     pub(crate) fn is_format_table(&self) -> bool {
@@ -788,6 +801,7 @@ impl Table {
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
             applied_dynamic_option_keys,
             travel_snapshot: if selector_changed {
@@ -804,18 +818,18 @@ impl Table {
     /// and does not perform time travel. Unlike that constructor, it retains the
     /// FileIO provider, REST environment and identity of this table. The branch
     /// selects its metadata namespace without loading a different schema.
-    /// An options-only replacement of the catalog-loaded schema keeps its REST
-    /// authorization session and the stored immutable options.
+    /// An options-only replacement of the catalog-loaded schema keeps the
+    /// stored immutable options and any REST authorization session.
     /// Changing a snapshot selector discards its cached resolution. Unchanged
     /// selectors retain a verified historical snapshot and its schema.
     pub fn copy_with_resolved_schema(&self, schema: TableSchema, branch: &str) -> Result<Self> {
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
         // An options-only copy still reads the exact schema loaded by the
-        // catalog. Preserve its session through the existing dynamic-option
-        // path; supplied fields, IDs, keys, comments and branch must all match.
+        // catalog. Preserve its stored options and any session through the
+        // dynamic-option path when fields, IDs, keys, comments and branch match.
         // REST synthesizes creation times independently in different clients.
-        if self.query_auth_session.is_some()
+        if (self.query_auth_session.is_some() || self.external_rest_uuid.is_some())
             && branch == self.branch
             && schema.has_same_definition(&self.schema)
         {
@@ -953,8 +967,9 @@ impl Table {
     /// table's fields and keys come from that snapshot's schema while the
     /// runtime options stay merged. Column declarations follow the historical
     /// schema unless explicitly overridden, as in Java.
-    /// A different `branch` option first loads that branch's schema and catalog
-    /// identity, retaining the bound FileIO and preceding dynamic overrides.
+    /// A different `branch` option first loads that branch's schema and, for
+    /// catalog-managed tables, its identity. The copy retains the bound FileIO
+    /// and preceding dynamic overrides.
     /// Like Java, resolution failures fall back silently to the current
     /// schema (the `if let Ok` below swallows them); an invalid selector
     /// still fails later at scan planning.
@@ -983,7 +998,7 @@ impl Table {
         extra: &HashMap<String, String>,
     ) -> Result<()> {
         let current = CoreOptions::new(self.schema.options());
-        if self.rest_env.is_none() || !current.is_format_table() {
+        if self.rest_table_uuid().is_none() || !current.is_format_table() {
             return Ok(());
         }
         let mut merged_options = self.schema.options().clone();
@@ -1191,6 +1206,7 @@ impl Table {
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),

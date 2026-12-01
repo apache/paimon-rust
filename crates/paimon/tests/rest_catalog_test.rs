@@ -20,12 +20,16 @@
 //! These tests use a mock server to verify the RESTCatalog behavior
 //! through the Catalog trait interface.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, Int32Array, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use axum::http::StatusCode;
+use common::delayed_file::DelayedFirstFile;
+use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::api::ConfigResponse;
 use paimon::api::{
@@ -104,7 +108,7 @@ fn format_table_schema(options: &[(&str, &str)]) -> Schema {
     builder.build().unwrap()
 }
 
-/// Catalog-managed partitions require an internal table, and the mock serves external ones.
+/// Register a fixture whose metadata belongs to the REST catalog.
 fn add_internal_table_with_schema(
     server: &RESTServer,
     table: &str,
@@ -840,19 +844,22 @@ async fn test_catalog_list_tables_empty() {
 #[tokio::test]
 async fn test_catalog_get_table() {
     let ctx = setup_catalog(vec!["default"]).await;
-
-    // Add a table with schema and path so get_table can build a Table object
-    let schema = test_schema();
+    let schema: Schema =
+        serde_json::from_str(include_str!("fixtures/generated_column_schema.json")).unwrap();
     ctx.server.add_table_with_schema(
         "default",
         "my_table",
-        schema,
+        schema.clone(),
         "file:///tmp/test_warehouse/default.db/my_table",
     );
 
     let identifier = Identifier::new("default", "my_table");
-    let table = ctx.catalog.get_table(&identifier).await;
-    assert!(table.is_ok(), "failed to get table: {table:?}");
+    let table = ctx.catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.schema().fields(), schema.fields());
+    assert_eq!(
+        table.schema().fields()[1].generation_expression(),
+        Some("YEAR(event_time)")
+    );
 }
 
 #[tokio::test]
@@ -892,6 +899,109 @@ async fn test_rest_env_get_table_reuses_catalog_environment() {
 // them back through RESTCatalog. FileSystemCatalog directory listing is skipped
 // on Windows elsewhere for the same opendal `fs` StripPrefixError.
 #[cfg(not(windows))]
+#[tokio::test]
+async fn test_blob_budget_skips_splits_without_rest_view() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    let schema = Schema::builder()
+        .column("p", DataType::Int(IntType::new()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("picture", DataType::Blob(BlobType::new()))
+        .partition_keys(["p"])
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.write-cols-optimization.enabled", "true")
+        .option("blob-view-field", "picture")
+        .option("read.blob.output.max-buffered-bytes", "2mb")
+        .build()
+        .unwrap();
+    let (io, table) = memory_table(
+        "memory:/absent-view",
+        paimon::spec::TableSchema::new(0, &schema),
+    );
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .with_write_type(vec!["p".into(), "id".into()])
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "p",
+            Arc::new(Int32Array::from(vec![0, 1])) as arrow_array::ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    assert_eq!(splits.len(), 2);
+    splits.sort_by_key(|split| split.partition().get_int(0).unwrap());
+    assert!(splits.iter().all(|split| split.data_files().len() == 1
+        && split.data_files()[0]
+            .write_cols
+            .as_ref()
+            .is_some_and(|cols| !cols.iter().any(|col| col == "picture"))));
+    let table_name = "absent_view";
+    add_internal_table_with_schema(&ctx.server, table_name, schema, table.location());
+    let rest_table = ctx
+        .catalog
+        .get_table(&Identifier::new("default", table_name))
+        .await
+        .unwrap();
+    let rest_env = rest_table
+        .rest_env()
+        .cloned()
+        .expect("fixture must be REST backed");
+    for ordered in [false, true] {
+        let gate = Arc::new(DelayedFirstFile::new(
+            &splits[0].data_files()[0].file_name,
+            &splits[1].data_files()[0].file_name,
+        ));
+        let gated = Table::new(
+            io.clone()
+                .with_file_block_cache(gate.clone(), 64 * 1024, "data")
+                .unwrap(),
+            rest_table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            Some(rest_env.clone()),
+        );
+        let output = gated
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .with_parallelism(2)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(&splits)
+            .unwrap();
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the absent BLOB View serialized the Parquet readers")
+        .unwrap();
+        use std::sync::atomic::Ordering;
+        assert!(gate.first_waited.load(Ordering::SeqCst));
+        assert!(gate.later_data_started.load(Ordering::SeqCst));
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert!(batches.iter().all(
+            |batch| batch.column_by_name("picture").unwrap().null_count() == batch.num_rows()
+        ));
+    }
+}
+
 #[tokio::test]
 async fn test_blob_view_limit_only_resolves_selected_references() {
     let tmp = tempfile::tempdir().unwrap();
@@ -985,6 +1095,7 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     .await;
     server.add_table_with_schema("default", "blob_source", source_schema, source.location());
     server.add_table_with_schema("default", "blob_view_target", view_schema, view.location());
+    server.set_table_external("default", "blob_source", true);
 
     let url = server.url().expect("Failed to get server URL");
     let mut rest_options = Options::new();
@@ -1017,6 +1128,34 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
         collect_blob_rows(&batches),
         vec![(1, "Kept".to_string(), Some(b"bob".to_vec()))]
     );
+
+    let descriptor_view = rest_view.copy_with_options(HashMap::from([
+        ("blob-as-descriptor".into(), "true".into()),
+        (
+            "read.blob.output.max-buffered-bytes".into(),
+            "invalid".into(),
+        ),
+    ]));
+    let mut descriptor_builder = descriptor_view.new_read_builder();
+    descriptor_builder.with_filter(
+        PredicateBuilder::new(descriptor_view.schema().fields())
+            .equal("id", Datum::Int(1))
+            .unwrap(),
+    );
+    let descriptor_plan = descriptor_builder.new_scan().plan().await.unwrap();
+    let descriptor_batches = descriptor_builder
+        .new_read()
+        .unwrap()
+        .with_parallelism(4)
+        .unwrap()
+        .to_arrow(descriptor_plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let descriptor_rows = collect_blob_rows(&descriptor_batches);
+    assert_eq!(descriptor_rows.len(), 1);
+    paimon::spec::BlobDescriptor::deserialize(descriptor_rows[0].2.as_deref().unwrap()).unwrap();
 
     // LIMIT alone must not resolve the invalid reference in the fourth row.
     // The repeated reference is read from the lookup cache in a later batch.
@@ -1341,6 +1480,8 @@ async fn test_rest_catalog_reads_format_table_with_bearer_and_local_file_dlf_aut
     let identifier = Identifier::new("default", "format_users");
     ctx.server
         .add_table_with_schema("default", "format_users", schema, &format_path);
+    ctx.server
+        .set_table_external("default", "format_users", true);
 
     let table = ctx.catalog.get_table(&identifier).await.unwrap();
     assert_eq!(table.location(), format_path);
@@ -1504,21 +1645,25 @@ async fn test_rest_catalog_rejects_enabling_managed_partitions_in_dynamic_option
         "memory:/unmanaged_format",
     );
 
-    let table = ctx.catalog.get_table(&identifier).await.unwrap();
-    assert!(!table.has_catalog_managed_partitions());
+    for is_external in [false, true] {
+        ctx.server
+            .set_table_external("default", "unmanaged_format", is_external);
+        let table = ctx.catalog.get_table(&identifier).await.unwrap();
+        assert!(!table.has_catalog_managed_partitions());
 
-    let error = table
-        .copy_with_time_travel(HashMap::from([(
-            "metastore.partitioned-table".to_string(),
-            "true".to_string(),
-        )]))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, paimon::Error::DataInvalid { .. })
-            && error.to_string().contains("metastore.partitioned-table"),
-        "expected partition source validation error, got: {error}"
-    );
+        let error = table
+            .copy_with_time_travel(HashMap::from([(
+                "metastore.partitioned-table".to_string(),
+                "true".to_string(),
+            )]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, paimon::Error::DataInvalid { .. })
+                && error.to_string().contains("metastore.partitioned-table"),
+            "expected partition source validation error, got: {error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1532,6 +1677,8 @@ async fn test_rest_catalog_rejects_external_catalog_managed_format_table() {
         schema,
         "memory:/external_managed_format",
     );
+    ctx.server
+        .set_table_external("default", "external_managed_format", true);
 
     let error = ctx.catalog.get_table(&identifier).await.unwrap_err();
 
@@ -1956,19 +2103,28 @@ async fn test_catalog_create_table_already_exists() {
 #[tokio::test]
 async fn test_catalog_create_table_ignore_if_exists() {
     let ctx = setup_catalog(vec!["default"]).await;
-
-    // Add a table first
+    let generated: Schema =
+        serde_json::from_str(include_str!("fixtures/generated_column_schema.json")).unwrap();
+    let id = Identifier::new("default", "existing_table");
+    for ignore_if_exists in [false, true] {
+        assert!(matches!(
+            ctx.catalog.create_table(&id, generated.clone(), ignore_if_exists).await,
+            Err(paimon::Error::Unsupported { message }) if message.contains("event_year")
+        ));
+    }
+    assert!(ctx.catalog.list_tables("default").await.unwrap().is_empty());
     ctx.server.add_table("default", "existing_table");
-
-    let schema = test_schema();
-    let identifier = Identifier::new("default", "existing_table");
-
-    // Create with ignore_if_exists=true should succeed
-    let result = ctx.catalog.create_table(&identifier, schema, true).await;
-    assert!(
-        result.is_ok(),
-        "creating duplicate table should succeed when ignore_if_exists=true"
-    );
+    for schema in [test_schema(), generated.clone()] {
+        ctx.catalog.create_table(&id, schema, true).await.unwrap();
+    }
+    ctx.server
+        .add_no_permission_table("default", "existing_table");
+    assert!(matches!(
+        ctx.catalog.create_table(&id, generated, true).await,
+        Err(paimon::Error::RestApi {
+            source: paimon::api::RestError::Forbidden { .. }
+        })
+    ));
 }
 
 #[tokio::test]
@@ -6048,3 +6204,6 @@ mod auto_compact_review;
 
 #[path = "rest_catalog/row_id_schema.rs"]
 mod row_id_schema;
+
+#[path = "rest_catalog/caching_tags.rs"]
+mod caching_tags;

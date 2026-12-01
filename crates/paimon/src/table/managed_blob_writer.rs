@@ -178,7 +178,7 @@ impl ManagedBlobWriter {
             bucket_dir,
             file_prefix: file_prefix.to_string(),
             target_file_size,
-            copy_buffer_size: 4 * 1024,
+            copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
             uri_reader_factory: None,
             fields: fields
                 .into_iter()
@@ -372,13 +372,13 @@ impl ManagedBlobWriter {
                 uuid::Uuid::new_v4()
             );
             let output = self.file_io.new_output(&path)?;
+            self.uncommitted_paths.push(path.clone());
             let writer = Box::new(
                 BlobFormatWriter::new(&output, Some(self.file_io.clone()), None)
                     .await?
                     .with_copy_buffer_size(self.copy_buffer_size)
                     .with_uri_reader_factory(self.uri_reader_factory.clone()),
             );
-            self.uncommitted_paths.push(path.clone());
             self.fields[field_index].current = Some(ManagedBlobPack { path, writer });
         }
         let pack = self.fields[field_index].current.as_mut().unwrap();

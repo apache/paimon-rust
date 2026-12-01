@@ -97,7 +97,12 @@ def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport):
     assert json.loads(tag.to_json())["snapshot"]["properties"] == {"source": "test"}
     assert json.loads(tag.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(tag.to_json())["snapshot"]["deltaManifestListSize"] == 0
-    assert len(server.requests) == 2
+    # Direct catalog calls retain the lightweight, uncached REST contract.
+    assert native.get_tag("db.table", "release").snapshot().id() == 7
+    paths = [urlsplit(path).path for _, path, _ in server.requests]
+    assert sum(path.endswith("/tags/release") for path in paths) == 2
+    assert not any(path.endswith("/tables/table") for path in paths)
+    assert len(paths) == 3
 
 
 def test_tag_page_uses_tuple_and_preserves_opaque_parameters(transport):

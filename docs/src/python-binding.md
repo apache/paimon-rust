@@ -881,3 +881,55 @@ for batch in read.read(splits):
 for batch in ctx.sql("SELECT id, name FROM paimon.wdb.t ORDER BY id"):
     print(batch)
 ```
+
+### Cache REST catalog tag lookups
+
+Repeated native reads using `scan.tag-name` can resolve the same tag repeatedly.
+The catalog's tag cache is enabled by default. Configure it in the catalog options
+(not table scan options):
+
+```python
+options = {
+    # Existing REST URI, warehouse and authentication options ...
+    "cache-enabled": "true",
+    "cache.expire-after-access": "10 min",
+    "cache.expire-after-write": "30 min",
+    "cache.tag.max-num": "1024",
+}
+```
+
+Rust's `CachingCatalog` owns a UUID-scoped tag cache shared by the REST-backed
+tables it loads. Direct `Catalog.get_tag` calls delegate without caching or
+loading a Table, preserving their original typed errors and one-request path. The Python native bridge's
+`Table.from_rest_response` path also retains this cache with its native table;
+reuse that table across batches. Constructing a fresh native table for every
+batch creates a fresh cache. Neither table definitions nor query authorization
+are cached by this wrapper. Tag listings (`$tags`) and referenced-file collection
+(`$referenced_files_size`) bypass the scan cache to read current metadata.
+
+Caching is enabled by default (`cache-enabled=true`), matching Java catalog
+configuration. Boolean values are case-insensitive, as in Java. Set `cache-enabled=false` to disable it. When enabled, the
+default capacity is 1024 tags. As in Java, entries expire after 10 minutes without
+access or 30 minutes after a successful load, whichever occurs first. Hits reset
+only the access deadline. `cache.expiration-interval` is the legacy fallback for
+`cache.expire-after-access`; the explicit option takes precedence. Expiration
+values must be positive when caching is enabled. Zero capacity disables caching.
+Keys include database, table, branch, table UUID and tag, and entries are not shared across
+catalog instances/credentials. Concurrent lookups share a load, including a
+missing-tag result for current waiters. Missing results are then discarded so
+later calls can see newly created tags. Other errors remain retryable. Branch
+table copies inherit the cache with their own UUID.
+Native cache misses
+check table identity before and after GetTag; a replaced table requires reloading
+the handle. Cache hits add no identity lookup. Existing handles may keep their
+own cached snapshots until expiration, but cannot share them with a new UUID.
+
+SQL rollback resolves tag targets without the scan cache and invalidates shared table caches before and after each rollback attempt.
+
+Mutations through `CachingCatalog` invalidate its tag cache, including results
+being loaded concurrently. Rust callers can use `catalog.invalidate_table(&id)`
+to refresh before expiration. Changes through another client become visible
+after expiration; a cached tag may remain visible until then even if it was
+deleted remotely. This is bounded metadata caching, not a frozen read view or
+an extension of tag/snapshot retention. Keep tags and referenced data available
+while reading, and leave caching disabled when every lookup must be fresh.

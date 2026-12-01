@@ -360,6 +360,43 @@ async fn update_before_only_merge_keeps_older_fields() {
 }
 
 #[tokio::test]
+async fn mixed_delete_add_and_update_before_keeps_other_writer_fields() {
+    // Java PR 11178: over a committed right_value = 20 from another writer, an
+    // add after DELETE clears the DELETE state, so -D, +I/+U, -U in one commit
+    // persists UPDATE_BEFORE instead of DELETE and matches flushing after the
+    // add.
+    let options = &[("partial-update.remove-record-on-delete", "true")];
+    let expected = Some([Some(1), None, Some(11), None, Some(20), None]);
+
+    for add_kind in [RowKind::Insert, RowKind::UpdateAfter] {
+        // Layout 1: -D, +I/+U, -U pre-merged in one commit, then +U.
+        let combined = table(options).await;
+        write(&combined, &[OTHER_WRITER]).await;
+        write(
+            &combined,
+            &[
+                left(RowKind::Delete, 5),
+                left(add_kind, 10),
+                left(RowKind::UpdateBefore, 10),
+            ],
+        )
+        .await;
+        assert_projections(&combined, None, 0b00).await;
+        write(&combined, &[left(RowKind::UpdateAfter, 11)]).await;
+        assert_projections(&combined, expected, 0b00).await;
+
+        // Layout 2: flushed after +I/+U, then -U, then +U.
+        let split = table(options).await;
+        write(&split, &[OTHER_WRITER]).await;
+        write(&split, &[left(RowKind::Delete, 5), left(add_kind, 10)]).await;
+        write(&split, &[left(RowKind::UpdateBefore, 10)]).await;
+        assert_projections(&split, None, 0b10).await;
+        write(&split, &[left(RowKind::UpdateAfter, 11)]).await;
+        assert_projections(&split, expected, 0b10).await;
+    }
+}
+
+#[tokio::test]
 async fn accepted_group_updates_restore_all_fields_across_merge_boundaries() {
     let other = event(RowKind::Insert, (None, None), (Some(3), Some(30)), None);
     for composite in [false, true] {
@@ -412,4 +449,82 @@ async fn ignore_delete_preserves_existing_group_values() {
         [Some(1), Some(1), Some(10), Some(3), Some(30), Some(1)],
     )
     .await;
+}
+
+#[tokio::test]
+async fn whole_row_delete_precedes_aggregate_retraction() {
+    // The groups are visited in name order. The last case has two delete
+    // groups: the first is stale and the second accepts an equal version.
+    for (delete_groups, max_field, left_version, right_version) in [
+        ("seq_left", "fields.right_value.aggregate-function", 2, 2),
+        ("seq_right", "fields.left_value.aggregate-function", 2, 2),
+        (
+            "seq_left,seq_right",
+            "fields.left_value.aggregate-function",
+            0,
+            1,
+        ),
+    ] {
+        let options = [
+            ("fields.seq_left.sequence-group", "left_value"),
+            ("fields.seq_right.sequence-group", "right_value"),
+            (
+                "partial-update.remove-record-on-sequence-group",
+                delete_groups,
+            ),
+            (max_field, "max"),
+        ];
+        let mut other_key = INITIAL;
+        other_key.values[0] = Some(2);
+        let delete = event(
+            RowKind::Delete,
+            (Some(left_version), Some(10)),
+            (Some(right_version), Some(20)),
+            None,
+        );
+        for boundaries in [0, 0b10] {
+            let table = table(&options).await;
+            write_layout(&table, &[INITIAL, other_key, delete], boundaries).await;
+            assert_projections(&table, Some(other_key.values), boundaries).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn aggregate_retraction_without_whole_row_delete() {
+    for (kind, delete_version) in [
+        (RowKind::Delete, Some(0)),
+        (RowKind::Delete, None),
+        (RowKind::UpdateBefore, Some(2)),
+    ] {
+        let table = table(&[
+            ("fields.seq_left.sequence-group", "left_value"),
+            ("fields.seq_right.sequence-group", "right_value"),
+            (
+                "partial-update.remove-record-on-sequence-group",
+                "seq_right",
+            ),
+            ("fields.left_value.aggregate-function", "max"),
+        ])
+        .await;
+        write(&table, &[INITIAL]).await;
+        let retract = event(kind, (Some(2), Some(10)), (delete_version, Some(20)), None);
+        write(&table, &[retract]).await;
+        let builder = table.new_read_builder();
+        let plan = builder.new_scan().plan().await.unwrap();
+        let error = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Aggregate function 'max' does not support retract"),
+            "{error}"
+        );
+    }
 }

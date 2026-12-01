@@ -29,6 +29,7 @@
 mod audit_read;
 mod commit_messages;
 mod read_type;
+mod routing;
 mod table_arrow_schema;
 
 use std::collections::HashMap;
@@ -41,12 +42,12 @@ use std::sync::{Arc, Mutex};
 
 use arrow::buffer::NullBuffer;
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::{Array, Int32Array, RecordBatch, StringArray, StructArray};
+use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use paimon::catalog::Identifier;
 use paimon::io::FileIOBuilder;
 use paimon::spec::{
-    BlobDescriptor, CommitKind, DataType, IntType, Schema, TableSchema, VarCharType,
+    ArrayType, BlobDescriptor, CommitKind, DataType, IntType, Schema, TableSchema, VarCharType,
 };
 use paimon::table::{SnapshotManager, Table};
 use paimon::{Catalog, FileSystemCatalog, Options};
@@ -3338,13 +3339,13 @@ fn test_two_commits_same_builder() {
 // `__paimon_search_score` Float32 column; row order is best-first.
 
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder};
-use arrow_array::{ArrayRef, Float32Array};
+use arrow_array::Float32Array;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use paimon::io::FileIO;
 use paimon::spec::{
-    ArrayType, DataFileMeta, Datum, FloatType, GlobalIndexMeta, IndexFileMeta, Predicate,
-    PredicateBuilder, VectorType,
+    DataFileMeta, Datum, FloatType, GlobalIndexMeta, IndexFileMeta, Predicate, PredicateBuilder,
+    VectorType,
 };
 use paimon::table::{CommitMessage, TableCommit};
 
@@ -4247,6 +4248,147 @@ fn vector_search_factories_and_reads_reject_uninitialized_handles() {
     }
 }
 
+fn legacy_and_encoded_variant_nulls(encoded: &paimon::variant::GenericVariant) -> StructArray {
+    use arrow_array::BinaryArray;
+    let ArrowDataType::Struct(fields) = paimon::arrow::variant_arrow_type() else {
+        unreachable!()
+    };
+    // Both parent rows are physically valid. Only the first has a legacy empty payload.
+    StructArray::new(
+        fields,
+        vec![
+            Arc::new(BinaryArray::from_iter_values([&[][..], encoded.value()])),
+            Arc::new(BinaryArray::from_iter_values([&[][..], encoded.metadata()])),
+        ],
+        None,
+    )
+}
+
+#[test]
+fn vector_reads_preserve_variant_sql_null_and_encoded_null() {
+    use arrow_array::BinaryArray;
+    use paimon::spec::VariantType;
+    use paimon::variant::GenericVariant;
+
+    let file_io = memory_file_io();
+    let path = "memory:/vector_variant_nulls";
+    setup_table_dirs(&file_io, path);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column(
+            "embedding",
+            DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
+        )
+        .column("v", DataType::Variant(VariantType::new()))
+        .options(append_vector_options())
+        .build()
+        .unwrap();
+    let table = Table::new(
+        file_io,
+        Identifier::new("default", "vector_variant_nulls"),
+        path.into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let encoded = GenericVariant::parse_json("null").unwrap();
+    let variant = legacy_and_encoded_variant_nulls(&encoded);
+    let mut columns = append_vector_batch(vec![0, 1], vec![[1.0, 0.0], [0.0, 1.0]])
+        .columns()
+        .to_vec();
+    columns.push(Arc::new(variant));
+    let batch = RecordBatch::try_new(
+        paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+        columns,
+    )
+    .unwrap();
+    write_data_rust(&table, &[batch]);
+    let built = crate::runtime().block_on(async {
+        table
+            .new_global_index_build_builder()
+            .with_index_type(INDEX_TYPE)
+            .with_index_column("embedding")
+            .execute()
+            .await
+            .unwrap()
+    });
+    assert!(built > 0);
+    let query = [1.0, 0.0];
+    let expected = rust_execute_read_pairs(&table, "embedding", query.to_vec(), 2, None);
+    assert_eq!(
+        expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    unsafe {
+        let handle = wrap_table(table);
+        for planned in [false, true] {
+            let builder = c_vector_builder(handle, "embedding", &query, 2, ptr::null_mut());
+            let cols = [c"v".as_ptr(), c"id".as_ptr(), ptr::null()];
+            assert!(paimon_vector_search_builder_with_projection(builder, cols.as_ptr()).is_null());
+            let result = if planned {
+                let scan = paimon_vector_search_builder_new_scan(builder);
+                let read = paimon_vector_search_builder_new_read(builder);
+                assert!(scan.error.is_null() && read.error.is_null());
+                let plan = paimon_vector_scan_plan(scan.scan);
+                assert!(plan.error.is_null());
+                let result = paimon_vector_read_read(read.read, plan.plan);
+                paimon_vector_plan_free(plan.plan);
+                paimon_vector_scan_free(scan.scan);
+                paimon_vector_read_free(read.read);
+                result
+            } else {
+                paimon_vector_search_builder_execute_read(builder)
+            };
+            paimon_vector_search_builder_free(builder);
+            assert!(result.error.is_null());
+
+            let mut pairs = Vec::new();
+            loop {
+                let next = paimon_record_batch_reader_next(result.reader);
+                assert!(next.error.is_null());
+                if next.batch.array.is_null() {
+                    break;
+                }
+                let batch = import_batch(&next.batch);
+                paimon_arrow_batch_free(next.batch);
+                let names: Vec<_> = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect();
+                assert_eq!(names, ["v", "id", SCORE_COLUMN]);
+                let variants = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .unwrap();
+                let payload = variants
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .unwrap();
+                let metadata = variants
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .unwrap();
+                for (row, (id, score)) in batch_id_score_pairs(&batch).into_iter().enumerate() {
+                    assert_eq!(variants.is_valid(row), id == 1);
+                    if id == 1 {
+                        assert_eq!(payload.value(row), encoded.value());
+                        assert_eq!(metadata.value(row), encoded.metadata());
+                    }
+                    pairs.push((id, score));
+                }
+            }
+            paimon_record_batch_reader_free(result.reader);
+            pairs.sort_by_key(|(id, _)| *id);
+            assert_eq!(pairs, expected);
+        }
+        unwrap_table(handle);
+    }
+}
+
 #[test]
 fn vector_search_append_table_read_matches_rust() {
     let path = "memory:/vsearch_append_read";
@@ -4287,6 +4429,157 @@ fn vector_search_append_table_read_matches_rust() {
                 "score diverges: {c_score} vs {r_score}"
             );
         }
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn vector_search_execute_scored_honors_global_row_range() {
+    let path = "memory:/vsearch_scored_row_range";
+    let table = build_append_vector_table(path);
+    let query = [1.0f32, 0.0];
+    let handle = unsafe { wrap_table(table) };
+
+    unsafe {
+        let builder = c_vector_builder(handle, "embedding", &query, 6, ptr::null_mut());
+        let metric = CString::new("inner_product").unwrap();
+        let error = paimon_vector_search_builder_with_distance_metric(builder, metric.as_ptr());
+        assert!(error.is_null());
+        let error = paimon_vector_search_builder_with_row_range(builder, 2, 4);
+        assert!(error.is_null());
+        let result = paimon_vector_search_builder_execute_scored(builder);
+        paimon_vector_search_builder_free(builder);
+        assert!(result.error.is_null());
+        assert!(!result.reader.is_null());
+
+        let next = paimon_record_batch_reader_next(result.reader);
+        assert!(next.error.is_null());
+        let batch = import_batch(&next.batch);
+        paimon_arrow_batch_free(next.batch);
+        let row_ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let scores = batch
+            .column_by_name("score")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(row_ids.len(), 3);
+        assert_eq!(scores.len(), 3);
+        let mut ids = row_ids.values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 3, 4]);
+
+        let eof = paimon_record_batch_reader_next(result.reader);
+        assert!(eof.error.is_null());
+        assert!(eof.batch.array.is_null());
+        paimon_record_batch_reader_free(result.reader);
+
+        let builder = c_vector_builder(handle, "embedding", &query, 3, ptr::null_mut());
+        let error = paimon_vector_search_builder_with_row_range(builder, 0, i64::MAX);
+        assert!(error.is_null());
+        let result = paimon_vector_search_builder_execute_scored(builder);
+        assert!(result.error.is_null());
+        let next = paimon_record_batch_reader_next(result.reader);
+        assert!(next.error.is_null());
+        assert_eq!(import_batch(&next.batch).num_rows(), 3);
+        paimon_arrow_batch_free(next.batch);
+        paimon_record_batch_reader_free(result.reader);
+        let error = paimon_vector_search_builder_with_row_range(builder, 5, 4);
+        assert!(!error.is_null());
+        paimon_error_free(error);
+        paimon_vector_search_builder_free(builder);
+
+        let builder = c_vector_builder(handle, "embedding", &query, 3, ptr::null_mut());
+        let wrong_metric = CString::new("l2").unwrap();
+        let error =
+            paimon_vector_search_builder_with_distance_metric(builder, wrong_metric.as_ptr());
+        assert!(error.is_null());
+        let result = paimon_vector_search_builder_execute_scored(builder);
+        paimon_vector_search_builder_free(builder);
+        assert!(!result.error.is_null());
+        assert!(result.reader.is_null());
+        paimon_error_free(result.error);
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn vector_search_scored_intersects_scalar_filter_and_row_range() {
+    let table = build_append_vector_table("memory:/vsearch_scored_filter_scope");
+    let handle = unsafe { wrap_table(table) };
+    unsafe {
+        for (threshold, expected) in [(3, vec![3, 4]), (99, vec![])] {
+            let predicate = build_predicate_ge(handle, "id", threshold);
+            let builder = c_vector_builder(handle, "embedding", &[1.0, 0.0], 6, predicate);
+            assert!(paimon_vector_search_builder_with_row_range(builder, 2, 4).is_null());
+            let result = paimon_vector_search_builder_execute_scored(builder);
+            paimon_vector_search_builder_free(builder);
+            assert!(result.error.is_null());
+            let mut ids = Vec::new();
+            loop {
+                let next = paimon_record_batch_reader_next(result.reader);
+                assert!(next.error.is_null());
+                if next.batch.array.is_null() {
+                    break;
+                }
+                let batch = import_batch(&next.batch);
+                paimon_arrow_batch_free(next.batch);
+                ids.extend_from_slice(
+                    batch
+                        .column_by_name("row_id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+            paimon_record_batch_reader_free(result.reader);
+        }
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn vector_search_execute_scored_forwards_scalar_filter() {
+    let path = "memory:/vsearch_scored_filter";
+    let table = build_append_vector_table(path);
+    let query = [1.0f32, 0.0];
+    let handle = unsafe { wrap_table(table) };
+
+    unsafe {
+        let predicate = build_predicate_ge(handle, "id", 3);
+        let builder = c_vector_builder(handle, "embedding", &query, 6, predicate);
+        let result = paimon_vector_search_builder_execute_scored(builder);
+        paimon_vector_search_builder_free(builder);
+        assert!(result.error.is_null());
+        assert!(!result.reader.is_null());
+
+        let next = paimon_record_batch_reader_next(result.reader);
+        assert!(next.error.is_null());
+        let batch = import_batch(&next.batch);
+        paimon_arrow_batch_free(next.batch);
+        let row_ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut ids = row_ids.values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![3, 4, 5]);
+
+        let eof = paimon_record_batch_reader_next(result.reader);
+        assert!(eof.error.is_null());
+        assert!(eof.batch.array.is_null());
+        paimon_record_batch_reader_free(result.reader);
         unwrap_table(handle);
     }
 }
@@ -4535,6 +4828,258 @@ fn plan_from_split_bytes_round_trips() {
     assert!(result.error.is_null());
     assert_eq!(unsafe { paimon_plan_num_splits(result.plan) }, 1);
     unsafe { paimon_plan_free(result.plan) };
+}
+
+#[test]
+fn plan_from_raw_indexed_split_bytes_round_trips() {
+    let framed = include_bytes!("../../../crates/paimon/src/table/goldens/split_v1_indexed.bin");
+    let scores_len = 1 + 4 + 3 * 4;
+    let mut raw = framed[16..framed.len() - scores_len].to_vec();
+    raw.push(0); // BTree IndexedSplit has no scores.
+
+    let result = unsafe { paimon_plan_from_split_bytes(raw.as_ptr(), raw.len()) };
+    assert!(result.error.is_null());
+    assert_eq!(unsafe { paimon_plan_num_splits(result.plan) }, 1);
+    unsafe { paimon_plan_free(result.plan) };
+}
+
+fn raw_scored_split(table: &Table, ranges: &[(i64, i64)], input_scores: &[f32]) -> Vec<u8> {
+    let split = crate::runtime().block_on(async {
+        table
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap()
+            .splits()[0]
+            .clone()
+    });
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(-938472394838495695i64).to_be_bytes());
+    raw.extend_from_slice(&1i32.to_be_bytes());
+    raw.extend_from_slice(&split.serialize().unwrap());
+    raw.extend_from_slice(&(ranges.len() as i32).to_be_bytes());
+    for (from, to) in ranges {
+        raw.extend_from_slice(&from.to_be_bytes());
+        raw.extend_from_slice(&to.to_be_bytes());
+    }
+    raw.push(1);
+    raw.extend_from_slice(&(input_scores.len() as i32).to_be_bytes());
+    for score in input_scores {
+        raw.extend_from_slice(&score.to_be_bytes());
+    }
+    raw
+}
+
+#[test]
+fn imported_scored_split_respects_partition_and_row_filters() {
+    let io = memory_file_io();
+    let path = "memory:/partitioned_scored_split";
+    setup_table_dirs(&io, path);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .partition_keys(["pt"])
+        .option("row-tracking.enabled", "true")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        io,
+        Identifier::new("default", "partitioned_scored_split"),
+        path.into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![3, 1, 2])) as ArrayRef),
+        ("pt", Arc::new(Int32Array::from(vec![0, 0, 0])) as ArrayRef),
+    ])
+    .unwrap();
+    write_data_rust(&table, &[batch]);
+    let raw = raw_scored_split(&table, &[(0, 2)], &[0.9, 0.8, 0.7]);
+
+    unsafe {
+        let table = wrap_table(table);
+        let plan = paimon_plan_from_split_bytes(raw.as_ptr(), raw.len());
+        assert!(plan.error.is_null());
+        for (min_partition, expected) in [(1, vec![]), (0, vec![(2, 0.7_f32), (3, 0.9)])] {
+            let builder = paimon_table_new_read_builder(table);
+            assert!(builder.error.is_null());
+            let rb = builder.read_builder;
+            let score = CString::new("similarity").unwrap();
+            assert!(paimon_read_builder_with_index_score(rb, score.as_ptr()).is_null());
+            let filter = paimon_predicate_and(
+                build_predicate_ge(table, "pt", min_partition),
+                build_predicate_ge(table, "id", 2),
+            );
+            assert!(!filter.is_null());
+            assert!(paimon_read_builder_with_filter(rb, filter).is_null());
+            let read = paimon_read_builder_new_read(rb);
+            assert!(read.error.is_null());
+            paimon_read_builder_free(rb);
+            let result = paimon_table_read_to_arrow(read.read, plan.plan, 0, 1);
+            assert!(result.error.is_null());
+            let mut actual = Vec::new();
+            loop {
+                let next = paimon_record_batch_reader_next(result.reader);
+                assert!(next.error.is_null());
+                if next.batch.array.is_null() {
+                    break;
+                }
+                let batch = import_batch(&next.batch);
+                paimon_arrow_batch_free(next.batch);
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let scores = batch
+                    .column_by_name("similarity")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap();
+                actual.extend(
+                    ids.values()
+                        .iter()
+                        .copied()
+                        .zip(scores.values().iter().copied()),
+                );
+            }
+            actual.sort_by_key(|(id, _)| *id);
+            assert_eq!(actual, expected);
+            paimon_record_batch_reader_free(result.reader);
+            paimon_table_read_free(read.read);
+        }
+        paimon_plan_free(plan.plan);
+        unwrap_table(table);
+    }
+}
+
+#[test]
+fn raw_scored_indexed_split_materializes_index_score() {
+    check_scored_indexed_split(false, &[(0, 2)], &[0.9, 0.8, 0.7]);
+}
+
+#[test]
+fn filtered_scored_indexed_split_joins_scores_by_row_id() {
+    check_scored_indexed_split(true, &[(0, 2)], &[0.9, 0.8, 0.7]);
+}
+
+#[test]
+fn reordered_indexed_split_ranges_keep_scores_with_their_rows() {
+    for tracked in [false, true] {
+        check_scored_indexed_split(tracked, &[(2, 2), (0, 1)], &[0.7, 0.9, 0.8]);
+    }
+}
+
+fn check_scored_indexed_split(tracked: bool, ranges: &[(i64, i64)], input_scores: &[f32]) {
+    let path = "memory:/test_scored_indexed_split";
+    let user_score = if tracked {
+        "_INDEX_SCORE"
+    } else {
+        "__paimon_search_score"
+    };
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column(user_score, DataType::VarChar(VarCharType::string_type()))
+        .option(
+            "row-tracking.enabled",
+            if tracked { "true" } else { "false" },
+        )
+        .build()
+        .unwrap();
+    let file_io = memory_file_io();
+    setup_table_dirs(&file_io, path);
+    let table = Table::new(
+        file_io,
+        Identifier::new("default", "test"),
+        path.to_string(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        ("id", Arc::new(Int32Array::from(vec![3, 1, 2])) as ArrayRef),
+        (
+            user_score,
+            Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_data_rust(&table, &[batch]);
+
+    let raw = raw_scored_split(&table, ranges, input_scores);
+    let handle = unsafe { wrap_table(table) };
+    unsafe {
+        let rb_result = paimon_table_new_read_builder(handle);
+        assert!(rb_result.error.is_null());
+        let name = CString::new(user_score).unwrap();
+        let score = CString::new("similarity").unwrap();
+        let id = CString::new("id").unwrap();
+        let projection = [name.as_ptr(), id.as_ptr(), ptr::null()];
+        let error =
+            paimon_read_builder_with_projection(rb_result.read_builder, projection.as_ptr());
+        assert!(error.is_null());
+
+        assert!(
+            paimon_read_builder_with_index_score(rb_result.read_builder, score.as_ptr()).is_null()
+        );
+        if tracked {
+            let predicate = build_predicate_ge(handle, "id", 2);
+            assert!(paimon_read_builder_with_filter(rb_result.read_builder, predicate).is_null());
+        }
+        let read_result = paimon_read_builder_new_read(rb_result.read_builder);
+        assert!(read_result.error.is_null());
+        let plan_result = paimon_plan_from_split_bytes(raw.as_ptr(), raw.len());
+        assert!(plan_result.error.is_null());
+        let reader_result = paimon_table_read_to_arrow(read_result.read, plan_result.plan, 0, 1);
+        assert!(reader_result.error.is_null());
+
+        let mut batches = Vec::new();
+        loop {
+            let next = paimon_record_batch_reader_next(reader_result.reader);
+            assert!(next.error.is_null());
+            if next.batch.array.is_null() {
+                break;
+            }
+            batches.push(import_batch(&next.batch));
+            paimon_arrow_batch_free(next.batch);
+        }
+        assert!(!batches.is_empty());
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+
+        assert_eq!(batch.schema().fields().len(), 3);
+        assert_eq!(batch.schema().field(0).name(), user_score);
+        assert_eq!(batch.schema().field(1).name(), "id");
+        assert_eq!(batch.schema().field(2).name(), "similarity");
+        let scores = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        let physical = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        if tracked {
+            assert_eq!(scores.values(), &[0.9, 0.7]);
+            assert_eq!(physical.iter().collect::<Vec<_>>(), [Some("a"), Some("c")]);
+        } else {
+            assert_eq!(scores.values(), &[0.9, 0.8, 0.7]);
+            assert_eq!(
+                physical.iter().collect::<Vec<_>>(),
+                [Some("a"), Some("b"), Some("c")]
+            );
+        }
+
+        paimon_record_batch_reader_free(reader_result.reader);
+        paimon_plan_free(plan_result.plan);
+        paimon_table_read_free(read_result.read);
+        paimon_read_builder_free(rb_result.read_builder);
+        unwrap_table(handle);
+    }
 }
 
 #[test]

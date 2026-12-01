@@ -18,25 +18,41 @@
 use super::*;
 use crate::io::FileIOBuilder;
 use arrow_array::ArrayRef;
+use futures::future::BoxFuture;
 use std::sync::Mutex;
 
 #[derive(Default)]
 struct OutputState {
     bytes: Vec<u8>,
     writes: Vec<usize>,
+    write_addresses: Vec<usize>,
     flushes: Vec<usize>,
     fail_flush: bool,
 }
 
 struct RecordingOutput(Arc<Mutex<OutputState>>);
 
+impl RecordingOutput {
+    fn record(&self, bytes: &[u8]) {
+        let mut output = self.0.lock().unwrap();
+        output.writes.push(bytes.len());
+        output.write_addresses.push(bytes.as_ptr() as usize);
+        output.bytes.extend_from_slice(bytes);
+    }
+}
+
 #[async_trait]
 impl FileWrite for RecordingOutput {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
-        let mut output = self.0.lock().unwrap();
-        output.writes.push(bytes.len());
-        output.bytes.extend_from_slice(&bytes);
+        self.record(&bytes);
         Ok(())
+    }
+
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(bytes);
+            Ok(())
+        })
     }
 
     async fn flush(&mut self) -> Result<()> {
@@ -66,7 +82,7 @@ fn writer(kind: BlobFieldKind, output: &Arc<Mutex<OutputState>>) -> BlobFormatWr
         consumer: None,
         uri_reader_factory: None,
         reference_streams: ReusingBlobRefStreamProvider::default(),
-        copy_buffer_size: 4 * 1024,
+        copy_buffer_size: CoreOptions::DEFAULT_BLOB_COPY_BUFFER_SIZE,
         bytes_written: 0,
         lengths: Vec::new(),
     }
@@ -268,6 +284,84 @@ async fn callback_and_flush_errors_stop_writing() {
 }
 
 #[tokio::test]
+async fn inline_payload_chunks_borrow_the_sliced_arrow_buffer() {
+    let output = Arc::new(Mutex::new(OutputState::default()));
+    let mut writer = writer(BlobFieldKind::Scalar, &output).with_copy_buffer_size(3);
+    let payload = b"payload";
+    let batch = RecordBatch::try_from_iter([(
+        "payload",
+        Arc::new(LargeBinaryArray::from(vec![
+            Some(b"prefix".as_slice()),
+            Some(payload.as_slice()),
+            Some(b"suffix".as_slice()),
+        ])) as ArrayRef,
+    )])
+    .unwrap()
+    .slice(1, 1);
+    let address = blob_values(batch.column(0).as_ref())
+        .unwrap()
+        .value(0)
+        .as_ptr() as usize;
+
+    writer.write(&batch).await.unwrap();
+
+    let output = output.lock().unwrap();
+    assert_eq!(output.writes, [4, 3, 3, 1, 8, 4]);
+    assert_eq!(
+        output.write_addresses[1..4],
+        [address, address + 3, address + 6]
+    );
+    assert_eq!(&output.bytes[4..11], payload);
+    assert_eq!(
+        &output.bytes[19..],
+        &crc32fast::hash(&output.bytes[..19]).to_le_bytes()
+    );
+}
+
+#[cfg(feature = "storage-fs")]
+#[tokio::test]
+async fn local_blob_writers_flush_without_a_consumer() {
+    let directory = tempfile::tempdir().unwrap();
+    let io = FileIOBuilder::new("file").build().unwrap();
+    let payload = b"inline payload";
+    let batch = RecordBatch::try_from_iter([(
+        "payload",
+        Arc::new(LargeBinaryArray::from_iter_values([payload])) as ArrayRef,
+    )])
+    .unwrap();
+    for managed in [false, true] {
+        let path = directory.path().join(if managed {
+            "managed.blob"
+        } else {
+            "append.blob"
+        });
+        let output = io.new_output(path.to_str().unwrap()).unwrap();
+        let mut writer: Box<dyn FormatFileWriter> = if managed {
+            Box::new(
+                BlobFormatWriter::new(&output, Some(io.clone()), None)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            BlobWriterFactory::new(Some(io.clone()), None, None)
+                .unwrap()
+                .create_writer(&output, "none")
+                .await
+                .unwrap()
+        };
+
+        assert!(!path.exists());
+        writer.write(&batch).await.unwrap();
+        assert!(!path.exists());
+        writer.flush().await.unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[4..4 + payload.len()], payload);
+        writer.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn copy_buffer_bounds_inline_and_descriptor_payload_chunks() {
     let io = FileIOBuilder::new("memory").build().unwrap();
     let source = "memory:/blob-consumer-copy-source";
@@ -299,7 +393,7 @@ fn copy_buffer_size_matches_java_default_and_positive_int_bounds() {
     let defaults = HashMap::new();
     assert_eq!(
         CoreOptions::new(&defaults).blob_copy_buffer_size().unwrap(),
-        4096
+        256 * 1024
     );
     for (text, bytes) in [
         ("1 B", 1),

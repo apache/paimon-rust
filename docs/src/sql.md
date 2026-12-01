@@ -47,6 +47,11 @@ Not every DataFusion DDL/DML statement maps to a Paimon table operation. For Pai
 
 For the exact delegated SQL grammar, see the [DataFusion SQL Reference](https://datafusion.apache.org/user-guide/sql/index.html).
 
+For a top-level `SELECT` directly from one row-tracking table in a Paimon
+catalog, `SQLContext::sql` excludes the virtual `_ROW_ID` from plain `*` and
+`t.*` when the table provider exposes it. Data-evolution tables expose
+`_ROW_ID` for explicit reads such as `SELECT *, "_ROW_ID" FROM t`.
+
 ### SQL compatibility
 
 `GROUP_CONCAT` joins non-NULL values with a comma by default. `SEPARATOR` accepts
@@ -2976,8 +2981,10 @@ CALL sys.create_global_index(
 ```
 
 Each maximal contiguous row-ID range in a partition has a routing model and one
-local index per populated centroid. The build replaces the previous indexes of the
-same type on the column in the selected partitions. Refresh routed indexes
+local index per populated centroid. Centroids without a shard entry in the
+manifest count toward the probe width and produce no candidates.
+The build replaces the previous indexes of the same type on the column in the
+selected partitions. Refresh routed indexes
 explicitly with the build procedure. A Rust build plan also exposes
 `replacement_messages()` to publish with the completed shards in the same
 snapshot-guarded commit.
@@ -2999,10 +3006,10 @@ Automatic inner-product routing searches all centroids. The layout is stored
 in the index manifest and is available when searching Java-built indexes.
 The current native DiskANN reader supports up to 1,024 dimensions.
 
-### Bitmap Filters in Centroid Shards
+### Bitmap Filters for Centroid Indexes
 
-Supply a JSON object named `extra_fields` when building a centroid index to
-index scalar columns alongside each populated vector shard:
+Supply a JSON object named `extra_fields` when building a centroid index.
+Each row-ID range with indexed vectors gets one Bitmap file per scalar column.
 
 ```sql
 CALL sys.create_global_index(

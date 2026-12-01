@@ -191,6 +191,13 @@ print(f"\nRead: {batches_tt[0].num_rows} rows")
 print(batches_tt[0])
 ```
 
+Parallel BLOB reads with known sizes share a `read.blob.output.max-buffered-bytes`
+budget (default 512 MiB per available core, capped at 4 GiB). Pure unknown-size
+groups retain split concurrency unless this option is explicitly set, which
+makes them run alone. Known-size BLOBs remain budgeted when grouped with
+unknown-size splits. Oversized groups also run alone. Decoder memory and
+caller-held batches are excluded; descriptor reads are unaffected.
+
 ### Scan statistics
 
 Every scan collects lightweight counters during ordinary metadata planning:
@@ -338,7 +345,7 @@ output stream and accepts the same descriptor bytes as PyPaimon:
 from pypaimon_rust.data import VideoFormatWriter, VideoFrameDescriptor
 
 output = open("packed.video", "wb")
-writer = VideoFormatWriter(output, copy_buffer_size=4096)
+writer = VideoFormatWriter(output)
 try:
     frames = [VideoFrameDescriptor("file:///data/source.mp4", 0, -1, i).serialize()
               for i in range(100)]
@@ -348,6 +355,9 @@ except BaseException:
     writer.abort()
     raise
 ```
+
+The copy buffer uses the same default as `blob.copy-buffer-size`. Pass
+`copy_buffer_size` in bytes to override it.
 
 `write_arrow(batch)` accepts one `large_binary` column of descriptors and NULLs.
 The same video URI/range is copied once per output file, and consecutive frame
@@ -567,14 +577,15 @@ response-decoding failures without an HTTP error status. Malformed identifiers
 remain `ValueError`, unsupported catalogs raise `NotImplementedError`, and
 inherited Native state still raises `ForkSafetyError`.
 
-REST tables load the latest snapshot through the catalog, including empty
-results and branch-scoped requests. Permission and service failures (including
-HTTP 501) are propagated as in Java, and the
-FileIO provider continues to refresh catalog credentials after schema replacement.
+Catalog-managed REST tables load the latest snapshot through the catalog,
+including empty results and branch-scoped requests. Permission and service
+failures (including HTTP 501) propagate to the caller. The FileIO provider
+refreshes catalog credentials after schema replacement. REST-registered external
+Paimon tables use table storage for snapshots, branches and tags.
 
 `Table.from_rest_response(response_json, database=..., table=..., rest_options=...)`
 reuses the matching REST table response and merged catalog options, skipping
-config/get-table requests while preserving REST snapshots and token refresh.
+config/get-table requests while preserving snapshot ownership and token refresh.
 Use `copy_with_resolved_schema` to apply branch or dynamic options.
 
 ## Setup

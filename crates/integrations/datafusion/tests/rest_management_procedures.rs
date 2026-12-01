@@ -2338,3 +2338,105 @@ async fn test_all_three_procedure_name_forms_resolve() {
     assert_eq!(server.grant_permission_bodies().len(), 3);
     assert_eq!(server.permissions().len(), 1);
 }
+
+// Exercise SQL procedures with the same cache wrapper used by CatalogFactory.
+async fn cached_rollback_context(catalog: Arc<RESTCatalog>) -> (Arc<dyn Catalog>, SQLContext) {
+    let cached = paimon::catalog::CachingCatalog::wrap(catalog, &Options::new()).unwrap();
+    let mut context = SQLContext::new();
+    context
+        .register_catalog("paimon", cached.clone())
+        .await
+        .unwrap();
+    (cached, context)
+}
+
+#[tokio::test]
+async fn cached_sql_rollback_resolves_current_tag_not_scan_cache() {
+    let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
+    let (cached, context) = cached_rollback_context(catalog.clone()).await;
+    let table = cached
+        .get_table(&Identifier::new(DATABASE, TABLE))
+        .await
+        .unwrap();
+    // Warm snapshot 1, then repoint the server-side tag to snapshot 2.
+    server.replace_tag_after_reads(DATABASE, TABLE, "release", 1, 2);
+    assert_eq!(
+        table
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        1
+    );
+    let target = catalog
+        .get_tag(&Identifier::new(DATABASE, TABLE), "release")
+        .await
+        .unwrap()
+        .snapshot;
+    server.add_rollback_snapshot(DATABASE, TABLE, target);
+    call(
+        &context,
+        "CALL sys.rollback(table => 'sales.orders', tag => 'release')",
+    )
+    .await;
+    assert_eq!(rollback_head(&catalog).await, 2);
+}
+
+#[tokio::test]
+async fn cached_sql_rollback_invalidates_existing_table_handles() {
+    for sql in [
+        "CALL sys.rollback_to(table => 'sales.orders', tag => 'release')",
+        "CALL sys.rollback(table => 'sales.orders', tag => 'release')",
+        "CALL sys.rollback(table => 'sales.orders', snapshot => 1)",
+    ] {
+        let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
+        let (cached, context) = cached_rollback_context(catalog.clone()).await;
+        let table = cached
+            .get_table(&Identifier::new(DATABASE, TABLE))
+            .await
+            .unwrap();
+        let snapshot = table.tag_manager().get("release").await.unwrap().unwrap();
+        server.add_rollback_snapshot(DATABASE, TABLE, snapshot);
+        call(&context, sql).await;
+        // Mutate metadata externally: a stale scan cache would hide this value.
+        server.set_tag_metadata(DATABASE, TABLE, "release", Some(12345), None);
+        let calls = server.get_tag_calls().len();
+        table.tag_manager().get("release").await.unwrap().unwrap();
+        assert_eq!(server.get_tag_calls().len(), calls + 1, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn cached_sql_rollback_rechecks_rebound_tag_on_fallback() {
+    let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
+    let (_cached, context) = cached_rollback_context(catalog.clone()).await;
+    server.replace_tag_after_reads(DATABASE, TABLE, "release", 1, 2);
+    common::assert_sql_error(
+        &context,
+        "CALL sys.rollback(table => 'sales.orders', tag => 'release')",
+        "No rollback was applied",
+    )
+    .await;
+    assert_eq!(rollback_head(&catalog).await, 3);
+}
+
+#[tokio::test]
+async fn failed_cached_sql_rollback_invalidates_existing_table_handles() {
+    let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
+    let (cached, context) = cached_rollback_context(catalog).await;
+    let table = cached
+        .get_table(&Identifier::new(DATABASE, TABLE))
+        .await
+        .unwrap();
+    table.tag_manager().get("release").await.unwrap().unwrap();
+    assert!(context
+        .sql("CALL sys.rollback_to(table => 'sales.orders', snapshot_id => 9999)")
+        .await
+        .is_err());
+    server.set_tag_metadata(DATABASE, TABLE, "release", Some(12345), None);
+    let calls = server.get_tag_calls().len();
+    table.tag_manager().get("release").await.unwrap().unwrap();
+    assert_eq!(server.get_tag_calls().len(), calls + 1);
+}

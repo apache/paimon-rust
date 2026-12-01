@@ -43,9 +43,19 @@ const MAX_CACHED_VARIANT_METADATA_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_CACHED_VARIANT_METADATA_ENTRIES: usize = 16;
 const MAX_REBUILD_METADATA_ENTRIES: usize = 8;
 const MAX_REBUILD_METADATA_BYTES: usize = 8 * 1024 * 1024;
+// Compact rebuild validation is only cached for source dictionaries above this size.
+const MIN_SPARSE_REBUILD_METADATA_BYTES: usize = 4 * 1024;
+// Compact output needs only validation, not a decoded key map. Keep these raw
+// dictionaries separately so rotating sparse rows do not thrash the TLS cache.
+const MAX_COMPACT_METADATA_BYTES: usize = 2 * 1024 * 1024;
+// Let the byte budget, rather than an arbitrary small entry count, bound wide
+// dictionaries. This cap only matters for callers caching smaller metadata.
+const MAX_COMPACT_METADATA_ENTRIES: usize =
+    MAX_COMPACT_METADATA_BYTES / MIN_SPARSE_REBUILD_METADATA_BYTES;
+const RECENT_BORROWED_METADATA_ENTRIES: usize = 4;
+const RECENT_BORROWED_METADATA_SAMPLE_BYTES: usize = 32;
 // A shared dictionary is useful for wide objects, but copying it into every
 // sparse result costs more than remapping the keys actually present.
-const MIN_SPARSE_REBUILD_METADATA_BYTES: usize = 4 * 1024;
 const SPARSE_REBUILD_KEY_RATIO: usize = 8;
 const MAX_SPARSE_REBUILD_SCAN_NODES: usize = 4096;
 
@@ -155,6 +165,7 @@ pub(crate) struct VariantMetadataValidation<'a> {
     extracted_residual: Option<VariantRef<'a>>,
     #[cfg(test)]
     extraction_validations: usize,
+    key_offsets: Option<&'a [u32]>,
 }
 
 impl<'a> VariantMetadataValidation<'a> {
@@ -162,6 +173,18 @@ impl<'a> VariantMetadataValidation<'a> {
         Self {
             bytes,
             validated,
+            extracted_residual: None,
+            #[cfg(test)]
+            extraction_validations: 0,
+            key_offsets: None,
+        }
+    }
+
+    fn from_rebuild_metadata(metadata: &'a RebuildMetadata) -> Self {
+        Self {
+            bytes: &metadata.bytes,
+            validated: true,
+            key_offsets: Some(&metadata.key_offsets),
             extracted_residual: None,
             #[cfg(test)]
             extraction_validations: 0,
@@ -186,6 +209,15 @@ impl<'a> VariantRef<'a> {
         pos: usize,
         metadata: &mut VariantMetadataValidation<'a>,
     ) -> Result<Self> {
+        Self::new_with_cached_metadata_at_depth(value, pos, metadata, 0)
+    }
+
+    fn new_with_cached_metadata_at_depth(
+        value: &'a [u8],
+        pos: usize,
+        metadata: &mut VariantMetadataValidation<'a>,
+        depth: usize,
+    ) -> Result<Self> {
         if metadata.bytes.is_empty() || (metadata.bytes[0] & VERSION_MASK) != VERSION {
             return data_invalid("Malformed Variant metadata version");
         }
@@ -196,7 +228,12 @@ impl<'a> VariantRef<'a> {
             validate_metadata(metadata.bytes)?;
             metadata.validated = true;
         }
-        let root_size = validate_value(value, metadata.bytes, 0, 0)?;
+        let keys = metadata
+            .key_offsets
+            .map_or(MetadataKeys::Encoded(metadata.bytes), |offsets| {
+                MetadataKeys::Indexed(metadata.bytes, offsets)
+            });
+        let root_size = validate_value_with_keys(value, keys, 0, depth)?;
         if root_size != value.len() {
             return data_invalid("Malformed Variant root size");
         }
@@ -473,6 +510,7 @@ pub(crate) struct VariantSchema {
     pub(crate) scalar_schema: Option<VariantScalarSchema>,
     pub(crate) object_schema: Option<Vec<VariantObjectField>>,
     pub(crate) object_schema_map: HashMap<String, usize>,
+    object_schema_order: Vec<usize>,
     pub(crate) array_schema: Option<Box<VariantSchema>>,
 }
 
@@ -590,7 +628,52 @@ fn validate_metadata(metadata: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Indexed keys belong to the exact, validated dictionary retained by the
+// bounded rebuild cache. Value structure and key IDs still require validation.
+#[derive(Clone, Copy)]
+enum MetadataKeys<'a> {
+    Encoded(&'a [u8]),
+    Indexed(&'a [u8], &'a [u32]),
+}
+
+impl<'a> MetadataKeys<'a> {
+    fn get(self, id: usize) -> Result<&'a str> {
+        match self {
+            Self::Encoded(bytes) => get_metadata_key_ref(bytes, id),
+            Self::Indexed(bytes, offsets) => {
+                let next = id.checked_add(1).ok_or_else(|| Error::DataInvalid {
+                    message: "Malformed Variant metadata dictionary id".to_string(),
+                    source: None,
+                })?;
+                let (Some(&start), Some(&end)) = (offsets.get(id), offsets.get(next)) else {
+                    return data_invalid("Malformed Variant metadata dictionary id");
+                };
+                let key =
+                    bytes
+                        .get(start as usize..end as usize)
+                        .ok_or_else(|| Error::DataInvalid {
+                            message: "Malformed Variant metadata offsets".to_string(),
+                            source: None,
+                        })?;
+                std::str::from_utf8(key).map_err(|e| Error::DataInvalid {
+                    message: "Malformed Variant metadata UTF-8".to_string(),
+                    source: Some(Box::new(e)),
+                })
+            }
+        }
+    }
+}
+
 fn validate_value(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> Result<usize> {
+    validate_value_with_keys(value, MetadataKeys::Encoded(metadata), pos, depth)
+}
+
+fn validate_value_with_keys(
+    value: &[u8],
+    metadata: MetadataKeys<'_>,
+    pos: usize,
+    depth: usize,
+) -> Result<usize> {
     if depth > MAX_NESTING_DEPTH {
         return data_invalid("Malformed Variant nesting depth");
     }
@@ -642,8 +725,65 @@ fn validate_sized_value(value: &[u8], pos: usize, size: usize) -> Result<usize> 
     Ok(size)
 }
 
-fn validate_object(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> Result<usize> {
+fn validate_object(
+    value: &[u8],
+    metadata: MetadataKeys<'_>,
+    pos: usize,
+    depth: usize,
+) -> Result<usize> {
     let layout = object_layout(value, pos)?;
+    validate_object_layout::<false>(value, metadata, pos, depth, layout)
+}
+
+/// Proof for one root object's ID sequence under one exact dictionary. No offsets,
+/// child types, child lengths or values are trusted between calls.
+#[derive(Default)]
+pub(crate) struct RootIdOrder {
+    dictionary: Vec<u8>,
+    header_and_ids: Vec<u8>,
+}
+
+impl RootIdOrder {
+    pub(crate) fn validate(&mut self, value: &[u8], metadata: &[u8]) -> Result<()> {
+        if value.first().is_none_or(|b| b & BASIC_TYPE_MASK != OBJECT)
+            || value.len() > SIZE_LIMIT
+            || metadata.len() > MAX_CACHED_VARIANT_METADATA_BYTES
+        {
+            return validate_payload(value, metadata);
+        }
+        let layout = object_layout(value, 0)?;
+        let ids = &value[..layout.offset_start];
+        if ids == self.header_and_ids && metadata == self.dictionary {
+            let root_size = validate_object_layout::<true>(
+                value,
+                MetadataKeys::Encoded(metadata),
+                0,
+                0,
+                layout,
+            )?;
+            if root_size != value.len() {
+                return data_invalid("Malformed Variant root size");
+            }
+            return Ok(());
+        }
+        validate_payload(value, metadata)?;
+        if ids.len() <= MAX_CACHED_VARIANT_METADATA_BYTES {
+            self.header_and_ids.clear();
+            self.header_and_ids.extend_from_slice(ids);
+            self.dictionary.clear();
+            self.dictionary.extend_from_slice(metadata);
+        }
+        Ok(())
+    }
+}
+
+fn validate_object_layout<const KNOWN_ID_ORDER: bool>(
+    value: &[u8],
+    metadata: MetadataKeys<'_>,
+    pos: usize,
+    depth: usize,
+    layout: ObjectLayout,
+) -> Result<usize> {
     let data_size = read_unsigned(
         value,
         layout.offset_start + layout.size * layout.offset_size,
@@ -661,17 +801,18 @@ fn validate_object(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> R
     }
 
     let mut ranges = Vec::with_capacity(layout.size);
-    let mut previous_key: Option<String> = None;
+    let mut previous_key: Option<&str> = None;
     for i in 0..layout.size {
-        let id = read_unsigned(value, layout.id_start + layout.id_size * i, layout.id_size)?;
-        let key = get_metadata_key(metadata, id)?;
-        if previous_key
-            .as_deref()
-            .is_some_and(|previous| java_string_cmp(previous, &key) != std::cmp::Ordering::Less)
-        {
-            return data_invalid("Malformed Variant object key order");
+        if !KNOWN_ID_ORDER {
+            let id = read_unsigned(value, layout.id_start + layout.id_size * i, layout.id_size)?;
+            let key = metadata.get(id)?;
+            if previous_key
+                .is_some_and(|previous| java_string_cmp(previous, key) != std::cmp::Ordering::Less)
+            {
+                return data_invalid("Malformed Variant object key order");
+            }
+            previous_key = Some(key);
         }
-        previous_key = Some(key);
 
         let offset = read_unsigned(
             value,
@@ -700,7 +841,12 @@ fn validate_object(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> R
     Ok(layout.data_start - pos + data_size)
 }
 
-fn validate_array(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> Result<usize> {
+fn validate_array(
+    value: &[u8],
+    metadata: MetadataKeys<'_>,
+    pos: usize,
+    depth: usize,
+) -> Result<usize> {
     let layout = array_layout(value, pos)?;
     let data_size = read_unsigned(
         value,
@@ -755,7 +901,7 @@ fn validate_array(value: &[u8], metadata: &[u8], pos: usize, depth: usize) -> Re
 
 fn validate_child_value(
     value: &[u8],
-    metadata: &[u8],
+    metadata: MetadataKeys<'_>,
     data_start: usize,
     data_size: usize,
     offset: usize,
@@ -771,7 +917,7 @@ fn validate_child_value(
             message: "Malformed Variant offsets".to_string(),
             source: None,
         })?;
-    let child_size = validate_value(value, metadata, child_pos, depth)?;
+    let child_size = validate_value_with_keys(value, metadata, child_pos, depth)?;
     if child_size != next_offset - offset {
         return data_invalid("Malformed Variant child size");
     }
@@ -780,7 +926,7 @@ fn validate_child_value(
 
 fn validate_child_range(
     value: &[u8],
-    metadata: &[u8],
+    metadata: MetadataKeys<'_>,
     data_start: usize,
     data_size: usize,
     offset: usize,
@@ -795,7 +941,7 @@ fn validate_child_range(
             message: "Malformed Variant offsets".to_string(),
             source: None,
         })?;
-    let child_size = validate_value(value, metadata, child_pos, depth)?;
+    let child_size = validate_value_with_keys(value, metadata, child_pos, depth)?;
     let end = offset
         .checked_add(child_size)
         .ok_or_else(|| Error::DataInvalid {
@@ -1427,8 +1573,8 @@ pub(crate) fn top_level_path_key(path: &str) -> Result<Option<String>> {
 }
 
 #[derive(Clone)]
-struct FieldEntry {
-    key: String,
+struct FieldEntry<K = String> {
+    key: K,
     id: usize,
     offset: usize,
 }
@@ -1436,6 +1582,7 @@ struct FieldEntry {
 struct RebuildMetadata {
     bytes: Vec<u8>,
     key_ids: HashMap<String, usize>,
+    key_offsets: Vec<u32>,
     estimated_bytes: usize,
 }
 
@@ -1447,35 +1594,132 @@ impl RebuildMetadata {
         validate_metadata(bytes)?;
         let offset_size = metadata_offset_size(bytes)?;
         let dict_size = read_unsigned(bytes, 1, offset_size)?;
+        let offset_start = 1 + offset_size;
+        let string_start = offset_start + (dict_size + 1) * offset_size;
         let mut key_ids = HashMap::with_capacity(dict_size);
+        let mut key_offsets = Vec::with_capacity(dict_size + 1);
         for id in 0..dict_size {
-            key_ids.insert(get_metadata_key(bytes, id)?, id);
+            let offset = read_unsigned(bytes, offset_start + id * offset_size, offset_size)?;
+            key_offsets.push((string_start + offset) as u32);
+            key_ids.insert(get_metadata_key_ref(bytes, id)?.to_string(), id);
         }
+        key_offsets.push(bytes.len() as u32);
         let estimated_bytes = key_ids.keys().fold(
-            bytes.len().saturating_add(
-                key_ids
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(String, usize)>() + 1),
-            ),
+            bytes
+                .len()
+                .saturating_add(
+                    key_ids
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(String, usize)>() + 1),
+                )
+                .saturating_add(
+                    key_offsets
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                ),
             |bytes, key| bytes.saturating_add(key.capacity()),
         );
         Ok(Self {
             bytes: bytes.to_vec(),
             key_ids,
+            key_offsets,
             estimated_bytes,
         })
     }
 }
 
-/// Bound parsed dictionaries to one assembly call. Exact bytes, not a hash or
-/// an address, determine whether field IDs can be reused.
+/// Bound parsed dictionaries and compact validation results to one assembly call.
+/// Arrow batches can also borrow validated metadata without copying its bytes.
 #[derive(Default)]
-pub(crate) struct RebuildMetadataCache {
+pub(crate) struct RebuildMetadataCache<'a> {
     entries: VecDeque<Arc<RebuildMetadata>>,
     bytes: usize,
+    validated: VecDeque<Box<[u8]>>,
+    validated_bytes: usize,
+    validated_borrowed: HashSet<&'a [u8]>,
+    validated_borrowed_recent: VecDeque<&'a [u8]>,
+    validated_borrowed_addresses: HashSet<(usize, usize)>,
+    validated_dictionary_keys: HashSet<i32>,
 }
 
-impl RebuildMetadataCache {
+fn recent_metadata_matches(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let sample = left.len().min(RECENT_BORROWED_METADATA_SAMPLE_BYTES);
+    let middle = (left.len() - sample) / 2;
+    left[left.len() - sample..] == right[right.len() - sample..]
+        && left[middle..middle + sample] == right[middle..middle + sample]
+        && left == right
+}
+
+impl<'a> RebuildMetadataCache<'a> {
+    fn validate_compact_metadata_borrowed(
+        &mut self,
+        bytes: &'a [u8],
+        dictionary_key: Option<i32>,
+    ) -> Result<()> {
+        if let Some(key) = dictionary_key {
+            if !self.validated_dictionary_keys.contains(&key) {
+                validate_metadata(bytes)?;
+                self.validated_dictionary_keys.insert(key);
+            }
+            return Ok(());
+        }
+        // The source Arrow array is immutable throughout this cache's lifetime.
+        // Check its slice address first so repeated dictionary values are O(1).
+        let address = (bytes.as_ptr() as usize, bytes.len());
+        if self.validated_borrowed_addresses.contains(&address) {
+            return Ok(());
+        }
+        if let Some(index) = self
+            .validated_borrowed_recent
+            .iter()
+            .position(|entry| recent_metadata_matches(entry, bytes))
+        {
+            let entry = self
+                .validated_borrowed_recent
+                .remove(index)
+                .expect("entry exists");
+            self.validated_borrowed_recent.push_back(entry);
+        } else {
+            if !self.validated_borrowed.contains(bytes) {
+                validate_metadata(bytes)?;
+                self.validated_borrowed.insert(bytes);
+            }
+            if self.validated_borrowed_recent.len() == RECENT_BORROWED_METADATA_ENTRIES {
+                self.validated_borrowed_recent.pop_front();
+            }
+            self.validated_borrowed_recent.push_back(bytes);
+        }
+        self.validated_borrowed_addresses.insert(address);
+        Ok(())
+    }
+
+    fn validate_compact_metadata(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(index) = self
+            .validated
+            .iter()
+            .position(|entry| entry.as_ref() == bytes)
+        {
+            let entry = self.validated.remove(index).expect("entry exists");
+            self.validated.push_back(entry);
+            return Ok(());
+        }
+        validate_metadata(bytes)?;
+        if bytes.len() <= MAX_COMPACT_METADATA_BYTES {
+            while self.validated.len() >= MAX_COMPACT_METADATA_ENTRIES
+                || self.validated_bytes + bytes.len() > MAX_COMPACT_METADATA_BYTES
+            {
+                let evicted = self.validated.pop_front().expect("cache is nonempty");
+                self.validated_bytes -= evicted.len();
+            }
+            self.validated_bytes += bytes.len();
+            self.validated.push_back(bytes.into());
+        }
+        Ok(())
+    }
+
     fn get_or_parse(&mut self, bytes: &[u8]) -> Result<Arc<RebuildMetadata>> {
         if let Some(index) = self.entries.iter().position(|entry| entry.bytes == bytes) {
             let entry = self.entries.remove(index).expect("entry exists");
@@ -1542,17 +1786,43 @@ impl VariantBuilder {
         id
     }
 
-    fn result(mut self) -> Result<GenericVariant> {
+    fn result(self) -> Result<GenericVariant> {
+        self.result_inner(true)
+    }
+
+    // Only the shredded rebuild uses this: every residual is validated at its
+    // final nesting depth, and typed values plus object/array headers are
+    // emitted by this builder. Keep the general builder's full validation.
+    fn result_from_validated_inputs(self) -> Result<GenericVariant> {
+        self.result_inner(false)
+    }
+
+    fn result_inner(mut self, validate_output: bool) -> Result<GenericVariant> {
+        if !validate_output && (self.value.is_empty() || self.value.len() > SIZE_LIMIT) {
+            return data_invalid("Variant value exceeds constructor size limit");
+        }
         if let Some(metadata) = &self.source_metadata {
             if self.dictionary_keys.is_empty() {
-                if self.value.len() > SIZE_LIMIT {
+                if !validate_output && metadata.bytes.len() > SIZE_LIMIT {
                     return data_invalid(
                         "Variant value or metadata exceeds constructor size limit",
                     );
                 }
-                let root_size = validate_value(&self.value, &metadata.bytes, 0, 0)?;
-                if root_size != self.value.len() {
-                    return data_invalid("Malformed Variant root size");
+                if validate_output {
+                    if self.value.len() > SIZE_LIMIT {
+                        return data_invalid(
+                            "Variant value or metadata exceeds constructor size limit",
+                        );
+                    }
+                    let root_size = validate_value_with_keys(
+                        &self.value,
+                        MetadataKeys::Indexed(&metadata.bytes, &metadata.key_offsets),
+                        0,
+                        0,
+                    )?;
+                    if root_size != self.value.len() {
+                        return data_invalid("Malformed Variant root size");
+                    }
                 }
                 return Ok(GenericVariant {
                     value: self.value,
@@ -1597,7 +1867,17 @@ impl VariantBuilder {
             current_offset,
             offset_size,
         );
-        GenericVariant::from_parts(self.value, metadata)
+        if validate_output {
+            GenericVariant::from_parts(self.value, metadata)
+        } else {
+            if metadata.len() > SIZE_LIMIT {
+                return data_invalid("Variant value or metadata exceeds constructor size limit");
+            }
+            Ok(GenericVariant {
+                value: self.value,
+                metadata,
+            })
+        }
     }
 
     fn add_key(&mut self, key: &str) -> usize {
@@ -1790,11 +2070,27 @@ impl VariantBuilder {
         }
     }
 
-    fn finish_object(&mut self, start: usize, mut fields: Vec<FieldEntry>) -> Result<()> {
-        fields.sort_by(|a, b| java_string_cmp(&a.key, &b.key));
+    fn finish_object<K: AsRef<str>>(
+        &mut self,
+        start: usize,
+        mut fields: Vec<FieldEntry<K>>,
+    ) -> Result<()> {
+        fields.sort_by(|a, b| java_string_cmp(a.key.as_ref(), b.key.as_ref()));
+        self.finish_sorted_object(start, fields)
+    }
+
+    fn finish_sorted_object<K: AsRef<str>>(
+        &mut self,
+        start: usize,
+        fields: Vec<FieldEntry<K>>,
+    ) -> Result<()> {
         for pair in fields.windows(2) {
-            if pair[0].key == pair[1].key {
-                return data_invalid("VARIANT_DUPLICATE_KEY");
+            match java_string_cmp(pair[0].key.as_ref(), pair[1].key.as_ref()) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return data_invalid("VARIANT_DUPLICATE_KEY"),
+                std::cmp::Ordering::Greater => {
+                    return data_invalid("Malformed Variant object key order")
+                }
             }
         }
 
@@ -1806,7 +2102,11 @@ impl VariantBuilder {
         let id_size = integer_size(max_id)?;
         let offset_size = integer_size(data_size)?;
         let header_size = 1 + size_bytes + size * id_size + (size + 1) * offset_size;
-        self.value.splice(start..start, vec![0; header_size]);
+        // The exact width is known only after writing the body. Shift it in
+        // place rather than allocating an intermediate zero-filled header.
+        let old_len = self.value.len();
+        self.value.resize(old_len + header_size, 0);
+        self.value.copy_within(start..old_len, start + header_size);
         self.value[start] = object_header(large_size, id_size, offset_size);
         write_le_at(&mut self.value, start + 1, size, size_bytes);
         let id_start = start + 1 + size_bytes;
@@ -2594,8 +2894,7 @@ fn variant_shredding_row_type(
                     let child =
                         DataType::Row(variant_shredding_row_type(field.data_type(), false, true)?)
                             .copy_with_nullable(false)?;
-                    Ok(DataField::new(field.id(), field.name().to_string(), child)
-                        .with_description(field.description().map(ToString::to_string)))
+                    Ok(field.clone().with_data_type(child))
                 })
                 .collect::<Result<Vec<_>>>()?;
             fields.push(DataField::new(
@@ -2763,6 +3062,16 @@ fn build_variant_schema_with_level(row_type: &RowType, top_level: bool) -> Resul
                 .collect()
         })
         .unwrap_or_default();
+    let object_schema_order = object_schema
+        .as_ref()
+        .map(|fields| {
+            let mut order = (0..fields.len()).collect::<Vec<_>>();
+            order.sort_by(|left, right| {
+                java_string_cmp(&fields[*left].field_name, &fields[*right].field_name)
+            });
+            order
+        })
+        .unwrap_or_default();
 
     Ok(VariantSchema {
         typed_idx,
@@ -2772,6 +3081,7 @@ fn build_variant_schema_with_level(row_type: &RowType, top_level: bool) -> Resul
         scalar_schema,
         object_schema,
         object_schema_map,
+        object_schema_order,
         array_schema,
     })
 }
@@ -2908,14 +3218,37 @@ pub(crate) fn rebuild_shredded(
 pub(crate) fn rebuild_shredded_with_cache(
     row: &ShreddedRow,
     schema: &VariantSchema,
-    cache: &mut RebuildMetadataCache,
+    cache: &mut RebuildMetadataCache<'_>,
+) -> Result<GenericVariant> {
+    rebuild_shredded_with_metadata(row, schema, cache, None)
+}
+
+/// Borrow metadata from the immutable Arrow batch for the whole assembly call.
+pub(crate) fn rebuild_shredded_with_borrowed_metadata<'a>(
+    row: &ShreddedRow,
+    schema: &VariantSchema,
+    cache: &mut RebuildMetadataCache<'a>,
+    metadata: &'a [u8],
+    dictionary_key: Option<i32>,
+) -> Result<GenericVariant> {
+    rebuild_shredded_with_metadata(row, schema, cache, Some((metadata, dictionary_key)))
+}
+
+fn rebuild_shredded_with_metadata<'a>(
+    row: &ShreddedRow,
+    schema: &VariantSchema,
+    cache: &mut RebuildMetadataCache<'a>,
+    borrowed_metadata: Option<(&'a [u8], Option<i32>)>,
 ) -> Result<GenericVariant> {
     let Some(metadata_idx) = schema.top_level_metadata_idx else {
         return data_invalid("Malformed shredded Variant: missing top-level metadata field");
     };
-    let metadata = match row.field(metadata_idx) {
-        Some(ShreddedValue::Binary(bytes)) => bytes.as_slice(),
-        _ => return data_invalid("Malformed shredded Variant: missing metadata"),
+    let metadata = match borrowed_metadata {
+        Some((bytes, _)) => bytes,
+        None => match row.field(metadata_idx) {
+            Some(ShreddedValue::Binary(bytes)) => bytes.as_slice(),
+            _ => return data_invalid("Malformed shredded Variant: missing metadata"),
+        },
     };
     if schema.is_unshredded() {
         let value = binary_field(row, schema.variant_idx)?;
@@ -2945,12 +3278,30 @@ pub(crate) fn rebuild_shredded_with_cache(
         false
     };
     let mut builder = if compact {
+        if metadata.len() > SIZE_LIMIT {
+            return data_invalid("Variant value or metadata exceeds constructor size limit");
+        }
+        // Compact output discards the source dictionary. Validate it only if
+        // a residual value actually refers to its keys; fully typed rows use
+        // only the schema keys emitted by the builder.
+        if shredded_row_has_residual(row, schema, 0) {
+            if let Some((bytes, dictionary_key)) = borrowed_metadata {
+                cache.validate_compact_metadata_borrowed(bytes, dictionary_key)?;
+            } else {
+                cache.validate_compact_metadata(metadata)?;
+            }
+        }
         VariantBuilder::new()
     } else {
         VariantBuilder::with_source_metadata(cache.get_or_parse(metadata)?)
     };
-    rebuild_shredded_into(row, metadata, schema, &mut builder)?;
-    builder.result()
+    let source_metadata = builder.source_metadata.clone();
+    let mut validation = source_metadata.as_deref().map_or_else(
+        || VariantMetadataValidation::new(metadata, true),
+        VariantMetadataValidation::from_rebuild_metadata,
+    );
+    rebuild_shredded_into(row, &mut validation, schema, &mut builder, 0)?;
+    builder.result_from_validated_inputs()
 }
 
 /// A bounded, best-effort preflight. `Some(true)` proves that enough distinct
@@ -3230,7 +3581,8 @@ fn extract_shredded_segments(
             return Ok(None);
         }
         let mut builder = VariantBuilder::new();
-        rebuild_shredded_into(row, metadata, schema, &mut builder)?;
+        let mut validation = VariantMetadataValidation::new(metadata, false);
+        rebuild_shredded_into(row, &mut validation, schema, &mut builder, 0)?;
         return builder.result().map(Some);
     };
     if let Some(typed) = schema.typed_idx.and_then(|index| row.field(index)) {
@@ -3528,12 +3880,16 @@ fn parse_decimal_string(input: &str) -> Option<VariantDecimal> {
     })
 }
 
-fn rebuild_shredded_into(
-    row: &ShreddedRow,
-    metadata: &[u8],
+fn rebuild_shredded_into<'a>(
+    row: &'a ShreddedRow,
+    validation: &mut VariantMetadataValidation<'a>,
     schema: &VariantSchema,
     builder: &mut VariantBuilder,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_NESTING_DEPTH {
+        return data_invalid("Malformed Variant nesting depth");
+    }
     if let Some(typed_idx) = schema.typed_idx {
         if let Some(typed_value) = row.field(typed_idx) {
             if let Some(scalar) = &schema.scalar_schema {
@@ -3546,7 +3902,7 @@ fn rebuild_shredded_into(
                 let mut offsets = Vec::with_capacity(elements.len());
                 for element in elements {
                     offsets.push(builder.write_pos() - start);
-                    rebuild_shredded_into(element, metadata, element_schema, builder)?;
+                    rebuild_shredded_into(element, validation, element_schema, builder, depth + 1)?;
                 }
                 builder.finish_array(start, offsets)?;
             } else if let Some(object_schema) = &schema.object_schema {
@@ -3554,7 +3910,7 @@ fn rebuild_shredded_into(
                     return data_invalid("Malformed shredded Variant object typed_value");
                 };
                 let start = builder.write_pos();
-                let mut fields = Vec::new();
+                let mut typed_fields = vec![None; object_schema.len()];
                 for (idx, field) in object_schema.iter().enumerate() {
                     let Some(ShreddedValue::Row(field_row)) = object_row.field(idx) else {
                         return data_invalid("Malformed shredded Variant object field");
@@ -3565,24 +3921,29 @@ fn rebuild_shredded_into(
                         } else {
                             builder.add_key(&field.field_name)
                         };
-                        fields.push(FieldEntry {
-                            key: field.field_name.clone(),
+                        typed_fields[idx] = Some(FieldEntry {
+                            key: field.field_name.as_str(),
                             id,
                             offset: builder.write_pos() - start,
                         });
-                        rebuild_shredded_into(field_row, metadata, &field.schema, builder)?;
+                        rebuild_shredded_into(
+                            field_row,
+                            validation,
+                            &field.schema,
+                            builder,
+                            depth + 1,
+                        )?;
                     }
                 }
+                let mut residual_fields = Vec::new();
                 if let Some(value) = optional_binary_field(row, schema.variant_idx)? {
-                    let mut validation =
-                        VariantMetadataValidation::new(metadata, builder.source_metadata.is_some());
                     let variant_ref =
-                        VariantRef::new_with_cached_metadata(value, 0, &mut validation)?;
+                        VariantRef::new_with_cached_metadata_at_depth(value, 0, validation, depth)?;
                     if variant_ref.kind()? != VariantKind::Object {
                         return data_invalid("Malformed shredded Variant object value");
                     }
-                    for field in variant_ref.object_fields()? {
-                        if schema.object_field_index(&field.key).is_some() {
+                    for field in variant_ref.object_fields_borrowed()? {
+                        if schema.object_field_index(field.key).is_some() {
                             return data_invalid(
                                 "Malformed shredded Variant duplicate object field",
                             );
@@ -3590,9 +3951,9 @@ fn rebuild_shredded_into(
                         let id = if builder.source_metadata.is_some() {
                             field.id
                         } else {
-                            builder.add_key(&field.key)
+                            builder.add_key(field.key)
                         };
-                        fields.push(FieldEntry {
+                        residual_fields.push(FieldEntry {
                             key: field.key,
                             id,
                             offset: builder.write_pos() - start,
@@ -3604,16 +3965,44 @@ fn rebuild_shredded_into(
                         }
                     }
                 }
-                builder.finish_object(start, fields)?;
+                // The validated residual object is already key-sorted. Keep
+                // the body in its original order, and merge only header entries.
+                let capacity = typed_fields.len() + residual_fields.len();
+                let mut typed = schema
+                    .object_schema_order
+                    .iter()
+                    .filter_map(|&idx| typed_fields[idx].take())
+                    .peekable();
+                let mut residual = residual_fields.into_iter().peekable();
+                let mut fields = Vec::with_capacity(capacity);
+                loop {
+                    match (typed.peek(), residual.peek()) {
+                        (Some(left), Some(right)) => {
+                            if java_string_cmp(left.key, right.key).is_lt() {
+                                fields.push(typed.next().unwrap());
+                            } else {
+                                fields.push(residual.next().unwrap());
+                            }
+                        }
+                        (Some(_), None) => {
+                            fields.extend(typed);
+                            break;
+                        }
+                        (None, Some(_)) => {
+                            fields.extend(residual);
+                            break;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                builder.finish_sorted_object(start, fields)?;
             }
             return Ok(());
         }
     }
 
     if let Some(value) = optional_binary_field(row, schema.variant_idx)? {
-        let mut validation =
-            VariantMetadataValidation::new(metadata, builder.source_metadata.is_some());
-        let variant = VariantRef::new_with_cached_metadata(value, 0, &mut validation)?;
+        let variant = VariantRef::new_with_cached_metadata_at_depth(value, 0, validation, depth)?;
         if builder.source_metadata.is_some() {
             builder.value.extend_from_slice(variant.value_slice()?);
         } else {
@@ -3630,6 +4019,40 @@ fn shredded_row_has_value(row: &ShreddedRow, schema: &VariantSchema) -> bool {
         || schema
             .variant_idx
             .is_some_and(|idx| row.field(idx).is_some())
+}
+
+fn shredded_row_has_residual(row: &ShreddedRow, schema: &VariantSchema, depth: usize) -> bool {
+    if depth > MAX_NESTING_DEPTH {
+        return true;
+    }
+    if schema
+        .variant_idx
+        .is_some_and(|idx| row.field(idx).is_some())
+    {
+        return true;
+    }
+    let Some(typed) = schema.typed_idx.and_then(|idx| row.field(idx)) else {
+        return false;
+    };
+    match (typed, &schema.object_schema, &schema.array_schema) {
+        (ShreddedValue::Row(object), Some(fields), _) => {
+            fields
+                .iter()
+                .enumerate()
+                .any(|(idx, field)| match object.field(idx) {
+                    Some(ShreddedValue::Row(child)) => {
+                        shredded_row_has_residual(child, &field.schema, depth + 1)
+                    }
+                    Some(_) => true,
+                    None => false,
+                })
+        }
+        (ShreddedValue::List(elements), _, Some(element)) => elements
+            .iter()
+            .any(|child| shredded_row_has_residual(child, element, depth + 1)),
+        (_, None, None) => false,
+        _ => true,
+    }
 }
 
 fn optional_binary_field(row: &ShreddedRow, idx: Option<usize>) -> Result<Option<&[u8]>> {
@@ -3666,11 +4089,16 @@ fn append_scalar_shredded_value(
         (
             VariantScalarSchema::Decimal { precision, scale },
             ShreddedValue::Decimal128(unscaled),
-        ) => builder.append_decimal(VariantDecimal {
-            unscaled: *unscaled,
-            precision: *precision,
-            scale: *scale,
-        }),
+        ) => {
+            if decimal_precision(*unscaled) > *precision {
+                return data_invalid("Malformed shredded Variant decimal typed_value precision");
+            }
+            builder.append_decimal(VariantDecimal {
+                unscaled: *unscaled,
+                precision: *precision,
+                scale: *scale,
+            });
+        }
         (VariantScalarSchema::String, ShreddedValue::String(v)) => builder.append_string(v),
         (VariantScalarSchema::Binary, ShreddedValue::Binary(v)) => builder.append_binary(v),
         (VariantScalarSchema::Date32, ShreddedValue::Date32(v)) => builder.append_date(*v),
@@ -3812,8 +4240,14 @@ pub(crate) struct ObjectFieldRef<'a> {
     pub(crate) value: VariantRef<'a>,
 }
 
+struct BorrowedObjectFieldRef<'a> {
+    key: &'a str,
+    id: usize,
+    value: VariantRef<'a>,
+}
+
 impl<'a> VariantRef<'a> {
-    pub(crate) fn object_fields(&self) -> Result<Vec<ObjectFieldRef<'a>>> {
+    fn object_fields_borrowed(&self) -> Result<Vec<BorrowedObjectFieldRef<'a>>> {
         let layout = object_layout(self.value, self.pos)?;
         let mut fields = Vec::with_capacity(layout.size);
         for i in 0..layout.size {
@@ -3822,19 +4256,31 @@ impl<'a> VariantRef<'a> {
                 layout.id_start + layout.id_size * i,
                 layout.id_size,
             )?;
-            let key = get_metadata_key(self.metadata, id)?;
+            let key = get_metadata_key_ref(self.metadata, id)?;
             let offset = read_unsigned(
                 self.value,
                 layout.offset_start + layout.offset_size * i,
                 layout.offset_size,
             )?;
-            fields.push(ObjectFieldRef {
+            fields.push(BorrowedObjectFieldRef {
                 key,
                 id,
                 value: VariantRef::new_at(self.value, self.metadata, layout.data_start + offset)?,
             });
         }
         Ok(fields)
+    }
+
+    pub(crate) fn object_fields(&self) -> Result<Vec<ObjectFieldRef<'a>>> {
+        Ok(self
+            .object_fields_borrowed()?
+            .into_iter()
+            .map(|field| ObjectFieldRef {
+                key: field.key.to_owned(),
+                id: field.id,
+                value: field.value,
+            })
+            .collect())
     }
 
     pub(crate) fn array_elements(&self) -> Result<Vec<VariantRef<'a>>> {
@@ -3914,6 +4360,45 @@ fn build_object_value(mut fields: Vec<FieldEntry>, data: Vec<u8>) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_id_order_reuse_never_trusts_offsets_children_or_changed_keys() {
+        let original = GenericVariant::parse_json(r#"{"a":1,"b":{"c":"unselected"}}"#).unwrap();
+        let value = original.value();
+        let md = original.metadata();
+        let layout = object_layout(value, 0).unwrap();
+        assert_eq!(layout.id_size, 1);
+        assert_eq!(layout.offset_size, 1);
+        let mut cache = RootIdOrder::default();
+        cache.validate(value, md).unwrap();
+        assert_eq!(cache.header_and_ids, &value[..layout.offset_start]);
+        let mut wrong_id = value.to_vec();
+        wrong_id.swap(layout.id_start, layout.id_start + 1);
+        let mut overlap = value.to_vec();
+        overlap[layout.offset_start + 1] = overlap[layout.offset_start];
+        let mut bad_child = value.to_vec();
+        let text = bad_child
+            .windows(10)
+            .position(|s| s == b"unselected")
+            .unwrap();
+        bad_child[text - 1] = 0xfc;
+        let mut tail = value.to_vec();
+        tail.push(0);
+        let mut wrong_dictionary = md.to_vec();
+        let a = wrong_dictionary.iter().rposition(|b| *b == b'a').unwrap();
+        wrong_dictionary[a] = b'z';
+        for (v, m) in [
+            (&wrong_id[..], md),
+            (&overlap, md),
+            (&bad_child, md),
+            (&tail, md),
+            (value, &wrong_dictionary),
+        ] {
+            assert!(validate_payload(v, m).is_err());
+            assert!(cache.validate(v, m).is_err());
+            cache.validate(value, md).unwrap();
+        }
+    }
     use crate::spec::{BigIntType, BooleanType, TimeType, VarCharType};
 
     fn empty_metadata() -> Vec<u8> {
@@ -4587,6 +5072,7 @@ mod tests {
     #[test]
     fn rebuild_shredded_reuses_original_metadata_ids() {
         let schema = simple_object_shredding_schema();
+        assert_eq!(schema.object_schema_order, vec![2, 0, 1]);
         // The source dictionary order differs from the shredding schema order.
         let original = GenericVariant::parse_json(
             r#"{"city":"Beijing","nested":{"x":1},"age":27,"active":true}"#,
@@ -4634,6 +5120,149 @@ mod tests {
     }
 
     #[test]
+    fn compact_rebuild_skips_unused_metadata_for_fully_typed_row() {
+        let schema = simple_object_shredding_schema();
+        let original = GenericVariant::parse_json(r#"{"age":27}"#).unwrap();
+        let mut row = cast_shredded(&original, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_none());
+
+        let unused_keys = (0..512)
+            .map(|key| format!(r#", "zz_{key:04}_abcdefghijklmnop":0"#))
+            .collect::<String>();
+        let wide = GenericVariant::parse_json(&format!(r#"{{"age":27{unused_keys}}}"#)).unwrap();
+        let mut metadata = wide.metadata().to_vec();
+        assert!(metadata.len() > MIN_SPARSE_REBUILD_METADATA_BYTES);
+
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata.clone()),
+        )
+        .unwrap();
+        let mut cache = RebuildMetadataCache::default();
+        let rebuilt = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap();
+        assert_eq!(rebuilt.to_json().unwrap(), original.to_json().unwrap());
+        assert!(
+            cache.entries.is_empty(),
+            "the valid row must use compact output"
+        );
+
+        *metadata.last_mut().unwrap() = 0xff;
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata),
+        )
+        .unwrap();
+        let rebuilt = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap();
+        assert_eq!(rebuilt.to_json().unwrap(), original.to_json().unwrap());
+        assert!(cache.validated.is_empty());
+
+        // Distinct borrowed values, as with plain Parquet pages, must not
+        // populate either validation cache when the dictionary is discarded.
+        let valid_metadata = wide.metadata().to_vec();
+        let mut distinct = Vec::with_capacity(512);
+        for suffix in 0..512 {
+            let mut bytes = valid_metadata.clone();
+            let end = bytes.len();
+            bytes[end - 3..].copy_from_slice(format!("{suffix:03x}").as_bytes());
+            distinct.push(bytes);
+        }
+        let mut borrowed_cache = RebuildMetadataCache::default();
+        for metadata in &distinct {
+            let rebuilt = rebuild_shredded_with_borrowed_metadata(
+                &row,
+                &schema,
+                &mut borrowed_cache,
+                metadata,
+                None,
+            )
+            .unwrap();
+            assert_eq!(rebuilt.to_json().unwrap(), original.to_json().unwrap());
+        }
+        assert!(borrowed_cache.validated_borrowed.is_empty());
+        assert!(borrowed_cache.validated_dictionary_keys.is_empty());
+    }
+
+    #[test]
+    fn compact_rebuild_validates_source_metadata_with_residual() {
+        let schema = simple_object_shredding_schema();
+        let original = GenericVariant::parse_json(r#"{"age":27,"extra":1}"#).unwrap();
+        let mut row = cast_shredded(&original, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_some());
+        let unused_keys = (0..512)
+            .map(|key| format!(r#", "zz_{key:04}_abcdefghijklmnop":0"#))
+            .collect::<String>();
+        let wide =
+            GenericVariant::parse_json(&format!(r#"{{"age":27,"extra":1{unused_keys}}}"#)).unwrap();
+        let mut metadata = wide.metadata().to_vec();
+        assert!(metadata.len() > MIN_SPARSE_REBUILD_METADATA_BYTES);
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata.clone()),
+        )
+        .unwrap();
+        let mut cache = RebuildMetadataCache::default();
+        let rebuilt = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap();
+        assert_eq!(rebuilt.to_json().unwrap(), original.to_json().unwrap());
+        assert!(cache.entries.is_empty(), "the row must use compact output");
+        *metadata.last_mut().unwrap() = 0xff;
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata),
+        )
+        .unwrap();
+        let err = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap_err();
+        assert!(matches!(err, Error::DataInvalid { message, .. } if message.contains("UTF-8")));
+    }
+
+    #[test]
+    fn compact_rebuild_validates_source_metadata_with_nested_residual() {
+        let configured = DataType::Row(RowType::new(vec![DataField::new(
+            7,
+            "nested".to_string(),
+            DataType::Row(RowType::new(vec![DataField::new(
+                8,
+                "age".to_string(),
+                DataType::BigInt(BigIntType::new()),
+            )])),
+        )]));
+        let DataType::Row(physical) = variant_shredding_type(&configured).unwrap() else {
+            panic!("expected row shredding type");
+        };
+        let schema = build_variant_schema(&physical).unwrap();
+        let original = GenericVariant::parse_json(r#"{"nested":{"age":27,"cold":1}}"#).unwrap();
+        let mut row = cast_shredded(&original, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_none());
+        assert!(shredded_row_has_residual(&row, &schema, 0));
+
+        let unused_keys = (0..512)
+            .map(|key| format!(r#", "zz_{key:04}_abcdefghijklmnop":0"#))
+            .collect::<String>();
+        let wide = GenericVariant::parse_json(&format!(
+            r#"{{"nested":{{"age":27,"cold":1}}{unused_keys}}}"#
+        ))
+        .unwrap();
+        let mut metadata = wide.metadata().to_vec();
+        assert!(metadata.len() > MIN_SPARSE_REBUILD_METADATA_BYTES);
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata.clone()),
+        )
+        .unwrap();
+        let mut cache = RebuildMetadataCache::default();
+        let rebuilt = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap();
+        assert_eq!(rebuilt.to_json().unwrap(), original.to_json().unwrap());
+        assert!(cache.entries.is_empty(), "the row must use compact output");
+        *metadata.last_mut().unwrap() = 0xff;
+        row.set(
+            schema.top_level_metadata_idx.unwrap(),
+            ShreddedValue::Binary(metadata),
+        )
+        .unwrap();
+        let err = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap_err();
+        assert!(matches!(err, Error::DataInvalid { message, .. } if message.contains("UTF-8")));
+    }
+
+    #[test]
     fn rebuild_shredded_compacts_sparse_rows_with_wide_rotating_dictionaries() {
         let schema = simple_object_shredding_schema();
         let small = GenericVariant::parse_json(r#"{"age":27,"extra":{"nested":1}}"#).unwrap();
@@ -4663,6 +5292,161 @@ mod tests {
         }
         assert!(total_metadata_bytes < 512 * 128);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn compact_rebuild_reuses_validation_for_rotating_large_dictionaries() {
+        let schema = simple_object_shredding_schema();
+        let small = GenericVariant::parse_json(r#"{"age":27,"extra":1}"#).unwrap();
+        let mut row = cast_shredded(&small, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_some());
+        let dictionaries = (0..17)
+            .map(|suffix| {
+                let extra = (0..5362)
+                    .map(|key| format!(r#", "unused_{suffix}_{key:04}_field":0"#))
+                    .collect::<String>();
+                GenericVariant::parse_json(&format!(r#"{{"age":27,"extra":1{extra}}}"#))
+                    .unwrap()
+                    .metadata()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let total = dictionaries.iter().map(Vec::len).sum::<usize>();
+        assert!(total > MAX_CACHED_VARIANT_METADATA_TOTAL_BYTES);
+        assert!(total <= MAX_COMPACT_METADATA_BYTES);
+        let mut cache = RebuildMetadataCache::default();
+        for i in 0..512 {
+            row.set(0, ShreddedValue::Binary(dictionaries[i % 17].clone()))
+                .unwrap();
+            VALIDATED_METADATA.with(|cached| cached.borrow_mut().clear());
+            let rebuilt = rebuild_shredded_with_cache(&row, &schema, &mut cache).unwrap();
+            if i >= 17 {
+                // A miss would validate and populate the thread-local cache.
+                // This asserts reuse, independent of timing or machine speed.
+                VALIDATED_METADATA.with(|cached| assert!(cached.borrow().is_empty()));
+            }
+            assert_eq!(rebuilt.to_json().unwrap(), small.to_json().unwrap());
+            assert!(rebuilt.metadata().len() < 128);
+        }
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.validated.len(), 17);
+        assert_eq!(cache.validated_bytes, total);
+    }
+
+    #[test]
+    fn compact_rebuild_reuses_borrowed_validation_beyond_byte_limit() {
+        let schema = simple_object_shredding_schema();
+        let small = GenericVariant::parse_json(r#"{"age":27,"extra":1}"#).unwrap();
+        let mut row = cast_shredded(&small, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_some());
+        row.fields[schema.top_level_metadata_idx.unwrap()] = None;
+        let dictionaries = (0..18)
+            .map(|suffix| {
+                let extra = (0..5362)
+                    .map(|key| format!(r#", "unused_{suffix}_{key:04}_field":0"#))
+                    .collect::<String>();
+                GenericVariant::parse_json(&format!(r#"{{"age":27,"extra":1{extra}}}"#))
+                    .unwrap()
+                    .metadata()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert!(dictionaries.iter().map(Vec::len).sum::<usize>() > MAX_COMPACT_METADATA_BYTES);
+        let mut cache = RebuildMetadataCache::default();
+        for i in 0..512 {
+            VALIDATED_METADATA.with(|cached| cached.borrow_mut().clear());
+            let rebuilt = rebuild_shredded_with_borrowed_metadata(
+                &row,
+                &schema,
+                &mut cache,
+                &dictionaries[i % dictionaries.len()],
+                None,
+            )
+            .unwrap();
+            if i >= dictionaries.len() {
+                // A miss would validate and populate the thread-local cache.
+                VALIDATED_METADATA.with(|cached| assert!(cached.borrow().is_empty()));
+            }
+            assert_eq!(rebuilt.to_json().unwrap(), small.to_json().unwrap());
+        }
+        assert_eq!(cache.validated_borrowed.len(), dictionaries.len());
+        let duplicate = dictionaries[0].clone();
+        VALIDATED_METADATA.with(|cached| cached.borrow_mut().clear());
+        rebuild_shredded_with_borrowed_metadata(&row, &schema, &mut cache, &duplicate, None)
+            .unwrap();
+        // A different Arrow slice with the same bytes must reuse validation too.
+        VALIDATED_METADATA.with(|cached| assert!(cached.borrow().is_empty()));
+        assert_eq!(cache.validated_borrowed.len(), dictionaries.len());
+        assert_eq!(
+            cache.validated_borrowed_recent.len(),
+            RECENT_BORROWED_METADATA_ENTRIES
+        );
+        cache.validated_borrowed.clear();
+        let duplicate_again = duplicate.clone();
+        rebuild_shredded_with_borrowed_metadata(&row, &schema, &mut cache, &duplicate_again, None)
+            .unwrap();
+        // An equal Arrow slice uses the recent exact-byte match before hashing.
+        VALIDATED_METADATA.with(|cached| assert!(cached.borrow().is_empty()));
+        assert!(cache.validated_borrowed.is_empty());
+        let mut invalid = duplicate.clone();
+        invalid[0] = 0xff;
+        assert!(cache
+            .validate_compact_metadata_borrowed(&invalid, None)
+            .is_err());
+        assert!(cache.validated.is_empty());
+
+        let mut dictionary_cache = RebuildMetadataCache::default();
+        for i in 0..512 {
+            VALIDATED_METADATA.with(|cached| cached.borrow_mut().clear());
+            let key = (i % dictionaries.len()) as i32;
+            rebuild_shredded_with_borrowed_metadata(
+                &row,
+                &schema,
+                &mut dictionary_cache,
+                &dictionaries[key as usize],
+                Some(key),
+            )
+            .unwrap();
+            if i >= dictionaries.len() {
+                VALIDATED_METADATA.with(|cached| assert!(cached.borrow().is_empty()));
+            }
+        }
+        assert_eq!(
+            dictionary_cache.validated_dictionary_keys.len(),
+            dictionaries.len()
+        );
+        assert!(dictionary_cache.validated_borrowed.is_empty());
+    }
+
+    #[test]
+    fn compact_metadata_cache_is_bounded_and_rejects_invalid_bytes() {
+        let mut cache = RebuildMetadataCache::default();
+        for i in 0..=MAX_COMPACT_METADATA_ENTRIES {
+            let v = GenericVariant::parse_json(&format!(r#"{{"key_{i}":0}}"#)).unwrap();
+            cache.validate_compact_metadata(v.metadata()).unwrap();
+        }
+        assert_eq!(cache.validated.len(), MAX_COMPACT_METADATA_ENTRIES);
+        assert!(cache.validate_compact_metadata(&[0]).is_err());
+        assert_eq!(cache.validated.len(), MAX_COMPACT_METADATA_ENTRIES);
+        // Exercise byte eviction and oversized dictionaries independently of
+        // the entry limit. Oversized valid dictionaries are not retained.
+        for size in [
+            MAX_COMPACT_METADATA_BYTES / 2,
+            MAX_COMPACT_METADATA_BYTES / 2 + 1,
+            MAX_COMPACT_METADATA_BYTES + 1,
+        ] {
+            let key = "x".repeat(size);
+            let v = GenericVariant::parse_json(&format!(r#"{{"{key}":0}}"#)).unwrap();
+            cache.validate_compact_metadata(v.metadata()).unwrap();
+            assert!(cache.validated_bytes <= MAX_COMPACT_METADATA_BYTES);
+            assert_eq!(
+                cache.validated_bytes,
+                cache.validated.iter().map(|b| b.len()).sum::<usize>()
+            );
+            if v.metadata().len() > MAX_COMPACT_METADATA_BYTES {
+                assert!(!cache.validated.iter().any(|b| b.as_ref() == v.metadata()));
+            }
+        }
     }
 
     #[test]
@@ -4775,6 +5559,37 @@ mod tests {
         age.set(0, ShreddedValue::Binary(vec![0xff])).unwrap();
 
         assert!(rebuild_shredded(&row, &schema).is_err());
+    }
+
+    #[test]
+    fn rebuild_shredded_rejects_misordered_residual_keys() {
+        let schema = simple_object_shredding_schema();
+        let original = GenericVariant::parse_json(r#"{"age":27,"left":1,"right":2}"#).unwrap();
+        let mut row = cast_shredded(&original, &schema).unwrap();
+        let idx = schema.variant_idx.unwrap();
+        let Some(ShreddedValue::Binary(value)) = row.field(idx) else {
+            panic!("expected residual object");
+        };
+        let mut malformed = value.clone();
+        let layout = object_layout(&malformed, 0).unwrap();
+        assert_eq!(layout.size, 2);
+        assert_eq!(layout.id_size, 1);
+        malformed.swap(layout.id_start, layout.id_start + 1);
+        row.set(idx, ShreddedValue::Binary(malformed)).unwrap();
+        assert!(rebuild_shredded(&row, &schema).is_err());
+    }
+
+    #[test]
+    fn residual_validation_checks_final_nesting_depth() {
+        let nested = GenericVariant::parse_json("[null]").unwrap();
+        let mut metadata = VariantMetadataValidation::new(nested.metadata(), false);
+        assert!(VariantRef::new_with_cached_metadata_at_depth(
+            nested.value(),
+            0,
+            &mut metadata,
+            MAX_NESTING_DEPTH,
+        )
+        .is_err());
     }
 
     #[test]
@@ -4960,6 +5775,140 @@ mod tests {
     fn parse_json_rejects_duplicate_object_keys() {
         let err = GenericVariant::parse_json(r#"{"a":1,"a":2}"#).unwrap_err();
         assert!(err.to_string().contains("VARIANT_DUPLICATE_KEY"));
+    }
+
+    #[test]
+    fn indexed_metadata_validation_matches_encoded_for_corrupt_values() {
+        let original = GenericVariant::parse_json(
+            r#"{"a":[{"nested":1},null,"text"],"cold":{"x":true},"热":3,"😀":4}"#,
+        )
+        .unwrap();
+        let metadata = RebuildMetadata::parse(original.metadata()).unwrap();
+        let check = |value: &[u8]| {
+            let mut encoded = VariantMetadataValidation::new(original.metadata(), false);
+            let mut indexed = VariantMetadataValidation::from_rebuild_metadata(&metadata);
+            let raw = VariantRef::new_with_cached_metadata(value, 0, &mut encoded)
+                .map(|v| v.value.len())
+                .map_err(|e| e.to_string());
+            let cached = VariantRef::new_with_cached_metadata(value, 0, &mut indexed)
+                .map(|v| v.value.len())
+                .map_err(|e| e.to_string());
+            assert_eq!(raw, cached);
+        };
+        check(original.value());
+        // Exercise truncated headers, invalid IDs, child offsets and value tags
+        // through both validators, including nested objects inside arrays.
+        for length in 0..original.value().len() {
+            check(&original.value()[..length]);
+        }
+        for index in 0..original.value().len() {
+            for replacement in [0, 0x7f, 0xff] {
+                let mut value = original.value().to_vec();
+                value[index] = replacement;
+                check(&value);
+            }
+        }
+        let mut trailing = original.value().to_vec();
+        trailing.push(0);
+        check(&trailing);
+        assert!(validate_value_with_keys(
+            original.value(),
+            MetadataKeys::Indexed(&metadata.bytes, &metadata.key_offsets),
+            0,
+            MAX_NESTING_DEPTH + 1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn indexed_metadata_keys_follow_dictionary_identity_and_validate_utf8() {
+        let first = GenericVariant::parse_json(r#"{"a":1,"z":2}"#).unwrap();
+        let second = GenericVariant::parse_json(r#"{"b":1,"y":2}"#).unwrap();
+        assert_eq!(first.metadata().len(), second.metadata().len());
+        let mut cache = RebuildMetadataCache::default();
+        let a = cache.get_or_parse(first.metadata()).unwrap();
+        let b = cache.get_or_parse(second.metadata()).unwrap();
+        assert_eq!(
+            MetadataKeys::Indexed(&a.bytes, &a.key_offsets)
+                .get(0)
+                .unwrap(),
+            "a"
+        );
+        assert_eq!(
+            MetadataKeys::Indexed(&b.bytes, &b.key_offsets)
+                .get(0)
+                .unwrap(),
+            "b"
+        );
+        assert!(MetadataKeys::Indexed(&a.bytes, &a.key_offsets)
+            .get(a.key_ids.len())
+            .is_err());
+        assert!(Arc::ptr_eq(
+            &a,
+            &cache.get_or_parse(first.metadata()).unwrap()
+        ));
+        let mut malformed = first.metadata().to_vec();
+        *malformed.last_mut().unwrap() = 0xff;
+        assert!(cache.get_or_parse(&malformed).is_err());
+        assert!(cache.bytes <= MAX_REBUILD_METADATA_BYTES);
+        assert!(
+            a.estimated_bytes >= a.bytes.len() + a.key_offsets.len() * std::mem::size_of::<u32>()
+        );
+    }
+
+    #[test]
+    fn rebuild_metadata_cache_keeps_rotating_wide_dictionaries() {
+        const DICTIONARY_COUNT: usize = 8;
+        const KEY_COUNT: usize = 9_501;
+        let mut cache = RebuildMetadataCache::default();
+        let mut dictionaries = Vec::with_capacity(DICTIONARY_COUNT);
+        let mut cached = Vec::with_capacity(DICTIONARY_COUNT);
+
+        for dictionary in 0..DICTIONARY_COUNT {
+            let keys = (0..KEY_COUNT)
+                .map(|id| format!("wide_dict_{dictionary:02}_key_{id:05}"))
+                .collect::<Vec<_>>();
+            let string_size = keys.iter().map(String::len).sum::<usize>();
+            let offset_size = 3;
+            let offset_start = 1 + offset_size;
+            let string_start = offset_start + (KEY_COUNT + 1) * offset_size;
+            let mut metadata = vec![0; string_start + string_size];
+            metadata[0] = VERSION | (((offset_size - 1) as u8) << 6);
+            write_le_at(&mut metadata, 1, KEY_COUNT, offset_size);
+            let mut offset = 0;
+            for (id, key) in keys.iter().enumerate() {
+                write_le_at(
+                    &mut metadata,
+                    offset_start + id * offset_size,
+                    offset,
+                    offset_size,
+                );
+                metadata[string_start + offset..string_start + offset + key.len()]
+                    .copy_from_slice(key.as_bytes());
+                offset += key.len();
+            }
+            write_le_at(
+                &mut metadata,
+                offset_start + KEY_COUNT * offset_size,
+                offset,
+                offset_size,
+            );
+            cached.push(cache.get_or_parse(&metadata).unwrap());
+            dictionaries.push(metadata);
+        }
+
+        assert_eq!(cache.entries.len(), DICTIONARY_COUNT);
+        assert!(cache.bytes <= MAX_REBUILD_METADATA_BYTES);
+        for (dictionary, (metadata, original)) in dictionaries.iter().zip(&cached).enumerate() {
+            let entry = cache.get_or_parse(metadata).unwrap();
+            assert!(Arc::ptr_eq(&entry, original));
+            assert_eq!(
+                MetadataKeys::Indexed(&entry.bytes, &entry.key_offsets)
+                    .get(1_500)
+                    .unwrap(),
+                format!("wide_dict_{dictionary:02}_key_01500")
+            );
+        }
     }
 
     #[test]

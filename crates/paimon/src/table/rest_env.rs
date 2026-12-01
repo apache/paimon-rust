@@ -34,8 +34,15 @@ use crate::Result;
 use std::sync::Arc;
 
 impl Table {
+    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<crate::catalog::TagCache>>) -> Self {
+        if let Some(env) = &mut self.rest_env {
+            env.tag_cache = cache;
+        }
+        self
+    }
+
     /// Reuse the matching REST response and merged catalog options without config/get-table requests.
-    /// Preserves REST snapshots, credential refresh and local caching.
+    /// Preserves snapshot ownership, credential refresh and local caching.
     pub async fn from_rest_response(
         identifier: Identifier,
         response: crate::api::GetTableResponse,
@@ -70,6 +77,7 @@ impl Table {
             create_local_cache_with_namespace_async(&rest_options, api.options()).await?;
         let file_io_cache = FileIOCacheContext::from_props(api.options().to_map())?;
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
+        let tag_cache = crate::catalog::TagCache::from_options(api.options())?;
         RESTEnv::build_table_with_token(
             &identifier,
             response,
@@ -82,6 +90,7 @@ impl Table {
             fuse_resolver,
         )
         .await
+        .map(|table| table.with_tag_cache(tag_cache))
     }
 }
 
@@ -97,6 +106,7 @@ pub struct RESTEnv {
     local_cache: Option<Arc<LocalCache>>,
     file_io_cache: FileIOCacheContext,
     fuse_resolver: Arc<FusePathResolver>,
+    tag_cache: Option<Arc<crate::catalog::TagCache>>,
 }
 
 impl std::fmt::Debug for RESTEnv {
@@ -129,12 +139,35 @@ impl RESTEnv {
             local_cache,
             file_io_cache,
             fuse_resolver,
+            tag_cache: None,
         }
     }
 
     #[cfg(test)]
     fn has_local_cache(&self) -> bool {
         self.local_cache.is_some()
+    }
+
+    /// Bypass scan-oriented tag caching for authoritative metadata collection.
+    pub(crate) fn without_tag_cache(mut self) -> Self {
+        self.tag_cache = None;
+        self
+    }
+
+    /// Roll back through this table handle, invalidating shared scan metadata
+    /// before and after the attempt, including errors and cancellation.
+    pub async fn rollback_to(
+        &self,
+        instant: &crate::table::Instant,
+        from_snapshot: Option<i64>,
+    ) -> Result<()> {
+        let _invalidate = self.tag_cache.as_ref().map(|cache| {
+            cache.invalidate_all();
+            crate::catalog::InvalidateOnDrop(cache)
+        });
+        self.api
+            .rollback_to(&self.identifier, instant, from_snapshot, Some(&self.uuid))
+            .await
     }
 
     /// Get the REST API client.
@@ -297,9 +330,10 @@ impl RESTEnv {
             self.fuse_resolver.clone(),
         )
         .await
+        .map(|table| table.with_tag_cache(self.tag_cache.clone()))
     }
 
-    /// Load a REST table and attach a fresh RESTEnv to it.
+    /// Load table metadata and attach a RESTEnv for catalog-managed tables.
     pub(crate) async fn load_table(
         identifier: &Identifier,
         api: Arc<RESTApi>,
@@ -441,8 +475,25 @@ impl RESTEnv {
         )
         .await?;
 
+        let parsed_identifier = identifier.parsed_object_name()?;
+        let branch = parsed_identifier.branch_or_default().to_string();
+        let branch_reference = parsed_identifier.branch().is_some();
+        let table = Table::new(file_io, identifier, table_path, table_schema, None);
+
+        let mut table = table.copy_with_resolved_schema(table.schema().clone(), &branch)?;
+        table.branch_reference = branch_reference;
+        // Cache the catalog definition before any caller applies dynamic
+        // overrides. Historical DV checks must see the stored schema options.
+        table
+            .schema_manager()
+            .cache_resolved_schema(table.schema().clone());
+        if is_external {
+            table.external_rest_uuid = Some(uuid);
+            return Ok(table);
+        }
+
         let mut rest_env = RESTEnv::new(
-            identifier.clone(),
+            table.identifier().clone(),
             uuid,
             api,
             options,
@@ -451,25 +502,7 @@ impl RESTEnv {
             file_io_cache,
         );
         rest_env.fuse_resolver = fuse_resolver;
-        let parsed_identifier = identifier.parsed_object_name()?;
-        let branch = parsed_identifier.branch_or_default().to_string();
-        let branch_reference = parsed_identifier.branch().is_some();
-        let table = Table::new(
-            file_io,
-            identifier,
-            table_path,
-            table_schema,
-            Some(rest_env),
-        );
-
-        // Minted after the schema-replacing copy, which drops any session.
-        let mut table = table.copy_with_resolved_schema(table.schema().clone(), &branch)?;
-        table.branch_reference = branch_reference;
-        // Cache the catalog definition before any caller applies dynamic
-        // overrides. Historical DV checks must see the stored schema options.
-        table
-            .schema_manager()
-            .cache_resolved_schema(table.schema().clone());
+        table.rest_env = Some(rest_env);
         Ok(table.with_query_auth_session())
     }
 
@@ -630,13 +663,40 @@ impl RESTEnv {
         tag_name: &str,
     ) -> Result<Option<crate::api::GetTagResponse>> {
         let identifier = self.identifier.with_branch(branch)?;
-        match self.api.get_tag(&identifier, tag_name).await {
+        let result = self.get_tag_response(&identifier, tag_name).await;
+        match result {
             Ok(response) => Ok(Some(response)),
             Err(Error::RestApi {
                 source: RestError::NoSuchResource { resource_type, .. },
             }) if resource_type.as_deref() == Some("TAG") => Ok(None),
             Err(error) => Err(map_rest_error_for_table(error, &identifier)),
         }
+    }
+
+    /// Cache only metadata bound to this handle's catalog identity. A manager
+    /// addressing another branch without loading its identity uses fresh reads.
+    pub(crate) async fn get_tag_response(
+        &self,
+        identifier: &Identifier,
+        tag_name: &str,
+    ) -> Result<crate::api::GetTagResponse> {
+        let Some(cache) = self
+            .tag_cache
+            .as_ref()
+            .filter(|_| identifier == &self.identifier)
+        else {
+            return self.api.get_tag(identifier, tag_name).await;
+        };
+        cache
+            .get(identifier, &self.uuid, tag_name, || async {
+                // GetTag is addressed by name, not UUID. Check around a cache fill
+                // so a retired handle cannot cache a replacement table's snapshot.
+                self.current_table_identity_checked().await?;
+                let response = self.api.get_tag(identifier, tag_name).await?;
+                self.current_table_identity_checked().await?;
+                Ok(response)
+            })
+            .await
     }
 
     /// List the tag names of this table's branch from the catalog, sorted.

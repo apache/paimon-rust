@@ -20,7 +20,7 @@ use super::data_file_reader::{DataFileReadTiming, DataFileReader};
 use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
 use super::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
-use super::read_builder::split_scan_predicates;
+use super::read_builder::{projected_read_field_ids_from_fields, split_scan_predicates};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::MosaicPrefetchOptions;
@@ -44,6 +44,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
+
+#[path = "scored_split_read.rs"]
+mod scored_split;
 
 #[path = "audit_log_table/read.rs"]
 mod audit;
@@ -197,6 +200,8 @@ impl<'a> TableRead<'a> {
     /// Ordered parallel reads disable background Parquet row-group prefetch so
     /// a later group cannot retain scheduling permits needed by an earlier one.
     /// Foreground reads still share memory admission from [`Self::with_resources`].
+    /// With shared resources, ordered splits are read one at a time so a
+    /// speculative split cannot exhaust the current split's memory.
     pub fn with_ordered(mut self, ordered: bool) -> Self {
         self.ordered = ordered;
         self
@@ -557,7 +562,8 @@ impl<'a> PaimonTableRead<'a> {
         ordered: bool,
         include_row_kind: bool,
     ) -> crate::Result<ArrowRecordBatchStream> {
-        let options = self.table.schema().core_options();
+        let schema = self.table.schema();
+        let options = schema.core_options();
         // Validate the complete grant set before splitting the work. Per-worker
         // validation alone could accept incompatible restricted policies.
         let grant = self.ensure_authorized_by_splits(&options, splits)?;
@@ -576,8 +582,7 @@ impl<'a> PaimonTableRead<'a> {
         }
         let mut blob_fields = options.blob_fields();
         blob_fields.extend(
-            self.table
-                .schema()
+            schema
                 .fields()
                 .iter()
                 .filter(|field| {
@@ -586,34 +591,79 @@ impl<'a> PaimonTableRead<'a> {
                 .map(|field| field.name().to_string()),
         );
         let views = options.blob_view_fields();
-        blob_fields.retain(|name| !views.contains(name));
         let operands = super::query_auth::leaf_names(&self.data_predicates);
-        let uses = |fields: &std::collections::HashSet<String>| {
-            (grant.is_some() && !fields.is_empty())
-                || self
-                    .read_type
-                    .iter()
-                    .any(|field| fields.contains(field.name()))
-                || !fields.is_disjoint(&operands)
-        };
         // Captured masks and row policies may introduce hidden BLOB operands.
+        if grant.is_none() && (!blob_fields.is_empty() || !views.is_empty()) {
+            // Resolve projection aliases by field ID before comparing names.
+            let projected_ids = projected_read_field_ids_from_fields(&self.read_type);
+            let projected_names: std::collections::HashSet<_> = schema
+                .fields()
+                .iter()
+                .filter(|field| projected_ids.contains(&field.id()))
+                .map(DataField::name)
+                .collect();
+            blob_fields
+                .retain(|name| projected_names.contains(name.as_str()) || operands.contains(name));
+        }
+        if self.table.rest_env().is_none() || !options.blob_view_resolve_enabled() {
+            blob_fields.retain(|name| !views.contains(name));
+        }
         // View descriptors still require REST resolution in descriptor mode.
-        let resolves_blob = (!options.blob_as_descriptor() && uses(&blob_fields))
-            || (self.table.rest_env().is_some()
-                && options.blob_view_resolve_enabled()
-                && uses(&views));
+        let resolves_blob = if options.blob_as_descriptor() {
+            !blob_fields.is_disjoint(&views)
+        } else {
+            !blob_fields.is_empty()
+        };
+        let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
         let parallelism = execution_parallelism(
             parallelism,
             self.limit,
             self.data_predicates.is_empty() && self.partition_predicate.is_none(),
             resolves_blob,
         );
-        let workers = parallelism.min(splits.len()).max(1);
-        // A later ordered group may retain its ready batch while the current
-        // group is still reading. Background prefetch must not keep a shared
-        // scheduling permit in that retained decoder and block the current
-        // group forever. Foreground reads retain shared memory admission.
-        let budget = if ordered && workers > 1 {
+        // A speculative split can hold shared memory while its output waits
+        // for the current split, which may need that memory to proceed.
+        let parallelism = if ordered && budget.has_resources() {
+            1
+        } else {
+            parallelism
+        };
+        let blob_output_budget = resolves_blob_payload
+            .then(|| {
+                options.blob_output_max_buffered_bytes().map(|max_bytes| {
+                    super::read_execution::BlobOutputBudget::new(
+                        max_bytes,
+                        blob_fields,
+                        schema,
+                        self.table.schema_manager().clone(),
+                        options.blob_output_budget_serializes_unknown(),
+                    )
+                })
+            })
+            .transpose()?;
+        let blob_output_budget = blob_output_budget.filter(|budget| {
+            self.limit.is_none()
+                && super::read_execution::blob_budget_applies_to_splits(&splits, budget)
+        });
+        let output_budget_active = blob_output_budget.is_some();
+        let file_groups =
+            if options.data_evolution_enabled() && !self.update_read && !budget.has_resources() {
+                super::read_execution::independent_file_groups(
+                    &splits,
+                    parallelism,
+                    blob_output_budget.as_ref(),
+                )
+            } else {
+                None
+            };
+        let work_count = file_groups
+            .as_ref()
+            .map(super::read_execution::IndependentFilePlan::worker_count)
+            .unwrap_or(splits.len());
+        let workers = parallelism.min(work_count).max(1);
+        // Prefetch slots must not be held across output-budget waits or
+        // while ordered groups wait for an earlier group to finish.
+        let budget = if workers > 1 && (ordered || output_budget_active || file_groups.is_some()) {
             Arc::new(budget.without_prefetch())
         } else {
             budget
@@ -622,13 +672,23 @@ impl<'a> PaimonTableRead<'a> {
             .blob_parallelism
             .min((MAX_TOTAL_BLOB_READS / workers).max(1));
         let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
-        Ok(super::read_execution::execute(
-            splits.into_owned(),
-            parallelism,
-            ordered,
-            self.limit,
-            factory,
-        ))
+        Ok(match file_groups {
+            Some(groups) => super::read_execution::execute_file_groups(
+                groups,
+                ordered,
+                self.limit,
+                factory,
+                blob_output_budget,
+            ),
+            None => super::read_execution::execute(
+                splits.into_owned(),
+                parallelism,
+                ordered,
+                self.limit,
+                factory,
+                blob_output_budget,
+            ),
+        })
     }
 
     fn execution_factory(
@@ -2969,7 +3029,7 @@ fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -3025,7 +3085,11 @@ mod tests {
         );
     }
 
-    pub(super) fn file(name: &str, level: i32, delete_row_count: Option<i64>) -> DataFileMeta {
+    pub(in crate::table) fn file(
+        name: &str,
+        level: i32,
+        delete_row_count: Option<i64>,
+    ) -> DataFileMeta {
         DataFileMeta {
             file_name: name.to_string(),
             file_size: 128,
@@ -3051,7 +3115,7 @@ mod tests {
         }
     }
 
-    pub(super) fn split(files: Vec<DataFileMeta>, raw_convertible: bool) -> DataSplit {
+    pub(in crate::table) fn split(files: Vec<DataFileMeta>, raw_convertible: bool) -> DataSplit {
         DataSplitBuilder::new()
             .with_snapshot(1)
             .with_partition(BinaryRow::new(0))
