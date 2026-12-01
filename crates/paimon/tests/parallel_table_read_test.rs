@@ -1338,20 +1338,34 @@ async fn check_parallel_files_without_blobs(historical: bool) {
     }
 }
 
-#[tokio::test]
-async fn blob_budget_keeps_packed_video_descriptor_splits_parallel() {
-    use paimon::spec::VideoFrameDescriptor;
-
-    let (io, table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+async fn enable_packed_video(table: &Table, write_cols_optimization: bool) -> Table {
     let schema = table
         .schema()
         .apply_changes(vec![
             SchemaChange::set_option("data-evolution.row-sidecar.enabled".into(), "true".into()),
             SchemaChange::set_option("video-frame-field".into(), "payload".into()),
+            SchemaChange::set_option(
+                "data-evolution.write-cols-optimization.enabled".into(),
+                write_cols_optimization.to_string(),
+            ),
         ])
         .unwrap();
-    persist_table_schema(&io, table.location(), &schema).await;
-    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    table.copy_with_resolved_schema(schema, "main").unwrap()
+}
+
+#[tokio::test]
+async fn blob_budget_keeps_packed_video_descriptor_splits_parallel() {
+    for write_cols_optimization in [false, true] {
+        check_packed_video_descriptor_splits_parallel(write_cols_optimization).await;
+    }
+}
+
+async fn check_packed_video_descriptor_splits_parallel(write_cols_optimization: bool) {
+    use paimon::spec::VideoFrameDescriptor;
+
+    let (io, table) = partitioned_blob_table("de", 2048, Some("2mb")).await;
+    let table = enable_packed_video(&table, write_cols_optimization).await;
     io.new_output("memory:/source-video")
         .unwrap()
         .write(Bytes::from_static(b"packed-video"))
@@ -1581,6 +1595,15 @@ async fn historical_de_blob_column_name_respects_output_budget() {
     check_de_blob_projection_budget(true).await;
 }
 
+#[tokio::test]
+async fn historical_de_blob_respects_output_budget_after_enabling_packed_video() {
+    let payload = vec![42; 1536 * 1024];
+    let (_, table) = write_partitioned_blobs("de", 2, &[&payload], 2048, Some("2mb")).await;
+    assert_de_blob_projection_budget(&table, &payload, "payload", "payload", false).await;
+    let table = enable_packed_video(&table, true).await;
+    assert_de_blob_projection_budget(&table, &payload, "payload", "payload", true).await;
+}
+
 async fn check_de_blob_projection_budget(historical_name: bool) {
     let payload = vec![42; 1536 * 1024];
     let (io, table) = write_partitioned_blobs("de", 2, &[&payload], 2048, Some("2mb")).await;
@@ -1611,6 +1634,17 @@ async fn check_de_blob_projection_budget(historical_name: bool) {
     } else {
         (table, "payload", "aliased_payload")
     };
+    assert_de_blob_projection_budget(&table, &payload, source_name, output_name, historical_name)
+        .await;
+}
+
+async fn assert_de_blob_projection_budget(
+    table: &Table,
+    payload: &[u8],
+    source_name: &str,
+    output_name: &str,
+    historical_schema: bool,
+) {
     let fields = table.schema().fields();
     let id = fields.iter().find(|field| field.name() == "id").unwrap();
     let blob = fields
@@ -1638,7 +1672,7 @@ async fn check_de_blob_projection_budget(historical_name: bool) {
                 .unwrap();
             assert!((1024 * 1024..2 * 1024 * 1024).contains(&file.file_size));
             assert_eq!(file.write_cols.as_ref().unwrap(), &["payload"]);
-            assert_eq!(file.schema_id != table.schema().id(), historical_name);
+            assert_eq!(file.schema_id != table.schema().id(), historical_schema);
             &files
                 .iter()
                 .find(|file| file.file_name.ends_with(".parquet"))
@@ -1649,7 +1683,9 @@ async fn check_de_blob_projection_budget(historical_name: bool) {
     for ordered in [false, true] {
         let gate = Arc::new(DelayedFirstFile::new(parquet_names[0], parquet_names[1]));
         let read_table = Table::new(
-            io.clone()
+            table
+                .file_io()
+                .clone()
                 .with_file_block_cache(gate.clone(), 64 * 1024, "data")
                 .unwrap(),
             table.identifier().clone(),
@@ -1716,7 +1752,7 @@ async fn check_de_blob_projection_budget(historical_name: bool) {
                 .unwrap()
                 .iter()
         });
-        assert!(values.eq([Some(payload.as_slice()); 2]));
+        assert!(values.eq([Some(payload); 2]));
     }
 }
 

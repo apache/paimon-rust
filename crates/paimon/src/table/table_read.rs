@@ -614,10 +614,6 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             !blob_fields.is_empty()
         };
-        // Packed video readers yield frame descriptors without materializing
-        // the video payload. Other projected BLOBs still use the byte budget.
-        let video_frames = options.video_frame_fields();
-        blob_fields.retain(|name| !video_frames.contains(name));
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
         let parallelism = execution_parallelism(
             parallelism,

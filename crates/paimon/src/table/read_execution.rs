@@ -78,11 +78,16 @@ impl BlobOutputBudget {
     }
 
     fn implicit_blob_columns_for(&self, schema: &TableSchema) -> bool {
-        self.serialize_unknown
-            && schema
-                .data_file_fields(None)
-                .iter()
-                .any(|field| self.field_ids.contains(&field.id()))
+        if !self.serialize_unknown {
+            return false;
+        }
+        // Without write_cols, packed frames belong to the dedicated video
+        // files in this file's schema. Managed .blob files account for their
+        // own bytes independently of the current table's layout options.
+        let video_fields = schema.core_options().video_frame_fields();
+        schema.data_file_fields(None).iter().any(|field| {
+            self.field_ids.contains(&field.id()) && !video_fields.contains(field.name())
+        })
     }
 
     fn register_file_schema(&mut self, schema: Arc<TableSchema>) {
@@ -125,6 +130,7 @@ impl BlobOutputBudget {
             .filter(|file| {
                 file.schema_id != self.table_schema_id
                     && !self.historical_schemas.contains_key(&file.schema_id)
+                    && !is_video_file(file)
                     && if file.file_name.ends_with(".blob") {
                         file.write_cols.is_some()
                     } else {
@@ -513,19 +519,27 @@ fn execute_budgeted<T: Send + 'static>(
     )
 }
 
+fn is_video_file(file: &DataFileMeta) -> bool {
+    file.file_name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("video"))
+}
+
 /// Estimate decoded bytes from managed BLOB files; unknown sizes need opt-in.
 fn blob_split_cost(split: &DataSplit, budget: &BlobOutputBudget) -> Option<u32> {
     let permits = budget_permits(budget.max_bytes);
     let mut file_bytes = 0_u64;
     let mut has_unknown = false;
     for file in split.data_files() {
+        // Packed video files return frame descriptors; old .blob files for
+        // the same projected column still return their materialized bytes.
         if file.file_name.ends_with(".blob") {
             if file.write_cols.is_none() || budget.writes_blob_columns(file) {
                 let size = u64::try_from(file.file_size).unwrap_or(0);
                 has_unknown |= size == 0;
                 file_bytes = file_bytes.saturating_add(size);
             }
-        } else if budget.serialize_unknown {
+        } else if budget.serialize_unknown && !is_video_file(file) {
             has_unknown |= budget.writes_blob_columns(file);
         }
     }
@@ -1269,6 +1283,20 @@ mod tests {
         assert_eq!(blob_split_cost(&descriptor, &budget), None);
         budget.serialize_unknown = true;
         assert_eq!(blob_split_cost(&with_view, &budget), Some(64));
+        let video = split_file("frames.video", 1024, Some(vec!["image"]));
+        assert_eq!(
+            blob_split_cost(&budget_split(vec![video.clone()]), &budget),
+            None
+        );
+        let mixed_layout = budget_split(vec![
+            video,
+            split_file(
+                "image.blob",
+                17 * OUTPUT_BYTE_UNIT as i64,
+                Some(vec!["image"]),
+            ),
+        ]);
+        assert_eq!(blob_split_cost(&mixed_layout, &budget), Some(17));
         let absent_view = budget_split(vec![split_file(
             "no-view.parquet",
             1024,
