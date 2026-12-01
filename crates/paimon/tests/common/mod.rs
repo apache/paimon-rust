@@ -17,4 +17,5 @@
 
 #![allow(dead_code)]
 
+pub mod delayed_file;
 pub mod incremental_helpers;
