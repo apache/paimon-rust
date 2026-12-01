@@ -67,7 +67,12 @@ async fn catalog_and_native_tag_readers_share_cache_and_invalidation() {
 #[tokio::test]
 async fn cached_tag_errors_are_retryable_and_expire_without_sliding() {
     let ctx = setup_catalog(vec!["default"]).await;
-    ctx.server.add_table("default", "managed_table");
+    ctx.server.add_table_with_schema(
+        "default",
+        "managed_table",
+        test_schema(),
+        "file:///tmp/cached-tags",
+    );
     let id = Identifier::new("default", "managed_table");
     let mut options = cache_options();
     options.set("cache.expire-after-write", "20 ms");
@@ -84,7 +89,12 @@ async fn cached_tag_errors_are_retryable_and_expire_without_sliding() {
 #[tokio::test]
 async fn cached_tag_capacity_and_catalog_isolation() {
     let ctx = setup_catalog(vec!["default"]).await;
-    ctx.server.add_table("default", "managed_table");
+    ctx.server.add_table_with_schema(
+        "default",
+        "managed_table",
+        test_schema(),
+        "file:///tmp/cached-tags",
+    );
     for name in ["a", "b"] {
         ctx.server.add_tag("default", "managed_table", name);
     }
@@ -205,4 +215,152 @@ async fn referenced_files_use_fresh_tags_after_external_retagging() {
             .id(),
         2
     );
+}
+
+#[tokio::test]
+async fn recreated_table_does_not_share_tags_with_old_handle() {
+    let g = written(
+        "recreated_tags",
+        people,
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    let raw = Arc::new(g.ctx.catalog);
+    raw.create_tag(&g.identifier, "release", Some(2), false)
+        .await
+        .unwrap();
+    let catalog = CachingCatalog::wrap(raw.clone(), &cache_options()).unwrap();
+    let old = catalog.get_table(&g.identifier).await.unwrap();
+    assert_eq!(
+        old.tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    // Simulate the external replacement's new entity identity and tag contents.
+    raw.delete_tag(&g.identifier, "release", false)
+        .await
+        .unwrap();
+    g.ctx
+        .server
+        .set_table_uuid("default", "recreated_tags", "replacement-uuid");
+    raw.create_tag(&g.identifier, "release", Some(1), false)
+        .await
+        .unwrap();
+    let new = catalog.get_table(&g.identifier).await.unwrap();
+    assert_ne!(old.rest_table_uuid(), new.rest_table_uuid());
+    assert_eq!(
+        new.tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        1
+    );
+    assert_eq!(
+        old.tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    assert_eq!(
+        catalog
+            .get_tag(&g.identifier, "release")
+            .await
+            .unwrap()
+            .snapshot
+            .id(),
+        1
+    );
+    let paimon::catalog::LoadedTable::Paimon(loaded) =
+        catalog.load_table(&g.identifier).await.unwrap()
+    else {
+        panic!("paimon table expected")
+    };
+    assert_eq!(
+        loaded
+            .tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        1
+    );
+    // A stale handle must not refill its old UUID entry from the replacement.
+    catalog.invalidate_table(&g.identifier);
+    assert!(old.tag_manager().get("release").await.is_err());
+    assert_eq!(
+        new.tag_manager()
+            .get("release")
+            .await
+            .unwrap()
+            .unwrap()
+            .id(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn copied_branches_share_tag_cache() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    for name in ["branch_cache", "branch_cache$branch_dev"] {
+        ctx.server.add_table_with_schema(
+            "default",
+            name,
+            test_schema(),
+            "file:///tmp/branch-tag-cache",
+        );
+        ctx.server.add_tag("default", name, "release");
+    }
+    let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
+    let table = catalog
+        .get_table(&Identifier::new("default", "branch_cache"))
+        .await
+        .unwrap();
+    table.tag_manager().get("release").await.unwrap();
+    for _ in 0..3 {
+        let branch = table.copy_with_branch("dev").await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                branch
+                    .tag_manager()
+                    .get("release")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id(),
+                1
+            );
+        }
+    }
+    assert_eq!(ctx.server.get_tag_calls().len(), 2); // one per main/branch UUID
+}
+
+#[tokio::test]
+async fn replacement_during_tag_load_is_not_cached() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    ctx.server
+        .add_table_with_schema("default", "tag_race", test_schema(), "file:///tmp/tag-race");
+    ctx.server.add_tag("default", "tag_race", "release");
+    let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
+    let id = Identifier::new("default", "tag_race");
+    let old = catalog.get_table(&id).await.unwrap();
+    ctx.server
+        .set_table_uuid_after_calls("default", "tag_race", "new-uuid", 1);
+    assert!(old.tag_manager().get("release").await.is_err());
+    assert!(old.tag_manager().get("release").await.is_err());
+    assert_eq!(ctx.server.get_tag_calls().len(), 1);
+    let new = catalog.get_table(&id).await.unwrap();
+    for _ in 0..3 {
+        new.tag_manager().get("release").await.unwrap();
+    }
+    assert_eq!(ctx.server.get_tag_calls().len(), 2);
 }

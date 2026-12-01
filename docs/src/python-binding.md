@@ -913,9 +913,13 @@ access or 30 minutes after a successful load, whichever occurs first. Hits reset
 only the access deadline. `cache.expiration-interval` is the legacy fallback for
 `cache.expire-after-access`; the explicit option takes precedence. Expiration
 values must be positive when caching is enabled. Zero capacity disables caching.
-Keys include database, table, branch and tag, and entries are not shared across
+Keys include database, table, branch, table UUID and tag, and entries are not shared across
 catalog instances/credentials. Concurrent misses for the same key share a load;
-errors are not cached.
+errors are not cached. Branch table copies inherit the cache with their own UUID.
+Direct catalog GetTag calls resolve the current table first. Native cache misses
+check table identity before and after GetTag; a replaced table requires reloading
+the handle. Cache hits add no identity lookup. Existing handles may keep their
+own cached snapshots until expiration, but cannot share them with a new UUID.
 
 Mutations through `CachingCatalog` invalidate its tag cache, including results
 being loaded concurrently. Rust callers can use `catalog.invalidate_table(&id)`

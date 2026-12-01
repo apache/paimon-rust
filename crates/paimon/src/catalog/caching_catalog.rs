@@ -72,7 +72,7 @@ impl Drop for InvalidateOnDrop<'_> {
 pub(crate) struct TagCache {
     expire_after_write: Duration,
     expire_after_access: Duration,
-    entries: Mutex<LruCache<(Identifier, String), TagEntry>>,
+    entries: Mutex<LruCache<(Identifier, String, String), TagEntry>>,
 }
 
 impl TagCache {
@@ -128,6 +128,7 @@ impl TagCache {
     pub(crate) async fn get<F, Fut>(
         &self,
         identifier: &Identifier,
+        table_uuid: &str,
         tag_name: &str,
         load: F,
     ) -> Result<GetTagResponse>
@@ -135,7 +136,11 @@ impl TagCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<GetTagResponse>>,
     {
-        let key = (identifier.clone(), tag_name.to_owned());
+        let key = (
+            identifier.clone(),
+            table_uuid.to_owned(),
+            tag_name.to_owned(),
+        );
         let entry = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(entry) = entries.get(&key) {
@@ -315,11 +320,13 @@ impl Catalog for CachingCatalog {
     }
 
     async fn get_tag(&self, identifier: &Identifier, tag_name: &str) -> Result<GetTagResponse> {
-        self.tags
-            .get(identifier, tag_name, || {
-                self.wrapped.get_tag(identifier, tag_name)
-            })
-            .await
+        // Resolve the current entity instead of reusing an identity by name.
+        // Native scans already have a bound RESTEnv and avoid this lookup.
+        let table = self.get_table(identifier).await?;
+        match table.rest_env() {
+            Some(env) => env.get_tag_response(identifier, tag_name).await,
+            None => self.wrapped.get_tag(identifier, tag_name).await,
+        }
     }
 
     async fn delete_tag(
@@ -566,7 +573,7 @@ mod tests {
         let loads = AtomicUsize::new(0);
         let id = Identifier::new("db", "table");
         let reads = (0..16).map(|_| {
-            cache.get(&id, "tag", || async {
+            cache.get(&id, "uuid", "tag", || async {
                 loads.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 Ok(response(1))
@@ -588,7 +595,7 @@ mod tests {
                 (cache.clone(), id.clone(), started.clone(), finish.clone());
             tokio::spawn(async move {
                 cache
-                    .get(&id, "tag", || async {
+                    .get(&id, "uuid", "tag", || async {
                         started.notify_one();
                         finish.notified().await;
                         Ok(response(1))
@@ -601,7 +608,7 @@ mod tests {
         cache.invalidate_all();
         assert_eq!(
             cache
-                .get(&id, "tag", || async { Ok(response(2)) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap()
                 .snapshot
@@ -612,7 +619,7 @@ mod tests {
         assert_eq!(task.await.unwrap().snapshot.id(), 1);
         assert_eq!(
             cache
-                .get(&id, "tag", || async { panic!("cached") })
+                .get(&id, "uuid", "tag", || async { panic!("cached") })
                 .await
                 .unwrap()
                 .snapshot
@@ -630,7 +637,7 @@ mod tests {
             let (cache, id, started) = (cache.clone(), id.clone(), started.clone());
             tokio::spawn(async move {
                 cache
-                    .get(&id, "tag", || async {
+                    .get(&id, "uuid", "tag", || async {
                         started.notify_one();
                         std::future::pending::<Result<GetTagResponse>>().await
                     })
@@ -642,7 +649,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(
             cache
-                .get(&id, "tag", || async { Ok(response(2)) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap()
                 .snapshot
@@ -689,13 +696,13 @@ mod tests {
         {
             let id = Identifier::new(db, table);
             let value = cache
-                .get(&id, tag, || async { Ok(response(i as i64)) })
+                .get(&id, "uuid", tag, || async { Ok(response(i as i64)) })
                 .await
                 .unwrap();
             assert_eq!(value.snapshot.id(), i as i64);
             assert_eq!(
                 cache
-                    .get(&id, tag, || async { panic!("must reuse key") })
+                    .get(&id, "uuid", tag, || async { panic!("must reuse key") })
                     .await
                     .unwrap(),
                 value
@@ -730,7 +737,7 @@ mod tests {
     async fn access_refreshes_idle_deadline_but_not_write_deadline() {
         let cache = cache();
         let id = Identifier::new("db", "table");
-        let key = (id.clone(), "tag".to_owned());
+        let key = (id.clone(), "uuid".to_owned(), "tag".to_owned());
         let now = Instant::now();
         // Seed timestamps instead of sleeping: old but recently accessed, idle,
         // and frequently accessed past the maximum write age.
@@ -747,7 +754,7 @@ mod tests {
             );
             let before = Instant::now();
             let value = cache
-                .get(&id, "tag", || async { Ok(response(2)) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap();
             assert_eq!(value.snapshot.id(), expected);

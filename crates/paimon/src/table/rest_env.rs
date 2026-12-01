@@ -314,6 +314,7 @@ impl RESTEnv {
             self.fuse_resolver.clone(),
         )
         .await
+        .map(|table| table.with_tag_cache(self.tag_cache.clone()))
     }
 
     /// Load table metadata and attach a RESTEnv for catalog-managed tables.
@@ -646,11 +647,7 @@ impl RESTEnv {
         tag_name: &str,
     ) -> Result<Option<crate::api::GetTagResponse>> {
         let identifier = self.identifier.with_branch(branch)?;
-        let load = || self.api.get_tag(&identifier, tag_name);
-        let result = match &self.tag_cache {
-            Some(cache) => cache.get(&identifier, tag_name, load).await,
-            None => load().await,
-        };
+        let result = self.get_tag_response(&identifier, tag_name).await;
         match result {
             Ok(response) => Ok(Some(response)),
             Err(Error::RestApi {
@@ -658,6 +655,32 @@ impl RESTEnv {
             }) if resource_type.as_deref() == Some("TAG") => Ok(None),
             Err(error) => Err(map_rest_error_for_table(error, &identifier)),
         }
+    }
+
+    /// Cache only metadata bound to this handle's catalog identity. A manager
+    /// addressing another branch without loading its identity uses fresh reads.
+    pub(crate) async fn get_tag_response(
+        &self,
+        identifier: &Identifier,
+        tag_name: &str,
+    ) -> Result<crate::api::GetTagResponse> {
+        let Some(cache) = self
+            .tag_cache
+            .as_ref()
+            .filter(|_| identifier == &self.identifier)
+        else {
+            return self.api.get_tag(identifier, tag_name).await;
+        };
+        cache
+            .get(identifier, &self.uuid, tag_name, || async {
+                // GetTag is addressed by name, not UUID. Check around a cache fill
+                // so a retired handle cannot cache a replacement table's snapshot.
+                self.current_table_identity_checked().await?;
+                let response = self.api.get_tag(identifier, tag_name).await?;
+                self.current_table_identity_checked().await?;
+                Ok(response)
+            })
+            .await
     }
 
     /// List the tag names of this table's branch from the catalog, sorted.
