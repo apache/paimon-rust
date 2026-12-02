@@ -39,6 +39,7 @@
 //! - `SHOW PARTITIONS db.t [PARTITION (...)]`
 //! - `MSCK REPAIR TABLE db.t [{ADD|DROP|SYNC} PARTITIONS]`
 //! - `CREATE VIEW [IF NOT EXISTS] view [(col, ...)] AS query`
+//! - `CREATE MATERIALIZED VIEW [IF NOT EXISTS] view AS query`
 //! - `DROP VIEW [IF EXISTS] view`
 //! - `CREATE FUNCTION name(args) RETURNS type [LANGUAGE SQL] RETURN expression`
 //! - `DROP FUNCTION [IF EXISTS] name`
@@ -62,7 +63,7 @@ use datafusion::catalog::{
 };
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_datafusion_err, DFSchema, ScalarValue, TableReference};
-use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::datasource::{empty::EmptyTable, MemTable, TableProvider};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -92,7 +93,7 @@ use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
     CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
     DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType, MapType as PaimonMapType,
-    RowType as PaimonRowType, SchemaChange, SmallIntType, TimestampType, TinyIntType,
+    RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType, TinyIntType,
     VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
 };
 
@@ -534,7 +535,7 @@ impl SQLContext {
         }
 
         let rewritten;
-        let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
+        let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.materialized || view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
             || matches!(&statements[0], Statement::CreateFunction(_));
         let changed = !stored_definition && {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
@@ -763,6 +764,9 @@ impl SQLContext {
                     enable_ident_normalization,
                 )
                 .await
+            }
+            Statement::CreateView(view) if view.materialized => {
+                Box::pin(self.handle_create_materialized_view(view)).await
             }
             Statement::CreateView(create_view) => {
                 if create_view.temporary {
@@ -2365,17 +2369,187 @@ impl SQLContext {
         ok_result(&self.ctx)
     }
 
+    async fn handle_create_materialized_view(&self, view: &CreateView) -> DFResult<DataFrame> {
+        validate_persistent_create_view(view)?;
+        if view.temporary || !view.columns.is_empty() {
+            return Err(DataFusionError::Plan(
+                "CREATE MATERIALIZED VIEW supports only [IF NOT EXISTS] name AS query".into(),
+            ));
+        }
+
+        let normalize = self.ctx.enable_ident_normalization();
+        let target = object_name_to_table_reference(view.name.clone(), normalize)?;
+        let (catalog, catalog_name, identifier) = self.resolve_table_name_from_ref(&target)?;
+        let name = identifier
+            .parsed_object_name()
+            .map_err(to_datafusion_error)?;
+        if name.branch().is_some() || name.system_table().is_some() {
+            return Err(DataFusionError::Plan(
+                "A materialized view name cannot include a branch or system table suffix".into(),
+            ));
+        }
+        let target_exists = match catalog.load_table(&identifier).await {
+            Ok(_) => true,
+            Err(paimon::Error::TableNotExist { .. }) => match catalog.get_view(&identifier).await {
+                Ok(_) => true,
+                Err(paimon::Error::ViewNotExist { .. } | paimon::Error::Unsupported { .. }) => {
+                    false
+                }
+                Err(error) => return Err(to_datafusion_error(error)),
+            },
+            Err(error) => return Err(to_datafusion_error(error)),
+        };
+        if target_exists {
+            if view.if_not_exists {
+                return ok_result(&self.ctx);
+            }
+            return Err(to_datafusion_error(paimon::Error::TableAlreadyExist {
+                full_name: identifier.full_name(),
+            }));
+        }
+
+        let definition = view.query.to_string();
+        let tokens = Tokenizer::new(&GenericDialect {}, &definition)
+            .tokenize()
+            .map_err(|error| {
+                DataFusionError::Plan(format!("Invalid materialized view definition: {error}"))
+            })?;
+        // Validate the stored SQL because Spark parses it again with its own quoting rules.
+        if tokens
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) if word.quote_style == Some('"')))
+        {
+            return Err(DataFusionError::Plan(
+                "Use backticks for quoted identifiers in materialized view definitions. \
+                 Spark can interpret double quotes as string literals."
+                    .into(),
+            ));
+        }
+
+        let mut state = self.ctx.state();
+        let namespace = &mut state.config_mut().options_mut().catalog;
+        namespace.default_catalog = catalog_name.clone();
+        namespace.default_schema = identifier.database().to_string();
+        state.register_catalog_list(
+            self.materialized_view_planning_catalogs(
+                &view.query,
+                &catalog_name,
+                identifier.database(),
+            )
+            .await?,
+        );
+        let mut query = Statement::Query(view.query.clone());
+        crate::binary_cast::rewrite(&mut query)?;
+        crate::regex_operators::rewrite(&mut query);
+        crate::lateral_views::rewrite(&mut query)?;
+        crate::expression_compat::rewrite(&mut query, &state)?;
+        let plan = state
+            .statement_to_plan(DataFusionStatement::Statement(Box::new(query)))
+            .await?;
+
+        let mut schema = paimon::spec::Schema::builder()
+            .option("type", TableType::MaterializedTable.as_str())
+            .option("bucket", "-1")
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", "true")
+            .option("deletion-vectors.enabled", "true")
+            .option("file.format", "parquet")
+            .option("materialized-table.definition-query", definition);
+        for field in plan.schema().as_arrow().fields() {
+            if field.name().eq_ignore_ascii_case("source_row_id") {
+                return Err(DataFusionError::Plan(
+                    "source_row_id is reserved for materialized view refreshes".into(),
+                ));
+            }
+            let data_type =
+                paimon::arrow::arrow_field_to_paimon_type(field).map_err(to_datafusion_error)?;
+            schema = schema.column(field.name().clone(), data_type);
+        }
+        catalog
+            .create_table(
+                &identifier,
+                schema.build().map_err(to_datafusion_error)?,
+                view.if_not_exists,
+            )
+            .await
+            .map_err(to_datafusion_error)?;
+        ok_result(&self.ctx)
+    }
+
+    async fn materialized_view_planning_catalogs(
+        &self,
+        query: &Query,
+        catalog: &str,
+        database: &str,
+    ) -> DFResult<Arc<MemoryCatalogProviderList>> {
+        let normalize = self.ctx.enable_ident_normalization();
+        let mut references = HashSet::new();
+        crate::sql_function::visit_view_table_dependencies(query, normalize, &mut |name| {
+            let table = object_name_to_table_reference(name.clone(), normalize)?;
+            references.insert(table.resolve(catalog, database));
+            Ok(())
+        })?;
+        if references.is_empty() {
+            return Err(DataFusionError::Plan(
+                "A materialized view requires a Paimon Data Evolution source table".into(),
+            ));
+        }
+
+        // Spark resolves persistent tables and expands wildcards over their physical
+        // columns. Plan against just those schemas, without DataFusion's exposed row ID
+        // or temporary tables shadowing persistent names.
+        let catalogs = Arc::new(MemoryCatalogProviderList::new());
+        for reference in references {
+            let source_catalog =
+                self.catalogs
+                    .get(reference.catalog.as_ref())
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Materialized view source {reference} must be a Paimon table"
+                        ))
+                    })?;
+            let identifier = Identifier::new(reference.schema.as_ref(), reference.table.as_ref());
+            let table = source_catalog
+                .get_table(&identifier)
+                .await
+                .map_err(to_datafusion_error)?;
+            let options = table.schema().core_options();
+            if options.table_type().map_err(to_datafusion_error)? != TableType::Table
+                || !options.data_evolution_enabled()
+                || options.has_time_travel_selector()
+                || options.query_auth_enabled()
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Materialized view source {reference} must be a Paimon Data Evolution table at its branch head without query authorization"
+                )));
+            }
+            let arrow_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
+                .map_err(to_datafusion_error)?;
+            let planning_catalog = catalogs.catalog(&reference.catalog).unwrap_or_else(|| {
+                let catalog = Arc::new(MemoryCatalogProvider::new());
+                catalogs.register_catalog(reference.catalog.to_string(), catalog.clone());
+                catalog
+            });
+            let schema = if let Some(schema) = planning_catalog.schema(&reference.schema) {
+                schema
+            } else {
+                let schema = Arc::new(MemorySchemaProvider::new());
+                planning_catalog.register_schema(&reference.schema, schema.clone())?;
+                schema
+            };
+            schema.register_table(
+                reference.table.to_string(),
+                Arc::new(EmptyTable::new(arrow_schema)),
+            )?;
+        }
+        Ok(catalogs)
+    }
+
     async fn handle_create_view(
         &self,
         create_view: &CreateView,
         sql_options: SQLOptions,
     ) -> DFResult<DataFrame> {
-        if create_view.materialized {
-            return Err(DataFusionError::Plan(
-                "CREATE MATERIALIZED VIEW is not supported".to_string(),
-            ));
-        }
-
         let query_sql = create_view.query.to_string();
 
         if create_view.temporary {
@@ -10001,8 +10175,6 @@ mod tests {
         assert!(opts.is_empty());
     }
 
-    // ==================== TRUNCATE TABLE / DROP PARTITIONS tests ====================
-
     async fn setup_fs_sql_context() -> (tempfile::TempDir, SQLContext) {
         use paimon::{CatalogOptions, FileSystemCatalog, Options};
 
@@ -10024,6 +10196,163 @@ mod tests {
 
         (temp_dir, sql_context)
     }
+
+    #[tokio::test]
+    async fn materialized_view_persists_empty_spark_backing_table() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (id INT NOT NULL, label STRING) WITH (
+                'bucket' = '-1',
+                'row-tracking.enabled' = 'true',
+                'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+        ctx.sql("INSERT INTO paimon.test_db.events (id, label) VALUES (1, 'a')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMPORARY VIEW paimon.test_db.events AS SELECT 0 AS shadowed")
+            .await
+            .unwrap();
+
+        let query = "WITH visible AS (SELECT e.* FROM events AS e) SELECT * FROM visible";
+        ctx.sql(&format!(
+            "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+        ))
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS paimon.test_db.event_mv AS SELECT id FROM missing",
+        )
+        .await
+        .unwrap();
+        let error = ctx
+            .sql(&format!(
+                "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+
+        let table = ctx.catalogs["paimon"]
+            .get_table(&Identifier::new("test_db", "event_mv"))
+            .await
+            .unwrap();
+        let schema = table.schema();
+        let field_names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+        assert_eq!(field_names, ["id", "label"]);
+        assert_eq!(
+            schema.fields()[0].data_type(),
+            &PaimonDataType::Int(IntType::with_nullable(false))
+        );
+        assert!(schema.fields()[1].data_type().is_nullable());
+        assert!(schema.partition_keys().is_empty());
+        assert!(schema.primary_keys().is_empty());
+        let options = schema.core_options();
+        assert_eq!(options.table_type().unwrap(), TableType::MaterializedTable);
+        assert_eq!(options.bucket(), -1);
+        assert!(options.row_tracking_enabled());
+        assert!(options.data_evolution_enabled());
+        assert!(options.deletion_vectors_enabled());
+        assert_eq!(options.file_format(), "parquet");
+        assert_eq!(
+            schema.options()["materialized-table.definition-query"],
+            query
+        );
+        assert!(table
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn materialized_view_requires_spark_identifier_quotes() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (tag STRING) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+
+        let Err(error) = ctx
+            .sql(
+                r#"CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS
+                   SELECT "tag" AS tag FROM events"#,
+            )
+            .await
+        else {
+            panic!("creation accepted a double-quoted identifier");
+        };
+        assert!(error.to_string().contains("Use backticks"), "{error}");
+        let catalog = &ctx.catalogs["paimon"];
+        let identifier = Identifier::new("test_db", "event_mv");
+        assert!(matches!(
+            catalog.get_table(&identifier).await,
+            Err(paimon::Error::TableNotExist { .. })
+        ));
+
+        let query = r#"SELECT `tag` AS tag, '"tag"' AS label FROM events"#;
+        ctx.sql(&format!(
+            "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+        ))
+        .await
+        .unwrap();
+        let table = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(
+            table.schema().options()["materialized-table.definition-query"],
+            query
+        );
+    }
+
+    #[tokio::test]
+    async fn materialized_view_rejects_invalid_sources_and_reserved_output_names() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql("CREATE TABLE paimon.test_db.regular (id INT)")
+            .await
+            .unwrap();
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (id INT) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+        for (query, message) in [
+            (
+                "SELECT id FROM regular",
+                "must be a Paimon Data Evolution table",
+            ),
+            ("SELECT 1 AS id", "requires a Paimon Data Evolution source"),
+            (
+                "SELECT id AS SOURCE_ROW_ID FROM events",
+                "source_row_id is reserved",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!(
+                    "CREATE MATERIALIZED VIEW paimon.test_db.invalid_mv AS {query}"
+                ))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert!(matches!(
+            ctx.catalogs["paimon"]
+                .get_table(&Identifier::new("test_db", "invalid_mv"))
+                .await,
+            Err(paimon::Error::TableNotExist { .. })
+        ));
+    }
+
+    // ==================== TRUNCATE TABLE / DROP PARTITIONS tests ====================
 
     async fn collect_partition_rows(
         sql_context: &SQLContext,
