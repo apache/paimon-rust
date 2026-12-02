@@ -41,9 +41,9 @@ and writes to ordinary Paimon tables can create them with `file.format=mosaic`.
 SQL support has two layers:
 
 - DataFusion provides the parser, query planner, optimizer, execution engine, expressions, scalar functions, aggregate functions, and window functions. SQL statements that `SQLContext` does not intercept are delegated to DataFusion. This includes the DataFusion SQL surface for `SELECT` queries, CTEs (including recursive CTEs), subqueries, joins including `LATERAL` joins, SQL lambda functions, grouping, `HAVING`, window clauses, `QUALIFY`, set operations, `ORDER BY`, `LIMIT`/`OFFSET`, `EXPLAIN`, information-schema commands such as `SHOW TABLES`, `DESCRIBE`, `COPY`, and ordinary `INSERT`.
-- Paimon-specific table management and row-level writes are implemented by `SQLContext`. This includes Paimon `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE TEMPORARY TABLE`, `CREATE TEMPORARY VIEW`, REST Catalog persistent `CREATE VIEW`, `DROP VIEW`, `CREATE FUNCTION`, and `DROP FUNCTION`, `DROP TEMPORARY TABLE` / `VIEW`, `INSERT OVERWRITE ... PARTITION`, `UPDATE`, `DELETE`, `TRUNCATE TABLE`, `ALTER TABLE ... ADD PARTITION`, `ALTER TABLE ... DROP PARTITION`, `SHOW PARTITIONS`, `MSCK REPAIR TABLE`, `ANALYZE TABLE`, `CALL sys.*`, Paimon time travel, and `SET` / `RESET 'paimon.*'`. `MERGE INTO` uses DataFusion's native planner and the Paimon table provider for execution.
+- Paimon-specific table management and row-level writes are implemented by `SQLContext`. This includes Paimon `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE MATERIALIZED VIEW`, `CREATE TEMPORARY TABLE`, `CREATE TEMPORARY VIEW`, REST Catalog persistent `CREATE VIEW`, `DROP VIEW`, `CREATE FUNCTION`, and `DROP FUNCTION`, `DROP TEMPORARY TABLE` / `VIEW`, `INSERT OVERWRITE ... PARTITION`, `UPDATE`, `DELETE`, `TRUNCATE TABLE`, `ALTER TABLE ... ADD PARTITION`, `ALTER TABLE ... DROP PARTITION`, `SHOW PARTITIONS`, `MSCK REPAIR TABLE`, `ANALYZE TABLE`, `CALL sys.*`, Paimon time travel, and `SET` / `RESET 'paimon.*'`. `MERGE INTO` uses DataFusion's native planner and the Paimon table provider for execution.
 
-Not every DataFusion DDL/DML statement maps to a Paimon table operation. For Paimon catalogs, `CREATE EXTERNAL TABLE`, `LOCATION`, `CREATE MATERIALIZED VIEW`, and persistent `CREATE TABLE AS SELECT` are rejected or not implemented. Persistent `CREATE FUNCTION` is supported only for the REST Catalog SQL scalar form documented below. DataFusion `COPY` can export query results to files; it does not create or commit Paimon table files.
+For Paimon catalogs, `CREATE EXTERNAL TABLE`, `LOCATION`, and persistent `CREATE TABLE AS SELECT` are unsupported. Persistent `CREATE FUNCTION` is supported only for the REST Catalog SQL scalar form documented below. DataFusion `COPY` exports query results to files outside a Paimon table commit.
 
 For the exact delegated SQL grammar, see the [DataFusion SQL Reference](https://datafusion.apache.org/user-guide/sql/index.html).
 
@@ -301,7 +301,7 @@ Persistent `CREATE VIEW` and `DROP VIEW` are currently implemented by REST
 Catalog. `DROP VIEW` sends a direct delete request; `IF EXISTS` ignores only a
 missing-view response. Bare, two-part, and three-part names are supported, but
 only one target may be dropped per statement. Other catalog implementations may
-return `Unsupported`. `CREATE OR REPLACE VIEW`, materialized/secure views, view
+return `Unsupported`. `CREATE OR REPLACE VIEW`, secure views, view
 comments or options, vendor-specific create modifiers, persistent `ALTER VIEW`,
 and `DROP VIEW` modifiers such as `CASCADE`, `RESTRICT`, or `PURGE` are not
 supported.
@@ -919,6 +919,44 @@ Unsupported syntax (will return an error):
 - `CREATE EXTERNAL TABLE`
 - `LOCATION`
 - `CREATE TABLE AS SELECT`
+
+### CREATE MATERIALIZED VIEW
+
+```sql
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
+```
+
+`SQLContext` plans the query to derive the output schema and creates an empty,
+unpartitioned Parquet Data Evolution table with deletion vectors and
+`type=materialized-table`. The table stores the query in
+`materialized-table.definition-query`. It has no snapshot until Spark populates
+it. `IF NOT EXISTS` leaves an existing table or view untouched.
+
+Use persistent Paimon Data Evolution source tables at their branch heads.
+Unqualified sources resolve in the materialized view's catalog and database.
+Use a query supported by both DataFusion and Paimon Spark materialized view
+refresh. Use explicit lowercase aliases and casts where the engines would infer
+different output names or types. Use backticks to preserve identifier spelling.
+
+In DataFusion, register the materialized view over an existing Data Evolution
+table named `events`.
+
+```sql
+CREATE MATERIALIZED VIEW IF NOT EXISTS paimon.my_db.event_ids AS
+SELECT id FROM events;
+```
+
+Connect Spark 4.1 with the Paimon Spark SQL extensions to the same Paimon
+catalog and warehouse. Run the first and subsequent refreshes in Spark.
+
+```sql
+REFRESH MATERIALIZED VIEW paimon.my_db.event_ids;
+```
+
+Spark validates the stored query and output schema before populating the table
+and records source snapshot progress in the refreshed snapshot. Query the
+materialized results with `SELECT` in either engine. Use `DROP TABLE` to remove
+the materialized view.
 
 ### Partitioned Tables
 

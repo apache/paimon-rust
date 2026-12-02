@@ -124,7 +124,7 @@ DROP FUNCTION [IF EXISTS] function_name;
   REST delete request. `IF EXISTS` ignores only a missing function. Multiple targets, argument
   signatures, `CASCADE`, `RESTRICT`, and `DROP TEMPORARY FUNCTION` are not supported for Paimon catalogs.
   Catalogs without persistent function support may return `Unsupported`.
-- `CREATE OR REPLACE VIEW`, materialized/secure views, comments/options, persistent `ALTER VIEW`,
+- `CREATE OR REPLACE VIEW`, secure views, comments/options, persistent `ALTER VIEW`,
   `CREATE OR REPLACE/ALTER/TEMPORARY FUNCTION`, and persistent `ALTER FUNCTION`
   are not supported. Lambda/file, aggregate/table/multi-return, non-deterministic, Stable/Volatile,
   and non-SQL functions are also not supported.
@@ -148,5 +148,13 @@ ctx.sql("CREATE FUNCTION plus_one(x BIGINT) RETURNS BIGINT RETURN x + 1").await?
 let view = ctx.sql("SELECT * FROM analytics_view").await?;
 let function = ctx.sql("SELECT plus_one(score) FROM scores").await?;
 ```
+
+## Materialized views refreshed by Spark
+
+`SQLContext` registers an empty Paimon backing table for
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS query`. Use a Spark-compatible
+query over persistent Paimon Data Evolution tables. Then run
+`REFRESH MATERIALIZED VIEW name` in Spark against the same Paimon catalog and
+warehouse to populate the table. See the [SQL guide](../../../docs/src/sql.md#create-materialized-view).
 
 See the [documentation](https://paimon.apache.org/docs/rust/datafusion/) for getting started guide and more details.
