@@ -2408,6 +2408,24 @@ impl SQLContext {
             }));
         }
 
+        let definition = view.query.to_string();
+        let tokens = Tokenizer::new(&GenericDialect {}, &definition)
+            .tokenize()
+            .map_err(|error| {
+                DataFusionError::Plan(format!("Invalid materialized view definition: {error}"))
+            })?;
+        // Validate the stored SQL because Spark parses it again with its own quoting rules.
+        if tokens
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) if word.quote_style == Some('"')))
+        {
+            return Err(DataFusionError::Plan(
+                "Use backticks for quoted identifiers in materialized view definitions. \
+                 Spark can interpret double quotes as string literals."
+                    .into(),
+            ));
+        }
+
         let mut state = self.ctx.state();
         let namespace = &mut state.config_mut().options_mut().catalog;
         namespace.default_catalog = catalog_name.clone();
@@ -2436,10 +2454,7 @@ impl SQLContext {
             .option("data-evolution.enabled", "true")
             .option("deletion-vectors.enabled", "true")
             .option("file.format", "parquet")
-            .option(
-                "materialized-table.definition-query",
-                view.query.to_string(),
-            );
+            .option("materialized-table.definition-query", definition);
         for field in plan.schema().as_arrow().fields() {
             if field.name().eq_ignore_ascii_case("source_row_id") {
                 return Err(DataFusionError::Plan(
@@ -10254,6 +10269,47 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn materialized_view_requires_spark_identifier_quotes() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (tag STRING) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+
+        let Err(error) = ctx
+            .sql(
+                r#"CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS
+                   SELECT "tag" AS tag FROM events"#,
+            )
+            .await
+        else {
+            panic!("creation accepted a double-quoted identifier");
+        };
+        assert!(error.to_string().contains("Use backticks"), "{error}");
+        let catalog = &ctx.catalogs["paimon"];
+        let identifier = Identifier::new("test_db", "event_mv");
+        assert!(matches!(
+            catalog.get_table(&identifier).await,
+            Err(paimon::Error::TableNotExist { .. })
+        ));
+
+        let query = r#"SELECT `tag` AS tag, '"tag"' AS label FROM events"#;
+        ctx.sql(&format!(
+            "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+        ))
+        .await
+        .unwrap();
+        let table = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(
+            table.schema().options()["materialized-table.definition-query"],
+            query
+        );
     }
 
     #[tokio::test]

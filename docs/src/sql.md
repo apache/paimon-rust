@@ -936,7 +936,9 @@ Use persistent Paimon Data Evolution source tables at their branch heads.
 Unqualified sources resolve in the materialized view's catalog and database.
 Use a query supported by both DataFusion and Paimon Spark materialized view
 refresh. Use explicit lowercase aliases and casts where the engines would infer
-different output names or types. Use backticks to preserve identifier spelling.
+different output names or types. Use backticks for quoted identifiers in the
+definition. Creation rejects double-quoted identifiers because Spark can
+interpret them as string literals during refresh.
 
 In DataFusion, register the materialized view over an existing Data Evolution
 table named `events`.
