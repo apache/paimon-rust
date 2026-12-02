@@ -976,7 +976,8 @@ mod tests {
             .with_local_cache(cache)
             .build()
             .unwrap();
-        let manager = SnapshotManager::new(io.clone(), format!("file:{}", source.path().display()));
+        let manager =
+            SnapshotManager::new(io.clone(), source.path().to_string_lossy().into_owned());
         let snapshot_path = source.path().join("snapshot/snapshot-1");
         std::fs::create_dir(snapshot_path.parent().unwrap()).unwrap();
         std::fs::write(
