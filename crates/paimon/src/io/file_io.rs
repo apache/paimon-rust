@@ -850,6 +850,25 @@ impl FileIO {
         })
     }
 
+    /// Check for a regular file, without accepting a directory at the same path.
+    pub(crate) async fn exists_file(&self, path: &str) -> Result<bool> {
+        let (op, relative_path) = match &self.backend {
+            FileIOBackend::Storage(storage) => {
+                let (op, relative_path) = storage.create_for_file_stat(path)?;
+                (op, relative_path.into_owned())
+            }
+            FileIOBackend::Provider(_) => self.create(path).await?,
+        };
+        match op.stat(&relative_path).await {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::from_opendal_with_context(
+                error,
+                format!("Failed to check file existence of '{path}'"),
+            )),
+        }
+    }
+
     /// Check if a directory exists.
     pub async fn exists_dir(&self, path: &str) -> Result<bool> {
         let (op, relative_path) = self.create(path).await?;
@@ -2488,6 +2507,24 @@ mod file_action_test {
         assert_eq!(status.size, 11);
 
         file_io.delete_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_exists_file_rejects_directories_and_missing_paths() {
+        let directory = tempdir().unwrap();
+        let io = FileIOBuilder::new("file").build().unwrap();
+        let path = directory.path().join("empty");
+        fs::write(&path, []).unwrap();
+        assert!(io.exists_file(path.to_str().unwrap()).await.unwrap());
+        assert!(!io
+            .exists_file(directory.path().to_str().unwrap())
+            .await
+            .unwrap());
+        assert!(io.exists(directory.path().to_str().unwrap()).await.unwrap());
+        assert!(!io
+            .exists_file(directory.path().join("missing").to_str().unwrap())
+            .await
+            .unwrap());
     }
 
     async fn common_test_exists(file_io: &FileIO, path: &str) {

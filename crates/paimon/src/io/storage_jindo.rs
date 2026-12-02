@@ -69,6 +69,9 @@ type HandleErrorMessage = unsafe extern "C" fn(JdoPtr) -> *const c_char;
 type Init = unsafe extern "C" fn(JdoPtr, *const c_char);
 type GetFileStatus = unsafe extern "C" fn(JdoPtr, *const c_char, JdoPtr) -> JdoPtr;
 type FreeFileStatus = unsafe extern "C" fn(JdoPtr);
+type GetObjectMeta = unsafe extern "C" fn(JdoPtr, *const c_char, JdoPtr) -> JdoPtr;
+type FreeObjectMeta = unsafe extern "C" fn(JdoPtr);
+type ObjectMetaSize = unsafe extern "C" fn(JdoPtr) -> i64;
 type FileStatusPath = unsafe extern "C" fn(JdoPtr) -> *const c_char;
 type FileStatusType = unsafe extern "C" fn(JdoPtr) -> i8;
 type FileStatusSize = unsafe extern "C" fn(JdoPtr) -> i64;
@@ -230,9 +233,25 @@ fn configure_jindo_user_agent(props: &mut HashMap<String, String>) {
 }
 
 pub(crate) fn jindo_config_build(config: &JindoStorageConfig, bucket: &str) -> Result<Operator> {
+    build_jindo_operator(config, bucket, false)
+}
+
+pub(crate) fn jindo_file_config_build(
+    config: &JindoStorageConfig,
+    bucket: &str,
+) -> Result<Operator> {
+    build_jindo_operator(config, bucket, true)
+}
+
+fn build_jindo_operator(
+    config: &JindoStorageConfig,
+    bucket: &str,
+    file_only_stat: bool,
+) -> Result<Operator> {
     let builder = JindoBuilder {
         config: Some(config.clone()),
         bucket: bucket.to_string(),
+        file_only_stat,
     };
     Operator::new(builder).map_err(|source| Error::IoUnexpected {
         message: format!("Failed to initialize Jindo for OSS bucket '{bucket}'"),
@@ -244,6 +263,7 @@ pub(crate) fn jindo_config_build(config: &JindoStorageConfig, bucket: &str) -> R
 struct JindoBuilder {
     config: Option<JindoStorageConfig>,
     bucket: String,
+    file_only_stat: bool,
 }
 
 impl Builder for JindoBuilder {
@@ -256,6 +276,7 @@ impl Builder for JindoBuilder {
         Ok(JindoService {
             info: ServiceInfo::new("jindo", "/", &self.bucket),
             client: Arc::new(LazyJindoClient::new(config, self.bucket)),
+            file_only_stat: self.file_only_stat,
         })
     }
 }
@@ -264,6 +285,7 @@ impl Builder for JindoBuilder {
 struct JindoService {
     info: ServiceInfo,
     client: Arc<LazyJindoClient>,
+    file_only_stat: bool,
 }
 
 impl Debug for JindoService {
@@ -315,7 +337,15 @@ impl Service for JindoService {
     ) -> OpendalResult<RpStat> {
         let client = self.client.get().await?;
         let path = path.to_string();
-        let metadata = run_blocking(move || client.stat(&path)).await?;
+        let file_only = self.file_only_stat;
+        let metadata = run_blocking(move || {
+            if file_only {
+                client.stat_file(&path)
+            } else {
+                client.stat(&path)
+            }
+        })
+        .await?;
         Ok(RpStat::new(metadata))
     }
 
@@ -570,6 +600,31 @@ fn enqueue_jindo_teardown(teardown: JindoTeardown) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObjectMetaApi {
+    get: GetObjectMeta,
+    free: FreeObjectMeta,
+    size: ObjectMetaSize,
+}
+
+impl ObjectMetaApi {
+    unsafe fn load(library: &Library) -> Option<Self> {
+        // SAFETY: Signatures match jdo_api.h and jdo_get_object_meta_result.h.
+        // Require the entire capability; older SDKs keep filesystem stat.
+        Some(unsafe {
+            Self {
+                get: *library.get::<GetObjectMeta>(b"jdo_getObjectMeta\0").ok()?,
+                free: *library
+                    .get::<FreeObjectMeta>(b"jdo_freeGetObjectMetaResult\0")
+                    .ok()?,
+                size: *library
+                    .get::<ObjectMetaSize>(b"jdo_getObjectMetaSize\0")
+                    .ok()?,
+            }
+        })
+    }
+}
+
 struct JindoApi {
     create_options: CreateOptions,
     free_options: FreeOptions,
@@ -584,6 +639,7 @@ struct JindoApi {
     init: Init,
     get_file_status: GetFileStatus,
     free_file_status: FreeFileStatus,
+    object_meta: Option<ObjectMetaApi>,
     file_status_path: FileStatusPath,
     file_status_type: FileStatusType,
     file_status_size: FileStatusSize,
@@ -669,6 +725,8 @@ impl JindoApi {
             init: load!("jdo_init", Init),
             get_file_status: load!("jdo_getFileStatus", GetFileStatus),
             free_file_status: load!("jdo_freeFileStatus", FreeFileStatus),
+            // SAFETY: The library is retained in this API for every loaded symbol.
+            object_meta: unsafe { ObjectMetaApi::load(&library) },
             file_status_path: load!("jdo_getFileStatusPath", FileStatusPath),
             file_status_type: load!("jdo_getFileStatusType", FileStatusType),
             file_status_size: load!("jdo_getFileStatusSize", FileStatusSize),
@@ -813,6 +871,43 @@ impl JindoClient {
                 status,
             };
             self.file_status_metadata(status)
+        })
+    }
+
+    fn stat_file(&self, path: &str) -> OpendalResult<Metadata> {
+        let Some(api) = self.api.object_meta else {
+            return self.stat(path);
+        };
+        let directory = path.ends_with('/');
+        let path = to_cstring(&self.full_path(path), "Jindo path")?;
+        self.with_handle(|handle| {
+            // SAFETY: The C string and operation handle remain valid for this call.
+            let result = unsafe { (api.get)(handle, path.as_ptr(), std::ptr::null_mut()) };
+            if result.is_null() {
+                return Err(OpendalError::new(
+                    ErrorKind::Unexpected,
+                    "Jindo returned empty object metadata",
+                ));
+            }
+            let _guard = ObjectMetaGuard {
+                _api: Arc::clone(&self.api),
+                free: api.free,
+                result,
+            };
+            // SAFETY: result is non-null and owned by the guard until this closure exits.
+            let size = unsafe { (api.size)(result) };
+            let size = u64::try_from(size).map_err(|_| {
+                OpendalError::new(
+                    ErrorKind::Unexpected,
+                    "Jindo returned a negative object size",
+                )
+            })?;
+            Ok(if directory {
+                MetadataBuilder::dir()
+            } else {
+                MetadataBuilder::file(size)
+            }
+            .build())
         })
     }
 
@@ -1162,6 +1257,19 @@ impl Drop for FileStatusGuard {
     }
 }
 
+struct ObjectMetaGuard {
+    _api: Arc<JindoApi>,
+    free: FreeObjectMeta,
+    result: JdoPtr,
+}
+
+impl Drop for ObjectMetaGuard {
+    fn drop(&mut self) {
+        // SAFETY: This guard exclusively owns the non-null result from get_object_meta.
+        unsafe { (self.free)(self.result) };
+    }
+}
+
 struct OptionsGuard {
     api: Arc<JindoApi>,
     options: JdoPtr,
@@ -1224,16 +1332,13 @@ mod tests {
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[cfg(target_os = "linux")]
     use axum::body::Body;
-    #[cfg(target_os = "linux")]
     use axum::extract::State;
     #[cfg(target_os = "linux")]
-    use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
-    #[cfg(target_os = "linux")]
+    use axum::http::HeaderMap;
+    use axum::http::{Method, Response, StatusCode, Uri};
     use axum::Router;
 
-    #[cfg(target_os = "linux")]
     fn wait_for_jindo_teardown() -> bool {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         enqueue_jindo_teardown(Box::new(move || {
@@ -1831,6 +1936,156 @@ mod tests {
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct FileOnlyMockState(Arc<Mutex<Vec<(String, String)>>>);
+
+    async fn file_only_mock(
+        State(state): State<FileOnlyMockState>,
+        method: Method,
+        uri: Uri,
+    ) -> Response<Body> {
+        state
+            .0
+            .lock()
+            .unwrap()
+            .push((method.to_string(), uri.path().to_string()));
+        if method == Method::HEAD {
+            let name = uri.path().rsplit('/').next().unwrap_or_default();
+            let status = match name {
+                "data.bin" | "empty.bin" => StatusCode::OK,
+                "denied.bin" => StatusCode::FORBIDDEN,
+                "unavailable.bin" => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::NOT_FOUND,
+            };
+            return Response::builder()
+                .status(status)
+                .header("content-length", if name == "data.bin" { 10 } else { 0 })
+                .header("etag", "\"file-only-test\"")
+                .header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+                .header("x-oss-object-type", "Normal")
+                .header("x-oss-request-id", "file-only-test")
+                .body(Body::empty())
+                .unwrap();
+        }
+        let parameters = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect::<HashMap<_, _>>();
+        let prefix = parameters.get("prefix").cloned().unwrap_or_default();
+        let contents = if prefix.starts_with("directory") {
+            "<Contents><Key>directory/child</Key><Size>1</Size><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>test</ETag><Type>Normal</Type><StorageClass>Standard</StorageClass></Contents>"
+        } else {
+            ""
+        };
+        let body = format!("<ListBucketResult><Name>file-only-test</Name><Prefix>{prefix}</Prefix><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>");
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/xml")
+            .header("content-length", body.len())
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pyjindosdk"]
+    async fn test_real_sdk_file_only_stat_uses_single_head() {
+        let library = std::env::var("PAIMON_JINDO_SDK_LIBRARY").unwrap();
+        let state = FileOnlyMockState::default();
+        let app = Router::new()
+            .fallback(file_only_mock)
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let properties = HashMap::from([
+            (OSS_IMPL.to_string(), JINDO_IMPL.to_string()),
+            (JINDO_LIBRARY_PATH.to_string(), library),
+            (OSS_ENDPOINT.to_string(), format!("http://{endpoint}")),
+            ("fs.oss.accessKeyId".to_string(), "test-key".to_string()),
+            (
+                "fs.oss.accessKeySecret".to_string(),
+                "test-secret".to_string(),
+            ),
+            (
+                "fs.oss.second.level.domain.enable".to_string(),
+                "true".to_string(),
+            ),
+            ("fs.oss.retry.count".to_string(), "0".to_string()),
+        ]);
+        let io = crate::io::FileIOBuilder::new("oss")
+            .with_props(properties.clone())
+            .build()
+            .unwrap();
+        for (name, expected) in [
+            ("data.bin", true),
+            ("empty.bin", true),
+            ("missing.bin", false),
+            ("directory", false),
+        ] {
+            state.0.lock().unwrap().clear();
+            assert_eq!(
+                io.exists_file(&format!("oss://file-only-test/{name}"))
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                *state.0.lock().unwrap(),
+                [("HEAD".to_string(), format!("/file-only-test/{name}"))]
+            );
+        }
+        for (name, expected) in [
+            ("denied.bin", ErrorKind::PermissionDenied),
+            ("unavailable.bin", ErrorKind::RateLimited),
+        ] {
+            let error = io
+                .exists_file(&format!("oss://file-only-test/{name}"))
+                .await
+                .unwrap_err();
+            match error {
+                crate::Error::IoUnexpected { source, .. } => assert_eq!(source.kind(), expected),
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+        state.0.lock().unwrap().clear();
+        assert!(io
+            .exists_dir("oss://file-only-test/directory")
+            .await
+            .unwrap());
+        assert!(state
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| method == "GET"));
+        state.0.lock().unwrap().clear();
+        assert!(!io.exists("oss://file-only-test/missing.bin").await.unwrap());
+        assert_eq!(
+            state.0.lock().unwrap().len(),
+            3,
+            "generic filesystem probe keeps directory fallback"
+        );
+        let config = jindo_config_parse(properties).unwrap();
+        state.0.lock().unwrap().clear();
+        let error = run_blocking(move || {
+            let mut client = JindoClient::new(&config, "file-only-test")?;
+            let mut api = unsafe { JindoApi::load_path(config.library_path.as_deref().unwrap()) }?;
+            api.object_meta = None;
+            client.api = Arc::new(api);
+            client.stat_file("missing.bin")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(
+            state.0.lock().unwrap().len(),
+            3,
+            "SDKs without optional metadata symbols retain filesystem stat"
+        );
+        drop(io);
+        assert!(wait_for_jindo_teardown());
+        server.abort();
     }
 
     #[cfg(target_os = "linux")]

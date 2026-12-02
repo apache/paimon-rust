@@ -326,8 +326,8 @@ jobs:
         if: matrix.suite == 'jindo'
         run: >
           cargo test --locked -p paimon --features storage-jindo --lib
-          io::storage_jindo::tests::test_real_sdk_io_and_failure_mapping
-          -- --ignored --exact
+          io::storage_jindo::tests::test_real_sdk_
+          -- --ignored
 
       - name: Checkout OSS C++ SDK
         if: matrix.suite == 'oss-cpp'

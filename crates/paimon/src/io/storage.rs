@@ -255,6 +255,24 @@ impl Storage {
         }
     }
 
+    pub(crate) fn create_for_file_stat<'a>(
+        &self,
+        path: &'a str,
+    ) -> crate::Result<(Operator, Cow<'a, str>)> {
+        #[cfg(feature = "storage-jindo")]
+        if let Self::Jindo { config, operators } = self {
+            let (bucket, relative_path) =
+                Self::bucket_and_relative_path(path, "Jindo OSS", &["oss"])?;
+            // A separate operator preserves filesystem stat and directory probing.
+            let key = format!("file-only:{bucket}");
+            let op = Self::cached_operator(operators, "Jindo OSS file", &key, || {
+                super::jindo_file_config_build(config, &bucket)
+            })?;
+            return Ok((op, Cow::Borrowed(relative_path)));
+        }
+        self.create(path)
+    }
+
     pub(crate) fn create<'a>(&self, path: &'a str) -> crate::Result<(Operator, Cow<'a, str>)> {
         match self {
             Storage::CustomFs { op } => {
