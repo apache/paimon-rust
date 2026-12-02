@@ -25,7 +25,7 @@ use crate::spec::core_options::{
 };
 use crate::spec::types::{ArrayType, DataType, MapType, MultisetType, RowType};
 use crate::spec::{
-    remove_field_scoped_options, rename_field_scoped_options,
+    is_java_whitespace_only, remove_field_scoped_options, rename_field_scoped_options,
     validate_no_aggregation_on_sequence_field, AggregationConfig, BlobType, ColumnMove,
     ColumnMoveType, PartialUpdateConfig, TableType,
 };
@@ -876,6 +876,31 @@ fn validate_no_reserved_field_names(fields: &[DataField]) -> crate::Result<()> {
     Ok(())
 }
 
+fn validate_non_blank_field_names(fields: &[DataField]) -> crate::Result<()> {
+    for field in fields {
+        if is_java_whitespace_only(field.name()) {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Field names must contain at least one non-whitespace character.".into(),
+            });
+        }
+        validate_nested_field_names(field.data_type())?;
+    }
+    Ok(())
+}
+
+fn validate_nested_field_names(data_type: &DataType) -> crate::Result<()> {
+    match data_type {
+        DataType::Row(row) => validate_non_blank_field_names(row.fields()),
+        DataType::Array(array) => validate_nested_field_names(array.element_type()),
+        DataType::Multiset(multiset) => validate_nested_field_names(multiset.element_type()),
+        DataType::Map(map) => {
+            validate_nested_field_names(map.key_type())?;
+            validate_nested_field_names(map.value_type())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Extract the single top-level column name from a `field_names` path.
 ///
 /// Nested struct field paths (length > 1) are not yet supported.
@@ -1475,6 +1500,8 @@ impl Schema {
     }
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
+        // Deserialized schemas may not have gone through Schema::new.
+        validate_non_blank_field_names(self.fields())?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1505,6 +1532,7 @@ impl Schema {
                 ),
             });
         }
+        validate_non_blank_field_names(fields)?;
         validate_no_reserved_field_names(fields)?;
         super::generated_column::validate_schema(fields, options)?;
         Self::validate_key_field_types(fields, partition_keys, primary_keys, options)?;
@@ -6360,6 +6388,66 @@ mod tests {
                 if message.contains("sequence field") && message.contains("ts")),
             "alter adding aggregation on a sequence field should be rejected, got {err:?}"
         );
+    }
+
+    #[test]
+    fn test_create_schema_rejects_blank_field_names() {
+        for name in ["", " \t", "\u{001c}"] {
+            assert_config_invalid(
+                Schema::builder()
+                    .column(name, DataType::Int(IntType::new()))
+                    .build(),
+                "Field names must contain at least one non-whitespace character",
+            );
+        }
+
+        let schema = Schema::builder()
+            .column(" amount ", DataType::Int(IntType::new()))
+            .column("\u{00a0}", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        assert_eq!(schema.fields()[0].name(), " amount ");
+        assert_eq!(schema.fields()[1].name(), "\u{00a0}");
+    }
+
+    #[test]
+    fn test_create_schema_rejects_blank_nested_field_names() {
+        let nested = DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+            DataField::new(1, "".into(), DataType::Int(IntType::new())),
+        ]))));
+        assert_config_invalid(
+            Schema::builder().column("payload", nested.clone()).build(),
+            "Field names must contain at least one non-whitespace character",
+        );
+
+        let schema = Schema::builder()
+            .column("payload", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let mut json = serde_json::to_value(schema).unwrap();
+        json["fields"][0]["type"] = serde_json::to_value(nested).unwrap();
+        let decoded: Schema = serde_json::from_value(json).unwrap();
+        assert_config_invalid(
+            decoded.validate_fields_for_create(),
+            "Field names must contain at least one non-whitespace character",
+        );
+    }
+
+    #[test]
+    fn test_legacy_blank_field_name_can_be_renamed() {
+        let mut json = schema_json_with_version(Some(3));
+        json["fields"][0]["name"] = "".into();
+        let stored: TableSchema = serde_json::from_value(json).unwrap();
+        stored.validate_resolved_structure().unwrap();
+
+        let updated = stored
+            .apply_changes(vec![crate::spec::SchemaChange::rename_column(
+                "".into(),
+                "amount".into(),
+            )])
+            .unwrap();
+        assert_eq!(updated.fields()[0].name(), "amount");
+        assert_eq!(updated.fields()[0].id(), stored.fields()[0].id());
     }
 
     #[test]
