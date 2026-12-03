@@ -932,7 +932,11 @@ unpartitioned Parquet Data Evolution table with deletion vectors and
 `materialized-table.definition-query`. It has no snapshot until Spark populates
 it. `IF NOT EXISTS` leaves an existing table or view untouched.
 
-Use persistent Paimon Data Evolution source tables at their branch heads.
+Use persistent Paimon append source tables at their branch heads. A view over
+an ordinary append source can use a projection with an optional filter, a
+single-table `GROUP BY`, or a two-table inner equijoin. The other join input can
+be an ordinary append or a Data Evolution table. Ordinary append sources work
+with or without row tracking.
 Unqualified sources resolve in the materialized view's catalog and database.
 Use a query supported by both DataFusion and Paimon Spark materialized view
 refresh. Use explicit lowercase aliases and casts where the engines would infer
@@ -940,16 +944,18 @@ different output names or types. Use backticks for quoted identifiers in the
 definition. Creation rejects double-quoted identifiers because Spark can
 interpret them as string literals during refresh.
 
-In DataFusion, register the materialized view over an existing Data Evolution
-table named `events`.
+In DataFusion, register the materialized view over an existing append table
+named `events`.
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS paimon.my_db.event_ids AS
 SELECT id FROM events;
 ```
 
-Connect Spark 4.1 with the Paimon Spark SQL extensions to the same Paimon
-catalog and warehouse. Run the first and subsequent refreshes in Spark.
+Connect Spark 4.1, 4.2, or 4.3 with the matching Paimon connector and Spark SQL
+extensions to the same catalog and warehouse. For ordinary append sources, use
+a connector build that includes [Apache Paimon #11670](https://github.com/apache/paimon/pull/11670).
+Run the first and subsequent refreshes in Spark.
 
 ```sql
 REFRESH MATERIALIZED VIEW paimon.my_db.event_ids;
