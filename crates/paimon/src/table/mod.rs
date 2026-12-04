@@ -292,6 +292,7 @@ pub use table_scan::{AuditLogScan, FileScanPlan, TableScan};
 pub use table_update::TableUpdate;
 pub use table_update_by_row_id::{RowIdPlan, TableUpdateByRowId};
 pub use table_write::TableWrite;
+pub(crate) use tag_manager::TagCache;
 pub use tag_manager::TagManager;
 pub use update_assignment::UpdateAssignment;
 pub use vector_read::{BatchVectorRead, VectorRead};
@@ -639,7 +640,7 @@ impl Table {
                 // A tag can retain a view after expiration or after rollback
                 // reuses its snapshot id for a different commit.
                 // Cached tags cannot prove current snapshot retention.
-                let retained = self.tag_manager().without_tag_cache().list_all().await;
+                let retained = self.tag_manager().list_all().await;
                 if retained.as_ref().is_ok_and(|tags| {
                     tags.iter()
                         .any(|(_, stored)| snapshot.has_same_read_metadata(stored))

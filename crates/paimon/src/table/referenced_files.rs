@@ -224,9 +224,9 @@ pub async fn collect_referenced_files_summary_with_options(
 
 /// Collect referenced sizes for a table with its data-directory and partition options.
 ///
-/// For a table managed by a REST catalog, the catalog supplies branch names,
-/// tag names and each branch's current snapshot. Storage supplies historical
-/// snapshots and tag contents. Metadata errors propagate to avoid undercounting.
+/// For a table managed by a REST catalog, the catalog supplies branch names and
+/// each branch's current snapshot. Historical snapshots and tags come from
+/// storage. Metadata errors propagate to avoid undercounting.
 pub async fn collect_table_referenced_files_summary(
     table: &Table,
 ) -> crate::Result<Vec<ReferencedFilesSummary>> {
@@ -237,10 +237,7 @@ pub async fn collect_table_referenced_files_summary(
         schema.partition_keys(),
         &schema.partition_fields(),
         &schema.core_options(),
-        // Reference accounting must not combine fresh tag names with cached
-        // snapshots: an external client may have deleted/recreated a tag.
-        // Only this collection view bypasses the cache; scans keep reusing it.
-        table.rest_env().cloned().map(RESTEnv::without_tag_cache),
+        table.rest_env().cloned(),
     )
     .await
 }
@@ -281,7 +278,7 @@ async fn collect_summary(
     // Collection always starts at the table root, even for a branch table.
     let sm = SnapshotManager::new(file_io.clone(), table_location.to_string())
         .with_rest_env(rest_env.clone());
-    let tm = TagManager::new(file_io.clone(), table_location.to_string()).with_rest_env(rest_env);
+    let tm = TagManager::new(file_io.clone(), table_location.to_string());
 
     // 1. Main branch snapshots + tags (concurrently)
     // For main branch, snapshot reading and manifest resolution both use root SM.

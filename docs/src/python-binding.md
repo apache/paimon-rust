@@ -629,9 +629,10 @@ for stat in table.partition_stats():
 
 ### Tag Management
 
-`table.list_tags()` only inspects tags. Create, fetch, page, delete, and rollback
-go through the catalog. The Python binding exposes one API surface for every
-catalog, but support depends on the catalog implementation.
+`table.list_tags()` reads the branch's tag directory through the table's FileIO.
+The `PaimonCatalog` tag methods accept a table identifier. For a REST catalog
+they call the server's tag endpoints. SQL tag procedures load the table and
+operate on its tag files.
 
 Filesystem Catalog supports creating, fetching, and deleting tags. It does not
 implement `list_tags_paged` or `rollback_to`.
@@ -897,9 +898,9 @@ options = {
 }
 ```
 
-Rust's `CachingCatalog` owns a UUID-scoped tag cache shared by the REST-backed
-tables it loads. Native scans populate the cache from tag files. Direct
-`Catalog.get_tag` calls on a REST catalog make a single REST request.
+Rust's `TagManager` maintains a UUID-scoped tag cache shared by tables loaded
+through the same `CachingCatalog`. Native scans populate the cache from tag
+files. Direct `Catalog.get_tag` calls on a REST catalog make a single REST request.
 The Python native bridge's `Table.from_rest_response` path retains the cache
 with its native table. Reuse that table across batches to share the cache.
 Tag listings (`$tags`) and referenced-file collection (`$referenced_files_size`)
@@ -917,16 +918,16 @@ catalog instances/credentials. Concurrent lookups share a load, including a
 missing-tag result for current waiters. Missing results are then discarded so
 later calls can see newly created tags. Other errors remain retryable. Branch
 table copies inherit the cache with their own UUID.
-Native cache misses check table identity before and after reading the tag file.
+Successful cache loads check table identity before and after reading the tag file.
 A replaced table requires reloading the handle. Cache hits reuse the loaded
 snapshot. The UUID in the cache key isolates a replacement table's entries from
 cached snapshots held by older handles.
 
 SQL rollback resolves tag targets without the scan cache and invalidates shared table caches before and after each rollback attempt.
 
-Mutations through `CachingCatalog` invalidate its tag cache, including results
-being loaded concurrently. Rust callers can use `catalog.invalidate_table(&id)`
-to refresh before expiration. Changes through another client become visible
+Mutations through `CachingCatalog` and its tables' tag managers invalidate their
+shared cache, including results being loaded concurrently. Rust callers can use
+`catalog.invalidate_table(&id)` to refresh before expiration. Changes through another client become visible
 after expiration; a cached tag may remain visible until then even if it was
 deleted remotely. This is bounded metadata caching, not a frozen read view or
 an extension of tag/snapshot retention. Keep tags and referenced data available

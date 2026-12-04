@@ -81,9 +81,8 @@ Served under the configured prefix (`/v1/...` by default):
 The data-token endpoint returns `501`; it is never called when
 `data-token.enabled=false` (the default).
 
-Tag operations return `501` without accessing tag files. Numeric and watermark
-`scan.version` selectors can still resolve snapshots from table storage when the
-tag endpoint is unsupported. Explicit `scan.tag-name` selectors and tag operations
-return the unsupported error.
+The tag endpoints return `501`. Rust table operations use the table's FileIO for
+tag queries and mutations. Time travel by tag reads the tag file on the selected
+branch.
 
 [`FileSystemCatalog`]: https://docs.rs/paimon

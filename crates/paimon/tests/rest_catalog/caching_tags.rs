@@ -73,6 +73,27 @@ async fn native_tables_share_catalog_cache_and_invalidation() {
     tags.get("frozen").await.unwrap();
     assert_eq!(table_calls(), before + 7);
     assert!(ctx.server.get_tag_calls().is_empty());
+
+    let original = other_tags.get("frozen").await.unwrap().unwrap();
+    let mut replacement = serde_json::to_value(original).unwrap();
+    replacement["id"] = serde_json::json!(2);
+    tags.replace(
+        "frozen",
+        &serde_json::from_value(replacement).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(other_tags.get("frozen").await.unwrap().unwrap().id(), 2);
+    other_tags.rename("frozen", "renamed").await.unwrap();
+    assert!(tags.get("frozen").await.unwrap().is_none());
+    assert_eq!(tags.get("renamed").await.unwrap().unwrap().id(), 2);
+    other_tags.delete("renamed").await.unwrap();
+    assert!(tags.get("renamed").await.unwrap().is_none());
+
+    // Table-level mutations use files even on a REST-backed table.
+    assert_eq!(ctx.server.create_tag_calls().len(), 1);
+    assert_eq!(ctx.server.delete_tag_calls().len(), 1);
 }
 
 #[tokio::test]

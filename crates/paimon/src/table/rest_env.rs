@@ -19,7 +19,7 @@
 
 use crate::api::rest_api::RESTApi;
 use crate::api::rest_error::RestError;
-use crate::api::{GetTableResponse, GetTagResponse};
+use crate::api::GetTableResponse;
 use crate::catalog::{
     FusePathResolver, Identifier, RESTToken, RESTTokenFileIO, DEFAULT_MAIN_BRANCH,
 };
@@ -27,15 +27,14 @@ use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
 use crate::io::cache::{create_local_cache_with_namespace_async, LocalCache};
 use crate::io::{FileIO, FileIOCacheContext};
-use crate::spec::{CoreOptions, Snapshot, TableSchema, PATH_OPTION};
+use crate::spec::{CoreOptions, TableSchema, PATH_OPTION};
 use crate::table::snapshot_commit::{RESTSnapshotCommit, SnapshotCommit};
-use crate::table::{ObjectTable, Table};
+use crate::table::{ObjectTable, Table, TagCache};
 use crate::Result;
-use std::future::Future;
 use std::sync::Arc;
 
 impl Table {
-    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<crate::catalog::TagCache>>) -> Self {
+    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<TagCache>>) -> Self {
         if let Some(env) = &mut self.rest_env {
             env.tag_cache = cache;
         }
@@ -78,7 +77,7 @@ impl Table {
             create_local_cache_with_namespace_async(&rest_options, api.options()).await?;
         let file_io_cache = FileIOCacheContext::from_props(api.options().to_map())?;
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
-        let tag_cache = crate::catalog::TagCache::from_options(api.options())?;
+        let tag_cache = TagCache::from_options(api.options())?;
         RESTEnv::build_table_with_token(
             &identifier,
             response,
@@ -107,7 +106,7 @@ pub struct RESTEnv {
     local_cache: Option<Arc<LocalCache>>,
     file_io_cache: FileIOCacheContext,
     fuse_resolver: Arc<FusePathResolver>,
-    tag_cache: Option<Arc<crate::catalog::TagCache>>,
+    tag_cache: Option<Arc<TagCache>>,
 }
 
 impl std::fmt::Debug for RESTEnv {
@@ -149,10 +148,8 @@ impl RESTEnv {
         self.local_cache.is_some()
     }
 
-    /// Bypass scan-oriented tag caching for authoritative metadata collection.
-    pub(crate) fn without_tag_cache(mut self) -> Self {
-        self.tag_cache = None;
-        self
+    pub(crate) fn tag_cache(&self) -> Option<&TagCache> {
+        self.tag_cache.as_deref()
     }
 
     /// Roll back through this table handle, invalidating shared scan metadata
@@ -162,10 +159,7 @@ impl RESTEnv {
         instant: &crate::table::Instant,
         from_snapshot: Option<i64>,
     ) -> Result<()> {
-        let _invalidate = self.tag_cache.as_ref().map(|cache| {
-            cache.invalidate_all();
-            crate::catalog::InvalidateOnDrop(cache)
-        });
+        let _invalidate = self.tag_cache().map(TagCache::invalidate_on_drop);
         self.api
             .rollback_to(&self.identifier, instant, from_snapshot, Some(&self.uuid))
             .await
@@ -654,62 +648,6 @@ impl RESTEnv {
             }) if resource_type.as_deref() == Some("SNAPSHOT") => Ok(None),
             Err(error) => Err(map_rest_error_for_table(error, &identifier)),
         }
-    }
-
-    /// Cache tag snapshots only for this handle's catalog identity.
-    pub(crate) async fn cached_tag(
-        &self,
-        branch: &str,
-        tag_name: &str,
-        read: impl Future<Output = Result<Option<Snapshot>>>,
-    ) -> Result<Option<Snapshot>> {
-        let identifier = self.identifier.with_branch(branch)?;
-        let Some(cache) = self
-            .tag_cache
-            .as_ref()
-            .filter(|_| identifier == self.identifier)
-        else {
-            return read.await;
-        };
-        let tag = cache
-            .get(&identifier, &self.uuid, tag_name, || async {
-                // A recreated table can reuse the same storage path.
-                self.current_table_identity_checked().await?;
-                // The shared cache uses this error to coalesce concurrent misses.
-                let snapshot = read.await?.ok_or_else(|| RestError::NoSuchResource {
-                    resource_type: Some("TAG".to_string()),
-                    resource_name: Some(tag_name.to_string()),
-                    message: format!("Tag '{tag_name}' does not exist"),
-                })?;
-                self.current_table_identity_checked().await?;
-                Ok(GetTagResponse {
-                    tag_name: tag_name.to_string(),
-                    snapshot,
-                    tag_create_time: None,
-                    tag_time_retained: None,
-                })
-            })
-            .await;
-        match tag {
-            Ok(tag) => Ok(Some(tag.snapshot)),
-            Err(Error::RestApi {
-                source: RestError::NoSuchResource { resource_type, .. },
-            }) if resource_type.as_deref() == Some("TAG") => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// List the tag names of this table's branch from the catalog, sorted.
-    pub(crate) async fn list_tag_names(&self, branch: &str) -> Result<Vec<String>> {
-        let identifier = self.identifier.with_branch(branch)?;
-        let mut names = self
-            .api
-            .list_tags(&identifier)
-            .await
-            .map_err(|error| map_rest_error_for_table(error, &identifier))?;
-        names.sort_unstable();
-        names.dedup();
-        Ok(names)
     }
 
     /// List the table's non-main branches from the catalog, even when this

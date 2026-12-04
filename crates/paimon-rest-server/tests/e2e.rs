@@ -259,7 +259,7 @@ async fn test_write_commit_read_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_scan_version_without_tag_endpoint() {
+async fn test_table_tags_use_storage_without_rest_tag_support() {
     let ctx = setup().await;
     let cat = &ctx.catalog;
 
@@ -297,16 +297,31 @@ async fn test_scan_version_without_tag_endpoint() {
     }
     assert_eq!(total, 3, "snapshot 1 holds one of the two batches");
 
-    for error in [
-        travel("release").await.unwrap_err(),
-        cat.create_tag(&ident, "release", None, false)
+    let tags = table.tag_manager();
+    tags.create_with_retention("release", snapshot_1.travel_snapshot().unwrap(), Some("1d"))
+        .await
+        .unwrap();
+    assert_eq!(tags.list_all_names().await.unwrap(), ["release"]);
+    assert_eq!(
+        tags.get_with_metadata("release").await.unwrap().unwrap().2,
+        Some(86_400.0)
+    );
+    assert_eq!(
+        travel("release")
             .await
-            .unwrap_err(),
-        cat.delete_tag(&ident, "release", true).await.unwrap_err(),
-    ] {
-        let error = error.to_string();
-        assert!(error.contains("Tags are not supported"), "{error}");
-    }
+            .unwrap()
+            .travel_snapshot()
+            .unwrap()
+            .id(),
+        1
+    );
+    let catalog_error = cat.get_tag(&ident, "release").await.unwrap_err();
+    assert!(
+        catalog_error.to_string().contains("Tags are not supported"),
+        "{catalog_error}"
+    );
+    tags.delete("release").await.unwrap();
+    assert!(tags.get("release").await.unwrap().is_none());
 }
 
 // ==================== alter table over REST ====================

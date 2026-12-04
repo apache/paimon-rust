@@ -1828,14 +1828,10 @@ CALL sys.create_tag(
 );
 ```
 
-For filesystem-managed tables, specifying `time_retained` persists retention and
-tag creation time in the tag file. For example, `'1d'` appears as `PT24H` in the
-`time_retained` column of `$tags`. Omitting `time_retained` creates a tag without
-these metadata fields. This procedure does not automatically delete expired tags.
-
-The REST catalog handles tag creation for its tables. It receives `snapshot_id`
-and `time_retained` unchanged, resolves the snapshot, validates retention, and
-writes the tag file. An existing tag name fails with `Tag '...' already exists`.
+The procedure writes the tag file through the table's FileIO. Specifying
+`time_retained` records retention and creation time in the file. For example,
+`'1d'` appears as `PT24H` in the `time_retained` column of `$tags`. An existing
+tag name fails with `Tag '...' already exists`.
 
 ### replace_tag
 
@@ -1852,9 +1848,9 @@ CALL sys.replace_tag(
 
 `table` and `tag` are required. The tag must already exist. `snapshot_id` is an
 optional positive BIGINT; omitting it selects the latest live snapshot when the
-operation resolves its target. An explicit ID first resolves a live snapshot,
-then falls back to snapshots preserved by tags in the same branch if the live
-snapshot does not exist. Other snapshot read errors are returned. No suitable
+operation resolves its target. An explicit ID checks the snapshot file, then
+the current catalog snapshot for REST tables and snapshots retained by tags on
+the same branch. Other snapshot read errors are returned. No suitable
 snapshot causes an error without changing the tag. `snapshot` is not an alias
 for `snapshot_id`. Success returns one row with `result = 'OK'`.
 
@@ -1865,11 +1861,8 @@ creation time**: the tag is written as plain Snapshot JSON. It does not inherit
 the old TTL or apply a table's default tag retention. Argument, name, retention,
 and snapshot resolution errors leave the original tag file unchanged.
 
-Only non-REST FileStore tables and ordinary manual tags are supported. Format
-tables and engine-served table types are rejected. This procedure does not add
-branch-qualified SQL name resolution; an already resolved branch Table uses its
-own snapshot and tag managers. Automatic tag management and external tag
-callbacks are outside its scope.
+This procedure supports ordinary manual tags on FileStore tables. A branch
+table uses its own snapshot and tag directories.
 
 Replacement overwrites the tag metadata directly. It does not create a snapshot
 or clean up old snapshots, manifests, or data files, and it does not run tag
@@ -1932,9 +1925,8 @@ CALL sys.delete_tag(table => 'paimon.my_db.my_table', tag => 'my_tag');
 ```
 
 `tag` accepts a comma-separated list. Each name is trimmed, empty names are
-skipped, and missing tags are ignored. For tables managed by a REST catalog,
-the server handles each tag deletion. Any other error stops the batch. Earlier
-deletions still take effect.
+skipped, and missing tags are ignored. Each deletion removes the tag file.
+Any other error stops the batch. Earlier deletions still take effect.
 
 ### rename_tag
 
@@ -1944,8 +1936,8 @@ Rename a tag:
 CALL sys.rename_tag(table => 'paimon.my_db.my_table', tag => 'old_tag', target_tag => 'new_tag');
 ```
 
-The source tag must exist and the target tag must not. This procedure is not
-supported for tables managed by a REST catalog, which has no tag-rename endpoint.
+The procedure copies the source tag file to an unused name on the same branch,
+then deletes the source. The new file retains the snapshot and retention metadata.
 
 ### rollback_to
 
@@ -3813,9 +3805,8 @@ Columns:
 | `create_time` | TIMESTAMP | Tag creation time; `NULL` for tags written without one |
 | `time_retained` | STRING | Tag retention as an ISO-8601 duration (for example `PT72H`); `NULL` for tags written without one |
 
-For tables managed by a REST catalog, the catalog lists tag names and the table's
-tag files supply the snapshot and retention metadata. This also supports legacy
-tags named `.` or `..` when their tag files are present.
+The table's tag files supply names, snapshots, and retention metadata. This also
+supports legacy tags named `.` or `..` when their tag files are present.
 
 `create_time` is a timezone-less `TIMESTAMP` populated from the local date-time
 in the tag file.
@@ -3996,12 +3987,10 @@ The output contains one row per scope:
 - `branch:main` — main branch snapshots + tag snapshots
 - `branch:<name>` — one row per other branch
 
-For tables managed by a REST catalog, the query lists branch and tag names
-through the catalog. It counts catalog current snapshots, snapshot history in
-storage, and snapshots retained in tag files. A retained snapshot can still
-contribute after its file in `snapshot/` expires. A failed catalog call, invalid
-branch name, or missing listed tag file fails the query to avoid an incomplete
-count.
+For tables managed by a REST catalog, the query obtains branch names and current
+snapshots from the catalog. It reads snapshot history and tags from storage. A
+retained snapshot can still contribute after its file in `snapshot/` expires.
+Metadata errors fail the query to avoid an incomplete count.
 
 To estimate possible orphan file size for recognized data files:
 
