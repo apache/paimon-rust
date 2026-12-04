@@ -20,7 +20,7 @@ under the License.
 # Java centroid index fixture
 
 `centroid-java.tar.gz` contains the Java-written index payloads and descriptors
-at its root and the exported tables under `warehouse/test.db`. Rust tests unpack
+at its root and the exported tables under `warehouse/`. Rust tests unpack
 the archive into temporary directories.
 
 The Java implementation in [apache/paimon#11350](https://github.com/apache/paimon/pull/11350)
@@ -63,4 +63,19 @@ root of Java's `paimon-vector/src/test/resources`.
 PAIMON_RUST_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
   cargo test -p paimon --test centroid_java_interop_test \
   write_rust_centroid_warehouse -- --ignored --exact
+```
+
+The Java-written `warehouse/default.db/MyTable` checks shared routers. Its first
+batch covers rows 1–2. In batch 4–6, two files for centroid 0 share the first
+batch's router with offset 3. The files contain native labels 0 and 2, one per
+file. An unrelated append separates the two build snapshots. Row 3 is unindexed,
+rows 5 and 7 have null vectors, and the Bitmap on `id` uses the same batch-local
+labels. To regenerate that table, run this test in the
+[Java checkout](https://github.com/apache/paimon/pull/11674) and replace
+`warehouse/default.db/MyTable` in the fixture.
+
+```sh
+PAIMON_JAVA_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
+  mvn -pl paimon-vector -am -DwildcardSuites=none -DfailIfNoTests=false \
+  '-Dtest=SharedCentroidTableTest#searchesMultipleFilesForOneCentroidInAnAppendedBatch' test
 ```

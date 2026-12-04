@@ -1050,12 +1050,10 @@ async fn evaluate_batch_vector_search_with_executor(
         .filter(|e| {
             e.kind == FileKind::Add
                 && is_vindex_index_type(&e.index_file.index_type)
-                && e.index_file.global_index_meta.as_ref().is_some_and(|m| {
-                    m.index_field_id == field_id
-                        && row_range.is_none_or(|r| {
-                            r.overlaps_inclusive(m.row_range_start, m.row_range_end)
-                        })
-                })
+                && e.index_file
+                    .global_index_meta
+                    .as_ref()
+                    .is_some_and(|m| m.index_field_id == field_id)
         })
         .collect();
 
@@ -1064,7 +1062,17 @@ async fn evaluate_batch_vector_search_with_executor(
         return Ok(vec![ScoredRowIds::empty(); result_count]);
     }
 
-    let (vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let (mut vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    if let Some(r) = row_range {
+        vector_search_entries.retain(|e| {
+            let m = e.index_file.global_index_meta.as_ref().unwrap();
+            r.overlaps_inclusive(m.row_range_start, m.row_range_end)
+        });
+        centroid_files.retain(|_, batch| {
+            let m = batch.anchor.index_file.global_index_meta.as_ref().unwrap();
+            r.overlaps_inclusive(m.row_range_start, m.row_range_end)
+        });
+    }
     let raw_index_type = sources
         .into_iter()
         .flatten()
@@ -1093,6 +1101,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     .as_ref()
                     .map(|meta| RowRange::new(meta.row_range_start, meta.row_range_end))
             })
+            .filter(|m| row_range.is_none_or(|r| r.overlaps_inclusive(m.from(), m.to())))
             .collect(),
     );
     let mut indexed_searches = Cow::Borrowed(vector_searches);
@@ -1305,7 +1314,13 @@ async fn evaluate_batch_vector_search_with_executor(
                 let name = entry.index_file.file_name.as_str();
                 let centroid_files: Vec<_> = centroid_files
                     .remove(name)
-                    .map(|group| group.files.into_iter().cloned().collect())
+                    .map(|group| {
+                        let mut files = group.files.into_iter().cloned().collect::<Vec<_>>();
+                        if group.anchor != group.router {
+                            files.push(group.router.clone());
+                        }
+                        files
+                    })
                     .unwrap_or_default();
                 let meta = entry.index_file.global_index_meta.as_ref().unwrap();
                 let prefilter_deleted = !centroid_files.is_empty() || list_scoring.is_some();

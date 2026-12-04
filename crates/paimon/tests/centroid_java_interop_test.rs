@@ -19,7 +19,7 @@ use paimon::spec::{
     ArrayType, BigIntType, DataEvolutionIndexSourceMeta, DataType, Datum, FloatType, IndexFileMeta,
     IndexManifest, IntType, Predicate, PredicateBuilder, Schema, SchemaChange, VarCharType,
 };
-use paimon::table::{SearchScanSplit, Table};
+use paimon::table::{SearchScanSplit, Table, VectorScanPlan};
 use paimon::Options;
 use std::collections::HashMap;
 use std::path::Path;
@@ -481,4 +481,85 @@ async fn write_rust_centroid_warehouse() {
     .await;
     build(&metrics, "cos", "ivf-flat", "cosine", "1", &[]).await;
     build(&metrics, "ip", "ivf-flat", "inner_product", "1", &[]).await;
+}
+
+#[tokio::test]
+async fn searches_shared_java_router_across_sparse_appended_batches() {
+    let fixture = java_fixture::unpack();
+    let table = catalog(&fixture.path().join("warehouse"))
+        .get_table(&Identifier::new("default", "MyTable"))
+        .await
+        .unwrap();
+    let files = index_files(&table, "v").await;
+    let appended: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            file.global_index_meta.as_ref().unwrap().row_range_start == 4
+                && descriptor(file)[9] == b'S'
+        })
+        .collect();
+    assert_eq!(appended.len(), 2);
+    assert!(appended
+        .iter()
+        .all(|file| descriptor(file)[10..14] == 0i32.to_be_bytes() && file.row_count == 1));
+
+    for (mode, predicate, expected) in [
+        ("fast", None, vec![1, 2, 4, 6]),
+        ("detail", None, vec![1, 2, 3, 4, 6]),
+        (
+            "fast",
+            Some(
+                PredicateBuilder::new(table.schema().fields())
+                    .equal("id", Datum::Int(6))
+                    .unwrap(),
+            ),
+            vec![6],
+        ),
+    ] {
+        let mut builder = table.new_vector_search_builder();
+        builder
+            .with_vector_column("v")
+            .with_query_vector(vec![0., 0.])
+            .with_limit(10)
+            .with_options(HashMap::from([(
+                "vector-index.search-mode".into(),
+                mode.into(),
+            )]));
+        if let Some(predicate) = predicate {
+            builder.with_filter(predicate);
+        }
+        let plan = builder.new_scan().unwrap().plan().await.unwrap();
+        let mut ids = builder
+            .new_read()
+            .unwrap()
+            .read(plan)
+            .await
+            .unwrap()
+            .row_ids()
+            .unwrap()
+            .row_ids
+            .clone();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+
+    let mut nearest = table.new_vector_search_builder();
+    nearest
+        .with_vector_column("v")
+        .with_query_vector(vec![6., 0.])
+        .with_limit(1)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]));
+    let plan = nearest.new_scan().unwrap().plan().await.unwrap();
+    let split = plan.splits().iter().find(|split| matches!(
+        split, SearchScanSplit::Index { row_range, .. } if row_range.overlaps_inclusive(6, 6)
+    )).unwrap();
+    let selected = VectorScanPlan::new(plan.snapshot().cloned(), vec![split.clone()]).unwrap();
+    let transported = serde_json::from_slice(&serde_json::to_vec(&selected).unwrap()).unwrap();
+    let result = nearest.new_read().unwrap().read(transported).await.unwrap();
+    let rows = result.row_ids().unwrap();
+    assert_eq!(rows.row_ids, [6]);
+    assert_eq!(rows.scores, [1.0]);
 }

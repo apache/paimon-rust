@@ -123,9 +123,26 @@ impl<'a> Descriptor<'a> {
         }
     }
 
+    fn shard_parts(&self) -> Result<(i64, Option<&'a [u8]>)> {
+        let bytes = self.payload.unwrap_or_default();
+        match bytes.len() {
+            0 | 4 => Ok((0, self.payload)),
+            8 | 12 => {
+                let (payload, suffix) = bytes.split_at(bytes.len() - 8);
+                let offset = i64::from_be_bytes(suffix.try_into().unwrap());
+                if offset <= 0 {
+                    return Err(invalid("Invalid centroid shard row ID offset"));
+                }
+                Ok((offset, (!payload.is_empty()).then_some(payload)))
+            }
+            _ => Err(invalid("Invalid centroid shard payload")),
+        }
+    }
+
     pub(super) fn local_nlist(&self) -> Result<usize> {
         let bytes: [u8; 4] = self
-            .payload
+            .shard_parts()?
+            .1
             .and_then(|payload| payload.try_into().ok())
             .ok_or_else(|| invalid("Invalid centroid shard local nlist"))?;
         let count = i32::from_be_bytes(bytes);
@@ -140,11 +157,17 @@ pub(super) fn stores_local_nlist(index_type: &str, metric: MetricType) -> bool {
     metric == MetricType::L2 && matches!(index_type, "ivf-flat" | "ivf-pq")
 }
 
+pub(super) struct Shard<'a> {
+    pub(super) entry: &'a IndexManifestEntry,
+    pub(super) local_nlist: Option<usize>,
+}
+
 pub(super) struct Generation<'a> {
+    /// Range of this batch. Appends reuse an earlier batch's router.
+    pub(super) anchor: &'a IndexManifestEntry,
     pub(super) router: &'a IndexManifestEntry,
     pub(super) descriptor: Descriptor<'a>,
-    pub(super) shards: BTreeMap<usize, &'a IndexManifestEntry>,
-    pub(super) local_nlists: BTreeMap<usize, usize>,
+    pub(super) shards: BTreeMap<usize, Vec<Shard<'a>>>,
     pub(super) bitmaps: BTreeMap<i32, &'a IndexManifestEntry>,
     pub(super) bitmap_schema_id: Option<i64>,
     pub(super) range_size: u64,
@@ -152,16 +175,19 @@ pub(super) struct Generation<'a> {
     pub(super) files: Vec<&'a IndexManifestEntry>,
 }
 
-type GenerationKey<'a> = (&'a [u8], i32, &'a str, i32, i64, i64);
+type IndexKey<'a> = (&'a [u8], i32, &'a str, i32);
+type GenerationKey<'a> = (IndexKey<'a>, i64, i64);
 
 fn generation_key(entry: &IndexManifestEntry) -> GenerationKey<'_> {
     let file = &entry.index_file;
     let meta = file.global_index_meta.as_ref().unwrap();
     (
-        &entry.partition,
-        entry.bucket,
-        &file.index_type,
-        meta.index_field_id,
+        (
+            &entry.partition,
+            entry.bucket,
+            &file.index_type,
+            meta.index_field_id,
+        ),
         meta.row_range_start,
         meta.row_range_end,
     )
@@ -173,7 +199,7 @@ pub(super) fn check_complete_retirement(
 ) -> Result<()> {
     let retired: HashSet<_> = retired.iter().map(generation_key).collect();
     for generation in group(retained)? {
-        if retired.contains(&generation_key(generation.router)) {
+        if retired.contains(&generation_key(generation.anchor)) {
             return Err(invalid(format!(
                 "Cannot partially retire a complete centroid generation for '{}'",
                 generation.router.index_file.file_name
@@ -186,139 +212,247 @@ pub(super) fn check_complete_retirement(
 pub(super) fn group<'a>(
     entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
 ) -> Result<Vec<Generation<'a>>> {
-    // Group by range and partition as well as index identity. A complete
-    // generation can be moved to a new range by a constant row-ID offset.
+    group_batches(entries, false)
+}
+
+/// Each batch in a new Rust build comes from one source snapshot.
+pub(super) fn group_additions<'a>(
+    entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
+) -> Result<Vec<Generation<'a>>> {
+    group_batches(entries, true)
+}
+
+fn group_batches<'a>(
+    entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
+    require_same_source: bool,
+) -> Result<Vec<Generation<'a>>> {
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    let mut routers = BTreeMap::new();
     for entry in entries {
-        let file = &entry.index_file;
-        let Some(descriptor) = Descriptor::parse(file)? else {
+        let Some(descriptor) = Descriptor::parse(&entry.index_file)? else {
             continue;
         };
-        grouped
-            .entry(generation_key(entry))
-            .or_default()
-            .push((entry, descriptor));
+        let key = generation_key(entry);
+        if matches!(descriptor.role, Role::Router(_))
+            && routers
+                .insert((key.0, key.1), (entry, descriptor))
+                .is_some()
+        {
+            return Err(invalid("Multiple centroid routing models"));
+        }
+        grouped.entry(key).or_default().push((entry, descriptor));
     }
+    let mut last = None;
     grouped
-        .into_values()
-        .map(|files| {
-            let (router, descriptor) = files
-                .iter()
-                .find(|(_, desc)| matches!(desc.role, Role::Router(_)))
-                .ok_or_else(|| invalid("Centroid generation has no routing model"))?;
-            let router = *router;
-            let mut shards = BTreeMap::new();
-            let mut local_nlists = BTreeMap::new();
-            let mut bitmaps = BTreeMap::new();
-            let mut vector_count = 0u64;
-            let mut router_count = 0;
-            let Role::Router(nlist) = descriptor.role else {
-                unreachable!()
-            };
-            let meta = router.index_file.global_index_meta.as_ref().unwrap();
-            let range_len =
-                meta.row_range_end
-                    .checked_sub(meta.row_range_start)
-                    .and_then(|n| n.checked_add(1))
-                    .filter(|&n| meta.row_range_start >= 0 && n > 0)
-                    .ok_or_else(|| invalid("Invalid centroid row range"))? as u64;
-            let invalid = || {
-                invalid(format!(
-                    "Incomplete or conflicting centroid generation for '{}'",
-                    router.index_file.file_name
-                ))
-            };
-            let metric = descriptor.router_metric()?;
-            let has_local_nlist = stores_local_nlist(&router.index_file.index_type, metric);
-            let extra = meta.extra_field_ids.as_deref().unwrap_or_default();
-            if extra.contains(&meta.index_field_id)
-                || extra
-                    .iter()
-                    .enumerate()
-                    .any(|(i, field)| extra[..i].contains(field))
-            {
-                return Err(invalid());
+        .into_iter()
+        .map(|((definition, start, end), files)| {
+            if last.is_some_and(|(previous, to)| previous == definition && start <= to) {
+                return Err(invalid("Overlapping centroid batch ranges"));
             }
-            for (entry, desc) in &files {
-                let file = &entry.index_file;
-                let file_meta = file.global_index_meta.as_ref().unwrap();
-                if file.file_size < 0
-                    || file.row_count < 0
-                    || file_meta.source_meta != meta.source_meta
-                    || file_meta.extra_field_ids != meta.extra_field_ids
+            last = Some((definition, end));
+            let offset = files
+                .iter()
+                .find_map(|(_, d)| match d.role {
+                    Role::Shard(_) => Some(d.shard_parts().map(|parts| parts.0)),
+                    Role::Router(_) => Some(Ok(0)),
+                    Role::Bitmap(_) => None,
+                })
+                .transpose()?
+                .ok_or_else(|| invalid("Missing centroid shard or router"))?;
+            let model = start
+                .checked_sub(offset)
+                .ok_or_else(|| invalid("Invalid centroid router origin"))?;
+            let &(router, descriptor) = routers
+                .get(&(definition, model))
+                .ok_or_else(|| invalid("Centroid generation has no routing model"))?;
+            validate_batch(router, descriptor, files, require_same_source)
+        })
+        .collect()
+}
+
+/// A distributed task carries the physical model together with just the batch it scans.
+pub(super) fn task_batch<'a>(
+    entries: &'a [IndexManifestEntry],
+    anchor: &IndexManifestEntry,
+) -> Result<Generation<'a>> {
+    let mut model = None;
+    let mut files = Vec::new();
+    if !Descriptor::is_wrapped(&anchor.index_file) {
+        return Err(invalid("Centroid work requires an indexed batch"));
+    }
+    let key = generation_key(anchor);
+    for entry in entries {
+        let descriptor = Descriptor::parse(&entry.index_file)?
+            .ok_or_else(|| invalid("Missing centroid descriptor"))?;
+        let entry_key = generation_key(entry);
+        if matches!(descriptor.role, Role::Router(_)) {
+            if entry_key.0 != key.0 || model.replace((entry, descriptor)).is_some() {
+                return Err(invalid("Invalid centroid task routing model"));
+            }
+            if entry_key != key {
+                continue;
+            }
+        } else if entry_key != key {
+            return Err(invalid("Invalid centroid task range"));
+        }
+        files.push((entry, descriptor));
+    }
+    let (router, descriptor) =
+        model.ok_or_else(|| invalid("Missing centroid task routing model"))?;
+    let batch = validate_batch(router, descriptor, files, false)?;
+    if batch.anchor != anchor {
+        return Err(invalid("Centroid work does not match its batch"));
+    }
+    Ok(batch)
+}
+
+fn validate_batch<'a>(
+    router: &'a IndexManifestEntry,
+    descriptor: Descriptor<'a>,
+    files: Vec<(&'a IndexManifestEntry, Descriptor<'a>)>,
+    require_same_source: bool,
+) -> Result<Generation<'a>> {
+    let anchor = files
+        .iter()
+        .find(|(_, d)| matches!(d.role, Role::Router(_)))
+        .or_else(|| files.iter().find(|(_, d)| matches!(d.role, Role::Shard(_))))
+        .map(|(entry, _)| *entry)
+        .ok_or_else(|| invalid("Missing centroid batch files"))?;
+    let mut shards = BTreeMap::<_, Vec<_>>::new();
+    let mut shard_paths = HashSet::new();
+    let mut bitmaps = BTreeMap::new();
+    let mut bitmap_schema_id = None;
+    let mut vector_count = 0u64;
+    let mut router_count = 0;
+    let Role::Router(nlist) = descriptor.role else {
+        unreachable!()
+    };
+    let meta = anchor.index_file.global_index_meta.as_ref().unwrap();
+    let router_meta = router.index_file.global_index_meta.as_ref().unwrap();
+    let offset = meta
+        .row_range_start
+        .checked_sub(router_meta.row_range_start)
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| invalid("Invalid centroid router origin"))?;
+    if meta.extra_field_ids != router_meta.extra_field_ids
+        || (offset > 0 && (nlist == 0 || router_meta.row_range_end >= meta.row_range_start))
+    {
+        return Err(invalid("Invalid shared centroid routing model"));
+    }
+    let range_len = meta
+        .row_range_end
+        .checked_sub(meta.row_range_start)
+        .and_then(|n| n.checked_add(1))
+        .filter(|&n| meta.row_range_start >= 0 && n > 0)
+        .ok_or_else(|| invalid("Invalid centroid row range"))? as u64;
+    let invalid = || {
+        invalid(format!(
+            "Incomplete or conflicting centroid generation for '{}'",
+            router.index_file.file_name
+        ))
+    };
+    let metric = descriptor.router_metric()?;
+    let has_local_nlist = stores_local_nlist(&router.index_file.index_type, metric);
+    let extra = meta.extra_field_ids.as_deref().unwrap_or_default();
+    if extra.contains(&meta.index_field_id)
+        || extra
+            .iter()
+            .enumerate()
+            .any(|(i, field)| extra[..i].contains(field))
+    {
+        return Err(invalid());
+    }
+    for (entry, desc) in &files {
+        let file = &entry.index_file;
+        let file_meta = file.global_index_meta.as_ref().unwrap();
+        if file.file_size < 0
+            || file.row_count < 0
+            || ((offset == 0 || require_same_source) && file_meta.source_meta != meta.source_meta)
+            || file_meta.extra_field_ids != meta.extra_field_ids
+        {
+            return Err(invalid());
+        }
+        let source = || {
+            DataEvolutionIndexSourceMeta::deserialize(
+                file_meta.source_meta.as_deref().ok_or_else(invalid)?,
+            )
+        };
+        match desc.role {
+            Role::Router(count) => {
+                router_count += 1;
+                if file.row_count != 0 || (file.file_size == 0) != (count == 0) {
+                    return Err(invalid());
+                }
+            }
+            Role::Shard(id) => {
+                if file.file_size == 0
+                    || file.row_count == 0
+                    || id >= nlist
+                    || desc.shard_parts()?.0 != offset
+                    || !shard_paths.insert(file.external_path.as_deref().unwrap_or(&file.file_name))
                 {
                     return Err(invalid());
                 }
-                match desc.role {
-                    Role::Router(count) => {
-                        router_count += 1;
-                        if file.row_count != 0 || (file.file_size == 0) != (count == 0) {
-                            return Err(invalid());
-                        }
-                    }
-                    Role::Shard(id) => {
-                        if file.file_size == 0
-                            || file.row_count == 0
-                            || id >= nlist
-                            || shards.insert(id, *entry).is_some()
-                        {
-                            return Err(invalid());
-                        }
-                        if has_local_nlist {
-                            local_nlists.insert(id, desc.local_nlist()?);
-                        } else if desc.payload.is_some() {
-                            return Err(invalid());
-                        }
-                        vector_count = vector_count
-                            .checked_add(file.row_count as u64)
-                            .ok_or_else(invalid)?;
-                    }
-                    Role::Bitmap(id) => {
-                        let field = id as i32;
-                        if !extra.contains(&field)
-                            || file.file_size == 0
-                            || bitmaps.insert(field, *entry).is_some()
-                        {
-                            return Err(invalid());
-                        }
-                    }
+                if offset > 0 {
+                    source()?;
                 }
+                let local_nlist = if has_local_nlist {
+                    Some(desc.local_nlist()?)
+                } else {
+                    if desc.shard_parts()?.1.is_some() {
+                        return Err(invalid());
+                    }
+                    None
+                };
+                shards
+                    .entry(id)
+                    .or_default()
+                    .push(Shard { entry, local_nlist });
+                vector_count = vector_count
+                    .checked_add(file.row_count as u64)
+                    .ok_or_else(invalid)?;
             }
-            if router_count != 1 || vector_count > range_len || (nlist != 0 && vector_count == 0) {
-                return Err(invalid());
-            }
-            let expected_bitmaps = if vector_count == 0 { 0 } else { extra.len() };
-            if bitmaps.len() != expected_bitmaps
-                || bitmaps
-                    .values()
-                    .any(|entry| entry.index_file.row_count as u64 != vector_count)
-            {
-                return Err(invalid());
-            }
-            let bitmap_schema_id = if bitmaps.is_empty() {
-                None
-            } else {
-                let source = meta.source_meta.as_deref().ok_or_else(invalid)?;
-                let schema_id =
-                    DataEvolutionIndexSourceMeta::deserialize(source)?.source_schema_id();
-                if schema_id < 0 {
+            Role::Bitmap(id) => {
+                let field = id as i32;
+                let schema_id = source()?.source_schema_id();
+                if schema_id < 0
+                    || bitmap_schema_id
+                        .replace(schema_id)
+                        .is_some_and(|old| old != schema_id)
+                    || !extra.contains(&field)
+                    || file.file_size == 0
+                    || bitmaps.insert(field, *entry).is_some()
+                {
                     return Err(invalid());
                 }
-                Some(schema_id)
-            };
-            Ok(Generation {
-                router,
-                descriptor: *descriptor,
-                shards,
-                local_nlists,
-                bitmaps,
-                bitmap_schema_id,
-                range_size: range_len,
-                vector_count,
-                files: files.into_iter().map(|(entry, _)| entry).collect(),
-            })
-        })
-        .collect()
+            }
+        }
+    }
+    if router_count != usize::from(offset == 0)
+        || vector_count > range_len
+        || (nlist != 0 && vector_count == 0)
+    {
+        return Err(invalid());
+    }
+    let expected_bitmaps = if vector_count == 0 { 0 } else { extra.len() };
+    if bitmaps.len() != expected_bitmaps
+        || bitmaps
+            .values()
+            .any(|entry| entry.index_file.row_count as u64 != vector_count)
+    {
+        return Err(invalid());
+    }
+    Ok(Generation {
+        anchor,
+        router,
+        descriptor,
+        shards,
+        bitmaps,
+        bitmap_schema_id,
+        range_size: range_len,
+        vector_count,
+        files: files.into_iter().map(|(entry, _)| entry).collect(),
+    })
 }
 
 pub(super) struct Router {

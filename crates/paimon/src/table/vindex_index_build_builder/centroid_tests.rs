@@ -124,9 +124,11 @@ async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
     assert!(groups
         .iter()
         .all(|group| group.shards.len() == 2 && group.vector_count == 8));
-    for shard in groups.iter().flat_map(|group| group.shards.values()) {
-        let descriptor = Descriptor::parse(&shard.index_file).unwrap().unwrap();
-        assert_eq!(descriptor.local_nlist().unwrap(), 2);
+    for shard in groups
+        .iter()
+        .flat_map(|group| group.shards.values().flatten())
+    {
+        assert_eq!(shard.local_nlist, Some(2));
     }
     assert!(initial.iter().all(|old| !indexed.contains(old)));
 
@@ -461,9 +463,10 @@ async fn centroid_query_reads_java_model_and_native_shards_with_rebased_labels()
     let group = &groups[0];
     assert_eq!(group.descriptor.role, Role::Router(2));
     assert_eq!(group.descriptor.router_metric().unwrap(), MetricType::L2);
-    assert_eq!(group.local_nlists, [(0, 1), (1, 1)].into());
+    assert_eq!(group.shards[&0][0].local_nlist, Some(1));
+    assert_eq!(group.shards[&1][0].local_nlist, Some(1));
     assert_eq!(
-        Descriptor::parse(&group.shards[&0].index_file)
+        Descriptor::parse(&group.shards[&0][0].entry.index_file)
             .unwrap()
             .unwrap()
             .role,
@@ -563,7 +566,10 @@ async fn centroid_query_reads_java_model_and_native_shards_with_rebased_labels()
     writer.add_vectors(&[4, 3], &vectors, 2).unwrap();
     let mut bytes = Vec::new();
     writer.write(&mut PosWriter::new(&mut bytes)).unwrap();
-    assert_eq!(bytes.len(), group.shards[&1].index_file.file_size as usize);
+    assert_eq!(
+        bytes.len(),
+        group.shards[&1][0].entry.index_file.file_size as usize
+    );
     table
         .file_io()
         .new_output(&format!("{path}/index/shard-1.index"))
@@ -691,7 +697,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
                 .file_io()
                 .delete_file(&format!(
                     "{path}/index/{}",
-                    group.shards[&centroid].index_file.file_name
+                    group.shards[&centroid][0].entry.index_file.file_name
                 ))
                 .await
                 .unwrap();

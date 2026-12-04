@@ -17,7 +17,10 @@
 
 use super::*;
 use crate::io::{FileIO, FileIOBuilder};
-use crate::spec::{BinaryRow, FileKind, GlobalIndexMeta, IndexFileMeta, VectorIndexOptions};
+use crate::spec::{
+    BinaryRow, DataEvolutionIndexSourceMeta, FileKind, GlobalIndexMeta, IndexFileMeta,
+    VectorIndexOptions,
+};
 use crate::vector_search::GlobalIndexIOMeta;
 use paimon_vindex_core::io::PosWriter;
 use paimon_vindex_core::ivfflat::IVFFlatIndex;
@@ -80,7 +83,7 @@ fn entry(role: Role, size: usize, rows: usize, payload: Option<&[u8]>) -> IndexM
     let file_name = match role {
         Role::Router(_) => "router".into(),
         Role::Shard(id) => format!("shard-{id}"),
-        _ => unreachable!(),
+        Role::Bitmap(id) => format!("bitmap-{id}"),
     };
     IndexManifestEntry {
         version: 1,
@@ -103,6 +106,55 @@ fn entry(role: Role, size: usize, rows: usize, payload: Option<&[u8]>) -> IndexM
                 source_meta: None,
             }),
         },
+    }
+}
+
+#[test]
+fn appended_bitmap_schema_comes_from_the_bitmap_files() {
+    let source = |snapshot, schema| {
+        Some(
+            DataEvolutionIndexSourceMeta::new_with_schema_id(snapshot, schema)
+                .unwrap()
+                .serialize(),
+        )
+    };
+    let mut router = entry(Role::Router(1), 8, 0, Some(b"cosine"));
+    let mut shard = entry(Role::Shard(0), 8, 1, Some(&10_i64.to_be_bytes()));
+    let mut first = entry(Role::Bitmap(1), 8, 1, None);
+    let mut second = entry(Role::Bitmap(2), 8, 1, None);
+    for (file, start, build) in [
+        (&mut router, 0, source(1, 0)),
+        (&mut shard, 10, source(2, -1)),
+        (&mut first, 10, source(3, 7)),
+        (&mut second, 10, source(4, 7)),
+    ] {
+        let meta = file.index_file.global_index_meta.as_mut().unwrap();
+        meta.row_range_start = start;
+        meta.row_range_end = start;
+        meta.extra_field_ids = Some(vec![1, 2]);
+        meta.source_meta = build;
+    }
+    let files = [router, shard, first, second];
+    assert_eq!(
+        centroid_index::task_batch(&files, &files[1])
+            .unwrap()
+            .bitmap_schema_id,
+        Some(7)
+    );
+    for (index, bad_source) in [
+        (3, source(4, 8)),
+        (3, source(4, -1)),
+        (3, None),
+        (1, Some(vec![0])),
+    ] {
+        let mut invalid = files.clone();
+        let meta = invalid[index]
+            .index_file
+            .global_index_meta
+            .as_mut()
+            .unwrap();
+        meta.source_meta = bad_source;
+        assert!(centroid_index::task_batch(&invalid, &invalid[1]).is_err());
     }
 }
 
@@ -231,4 +283,45 @@ async fn joint_routes_use_four_shards_only_with_matching_local_nlists() {
     assert_eq!(actual[0].scores, joint[0].scores);
     assert_eq!(actual[1].row_ids, fallback[1].row_ids);
     assert_eq!(actual[1].scores, fallback[1].scores);
+
+    // Joint probing requires one physical file per selected centroid.
+    let bytes = flat_shard(64, 101.0, 7 * ROWS, 3);
+    let mut sibling = entry(
+        Role::Shard(0),
+        bytes.len(),
+        ROWS,
+        Some(&64i32.to_be_bytes()),
+    );
+    sibling.index_file.file_name = "sibling".into();
+    store(&io, &sibling, bytes).await;
+    entries[8] = sibling;
+    let same_centroid = run(
+        &io,
+        &entries,
+        &[0.0],
+        HashMap::from([("centroid.nprobe".into(), "1".into())]),
+    )
+    .await;
+    assert!(same_centroid[0].row_ids.iter().any(|&id| id < ROWS as u64));
+    assert!(same_centroid[0]
+        .row_ids
+        .iter()
+        .any(|&id| id >= (7 * ROWS) as u64));
+    let standard = run(
+        &io,
+        &entries,
+        &[0.0],
+        HashMap::from([("centroid.nprobe".into(), "8".into())]),
+    )
+    .await;
+    let auto = run(&io, &entries, &[0.0], HashMap::new()).await;
+    assert_eq!(auto[0].row_ids, standard[0].row_ids);
+    assert!(auto[0].row_ids.iter().all(|&id| id >= (4 * ROWS) as u64));
+
+    let mut invalid_sibling = entry(Role::Shard(0), 128, ROWS, Some(&0i32.to_be_bytes()));
+    invalid_sibling.index_file.file_name = "invalid-sibling".into();
+    entries[8] = invalid_sibling;
+    assert!(
+        matches!(centroid_index::group(&entries), Err(e) if e.to_string().contains("Invalid centroid shard local nlist"))
+    );
 }
