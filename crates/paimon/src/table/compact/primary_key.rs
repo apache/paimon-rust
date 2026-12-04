@@ -350,11 +350,15 @@ fn new_reader_with_projection(
         Some(resources) => Arc::new(budget.with_resources(resources.clone()).without_prefetch()),
         None => Arc::new(budget.without_prefetch()),
     };
+    // Compaction and its indexes operate on stored instants. Converting here
+    // would persist the display offset and apply it again on the next scan.
+    let mut table_options = schema.options().clone();
+    table_options.remove("orc.timestamp-ltz.legacy.time-zone");
     Ok(KeyValueFileReader::new(
         table.file_io().clone(),
         KeyValueReadConfig {
             table_name: table.identifier().full_name(),
-            table_options: schema.options().clone(),
+            table_options,
             schema_manager: table.schema_manager().clone(),
             table_schema_id: schema.id(),
             table_fields: schema.fields().to_vec(),

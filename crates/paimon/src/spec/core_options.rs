@@ -990,6 +990,20 @@ impl<'a> CoreOptions<'a> {
         }
     }
 
+    pub(crate) fn orc_legacy_ltz(&self) -> bool {
+        self.options
+            .get("orc.timestamp-ltz.legacy.type")
+            .is_none_or(|value| !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Only a non-UTC legacy zone changes the numeric value of a stored ORC instant.
+    pub(crate) fn orc_legacy_ltz_zone(&self) -> Option<&'a str> {
+        self.options
+            .get("orc.timestamp-ltz.legacy.time-zone")
+            .map(String::as_str)
+            .filter(|zone| *zone != "UTC" && self.orc_legacy_ltz())
+    }
+
     /// Whether raw data-file reads use FileIndex pruning. Default is true.
     pub fn file_index_read_enabled(&self) -> bool {
         self.options

@@ -305,6 +305,34 @@ pub(super) fn key_value_fields_extractor(
     }
 }
 
+fn stored_key_field(field: &DataField) -> DataField {
+    field
+        .clone()
+        .with_name(format!("_KEY_{}", field.name()))
+        .with_id(field.id() + KEY_FIELD_ID_START)
+}
+
+/// ORC and other formats can present the same stored instant differently.
+pub(super) fn storage_primary_keys<'a>(
+    fields: &[DataField],
+    keys: &'a [String],
+    options: CoreOptions<'_>,
+) -> std::borrow::Cow<'a, [String]> {
+    if options.orc_legacy_ltz_zone().is_none() {
+        return std::borrow::Cow::Borrowed(keys);
+    }
+    std::borrow::Cow::Owned(
+        keys.iter()
+            .filter(|key| {
+                !fields
+                    .iter()
+                    .any(|field| field.name() == key.as_str() && field.data_type().contains_ltz())
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 pub(super) fn key_value_data_schema_fields(
     file_fields: &[DataField],
     trimmed_primary_keys: &[String],
@@ -318,12 +346,7 @@ pub(super) fn key_value_data_schema_fields(
                 message: format!("KV key field '{name}' is absent from the file schema"),
                 source: None,
             })?;
-        physical.push(
-            field
-                .clone()
-                .with_name(format!("_KEY_{name}"))
-                .with_id(field.id() + KEY_FIELD_ID_START),
-        );
+        physical.push(stored_key_field(field));
     }
     physical.push(DataField::new(
         SEQUENCE_NUMBER_FIELD_ID,
@@ -432,7 +455,11 @@ impl KeyValueFileReader {
         let pushdown_predicates = retain_primary_key_conjuncts(
             &config.predicates,
             &config.table_fields,
-            &config.primary_keys,
+            &storage_primary_keys(
+                &config.table_fields,
+                &config.primary_keys,
+                CoreOptions::new(&config.table_options),
+            ),
         );
         let include_file_levels = config.merge_engine == MergeEngine::FirstRow
             || config
@@ -749,13 +776,6 @@ impl KeyValueFileReader {
         internal_read_type.push(value_kind_field);
         internal_read_type.extend(user_fields.clone());
 
-        let internal_schema = crate::arrow::build_read_arrow_schema(&internal_read_type)?;
-        let merge_input_schema = if self.include_file_levels {
-            schema_with_level(internal_schema.as_ref())?
-        } else {
-            internal_schema
-        };
-
         // Output schema: user's read_type order
         let output_schema = crate::arrow::build_read_arrow_schema(&self.config.read_type)?;
 
@@ -798,7 +818,7 @@ impl KeyValueFileReader {
             .unzip();
 
         // If sequence.field is configured, find each field's index in the internal schema.
-        let user_sequence_indices: Vec<usize> = self
+        let mut user_sequence_indices: Vec<usize> = self
             .config
             .sequence_fields
             .iter()
@@ -809,6 +829,46 @@ impl KeyValueFileReader {
                     .map(|p| p + 2)
             })
             .collect();
+
+        // Compare primary keys and user sequence fields by their stored instant.
+        // A legacy wall clock can repeat or reverse order during a DST overlap.
+        let legacy_orc = CoreOptions::new(&self.config.table_options)
+            .orc_legacy_ltz_zone()
+            .is_some()
+            && data_splits
+                .iter()
+                .any(|split| split.data_files().iter().any(|file| file.is_orc()));
+        let mut merge_fields = internal_read_type.clone();
+        let mut stored_sources = Vec::new();
+        let mut sort_key_indices = key_indices.clone();
+        if legacy_orc {
+            for index in sort_key_indices
+                .iter_mut()
+                .chain(&mut user_sequence_indices)
+            {
+                let field = &internal_read_type[*index];
+                if field.data_type().contains_ltz() {
+                    // A column can be both a primary key and a sequence field.
+                    if let Some(pos) = stored_sources.iter().position(|source| source == index) {
+                        *index = internal_read_type.len() + pos;
+                    } else {
+                        stored_sources.push(*index);
+                        *index = merge_fields.len();
+                        merge_fields.push(stored_key_field(field));
+                    }
+                }
+            }
+        }
+        let stored_field_ids: Vec<_> = stored_sources
+            .iter()
+            .map(|&i| internal_read_type[i].id())
+            .collect();
+        let run_schema = crate::arrow::build_read_arrow_schema(&merge_fields)?;
+        let merge_input_schema = if self.include_file_levels {
+            schema_with_level(run_schema.as_ref())?
+        } else {
+            run_schema.clone()
+        };
 
         // Build the reorder mapping: merge output is [keys..., values...],
         // but user wants them in read_type order.
@@ -851,8 +911,9 @@ impl KeyValueFileReader {
         let config = self.config;
         let table_schema_id = config.table_schema_id;
         let pushdown_predicates = self.pushdown_predicates;
-        let file_index_read_enabled =
-            CoreOptions::new(&config.table_options).file_index_read_enabled();
+        let options = CoreOptions::new(&config.table_options);
+        let file_index_read_enabled = options.file_index_read_enabled();
+        let orc_legacy_ltz = options.orc_legacy_ltz();
         #[cfg(test)]
         let input_batch_sizes = self.input_batch_sizes;
 
@@ -942,6 +1003,11 @@ impl KeyValueFileReader {
                         .with_parquet_read_budget(group_parquet_read_budget.clone())
                         .with_table_options(config.table_options.clone())
                         .with_mosaic_prefetch(config.mosaic_prefetch);
+                        let stored_reader = (!stored_sources.is_empty())
+                            .then(|| reader.clone().with_read_type(merge_fields.clone()));
+                        let stored_sources = stored_sources.clone();
+                        let stored_field_ids = stored_field_ids.clone();
+                        let run_schema = run_schema.clone();
                         let run_schema_manager = config.schema_manager.clone();
                         let run_table_fields = config.table_fields.clone();
                         let run_primary_keys = config.primary_keys.clone();
@@ -964,8 +1030,17 @@ impl KeyValueFileReader {
                                     .as_ref()
                                     .map(|schema| schema.trimmed_primary_keys());
                                 let key_names = file_key_names.as_deref().unwrap_or(&run_primary_keys);
-                                let data_schema_fields =
-                                    key_value_data_schema_fields(file_fields, key_names)?;
+                                let orc = file_meta.is_orc();
+                                let mut data_schema_fields = key_value_data_schema_fields(file_fields, key_names)?;
+                                if orc {
+                                    // Expose raw sequence values under their file-schema IDs and names,
+                                    // just like the raw key columns in a thin KV file.
+                                    for field in file_fields.iter().filter(|f| stored_field_ids.contains(&f.id())) {
+                                        if !key_names.iter().any(|key| key == field.name()) {
+                                            data_schema_fields.push(stored_key_field(field));
+                                        }
+                                    }
+                                }
                                 // Only the PK-only predicate projection may run before
                                 // sort-merge. A value index can match an old version of
                                 // a key, so it must not prune merge inputs here.
@@ -977,6 +1052,7 @@ impl KeyValueFileReader {
                                         &run_table_fields,
                                         file_fields,
                                         &run_index_predicates,
+                                        orc_legacy_ltz,
                                     ).await? {
                                         FileIndexResult::Skip => continue,
                                         FileIndexResult::Selection(selection)
@@ -1003,7 +1079,8 @@ impl KeyValueFileReader {
                                     None => None,
                                 };
                                 let file_level = file_meta.level;
-                                let mut file_stream = reader.read_single_file_stream_with_schema_and_local_ranges(
+                                let file_reader = if orc { stored_reader.as_ref().unwrap_or(&reader) } else { &reader };
+                                let mut file_stream = file_reader.read_single_file_stream_with_schema_and_local_ranges(
                                     split.as_ref(),
                                     file_meta,
                                     data_fields,
@@ -1012,7 +1089,15 @@ impl KeyValueFileReader {
                                     local_row_ranges,
                                 )?;
                                 while let Some(batch) = file_stream.next().await {
-                                    let batch = batch?;
+                                    let mut batch = batch?;
+                                    if !orc && !stored_sources.is_empty() {
+                                        let mut columns = batch.columns().to_vec();
+                                        columns.extend(stored_sources.iter().map(|&i| batch.column(i).clone()));
+                                        batch = RecordBatch::try_new(run_schema.clone(), columns).map_err(|e| Error::UnexpectedError {
+                                            message: format!("Failed to append stored merge keys: {e}"),
+                                            source: Some(Box::new(e)),
+                                        })?;
+                                    }
                                     if include_file_levels {
                                         yield with_level(batch, file_level)?;
                                     } else { yield batch; }
@@ -1065,12 +1150,13 @@ impl KeyValueFileReader {
                             merge_output_schema.clone(),
                             merge_function(&config, &merge_output_fields)?,
                         )
+                        .with_sort_key_indices(sort_key_indices.clone())
                         .with_user_sequence_descending(
                             !CoreOptions::new(&config.table_options)
                                 .sequence_field_sort_order_is_ascending(),
                         )
                         .with_batch_size(config.read_batch_size);
-                        let key_indices = key_indices.clone();
+                        let key_indices = sort_key_indices.clone();
                         let stream: ArrowRecordBatchStream = try_stream! {
                             let mut held: Option<RecordBatch> = None;
                             let mut rest: Option<ArrowRecordBatchStream> = None;
@@ -1119,6 +1205,7 @@ impl KeyValueFileReader {
                             merge_function(&config, &merge_output_fields)?,
                         )
                         .with_lookup(lookup.clone())
+                        .with_sort_key_indices(sort_key_indices.clone())
                         .with_user_sequence_descending(
                             !CoreOptions::new(&config.table_options)
                                 .sequence_field_sort_order_is_ascending(),
@@ -3230,6 +3317,300 @@ mod tests {
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
+    }
+
+    // Publish a thin external KV file: system columns followed by the user row.
+    // The table writer does not currently support writing LTZ columns to ORC.
+    async fn commit_ltz_orc(table: &Table, name: &str, first_sequence: i64, values: &RecordBatch) {
+        let rows = values.num_rows();
+        let mut fields = vec![
+            Arc::new(ArrowField::new(
+                SEQUENCE_NUMBER_FIELD_NAME,
+                ArrowDataType::Int64,
+                false,
+            )),
+            Arc::new(ArrowField::new(
+                VALUE_KIND_FIELD_NAME,
+                ArrowDataType::Int8,
+                false,
+            )),
+        ];
+        fields.extend(values.schema().fields().iter().cloned());
+        let mut columns: Vec<arrow_array::ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(
+                first_sequence..first_sequence + rows as i64,
+            )),
+            Arc::new(Int8Array::from_value(0, rows)), // INSERT
+        ];
+        columns.extend_from_slice(values.columns());
+        let physical = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = orc_rust::ArrowWriterBuilder::new(&mut bytes, physical.schema())
+            .try_build()
+            .unwrap();
+        writer.write(&physical).unwrap();
+        writer.close().unwrap();
+
+        let key = values
+            .schema()
+            .index_of(&table.schema().primary_keys()[0])
+            .unwrap();
+        let ty = table.schema().fields()[key].data_type();
+        let bound = |row| {
+            let datum = crate::spec::extract_datum_from_arrow(values, row, key, ty)
+                .unwrap()
+                .unwrap();
+            let mut key = crate::spec::BinaryRowBuilder::new(1);
+            key.write_datum(0, &datum, ty);
+            key.build_serialized()
+        };
+        let file = DataFileMeta {
+            file_size: bytes.len() as i64,
+            row_count: rows as i64,
+            min_key: bound(0),
+            max_key: bound(rows - 1),
+            key_stats: BinaryTableStats::empty(),
+            value_stats: BinaryTableStats::empty(),
+            min_sequence_number: first_sequence,
+            max_sequence_number: first_sequence + rows as i64 - 1,
+            value_stats_cols: Some(vec![]),
+            ..dummy_data_file(name.into())
+        };
+        let bucket = format!("{}/bucket-0", table.location());
+        table.file_io().mkdirs(&bucket).await.unwrap();
+        table
+            .file_io()
+            .new_output(&file.data_file_path(&bucket))
+            .unwrap()
+            .write(bytes.into())
+            .await
+            .unwrap();
+        table
+            .new_write_builder()
+            .new_commit()
+            .commit(vec![crate::table::CommitMessage::new(
+                crate::spec::EMPTY_SERIALIZED_ROW.clone(),
+                0,
+                vec![file],
+            )])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn merge_orc_ltz_primary_keys_across_dst_fall_back() {
+        use crate::spec::LocalZonedTimestampType;
+        use arrow_array::TimestampNanosecondArray;
+        const SECOND: i64 = 1_000_000_000;
+        // 05:00Z and 06:00Z both display as 01:00 in New York.
+        let first = 1_730_610_000;
+        for update_format in ["orc", "parquet"] {
+            let io = test_file_io();
+            let path = format!("memory:/fall-back-{update_format}");
+            setup_dirs(&io, &path).await;
+            let schema = Schema::builder()
+                .column(
+                    "ts",
+                    DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+                )
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["ts"])
+                .option("bucket", "1")
+                .option("file.format", "orc")
+                .option("write-only", "true")
+                .option("read.batch-size", "1")
+                .option("orc.timestamp-ltz.legacy.time-zone", "America/New_York")
+                .build()
+                .unwrap();
+            let table = Table::new(
+                io,
+                Identifier::new("default", "fall_back"),
+                path,
+                TableSchema::new(0, &schema),
+                None,
+            );
+            write_schema_file(&table, table.schema()).await;
+            let arrow = build_target_arrow_schema(table.schema().fields()).unwrap();
+            let batch = |seconds: &[i64], ids: Vec<i32>| {
+                RecordBatch::try_new(
+                    arrow.clone(),
+                    vec![
+                        Arc::new(
+                            TimestampNanosecondArray::from_iter_values(
+                                seconds.iter().map(|s| s * SECOND),
+                            )
+                            .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int32Array::from(ids)),
+                    ],
+                )
+                .unwrap()
+            };
+            commit_ltz_orc(
+                &table,
+                "base.orc",
+                0,
+                &batch(&[first, first + 3540, first + 3600], vec![5, 10, 20]),
+            )
+            .await;
+            let update = table.copy_with_options(HashMap::from([(
+                "file.format".into(),
+                update_format.into(),
+            )]));
+            let later = batch(&[first + 3600], vec![99]);
+            if update_format == "orc" {
+                commit_ltz_orc(&update, "update.orc", 3, &later).await;
+            } else {
+                write_commit(&update, &later).await;
+            }
+            let reader = table.new_read_builder();
+            let plan = reader.new_scan().plan().await.unwrap();
+            let batches: Vec<_> = reader
+                .new_read()
+                .unwrap()
+                .to_arrow(plan.splits())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                int_column(&batches, "id"),
+                vec![5, 10, 99],
+                "{update_format}"
+            );
+            let keys: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .map(|value| value / SECOND)
+                })
+                .collect();
+            let one_am = first - 4 * 3600;
+            assert_eq!(
+                keys,
+                vec![
+                    one_am,
+                    one_am + 3540,
+                    if update_format == "orc" {
+                        one_am
+                    } else {
+                        first + 3600
+                    }
+                ]
+            );
+            let mut filtered = table.new_read_builder();
+            filtered.with_filter(
+                PredicateBuilder::new(table.schema().fields())
+                    .equal(
+                        "ts",
+                        Datum::LocalZonedTimestamp {
+                            millis: one_am * 1000,
+                            nanos: 0,
+                        },
+                    )
+                    .unwrap(),
+            );
+            let plan = filtered.new_scan().plan().await.unwrap();
+            let batches = filtered
+                .new_read()
+                .unwrap()
+                .to_arrow(plan.splits())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                int_column(&batches, "id"),
+                if update_format == "orc" {
+                    vec![5, 99]
+                } else {
+                    vec![5]
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compare_orc_ltz_sequence_instants_across_dst_fall_back() {
+        use crate::spec::LocalZonedTimestampType;
+        use arrow_array::TimestampNanosecondArray;
+
+        let io = test_file_io();
+        let path = "memory:/fall-back-sequence";
+        setup_dirs(&io, path).await;
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column(
+                "event_time",
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+            )
+            .column("v", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("sequence.field", "event_time")
+            .option("bucket", "1")
+            .option("file.format", "orc")
+            .option("write-only", "true")
+            .option("orc.timestamp-ltz.legacy.time-zone", "America/New_York")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            io,
+            Identifier::new("default", "sequence"),
+            path.to_owned(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        write_schema_file(&table, table.schema()).await;
+        let arrow = build_target_arrow_schema(table.schema().fields()).unwrap();
+        // 06:00Z (01:00 EST) wins over 05:59Z (01:59 EDT), even if the older
+        // instant was written in a later commit and the sequence field is hidden.
+        for (name, seq, seconds, v) in [
+            ("new.orc", 0, 1_730_613_600i64, 99),
+            ("old.orc", 1, 1_730_613_540, 20),
+        ] {
+            let batch = RecordBatch::try_new(
+                arrow.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(
+                        TimestampNanosecondArray::from(vec![seconds * 1_000_000_000])
+                            .with_timezone("UTC"),
+                    ),
+                    Arc::new(Int32Array::from(vec![v])),
+                ],
+            )
+            .unwrap();
+            commit_ltz_orc(&table, name, seq, &batch).await;
+        }
+        for (legacy, hours_west) in [(true, 5), (false, 0)] {
+            let view = table.copy_with_options(HashMap::from([(
+                "orc.timestamp-ltz.legacy.type".into(),
+                legacy.to_string(),
+            )]));
+            let projected = read_rows(&view, Some(&["v"]), None).await;
+            assert_eq!(int_column(&projected, "v"), [99]);
+            let rows = read_rows(&view, None, None).await;
+            assert_eq!(int_column(&rows, "v"), [99]);
+            let timestamp = rows
+                .iter()
+                .find(|b| b.num_rows() != 0)
+                .unwrap()
+                .column(1)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap()
+                .value(0);
+            assert_eq!(
+                timestamp,
+                (1_730_613_600 - hours_west * 3600) * 1_000_000_000i64
+            );
+        }
     }
 
     #[tokio::test]
