@@ -886,26 +886,26 @@ where
 
 /// Check if a DataFusion error is caused by a row ID conflict during commit.
 pub(crate) fn is_row_id_conflict(err: &DataFusionError) -> bool {
-    match err {
-        DataFusionError::External(e) => {
-            matches!(
-                e.downcast_ref::<paimon::Error>(),
-                Some(paimon::Error::RowIdExistenceConflict { .. })
-            ) || e.to_string().contains("Row ID conflict")
-        }
-        _ => false,
-    }
+    is_commit_conflict(err, "Row ID conflict:")
 }
 
 /// Check if a DataFusion error is caused by a delete conflict during commit.
 pub(crate) fn is_delete_conflict(err: &DataFusionError) -> bool {
-    match err {
-        DataFusionError::External(e) => {
-            matches!(
-                e.downcast_ref::<paimon::Error>(),
-                Some(paimon::Error::RowIdExistenceConflict { .. })
-            ) || e.to_string().contains("Delete conflict")
-        }
+    is_commit_conflict(err, "Delete conflict:")
+}
+
+/// A publication error can wrap conflict text even after the snapshot is visible.
+/// Only a top-level commit validation error can authorize a new DML attempt.
+fn is_commit_conflict(err: &DataFusionError, prefix: &str) -> bool {
+    let DataFusionError::External(error) = err else {
+        return false;
+    };
+    match error.downcast_ref::<paimon::Error>() {
+        Some(paimon::Error::RowIdExistenceConflict { .. }) => true,
+        Some(paimon::Error::DataInvalid {
+            message,
+            source: None,
+        }) => message.starts_with(prefix),
         _ => false,
     }
 }

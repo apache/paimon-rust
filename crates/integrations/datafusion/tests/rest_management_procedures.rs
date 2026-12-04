@@ -65,6 +65,60 @@ async fn connect(server: &RESTServer) -> (Arc<RESTCatalog>, SQLContext) {
     (catalog, context)
 }
 
+async fn check_update_after_lost_response(data_evolution: bool, message: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_server(dir.path()).await;
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", data_evolution.to_string())
+        .option("write-only", "true")
+        .option("commit.max-retries", "0")
+        .build()
+        .unwrap();
+    server.add_table_with_schema(DATABASE, TABLE, schema, dir.path().to_str().unwrap());
+    let (_, context) = connect(&server).await;
+    common::exec(
+        &context,
+        "INSERT INTO paimon.sales.orders (id, value) VALUES (1, 10)",
+    )
+    .await;
+    server.fail_after_next_publication(message);
+    let result = async {
+        context
+            .sql("UPDATE paimon.sales.orders SET value = value + 1 WHERE id = 1")
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    assert_eq!(
+        common::collect_id_value(&context, "SELECT id, value FROM paimon.sales.orders").await,
+        [(1, 11)],
+        "{message}; update returned {result:?}"
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("outcome may be unknown"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_probe_row_id_conflict_text() {
+    check_update_after_lost_response(true, "Row ID conflict").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_probe_delete_conflict_text() {
+    check_update_after_lost_response(false, "Delete conflict").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_probe_neutral_error_text() {
+    check_update_after_lost_response(true, "response lost").await;
+}
+
 async fn setup() -> (tempfile::TempDir, RESTServer, SQLContext) {
     let temp_dir = tempfile::tempdir().unwrap();
     let server = start_server(temp_dir.path()).await;
