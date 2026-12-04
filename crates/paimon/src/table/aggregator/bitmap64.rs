@@ -32,7 +32,15 @@ use crate::Error;
 #[derive(Debug)]
 pub(crate) struct Roaring64Agg {
     field_name: String,
-    value: Option<Vec<u8>>,
+    value: Option<Accumulator>,
+}
+
+/// The first input is kept as bytes, and returned unchanged when it is the
+/// only one. Later inputs are unioned into decoded ranges encoded once.
+#[derive(Debug)]
+enum Accumulator {
+    Bytes(Vec<u8>),
+    Ranges(Ranges),
 }
 
 impl Roaring64Agg {
@@ -68,30 +76,35 @@ impl FieldAggregator for Roaring64Agg {
                 source: None,
             })?
             .value(row_idx);
-        let Some(accumulator) = &self.value else {
+        let Some(accumulator) = self.value.as_mut() else {
             // Java preserves the first non-null byte sequence unchanged.
-            self.value = Some(bytes.to_vec());
+            self.value = Some(Accumulator::Bytes(bytes.to_vec()));
             return Ok(());
         };
-        let mut values = decode(accumulator).map_err(|message| Error::DataInvalid {
-            message: format!(
-                "Invalid rbm64 accumulator for '{}': {message}",
-                self.field_name
-            ),
-            source: None,
-        })?;
-        for (key, container) in decode(bytes).map_err(|message| Error::DataInvalid {
+        if let Accumulator::Bytes(first) = accumulator {
+            let values = decode(first).map_err(|message| Error::DataInvalid {
+                message: format!(
+                    "Invalid rbm64 accumulator for '{}': {message}",
+                    self.field_name
+                ),
+                source: None,
+            })?;
+            *accumulator = Accumulator::Ranges(values);
+        }
+        let incoming = decode(bytes).map_err(|message| Error::DataInvalid {
             message: format!("Invalid rbm64 input for '{}': {message}", self.field_name),
             source: None,
-        })? {
-            match values.entry(key) {
-                Entry::Vacant(vacant) => {
-                    vacant.insert(container);
+        })?;
+        if let Accumulator::Ranges(values) = accumulator {
+            for (key, container) in incoming {
+                match values.entry(key) {
+                    Entry::Vacant(vacant) => {
+                        vacant.insert(container);
+                    }
+                    Entry::Occupied(mut occupied) => occupied.get_mut().union(container),
                 }
-                Entry::Occupied(mut occupied) => occupied.get_mut().union(container),
             }
         }
-        self.value = Some(encode(&values)?);
         Ok(())
     }
 
@@ -100,7 +113,12 @@ impl FieldAggregator for Roaring64Agg {
     }
 
     fn result(&self) -> crate::Result<ArrayRef> {
-        Ok(Arc::new(BinaryArray::from(vec![self.value.as_deref()])))
+        let bytes = match &self.value {
+            None => None,
+            Some(Accumulator::Bytes(bytes)) => Some(bytes.clone()),
+            Some(Accumulator::Ranges(values)) => Some(encode(values)?),
+        };
+        Ok(Arc::new(BinaryArray::from(vec![bytes.as_deref()])))
     }
 }
 
@@ -787,5 +805,38 @@ mod tests {
             }
             assert_eq!(words, expected, "{range:?}");
         }
+    }
+
+    #[test]
+    fn keeps_a_lone_input_and_resets_the_union() {
+        let java = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, JAVA_BITMAP)
+            .unwrap();
+        let other = encode(&ranges_from_values([2, 1u64 << 40])).unwrap();
+        let input = BinaryArray::from(vec![Some(java.as_slice()), Some(other.as_slice())]);
+        let mut agg = Roaring64Agg::new(
+            "bitmap",
+            &DataType::VarBinary(VarBinaryType::new(64).unwrap()),
+        )
+        .unwrap();
+        let single = |agg: &Roaring64Agg| {
+            let result = agg.result().unwrap();
+            let result = result.as_any().downcast_ref::<BinaryArray>().unwrap();
+            (!result.is_null(0)).then(|| result.value(0).to_vec())
+        };
+        agg.agg(&input, 0).unwrap();
+        assert_eq!(single(&agg), Some(java.clone()));
+
+        agg.agg(&input, 1).unwrap();
+        let union = single(&agg).unwrap();
+        assert_eq!(single(&agg), Some(union.clone()));
+        assert_eq!(
+            values_from_ranges(&decode(&union).unwrap()),
+            BTreeSet::from([1, 2, 4294967297, 1u64 << 40])
+        );
+
+        agg.reset();
+        assert_eq!(single(&agg), None);
+        agg.agg(&input, 1).unwrap();
+        assert_eq!(single(&agg), Some(other));
     }
 }
