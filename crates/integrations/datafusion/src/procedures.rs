@@ -99,23 +99,12 @@ mod compat;
 /// omitted, matching Java's `CreateGlobalIndexProcedure`.
 const DEFAULT_GLOBAL_INDEX_TYPE: &str = "btree";
 
-/// Resolve a snapshot from its live file, the catalog head, or a retained tag.
+/// Resolve a snapshot by ID from its file or a retained tag.
 async fn resolve_snapshot_by_id(table: &Table, snapshot_id: i64) -> DFResult<Snapshot> {
-    let sm = table.snapshot_manager();
-    match sm.get_snapshot(snapshot_id).await {
+    match table.snapshot_manager().get_snapshot(snapshot_id).await {
         Ok(snapshot) => return Ok(snapshot),
         Err(paimon::Error::SnapshotNotExist { .. }) => (),
         Err(error) => return Err(to_datafusion_error(error)),
-    }
-    if table.rest_env().is_some() {
-        if let Some(snapshot) = sm
-            .get_latest_snapshot()
-            .await
-            .map_err(to_datafusion_error)?
-            .filter(|snapshot| snapshot.id() == snapshot_id)
-        {
-            return Ok(snapshot);
-        }
     }
     table
         .tag_manager()

@@ -1815,9 +1815,11 @@ Create a named tag from a snapshot:
 CALL sys.create_tag(table => 'paimon.my_db.my_table', tag => 'my_tag', snapshot_id => 1);
 ```
 
-`snapshot_id` is optional; omitting it uses the latest snapshot. The optional
-`time_retained` parameter accepts duration strings such as `'1d'`, `'12h'`, `'30min'`,
-or `'500ms'`. A duration string without a unit denotes milliseconds.
+Omitting `snapshot_id` uses the latest snapshot. An explicit ID checks the
+snapshot file first, then tags on the same branch if the file is missing. The
+optional `time_retained` parameter accepts duration strings such as `'1d'`,
+`'12h'`, `'30min'`, or `'500ms'`. A duration string without a unit denotes
+milliseconds.
 
 ```sql
 CALL sys.create_tag(
@@ -1847,10 +1849,9 @@ CALL sys.replace_tag(
 ```
 
 `table` and `tag` are required. The tag must already exist. `snapshot_id` is an
-optional positive BIGINT; omitting it selects the latest live snapshot when the
-operation resolves its target. An explicit ID checks the snapshot file, then
-the current catalog snapshot for REST tables and snapshots retained by tags on
-the same branch. Other snapshot read errors are returned. No suitable
+optional positive BIGINT. Omitting it uses the latest snapshot. An explicit ID
+checks the snapshot file first, then tags on the same branch if the file is
+missing. Other snapshot read errors are returned. No suitable
 snapshot causes an error without changing the tag. `snapshot` is not an alias
 for `snapshot_id`. Success returns one row with `result = 'OK'`.
 

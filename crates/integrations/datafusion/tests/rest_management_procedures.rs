@@ -1215,8 +1215,6 @@ async fn test_create_tag_writes_storage() {
 
     let latest = table.snapshot_manager().get_snapshot(2).await.unwrap();
     server.set_catalog_snapshot(DATABASE, TABLE, snapshot_with_id(&latest, 4));
-    assert_ok_row(&context, &create("tag => 'catalog-head', snapshot_id => 4")).await;
-    assert_eq!(read_tag_snapshot(&root, "catalog-head").id(), 4);
 
     let original_files = table_files(&root);
     for (args, message) in [
@@ -1228,12 +1226,25 @@ async fn test_create_tag_writes_storage() {
             "tag => 'other', snapshot_id => 3",
             "Snapshot 3 does not exist",
         ),
+        (
+            "tag => 'catalog-head', snapshot_id => 4",
+            "Snapshot 4 does not exist",
+        ),
         ("tag => 'nested/tag'", "Invalid tag name"),
     ] {
         let sql = create(args);
         common::assert_sql_error(&context, &sql, message).await;
         assert_eq!(table_files(&root), original_files, "{sql}");
     }
+    assert_ok_row(&context, &create("tag => 'catalog-head'")).await;
+    assert_eq!(read_tag_snapshot(&root, "catalog-head").id(), 4);
+    assert_ok_row(
+        &context,
+        &create("tag => 'from-retained', snapshot_id => 4"),
+    )
+    .await;
+    assert_eq!(read_tag_snapshot(&root, "from-retained").id(), 4);
+
     assert!(server.create_tag_calls().is_empty());
     assert!(server.get_tag_calls().is_empty());
 }
