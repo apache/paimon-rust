@@ -27,31 +27,67 @@ use tempfile::TempDir;
 use crate::SQLContext;
 
 #[tokio::test]
+async fn top_level_row_id_conflict_retries_once() {
+    for classify in [
+        is_row_id_conflict as fn(&DataFusionError) -> bool,
+        is_delete_conflict,
+    ] {
+        let mut attempts = 0;
+        retry_on_conflict("UPDATE", classify, || {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(to_datafusion_error(paimon::Error::RowIdExistenceConflict {
+                    file_name: "data.parquet".into(),
+                    first_row_id: Some(0),
+                    row_count: 1,
+                    bucket: 0,
+                    current_first_row_id: None,
+                    current_row_count: None,
+                }))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+}
+
+#[tokio::test]
 async fn test_retry_limits_and_non_conflict_errors() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for (message, classify) in [
+    for (message, classify, other_classifier) in [
         (
-            "Row ID conflict",
+            "Row ID conflict: file 'stale.parquet' has no matching row-ID range",
             is_row_id_conflict as fn(&DataFusionError) -> bool,
+            is_delete_conflict as fn(&DataFusionError) -> bool,
         ),
         (
-            "Delete conflict",
-            is_delete_conflict as fn(&DataFusionError) -> bool,
+            "Delete conflict: file 'stale.parquet' does not exist",
+            is_delete_conflict,
+            is_row_id_conflict,
         ),
     ] {
         let attempts = AtomicUsize::new(0);
         let result: DFResult<u64> = retry_on_conflict("MERGE INTO", classify, || async {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(DataFusionError::External(Box::new(std::io::Error::other(
-                message,
-            ))))
+            let conflict = to_datafusion_error(paimon::Error::DataInvalid {
+                message: message.into(),
+                source: None,
+            });
+            assert!(!other_classifier(&conflict), "{message}");
+            Err(conflict)
         })
         .await;
         assert_eq!(attempts.load(Ordering::SeqCst), 5);
         let err = result.unwrap_err().to_string();
         assert!(err.contains("after 5 retries"), "{err}");
         assert!(err.contains(message), "{err}");
+        assert!(!classify(&DataFusionError::External(Box::new(
+            std::io::Error::other(message),
+        ))));
 
         let attempts = AtomicUsize::new(0);
         let result: DFResult<u64> = retry_on_conflict("MERGE INTO", classify, || async {

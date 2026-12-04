@@ -68,6 +68,7 @@ fn resource_name_from_uri(uri: &Uri, marker: &str) -> String {
 
 #[derive(Clone, Debug, Default)]
 struct MockState {
+    next_published_error: Option<String>,
     databases: HashMap<String, GetDatabaseResponse>,
     tables: HashMap<String, GetTableResponse>,
     get_table_call_counts: HashMap<String, usize>,
@@ -946,13 +947,25 @@ impl RESTServer {
         }
         .await;
         match published {
-            Ok(success) => (StatusCode::OK, Json(json!({"success": success}))).into_response(),
+            Ok(true) => match state.inner.lock().unwrap().next_published_error.take() {
+                Some(message) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"code": 500, "message": message})),
+                )
+                    .into_response(),
+                None => Json(json!({"success": true})).into_response(),
+            },
+            Ok(false) => Json(json!({"success": false})).into_response(),
             Err(error) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"code": 500, "message": error.to_string()})),
             )
                 .into_response(),
         }
+    }
+
+    pub fn fail_after_next_publication(&self, message: &str) {
+        self.inner.lock().unwrap().next_published_error = Some(message.to_owned());
     }
 
     /// Handle GET /databases/:db/tables/:table - get a specific table.
