@@ -27,7 +27,7 @@ const IGNORE_DELETE_SUFFIX: &str = ".ignore-delete";
 const PARTIAL_UPDATE_IGNORE_DELETE_OPTION: &str = "partial-update.ignore-delete";
 const PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE_OPTION: &str =
     "partial-update.remove-record-on-delete";
-const PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP_OPTION: &str =
+pub(super) const PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP_OPTION: &str =
     "partial-update.remove-record-on-sequence-group";
 const FIELDS_DEFAULT_AGG_FUNCTION_OPTION: &str = "fields.default-aggregate-function";
 const FIELDS_PREFIX: &str = "fields.";
