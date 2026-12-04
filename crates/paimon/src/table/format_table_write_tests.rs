@@ -229,6 +229,29 @@ async fn append_partitioned_table_writes_data_without_partition_column() {
     assert_eq!(visible_files(&table, "dt=b").await.len(), 1);
 }
 
+#[cfg(all(feature = "storage-fs", not(windows)))]
+#[tokio::test]
+async fn partitioned_format_table_reads_through_local_file_uri() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("format");
+    let path = path.to_str().unwrap();
+    let io = FileIOBuilder::new("file").build().unwrap();
+    append(
+        &table(io.clone(), path, true, &[]),
+        &batch(&[("a", 1), ("b", 2)]),
+    )
+    .await;
+
+    for location in [
+        path.to_string(),
+        format!("file:{path}"),
+        format!("file://{path}"),
+    ] {
+        let table = table(io.clone(), &location, true, &[]);
+        assert_eq!(ids(&table).await, [1, 2], "location {location}");
+    }
+}
+
 #[tokio::test]
 async fn append_unpartitioned_table_has_no_snapshot() {
     let table = memory_table("format_append_plain", false, &[]);
