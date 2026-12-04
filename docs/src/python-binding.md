@@ -882,11 +882,10 @@ for batch in ctx.sql("SELECT id, name FROM paimon.wdb.t ORDER BY id"):
     print(batch)
 ```
 
-### Cache REST catalog tag lookups
+### Cache tag reads from storage
 
 Repeated native reads using `scan.tag-name` can resolve the same tag repeatedly.
-The catalog's tag cache is enabled by default. Configure it in the catalog options
-(not table scan options):
+The catalog's tag cache is enabled by default. Set these catalog options:
 
 ```python
 options = {
@@ -899,13 +898,12 @@ options = {
 ```
 
 Rust's `CachingCatalog` owns a UUID-scoped tag cache shared by the REST-backed
-tables it loads. Direct `Catalog.get_tag` calls delegate without caching or
-loading a Table, preserving their original typed errors and one-request path. The Python native bridge's
-`Table.from_rest_response` path also retains this cache with its native table;
-reuse that table across batches. Constructing a fresh native table for every
-batch creates a fresh cache. Neither table definitions nor query authorization
-are cached by this wrapper. Tag listings (`$tags`) and referenced-file collection
-(`$referenced_files_size`) bypass the scan cache to read current metadata.
+tables it loads. Direct `Catalog.get_tag` calls load the table and read the
+current tag file through its FileIO. The file holds the snapshot and optional
+retention metadata. The Python native bridge's `Table.from_rest_response` path
+retains the cache with its native table. Reuse that table across batches to
+share the cache. Tag listings (`$tags`) and referenced-file collection
+(`$referenced_files_size`) bypass the scan cache to read current tag files.
 
 Caching is enabled by default (`cache-enabled=true`), matching Java catalog
 configuration. Boolean values are case-insensitive, as in Java. Set `cache-enabled=false` to disable it. When enabled, the
@@ -919,10 +917,10 @@ catalog instances/credentials. Concurrent lookups share a load, including a
 missing-tag result for current waiters. Missing results are then discarded so
 later calls can see newly created tags. Other errors remain retryable. Branch
 table copies inherit the cache with their own UUID.
-Native cache misses
-check table identity before and after GetTag; a replaced table requires reloading
-the handle. Cache hits add no identity lookup. Existing handles may keep their
-own cached snapshots until expiration, but cannot share them with a new UUID.
+Native cache misses check table identity before and after reading the tag file.
+A replaced table requires reloading the handle. Cache hits reuse the loaded
+snapshot. The UUID in the cache key isolates a replacement table's entries from
+cached snapshots held by older handles.
 
 SQL rollback resolves tag targets without the scan cache and invalidates shared table caches before and after each rollback attempt.
 

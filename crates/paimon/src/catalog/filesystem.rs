@@ -624,22 +624,7 @@ impl Catalog for FileSystemCatalog {
     }
 
     async fn get_tag(&self, identifier: &Identifier, tag_name: &str) -> Result<GetTagResponse> {
-        let (snapshot, tag_create_time, tag_time_retained) = self
-            .get_table(identifier)
-            .await?
-            .tag_manager()
-            .get_with_raw_metadata(tag_name)
-            .await?
-            .ok_or_else(|| Error::TagNotExist {
-                tag_name: tag_name.to_string(),
-            })?;
-        Ok(GetTagResponse {
-            tag_name: tag_name.to_string(),
-            snapshot,
-            tag_create_time: tag_create_time
-                .and_then(|value| local_datetime_to_millis(&chrono::Local, value)),
-            tag_time_retained: tag_time_retained.and_then(format_tag_time_retained),
-        })
+        read_tag_response(&self.get_table(identifier).await?, tag_name).await
     }
 
     async fn delete_tag(
@@ -664,6 +649,23 @@ impl Catalog for FileSystemCatalog {
         }
         manager.delete(tag_name).await
     }
+}
+
+pub(super) async fn read_tag_response(table: &Table, tag_name: &str) -> Result<GetTagResponse> {
+    let (snapshot, tag_create_time, tag_time_retained) = table
+        .tag_manager()
+        .get_with_raw_metadata(tag_name)
+        .await?
+        .ok_or_else(|| Error::TagNotExist {
+            tag_name: tag_name.to_string(),
+        })?;
+    Ok(GetTagResponse {
+        tag_name: tag_name.to_string(),
+        snapshot,
+        tag_create_time: tag_create_time
+            .and_then(|value| local_datetime_to_millis(&chrono::Local, value)),
+        tag_time_retained: tag_time_retained.and_then(format_tag_time_retained),
+    })
 }
 
 async fn resolve_tag_snapshot(table: &Table, snapshot_id: Option<i64>) -> Result<Snapshot> {

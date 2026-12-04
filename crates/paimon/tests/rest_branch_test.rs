@@ -415,7 +415,7 @@ async fn tag_retention_and_metadata_are_opaque_and_mutations_ignore_success_bodi
         .create_tag_with_retention(&id, name, Some(7), Some("2 d"), false)
         .await
         .unwrap();
-    let response = ctx.catalog.get_tag(&id, name).await.unwrap();
+    let response = ctx.api.get_tag(&id, name).await.unwrap();
     assert_eq!(response.snapshot.id(), 7);
     let serialized = serde_json::to_value(&response.snapshot).unwrap();
     assert_eq!(serialized["baseManifestListSize"], 321);
@@ -440,7 +440,7 @@ async fn tag_response_for_another_name_is_rejected() {
     )])
     .await;
     let error = ctx
-        .catalog
+        .api
         .get_tag(&Identifier::new("db", "t"), "release")
         .await
         .unwrap_err();
@@ -480,7 +480,7 @@ async fn version_paths_reject_parent_resources_before_requests() {
             .await
             .is_err());
         assert!(ctx
-            .catalog
+            .api
             .get_tag(&Identifier::new("db", "t"), name)
             .await
             .is_err());

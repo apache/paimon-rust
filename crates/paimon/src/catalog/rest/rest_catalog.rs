@@ -521,10 +521,8 @@ impl Catalog for RESTCatalog {
     }
 
     async fn get_tag(&self, identifier: &Identifier, tag_name: &str) -> Result<GetTagResponse> {
-        self.api
-            .get_tag(identifier, tag_name)
+        crate::catalog::filesystem::read_tag_response(&self.get_table(identifier).await?, tag_name)
             .await
-            .map_err(|error| map_rest_error_for_tag(error, identifier, tag_name, None))
     }
 
     async fn delete_tag(

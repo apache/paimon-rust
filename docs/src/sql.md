@@ -1833,11 +1833,9 @@ tag creation time in the tag file. For example, `'1d'` appears as `PT24H` in the
 `time_retained` column of `$tags`. Omitting `time_retained` creates a tag without
 these metadata fields. This procedure does not automatically delete expired tags.
 
-For tables managed by a REST catalog, the tag is created through the catalog:
-`snapshot_id` and `time_retained` are forwarded unchanged, and the server resolves
-the snapshot (the latest one when `snapshot_id` is omitted), validates retention,
-and stores the tag. The table's `tag/` directory is not read or written. An
-existing tag name fails with `Tag '...' already exists`, as for other tables.
+The REST catalog handles tag creation for its tables. It receives `snapshot_id`
+and `time_retained` unchanged, resolves the snapshot, validates retention, and
+writes the tag file. An existing tag name fails with `Tag '...' already exists`.
 
 ### replace_tag
 
@@ -1935,9 +1933,8 @@ CALL sys.delete_tag(table => 'paimon.my_db.my_table', tag => 'my_tag');
 
 `tag` accepts a comma-separated list. Each name is trimmed, empty names are
 skipped, and missing tags are ignored. For tables managed by a REST catalog,
-each tag is deleted through the catalog, and the table's `tag/` directory is not
-read or written. Any other error stops the batch; earlier deletions are not
-rolled back.
+the server handles each tag deletion. Any other error stops the batch. Earlier
+deletions still take effect.
 
 ### rename_tag
 
@@ -3540,13 +3537,11 @@ SELECT * FROM paimon.default.my_table VERSION AS OF 'my_tag';
 Resolution order: first resolves a tag with that name, then tries
 `watermark-<value>` or a numeric snapshot ID.
 
-For tables managed by a REST catalog, tags named by `VERSION AS OF` or
-`scan.tag-name` are resolved through the catalog; tag files in table storage are
-ignored. Legacy tags named `.` or `..` cannot be resolved through the REST API.
-If the tag endpoint returns HTTP 501, `scan.version` (including `VERSION AS OF`)
-can still resolve a numeric snapshot ID or `watermark-<value>` from stored
-snapshots. `scan.tag-name` always requires the tag endpoint, including for
-numeric tag names. Other catalog errors fail the query.
+`VERSION AS OF` and `scan.tag-name` read tag files from the table's storage,
+including for tables managed by a REST catalog. The path is
+`tag/tag-<name>` on the main branch and
+`branch/branch-<branch>/tag/tag-<name>` on other branches. A tag file can
+retain a snapshot after its file in `snapshot/` has expired.
 
 ### By Timestamp
 
@@ -3818,16 +3813,12 @@ Columns:
 | `create_time` | TIMESTAMP | Tag creation time; `NULL` for tags written without one |
 | `time_retained` | STRING | Tag retention as an ISO-8601 duration (for example `PT72H`); `NULL` for tags written without one |
 
-For tables managed by a REST catalog, the tags are listed from the catalog
-rather than from tag files in table storage. Legacy tags named `.` or `..`, which
-cannot be addressed safely by the REST API, are omitted with a warning so they
-cannot prevent other tags from being queried. Their storage files are ignored,
-and direct time travel by these legacy names is rejected.
+For tables managed by a REST catalog, the catalog lists tag names and the table's
+tag files supply the snapshot and retention metadata. This also supports legacy
+tags named `.` or `..` when their tag files are present.
 
-`create_time` is a local `TIMESTAMP` without a timezone. REST catalog creation
-times are converted from epoch milliseconds to the client's local time, matching
-the local date-time fields in filesystem tag metadata. Its raw Arrow integer is
-not an epoch timestamp.
+`create_time` is a timezone-less `TIMESTAMP` populated from the local date-time
+in the tag file.
 
 ### $branches
 
@@ -4005,14 +3996,12 @@ The output contains one row per scope:
 - `branch:main` — main branch snapshots + tag snapshots
 - `branch:<name>` — one row per other branch
 
-For tables managed by a REST catalog, branches and tags come from the catalog,
-including branches with no corresponding storage directory. Current snapshots
-and tag snapshots returned by the catalog are counted even when their snapshot
-files are absent, together with the snapshot history visible in table storage.
-REST metadata API failures, including HTTP 501, fail the query rather than return
-an incomplete count. Invalid or unaddressable branch names also fail the query.
-Legacy `.` or `..` tags fail this query because their catalog snapshots cannot
-be read safely; they are not replaced by storage files.
+For tables managed by a REST catalog, the query lists branch and tag names
+through the catalog. It counts catalog current snapshots, snapshot history in
+storage, and snapshots retained in tag files. A retained snapshot can still
+contribute after its file in `snapshot/` expires. A failed catalog call, invalid
+branch name, or missing listed tag file fails the query to avoid an incomplete
+count.
 
 To estimate possible orphan file size for recognized data files:
 

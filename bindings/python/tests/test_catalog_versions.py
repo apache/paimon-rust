@@ -17,6 +17,7 @@
 
 """REST version management exposes typed core operations without Python work."""
 
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import threading
@@ -34,7 +35,7 @@ SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManif
 
 
 @pytest.fixture
-def transport():
+def transport(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def operation(self):
             size = int(self.headers.get("Content-Length", 0))
@@ -49,9 +50,12 @@ def transport():
                                              fileSizeInBytes=123, lastFileCreationTime=456)}
                 elif path.endswith("/tags"):
                     data = {"tags": ["z", "a", "z"], "nextPageToken": "next +/%一"}
-                elif "/tags/" in path:
-                    data = dict(tagName="release", snapshot=SNAPSHOT, tagCreateTime=123,
-                                tagTimeRetained="2 d")
+                elif path.endswith("/tables/table"):
+                    schema = {"id": 2, "fields": [{"id": 0, "name": "id", "type": "INT"}],
+                              "highestFieldId": 0, "partitionKeys": [], "primaryKeys": [],
+                              "options": {}, "timeMillis": 0, "version": 3}
+                    data = dict(id="table-uuid", database="db", name="table",
+                                path=tmp_path.as_uri(), isExternal=False, schemaId=2, schema=schema)
             output = data.encode() if isinstance(data, str) else json.dumps(data).encode()
             self.send_response(self.server.status)
             self.send_header("Content-Length", str(len(output)))
@@ -78,7 +82,7 @@ def transport():
         thread.join()
 
 
-def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport):
+def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport, tmp_path):
     server, native = transport
     snapshot = native.load_snapshot(("db.name", "table$branch_dev /一"))
     assert snapshot.snapshot().id() == 7
@@ -89,20 +93,34 @@ def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport):
     assert json.loads(snapshot.to_json())["snapshot"]["baseManifestList"] == "base"
     assert json.loads(snapshot.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(snapshot.to_json())["snapshot"]["deltaManifestListSize"] == 0
+    tags = tmp_path / "tag"
+    tags.mkdir()
+    (tags / "tag-release").write_text(json.dumps(dict(
+        SNAPSHOT, tagCreateTime=[2024, 1, 2, 12, 30], tagTimeRetained=172800,
+    )))
     tag = native.get_tag("db.table", "release")
     assert tag.tag_name() == "release"
     assert tag.snapshot().id() == 7
-    assert tag.tag_create_time() == 123
-    assert tag.tag_time_retained() == "2 d"
+    assert tag.tag_create_time() == int(datetime(2024, 1, 2, 12, 30).timestamp() * 1000)
+    assert tag.tag_time_retained() == "PT48H"
     assert json.loads(tag.to_json())["snapshot"]["properties"] == {"source": "test"}
     assert json.loads(tag.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(tag.to_json())["snapshot"]["deltaManifestListSize"] == 0
-    # Direct catalog calls retain the lightweight, uncached REST contract.
     assert native.get_tag("db.table", "release").snapshot().id() == 7
     paths = [urlsplit(path).path for _, path, _ in server.requests]
-    assert sum(path.endswith("/tags/release") for path in paths) == 2
-    assert not any(path.endswith("/tables/table") for path in paths)
+    assert sum(path.endswith("/tables/table") for path in paths) == 2
+    assert not any("/tags/" in path for path in paths)
     assert len(paths) == 3
+
+
+def test_missing_tag_file_preserves_typed_error(transport):
+    server, native = transport
+    with pytest.raises(CatalogError) as caught:
+        native.get_tag("db.table", "release")
+    assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (
+        404, "TAG", "release")
+    assert len(server.requests) == 1
+    assert urlsplit(server.requests[0][1]).path.endswith("/tables/table")
 
 
 def test_tag_page_uses_tuple_and_preserves_opaque_parameters(transport):
@@ -147,7 +165,7 @@ def test_failed_mutations_are_not_replayed(transport, operation, status):
 
 @pytest.mark.parametrize("operation,resource,name", [
     ("create_tag", "SNAPSHOT", "7"), ("create_tag", "TAG", "release"),
-    ("get_tag", "TAG", "release"), ("delete_tag", "TAG", "release"),
+    ("get_tag", "TABLE", "db.table"), ("delete_tag", "TAG", "release"),
     ("rollback_to", "SNAPSHOT", "7"), ("rollback_to", "TAG", "release"),
     ("rollback_to", "TABLE", "db.table"), ("list_tags_paged", "TABLE", "db.table"),
 ])

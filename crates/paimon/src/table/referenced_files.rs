@@ -224,10 +224,9 @@ pub async fn collect_referenced_files_summary_with_options(
 
 /// Collect referenced sizes for a table with its data-directory and partition options.
 ///
-/// For a table managed by a REST catalog, branches, tags and each branch's current
-/// snapshot come from the catalog, together with the snapshot files in storage.
-/// REST metadata failures propagate: unknown metadata must not be reported as an
-/// empty set of references. Other tables read table storage only.
+/// For a table managed by a REST catalog, the catalog supplies branch names,
+/// tag names and each branch's current snapshot. Storage supplies historical
+/// snapshots and tag contents. Metadata errors propagate to avoid undercounting.
 pub async fn collect_table_referenced_files_summary(
     table: &Table,
 ) -> crate::Result<Vec<ReferencedFilesSummary>> {
@@ -308,10 +307,9 @@ async fn collect_summary(
         let branch_sm = sm.with_branch(branch_name);
         let branch_tm = tm.with_branch(branch_name);
 
-        // Historical snapshot files use the branch path; current snapshots and
-        // tags also consult the catalog for REST tables. Manifest paths use the
-        // table root. Process one branch at a time so completed file sets can
-        // be summarized and released.
+        // Snapshot history and tag files use the branch path. Manifest paths
+        // use the table root. Summarize and release each branch's file set
+        // before processing the next branch.
         let (mut branch_files, branch_tag_files) = tokio::try_join!(
             collect_scope_files(
                 file_io,

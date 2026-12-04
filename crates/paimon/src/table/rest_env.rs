@@ -27,10 +27,11 @@ use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
 use crate::io::cache::{create_local_cache_with_namespace_async, LocalCache};
 use crate::io::{FileIO, FileIOCacheContext};
-use crate::spec::{CoreOptions, TableSchema, PATH_OPTION};
+use crate::spec::{CoreOptions, Snapshot, TableSchema, PATH_OPTION};
 use crate::table::snapshot_commit::{RESTSnapshotCommit, SnapshotCommit};
 use crate::table::{ObjectTable, Table};
 use crate::Result;
+use std::future::Future;
 use std::sync::Arc;
 
 impl Table {
@@ -655,46 +656,28 @@ impl RESTEnv {
         }
     }
 
-    /// Load a tag of this table's branch from the catalog, or None when the
-    /// catalog has no such tag.
-    pub(crate) async fn get_tag(
+    /// Cache tag snapshots only for this handle's catalog identity.
+    pub(crate) async fn cached_tag(
         &self,
         branch: &str,
         tag_name: &str,
-    ) -> Result<Option<crate::api::GetTagResponse>> {
+        read: impl Future<Output = Result<Option<Snapshot>>>,
+    ) -> Result<Option<Snapshot>> {
         let identifier = self.identifier.with_branch(branch)?;
-        let result = self.get_tag_response(&identifier, tag_name).await;
-        match result {
-            Ok(response) => Ok(Some(response)),
-            Err(Error::RestApi {
-                source: RestError::NoSuchResource { resource_type, .. },
-            }) if resource_type.as_deref() == Some("TAG") => Ok(None),
-            Err(error) => Err(map_rest_error_for_table(error, &identifier)),
-        }
-    }
-
-    /// Cache only metadata bound to this handle's catalog identity. A manager
-    /// addressing another branch without loading its identity uses fresh reads.
-    pub(crate) async fn get_tag_response(
-        &self,
-        identifier: &Identifier,
-        tag_name: &str,
-    ) -> Result<crate::api::GetTagResponse> {
         let Some(cache) = self
             .tag_cache
             .as_ref()
-            .filter(|_| identifier == &self.identifier)
+            .filter(|_| identifier == self.identifier)
         else {
-            return self.api.get_tag(identifier, tag_name).await;
+            return read.await;
         };
         cache
-            .get(identifier, &self.uuid, tag_name, || async {
-                // GetTag is addressed by name, not UUID. Check around a cache fill
-                // so a retired handle cannot cache a replacement table's snapshot.
+            .get(&identifier, &self.uuid, tag_name, || async {
+                // A recreated table can reuse the same storage path.
                 self.current_table_identity_checked().await?;
-                let response = self.api.get_tag(identifier, tag_name).await?;
+                let snapshot = read.await?;
                 self.current_table_identity_checked().await?;
-                Ok(response)
+                Ok(snapshot)
             })
             .await
     }

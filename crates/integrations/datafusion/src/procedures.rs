@@ -1242,25 +1242,15 @@ async fn proc_rollback_to(
 }
 
 async fn resolve_rollback_target(table: &Table, target: &Instant) -> DFResult<Snapshot> {
-    // Rollback targets are authoritative metadata, not scan cache entries.
-    if let (Some(rest), Instant::Tag { tag_name }) = (table.rest_env(), target) {
-        return match rest.api().get_tag(rest.identifier(), tag_name).await {
-            Ok(response) => Ok(response.snapshot),
-            Err(paimon::Error::RestApi {
-                source: paimon::api::RestError::NoSuchResource { resource_type, .. },
-            }) if resource_type.as_deref() == Some("TAG") => Err(DataFusionError::Plan(format!(
-                "Tag '{tag_name}' does not exist"
-            ))),
-            Err(error) => Err(to_datafusion_error(error)),
-        };
-    }
     let (sm, tm) = (table.snapshot_manager(), table.tag_manager());
     match target {
         Instant::Snapshot { snapshot_id } => resolve_snapshot_by_id(&sm, &tm, *snapshot_id).await,
+        // Read the current tag file for rollback even when a scan has cached the tag.
         Instant::Tag { tag_name } => tm
-            .get(tag_name)
+            .get_with_metadata(tag_name)
             .await
             .map_err(to_datafusion_error)?
+            .map(|(snapshot, _, _)| snapshot)
             .ok_or_else(|| DataFusionError::Plan(format!("Tag '{tag_name}' does not exist"))),
     }
 }
