@@ -768,6 +768,13 @@ fn partition_path_from_row(
     Ok(segments.join("/"))
 }
 
+fn local_file_uri_path(uri: &str) -> Option<&str> {
+    let path = uri.strip_prefix("file:")?;
+    let path = path.strip_prefix("//").unwrap_or(path);
+    // Only accept an absolute path with no authority.
+    path.starts_with('/').then_some(path)
+}
+
 fn partition_row_from_path(
     table_path: &str,
     file_parent: &str,
@@ -776,16 +783,17 @@ fn partition_row_from_path(
     default_partition_name: &str,
     only_value_in_path: bool,
 ) -> crate::Result<Option<BinaryRow>> {
-    let relative = match file_parent
+    // Local listings can spell a table's `file:///` URI as `file:/`.
+    let (table_path, file_parent) = local_file_uri_path(table_path)
+        .zip(local_file_uri_path(file_parent))
+        .unwrap_or((table_path, file_parent));
+    let Some(relative) = file_parent
         .trim_end_matches('/')
         .strip_prefix(table_path.trim_end_matches('/'))
-    {
-        Some(path) => path.trim_start_matches('/'),
-        None => return Ok(None),
-    };
-    if relative.is_empty() {
+        .and_then(|suffix| suffix.strip_prefix('/'))
+    else {
         return Ok(None);
-    }
+    };
 
     let mut values = Vec::with_capacity(partition_keys.len());
     if only_value_in_path {
@@ -939,6 +947,35 @@ mod tests {
     use crate::spec::{IntType, Schema, TableSchema, VarCharType};
     use bytes::Bytes;
     use std::collections::HashSet;
+
+    #[test]
+    fn partition_paths_must_be_inside_the_table() {
+        let fields = [DataField::new(
+            0,
+            "dt".into(),
+            DataType::VarChar(VarCharType::string_type()),
+        )];
+        let keys = ["dt".into()];
+        for parent in [
+            "file:/warehouse/table_backup/dt=a",
+            "file://warehouse/table/dt=a",
+            "s3://warehouse/table/dt=a",
+        ] {
+            assert!(
+                partition_row_from_path(
+                    "file:///warehouse/table",
+                    parent,
+                    &fields,
+                    &keys,
+                    "DEFAULT",
+                    false,
+                )
+                .unwrap()
+                .is_none(),
+                "{parent}"
+            );
+        }
+    }
 
     #[test]
     fn null_partition_reconstruction_uses_java_non_compact_slots() {
