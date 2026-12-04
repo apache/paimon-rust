@@ -29,12 +29,12 @@ use crate::io::cache::{create_local_cache_with_namespace_async, LocalCache};
 use crate::io::{FileIO, FileIOCacheContext};
 use crate::spec::{CoreOptions, TableSchema, PATH_OPTION};
 use crate::table::snapshot_commit::{RESTSnapshotCommit, SnapshotCommit};
-use crate::table::{ObjectTable, Table};
+use crate::table::{ObjectTable, Table, TagCache};
 use crate::Result;
 use std::sync::Arc;
 
 impl Table {
-    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<crate::catalog::TagCache>>) -> Self {
+    pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<TagCache>>) -> Self {
         if let Some(env) = &mut self.rest_env {
             env.tag_cache = cache;
         }
@@ -77,7 +77,7 @@ impl Table {
             create_local_cache_with_namespace_async(&rest_options, api.options()).await?;
         let file_io_cache = FileIOCacheContext::from_props(api.options().to_map())?;
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
-        let tag_cache = crate::catalog::TagCache::from_options(api.options())?;
+        let tag_cache = TagCache::from_options(api.options())?;
         RESTEnv::build_table_with_token(
             &identifier,
             response,
@@ -106,7 +106,7 @@ pub struct RESTEnv {
     local_cache: Option<Arc<LocalCache>>,
     file_io_cache: FileIOCacheContext,
     fuse_resolver: Arc<FusePathResolver>,
-    tag_cache: Option<Arc<crate::catalog::TagCache>>,
+    tag_cache: Option<Arc<TagCache>>,
 }
 
 impl std::fmt::Debug for RESTEnv {
@@ -148,10 +148,8 @@ impl RESTEnv {
         self.local_cache.is_some()
     }
 
-    /// Bypass scan-oriented tag caching for authoritative metadata collection.
-    pub(crate) fn without_tag_cache(mut self) -> Self {
-        self.tag_cache = None;
-        self
+    pub(crate) fn tag_cache(&self) -> Option<&TagCache> {
+        self.tag_cache.as_deref()
     }
 
     /// Roll back through this table handle, invalidating shared scan metadata
@@ -161,10 +159,7 @@ impl RESTEnv {
         instant: &crate::table::Instant,
         from_snapshot: Option<i64>,
     ) -> Result<()> {
-        let _invalidate = self.tag_cache.as_ref().map(|cache| {
-            cache.invalidate_all();
-            crate::catalog::InvalidateOnDrop(cache)
-        });
+        let _invalidate = self.tag_cache().map(TagCache::invalidate_on_drop);
         self.api
             .rollback_to(&self.identifier, instant, from_snapshot, Some(&self.uuid))
             .await
@@ -653,63 +648,6 @@ impl RESTEnv {
             }) if resource_type.as_deref() == Some("SNAPSHOT") => Ok(None),
             Err(error) => Err(map_rest_error_for_table(error, &identifier)),
         }
-    }
-
-    /// Load a tag of this table's branch from the catalog, or None when the
-    /// catalog has no such tag.
-    pub(crate) async fn get_tag(
-        &self,
-        branch: &str,
-        tag_name: &str,
-    ) -> Result<Option<crate::api::GetTagResponse>> {
-        let identifier = self.identifier.with_branch(branch)?;
-        let result = self.get_tag_response(&identifier, tag_name).await;
-        match result {
-            Ok(response) => Ok(Some(response)),
-            Err(Error::RestApi {
-                source: RestError::NoSuchResource { resource_type, .. },
-            }) if resource_type.as_deref() == Some("TAG") => Ok(None),
-            Err(error) => Err(map_rest_error_for_table(error, &identifier)),
-        }
-    }
-
-    /// Cache only metadata bound to this handle's catalog identity. A manager
-    /// addressing another branch without loading its identity uses fresh reads.
-    pub(crate) async fn get_tag_response(
-        &self,
-        identifier: &Identifier,
-        tag_name: &str,
-    ) -> Result<crate::api::GetTagResponse> {
-        let Some(cache) = self
-            .tag_cache
-            .as_ref()
-            .filter(|_| identifier == &self.identifier)
-        else {
-            return self.api.get_tag(identifier, tag_name).await;
-        };
-        cache
-            .get(identifier, &self.uuid, tag_name, || async {
-                // GetTag is addressed by name, not UUID. Check around a cache fill
-                // so a retired handle cannot cache a replacement table's snapshot.
-                self.current_table_identity_checked().await?;
-                let response = self.api.get_tag(identifier, tag_name).await?;
-                self.current_table_identity_checked().await?;
-                Ok(response)
-            })
-            .await
-    }
-
-    /// List the tag names of this table's branch from the catalog, sorted.
-    pub(crate) async fn list_tag_names(&self, branch: &str) -> Result<Vec<String>> {
-        let identifier = self.identifier.with_branch(branch)?;
-        let mut names = self
-            .api
-            .list_tags(&identifier)
-            .await
-            .map_err(|error| map_rest_error_for_table(error, &identifier))?;
-        names.sort_unstable();
-        names.dedup();
-        Ok(names)
     }
 
     /// List the table's non-main branches from the catalog, even when this

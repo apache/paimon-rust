@@ -1821,9 +1821,11 @@ Create a named tag from a snapshot:
 CALL sys.create_tag(table => 'paimon.my_db.my_table', tag => 'my_tag', snapshot_id => 1);
 ```
 
-`snapshot_id` is optional; omitting it uses the latest snapshot. The optional
-`time_retained` parameter accepts duration strings such as `'1d'`, `'12h'`, `'30min'`,
-or `'500ms'`. A duration string without a unit denotes milliseconds.
+Omitting `snapshot_id` uses the latest snapshot. An explicit ID checks the
+snapshot file first, then tags on the same branch if the file is missing. The
+optional `time_retained` parameter accepts duration strings such as `'1d'`,
+`'12h'`, `'30min'`, or `'500ms'`. A duration string without a unit denotes
+milliseconds.
 
 ```sql
 CALL sys.create_tag(
@@ -1834,16 +1836,10 @@ CALL sys.create_tag(
 );
 ```
 
-For filesystem-managed tables, specifying `time_retained` persists retention and
-tag creation time in the tag file. For example, `'1d'` appears as `PT24H` in the
-`time_retained` column of `$tags`. Omitting `time_retained` creates a tag without
-these metadata fields. This procedure does not automatically delete expired tags.
-
-For tables managed by a REST catalog, the tag is created through the catalog:
-`snapshot_id` and `time_retained` are forwarded unchanged, and the server resolves
-the snapshot (the latest one when `snapshot_id` is omitted), validates retention,
-and stores the tag. The table's `tag/` directory is not read or written. An
-existing tag name fails with `Tag '...' already exists`, as for other tables.
+The procedure writes the tag file through the table's FileIO. Specifying
+`time_retained` records retention and creation time in the file. For example,
+`'1d'` appears as `PT24H` in the `time_retained` column of `$tags`. An existing
+tag name fails with `Tag '...' already exists`.
 
 ### replace_tag
 
@@ -1859,10 +1855,9 @@ CALL sys.replace_tag(
 ```
 
 `table` and `tag` are required. The tag must already exist. `snapshot_id` is an
-optional positive BIGINT; omitting it selects the latest live snapshot when the
-operation resolves its target. An explicit ID first resolves a live snapshot,
-then falls back to snapshots preserved by tags in the same branch if the live
-snapshot does not exist. Other snapshot read errors are returned. No suitable
+optional positive BIGINT. Omitting it uses the latest snapshot. An explicit ID
+checks the snapshot file first, then tags on the same branch if the file is
+missing. Other snapshot read errors are returned. No suitable
 snapshot causes an error without changing the tag. `snapshot` is not an alias
 for `snapshot_id`. Success returns one row with `result = 'OK'`.
 
@@ -1873,11 +1868,8 @@ creation time**: the tag is written as plain Snapshot JSON. It does not inherit
 the old TTL or apply a table's default tag retention. Argument, name, retention,
 and snapshot resolution errors leave the original tag file unchanged.
 
-Only non-REST FileStore tables and ordinary manual tags are supported. Format
-tables and engine-served table types are rejected. This procedure does not add
-branch-qualified SQL name resolution; an already resolved branch Table uses its
-own snapshot and tag managers. Automatic tag management and external tag
-callbacks are outside its scope.
+This procedure supports ordinary manual tags on FileStore tables. A branch
+table uses its own snapshot and tag directories.
 
 Replacement overwrites the tag metadata directly. It does not create a snapshot
 or clean up old snapshots, manifests, or data files, and it does not run tag
@@ -1940,10 +1932,8 @@ CALL sys.delete_tag(table => 'paimon.my_db.my_table', tag => 'my_tag');
 ```
 
 `tag` accepts a comma-separated list. Each name is trimmed, empty names are
-skipped, and missing tags are ignored. For tables managed by a REST catalog,
-each tag is deleted through the catalog, and the table's `tag/` directory is not
-read or written. Any other error stops the batch; earlier deletions are not
-rolled back.
+skipped, and missing tags are ignored. Each deletion removes the tag file.
+Any other error stops the batch. Earlier deletions still take effect.
 
 ### rename_tag
 
@@ -1953,8 +1943,8 @@ Rename a tag:
 CALL sys.rename_tag(table => 'paimon.my_db.my_table', tag => 'old_tag', target_tag => 'new_tag');
 ```
 
-The source tag must exist and the target tag must not. This procedure is not
-supported for tables managed by a REST catalog, which has no tag-rename endpoint.
+The procedure copies the source tag file to an unused name on the same branch,
+then deletes the source. The new file retains the snapshot and retention metadata.
 
 ### rollback_to
 
@@ -3546,13 +3536,11 @@ SELECT * FROM paimon.default.my_table VERSION AS OF 'my_tag';
 Resolution order: first resolves a tag with that name, then tries
 `watermark-<value>` or a numeric snapshot ID.
 
-For tables managed by a REST catalog, tags named by `VERSION AS OF` or
-`scan.tag-name` are resolved through the catalog; tag files in table storage are
-ignored. Legacy tags named `.` or `..` cannot be resolved through the REST API.
-If the tag endpoint returns HTTP 501, `scan.version` (including `VERSION AS OF`)
-can still resolve a numeric snapshot ID or `watermark-<value>` from stored
-snapshots. `scan.tag-name` always requires the tag endpoint, including for
-numeric tag names. Other catalog errors fail the query.
+`VERSION AS OF` and `scan.tag-name` read tag files from the table's storage,
+including for tables managed by a REST catalog. The path is
+`tag/tag-<name>` on the main branch and
+`branch/branch-<branch>/tag/tag-<name>` on other branches. A tag file can
+retain a snapshot after its file in `snapshot/` has expired.
 
 ### By Timestamp
 
@@ -3824,16 +3812,11 @@ Columns:
 | `create_time` | TIMESTAMP | Tag creation time; `NULL` for tags written without one |
 | `time_retained` | STRING | Tag retention as an ISO-8601 duration (for example `PT72H`); `NULL` for tags written without one |
 
-For tables managed by a REST catalog, the tags are listed from the catalog
-rather than from tag files in table storage. Legacy tags named `.` or `..`, which
-cannot be addressed safely by the REST API, are omitted with a warning so they
-cannot prevent other tags from being queried. Their storage files are ignored,
-and direct time travel by these legacy names is rejected.
+The table's tag files supply names, snapshots, and retention metadata. This also
+supports legacy tags named `.` or `..` when their tag files are present.
 
-`create_time` is a local `TIMESTAMP` without a timezone. REST catalog creation
-times are converted from epoch milliseconds to the client's local time, matching
-the local date-time fields in filesystem tag metadata. Its raw Arrow integer is
-not an epoch timestamp.
+`create_time` is a timezone-less `TIMESTAMP` populated from the local date-time
+in the tag file.
 
 ### $branches
 
@@ -4011,14 +3994,10 @@ The output contains one row per scope:
 - `branch:main` — main branch snapshots + tag snapshots
 - `branch:<name>` — one row per other branch
 
-For tables managed by a REST catalog, branches and tags come from the catalog,
-including branches with no corresponding storage directory. Current snapshots
-and tag snapshots returned by the catalog are counted even when their snapshot
-files are absent, together with the snapshot history visible in table storage.
-REST metadata API failures, including HTTP 501, fail the query rather than return
-an incomplete count. Invalid or unaddressable branch names also fail the query.
-Legacy `.` or `..` tags fail this query because their catalog snapshots cannot
-be read safely; they are not replaced by storage files.
+For tables managed by a REST catalog, the query obtains branch names and current
+snapshots from the catalog. It reads snapshot history and tags from storage. A
+retained snapshot can still contribute after its file in `snapshot/` expires.
+Metadata errors fail the query to avoid an incomplete count.
 
 To estimate possible orphan file size for recognized data files:
 

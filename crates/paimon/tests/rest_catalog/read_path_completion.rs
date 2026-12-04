@@ -559,18 +559,10 @@ async fn authorized_pinned_latest_can_use_rest_when_tag_metadata_is_unavailable(
             std::fs::copy(file.path(), destination.join(file.file_name())).unwrap();
         }
     }
-    // The mount exposes data/manifests but no snapshot directory. Unavailable
-    // catalog tags must not block validation through the REST snapshot source.
+    // The mount exposes data/manifests but no snapshot directory. A broken
+    // tag file must not block validation against the current catalog snapshot.
     std::fs::create_dir_all(mounted.join("tag")).unwrap();
     std::fs::write(mounted.join("tag/tag-broken"), "not snapshot JSON").unwrap();
-    g.ctx
-        .server
-        .set_tag_read_error(Some(paimon::api::ErrorResponse::new(
-            None,
-            None,
-            Some("tag metadata unavailable".into()),
-            Some(501),
-        )));
     let mut options = g.ctx.catalog.options().clone();
     options.set("fuse.enabled", "true");
     options.set("fuse.root", root.path().to_str().unwrap());
@@ -583,7 +575,7 @@ async fn authorized_pinned_latest_can_use_rest_when_tag_metadata_is_unavailable(
         .unwrap();
     let error = table.tag_manager().list_all().await.unwrap_err();
     assert!(
-        error.to_string().contains("tag metadata unavailable"),
+        error.to_string().contains("tag 'broken' JSON invalid"),
         "{error}"
     );
     let view = table.copy_with_pinned_snapshot(Some(&snapshot));

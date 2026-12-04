@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{Array, Int64Array, RecordBatch};
-use paimon::api::{ConfigResponse, CreateTagRequest};
+use paimon::api::ConfigResponse;
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
 use paimon::spec::{DataType, IntType, Schema};
 use paimon::{CatalogOptions, Options};
@@ -161,31 +161,23 @@ async fn setup_rest_tag_rollback() -> (tempfile::TempDir, RESTServer, Arc<RESTCa
     );
     server.add_tag(DATABASE, TABLE, "release");
     let (catalog, context) = connect(&server).await;
-    let identifier = Identifier::new(DATABASE, TABLE);
-    let mut latest = serde_json::to_value(
-        catalog
-            .get_tag(&identifier, "release")
-            .await
-            .unwrap()
-            .snapshot,
-    )
-    .unwrap();
-    latest["id"] = serde_json::json!(3);
-    server.set_catalog_snapshot(DATABASE, TABLE, serde_json::from_value(latest).unwrap());
+    let tag = read_tag_snapshot(&location, "release");
+    server.set_catalog_snapshot(DATABASE, TABLE, snapshot_with_id(&tag, 3));
     (tmp, server, catalog, context)
+}
+
+fn snapshot_with_id(snapshot: &paimon::spec::Snapshot, id: i64) -> paimon::spec::Snapshot {
+    let mut value = serde_json::to_value(snapshot).unwrap();
+    value["id"] = serde_json::json!(id);
+    serde_json::from_value(value).unwrap()
 }
 
 #[tokio::test]
 async fn test_compat_rollback_pins_the_resolved_rest_tag_snapshot() {
-    let (_tmp, server, catalog, context) = setup_rest_tag_rollback().await;
-    let identifier = Identifier::new(DATABASE, TABLE);
-    let target = catalog
-        .get_tag(&identifier, "release")
-        .await
-        .unwrap()
-        .snapshot;
+    let (tmp, server, catalog, context) = setup_rest_tag_rollback().await;
+    let target = read_tag_snapshot(&tmp.path().join("orders"), "release");
     server.add_rollback_snapshot(DATABASE, TABLE, target);
-    server.replace_tag_after_reads(DATABASE, TABLE, "release", 1, 2);
+    server.replace_tag_on_rollback(DATABASE, TABLE, "release", false, 2);
 
     let result = call(
         &context,
@@ -240,12 +232,12 @@ async fn test_compat_rollback_restores_a_snapshot_retained_only_by_tag() {
 
 #[tokio::test]
 async fn test_compat_expired_tag_rollback_rejects_a_rebound_target() {
-    for (reads, expected_error, head) in [
-        (1, "No rollback was applied", 3),
-        (2, "could not verify expected snapshot 1", 2),
+    for (by_tag, expected_error, head) in [
+        (false, "No rollback was applied", 3),
+        (true, "could not verify expected snapshot 1", 2),
     ] {
         let (_tmp, server, catalog, context) = setup_rest_tag_rollback().await;
-        server.replace_tag_after_reads(DATABASE, TABLE, "release", reads, 2);
+        server.replace_tag_on_rollback(DATABASE, TABLE, "release", by_tag, 2);
         common::assert_sql_error(
             &context,
             "CALL sys.rollback(table => 'sales.orders', tag => 'release')",
@@ -874,9 +866,9 @@ async fn test_create_branch_goes_through_rest_catalog() {
     let storage_only = root.join("branch/branch-stale/schema/schema-0");
     std::fs::create_dir_all(storage_only.parent().unwrap()).unwrap();
     std::fs::write(&storage_only, b"stale").unwrap();
-    let original_files = table_files(&root);
     let tag = " release +一";
     server.add_tag(DATABASE, TABLE, tag);
+    let original_files = table_files(&root);
     let create =
         |args: &str| format!("CALL sys.create_branch(table => '{DATABASE}.{TABLE}', {args})");
 
@@ -1183,139 +1175,109 @@ async fn test_rename_branch_rejected_on_rest_catalog() {
     .await;
 }
 
-fn tag_names(server: &RESTServer) -> Vec<String> {
-    server
-        .tags(DATABASE, TABLE)
-        .into_iter()
-        .map(|tag| tag.tag_name)
-        .collect()
+fn read_tag_snapshot(root: &Path, name: &str) -> paimon::spec::Snapshot {
+    serde_json::from_slice(&std::fs::read(root.join(format!("tag/tag-{name}"))).unwrap()).unwrap()
 }
 
 #[tokio::test]
-async fn test_create_tag_goes_through_rest_catalog() {
-    let (tmp, server, context) = setup().await;
-    let root = register_rest_table(&tmp, &server, &[]);
-    let storage_only = root.join("tag/tag-stale");
-    std::fs::create_dir_all(storage_only.parent().unwrap()).unwrap();
-    std::fs::write(&storage_only, b"{").unwrap();
-    let original_files = table_files(&root);
+async fn test_create_tag_writes_storage() {
+    let (_tmp, server, catalog, context, root) = rest_table_with_two_snapshots().await;
+    write_storage_tag(&root, "existing", 1);
+    let table = catalog
+        .get_table(&Identifier::new(DATABASE, TABLE))
+        .await
+        .unwrap();
+    let tags = table.tag_manager();
     let create = |args: &str| format!("CALL sys.create_tag(table => '{DATABASE}.{TABLE}', {args})");
 
-    for args in [
-        "tag => 'latest'",
-        "tag => 'stale'",
-        "tag => 'retained', time_retained => ' 12 HOURS '",
-        "tag => ' keep +一', snapshot_id => 1, time_retained => '1d'",
+    for (tag, args, snapshot_id, ttl) in [
+        ("latest", "tag => 'latest'", 2, None),
+        (
+            "retained",
+            "tag => 'retained', time_retained => ' 12 HOURS '",
+            2,
+            Some(43_200.0),
+        ),
+        (
+            " keep +一",
+            "tag => ' keep +一', snapshot_id => 1, time_retained => '1d'",
+            1,
+            Some(86_400.0),
+        ),
     ] {
-        let sql = create(args);
-        assert_ok_row(&context, &sql).await;
-        assert_eq!(table_files(&root), original_files, "{sql}");
+        assert_ok_row(&context, &create(args)).await;
+        assert_eq!(read_tag_snapshot(&root, tag).id(), snapshot_id);
+        let (tag, created, retained) = tags.get_with_metadata(tag).await.unwrap().unwrap();
+        assert_eq!(tag.id(), snapshot_id);
+        assert_eq!(retained, ttl);
+        assert_eq!(created.is_some(), ttl.is_some());
     }
-    let tags = server.tags(DATABASE, TABLE);
-    let summary: Vec<_> = tags
-        .iter()
-        .map(|tag| {
-            (
-                tag.tag_name.as_str(),
-                tag.snapshot.id(),
-                tag.tag_time_retained.as_deref(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        summary,
-        [
-            (" keep +一", 1, Some("1d")),
-            ("latest", 1, None),
-            ("retained", 1, Some(" 12 HOURS ")),
-            ("stale", 1, None),
-        ]
-    );
 
+    let latest = table.snapshot_manager().get_snapshot(2).await.unwrap();
+    server.set_catalog_snapshot(DATABASE, TABLE, snapshot_with_id(&latest, 4));
+
+    let original_files = table_files(&root);
     for (args, message) in [
         (
-            "tag => 'retained', snapshot_id => 1, time_retained => '2d'",
-            "Tag 'retained' already exists",
+            "tag => 'existing', snapshot_id => 2",
+            "Tag 'existing' already exists",
         ),
         (
-            "tag => 'other', snapshot_id => 2",
-            "Snapshot 2 does not exist",
+            "tag => 'other', snapshot_id => 3",
+            "Snapshot 3 does not exist",
         ),
-        ("tag => '.'", "tag name must not be a dot path segment"),
-        ("tag => '..'", "tag name must not be a dot path segment"),
+        (
+            "tag => 'catalog-head', snapshot_id => 4",
+            "Snapshot 4 does not exist",
+        ),
+        ("tag => 'nested/tag'", "Invalid tag name"),
     ] {
         let sql = create(args);
         common::assert_sql_error(&context, &sql, message).await;
-        assert_eq!(server.tags(DATABASE, TABLE), tags, "{sql}");
         assert_eq!(table_files(&root), original_files, "{sql}");
     }
+    assert_ok_row(&context, &create("tag => 'catalog-head'")).await;
+    assert_eq!(read_tag_snapshot(&root, "catalog-head").id(), 4);
+    assert_ok_row(
+        &context,
+        &create("tag => 'from-retained', snapshot_id => 4"),
+    )
+    .await;
+    assert_eq!(read_tag_snapshot(&root, "from-retained").id(), 4);
 
-    let request = |tag: &str, snapshot_id, retention: Option<&str>| {
-        (
-            DATABASE.to_string(),
-            TABLE.to_string(),
-            CreateTagRequest {
-                tag_name: tag.to_string(),
-                snapshot_id,
-                time_retained: retention.map(str::to_string),
-            },
-        )
-    };
-    assert_eq!(
-        server.create_tag_calls(),
-        [
-            request("latest", None, None),
-            request("stale", None, None),
-            request("retained", None, Some(" 12 HOURS ")),
-            request(" keep +一", Some(1), Some("1d")),
-            request("retained", Some(1), Some("2d")),
-            request("other", Some(2), None),
-        ]
-    );
+    assert!(server.create_tag_calls().is_empty());
+    assert!(server.get_tag_calls().is_empty());
 }
 
 #[tokio::test]
-async fn test_delete_tag_goes_through_rest_catalog() {
+async fn test_delete_tag_removes_storage_files() {
     let (tmp, server, context) = setup().await;
     let root = register_rest_table(&tmp, &server, &[]);
     for tag in ["v1", "v2", "keep", "a+b c"] {
         server.add_tag(DATABASE, TABLE, tag);
     }
     let tag_dir = root.join("tag");
-    std::fs::create_dir_all(&tag_dir).unwrap();
     std::fs::write(tag_dir.join("tag-v1"), b"{").unwrap();
-    std::fs::write(tag_dir.join("tag-storage_only"), b"{").unwrap();
-    let original_files = table_files(&root);
+    std::fs::write(tag_dir.join("tag-corrupt"), b"{").unwrap();
+    let mut expected_files = table_files(&root);
     let delete =
         |tags: &str| format!("CALL sys.delete_tag(table => '{DATABASE}.{TABLE}', tag => '{tags}')");
-    let call = |tag: &str| (DATABASE.to_string(), TABLE.to_string(), tag.to_string());
 
     assert_ok_row(&context, &delete("v1, missing,,a+b c ,v1")).await;
-    assert_eq!(tag_names(&server), ["keep", "v2"]);
-    let mut expected_calls: Vec<_> = ["v1", "missing", "a+b c", "v1"].map(call).to_vec();
-    assert_eq!(server.delete_tag_calls(), expected_calls);
-    assert_eq!(table_files(&root), original_files);
+    expected_files.remove(&tag_dir.join("tag-v1"));
+    expected_files.remove(&tag_dir.join("tag-a+b c"));
+    assert_eq!(table_files(&root), expected_files);
 
-    assert_ok_row(&context, &delete("storage_only")).await;
-    expected_calls.push(call("storage_only"));
-    assert_eq!(server.delete_tag_calls(), expected_calls);
-    assert_eq!(table_files(&root), original_files);
-
+    assert_ok_row(&context, &delete("corrupt")).await;
+    expected_files.remove(&tag_dir.join("tag-corrupt"));
+    assert_eq!(table_files(&root), expected_files);
     assert_ok_row(&context, &delete(" , ,")).await;
-    assert_eq!(server.delete_tag_calls(), expected_calls);
-    assert_eq!(tag_names(&server), ["keep", "v2"]);
-    assert_eq!(table_files(&root), original_files);
+    assert_eq!(table_files(&root), expected_files);
 
-    common::assert_sql_error(
-        &context,
-        &delete("keep,..,v2"),
-        "tag name must not be a dot path segment",
-    )
-    .await;
-    expected_calls.push(call("keep"));
-    assert_eq!(server.delete_tag_calls(), expected_calls);
-    assert_eq!(tag_names(&server), ["v2"]);
-    assert_eq!(table_files(&root), original_files);
+    common::assert_sql_error(&context, &delete("keep,nested/tag,v2"), "Invalid tag name").await;
+    expected_files.remove(&tag_dir.join("tag-keep"));
+    assert_eq!(table_files(&root), expected_files);
+    assert!(server.delete_tag_calls().is_empty());
 }
 
 async fn rest_table_with_two_snapshots() -> (
@@ -1378,12 +1340,13 @@ fn id_rows(ids: &[&str]) -> Vec<Vec<Option<String>>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_tag_reads_go_through_rest_catalog() {
+async fn test_tag_reads_use_table_files() {
     use paimon::catalog::Identifier;
     use paimon::Catalog;
 
     let (_tmp, server, catalog, context, root) = rest_table_with_two_snapshots().await;
-    write_storage_tag(&root, "release", 2);
+    server.set_tag_read_error(Some(error_response(501, "tags unsupported")));
+    server.set_tag_mutation_error(Some(error_response(501, "tags unsupported")));
     write_storage_tag(&root, "storage_only", 1);
     let catalog_latest_path = root.join("snapshot/snapshot-2");
     let catalog_latest: paimon::spec::Snapshot =
@@ -1391,10 +1354,9 @@ async fn test_tag_reads_go_through_rest_catalog() {
     server.set_catalog_snapshot(DATABASE, TABLE, catalog_latest.clone());
     std::fs::remove_file(catalog_latest_path).unwrap();
 
-    let original_files = table_files(&root);
     for args in [
         "tag => 'release', snapshot_id => 1",
-        "tag => 'catalog_only'",
+        "tag => 'latest'",
         "tag => 'retained', snapshot_id => 1, time_retained => '1d'",
     ] {
         assert_ok_row(
@@ -1403,13 +1365,13 @@ async fn test_tag_reads_go_through_rest_catalog() {
         )
         .await;
     }
-    assert_eq!(table_files(&root), original_files);
-    let catalog_only = server
-        .tags(DATABASE, TABLE)
-        .into_iter()
-        .find(|tag| tag.tag_name == "catalog_only")
-        .unwrap();
-    assert_eq!(catalog_only.snapshot, catalog_latest);
+    assert_eq!(read_tag_snapshot(&root, "latest"), catalog_latest);
+    // An external writer repoints the tag without recreating a snapshot file.
+    std::fs::write(
+        root.join("tag/tag-release"),
+        serde_json::to_vec(&catalog_latest).unwrap(),
+    )
+    .unwrap();
 
     std::fs::remove_file(root.join("snapshot/snapshot-1")).unwrap();
     let original_files = table_files(&root);
@@ -1428,12 +1390,12 @@ async fn test_tag_reads_go_through_rest_catalog() {
     assert_eq!(
         rows(&call(&context, &tags_sql).await),
         [
-            row("catalog_only", "2", None),
-            row("release", "1", None),
+            row("latest", "2", None),
+            row("release", "2", None),
             row("retained", "1", Some("PT24H")),
+            row("storage_only", "1", None),
         ]
     );
-
     let select_ids = |clause: &str| {
         format!(
             "SELECT CAST(id AS VARCHAR) AS id_text FROM paimon.{DATABASE}.{TABLE} \
@@ -1443,18 +1405,21 @@ async fn test_tag_reads_go_through_rest_catalog() {
     let ids = |version: &str| select_ids(&format!("VERSION AS OF '{version}'"));
     assert_eq!(
         rows(&call(&context, &ids("release")).await),
-        id_rows(&["1"])
-    );
-    assert_eq!(
-        rows(&call(&context, &ids("catalog_only")).await),
         id_rows(&["1", "2"])
     );
-    common::assert_sql_error(&context, &ids("storage_only"), "storage_only").await;
+    assert_eq!(
+        rows(&call(&context, &ids("latest")).await),
+        id_rows(&["1", "2"])
+    );
+    assert_eq!(
+        rows(&call(&context, &ids("storage_only")).await),
+        id_rows(&["1"])
+    );
 
     call(&context, "SET 'paimon.scan.tag-name' = 'release'").await;
     assert_eq!(
         rows(&call(&context, &select_ids("")).await),
-        id_rows(&["1"])
+        id_rows(&["1", "2"])
     );
     call(&context, "RESET 'paimon.scan.tag-name'").await;
 
@@ -1464,20 +1429,7 @@ async fn test_tag_reads_go_through_rest_catalog() {
         .unwrap()
         .tag_manager();
     let snapshot = tag_manager.get("release").await.unwrap().unwrap();
-    assert_eq!(snapshot.id(), 1);
-    for result in [
-        tag_manager.create("blocked", &snapshot).await,
-        tag_manager.replace("release", &snapshot, None).await,
-        tag_manager.rename("release", "blocked").await,
-        tag_manager.delete("catalog_only").await,
-    ] {
-        let error = result.unwrap_err();
-        assert!(
-            matches!(error, paimon::Error::Unsupported { .. }),
-            "{error}"
-        );
-    }
-    assert_eq!(tag_names(&server), ["catalog_only", "release", "retained"]);
+    assert_eq!(snapshot.id(), 2);
     assert_eq!(table_files(&root), original_files);
 
     assert_ok_row(
@@ -1485,15 +1437,21 @@ async fn test_tag_reads_go_through_rest_catalog() {
         &format!("CALL sys.delete_tag(table => '{DATABASE}.{TABLE}', tag => 'release')"),
     )
     .await;
-    assert_eq!(table_files(&root), original_files);
+    let mut expected_files = original_files;
+    expected_files.remove(&root.join("tag/tag-release"));
+    assert_eq!(table_files(&root), expected_files);
     common::assert_sql_error(&context, &ids("release"), "release").await;
     assert_eq!(
         rows(&call(&context, &tags_sql).await),
         [
-            row("catalog_only", "2", None),
+            row("latest", "2", None),
             row("retained", "1", Some("PT24H")),
+            row("storage_only", "1", None),
         ]
     );
+    assert!(server.create_tag_calls().is_empty());
+    assert!(server.get_tag_calls().is_empty());
+    assert!(server.delete_tag_calls().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1501,7 +1459,7 @@ async fn test_snapshot_versions_resolve_without_rest_tag_endpoint() {
     use paimon::catalog::Identifier;
     use paimon::Catalog;
 
-    let (_tmp, server, catalog, context, root) = rest_table_with_two_snapshots().await;
+    let (_tmp, _server, catalog, context, root) = rest_table_with_two_snapshots().await;
     for id in [1, 2] {
         let path = root.join(format!("snapshot/snapshot-{id}"));
         let mut snapshot: serde_json::Value =
@@ -1518,13 +1476,11 @@ async fn test_snapshot_versions_resolve_without_rest_tag_endpoint() {
         )
         .await;
     }
-    let original_files = table_files(&root);
     let table = catalog
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
         .unwrap();
     for version in ["2", "watermark-2000"] {
-        let calls_before = server.get_tag_calls().len();
         let view = table
             .copy_with_time_travel_strict(HashMap::from([(
                 "scan.version".to_string(),
@@ -1535,10 +1491,6 @@ async fn test_snapshot_versions_resolve_without_rest_tag_endpoint() {
         assert_eq!(
             view.travel_snapshot().map(|snapshot| snapshot.id()),
             Some(1)
-        );
-        assert_eq!(
-            &server.get_tag_calls()[calls_before..],
-            &[(DATABASE.to_string(), TABLE.to_string(), version.to_string())]
         );
     }
     let versions = ["2", "'watermark-2000'"].map(|version| {
@@ -1551,7 +1503,9 @@ async fn test_snapshot_versions_resolve_without_rest_tag_endpoint() {
     for sql in &versions {
         assert_eq!(rows(&call(&context, sql).await), id_rows(&["1"]), "{sql}");
     }
-    server.set_tag_read_error(Some(error_response(501, "tags unsupported")));
+    for name in ["2", "watermark-2000"] {
+        std::fs::remove_file(root.join(format!("tag/tag-{name}"))).unwrap();
+    }
     for sql in &versions {
         assert_eq!(
             rows(&call(&context, sql).await),
@@ -1566,17 +1520,15 @@ async fn test_snapshot_versions_resolve_without_rest_tag_endpoint() {
         )]))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("tags unsupported"), "{error}");
-    server.set_tag_read_error(Some(error_response(403, "tag access denied")));
-    for sql in &versions {
-        common::assert_sql_error(&context, sql, "tag access denied").await;
-    }
-    assert_eq!(table_files(&root), original_files);
+    assert!(
+        error.to_string().contains("Tag '2' doesn't exist"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_referenced_files_size_counts_rest_catalog_tags() {
-    let (_tmp, server, _catalog, context, root) = rest_table_with_two_snapshots().await;
+async fn test_referenced_files_size_counts_file_tags() {
+    let (_tmp, _server, _catalog, context, root) = rest_table_with_two_snapshots().await;
     let sql = format!(
         "SELECT CAST(manifest_file_count AS VARCHAR), CAST(manifest_file_size AS VARCHAR), \
          CAST(data_file_count AS VARCHAR), CAST(data_file_size AS VARCHAR), \
@@ -1607,24 +1559,16 @@ async fn test_referenced_files_size_counts_rest_catalog_tags() {
         ),
     )
     .await;
-    assert!(!root.join("tag/tag-keep").exists());
+    assert!(root.join("tag/tag-keep").exists());
     std::fs::remove_file(root.join("snapshot/snapshot-1")).unwrap();
     let original_files = table_files(&root);
     assert_eq!(rows(&call(&context, &sql).await), expected);
 
-    for (code, message) in [(403, "tag access denied"), (501, "tags unsupported")] {
-        server.set_tag_read_error(Some(error_response(code, message)));
-        common::assert_sql_error(&context, &sql, message).await;
-        assert_eq!(tag_names(&server), ["keep"]);
-        assert_eq!(table_files(&root), original_files);
-    }
-    server.set_tag_read_error(None);
-    assert_eq!(rows(&call(&context, &sql).await), expected);
     assert_eq!(table_files(&root), original_files);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_referenced_files_size_counts_catalog_only_branch_tags() {
+async fn test_referenced_files_size_counts_tags_in_branch_storage() {
     use paimon::catalog::Identifier;
     use paimon::Catalog;
 
@@ -1651,11 +1595,16 @@ async fn test_referenced_files_size_counts_catalog_only_branch_tags() {
         server.add_branch(DATABASE, TABLE, name);
     }
     let identifier = Identifier::new(DATABASE, &branch_table);
-    catalog
-        .create_tag(&identifier, "keep", Some(1), false)
+    let branch_snapshot = root.join("branch/branch-dev/snapshot/snapshot-1");
+    std::fs::create_dir_all(branch_snapshot.parent().unwrap()).unwrap();
+    std::fs::copy(root.join("snapshot/snapshot-1"), &branch_snapshot).unwrap();
+    let branch = catalog.get_table(&identifier).await.unwrap();
+    let snapshot = branch.snapshot_manager().get_snapshot(1).await.unwrap();
+    branch
+        .tag_manager()
+        .create("keep", &snapshot)
         .await
         .unwrap();
-    let branch = catalog.get_table(&identifier).await.unwrap();
     assert_eq!(
         branch
             .tag_manager()
@@ -1666,7 +1615,8 @@ async fn test_referenced_files_size_counts_catalog_only_branch_tags() {
             .id(),
         1
     );
-    assert!(!root.join("branch/branch-dev").exists());
+    assert!(root.join("branch/branch-dev/tag/tag-keep").exists());
+    std::fs::remove_file(branch_snapshot).unwrap();
     std::fs::remove_file(root.join("snapshot/snapshot-1")).unwrap();
 
     let stale_branch = root.join("branch/branch-stale/snapshot");
@@ -1751,82 +1701,47 @@ async fn test_referenced_files_size_rejects_unaddressable_catalog_branches() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_legacy_dot_segment_tags_on_rest_tables() {
-    use paimon::catalog::Identifier;
-    use paimon::Catalog;
-
-    const DOT_SEGMENT: &str = "tag name must not be a dot path segment";
-    let (_tmp, server, catalog, context, root) = rest_table_with_two_snapshots().await;
-    write_storage_tag(&root, "..", 2);
-    std::fs::write(root.join("tag/tag-."), b"{").unwrap();
-    let original_files = table_files(&root);
-    let tag_manager = catalog
+    let (_tmp, server, catalog, context, _) = rest_table_with_two_snapshots().await;
+    let table = catalog
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
-        .unwrap()
-        .tag_manager();
-    let tags = |filter: &str| {
-        format!(
-            "SELECT tag_name, CAST(snapshot_id AS VARCHAR) AS snapshot \
-             FROM paimon.{DATABASE}.`{TABLE}$tags` {filter} ORDER BY tag_name"
+        .unwrap();
+    let tags = table.tag_manager();
+    for (tag, id) in [(".", 1), ("..", 2)] {
+        let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
+        server.set_tag_snapshot(DATABASE, TABLE, tag, snapshot);
+        assert!(tags.tag_exists(tag).await.unwrap());
+        assert_eq!(tags.get(tag).await.unwrap().unwrap().id(), id);
+        let batches = call(
+            &context,
+            &format!("SELECT id FROM paimon.{DATABASE}.{TABLE} VERSION AS OF '{tag}'"),
         )
-    };
-    let release = vec![Some("release".to_string()), Some("1".to_string())];
-
-    for (catalog_tags, readable) in [
-        (vec![], vec![]),
-        (vec![".", "..", "release"], vec![release]),
-    ] {
-        for tag in &catalog_tags {
-            server.add_tag(DATABASE, TABLE, tag);
-        }
-        assert_eq!(tag_manager.list_all_names().await.unwrap(), catalog_tags);
-        let listed: Vec<_> = tag_manager
-            .list_all()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(name, snapshot)| vec![Some(name), Some(snapshot.id().to_string())])
-            .collect();
-        assert_eq!(listed, readable);
-        assert_eq!(rows(&call(&context, &tags("")).await), readable);
+        .await;
         assert_eq!(
-            rows(&call(&context, &tags("WHERE tag_name = 'release'")).await),
-            readable
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            id as usize
         );
-
-        for name in [".", ".."] {
-            for error in [
-                tag_manager.tag_exists(name).await.unwrap_err(),
-                tag_manager.get(name).await.unwrap_err(),
-                tag_manager.get_with_metadata(name).await.unwrap_err(),
-            ] {
-                assert!(error.to_string().contains(DOT_SEGMENT), "{error}");
-            }
-            let sql = format!("SELECT * FROM paimon.{DATABASE}.{TABLE} VERSION AS OF '{name}'");
-            common::assert_sql_error(&context, &sql, DOT_SEGMENT).await;
-            call(&context, &format!("SET 'paimon.scan.tag-name' = '{name}'")).await;
-            common::assert_sql_error(
-                &context,
-                &format!("SELECT * FROM paimon.{DATABASE}.{TABLE}"),
-                DOT_SEGMENT,
-            )
-            .await;
-            call(&context, "RESET 'paimon.scan.tag-name'").await;
-        }
     }
-    common::assert_sql_error(
+    let listed = call(
         &context,
-        &format!("SELECT * FROM paimon.{DATABASE}.`{TABLE}$referenced_files_size`"),
-        DOT_SEGMENT,
+        &format!("SELECT tag_name FROM paimon.{DATABASE}.`{TABLE}$tags` ORDER BY tag_name"),
     )
     .await;
-    assert_eq!(table_files(&root), original_files);
+    assert_eq!(rows(&listed), id_rows(&[".", ".."]));
+    let referenced = call(
+        &context,
+        &format!(
+            "SELECT CAST(data_file_count AS VARCHAR) FROM \
+             paimon.{DATABASE}.`{TABLE}$referenced_files_size` WHERE source = 'total'"
+        ),
+    )
+    .await;
+    assert_eq!(rows(&referenced), id_rows(&["2"]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_rest_tag_metadata_uses_local_timestamp_and_branch() {
     use arrow_array::{StringArray, TimestampMillisecondArray};
-    use chrono::TimeZone;
     use paimon::catalog::Identifier;
     use paimon::Catalog;
 
@@ -1844,41 +1759,40 @@ async fn test_rest_tag_metadata_uses_local_timestamp_and_branch() {
         &format!("file://{}", root.display()),
     );
     let (catalog, context) = connect(&server).await;
-    for (table_name, only_tag, epoch_millis, retention, seconds) in [
-        (TABLE, "main_only", 1_704_067_200_000, "PT24H", 86_400.0),
-        (
-            branch_table.as_str(),
-            "branch_only",
-            1_704_153_600_000,
-            "PT2H",
-            7_200.0,
-        ),
+    for (table_name, only_tag, day, retention, seconds) in [
+        (TABLE, "main_only", 1, "PT24H", 86_400.0),
+        (branch_table.as_str(), "branch_only", 2, "PT2H", 7_200.0),
     ] {
         server.add_tag(DATABASE, table_name, "release");
         server.add_tag(DATABASE, table_name, only_tag);
-        server.set_tag_metadata(
-            DATABASE,
-            table_name,
-            "release",
-            Some(epoch_millis),
-            Some(retention),
-        );
         let table = catalog
             .get_table(&Identifier::new(DATABASE, table_name))
             .await
             .unwrap();
         let tag_manager = table.tag_manager();
+        let path = tag_manager.tag_path("release");
+        let input = table.file_io().new_input(&path).unwrap();
+        let mut tag: serde_json::Value =
+            serde_json::from_slice(&input.read().await.unwrap()).unwrap();
+        tag["tagCreateTime"] = serde_json::json!([2024, 1, day, 12, 30]);
+        tag["tagTimeRetained"] = serde_json::json!(seconds);
+        table
+            .file_io()
+            .new_output(&path)
+            .unwrap()
+            .write(serde_json::to_vec(&tag).unwrap().into())
+            .await
+            .unwrap();
         assert_eq!(
             tag_manager.list_all_names().await.unwrap(),
             [only_tag, "release"]
         );
-        let offset = chrono::Local
-            .timestamp_millis_opt(epoch_millis)
-            .single()
+        let expected_time = chrono::NaiveDate::from_ymd_opt(2024, 1, day)
             .unwrap()
-            .offset()
-            .local_minus_utc();
-        let expected_time = epoch_millis + i64::from(offset) * 1_000;
+            .and_hms_opt(12, 30, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
         let (_, created, retained) = tag_manager
             .get_with_metadata("release")
             .await
@@ -1886,15 +1800,6 @@ async fn test_rest_tag_metadata_uses_local_timestamp_and_branch() {
             .unwrap();
         assert_eq!(created, Some(expected_time));
         assert_eq!(retained, Some(seconds));
-        assert_eq!(
-            server
-                .tags(DATABASE, table_name)
-                .iter()
-                .find(|tag| tag.tag_name == "release")
-                .unwrap()
-                .tag_create_time,
-            Some(epoch_millis)
-        );
 
         let batches = call(
             &context,
@@ -1928,89 +1833,56 @@ async fn test_rest_tag_metadata_uses_local_timestamp_and_branch() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_tag_catalog_errors_do_not_fall_back_to_storage() {
-    let (tmp, server, context) = setup().await;
+#[tokio::test]
+async fn test_invalid_tag_files_report_errors_and_can_be_deleted() {
+    let (tmp, server, _) = setup().await;
     let root = register_rest_table(&tmp, &server, &[]);
     server.add_tag(DATABASE, TABLE, "release");
     let tag_path = root.join("tag/tag-release");
-    std::fs::create_dir_all(tag_path.parent().unwrap()).unwrap();
-    std::fs::write(tag_path, b"{").unwrap();
-    let original_files = table_files(&root);
-    let reads = [
-        format!("SELECT * FROM paimon.{DATABASE}.`{TABLE}$tags`"),
-        format!("SELECT * FROM paimon.{DATABASE}.{TABLE} VERSION AS OF 'release'"),
-    ];
-    let snapshot_read = format!("SELECT * FROM paimon.{DATABASE}.{TABLE} VERSION AS OF 1");
-    let mutations = [
-        format!("CALL sys.create_tag(table => '{DATABASE}.{TABLE}', tag => 'new')"),
-        format!("CALL sys.delete_tag(table => '{DATABASE}.{TABLE}', tag => 'release')"),
-    ];
+    std::fs::write(&tag_path, b"{").unwrap();
 
-    for (code, message) in [
-        (400, "invalid request"),
-        (403, "denied"),
-        (404, "Table sales.orders does not exist"),
-        (501, "remote operation unsupported"),
-    ] {
-        let error = Some(error_response(code, message));
-        server.set_tag_read_error(error.clone());
-        for sql in &reads {
-            common::assert_sql_error(&context, sql, message).await;
-        }
-        if code != 501 {
-            common::assert_sql_error(&context, &snapshot_read, message).await;
-        }
-        server.set_tag_read_error(None);
-        server.set_tag_mutation_error(error);
-        for sql in &mutations {
-            common::assert_sql_error(&context, sql, message).await;
-        }
-        server.set_tag_mutation_error(None);
-        assert_eq!(tag_names(&server), ["release"]);
-        assert_eq!(table_files(&root), original_files);
-    }
-    assert_eq!(server.create_tag_calls().len(), 4);
-    assert_eq!(server.delete_tag_calls().len(), 4);
+    let (catalog, context) = connect(&server).await;
+    let table = catalog
+        .get_table(&Identifier::new(DATABASE, TABLE))
+        .await
+        .unwrap();
+    let error = table
+        .tag_manager()
+        .list_all_with_metadata()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("JSON invalid"), "{error}");
+    assert_ok_row(
+        &context,
+        &format!("CALL sys.delete_tag(table => '{DATABASE}.{TABLE}', tag => 'release')"),
+    )
+    .await;
+    assert!(!tag_path.exists());
 }
 
 #[tokio::test]
-async fn test_unsupported_tag_procedures_rejected_on_rest_catalog() {
-    let (tmp, server, context) = setup().await;
-    let root = register_rest_table(&tmp, &server, &[]);
-    server.add_tag(DATABASE, TABLE, "v1");
-    for file in ["tag/tag-v1", "snapshot/snapshot-1", "snapshot/LATEST"] {
-        let path = root.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"{").unwrap();
-    }
-    let original_files = table_files(&root);
+async fn test_replace_and_rename_tag_use_storage() {
+    let (_tmp, _server, catalog, context, root) = rest_table_with_two_snapshots().await;
     let table = format!("{DATABASE}.{TABLE}");
+    let identifier = Identifier::new(DATABASE, TABLE);
+    write_storage_tag(&root, "v1", 1);
+    assert_ok_row(
+        &context,
+        &format!("CALL sys.replace_tag(table => '{table}', tag => 'v1', snapshot_id => 2, time_retained => '2d')"),
+    )
+    .await;
 
-    for (procedure, args) in [
-        ("replace_tag", "tag => 'v1'"),
-        ("replace_tag", "tag => 'v1', snapshot_id => 1"),
-        ("rename_tag", "tag => 'v1', target_tag => 'v2'"),
-        ("create_tag_from_timestamp", "tag => 'v2', timestamp => 0"),
-        ("rollback_to_timestamp", "timestamp => 0"),
-    ] {
-        let sql = format!("CALL sys.{procedure}(table => '{table}', {args})");
-        let error = context.sql(&sql).await.unwrap_err();
-        assert!(
-            matches!(error, datafusion::error::DataFusionError::NotImplemented(_)),
-            "{sql}: {error}"
-        );
-        assert!(
-            error.to_string().contains(&format!(
-                "{procedure} is not supported for tables managed by a REST catalog"
-            )),
-            "{sql}: {error}"
-        );
-        assert_eq!(tag_names(&server), ["v1"], "{sql}");
-        assert_eq!(table_files(&root), original_files, "{sql}");
-    }
-    assert!(server.create_tag_calls().is_empty());
-    assert!(server.delete_tag_calls().is_empty());
+    assert_ok_row(
+        &context,
+        &format!("CALL sys.rename_tag(table => '{table}', tag => 'v1', target_tag => 'v2')"),
+    )
+    .await;
+
+    let tags = catalog.get_table(&identifier).await.unwrap().tag_manager();
+    let (renamed, _, retained) = tags.get_with_metadata("v2").await.unwrap().unwrap();
+    assert_eq!(renamed.id(), 2);
+    assert_eq!(retained, Some(172_800.0));
+    assert!(!root.join("tag/tag-v1").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2350,6 +2222,15 @@ async fn cached_rollback_context(catalog: Arc<RESTCatalog>) -> (Arc<dyn Catalog>
     (cached, context)
 }
 
+async fn scan_release_tag(table: &paimon::Table) -> paimon::spec::Snapshot {
+    table
+        .copy_with_options(HashMap::from([("scan.tag-name".into(), "release".into())]))
+        .resolve_read_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn cached_sql_rollback_resolves_current_tag_not_scan_cache() {
     let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
@@ -2358,23 +2239,10 @@ async fn cached_sql_rollback_resolves_current_tag_not_scan_cache() {
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
         .unwrap();
-    // Warm snapshot 1, then repoint the server-side tag to snapshot 2.
-    server.replace_tag_after_reads(DATABASE, TABLE, "release", 1, 2);
-    assert_eq!(
-        table
-            .tag_manager()
-            .get("release")
-            .await
-            .unwrap()
-            .unwrap()
-            .id(),
-        1
-    );
-    let target = catalog
-        .get_tag(&Identifier::new(DATABASE, TABLE), "release")
-        .await
-        .unwrap()
-        .snapshot;
+    let previous = scan_release_tag(&table).await;
+    assert_eq!(previous.id(), 1);
+    let target = snapshot_with_id(&previous, 2);
+    server.set_tag_snapshot(DATABASE, TABLE, "release", target.clone());
     server.add_rollback_snapshot(DATABASE, TABLE, target);
     call(
         &context,
@@ -2397,14 +2265,12 @@ async fn cached_sql_rollback_invalidates_existing_table_handles() {
             .get_table(&Identifier::new(DATABASE, TABLE))
             .await
             .unwrap();
-        let snapshot = table.tag_manager().get("release").await.unwrap().unwrap();
+        let snapshot = scan_release_tag(&table).await;
+        let replacement = snapshot_with_id(&snapshot, 2);
         server.add_rollback_snapshot(DATABASE, TABLE, snapshot);
         call(&context, sql).await;
-        // Mutate metadata externally: a stale scan cache would hide this value.
-        server.set_tag_metadata(DATABASE, TABLE, "release", Some(12345), None);
-        let calls = server.get_tag_calls().len();
-        table.tag_manager().get("release").await.unwrap().unwrap();
-        assert_eq!(server.get_tag_calls().len(), calls + 1, "{sql}");
+        server.set_tag_snapshot(DATABASE, TABLE, "release", replacement);
+        assert_eq!(scan_release_tag(&table).await.id(), 2, "{sql}");
     }
 }
 
@@ -2412,7 +2278,7 @@ async fn cached_sql_rollback_invalidates_existing_table_handles() {
 async fn cached_sql_rollback_rechecks_rebound_tag_on_fallback() {
     let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
     let (_cached, context) = cached_rollback_context(catalog.clone()).await;
-    server.replace_tag_after_reads(DATABASE, TABLE, "release", 1, 2);
+    server.replace_tag_on_rollback(DATABASE, TABLE, "release", false, 2);
     common::assert_sql_error(
         &context,
         "CALL sys.rollback(table => 'sales.orders', tag => 'release')",
@@ -2430,13 +2296,11 @@ async fn failed_cached_sql_rollback_invalidates_existing_table_handles() {
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
         .unwrap();
-    table.tag_manager().get("release").await.unwrap().unwrap();
+    let snapshot = scan_release_tag(&table).await;
     assert!(context
         .sql("CALL sys.rollback_to(table => 'sales.orders', snapshot_id => 9999)")
         .await
         .is_err());
-    server.set_tag_metadata(DATABASE, TABLE, "release", Some(12345), None);
-    let calls = server.get_tag_calls().len();
-    table.tag_manager().get("release").await.unwrap().unwrap();
-    assert_eq!(server.get_tag_calls().len(), calls + 1);
+    server.set_tag_snapshot(DATABASE, TABLE, "release", snapshot_with_id(&snapshot, 2));
+    assert_eq!(scan_release_tag(&table).await.id(), 2);
 }

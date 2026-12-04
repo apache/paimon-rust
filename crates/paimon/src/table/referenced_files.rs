@@ -224,10 +224,9 @@ pub async fn collect_referenced_files_summary_with_options(
 
 /// Collect referenced sizes for a table with its data-directory and partition options.
 ///
-/// For a table managed by a REST catalog, branches, tags and each branch's current
-/// snapshot come from the catalog, together with the snapshot files in storage.
-/// REST metadata failures propagate: unknown metadata must not be reported as an
-/// empty set of references. Other tables read table storage only.
+/// For a table managed by a REST catalog, the catalog supplies branch names and
+/// each branch's current snapshot. Historical snapshots and tags come from
+/// storage. Metadata errors propagate to avoid undercounting.
 pub async fn collect_table_referenced_files_summary(
     table: &Table,
 ) -> crate::Result<Vec<ReferencedFilesSummary>> {
@@ -238,10 +237,7 @@ pub async fn collect_table_referenced_files_summary(
         schema.partition_keys(),
         &schema.partition_fields(),
         &schema.core_options(),
-        // Reference accounting must not combine fresh tag names with cached
-        // snapshots: an external client may have deleted/recreated a tag.
-        // Only this collection view bypasses the cache; scans keep reusing it.
-        table.rest_env().cloned().map(RESTEnv::without_tag_cache),
+        table.rest_env().cloned(),
     )
     .await
 }
@@ -282,7 +278,7 @@ async fn collect_summary(
     // Collection always starts at the table root, even for a branch table.
     let sm = SnapshotManager::new(file_io.clone(), table_location.to_string())
         .with_rest_env(rest_env.clone());
-    let tm = TagManager::new(file_io.clone(), table_location.to_string()).with_rest_env(rest_env);
+    let tm = TagManager::new(file_io.clone(), table_location.to_string());
 
     // 1. Main branch snapshots + tags (concurrently)
     // For main branch, snapshot reading and manifest resolution both use root SM.
@@ -308,10 +304,9 @@ async fn collect_summary(
         let branch_sm = sm.with_branch(branch_name);
         let branch_tm = tm.with_branch(branch_name);
 
-        // Historical snapshot files use the branch path; current snapshots and
-        // tags also consult the catalog for REST tables. Manifest paths use the
-        // table root. Process one branch at a time so completed file sets can
-        // be summarized and released.
+        // Snapshot history and tag files use the branch path. Manifest paths
+        // use the table root. Summarize and release each branch's file set
+        // before processing the next branch.
         let (mut branch_files, branch_tag_files) = tokio::try_join!(
             collect_scope_files(
                 file_io,

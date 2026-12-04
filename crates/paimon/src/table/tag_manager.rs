@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Tag metadata from table files or the owning REST catalog.
+//! Tag metadata stored in table files.
 //!
 //! Reference: [org.apache.paimon.utils.TagManager](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/TagManager.java)
 //! and [pypaimon.tag.tag_manager.TagManager](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/tag/tag_manager.py).
@@ -29,33 +29,28 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use opendal::raw::get_basename;
 use std::time::Duration;
 
+mod cache;
+use cache::InvalidateOnDrop;
+pub(crate) use cache::TagCache;
+
 const TAG_DIR: &str = "tag";
 const TAG_PREFIX: &str = "tag-";
-// A large tag listing must not issue an unbounded number of catalog requests.
+// Bound concurrent reads when a table has many tags.
 const TAG_READ_CONCURRENCY: usize = 32;
 
-/// Manager for tag metadata in table files or a REST catalog.
+/// Manager for tag metadata in table files.
 ///
-/// Filesystem tags are named snapshots stored as JSON at `{table_path}/tag/tag-{name}`.
+/// Tags are named snapshots stored as JSON at `{table_path}/tag/tag-{name}`.
 /// Tags without retention use Snapshot JSON. Retained tags also include Java-compatible
 /// creation time and retention metadata.
-///
-/// For a table managed by a REST catalog, the catalog owns tags: reads go to
-/// the catalog and storage writes are refused.
 ///
 /// Reference: [org.apache.paimon.utils.TagManager](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/TagManager.java)
 #[derive(Debug, Clone)]
 pub struct TagManager {
     file_io: FileIO,
     table_path: String,
-    rest: Option<RestTags>,
-}
-
-/// The catalog that owns a REST table's tags, and the branch they belong to.
-#[derive(Debug, Clone)]
-struct RestTags {
-    env: RESTEnv,
     branch: String,
+    rest_env: Option<RESTEnv>,
 }
 
 impl TagManager {
@@ -63,75 +58,40 @@ impl TagManager {
         Self {
             file_io,
             table_path,
-            rest: None,
+            branch: DEFAULT_MAIN_BRANCH.to_string(),
+            rest_env: None,
         }
     }
 
     pub(crate) fn with_rest_env(mut self, rest_env: Option<RESTEnv>) -> Self {
-        self.rest = rest_env.map(|env| RestTags {
-            env,
-            branch: DEFAULT_MAIN_BRANCH.to_string(),
-        });
+        self.rest_env = rest_env;
         self
     }
 
-    pub(crate) fn without_tag_cache(mut self) -> Self {
-        if let Some(rest) = self.rest.as_mut() {
-            rest.env = rest.env.clone().without_tag_cache();
-        }
-        self
-    }
-
-    fn ensure_storage_owned(&self, action: &str) -> crate::Result<()> {
-        if self.rest.is_some() {
-            return Err(crate::Error::Unsupported {
-                message: format!(
-                    "cannot {action} a tag in table storage: the REST catalog owns this table's tags"
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Omit catalog tags that cannot be addressed safely by the REST API from
-    /// metadata listings. Never substitute a potentially stale storage file.
-    /// Keep these names in `list_all_names` so callers that need a complete tag
-    /// set, such as referenced-file collection, fail rather than undercount.
-    async fn list_readable_names(&self) -> crate::Result<Vec<String>> {
-        let mut names = self.list_all_names().await?;
-        if let Some(rest) = &self.rest {
-            names.retain(|name| {
-                if is_dot_path_segment(name) {
-                    log::warn!(
-                        "Skipping legacy tag {name:?} in the tag listing for table {} on \
-                         branch {:?}: the REST API cannot address a dot path segment",
-                        rest.env.identifier().full_name(),
-                        rest.branch,
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        Ok(names)
+    fn invalidate_on_write(&self) -> Option<InvalidateOnDrop<'_>> {
+        self.rest_env
+            .as_ref()
+            .and_then(RESTEnv::tag_cache)
+            .map(TagCache::invalidate_on_drop)
     }
 
     /// Path to the tag directory (e.g. `table_path/tag`).
     pub fn tag_directory(&self) -> String {
-        format!("{}/{}", self.table_path, TAG_DIR)
+        if self.branch == DEFAULT_MAIN_BRANCH {
+            format!("{}/{}", self.table_path, TAG_DIR)
+        } else {
+            format!(
+                "{}/branch/branch-{}/{}",
+                self.table_path, self.branch, TAG_DIR
+            )
+        }
     }
 
     /// Create a TagManager for a branch of this table.
     pub fn with_branch(&self, branch_name: &str) -> Self {
-        let branch_path = format!("{}/branch/branch-{}", self.table_path, branch_name);
         Self {
-            file_io: self.file_io.clone(),
-            table_path: branch_path,
-            rest: self.rest.as_ref().map(|rest| RestTags {
-                env: rest.env.clone(),
-                branch: branch_name.to_string(),
-            }),
+            branch: branch_name.to_string(),
+            ..self.clone()
         }
     }
 
@@ -142,50 +102,65 @@ impl TagManager {
 
     /// Check if a tag exists.
     pub async fn tag_exists(&self, tag_name: &str) -> crate::Result<bool> {
-        if let Some(rest) = &self.rest {
-            return Ok(rest.env.get_tag(&rest.branch, tag_name).await?.is_some());
-        }
         validate_tag_name(tag_name)?;
         let path = self.tag_path(tag_name);
         let input = self.file_io.new_input(&path)?;
         input.exists().await
     }
 
-    /// Get the snapshot for a tag, or None if the tag does not exist.
-    ///
-    /// REST tables resolve the tag through the catalog. Filesystem tables read
-    /// snapshot JSON directly, catching NotFound without an exists() IO round-trip.
+    /// Read the current tag file, or return `None` if it does not exist.
     pub async fn get(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
-        if let Some(rest) = &self.rest {
-            let tag = rest.env.get_tag(&rest.branch, tag_name).await?;
-            return Ok(tag.map(|tag| tag.snapshot));
+        self.read_tag_file(tag_name)
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
+            .transpose()
+    }
+
+    /// Resolve a scan's tag selector using the cache for this loaded branch.
+    pub(crate) async fn get_for_scan(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
+        let Some(env) = &self.rest_env else {
+            return self.get(tag_name).await;
+        };
+        let Some(cache) = env.tag_cache() else {
+            return self.get(tag_name).await;
+        };
+        let identifier = env.identifier().with_branch(&self.branch)?;
+        if &identifier != env.identifier() {
+            return self.get(tag_name).await;
         }
+        cache
+            .get(&identifier, env.uuid(), tag_name, || async {
+                // A recreated table can reuse this storage path.
+                env.current_table_identity_checked().await?;
+                let snapshot = self.get(tag_name).await?;
+                if snapshot.is_some() {
+                    env.current_table_identity_checked().await?;
+                }
+                Ok(snapshot)
+            })
+            .await
+    }
+
+    async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
         validate_tag_name(tag_name)?;
         let path = self.tag_path(tag_name);
         let input = self.file_io.new_input(&path)?;
-        let bytes = match input.read().await {
-            Ok(b) => b,
+        match input.read().await {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(crate::Error::IoUnexpected { ref source, .. })
                 if source.kind() == opendal::ErrorKind::NotFound =>
             {
-                return Ok(None);
+                Ok(None)
             }
-            Err(e) => return Err(e),
-        };
-        let snapshot: Snapshot =
-            serde_json::from_slice(&bytes).map_err(|e| crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' JSON invalid: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        Ok(Some(snapshot))
+            Err(e) => Err(e),
+        }
     }
 
     /// Get a tag's snapshot, creation time and retention in seconds.
     ///
-    /// The creation time is local wall-clock time encoded like Arrow's timezone-less
-    /// TIMESTAMP_MILLIS, not a Unix epoch instant: REST epoch millis are converted to
-    /// local time, while tag files already store local time. Returns `None` when the
-    /// tag does not exist; either metadata field is `None` when absent or unparsable.
+    /// The file's local wall-clock time uses Arrow's timezone-less TIMESTAMP_MILLIS
+    /// encoding. Returns `None` when the tag does not exist. Missing or unparsable
+    /// metadata fields are `None`.
     pub async fn get_with_metadata(
         &self,
         tag_name: &str,
@@ -211,42 +186,11 @@ impl TagManager {
             Option<serde_json::Number>,
         )>,
     > {
-        if let Some(rest) = &self.rest {
-            let Some(tag) = rest.env.get_tag(&rest.branch, tag_name).await? else {
-                return Ok(None);
-            };
-            let create_time = tag
-                .tag_create_time
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .map(|time| time.with_timezone(&chrono::Local).naive_local());
-            let time_retained = tag
-                .tag_time_retained
-                .as_deref()
-                .and_then(rest_time_retained_seconds);
-            return Ok(Some((tag.snapshot, create_time, time_retained)));
-        }
-        validate_tag_name(tag_name)?;
-        let path = self.tag_path(tag_name);
-        let input = self.file_io.new_input(&path)?;
-        let bytes = match input.read().await {
-            Ok(b) => b,
-            Err(crate::Error::IoUnexpected { ref source, .. })
-                if source.kind() == opendal::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+        let Some(bytes) = self.read_tag_file(tag_name).await? else {
+            return Ok(None);
         };
         let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' JSON invalid: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        let snapshot: Snapshot =
-            serde_json::from_value(value.clone()).map_err(|e| crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' JSON invalid: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e))?;
         let create_time = value
             .get(FIELD_TAG_CREATE_TIME)
             .and_then(parse_tag_create_time);
@@ -254,6 +198,7 @@ impl TagManager {
             .get(FIELD_TAG_TIME_RETAINED)
             .and_then(serde_json::Value::as_number)
             .cloned();
+        let snapshot = serde_json::from_value(value).map_err(|e| invalid_tag_json(tag_name, e))?;
         Ok(Some((snapshot, create_time, time_retained)))
     }
 
@@ -263,13 +208,10 @@ impl TagManager {
     pub async fn list_all_with_metadata(
         &self,
     ) -> crate::Result<Vec<(String, Snapshot, Option<i64>, Option<f64>)>> {
-        // Listings need current details, not the scan cache's retained snapshots.
-        let fresh = self.clone().without_tag_cache();
-        let manager = &fresh;
-        let names = manager.list_readable_names().await?;
+        let names = self.list_all_names().await?;
         stream::iter(names)
             .map(|name| async move {
-                let (snapshot, create_time, retained) = manager
+                let (snapshot, create_time, retained) = self
                     .get_with_metadata(&name)
                     .await?
                     .ok_or_else(|| crate::Error::DataInvalid {
@@ -283,14 +225,8 @@ impl TagManager {
             .await
     }
 
-    /// List all tag names sorted ascending, from the catalog for REST tables
-    /// or from tag files otherwise. For filesystem tables, a missing tag directory
-    /// yields an empty list. REST names are returned even if an older client
-    /// created a dot-segment tag that cannot be read through the REST API.
+    /// List the tag files on this branch, sorted by name.
     pub async fn list_all_names(&self) -> crate::Result<Vec<String>> {
-        if let Some(rest) = &self.rest {
-            return rest.env.list_tag_names(&rest.branch).await;
-        }
         let tag_dir = self.tag_directory();
         let statuses = match self.file_io.list_status(&tag_dir).await {
             Ok(s) => s,
@@ -327,7 +263,6 @@ impl TagManager {
         snapshot: &Snapshot,
         time_retained: Option<&str>,
     ) -> crate::Result<()> {
-        self.ensure_storage_owned("create")?;
         validate_tag_name(tag_name)?;
         let path = self.tag_path(tag_name);
         let serialize_error = |e| crate::Error::DataInvalid {
@@ -365,6 +300,7 @@ impl TagManager {
             serde_json::to_string(snapshot)
         }
         .map_err(serialize_error)?;
+        let _invalidate = self.invalidate_on_write();
         self.file_io.mkdirs(&self.tag_directory()).await?;
         let output = self.file_io.new_output(&path)?;
         output.write(bytes::Bytes::from(json)).await
@@ -381,7 +317,6 @@ impl TagManager {
         snapshot: &Snapshot,
         time_retained: Option<&str>,
     ) -> crate::Result<()> {
-        self.ensure_storage_owned("replace")?;
         if !self.tag_exists(tag_name).await? {
             return Err(crate::Error::TagNotExist {
                 tag_name: tag_name.to_string(),
@@ -393,8 +328,8 @@ impl TagManager {
 
     /// Delete a tag file.
     pub async fn delete(&self, tag_name: &str) -> crate::Result<()> {
-        self.ensure_storage_owned("delete")?;
         validate_tag_name(tag_name)?;
+        let _invalidate = self.invalidate_on_write();
         let path = self.tag_path(tag_name);
         self.file_io.delete_file(&path).await
     }
@@ -406,7 +341,6 @@ impl TagManager {
     /// Uses copy-then-delete rather than a native rename: object stores and the
     /// in-memory backend do not support rename.
     pub async fn rename(&self, tag_name: &str, target_tag_name: &str) -> crate::Result<()> {
-        self.ensure_storage_owned("rename")?;
         validate_tag_name(tag_name)?;
         validate_tag_name(target_tag_name)?;
         let src = self.tag_path(tag_name);
@@ -423,15 +357,14 @@ impl TagManager {
                 source: None,
             });
         }
+        let _invalidate = self.invalidate_on_write();
         self.file_io.copy_file(&src, &dst).await?;
         self.file_io.delete_file(&src).await
     }
 
-    /// List all tags as `(name, snapshot)` pairs sorted by name ascending.
-    /// Legacy REST tags named `.` or `..` are skipped with a warning; their
-    /// storage files cannot establish the catalog's snapshot for those tags.
+    /// Read the current tag files as `(name, snapshot)` pairs sorted by name.
     pub async fn list_all(&self) -> crate::Result<Vec<(String, Snapshot)>> {
-        let names = self.list_readable_names().await?;
+        let names = self.list_all_names().await?;
         stream::iter(names)
             .map(|name| async move {
                 let snapshot = self
@@ -487,26 +420,11 @@ fn parse_tag_time_retained(value: &str) -> Option<Duration> {
     (duration.as_secs() <= i64::MAX as u64).then_some(duration)
 }
 
-/// Retention seconds of a catalog tag, in the decimal form tag files use.
-///
-/// Java sends an ISO-8601 `Duration` such as `"PT24H"`; a retention string
-/// such as `"1d"` is also accepted. Anything else is treated as absent, like
-/// an unparsable tag file.
-fn rest_time_retained_seconds(value: &str) -> Option<serde_json::Number> {
-    let value = value.trim();
-    let duration = value
-        .parse::<jiff::SignedDuration>()
-        .ok()
-        .and_then(|duration| Duration::try_from(duration).ok())
-        .or_else(|| parse_tag_time_retained(value))?;
-    format!("{}.{:09}", duration.as_secs(), duration.subsec_nanos())
-        .parse()
-        .ok()
-}
-
-/// `.` and `..` cannot appear as a URL path segment.
-fn is_dot_path_segment(tag_name: &str) -> bool {
-    matches!(tag_name, "." | "..")
+fn invalid_tag_json(tag_name: &str, source: serde_json::Error) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: format!("tag '{tag_name}' JSON invalid: {source}"),
+        source: Some(Box::new(source)),
+    }
 }
 
 fn validate_tag_name(tag_name: &str) -> crate::Result<()> {
@@ -881,24 +799,6 @@ mod tests {
             parse_tag_time_retained("106751991167300d"),
             Some(Duration::from_secs(106_751_991_167_300 * 86_400))
         );
-    }
-
-    #[test]
-    fn test_rest_time_retained_accepts_java_duration_and_retention() {
-        for (value, expected) in [
-            ("PT24H", Some("86400.000000000")),
-            ("PT1.5S", Some("1.500000000")),
-            ("1d", Some("86400.000000000")),
-            (" 12 HOURS ", Some("43200.000000000")),
-            ("-PT1S", None),
-            ("soon", None),
-        ] {
-            assert_eq!(
-                rest_time_retained_seconds(value).map(|seconds| seconds.to_string()),
-                expected.map(str::to_string),
-                "{value}"
-            );
-        }
     }
 
     #[tokio::test]

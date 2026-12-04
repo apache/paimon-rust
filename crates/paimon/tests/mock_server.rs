@@ -45,8 +45,9 @@ use paimon::api::{
     RenameTableRequest, ResourcePaths, ResourceType, RevokePermissionRequest, RollbackTableRequest,
 };
 use paimon::catalog::{Function, Identifier};
+use paimon::io::FileIO;
 use paimon::spec::{CommitKind, Partition, Snapshot};
-use paimon::table::Instant;
+use paimon::table::{Instant, TagManager};
 
 type PartitionPageResponse = (Vec<Partition>, Option<String>);
 type PartitionSpecPageResponse = (Vec<HashMap<String, String>>, Option<String>);
@@ -74,7 +75,7 @@ struct MockState {
     views: HashMap<String, GetViewResponse>,
     functions: HashMap<String, GetFunctionResponse>,
     tags: HashMap<String, GetTagResponse>,
-    tags_replaced_after_read: HashMap<String, (usize, Snapshot)>,
+    tags_replaced_on_rollback: HashMap<(String, bool), (String, Snapshot)>,
     catalog_snapshots: HashMap<String, Snapshot>,
     rollback_snapshots: HashMap<(String, i64), Snapshot>,
     create_tag_calls: Vec<(String, String, CreateTagRequest)>,
@@ -1209,11 +1210,28 @@ impl RESTServer {
             (location, catalog_snapshot)
         };
         let Some(snapshot) =
-            Self::tag_target(location, catalog_snapshot, request.snapshot_id).await
+            Self::tag_target(location.clone(), catalog_snapshot, request.snapshot_id).await
         else {
             let snapshot_id = request.snapshot_id.unwrap_or(1);
             return resource_error(StatusCode::NOT_FOUND, "SNAPSHOT", &snapshot_id.to_string());
         };
+        if let Some(manager) = Self::tag_manager(location.as_deref(), &table) {
+            if let Err(error) = manager
+                .create_with_retention(
+                    &request.tag_name,
+                    &snapshot,
+                    request.time_retained.as_deref(),
+                )
+                .await
+            {
+                return Self::error_response(ErrorResponse::new(
+                    None,
+                    None,
+                    Some(error.to_string()),
+                    Some(400),
+                ));
+            }
+        }
 
         let mut state = state.inner.lock().unwrap();
         if state.tags.contains_key(&key) {
@@ -1229,6 +1247,49 @@ impl RESTServer {
             },
         );
         (StatusCode::OK, Json(json!(""))).into_response()
+    }
+
+    fn tag_manager(location: Option<&str>, table: &str) -> Option<TagManager> {
+        let location = location?;
+        let path = location.strip_prefix("file://").unwrap_or(location);
+        if !std::path::Path::new(path).is_absolute() {
+            return None;
+        }
+        let file_io = FileIO::from_path(path).unwrap().build().unwrap();
+        let tags = TagManager::new(file_io, path.to_string());
+        let identifier = Identifier::new("test", table);
+        match identifier.parsed_object_name().unwrap().branch() {
+            Some(branch) if branch != "main" => Some(tags.with_branch(branch)),
+            _ => Some(tags),
+        }
+    }
+
+    fn store_test_tag(
+        state: &mut MockState,
+        table_key: &str,
+        table: &str,
+        tag_name: &str,
+        snapshot: Snapshot,
+    ) {
+        let location = state.tables.get(table_key).and_then(|r| r.path.as_deref());
+        if let Some(manager) = Self::tag_manager(location, table) {
+            assert!(!tag_name.contains('/'));
+            std::fs::create_dir_all(manager.tag_directory()).unwrap();
+            std::fs::write(
+                manager.tag_path(tag_name),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .unwrap();
+        }
+        state.tags.insert(
+            format!("{table_key}.{tag_name}"),
+            GetTagResponse {
+                tag_name: tag_name.to_string(),
+                snapshot,
+                tag_create_time: None,
+                tag_time_retained: None,
+            },
+        );
     }
 
     /// The snapshot a new tag points at: the catalog's current snapshot when no
@@ -1313,26 +1374,8 @@ impl RESTServer {
         if !state.tables.contains_key(&format!("{db}.{table}")) {
             return resource_error(StatusCode::NOT_FOUND, "table", &table);
         }
-        let key = format!("{db}.{table}.{tag}");
-        let should_replace =
-            state
-                .tags_replaced_after_read
-                .get_mut(&key)
-                .is_some_and(|(reads, _)| {
-                    *reads -= 1;
-                    *reads == 0
-                });
-        let replacement = should_replace
-            .then(|| state.tags_replaced_after_read.remove(&key))
-            .flatten();
-        match state.tags.get_mut(&key) {
-            Some(tag) => {
-                let response = tag.clone();
-                if let Some((_, snapshot)) = replacement {
-                    tag.snapshot = snapshot;
-                }
-                (StatusCode::OK, Json(response)).into_response()
-            }
+        match state.tags.get(&format!("{db}.{table}.{tag}")) {
+            Some(tag) => (StatusCode::OK, Json(tag.clone())).into_response(),
             None => resource_error(StatusCode::NOT_FOUND, "TAG", &tag),
         }
     }
@@ -1344,6 +1387,13 @@ impl RESTServer {
     ) -> impl IntoResponse {
         let mut state = state.inner.lock().unwrap();
         let key = format!("{db}.{table}");
+        let by_tag = matches!(&request.instant, Instant::Tag { .. });
+        if let Some((name, snapshot)) = state
+            .tags_replaced_on_rollback
+            .remove(&(key.clone(), by_tag))
+        {
+            Self::store_test_tag(&mut state, &key, &table, &name, snapshot);
+        }
         let Some(head) = state.catalog_snapshots.get(&key) else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -1376,8 +1426,16 @@ impl RESTServer {
             }
         };
         let tag_prefix = format!("{key}.");
-        state.tags.retain(|name, tag| {
-            !name.starts_with(&tag_prefix) || tag.snapshot.id() <= snapshot.id()
+        let location = state.tables.get(&key).and_then(|r| r.path.as_deref());
+        let manager = Self::tag_manager(location, &table);
+        state.tags.retain(|key, tag| {
+            if key.starts_with(&tag_prefix) && tag.snapshot.id() > snapshot.id() {
+                if let Some(manager) = &manager {
+                    Self::remove_tag_file(manager, &tag.tag_name);
+                }
+                return false;
+            }
+            true
         });
         state.catalog_snapshots.insert(key, snapshot);
         StatusCode::OK.into_response()
@@ -1396,13 +1454,24 @@ impl RESTServer {
         if let Some(error) = state.tag_mutation_error.clone() {
             return Self::error_response(error);
         }
-        if !state.tables.contains_key(&format!("{db}.{table}")) {
+        let key = format!("{db}.{table}");
+        let Some(response) = state.tables.get(&key) else {
             return resource_error(StatusCode::NOT_FOUND, "table", &table);
-        }
-        if state.tags.remove(&format!("{db}.{table}.{tag}")).is_some() {
+        };
+        let manager = Self::tag_manager(response.path.as_deref(), &table);
+        if state.tags.remove(&format!("{key}.{tag}")).is_some() {
+            if let Some(manager) = &manager {
+                Self::remove_tag_file(manager, &tag);
+            }
             (StatusCode::OK, Json(json!(""))).into_response()
         } else {
             resource_error(StatusCode::NOT_FOUND, "TAG", &tag)
+        }
+    }
+
+    fn remove_tag_file(manager: &TagManager, tag: &str) {
+        if let Err(error) = std::fs::remove_file(manager.tag_path(tag)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
     }
 
@@ -2662,30 +2731,31 @@ impl RESTServer {
 
     /// Register a tag of `database.table` pointing at snapshot 1.
     pub fn add_tag(&self, database: &str, table: &str, tag: &str) {
-        self.inner.lock().unwrap().tags.insert(
-            format!("{database}.{table}.{tag}"),
-            GetTagResponse {
-                tag_name: tag.to_string(),
-                snapshot: tag_snapshot(1),
-                tag_create_time: None,
-                tag_time_retained: None,
-            },
+        self.set_tag_snapshot(database, table, tag, tag_snapshot(1));
+    }
+
+    pub fn set_tag_snapshot(&self, database: &str, table: &str, tag: &str, snapshot: Snapshot) {
+        Self::store_test_tag(
+            &mut self.inner.lock().unwrap(),
+            &format!("{database}.{table}"),
+            table,
+            tag,
+            snapshot,
         );
     }
 
-    /// Repoint a tag immediately after the nth successful tag read.
-    pub fn replace_tag_after_reads(
+    /// Repoint a tag once the next rollback request of the chosen type arrives.
+    pub fn replace_tag_on_rollback(
         &self,
         database: &str,
         table: &str,
         tag: &str,
-        reads: usize,
+        by_tag: bool,
         snapshot_id: i64,
     ) {
-        assert!(reads > 0);
-        self.inner.lock().unwrap().tags_replaced_after_read.insert(
-            format!("{database}.{table}.{tag}"),
-            (reads, tag_snapshot(snapshot_id)),
+        self.inner.lock().unwrap().tags_replaced_on_rollback.insert(
+            (format!("{database}.{table}"), by_tag),
+            (tag.to_string(), tag_snapshot(snapshot_id)),
         );
     }
 
@@ -2704,24 +2774,6 @@ impl RESTServer {
             .unwrap()
             .catalog_snapshots
             .insert(format!("{database}.{table}"), snapshot);
-    }
-
-    /// Set the REST metadata of a tag registered in the mock catalog.
-    pub fn set_tag_metadata(
-        &self,
-        database: &str,
-        table: &str,
-        tag: &str,
-        create_time: Option<i64>,
-        time_retained: Option<&str>,
-    ) {
-        let mut state = self.inner.lock().unwrap();
-        let response = state
-            .tags
-            .get_mut(&format!("{database}.{table}.{tag}"))
-            .unwrap();
-        response.tag_create_time = create_time;
-        response.tag_time_retained = time_retained.map(str::to_string);
     }
 
     /// Make tag reads and listings answer with `error` (status from its `code`).
