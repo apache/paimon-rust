@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	paimon "github.com/apache/paimon-rust/bindings/go"
@@ -347,5 +348,41 @@ func TestBlobStreamToEndEmptyAndLazyErrors(t *testing.T) {
 
 	if _, err := reader.OpenBlob(nil); err == nil {
 		t.Fatal("expected invalid descriptor error")
+	}
+}
+
+func TestBlobReaderPresign(t *testing.T) {
+	reader, err := paimon.NewBlobReader(map[string]string{
+		"fs.oss.endpoint":    "https://oss-cn-shanghai.aliyuncs.com",
+		"fs.oss.accessKeyId": "test-key", "fs.oss.accessKeySecret": "test-secret",
+		"fs.oss.securityToken": "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	descriptor := blobDescriptorV2("oss://test-bucket/shared.blob", 4, 100)
+	request, err := reader.PresignBlob(descriptor, 10, 30, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.Method != "GET" || request.Headers["range"] != "bytes=14-33" || request.Offset != 4 || request.Length != 100 {
+		t.Fatal("incorrect signed range metadata")
+	}
+	u, err := url.Parse(request.URL)
+	if err != nil || u.Host != "test-bucket.oss-cn-shanghai.aliyuncs.com" || u.RawQuery == "" {
+		t.Fatal("invalid signed URL")
+	}
+	for _, bounds := range [][2]uint64{{0, 101}, {30, 10}, {0, 0}} {
+		if _, err := reader.PresignBlob(descriptor, bounds[0], bounds[1], time.Minute); err == nil {
+			t.Fatal("accepted invalid range")
+		}
+	}
+	if _, err := reader.PresignBlob([]byte{1}, 0, 1, time.Minute); err == nil {
+		t.Fatal("accepted invalid descriptor")
+	}
+	reader.Close()
+	if _, err := reader.PresignBlob(descriptor, 0, 1, time.Minute); !errors.Is(err, paimon.ErrClosed) {
+		t.Fatal("expected closed reader error")
 	}
 }

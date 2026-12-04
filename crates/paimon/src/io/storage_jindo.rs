@@ -310,6 +310,8 @@ impl Service for JindoService {
 
     fn capability(&self) -> Capability {
         Capability {
+            presign: true,
+            presign_read: true,
             stat: true,
             read: true,
             read_with_suffix: true,
@@ -413,10 +415,16 @@ impl Service for JindoService {
     async fn presign(
         &self,
         _ctx: &OperationContext,
-        _path: &str,
-        _args: OpPresign,
+        path: &str,
+        args: OpPresign,
     ) -> OpendalResult<RpPresign> {
-        unsupported("presign")
+        super::storage_oss::presign_with_properties(
+            self.client.config.properties.clone(),
+            &self.client.bucket,
+            path,
+            args,
+        )
+        .await
     }
 }
 

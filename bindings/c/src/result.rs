@@ -229,3 +229,10 @@ pub struct paimon_result_bucket_router {
     pub router: *mut paimon_bucket_router,
     pub error: *mut paimon_error,
 }
+
+/// JSON-encoded signed request. Free `request` with `paimon_bytes_free`.
+#[repr(C)]
+pub struct paimon_result_presigned_blob {
+    pub request: paimon_bytes,
+    pub error: *mut paimon_error,
+}

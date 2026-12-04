@@ -1,0 +1,56 @@
+<!--
+  ~ Licensed to the Apache Software Foundation (ASF) under one
+  ~ or more contributor license agreements.  See the NOTICE file
+  ~ distributed with this work for additional information
+  ~ regarding copyright ownership.  The ASF licenses this file
+  ~ to you under the Apache License, Version 2.0 (the
+  ~ "License"); you may not use this file except in compliance
+  ~ with the License.  You may obtain a copy of the License at
+  ~
+  ~   http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing,
+  ~ software distributed under the License is distributed on an
+  ~ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  ~ KIND, either express or implied.  See the License for the
+  ~ specific language governing permissions and limitations
+  ~ under the License.
+-->
+
+# Signed Blob reads
+
+Use a table reader to retain its credential provider:
+
+```go
+reader, err := table.NewBlobReader()
+if err != nil { return err }
+defer reader.Close()
+
+// descriptor is the binary descriptor read from the table.
+// Request the first 256 KiB of a video whose length is at least that large.
+request, err := reader.PresignBlob(descriptor, 0, 256*1024, time.Minute)
+if err != nil { return err }
+// Return request to the authorized browser; do not log its URL.
+```
+
+`PresignBlob` accepts an end-exclusive range relative to the Blob. It returns
+`url`, `method`, `headers`, the Blob's physical `offset`, and total `length`.
+Send the returned Range header when fetching bytes. The response Content-Range
+uses physical object offsets; a custom player must map them back to the video.
+This URL cannot be used directly as `<video src>` for a shared Blob subrange.
+
+The endpoint must be reachable by the browser. Configure OSS CORS for the
+application origin, GET and Range, and expose Content-Range. Browser-managed
+headers such as Host must be left to the browser. Validate 206 and the returned
+range before feeding bytes to a player. Container and codec support remain the
+player's responsibility.
+
+URLs are bearer credentials. Range is not an authorization boundary: access may
+extend to the entire shared object. Only issue them to callers authorized for
+that object; otherwise keep the backend range proxy. Expiry cannot outlive STS
+credentials. Never return access keys or secret keys to the browser.
+
+Signing uses the reader's FileIO credentials. OSS, Jindo and OSS C++ readers use
+the existing OSS signer; the latter two do not load native libraries to sign.
+Unsupported storage backends return an error. Descriptors without a known
+length require an object stat before signing.
