@@ -2491,7 +2491,7 @@ impl SQLContext {
         })?;
         if references.is_empty() {
             return Err(DataFusionError::Plan(
-                "A materialized view requires a Paimon Data Evolution source table".into(),
+                "A materialized view requires a Paimon append source table".into(),
             ));
         }
 
@@ -2513,17 +2513,18 @@ impl SQLContext {
                 .get_table(&identifier)
                 .await
                 .map_err(to_datafusion_error)?;
-            let options = table.schema().core_options();
+            let table_schema = table.schema();
+            let options = table_schema.core_options();
             if options.table_type().map_err(to_datafusion_error)? != TableType::Table
-                || !options.data_evolution_enabled()
+                || !table_schema.primary_keys().is_empty()
                 || options.has_time_travel_selector()
                 || options.query_auth_enabled()
             {
                 return Err(DataFusionError::Plan(format!(
-                    "Materialized view source {reference} must be a Paimon Data Evolution table at its branch head without query authorization"
+                    "Materialized view source {reference} must be a Paimon append table at its branch head without query authorization"
                 )));
             }
-            let arrow_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
+            let arrow_schema = paimon::arrow::build_target_arrow_schema(table_schema.fields())
                 .map_err(to_datafusion_error)?;
             let planning_catalog = catalogs.catalog(&reference.catalog).unwrap_or_else(|| {
                 let catalog = Arc::new(MemoryCatalogProvider::new());
@@ -10272,6 +10273,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn materialized_view_accepts_ordinary_append_sources() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        for ddl in [
+            "CREATE TABLE paimon.test_db.events (id INT NOT NULL, label STRING)",
+            "CREATE TABLE paimon.test_db.metrics (id INT NOT NULL, day INT) PARTITIONED BY (day)
+             WITH ('bucket' = '2', 'bucket-key' = 'id')",
+            "CREATE TABLE paimon.test_db.details (id INT NOT NULL, value INT) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        ] {
+            ctx.sql(ddl).await.unwrap();
+        }
+
+        for (name, query, expected_fields) in [
+            (
+                "event_mv",
+                "SELECT * FROM events WHERE id > 0",
+                ["id", "label"],
+            ),
+            (
+                "metric_mv",
+                "SELECT day, COUNT(*) AS n FROM metrics GROUP BY day",
+                ["day", "n"],
+            ),
+            (
+                "detail_mv",
+                "SELECT e.id, d.value FROM events AS e JOIN details AS d ON e.id = d.id",
+                ["id", "value"],
+            ),
+        ] {
+            ctx.sql(&format!(
+                "CREATE MATERIALIZED VIEW paimon.test_db.{name} AS {query}"
+            ))
+            .await
+            .unwrap();
+            let table = ctx.catalogs["paimon"]
+                .get_table(&Identifier::new("test_db", name))
+                .await
+                .unwrap();
+            let schema = table.schema();
+            let field_names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+            assert_eq!(field_names, expected_fields);
+            assert_eq!(
+                schema.options()["materialized-table.definition-query"],
+                query
+            );
+            let options = schema.core_options();
+            assert_eq!(options.table_type().unwrap(), TableType::MaterializedTable);
+            assert!(options.data_evolution_enabled());
+            assert!(table
+                .snapshot_manager()
+                .get_latest_snapshot()
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn materialized_view_requires_spark_identifier_quotes() {
         let (_warehouse, ctx) = setup_fs_sql_context().await;
         ctx.sql(
@@ -10315,22 +10375,22 @@ mod tests {
     #[tokio::test]
     async fn materialized_view_rejects_invalid_sources_and_reserved_output_names() {
         let (_warehouse, ctx) = setup_fs_sql_context().await;
-        ctx.sql("CREATE TABLE paimon.test_db.regular (id INT)")
-            .await
-            .unwrap();
-        ctx.sql(
+        for ddl in [
+            "CREATE TABLE paimon.test_db.keyed (id INT NOT NULL, PRIMARY KEY (id))
+             WITH ('bucket' = '1')",
+            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
+            "CREATE TABLE paimon.test_db.protected (id INT) WITH ('query-auth.enabled' = 'true')",
             "CREATE TABLE paimon.test_db.events (id INT) WITH (
                 'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
             )",
-        )
-        .await
-        .unwrap();
+        ] {
+            ctx.sql(ddl).await.unwrap();
+        }
         for (query, message) in [
-            (
-                "SELECT id FROM regular",
-                "must be a Paimon Data Evolution table",
-            ),
-            ("SELECT 1 AS id", "requires a Paimon Data Evolution source"),
+            ("SELECT id FROM keyed", "must be a Paimon append table"),
+            ("SELECT id FROM historical", "must be a Paimon append table"),
+            ("SELECT id FROM protected", "must be a Paimon append table"),
+            ("SELECT 1 AS id", "requires a Paimon append source"),
             (
                 "SELECT id AS SOURCE_ROW_ID FROM events",
                 "source_row_id is reserved",

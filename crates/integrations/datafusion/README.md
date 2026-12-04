@@ -153,7 +153,7 @@ let function = ctx.sql("SELECT plus_one(score) FROM scores").await?;
 
 `SQLContext` registers an empty Paimon backing table for
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS query`. Use a Spark-compatible
-query over persistent Paimon Data Evolution tables. Then run
+query over persistent Paimon append tables, including Data Evolution tables. Then run
 `REFRESH MATERIALIZED VIEW name` in Spark against the same Paimon catalog and
 warehouse to populate the table. See the [SQL guide](../../../docs/src/sql.md#create-materialized-view).
 
