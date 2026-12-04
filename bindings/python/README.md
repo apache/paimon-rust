@@ -152,10 +152,14 @@ plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
 # Core schedules a bounded set of split readers and owns their global limit.
+# With parallelism=None, filtered reads without a limit can use up to 64
+# workers for ordinary columns or descriptors and 32 for budgeted BLOBs
+# or REST descriptor lookups. Other reads use one worker. The planned
+# split count caps automatic parallelism.
 # Set ordered=True to retain the supplied split order. The default emits
 # whichever split group is ready first. Ordered parallel reads disable background
 # Parquet row-group prefetch; split workers still read concurrently.
-reader = read_builder.new_read().read_arrow(plan.splits(), parallelism=4, ordered=False)
+reader = read_builder.new_read().read_arrow(plan.splits())
 try:
     for batch in reader:
         print(batch)
