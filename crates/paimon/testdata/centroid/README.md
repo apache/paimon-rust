@@ -68,8 +68,9 @@ PAIMON_RUST_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
 The Java-written `warehouse/default.db/MyTable` checks shared routers. Its first
 batch covers rows 1–2. In batch 4–6, two files for centroid 0 share the first
 batch's router with offset 3. The files contain native labels 0 and 2, one per
-file. Row 3 is unindexed, row 5 has a null vector, and the Bitmap on `id` uses
-the same batch-local labels. To regenerate that table, run this test in the
+file. An unrelated append separates the two build snapshots. Row 3 is unindexed,
+rows 5 and 7 have null vectors, and the Bitmap on `id` uses the same batch-local
+labels. To regenerate that table, run this test in the
 [Java checkout](https://github.com/apache/paimon/pull/11674) and replace
 `warehouse/default.db/MyTable` in the fixture.
 

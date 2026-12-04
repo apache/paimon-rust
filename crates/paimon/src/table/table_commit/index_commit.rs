@@ -350,7 +350,7 @@ impl TableCommit {
         added_entries: &[IndexManifestEntry],
     ) -> Result<()> {
         let mut added_entries = crate::table::rtree_manifest::logical_additions(added_entries)?;
-        let batches = centroid_index::group(added_entries.iter().copied())?
+        let batches = centroid_index::group_additions(added_entries.iter().copied())?
             .into_iter()
             .map(|batch| batch.anchor)
             .collect::<Vec<_>>();

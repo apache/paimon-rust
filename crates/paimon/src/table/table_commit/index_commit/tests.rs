@@ -17,7 +17,8 @@
 
 use super::*;
 use crate::spec::{
-    GlobalIndexMeta, IndexFileMeta, PrimaryKeyIndexSourceFile, PrimaryKeyIndexSourceMeta,
+    DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta, PrimaryKeyIndexSourceFile,
+    PrimaryKeyIndexSourceMeta,
 };
 
 fn entry(domain: IndexDomain, name: &str, field: i32, level: i32) -> IndexManifestEntry {
@@ -112,6 +113,13 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     use crate::table::centroid_index::{Descriptor, Role};
 
     let domain = IndexDomain::GlobalRowIds;
+    let source = |snapshot| {
+        Some(
+            DataEvolutionIndexSourceMeta::new(snapshot)
+                .unwrap()
+                .serialize(),
+        )
+    };
     let centroid_entry = |name, row_count, role, payload| {
         let mut entry = entry(domain, name, 0, 1);
         entry.index_file.index_type = "diskann".into();
@@ -138,6 +146,7 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     let mut append = first.clone();
     append.index_file.file_name = "appended.index".into();
     let meta = append.index_file.global_index_meta.as_mut().unwrap();
+    meta.source_meta = source(2);
     meta.row_range_start = 20;
     meta.row_range_end = 29;
     meta.index_meta
@@ -149,6 +158,14 @@ fn centroid_shards_must_be_retired_with_their_generation() {
         TableCommit::merge_index_entries(vec![], &shared, domain).unwrap(),
         shared
     );
+    let mut sibling = append.clone();
+    sibling.index_file.file_name = "sibling.index".into();
+    sibling.index_file.row_count = 1;
+    let meta = sibling.index_file.global_index_meta.as_mut().unwrap();
+    meta.source_meta = source(3);
+    let mut mixed_build = shared.clone();
+    mixed_build.push(sibling);
+    assert!(TableCommit::merge_index_entries(vec![], &mixed_build, domain).is_err());
     let delete = |mut entry: IndexManifestEntry| {
         entry.kind = FileKind::Delete;
         entry

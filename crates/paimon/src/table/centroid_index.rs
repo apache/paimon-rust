@@ -163,7 +163,7 @@ pub(super) struct Shard<'a> {
 }
 
 pub(super) struct Generation<'a> {
-    /// Range and source metadata for this batch. Appends reuse an earlier batch's router.
+    /// Range of this batch. Appends reuse an earlier batch's router.
     pub(super) anchor: &'a IndexManifestEntry,
     pub(super) router: &'a IndexManifestEntry,
     pub(super) descriptor: Descriptor<'a>,
@@ -212,6 +212,20 @@ pub(super) fn check_complete_retirement(
 pub(super) fn group<'a>(
     entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
 ) -> Result<Vec<Generation<'a>>> {
+    group_batches(entries, false)
+}
+
+/// Each batch in a new Rust build comes from one source snapshot.
+pub(super) fn group_additions<'a>(
+    entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
+) -> Result<Vec<Generation<'a>>> {
+    group_batches(entries, true)
+}
+
+fn group_batches<'a>(
+    entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
+    require_same_source: bool,
+) -> Result<Vec<Generation<'a>>> {
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     let mut routers = BTreeMap::new();
     for entry in entries {
@@ -251,7 +265,7 @@ pub(super) fn group<'a>(
             let &(router, descriptor) = routers
                 .get(&(definition, model))
                 .ok_or_else(|| invalid("Centroid generation has no routing model"))?;
-            validate_batch(router, descriptor, files)
+            validate_batch(router, descriptor, files, require_same_source)
         })
         .collect()
 }
@@ -285,7 +299,7 @@ pub(super) fn task_batch<'a>(
     }
     let (router, descriptor) =
         model.ok_or_else(|| invalid("Missing centroid task routing model"))?;
-    let batch = validate_batch(router, descriptor, files)?;
+    let batch = validate_batch(router, descriptor, files, false)?;
     if batch.anchor != anchor {
         return Err(invalid("Centroid work does not match its batch"));
     }
@@ -296,6 +310,7 @@ fn validate_batch<'a>(
     router: &'a IndexManifestEntry,
     descriptor: Descriptor<'a>,
     files: Vec<(&'a IndexManifestEntry, Descriptor<'a>)>,
+    require_same_source: bool,
 ) -> Result<Generation<'a>> {
     let anchor = files
         .iter()
@@ -306,6 +321,7 @@ fn validate_batch<'a>(
     let mut shards = BTreeMap::<_, Vec<_>>::new();
     let mut shard_paths = HashSet::new();
     let mut bitmaps = BTreeMap::new();
+    let mut bitmap_schema_id = None;
     let mut vector_count = 0u64;
     let mut router_count = 0;
     let Role::Router(nlist) = descriptor.role else {
@@ -351,11 +367,16 @@ fn validate_batch<'a>(
         let file_meta = file.global_index_meta.as_ref().unwrap();
         if file.file_size < 0
             || file.row_count < 0
-            || file_meta.source_meta != meta.source_meta
+            || ((offset == 0 || require_same_source) && file_meta.source_meta != meta.source_meta)
             || file_meta.extra_field_ids != meta.extra_field_ids
         {
             return Err(invalid());
         }
+        let source = || {
+            DataEvolutionIndexSourceMeta::deserialize(
+                file_meta.source_meta.as_deref().ok_or_else(invalid)?,
+            )
+        };
         match desc.role {
             Role::Router(count) => {
                 router_count += 1;
@@ -371,6 +392,9 @@ fn validate_batch<'a>(
                     || !shard_paths.insert(file.external_path.as_deref().unwrap_or(&file.file_name))
                 {
                     return Err(invalid());
+                }
+                if offset > 0 {
+                    source()?;
                 }
                 let local_nlist = if has_local_nlist {
                     Some(desc.local_nlist()?)
@@ -390,7 +414,12 @@ fn validate_batch<'a>(
             }
             Role::Bitmap(id) => {
                 let field = id as i32;
-                if !extra.contains(&field)
+                let schema_id = source()?.source_schema_id();
+                if schema_id < 0
+                    || bitmap_schema_id
+                        .replace(schema_id)
+                        .is_some_and(|old| old != schema_id)
+                    || !extra.contains(&field)
                     || file.file_size == 0
                     || bitmaps.insert(field, *entry).is_some()
                 {
@@ -413,16 +442,6 @@ fn validate_batch<'a>(
     {
         return Err(invalid());
     }
-    let bitmap_schema_id = if bitmaps.is_empty() {
-        None
-    } else {
-        let source = meta.source_meta.as_deref().ok_or_else(invalid)?;
-        let schema_id = DataEvolutionIndexSourceMeta::deserialize(source)?.source_schema_id();
-        if schema_id < 0 {
-            return Err(invalid());
-        }
-        Some(schema_id)
-    };
     Ok(Generation {
         anchor,
         router,

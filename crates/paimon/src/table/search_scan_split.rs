@@ -488,7 +488,7 @@ pub(super) async fn partition_row_ids_for_search_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{CommitKind, GlobalIndexMeta, Snapshot};
+    use crate::spec::{CommitKind, DataEvolutionIndexSourceMeta, GlobalIndexMeta, Snapshot};
     use crate::table::VectorScanPlan;
 
     fn snapshot() -> Snapshot {
@@ -548,7 +548,11 @@ mod tests {
                     index_field_id: 1,
                     extra_field_ids: None,
                     index_meta: Some(descriptor),
-                    source_meta: None,
+                    source_meta: Some(
+                        DataEvolutionIndexSourceMeta::new(range)
+                            .unwrap()
+                            .serialize(),
+                    ),
                 }),
             }
         };
@@ -558,6 +562,8 @@ mod tests {
         appended.global_index_meta.as_mut().unwrap().row_range_end = 6;
         let mut sibling = appended.clone();
         sibling.file_name = "sibling".into();
+        sibling.global_index_meta.as_mut().unwrap().source_meta =
+            Some(DataEvolutionIndexSourceMeta::new(6).unwrap().serialize());
         let split = |from, to, index_files| SearchScanSplit::Index {
             column: "v".into(),
             row_range: RowRange::new(from, to),
@@ -577,6 +583,12 @@ mod tests {
             ["router", "first", "appended", "sibling"]
         );
         assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 7, files.clone())]).is_err());
+        let mut mixed_initial_batch = files.clone();
+        let meta = mixed_initial_batch[1].global_index_meta.as_mut().unwrap();
+        meta.source_meta = Some(DataEvolutionIndexSourceMeta::new(3).unwrap().serialize());
+        assert!(
+            VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, mixed_initial_batch)]).is_err()
+        );
         let mut duplicate = files;
         duplicate[3] = appended.clone();
         assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, duplicate)]).is_err());
