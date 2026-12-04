@@ -34,6 +34,7 @@ const DEFAULT_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 pub struct OssCppStorageConfig {
+    signing_properties: HashMap<String, String>,
     library: String,
     strings: Vec<CString>,
     concurrency: usize,
@@ -47,6 +48,7 @@ pub struct OssCppStorageConfig {
 impl Default for OssCppStorageConfig {
     fn default() -> Self {
         Self {
+            signing_properties: HashMap::new(),
             library: String::new(),
             strings: Vec::new(),
             concurrency: 0,
@@ -142,6 +144,7 @@ pub(crate) fn oss_cpp_config_parse(
             }
         };
         Ok(OssCppStorageConfig {
+            signing_properties: props.clone(),
             library: required("fs.oss.cpp.library.path")?,
             strings,
             concurrency,
@@ -224,6 +227,8 @@ impl Service for CppService {
     }
     fn capability(&self) -> Capability {
         Capability {
+            presign: true,
+            presign_read: true,
             stat: true,
             read: true,
             read_with_suffix: true,
@@ -281,8 +286,25 @@ impl Service for CppService {
     ) -> Result<RpRename> {
         unsupported()
     }
-    async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
-        unsupported()
+    async fn presign(
+        &self,
+        _: &OperationContext,
+        path: &str,
+        args: OpPresign,
+    ) -> Result<RpPresign> {
+        if self.client.config.path_style != 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Presigning path-style OSS is not supported",
+            ));
+        }
+        super::storage_oss::presign_with_properties(
+            self.client.config.signing_properties.clone(),
+            &self.client.bucket,
+            path,
+            args,
+        )
+        .await
     }
 }
 

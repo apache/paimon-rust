@@ -51,10 +51,10 @@ pub use table::{
     BlobReader, BlobStream, CommitMessage, DataEvolutionDeleteWriter, DataEvolutionWriter,
     DataSplit, DataSplitBuilder, DeletionFile, IncrementalPlan, IncrementalScan,
     IncrementalScanMode, IncrementalSplit, PartitionBucket, Plan, PostponeBucketPlan,
-    PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite, RESTEnv, RESTSnapshotCommit,
-    ReadBuilder, RenamingSnapshotCommit, RowRange, ScanStats, SnapshotCommit, SnapshotManager,
-    Table, TableCommit, TableRead, TableScan, TableUpdate, TableUpdateByRowId, TableWrite,
-    TagManager, WriteBuilder,
+    PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite, PresignedBlob, RESTEnv,
+    RESTSnapshotCommit, ReadBuilder, RenamingSnapshotCommit, RowRange, ScanStats, SnapshotCommit,
+    SnapshotManager, Table, TableCommit, TableRead, TableScan, TableUpdate, TableUpdateByRowId,
+    TableWrite, TagManager, WriteBuilder,
 };
 
 pub use table::{

@@ -496,6 +496,33 @@ impl FileIO {
         }
     }
 
+    /// Sign a GET request using the current FileIO credentials.
+    /// The URL is a bearer credential and may grant access to the whole object.
+    pub async fn presign_read(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> crate::Result<opendal::raw::PresignedRequest> {
+        if expires.is_zero() || range.start >= range.end {
+            return Err(Error::DataInvalid {
+                message: "Presigned reads require a nonempty range and positive expiry".into(),
+                source: None,
+            });
+        }
+        let (op, path) = self.create(path).await?;
+        Ok(op
+            .presign_read_options(
+                &path,
+                expires,
+                opendal::options::ReadOptions {
+                    range: range.into(),
+                    ..Default::default()
+                },
+            )
+            .await?)
+    }
+
     pub(crate) fn create_static(&self, path: &str) -> crate::Result<(Operator, String)> {
         let FileIOBackend::Storage(storage) = &self.backend else {
             return Err(Error::IoUnsupported {

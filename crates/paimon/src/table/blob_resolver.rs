@@ -19,7 +19,7 @@ use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::io::uri_reader::{sanitize_blob_uri, UriInput};
 use crate::io::{FileIO, FileRead};
 use crate::spec::BlobDescriptor;
-use crate::Result;
+use crate::{Error, Result};
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::{Array, LargeBinaryArray};
 use bytes::Bytes;
@@ -42,6 +42,19 @@ pub struct BlobReader {
     storage_options: HashMap<String, String>,
     file_io: Option<FileIO>,
     limiter: BlobReadLimiter,
+}
+
+/// A signed object GET and its descriptor-relative range metadata.
+/// Treat the URL as a secret. Range is not an object authorization boundary.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PresignedBlob {
+    pub url: String,
+    pub method: String,
+    pub headers: HashMap<String, String>,
+    /// Start of the blob in the underlying object.
+    pub offset: u64,
+    /// Total length of the blob.
+    pub length: u64,
 }
 
 impl Default for BlobReader {
@@ -89,6 +102,74 @@ impl BlobReader {
             length: range.length(),
             position: 0,
             limiter: self.limiter.clone(),
+        })
+    }
+
+    /// Sign a nonempty, end-exclusive range relative to a blob, without reading its payload.
+    /// Consumers must send the returned headers unchanged. This is not a standalone video URL.
+    pub async fn presign_blob(
+        &self,
+        bytes: &[u8],
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> Result<PresignedBlob> {
+        let stream = self.open_blob(bytes)?;
+        let length = match stream.length {
+            Some(length) => length,
+            None => stream
+                .file_io
+                .get_status(&stream.uri)
+                .await?
+                .size
+                .checked_sub(stream.offset)
+                .ok_or_else(|| Error::DataInvalid {
+                    message: "Blob offset exceeds object length".into(),
+                    source: None,
+                })?,
+        };
+        if range.start >= range.end || range.end > length {
+            return Err(Error::DataInvalid {
+                message: "Requested range is outside the blob".into(),
+                source: None,
+            });
+        }
+        let start = stream
+            .offset
+            .checked_add(range.start)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let end = stream
+            .offset
+            .checked_add(range.end)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let request = stream
+            .file_io
+            .presign_read(&stream.uri, start..end, expires)
+            .await?;
+        let mut headers = HashMap::new();
+        for (name, value) in request.header() {
+            headers.insert(
+                name.to_string(),
+                value
+                    .to_str()
+                    .map_err(|_| Error::DataInvalid {
+                        message: "Non-text presigned request header".into(),
+                        source: None,
+                    })?
+                    .to_string(),
+            );
+        }
+        Ok(PresignedBlob {
+            url: request.uri().to_string(),
+            method: request.method().to_string(),
+            headers,
+            offset: stream.offset,
+            length,
         })
     }
 
@@ -686,6 +767,64 @@ fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_blob_maps_range_without_loading_native_libraries() {
+        let implementations = [
+            "legacy",
+            #[cfg(feature = "storage-jindo")]
+            "jindo",
+            #[cfg(feature = "storage-oss-cpp")]
+            "cpp",
+        ];
+        for implementation in implementations {
+            let props = HashMap::from([
+                ("fs.oss.impl".into(), implementation.into()),
+                (
+                    "fs.oss.endpoint".into(),
+                    "https://oss-cn-shanghai.aliyuncs.com".into(),
+                ),
+                ("fs.oss.region".into(), "cn-shanghai".into()),
+                ("fs.oss.accessKeyId".into(), "test-key".into()),
+                ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+                ("fs.oss.securityToken".into(), "test-token".into()),
+                (
+                    "fs.oss.cpp.library.path".into(),
+                    "/does-not-exist.so".into(),
+                ),
+            ]);
+            let reader = BlobReader::new(props);
+            let descriptor =
+                BlobDescriptor::new("oss://test-bucket/shared.blob".into(), 4, 100).serialize();
+            let request = reader
+                .presign_blob(&descriptor, 10..30, std::time::Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(
+                request.headers.get("range").map(String::as_str),
+                Some("bytes=14-33")
+            );
+            assert_eq!((request.offset, request.length), (4, 100));
+            assert_eq!(request.method, "GET");
+            let url = url::Url::parse(&request.url).unwrap();
+            assert_eq!(
+                url.host_str(),
+                Some("test-bucket.oss-cn-shanghai.aliyuncs.com")
+            );
+            assert!(url
+                .query_pairs()
+                .any(|(key, value)| key == "security-token" && value == "test-token"));
+            assert!(reader
+                .presign_blob(&descriptor, 0..101, std::time::Duration::from_secs(60))
+                .await
+                .is_err());
+            assert!(reader
+                .presign_blob(&descriptor, 0..1, std::time::Duration::ZERO)
+                .await
+                .is_err());
+        }
+    }
 
     #[tokio::test]
     async fn descriptor_column_resolves_legacy_values_and_preserves_empty_and_null() {

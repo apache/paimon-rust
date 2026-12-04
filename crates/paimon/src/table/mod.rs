@@ -215,7 +215,7 @@ use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
 pub use batch_vector_search_builder::BatchVectorSearchBuilder;
-pub use blob_resolver::{BlobReader, BlobStream};
+pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub(crate) use column_defaults::validate_default_value;

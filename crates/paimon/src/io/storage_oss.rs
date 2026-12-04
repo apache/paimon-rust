@@ -146,6 +146,35 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
     Ok(super::with_http_transport(Operator::new(builder)?, &cfg.user_agent).layer(retry))
 }
 
+#[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+pub(super) async fn presign_with_properties(
+    props: HashMap<String, String>,
+    bucket: &str,
+    path: &str,
+    args: opendal::raw::OpPresign,
+) -> opendal::Result<opendal::raw::RpPresign> {
+    use opendal::raw::Service;
+    if !matches!(args.operation(), opendal::raw::PresignOperation::Read(..)) {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::Unsupported,
+            "Only read presigning is supported",
+        ));
+    }
+    let config = oss_config_parse(props).map_err(|_| {
+        opendal::Error::new(
+            opendal::ErrorKind::ConfigInvalid,
+            "OSS presigning requires endpoint and explicit credentials",
+        )
+    })?;
+    let op = oss_config_build(&config, &format!("oss://{bucket}/")).map_err(|_| {
+        opendal::Error::new(
+            opendal::ErrorKind::ConfigInvalid,
+            "Cannot configure OSS signer",
+        )
+    })?;
+    op.service().presign(op.context(), path, args).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
