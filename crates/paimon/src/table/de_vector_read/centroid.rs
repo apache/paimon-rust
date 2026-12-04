@@ -48,8 +48,8 @@ pub(super) fn plan<'a>(
     let mut files = HashMap::new();
     for group in centroid_index::group(entries.iter().copied())? {
         if group.vector_count != 0 {
-            plans.push(group.router);
-            files.insert(group.router.index_file.file_name.as_str(), group);
+            plans.push(group.anchor);
+            files.insert(group.anchor.index_file.file_name.as_str(), group);
         }
     }
     Ok((plans, files))
@@ -183,17 +183,7 @@ pub(super) async fn execute_work(
             "Post-filtering requires each original Top-K",
         ));
     }
-    let groups = centroid_index::group(&work.centroid_files)?;
-    let [group] = groups.as_slice() else {
-        return Err(centroid_index::invalid(
-            "Expected a single centroid generation",
-        ));
-    };
-    if group.router != &work.entry {
-        return Err(centroid_index::invalid(
-            "Centroid work does not match its router",
-        ));
-    }
+    let group = &centroid_index::task_batch(&work.centroid_files, &work.entry)?;
     let Role::Router(nlist) = group.descriptor.role else {
         unreachable!()
     };
@@ -289,7 +279,7 @@ pub(super) async fn execute_work(
         .table
         .ok_or_else(|| centroid_index::invalid("Vector post-filter requires table context"))?;
     let factor = post_filter::candidates_factor(&configuration.options)?;
-    let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
+    let meta = group.anchor.index_file.global_index_meta.as_ref().unwrap();
     let range_size = meta.row_range_end.abs_diff(meta.row_range_start) + 1;
     let targets: Vec<_> = work.queries.iter().map(|query| query.limit).collect();
     for (query, &original_top_k) in work.queries.iter_mut().zip(&work.top_ks) {
@@ -500,7 +490,7 @@ impl RoutedSearch<'_> {
         let matches = bitmap.predicate.matching(table, self.group).await?;
         let source = self
             .group
-            .router
+            .anchor
             .index_file
             .global_index_meta
             .as_ref()

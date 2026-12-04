@@ -350,12 +350,12 @@ impl TableCommit {
         added_entries: &[IndexManifestEntry],
     ) -> Result<()> {
         let mut added_entries = crate::table::rtree_manifest::logical_additions(added_entries)?;
-        let routers = centroid_index::group(added_entries.iter().copied())?
+        let batches = centroid_index::group(added_entries.iter().copied())?
             .into_iter()
-            .map(|generation| generation.router)
+            .map(|batch| batch.anchor)
             .collect::<Vec<_>>();
         added_entries.retain(|entry| !Descriptor::is_wrapped(&entry.index_file));
-        added_entries.extend(routers);
+        added_entries.extend(batches);
         for (left_index, left) in added_entries.iter().enumerate() {
             if left.kind == FileKind::Delete {
                 continue;

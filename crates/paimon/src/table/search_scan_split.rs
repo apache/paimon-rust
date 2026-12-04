@@ -18,7 +18,7 @@
 //! Read-only source work retained by a vector or full-text search plan.
 
 use super::bucket_filter::split_partition_and_data_predicates;
-use super::centroid_index::Descriptor;
+use super::centroid_index::{self, Descriptor};
 use super::global_index_scanner::unindexed_ranges_for_global_index_entries;
 use super::global_index_types::normalize_queryable_global_index_type;
 use super::row_id_predicate::intersect_sorted_ranges;
@@ -118,13 +118,30 @@ pub(super) async fn global_search_splits(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut grouped = BTreeMap::<(i64, i64), Vec<IndexFileMeta>>::new();
-    for entry in selected {
+    // A transported split must carry the router together with every batch that uses it.
+    let mut grouped = BTreeMap::new();
+    for entry in selected
+        .iter()
+        .filter(|e| !Descriptor::is_wrapped(&e.index_file))
+    {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         grouped
-            .entry((meta.row_range_start, meta.row_range_end))
+            .entry((meta.row_range_start, meta.row_range_end, None))
+            .or_insert_with(Vec::new)
+            .push(&entry.index_file);
+    }
+    for batch in centroid_index::group(selected.iter().copied())? {
+        let router = batch.router;
+        let meta = router.index_file.global_index_meta.as_ref().unwrap();
+        let key = (
+            &router.partition,
+            router.bucket,
+            &router.index_file.index_type,
+        );
+        grouped
+            .entry((meta.row_range_start, meta.row_range_end, Some(key)))
             .or_default()
-            .push(entry.index_file.clone());
+            .extend(batch.files.iter().map(|e| &e.index_file));
     }
     let intersecting_scalar = |ranges: &[RowRange]| {
         scalar_files
@@ -139,14 +156,22 @@ pub(super) async fn global_search_splits(
             .collect::<Vec<_>>()
     };
     let mut result = grouped
-        .iter()
-        .map(|(&(from, to), files)| {
-            let row_range = RowRange::new(from, to);
+        .into_values()
+        .map(|files| {
+            let ranges = merge_row_ranges(
+                files
+                    .iter()
+                    .map(|file| {
+                        let meta = file.global_index_meta.as_ref().unwrap();
+                        RowRange::new(meta.row_range_start, meta.row_range_end)
+                    })
+                    .collect(),
+            );
             SearchScanSplit::Index {
                 column: column.into(),
-                scalar_index_files: intersecting_scalar(std::slice::from_ref(&row_range)),
-                row_range,
-                index_files: files.clone(),
+                scalar_index_files: intersecting_scalar(&ranges),
+                row_range: RowRange::new(ranges[0].from(), ranges.last().unwrap().to()),
+                index_files: files.into_iter().cloned().collect(),
             }
         })
         .collect::<Vec<_>>();
@@ -195,14 +220,20 @@ pub(super) async fn global_search_splits(
             .await?;
             if mode == GlobalIndexSearchMode::Fast {
                 let indexed = merge_row_ranges(
-                    grouped
-                        .keys()
-                        .map(|&(from, to)| RowRange::new(from, to))
+                    selected
+                        .iter()
+                        .map(|entry| {
+                            let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+                            RowRange::new(meta.row_range_start, meta.row_range_end)
+                        })
                         .collect(),
                 );
                 scalar_ranges = intersect_sorted_ranges(&scalar_ranges, &indexed);
             }
-            if grouped.values().flatten().any(Descriptor::has_bitmaps) {
+            if selected
+                .iter()
+                .any(|entry| Descriptor::has_bitmaps(&entry.index_file))
+            {
                 scalar_prefilter_ranges = super::source::exclude_row_ranges(
                     &merge_row_ranges(scalar_ranges.clone()),
                     &merge_row_ranges(raw_ranges.clone()),
@@ -214,7 +245,8 @@ pub(super) async fn global_search_splits(
     let raw_ranges = merge_row_ranges(raw_ranges);
     if !raw_ranges.is_empty() {
         let mut populated_type = None;
-        for file in grouped.values().flatten() {
+        for entry in &selected {
+            let file = &entry.index_file;
             if full_text || !super::centroid_index::Descriptor::is_empty_router(file)? {
                 populated_type = Some(file.index_type.clone());
                 break;
@@ -270,6 +302,9 @@ pub(super) fn global_entries_from_splits(
                 if row_range.from() < 0 || row_range.to() < row_range.from() {
                     return Err(invalid_source("Invalid global search index split"));
                 }
+                let start = entries.len();
+                let mut spans_batches = false;
+                let mut bounds = (i64::MAX, i64::MIN);
                 for file in index_files {
                     let meta = file.global_index_meta.as_ref().ok_or_else(|| {
                         invalid_source(format!(
@@ -277,13 +312,12 @@ pub(super) fn global_entries_from_splits(
                             file.file_name
                         ))
                     })?;
-                    if meta.row_range_start != row_range.from()
-                        || meta.row_range_end != row_range.to()
-                    {
-                        return Err(invalid_source(
-                            "Search index split range disagrees with its payload",
-                        ));
-                    }
+                    spans_batches |= meta.row_range_start != row_range.from()
+                        || meta.row_range_end != row_range.to();
+                    bounds = (
+                        bounds.0.min(meta.row_range_start),
+                        bounds.1.max(meta.row_range_end),
+                    );
                     entries.push(IndexManifestEntry {
                         version: 1,
                         kind: FileKind::Add,
@@ -291,6 +325,20 @@ pub(super) fn global_entries_from_splits(
                         bucket: -1,
                         index_file: file.clone(),
                     });
+                }
+                // Each split can be sent to a separate worker. Validate the model against
+                // this split's own payloads, even when the caller supplies several splits.
+                let batches = centroid_index::group(&entries[start..])?;
+                if spans_batches
+                    && (bounds != (row_range.from(), row_range.to())
+                        || index_files.iter().any(|f| !Descriptor::is_wrapped(f))
+                        || batches
+                            .windows(2)
+                            .any(|pair| !std::ptr::eq(pair[0].router, pair[1].router)))
+                {
+                    return Err(invalid_source(
+                        "Search index split range disagrees with its payload",
+                    ));
                 }
                 scalar_index_files
             }
@@ -478,6 +526,73 @@ mod tests {
             }],
             index_type: None,
         }
+    }
+
+    #[test]
+    fn shared_centroid_split_round_trips_and_requires_its_own_router() {
+        let make_file = |name: &str, range: i64, role: u8, number: i32, payload: &[u8]| {
+            let mut descriptor = b"PAIMCENT\x01".to_vec();
+            descriptor.push(role);
+            descriptor.extend(number.to_be_bytes());
+            descriptor.extend(payload);
+            IndexFileMeta {
+                index_type: "ivf-flat".into(),
+                file_name: name.into(),
+                file_size: 8,
+                row_count: i64::from(role == b'S'),
+                deletion_vectors_ranges: None,
+                external_path: None,
+                global_index_meta: Some(GlobalIndexMeta {
+                    row_range_start: range,
+                    row_range_end: range,
+                    index_field_id: 1,
+                    extra_field_ids: None,
+                    index_meta: Some(descriptor),
+                    source_meta: None,
+                }),
+            }
+        };
+        let router = make_file("router", 2, b'R', 1, b"cosine");
+        let first = make_file("first", 2, b'S', 0, &[]);
+        let appended = make_file("appended", 5, b'S', 0, &3_i64.to_be_bytes());
+        let split = |from, to, index_files| SearchScanSplit::Index {
+            column: "v".into(),
+            row_range: RowRange::new(from, to),
+            index_files,
+            scalar_index_files: vec![],
+        };
+        let files = vec![router.clone(), first.clone(), appended.clone()];
+        let plan = VectorScanPlan::new(Some(snapshot()), vec![split(2, 5, files.clone())]).unwrap();
+        let restored: VectorScanPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert_eq!(
+            global_entries_from_splits(restored.splits()).unwrap().len(),
+            3
+        );
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, files)]).is_err());
+        let other = make_file("other-router", 7, b'R', 1, b"cosine");
+        let other_shard = make_file("other-shard", 7, b'S', 0, &[]);
+        assert!(VectorScanPlan::new(
+            Some(snapshot()),
+            vec![split(
+                2,
+                7,
+                vec![router.clone(), first.clone(), other, other_shard]
+            )],
+        )
+        .is_err());
+        assert!(
+            VectorScanPlan::new(Some(snapshot()), vec![split(5, 5, vec![appended.clone()])])
+                .is_err()
+        );
+        assert!(VectorScanPlan::new(
+            Some(snapshot()),
+            vec![
+                split(2, 2, vec![router, first]),
+                split(5, 5, vec![appended]),
+            ]
+        )
+        .is_err());
     }
 
     #[test]

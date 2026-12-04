@@ -134,6 +134,36 @@ fn centroid_shards_must_be_retired_with_their_generation() {
         .contains("Incomplete or conflicting centroid"));
     TableCommit::merge_index_entries(vec![], &[router.clone(), first.clone()], domain).unwrap();
 
+    // DiskANN shards carry only the offset. Two batches can have the same centroid ID.
+    let mut append = first.clone();
+    append.index_file.file_name = "appended.index".into();
+    let meta = append.index_file.global_index_meta.as_mut().unwrap();
+    meta.row_range_start = 20;
+    meta.row_range_end = 29;
+    meta.index_meta
+        .as_mut()
+        .unwrap()
+        .extend_from_slice(&20_i64.to_be_bytes());
+    let shared = vec![router.clone(), first.clone(), append.clone()];
+    assert_eq!(
+        TableCommit::merge_index_entries(vec![], &shared, domain).unwrap(),
+        shared
+    );
+    let delete = |mut entry: IndexManifestEntry| {
+        entry.kind = FileKind::Delete;
+        entry
+    };
+    assert!(TableCommit::merge_index_entries(
+        shared.clone(),
+        &[delete(router.clone()), delete(first.clone())],
+        domain
+    )
+    .is_err());
+    assert_eq!(
+        TableCommit::merge_index_entries(shared, &[delete(append)], domain).unwrap(),
+        [router.clone(), first.clone()]
+    );
+
     let unrelated = entry(domain, "unrelated.index", 1, 1);
     let generation = [router, first, second];
     let before =

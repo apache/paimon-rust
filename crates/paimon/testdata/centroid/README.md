@@ -64,3 +64,10 @@ PAIMON_RUST_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
   cargo test -p paimon --test centroid_java_interop_test \
   write_rust_centroid_warehouse -- --ignored --exact
 ```
+
+The shared-router fixture `shared-java.tar.gz` contains the Java-written table
+`default.MyTable` from [apache/paimon#11674](https://github.com/apache/paimon/pull/11674).
+The first batch covers rows 1–2. The appended batch covers rows 4–6,
+reuses the first router with offset 3, and contains native labels 0 and 2.
+Row 3 has a vector but no index, and row 5 has a null vector.
+The Bitmap on `id` uses the same batch-local labels as the vector shard.
