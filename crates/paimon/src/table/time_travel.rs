@@ -42,7 +42,7 @@ pub(crate) async fn travel_to_snapshot(
     let options = if let Some(version) = options.get("scan.version") {
         adapted = options.clone();
         adapted.remove("scan.version");
-        version_tag = tag_manager.get(version).await?;
+        version_tag = tag_manager.get_for_scan(version).await?;
         let (key, value) = if version_tag.is_some() {
             ("scan.tag-name", version.clone())
         } else if let Some(watermark) = version.strip_prefix(WATERMARK_PREFIX) {
@@ -156,7 +156,7 @@ pub(crate) async fn resolve_snapshot(table: &Table) -> crate::Result<Option<Snap
 
 /// Fetch a tag's snapshot, failing when the tag does not exist.
 async fn resolve_tag(tag_manager: &TagManager, name: &str) -> crate::Result<Snapshot> {
-    match tag_manager.get(name).await? {
+    match tag_manager.get_for_scan(name).await? {
         Some(s) => Ok(s),
         None => Err(Error::DataInvalid {
             message: format!("Tag '{name}' doesn't exist."),

@@ -108,36 +108,37 @@ impl TagManager {
         input.exists().await
     }
 
-    /// Get the snapshot for a tag, or None if the tag does not exist.
+    /// Read the current tag file, or return `None` if it does not exist.
     pub async fn get(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
+        self.read_tag_file(tag_name)
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
+            .transpose()
+    }
+
+    /// Resolve a scan's tag selector using the cache for this loaded branch.
+    pub(crate) async fn get_for_scan(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
         let Some(env) = &self.rest_env else {
-            return self.read_snapshot(tag_name).await;
+            return self.get(tag_name).await;
         };
         let Some(cache) = env.tag_cache() else {
-            return self.read_snapshot(tag_name).await;
+            return self.get(tag_name).await;
         };
         let identifier = env.identifier().with_branch(&self.branch)?;
         if &identifier != env.identifier() {
-            return self.read_snapshot(tag_name).await;
+            return self.get(tag_name).await;
         }
         cache
             .get(&identifier, env.uuid(), tag_name, || async {
                 // A recreated table can reuse this storage path.
                 env.current_table_identity_checked().await?;
-                let snapshot = self.read_snapshot(tag_name).await?;
+                let snapshot = self.get(tag_name).await?;
                 if snapshot.is_some() {
                     env.current_table_identity_checked().await?;
                 }
                 Ok(snapshot)
             })
             .await
-    }
-
-    async fn read_snapshot(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
-        self.read_tag_file(tag_name)
-            .await?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
-            .transpose()
     }
 
     async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
@@ -366,13 +367,13 @@ impl TagManager {
         let names = self.list_all_names().await?;
         stream::iter(names)
             .map(|name| async move {
-                let snapshot =
-                    self.read_snapshot(&name)
-                        .await?
-                        .ok_or_else(|| crate::Error::DataInvalid {
-                            message: format!("tag '{name}' disappeared during listing"),
-                            source: None,
-                        })?;
+                let snapshot = self
+                    .get(&name)
+                    .await?
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: format!("tag '{name}' disappeared during listing"),
+                        source: None,
+                    })?;
                 Ok::<_, crate::Error>((name, snapshot))
             })
             .buffered(TAG_READ_CONCURRENCY)

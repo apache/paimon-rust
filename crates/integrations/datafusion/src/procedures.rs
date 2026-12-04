@@ -100,18 +100,14 @@ mod compat;
 const DEFAULT_GLOBAL_INDEX_TYPE: &str = "btree";
 
 /// Resolve a snapshot from its live file, the catalog head, or a retained tag.
-async fn resolve_snapshot_by_id(
-    sm: &SnapshotManager,
-    tm: &TagManager,
-    snapshot_id: i64,
-    has_catalog_head: bool,
-) -> DFResult<Snapshot> {
+async fn resolve_snapshot_by_id(table: &Table, snapshot_id: i64) -> DFResult<Snapshot> {
+    let sm = table.snapshot_manager();
     match sm.get_snapshot(snapshot_id).await {
         Ok(snapshot) => return Ok(snapshot),
         Err(paimon::Error::SnapshotNotExist { .. }) => (),
         Err(error) => return Err(to_datafusion_error(error)),
     }
-    if has_catalog_head {
+    if table.rest_env().is_some() {
         if let Some(snapshot) = sm
             .get_latest_snapshot()
             .await
@@ -121,7 +117,9 @@ async fn resolve_snapshot_by_id(
             return Ok(snapshot);
         }
     }
-    tm.list_all()
+    table
+        .tag_manager()
+        .list_all()
         .await
         .map_err(to_datafusion_error)?
         .into_iter()
@@ -131,11 +129,12 @@ async fn resolve_snapshot_by_id(
 }
 
 async fn resolve_tag_snapshot(table: &Table, snapshot_id: Option<i64>) -> DFResult<Snapshot> {
-    let sm = table.snapshot_manager();
     if let Some(id) = snapshot_id {
-        resolve_snapshot_by_id(&sm, &table.tag_manager(), id, table.rest_env().is_some()).await
+        resolve_snapshot_by_id(table, id).await
     } else {
-        sm.get_latest_snapshot()
+        table
+            .snapshot_manager()
+            .get_latest_snapshot()
             .await
             .map_err(to_datafusion_error)?
             .ok_or_else(|| DataFusionError::Plan("No snapshots exist".to_string()))
@@ -1189,17 +1188,13 @@ async fn proc_rollback_to(
 }
 
 async fn resolve_rollback_target(table: &Table, target: &Instant) -> DFResult<Snapshot> {
-    let (sm, tm) = (table.snapshot_manager(), table.tag_manager());
     match target {
-        Instant::Snapshot { snapshot_id } => {
-            resolve_snapshot_by_id(&sm, &tm, *snapshot_id, table.rest_env().is_some()).await
-        }
-        // Read the current tag file for rollback even when a scan has cached the tag.
-        Instant::Tag { tag_name } => tm
-            .get_with_metadata(tag_name)
+        Instant::Snapshot { snapshot_id } => resolve_snapshot_by_id(table, *snapshot_id).await,
+        Instant::Tag { tag_name } => table
+            .tag_manager()
+            .get(tag_name)
             .await
             .map_err(to_datafusion_error)?
-            .map(|(snapshot, _, _)| snapshot)
             .ok_or_else(|| DataFusionError::Plan(format!("Tag '{tag_name}' does not exist"))),
     }
 }
@@ -2167,7 +2162,7 @@ fn ok_result(ctx: &SessionContext) -> DFResult<DataFrame> {
 mod tests {
     use super::*;
     use paimon::io::FileIOBuilder;
-    use paimon::spec::CommitKind;
+    use paimon::spec::{CommitKind, IntType, TableSchema};
 
     #[test]
     fn test_partition_values_are_typed_and_strict() {
@@ -2296,42 +2291,56 @@ mod tests {
             .build()
     }
 
-    async fn setup(table_path: &str) -> (paimon::io::FileIO, SnapshotManager, TagManager) {
+    fn test_table(file_io: paimon::io::FileIO, table_path: &str) -> Table {
+        let schema = paimon::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        Table::new(
+            file_io,
+            Identifier::new("default", "test"),
+            table_path.to_string(),
+            TableSchema::new(0, &schema),
+            None,
+        )
+    }
+
+    async fn setup(table_path: &str) -> (Table, SnapshotManager, TagManager) {
         let file_io = test_file_io();
         file_io
             .mkdirs(&format!("{table_path}/snapshot/"))
             .await
             .unwrap();
         file_io.mkdirs(&format!("{table_path}/tag/")).await.unwrap();
-        let sm = SnapshotManager::new(file_io.clone(), table_path.to_string());
-        let tm = TagManager::new(file_io.clone(), table_path.to_string());
-        (file_io, sm, tm)
+        let table = test_table(file_io, table_path);
+        let (sm, tm) = managers(&table);
+        (table, sm, tm)
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_live() {
-        let (_, sm, tm) = setup("memory:/test_resolve_live").await;
+        let (table, sm, _) = setup("memory:/test_resolve_live").await;
         let snap = test_snapshot(1, 1000);
         sm.commit_snapshot(&snap).await.unwrap();
 
-        let result = resolve_snapshot_by_id(&sm, &tm, 1, false).await.unwrap();
+        let result = resolve_snapshot_by_id(&table, 1).await.unwrap();
         assert_eq!(result.id(), 1);
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_tag_fallback() {
-        let (_, sm, tm) = setup("memory:/test_resolve_tag").await;
+        let (table, _, tm) = setup("memory:/test_resolve_tag").await;
         let snap = test_snapshot(1, 1000);
         tm.create("v1", &snap).await.unwrap();
 
-        let result = resolve_snapshot_by_id(&sm, &tm, 1, false).await.unwrap();
+        let result = resolve_snapshot_by_id(&table, 1).await.unwrap();
         assert_eq!(result.id(), 1);
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_not_found() {
-        let (_, sm, tm) = setup("memory:/test_resolve_none").await;
-        let result = resolve_snapshot_by_id(&sm, &tm, 99, false).await;
+        let (table, _, _) = setup("memory:/test_resolve_none").await;
+        let result = resolve_snapshot_by_id(&table, 99).await;
         assert!(result.is_err());
     }
 
@@ -2365,9 +2374,8 @@ mod tests {
             .with_provider(Arc::new(RejectSnapshotPublication(op)))
             .build()
             .unwrap();
-        let path = "memory:/rollback_failure";
-        let sm = SnapshotManager::new(file_io.clone(), path.into());
-        let tm = TagManager::new(file_io.clone(), path.into());
+        let table = test_table(file_io.clone(), "memory:/rollback_failure");
+        let (sm, tm) = managers(&table);
         // Snapshot 1 has expired, but a tag still retains it. Seed the newer
         // history through ordinary writes on a backend rejecting publication.
         for id in [2, 3] {
@@ -2385,7 +2393,7 @@ mod tests {
         sm.write_latest_hint(3).await.unwrap();
         tm.create("v1", &test_snapshot(1, 1000)).await.unwrap();
         tm.create("v3", &test_snapshot(3, 3000)).await.unwrap();
-        let target = resolve_snapshot_by_id(&sm, &tm, 1, false).await.unwrap();
+        let target = resolve_snapshot_by_id(&table, 1).await.unwrap();
 
         let error = rollback_to_snapshot(&sm, &tm, &target).await.unwrap_err();
         assert!(error

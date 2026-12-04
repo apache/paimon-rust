@@ -900,7 +900,8 @@ options = {
 
 Rust's `TagManager` maintains a UUID-scoped tag cache shared by tables loaded
 through the same `CachingCatalog`. Native scans populate the cache from tag
-files. Direct `Catalog.get_tag` calls on a REST catalog make a single REST request.
+files. Direct `TagManager::get` calls read the current file. Direct
+`Catalog.get_tag` calls on a REST catalog make a single REST request.
 The Python native bridge's `Table.from_rest_response` path retains the cache
 with its native table. Reuse that table across batches to share the cache.
 Tag listings (`$tags`) and referenced-file collection (`$referenced_files_size`)

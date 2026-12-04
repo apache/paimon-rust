@@ -1213,6 +1213,11 @@ async fn test_create_tag_writes_storage() {
         assert_eq!(created.is_some(), ttl.is_some());
     }
 
+    let latest = table.snapshot_manager().get_snapshot(2).await.unwrap();
+    server.set_catalog_snapshot(DATABASE, TABLE, snapshot_with_id(&latest, 4));
+    assert_ok_row(&context, &create("tag => 'catalog-head', snapshot_id => 4")).await;
+    assert_eq!(read_tag_snapshot(&root, "catalog-head").id(), 4);
+
     let original_files = table_files(&root);
     for (args, message) in [
         (
@@ -2206,6 +2211,15 @@ async fn cached_rollback_context(catalog: Arc<RESTCatalog>) -> (Arc<dyn Catalog>
     (cached, context)
 }
 
+async fn scan_release_tag(table: &paimon::Table) -> paimon::spec::Snapshot {
+    table
+        .copy_with_options(HashMap::from([("scan.tag-name".into(), "release".into())]))
+        .resolve_read_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn cached_sql_rollback_resolves_current_tag_not_scan_cache() {
     let (_tmp, server, catalog, _) = setup_rest_tag_rollback().await;
@@ -2214,7 +2228,7 @@ async fn cached_sql_rollback_resolves_current_tag_not_scan_cache() {
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
         .unwrap();
-    let previous = table.tag_manager().get("release").await.unwrap().unwrap();
+    let previous = scan_release_tag(&table).await;
     assert_eq!(previous.id(), 1);
     let target = snapshot_with_id(&previous, 2);
     server.set_tag_snapshot(DATABASE, TABLE, "release", target.clone());
@@ -2240,13 +2254,12 @@ async fn cached_sql_rollback_invalidates_existing_table_handles() {
             .get_table(&Identifier::new(DATABASE, TABLE))
             .await
             .unwrap();
-        let tags = table.tag_manager();
-        let snapshot = tags.get("release").await.unwrap().unwrap();
+        let snapshot = scan_release_tag(&table).await;
         let replacement = snapshot_with_id(&snapshot, 2);
         server.add_rollback_snapshot(DATABASE, TABLE, snapshot);
         call(&context, sql).await;
         server.set_tag_snapshot(DATABASE, TABLE, "release", replacement);
-        assert_eq!(tags.get("release").await.unwrap().unwrap().id(), 2, "{sql}");
+        assert_eq!(scan_release_tag(&table).await.id(), 2, "{sql}");
     }
 }
 
@@ -2272,12 +2285,11 @@ async fn failed_cached_sql_rollback_invalidates_existing_table_handles() {
         .get_table(&Identifier::new(DATABASE, TABLE))
         .await
         .unwrap();
-    let tags = table.tag_manager();
-    let snapshot = tags.get("release").await.unwrap().unwrap();
+    let snapshot = scan_release_tag(&table).await;
     assert!(context
         .sql("CALL sys.rollback_to(table => 'sales.orders', snapshot_id => 9999)")
         .await
         .is_err());
     server.set_tag_snapshot(DATABASE, TABLE, "release", snapshot_with_id(&snapshot, 2));
-    assert_eq!(tags.get("release").await.unwrap().unwrap().id(), 2);
+    assert_eq!(scan_release_tag(&table).await.id(), 2);
 }
