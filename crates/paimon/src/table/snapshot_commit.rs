@@ -34,9 +34,10 @@ use std::sync::Arc;
 /// - `RESTSnapshotCommit` — via Catalog API (e.g. REST)
 #[async_trait]
 pub trait SnapshotCommit: Send + Sync {
-    /// Commit the given snapshot. Returns true if successful, false if
-    /// another writer won the race. `branch` selects the snapshot namespace;
-    /// data files and manifests remain shared under the table location.
+    /// Commit the given snapshot. Returns true on success or false on conflict.
+    /// A retried write can conflict with its own publication. `branch` selects
+    /// the snapshot namespace; data files and manifests remain shared under
+    /// the table location.
     async fn commit(
         &self,
         base_snapshot_uuid: Option<&str>,
@@ -44,6 +45,12 @@ pub trait SnapshotCommit: Send + Sync {
         branch: &str,
         statistics: &[PartitionStatistics],
     ) -> Result<bool>;
+
+    /// Whether every `Ok(false)` guarantees this call never published the snapshot.
+    /// Publishers that can replay a successful request must treat its conflict as uncertain.
+    fn conflict_is_definite(&self) -> bool {
+        false
+    }
 }
 
 /// A SnapshotCommit using atomic file publication without replacing an existing snapshot.
@@ -61,6 +68,12 @@ impl RenamingSnapshotCommit {
 
 #[async_trait]
 impl SnapshotCommit for RenamingSnapshotCommit {
+    fn conflict_is_definite(&self) -> bool {
+        self.snapshot_manager
+            .file_io()
+            .atomic_write_conflict_is_definite()
+    }
+
     async fn commit(
         &self,
         _base_snapshot_uuid: Option<&str>,

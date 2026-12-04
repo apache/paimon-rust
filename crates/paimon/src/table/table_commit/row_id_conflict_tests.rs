@@ -109,29 +109,85 @@ fn row_id_check_message(name: &str, column: &str) -> CommitMessage {
 struct ConcurrentManifestReplacement {
     manager: SnapshotManager,
     replacement: Snapshot,
+    publisher: Arc<dyn SnapshotCommit>,
 }
 
 #[async_trait::async_trait]
 impl SnapshotCommit for ConcurrentManifestReplacement {
+    fn conflict_is_definite(&self) -> bool {
+        self.publisher.conflict_is_definite()
+    }
+
     async fn commit(
         &self,
-        _: Option<&str>,
+        base: Option<&str>,
         snapshot: &Snapshot,
-        _: &str,
-        _: &[PartitionStatistics],
+        branch: &str,
+        statistics: &[PartitionStatistics],
     ) -> Result<bool> {
         if snapshot.id() == self.replacement.id() {
             assert!(self.manager.commit_snapshot(&self.replacement).await?);
-            return Ok(false);
         }
-        self.manager.commit_snapshot(snapshot).await
+        self.publisher
+            .commit(base, snapshot, branch, statistics)
+            .await
     }
 }
 
 #[tokio::test]
 async fn row_id_update_retry_reloads_base_after_overwrite() {
-    let io = test_file_io();
-    let path = "memory:/row-id-reassignment-during-commit";
+    #[cfg(feature = "storage-fs")]
+    let warehouse = tempfile::tempdir().unwrap();
+    for (io, path) in [
+        (test_file_io(), "memory:/row-id-reassignment-during-commit"),
+        #[cfg(feature = "storage-fs")]
+        (
+            FileIOBuilder::new("file").build().unwrap(),
+            warehouse.path().to_str().unwrap(),
+        ),
+    ] {
+        let error = row_id_update_racing_manifest_replacement(io, path).await;
+        assert!(
+            matches!(
+                error,
+                crate::Error::RowIdExistenceConflict {
+                    first_row_id: Some(0),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_id_update_cannot_replan_after_a_replayable_publication_conflict() {
+    // A custom operator can install a retry layer even on a memory backend.
+    let operator =
+        opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+    let io = FileIOBuilder::new("file")
+        .with_fs_operator(operator)
+        .build()
+        .unwrap();
+    let error =
+        row_id_update_racing_manifest_replacement(io, "/row-id-reassignment-during-commit").await;
+    let crate::Error::UnexpectedError {
+        source: Some(source),
+        ..
+    } = error
+    else {
+        panic!("expected an uncertain publication: {error:?}");
+    };
+    assert!(matches!(
+        source.downcast_ref(),
+        Some(crate::Error::RowIdExistenceConflict {
+            first_row_id: Some(0),
+            ..
+        })
+    ));
+}
+
+async fn row_id_update_racing_manifest_replacement(io: FileIO, path: &str) -> crate::Error {
     setup_dirs(&io, path).await;
     let mut commit = setup_data_evolution_commit(&io, path);
     let mut base = append_message("base.parquet");
@@ -181,6 +237,7 @@ async fn row_id_update_retry_reloads_base_after_overwrite() {
     commit.snapshot_commit = Arc::new(ConcurrentManifestReplacement {
         manager: commit.snapshot_manager.clone(),
         replacement,
+        publisher: commit.snapshot_commit.clone(),
     });
     commit.commit_min_retry_wait_ms = 0;
     commit.commit_max_retry_wait_ms = 0;
@@ -189,16 +246,10 @@ async fn row_id_update_retry_reloads_base_after_overwrite() {
         .commit_with_identifier(vec![row_id_check_message("staged.parquet", "name")], 2)
         .await
         .expect_err("the old range no longer exists after the concurrent overwrite");
-    assert!(matches!(
-        error,
-        crate::Error::RowIdExistenceConflict {
-            first_row_id: Some(0),
-            ..
-        }
-    ));
     let latest = latest_snapshot(&io, path).await.unwrap();
     assert_eq!(latest.id(), 2);
     assert_eq!(active_entries(&io, path, &latest).await, reassigned);
+    error
 }
 
 async fn row_id_check_history(path: &str) -> TableCommit {
