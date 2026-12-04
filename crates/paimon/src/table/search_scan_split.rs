@@ -554,22 +554,32 @@ mod tests {
         };
         let router = make_file("router", 2, b'R', 1, b"cosine");
         let first = make_file("first", 2, b'S', 0, &[]);
-        let appended = make_file("appended", 5, b'S', 0, &3_i64.to_be_bytes());
+        let mut appended = make_file("appended", 5, b'S', 0, &3_i64.to_be_bytes());
+        appended.global_index_meta.as_mut().unwrap().row_range_end = 6;
+        let mut sibling = appended.clone();
+        sibling.file_name = "sibling".into();
         let split = |from, to, index_files| SearchScanSplit::Index {
             column: "v".into(),
             row_range: RowRange::new(from, to),
             index_files,
             scalar_index_files: vec![],
         };
-        let files = vec![router.clone(), first.clone(), appended.clone()];
-        let plan = VectorScanPlan::new(Some(snapshot()), vec![split(2, 5, files.clone())]).unwrap();
+        let files = vec![router.clone(), first.clone(), appended.clone(), sibling];
+        let plan = VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, files.clone())]).unwrap();
         let restored: VectorScanPlan =
             serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
         assert_eq!(
-            global_entries_from_splits(restored.splits()).unwrap().len(),
-            3
+            global_entries_from_splits(restored.splits())
+                .unwrap()
+                .iter()
+                .map(|entry| entry.index_file.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["router", "first", "appended", "sibling"]
         );
-        assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, files)]).is_err());
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 7, files.clone())]).is_err());
+        let mut duplicate = files;
+        duplicate[3] = appended.clone();
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![split(2, 6, duplicate)]).is_err());
         let other = make_file("other-router", 7, b'R', 1, b"cosine");
         let other_shard = make_file("other-shard", 7, b'S', 0, &[]);
         assert!(VectorScanPlan::new(
@@ -582,14 +592,14 @@ mod tests {
         )
         .is_err());
         assert!(
-            VectorScanPlan::new(Some(snapshot()), vec![split(5, 5, vec![appended.clone()])])
+            VectorScanPlan::new(Some(snapshot()), vec![split(5, 6, vec![appended.clone()])])
                 .is_err()
         );
         assert!(VectorScanPlan::new(
             Some(snapshot()),
             vec![
                 split(2, 2, vec![router, first]),
-                split(5, 5, vec![appended]),
+                split(5, 6, vec![appended]),
             ]
         )
         .is_err());

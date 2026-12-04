@@ -20,7 +20,7 @@ under the License.
 # Java centroid index fixture
 
 `centroid-java.tar.gz` contains the Java-written index payloads and descriptors
-at its root and the exported tables under `warehouse/test.db`. Rust tests unpack
+at its root and the exported tables under `warehouse/`. Rust tests unpack
 the archive into temporary directories.
 
 The Java implementation in [apache/paimon#11350](https://github.com/apache/paimon/pull/11350)
@@ -65,9 +65,16 @@ PAIMON_RUST_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
   write_rust_centroid_warehouse -- --ignored --exact
 ```
 
-The shared-router fixture `shared-java.tar.gz` contains the Java-written table
-`default.MyTable` from [apache/paimon#11674](https://github.com/apache/paimon/pull/11674).
-The first batch covers rows 1–2. The appended batch covers rows 4–6,
-reuses the first router with offset 3, and contains native labels 0 and 2.
-Row 3 has a vector but no index, and row 5 has a null vector.
-The Bitmap on `id` uses the same batch-local labels as the vector shard.
+The Java-written `warehouse/default.db/MyTable` checks shared routers. Its first
+batch covers rows 1–2. In batch 4–6, two files for centroid 0 share the first
+batch's router with offset 3. The files contain native labels 0 and 2, one per
+file. Row 3 is unindexed, row 5 has a null vector, and the Bitmap on `id` uses
+the same batch-local labels. To regenerate that table, run this test in the
+[Java checkout](https://github.com/apache/paimon/pull/11674) and replace
+`warehouse/default.db/MyTable` in the fixture.
+
+```sh
+PAIMON_JAVA_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
+  mvn -pl paimon-vector -am -DwildcardSuites=none -DfailIfNoTests=false \
+  '-Dtest=SharedCentroidTableTest#searchesMultipleFilesForOneCentroidInAnAppendedBatch' test
+```

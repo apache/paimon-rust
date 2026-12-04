@@ -231,4 +231,45 @@ async fn joint_routes_use_four_shards_only_with_matching_local_nlists() {
     assert_eq!(actual[0].scores, joint[0].scores);
     assert_eq!(actual[1].row_ids, fallback[1].row_ids);
     assert_eq!(actual[1].scores, fallback[1].scores);
+
+    // Joint probing requires one physical file per selected centroid.
+    let bytes = flat_shard(64, 101.0, 7 * ROWS, 3);
+    let mut sibling = entry(
+        Role::Shard(0),
+        bytes.len(),
+        ROWS,
+        Some(&64i32.to_be_bytes()),
+    );
+    sibling.index_file.file_name = "sibling".into();
+    store(&io, &sibling, bytes).await;
+    entries[8] = sibling;
+    let same_centroid = run(
+        &io,
+        &entries,
+        &[0.0],
+        HashMap::from([("centroid.nprobe".into(), "1".into())]),
+    )
+    .await;
+    assert!(same_centroid[0].row_ids.iter().any(|&id| id < ROWS as u64));
+    assert!(same_centroid[0]
+        .row_ids
+        .iter()
+        .any(|&id| id >= (7 * ROWS) as u64));
+    let standard = run(
+        &io,
+        &entries,
+        &[0.0],
+        HashMap::from([("centroid.nprobe".into(), "8".into())]),
+    )
+    .await;
+    let auto = run(&io, &entries, &[0.0], HashMap::new()).await;
+    assert_eq!(auto[0].row_ids, standard[0].row_ids);
+    assert!(auto[0].row_ids.iter().all(|&id| id >= (4 * ROWS) as u64));
+
+    let mut invalid_sibling = entry(Role::Shard(0), 128, ROWS, Some(&0i32.to_be_bytes()));
+    invalid_sibling.index_file.file_name = "invalid-sibling".into();
+    entries[8] = invalid_sibling;
+    assert!(
+        matches!(centroid_index::group(&entries), Err(e) if e.to_string().contains("Invalid centroid shard local nlist"))
+    );
 }

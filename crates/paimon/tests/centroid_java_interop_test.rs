@@ -485,15 +485,24 @@ async fn write_rust_centroid_warehouse() {
 
 #[tokio::test]
 async fn searches_shared_java_router_across_sparse_appended_batches() {
-    let directory = tempfile::tempdir().unwrap();
-    let bytes = include_bytes!("../testdata/centroid/shared-java.tar.gz");
-    tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()))
-        .unpack(directory.path())
-        .unwrap();
-    let table = catalog(directory.path())
+    let fixture = java_fixture::unpack();
+    let table = catalog(&fixture.path().join("warehouse"))
         .get_table(&Identifier::new("default", "MyTable"))
         .await
         .unwrap();
+    let files = index_files(&table, "v").await;
+    let appended: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            file.global_index_meta.as_ref().unwrap().row_range_start == 4
+                && descriptor(file)[9] == b'S'
+        })
+        .collect();
+    assert_eq!(appended.len(), 2);
+    assert!(appended
+        .iter()
+        .all(|file| descriptor(file)[10..14] == 0i32.to_be_bytes() && file.row_count == 1));
+
     for (mode, predicate, expected) in [
         ("fast", None, vec![1, 2, 4, 6]),
         ("detail", None, vec![1, 2, 3, 4, 6]),

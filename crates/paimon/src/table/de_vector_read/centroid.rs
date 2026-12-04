@@ -414,7 +414,10 @@ impl RoutedSearch<'_> {
             }
             for (centroid, pending) in queries_by_centroid {
                 let (indices, probes): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-                let mut shard = self.shard_work(queries, centroid, &indices);
+                let mut searches = indices
+                    .iter()
+                    .map(|&i| queries[i].clone())
+                    .collect::<Vec<_>>();
                 if let Some(bitmap) = self.bitmap {
                     let matches = match &bitmap_matches {
                         Some(matches) => matches,
@@ -431,7 +434,7 @@ impl RoutedSearch<'_> {
                     if filter.is_empty() {
                         continue;
                     }
-                    for query in &mut shard.queries {
+                    for query in &mut searches {
                         let eligible = query.effective_include_row_ids().map_or_else(
                             || Arc::clone(filter),
                             |include| Arc::new(include & filter.as_ref()),
@@ -439,24 +442,40 @@ impl RoutedSearch<'_> {
                         query.set_shared_include_row_ids(eligible);
                     }
                 }
-                let (results, stats) = execute_vector_file_probes(
-                    self.evaluation,
-                    shard,
-                    self.metric_check.clone(),
-                    self.range_read_limiter.clone(),
-                    self.batch_parallelism,
-                    if probes.contains(&Probe::Joint) {
-                        probes
-                    } else {
-                        vec![]
-                    },
-                    self.allow_buffered_read,
-                )
-                .await?;
-                add_timing(timing, stats);
-                for (index, hits) in indices.into_iter().zip(results) {
-                    let route = &mut routes[index];
-                    route.hits = route.hits.or(&hits).top_k(route.limit);
+                let files = &group.shards[&centroid];
+                let probes = if probes.contains(&Probe::Joint) {
+                    probes
+                } else {
+                    vec![]
+                };
+                for (file, (queries, probes)) in files
+                    .iter()
+                    .zip(std::iter::repeat_n((searches, probes), files.len()))
+                {
+                    let work = VectorIndexWork {
+                        entry: file.entry.clone(),
+                        centroid_files: vec![],
+                        bitmap: None,
+                        queries,
+                        resolved: Some(self.configuration.clone()),
+                        filter: None,
+                        top_ks: vec![],
+                    };
+                    let (results, stats) = execute_vector_file_probes(
+                        self.evaluation,
+                        work,
+                        self.metric_check.clone(),
+                        self.range_read_limiter.clone(),
+                        self.batch_parallelism,
+                        probes,
+                        self.allow_buffered_read,
+                    )
+                    .await?;
+                    add_timing(timing, stats);
+                    for (&index, hits) in indices.iter().zip(results) {
+                        let route = &mut routes[index];
+                        route.hits = route.hits.or(&hits).top_k(route.limit);
+                    }
                 }
             }
 
@@ -513,26 +532,6 @@ impl RoutedSearch<'_> {
         Ok((matches, deleted))
     }
 
-    fn shard_work(
-        &self,
-        queries: &[VectorSearch],
-        id: usize,
-        indices: &[usize],
-    ) -> VectorIndexWork {
-        VectorIndexWork {
-            entry: self.group.shards[&id].clone(),
-            centroid_files: vec![],
-            bitmap: None,
-            queries: indices
-                .iter()
-                .map(|&index| queries[index].clone())
-                .collect(),
-            resolved: Some(self.configuration.clone()),
-            filter: None,
-            top_ks: vec![],
-        }
-    }
-
     fn resolve_joint_routes(&self, queries: &[VectorSearch], routes: &mut [Route]) {
         for (route, query) in routes.iter_mut().zip(queries) {
             if route.width != AUTOMATIC_WIDTH
@@ -542,10 +541,9 @@ impl RoutedSearch<'_> {
                 continue;
             }
             let compatible = route.nearest[..JOINT_OUTER_PROBES].iter().all(|id| {
-                self.group.shards.get(id).is_some_and(|entry| {
-                    entry.index_file.row_count >= (JOINT_INNER_PROBES * query.limit) as i64
-                        && self.group.local_nlists.get(id) == Some(&SHARD_LISTS)
-                })
+                matches!(self.group.shards.get(id).map(Vec::as_slice), Some([shard])
+                    if shard.entry.index_file.row_count >= (JOINT_INNER_PROBES * query.limit) as i64
+                        && shard.local_nlist == Some(SHARD_LISTS))
             });
             if compatible {
                 route.width = JOINT_OUTER_PROBES;

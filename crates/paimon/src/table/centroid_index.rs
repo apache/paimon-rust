@@ -157,13 +157,17 @@ pub(super) fn stores_local_nlist(index_type: &str, metric: MetricType) -> bool {
     metric == MetricType::L2 && matches!(index_type, "ivf-flat" | "ivf-pq")
 }
 
+pub(super) struct Shard<'a> {
+    pub(super) entry: &'a IndexManifestEntry,
+    pub(super) local_nlist: Option<usize>,
+}
+
 pub(super) struct Generation<'a> {
     /// Range and source metadata for this batch. Appends reuse an earlier batch's router.
     pub(super) anchor: &'a IndexManifestEntry,
     pub(super) router: &'a IndexManifestEntry,
     pub(super) descriptor: Descriptor<'a>,
-    pub(super) shards: BTreeMap<usize, &'a IndexManifestEntry>,
-    pub(super) local_nlists: BTreeMap<usize, usize>,
+    pub(super) shards: BTreeMap<usize, Vec<Shard<'a>>>,
     pub(super) bitmaps: BTreeMap<i32, &'a IndexManifestEntry>,
     pub(super) bitmap_schema_id: Option<i64>,
     pub(super) range_size: u64,
@@ -299,8 +303,8 @@ fn validate_batch<'a>(
         .or_else(|| files.iter().find(|(_, d)| matches!(d.role, Role::Shard(_))))
         .map(|(entry, _)| *entry)
         .ok_or_else(|| invalid("Missing centroid batch files"))?;
-    let mut shards = BTreeMap::new();
-    let mut local_nlists = BTreeMap::new();
+    let mut shards = BTreeMap::<_, Vec<_>>::new();
+    let mut shard_paths = HashSet::new();
     let mut bitmaps = BTreeMap::new();
     let mut vector_count = 0u64;
     let mut router_count = 0;
@@ -364,15 +368,22 @@ fn validate_batch<'a>(
                     || file.row_count == 0
                     || id >= nlist
                     || desc.shard_parts()?.0 != offset
-                    || shards.insert(id, *entry).is_some()
+                    || !shard_paths.insert(file.external_path.as_deref().unwrap_or(&file.file_name))
                 {
                     return Err(invalid());
                 }
-                if has_local_nlist {
-                    local_nlists.insert(id, desc.local_nlist()?);
-                } else if desc.shard_parts()?.1.is_some() {
-                    return Err(invalid());
-                }
+                let local_nlist = if has_local_nlist {
+                    Some(desc.local_nlist()?)
+                } else {
+                    if desc.shard_parts()?.1.is_some() {
+                        return Err(invalid());
+                    }
+                    None
+                };
+                shards
+                    .entry(id)
+                    .or_default()
+                    .push(Shard { entry, local_nlist });
                 vector_count = vector_count
                     .checked_add(file.row_count as u64)
                     .ok_or_else(invalid)?;
@@ -417,7 +428,6 @@ fn validate_batch<'a>(
         router,
         descriptor,
         shards,
-        local_nlists,
         bitmaps,
         bitmap_schema_id,
         range_size: range_len,
