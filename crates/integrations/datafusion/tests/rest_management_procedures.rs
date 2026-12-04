@@ -161,8 +161,7 @@ async fn setup_rest_tag_rollback() -> (tempfile::TempDir, RESTServer, Arc<RESTCa
     );
     server.add_tag(DATABASE, TABLE, "release");
     let (catalog, context) = connect(&server).await;
-    let identifier = Identifier::new(DATABASE, TABLE);
-    let tag = catalog.get_tag(&identifier, "release").await.unwrap();
+    let tag = server.tags(DATABASE, TABLE).pop().unwrap();
     server.set_catalog_snapshot(DATABASE, TABLE, snapshot_with_id(&tag.snapshot, 3));
     (tmp, server, catalog, context)
 }
@@ -176,12 +175,7 @@ fn snapshot_with_id(snapshot: &paimon::spec::Snapshot, id: i64) -> paimon::spec:
 #[tokio::test]
 async fn test_compat_rollback_pins_the_resolved_rest_tag_snapshot() {
     let (_tmp, server, catalog, context) = setup_rest_tag_rollback().await;
-    let identifier = Identifier::new(DATABASE, TABLE);
-    let target = catalog
-        .get_tag(&identifier, "release")
-        .await
-        .unwrap()
-        .snapshot;
+    let target = server.tags(DATABASE, TABLE).pop().unwrap().snapshot;
     server.add_rollback_snapshot(DATABASE, TABLE, target);
     server.replace_tag_on_rollback(DATABASE, TABLE, "release", false, 2);
 

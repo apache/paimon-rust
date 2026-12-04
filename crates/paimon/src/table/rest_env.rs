@@ -19,7 +19,7 @@
 
 use crate::api::rest_api::RESTApi;
 use crate::api::rest_error::RestError;
-use crate::api::GetTableResponse;
+use crate::api::{GetTableResponse, GetTagResponse};
 use crate::catalog::{
     FusePathResolver, Identifier, RESTToken, RESTTokenFileIO, DEFAULT_MAIN_BRANCH,
 };
@@ -671,15 +671,32 @@ impl RESTEnv {
         else {
             return read.await;
         };
-        cache
+        let tag = cache
             .get(&identifier, &self.uuid, tag_name, || async {
                 // A recreated table can reuse the same storage path.
                 self.current_table_identity_checked().await?;
-                let snapshot = read.await?;
+                // The shared cache uses this error to coalesce concurrent misses.
+                let snapshot = read.await?.ok_or_else(|| RestError::NoSuchResource {
+                    resource_type: Some("TAG".to_string()),
+                    resource_name: Some(tag_name.to_string()),
+                    message: format!("Tag '{tag_name}' does not exist"),
+                })?;
                 self.current_table_identity_checked().await?;
-                Ok(snapshot)
+                Ok(GetTagResponse {
+                    tag_name: tag_name.to_string(),
+                    snapshot,
+                    tag_create_time: None,
+                    tag_time_retained: None,
+                })
             })
-            .await
+            .await;
+        match tag {
+            Ok(tag) => Ok(Some(tag.snapshot)),
+            Err(Error::RestApi {
+                source: RestError::NoSuchResource { resource_type, .. },
+            }) if resource_type.as_deref() == Some("TAG") => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// List the tag names of this table's branch from the catalog, sorted.

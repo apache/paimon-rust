@@ -68,10 +68,10 @@ async fn native_tables_share_catalog_cache_and_invalidation() {
         .await
         .unwrap();
     assert!(table.tag_manager().get("frozen").await.unwrap().is_some());
-    assert_eq!(table_calls(), before + 6);
+    assert_eq!(table_calls(), before + 5);
     catalog.invalidate_table(&id);
     tags.get("frozen").await.unwrap();
-    assert_eq!(table_calls(), before + 8);
+    assert_eq!(table_calls(), before + 7);
     assert!(ctx.server.get_tag_calls().is_empty());
 }
 
@@ -90,10 +90,10 @@ async fn cached_tag_errors_are_retryable_and_expire_without_sliding() {
     assert!(tags.get("frozen").await.unwrap().is_none());
     ctx.server.add_tag("default", "managed_table", "frozen");
     assert!(tags.get("frozen").await.unwrap().is_some());
-    assert_eq!(table_calls(), before + 4);
+    assert_eq!(table_calls(), before + 3);
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     tags.get("frozen").await.unwrap();
-    assert_eq!(table_calls(), before + 6);
+    assert_eq!(table_calls(), before + 5);
 }
 
 #[tokio::test]
@@ -388,10 +388,7 @@ async fn replacement_during_tag_load_is_not_cached() {
 #[tokio::test]
 async fn direct_catalog_get_tag_preserves_not_found_type() {
     let ctx = setup_catalog(vec!["default"]).await;
-    let dir = register_tag_table(&ctx, "direct_tags");
-    ctx.server.add_tag("default", "direct_tags", "missing");
-    // A tag known to the REST endpoint has no contents once its file is removed.
-    std::fs::remove_file(dir.path().join("tag/tag-missing")).unwrap();
+    let _dir = register_tag_table(&ctx, "direct_tags");
     let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
     let error = catalog
         .get_tag(&Identifier::new("default", "direct_tags"), "missing")
@@ -401,33 +398,34 @@ async fn direct_catalog_get_tag_preserves_not_found_type() {
         matches!(error, paimon::Error::TagNotExist { ref tag_name } if tag_name == "missing"),
         "{error:?}"
     );
-    assert!(ctx.server.get_tag_calls().is_empty());
+    assert_eq!(ctx.server.table_get_call_count("default", "direct_tags"), 0);
+    assert_eq!(ctx.server.get_tag_calls().len(), 1);
 }
 
 #[tokio::test]
-async fn direct_catalog_get_tag_reads_the_file_even_when_native_cache_is_warm() {
+async fn direct_catalog_get_tag_does_not_load_table_even_when_native_cache_is_warm() {
     let ctx = setup_catalog(vec!["default"]).await;
-    let dir = register_tag_table(&ctx, "direct_tags");
+    let _dir = register_tag_table(&ctx, "direct_tags");
     ctx.server.add_tag("default", "direct_tags", "release");
     let id = Identifier::new("default", "direct_tags");
     let catalog = CachingCatalog::wrap(Arc::new(ctx.catalog), &cache_options()).unwrap();
     let table = catalog.get_table(&id).await.unwrap();
     let tags = table.tag_manager();
-    let previous = tags.get("release").await.unwrap().unwrap();
-    let mut replacement = serde_json::to_value(&previous).unwrap();
-    replacement["id"] = serde_json::json!(2);
-    // Change only the file so the REST endpoint still points to snapshot 1.
-    std::fs::write(
-        dir.path().join("tag/tag-release"),
-        serde_json::to_vec(&replacement).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        catalog.get_tag(&id, "release").await.unwrap().snapshot.id(),
-        2
-    );
-    assert_eq!(tags.get("release").await.unwrap().unwrap().id(), 1);
     assert!(ctx.server.get_tag_calls().is_empty());
+    tags.get("release").await.unwrap();
+    let table_calls = ctx.server.table_get_call_count("default", "direct_tags");
+    for _ in 0..3 {
+        assert_eq!(
+            catalog.get_tag(&id, "release").await.unwrap().snapshot.id(),
+            1
+        );
+        assert_eq!(tags.get("release").await.unwrap().unwrap().id(), 1);
+    }
+    assert_eq!(
+        ctx.server.table_get_call_count("default", "direct_tags"),
+        table_calls
+    );
+    assert_eq!(ctx.server.get_tag_calls().len(), 3);
 }
 
 #[tokio::test]
@@ -523,7 +521,7 @@ async fn concurrent_missing_tags_share_requests_but_do_not_negative_cache() {
     assert!(ctx.server.get_tag_calls().is_empty());
     assert_eq!(
         ctx.server.table_get_call_count("default", "missing_tags"),
-        before + 2
+        before + 1
     );
     ctx.server.add_tag("default", "missing_tags", "release");
     assert!(tags.get("release").await.unwrap().is_some());

@@ -898,12 +898,12 @@ options = {
 ```
 
 Rust's `CachingCatalog` owns a UUID-scoped tag cache shared by the REST-backed
-tables it loads. Direct `Catalog.get_tag` calls load the table and read the
-current tag file through its FileIO. The file holds the snapshot and optional
-retention metadata. The Python native bridge's `Table.from_rest_response` path
-retains the cache with its native table. Reuse that table across batches to
-share the cache. Tag listings (`$tags`) and referenced-file collection
-(`$referenced_files_size`) bypass the scan cache to read current tag files.
+tables it loads. Native scans populate the cache from tag files. Direct
+`Catalog.get_tag` calls on a REST catalog make a single REST request.
+The Python native bridge's `Table.from_rest_response` path retains the cache
+with its native table. Reuse that table across batches to share the cache.
+Tag listings (`$tags`) and referenced-file collection (`$referenced_files_size`)
+bypass the scan cache to read current tag files.
 
 Caching is enabled by default (`cache-enabled=true`), matching Java catalog
 configuration. Boolean values are case-insensitive, as in Java. Set `cache-enabled=false` to disable it. When enabled, the

@@ -18,8 +18,8 @@
 //! Catalog wrapper sharing bounded tag metadata with native table reads.
 
 use super::*;
+use crate::api::RestError;
 use crate::common::Options;
-use crate::spec::Snapshot;
 use lru::LruCache;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -27,7 +27,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
-type TagLoad = Arc<OnceCell<(Instant, Option<Snapshot>)>>;
+type TagLoad = Arc<OnceCell<(Instant, CachedTag)>>;
+
+enum CachedTag {
+    Found(Box<GetTagResponse>),
+    Missing {
+        name: Option<String>,
+        message: String,
+    },
+}
 
 struct TagEntry {
     value: TagLoad,
@@ -133,10 +141,10 @@ impl TagCache {
         table_uuid: &str,
         tag_name: &str,
         load: F,
-    ) -> Result<Option<Snapshot>>
+    ) -> Result<GetTagResponse>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Option<Snapshot>>>,
+        Fut: Future<Output = Result<GetTagResponse>>,
     {
         let key = (
             identifier.clone(),
@@ -163,21 +171,44 @@ impl TagCache {
         // Current waiters share missing results; later callers must retry.
         let (_, value) = entry
             .get_or_try_init(|| async {
-                let value = load().await?;
+                let value = match load().await {
+                    Ok(value) => CachedTag::Found(Box::new(value)),
+                    Err(Error::RestApi {
+                        source:
+                            RestError::NoSuchResource {
+                                resource_type,
+                                resource_name,
+                                message,
+                            },
+                    }) if resource_type.as_deref() == Some("TAG") => CachedTag::Missing {
+                        name: resource_name,
+                        message,
+                    },
+                    Err(error) => return Err(error),
+                };
                 Ok::<_, Error>((Instant::now(), value))
             })
             .await?;
-        if value.is_none() {
-            let mut entries = self.entries.lock().unwrap();
-            // An invalidated load must not remove its replacement.
-            if entries
-                .peek(&key)
-                .is_some_and(|current| Arc::ptr_eq(&current.value, &entry))
-            {
-                entries.pop(&key);
+        match value {
+            CachedTag::Found(value) => Ok((**value).clone()),
+            CachedTag::Missing { name, message } => {
+                let mut entries = self.entries.lock().unwrap();
+                // An invalidated load must not remove its replacement.
+                if entries
+                    .peek(&key)
+                    .is_some_and(|current| Arc::ptr_eq(&current.value, &entry))
+                {
+                    entries.pop(&key);
+                }
+                Err(Error::RestApi {
+                    source: RestError::NoSuchResource {
+                        resource_type: Some("TAG".into()),
+                        resource_name: name.clone(),
+                        message: message.clone(),
+                    },
+                })
             }
         }
-        Ok(value.clone())
     }
 }
 
@@ -544,21 +575,26 @@ impl Catalog for CachingCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::CommitKind;
+    use crate::spec::{CommitKind, Snapshot};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn snapshot(id: i64) -> Snapshot {
-        Snapshot::builder()
-            .version(3)
-            .id(id)
-            .schema_id(0)
-            .base_manifest_list("base".into())
-            .delta_manifest_list("delta".into())
-            .commit_user("test".into())
-            .commit_identifier(0)
-            .commit_kind(CommitKind::APPEND)
-            .time_millis(0)
-            .build()
+    fn response(id: i64) -> GetTagResponse {
+        GetTagResponse {
+            tag_name: "tag".into(),
+            snapshot: Snapshot::builder()
+                .version(3)
+                .id(id)
+                .schema_id(0)
+                .base_manifest_list("base".into())
+                .delta_manifest_list("delta".into())
+                .commit_user("test".into())
+                .commit_identifier(0)
+                .commit_kind(CommitKind::APPEND)
+                .time_millis(0)
+                .build(),
+            tag_create_time: None,
+            tag_time_retained: None,
+        }
     }
 
     fn cache() -> Arc<TagCache> {
@@ -579,7 +615,7 @@ mod tests {
             cache.get(&id, "uuid", "tag", || async {
                 loads.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
-                Ok(Some(snapshot(1)))
+                Ok(response(1))
             })
         });
         let result = futures::future::try_join_all(reads).await.unwrap();
@@ -601,7 +637,7 @@ mod tests {
                     .get(&id, "uuid", "tag", || async {
                         started.notify_one();
                         finish.notified().await;
-                        Ok(Some(snapshot(1)))
+                        Ok(response(1))
                     })
                     .await
                     .unwrap()
@@ -611,21 +647,21 @@ mod tests {
         cache.invalidate_all();
         assert_eq!(
             cache
-                .get(&id, "uuid", "tag", || async { Ok(Some(snapshot(2))) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap()
-                .unwrap()
+                .snapshot
                 .id(),
             2
         );
         finish.notify_one();
-        assert_eq!(task.await.unwrap().unwrap().id(), 1);
+        assert_eq!(task.await.unwrap().snapshot.id(), 1);
         assert_eq!(
             cache
                 .get(&id, "uuid", "tag", || async { panic!("cached") })
                 .await
                 .unwrap()
-                .unwrap()
+                .snapshot
                 .id(),
             2
         );
@@ -645,7 +681,13 @@ mod tests {
                     .get(&id, "uuid", "tag", || async {
                         started.notify_one();
                         finish.notified().await;
-                        Ok(None)
+                        Err(Error::RestApi {
+                            source: RestError::NoSuchResource {
+                                resource_type: Some("TAG".into()),
+                                resource_name: Some("tag".into()),
+                                message: "missing tag".into(),
+                            },
+                        })
                     })
                     .await
             })
@@ -653,17 +695,19 @@ mod tests {
         started.notified().await;
         cache.invalidate_all();
         cache
-            .get(&id, "uuid", "tag", || async { Ok(Some(snapshot(2))) })
+            .get(&id, "uuid", "tag", || async { Ok(response(2)) })
             .await
             .unwrap();
         finish.notify_one();
-        assert!(task.await.unwrap().unwrap().is_none());
+        assert!(matches!(task.await.unwrap(), Err(Error::RestApi {
+            source: RestError::NoSuchResource { resource_name: Some(name), message, .. }
+        }) if name == "tag" && message == "missing tag"));
         assert_eq!(
             cache
                 .get(&id, "uuid", "tag", || async { panic!("cached") })
                 .await
                 .unwrap()
-                .unwrap()
+                .snapshot
                 .id(),
             2
         );
@@ -680,7 +724,7 @@ mod tests {
                 cache
                     .get(&id, "uuid", "tag", || async {
                         started.notify_one();
-                        std::future::pending::<Result<Option<Snapshot>>>().await
+                        std::future::pending::<Result<GetTagResponse>>().await
                     })
                     .await
             })
@@ -690,10 +734,10 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(
             cache
-                .get(&id, "uuid", "tag", || async { Ok(Some(snapshot(2))) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap()
-                .unwrap()
+                .snapshot
                 .id(),
             2
         );
@@ -756,10 +800,10 @@ mod tests {
         {
             let id = Identifier::new(db, table);
             let value = cache
-                .get(&id, "uuid", tag, || async { Ok(Some(snapshot(i as i64))) })
+                .get(&id, "uuid", tag, || async { Ok(response(i as i64)) })
                 .await
                 .unwrap();
-            assert_eq!(value.as_ref().unwrap().id(), i as i64);
+            assert_eq!(value.snapshot.id(), i as i64);
             assert_eq!(
                 cache
                     .get(&id, "uuid", tag, || async { panic!("must reuse key") })
@@ -804,7 +848,10 @@ mod tests {
         for (written_age, access_age, expected) in [(1200, 60, 1), (1200, 660, 2), (1860, 0, 2)] {
             let cell = OnceCell::new();
             assert!(cell
-                .set((now - Duration::from_secs(written_age), Some(snapshot(1))))
+                .set((
+                    now - Duration::from_secs(written_age),
+                    CachedTag::Found(Box::new(response(1))),
+                ))
                 .is_ok());
             cache.entries.lock().unwrap().put(
                 key.clone(),
@@ -815,10 +862,10 @@ mod tests {
             );
             let before = Instant::now();
             let value = cache
-                .get(&id, "uuid", "tag", || async { Ok(Some(snapshot(2))) })
+                .get(&id, "uuid", "tag", || async { Ok(response(2)) })
                 .await
                 .unwrap();
-            assert_eq!(value.unwrap().id(), expected);
+            assert_eq!(value.snapshot.id(), expected);
             let mut entries = cache.entries.lock().unwrap();
             let entry = entries.get(&key).unwrap();
             assert!(entry.last_access >= before);

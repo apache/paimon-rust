@@ -2262,15 +2262,14 @@ async fn test_catalog_alter_table() {
 #[tokio::test]
 async fn test_catalog_create_tag_with_retention() {
     let ctx = setup_catalog(vec!["default"]).await;
-    let dir = tempfile::tempdir().unwrap();
-    register_tag_test_table(&ctx, dir.path());
+    ctx.server.add_table("default", "managed_table");
     let identifier = Identifier::new("default", "managed_table");
     let catalog: &dyn Catalog = &ctx.catalog;
-    for (name, snapshot_id, retention, expected) in [
-        ("explicit", Some(1), Some("1d"), Some("PT24H")),
-        ("latest", None, Some(" 12 HOURS "), Some("PT12H")),
-        ("micro", Some(1), Some("500micro"), Some("PT0.0005S")),
-        ("plain", None, None, None),
+    for (name, snapshot_id, retention) in [
+        ("explicit", Some(1), Some("1d")),
+        ("latest", None, Some(" 12 HOURS ")),
+        ("micro", Some(1), Some("500micro")),
+        ("plain", None, None),
     ] {
         catalog
             .create_tag_with_retention(&identifier, name, snapshot_id, retention, false)
@@ -2278,8 +2277,7 @@ async fn test_catalog_create_tag_with_retention() {
             .unwrap();
         let tag = catalog.get_tag(&identifier, name).await.unwrap();
         assert_eq!(tag.snapshot.id(), 1);
-        assert_eq!(tag.tag_time_retained.as_deref(), expected);
-        assert_eq!(tag.tag_create_time.is_some(), expected.is_some());
+        assert_eq!(tag.tag_time_retained.as_deref(), retention);
     }
 
     assert!(matches!(
@@ -2303,7 +2301,7 @@ async fn test_catalog_create_tag_with_retention() {
             .unwrap()
             .tag_time_retained
             .as_deref(),
-        Some("PT24H")
+        Some("1d")
     );
     assert!(matches!(
         catalog
@@ -2323,23 +2321,12 @@ async fn test_catalog_create_tag_with_retention() {
             .await,
         Err(paimon::Error::TableNotExist { .. })
     ));
-    assert!(ctx.server.get_tag_calls().is_empty());
-}
-
-fn register_tag_test_table(ctx: &TestContext, path: &std::path::Path) {
-    ctx.server.add_table_with_schema(
-        "default",
-        "managed_table",
-        test_schema(),
-        path.to_str().unwrap(),
-    );
 }
 
 #[tokio::test]
 async fn test_catalog_tag_lifecycle() {
     let ctx = setup_catalog(vec!["default"]).await;
-    let dir = tempfile::tempdir().unwrap();
-    register_tag_test_table(&ctx, dir.path());
+    ctx.server.add_table("default", "managed_table");
     let identifier = Identifier::new("default", "managed_table");
 
     ctx.catalog
@@ -2385,7 +2372,6 @@ async fn test_catalog_tag_lifecycle() {
         .delete_tag(&identifier, "release-1", true)
         .await
         .unwrap();
-    assert!(ctx.server.get_tag_calls().is_empty());
 }
 
 // ==================== Multiple Databases Tests ====================
