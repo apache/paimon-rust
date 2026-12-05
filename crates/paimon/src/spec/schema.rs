@@ -807,6 +807,7 @@ impl TableSchema {
         }
         Schema::validate_final_schema(
             &new_schema.fields,
+            &self.fields,
             &new_schema.partition_keys,
             &new_schema.primary_keys,
             &new_schema.options,
@@ -876,26 +877,67 @@ fn validate_no_reserved_field_names(fields: &[DataField]) -> crate::Result<()> {
     Ok(())
 }
 
-fn validate_non_blank_field_names(fields: &[DataField]) -> crate::Result<()> {
+fn validate_non_blank_field_names(
+    fields: &[DataField],
+    previous_fields: &[DataField],
+) -> crate::Result<()> {
+    if fields == previous_fields {
+        return Ok(());
+    }
+    // Match each existing field ID once within its row.
+    let mut previous_by_id: HashMap<_, _> = previous_fields
+        .iter()
+        .map(|field| (field.id(), field))
+        .collect();
     for field in fields {
-        if is_java_whitespace_only(field.name()) {
+        let previous = previous_by_id.remove(&field.id());
+        if is_java_whitespace_only(field.name())
+            && previous.is_none_or(|old| old.name() != field.name())
+        {
             return Err(crate::Error::ConfigInvalid {
                 message: "Field names must contain at least one non-whitespace character.".into(),
             });
         }
-        validate_nested_field_names(field.data_type())?;
+        validate_nested_field_names(field.data_type(), previous.map(DataField::data_type))?;
     }
     Ok(())
 }
 
-fn validate_nested_field_names(data_type: &DataType) -> crate::Result<()> {
+fn validate_nested_field_names(
+    data_type: &DataType,
+    previous_type: Option<&DataType>,
+) -> crate::Result<()> {
     match data_type {
-        DataType::Row(row) => validate_non_blank_field_names(row.fields()),
-        DataType::Array(array) => validate_nested_field_names(array.element_type()),
-        DataType::Multiset(multiset) => validate_nested_field_names(multiset.element_type()),
+        DataType::Row(row) => {
+            let previous_fields = match previous_type {
+                Some(DataType::Row(previous)) => previous.fields(),
+                _ => &[],
+            };
+            validate_non_blank_field_names(row.fields(), previous_fields)
+        }
+        DataType::Array(array) => {
+            let previous_element = match previous_type {
+                Some(DataType::Array(previous)) => Some(previous.element_type()),
+                _ => None,
+            };
+            validate_nested_field_names(array.element_type(), previous_element)
+        }
+        DataType::Multiset(multiset) => {
+            let previous_element = match previous_type {
+                Some(DataType::Multiset(previous)) => Some(previous.element_type()),
+                _ => None,
+            };
+            validate_nested_field_names(multiset.element_type(), previous_element)
+        }
         DataType::Map(map) => {
-            validate_nested_field_names(map.key_type())?;
-            validate_nested_field_names(map.value_type())
+            let (previous_key, previous_value) = match previous_type {
+                Some(DataType::Map(previous)) => {
+                    (Some(previous.key_type()), Some(previous.value_type()))
+                }
+                _ => (None, None),
+            };
+            validate_nested_field_names(map.key_type(), previous_key)?;
+            validate_nested_field_names(map.value_type(), previous_value)
         }
         _ => Ok(()),
     }
@@ -1488,7 +1530,7 @@ impl Schema {
         let partition_keys = Self::normalize_partition_keys(&partition_keys, &mut options)?;
         Self::normalize_blob_comment_directives(&mut fields, &mut options)?;
         let fields = Self::normalize_fields(&fields, &partition_keys, &primary_keys, &options)?;
-        Self::validate_final_schema(&fields, &partition_keys, &primary_keys, &options)?;
+        Self::validate_final_schema(&fields, &[], &partition_keys, &primary_keys, &options)?;
 
         Ok(Self {
             fields,
@@ -1501,7 +1543,7 @@ impl Schema {
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
         // Deserialized schemas may not have gone through Schema::new.
-        validate_non_blank_field_names(self.fields())?;
+        validate_non_blank_field_names(self.fields(), &[])?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1519,6 +1561,7 @@ impl Schema {
 
     fn validate_final_schema(
         fields: &[DataField],
+        previous_fields: &[DataField],
         partition_keys: &[String],
         primary_keys: &[String],
         options: &HashMap<String, String>,
@@ -1532,7 +1575,7 @@ impl Schema {
                 ),
             });
         }
-        validate_non_blank_field_names(fields)?;
+        validate_non_blank_field_names(fields, previous_fields)?;
         validate_no_reserved_field_names(fields)?;
         super::generated_column::validate_schema(fields, options)?;
         Self::validate_key_field_types(fields, partition_keys, primary_keys, options)?;
@@ -6434,11 +6477,68 @@ mod tests {
     }
 
     #[test]
+    fn test_alter_schema_allows_unchanged_legacy_blank_nested_names() {
+        use crate::spec::SchemaChange;
+
+        let int = DataType::Int(IntType::new());
+        let row = DataType::Row(RowType::new(vec![DataField::new(
+            1,
+            "".into(),
+            int.clone(),
+        )]));
+        for nested in [
+            row.clone(),
+            DataType::Array(ArrayType::new(row.clone())),
+            DataType::Multiset(MultisetType::new(row.clone())),
+            DataType::Map(MapType::new(row.clone(), int.clone())),
+            DataType::Map(MapType::new(int, row)),
+        ] {
+            let stored = raw_table_schema(
+                vec![DataField::new(0, "payload".into(), nested.clone())],
+                vec![],
+                vec![],
+            );
+            let updated = stored
+                .apply_changes(vec![SchemaChange::set_option(
+                    "snapshot.num-retained.max".into(),
+                    "123".into(),
+                )])
+                .unwrap();
+            assert_eq!(updated.options()["snapshot.num-retained.max"], "123");
+            assert_eq!(updated.fields(), stored.fields());
+
+            let renamed = updated
+                .apply_changes(vec![SchemaChange::rename_column(
+                    "payload".into(),
+                    "contents".into(),
+                )])
+                .unwrap();
+            assert_eq!(
+                renamed.fields()[0],
+                updated.fields()[0].clone().with_name("contents".into())
+            );
+
+            assert_config_invalid(
+                renamed.apply_changes(vec![SchemaChange::add_column("extra".into(), nested)]),
+                "Field names must contain at least one non-whitespace character",
+            );
+        }
+    }
+
+    #[test]
     fn test_legacy_blank_field_name_can_be_renamed() {
         let mut json = schema_json_with_version(Some(3));
         json["fields"][0]["name"] = "".into();
         let stored: TableSchema = serde_json::from_value(json).unwrap();
         stored.validate_resolved_structure().unwrap();
+
+        assert_config_invalid(
+            stored.apply_changes(vec![crate::spec::SchemaChange::rename_column(
+                "".into(),
+                " ".into(),
+            )]),
+            "Field names must contain at least one non-whitespace character",
+        );
 
         let updated = stored
             .apply_changes(vec![crate::spec::SchemaChange::rename_column(
