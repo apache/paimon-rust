@@ -1821,6 +1821,38 @@ async fn test_drop_table_resolves_each_catalog() {
 // ======================= ALTER TABLE =======================
 
 #[tokio::test]
+async fn test_create_and_alter_reject_blank_column_names() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    ctx.sql("CREATE DATABASE paimon.blank_names").await.unwrap();
+
+    let expected = "Field names must contain at least one non-whitespace character";
+    for (table, column) in [("empty_name", ""), ("space_name", " ")] {
+        let sql = format!(
+            "CREATE TABLE paimon.blank_names.{table} (id INT, \"{column}\" INT, PRIMARY KEY (id)) \
+             WITH ('bucket'='1', 'merge-engine'='partial-update')"
+        );
+        assert_sql_error_contains(&ctx, &sql, expected).await;
+        assert!(catalog.list_tables("blank_names").await.unwrap().is_empty());
+    }
+
+    ctx.sql("CREATE TABLE paimon.blank_names.t (id INT, amount INT)")
+        .await
+        .unwrap();
+    let identifier = Identifier::new("blank_names", "t");
+    let original = catalog.get_table(&identifier).await.unwrap();
+
+    for sql in [
+        "ALTER TABLE paimon.blank_names.t ADD COLUMN \"\" INT",
+        "ALTER TABLE paimon.blank_names.t RENAME COLUMN amount TO \" \"",
+    ] {
+        assert_sql_error_contains(&ctx, sql, expected).await;
+        let reopened = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(reopened.schema(), original.schema());
+    }
+}
+
+#[tokio::test]
 async fn test_alter_table_add_column() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
