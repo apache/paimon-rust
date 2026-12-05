@@ -1199,7 +1199,7 @@ async fn test_alter_and_partition_overwrite_reject_shadowed_temporary_targets() 
 }
 
 #[tokio::test]
-async fn test_partition_overwrite_rejects_result_clauses_before_writing() {
+async fn test_partition_overwrite_rejects_unsupported_clauses_before_writing() {
     let (_tmp, catalog) = create_test_env();
     let ctx = create_sql_context(catalog).await;
     ctx.sql("CREATE TABLE t (id INT, pt INT) PARTITIONED BY (pt)")
@@ -1220,6 +1220,26 @@ async fn test_partition_overwrite_rejects_result_clauses_before_writing() {
         (
             "INSERT OVERWRITE t PARTITION (pt = 1) OUTPUT inserted.id SELECT 7",
             "OUTPUT is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) VALUES (7) ON CONFLICT DO NOTHING",
+            "ON CONFLICT is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT IGNORE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "IGNORE is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) VALUES (7) ON DUPLICATE KEY UPDATE id = 8",
+            "ON DUPLICATE KEY UPDATE is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OR IGNORE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "OR conflict clause is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "REPLACE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "REPLACE is not supported in INSERT OVERWRITE PARTITION",
         ),
     ] {
         assert_sql_error_contains(&ctx, sql, error).await;

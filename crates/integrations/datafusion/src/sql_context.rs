@@ -78,9 +78,9 @@ use datafusion::sql::sqlparser::ast::{
     ColumnOption, CommentDef, CommentObject, CreateFunction, CreateFunctionBody, CreateTable,
     CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
     Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
-    Merge, ObjectName, ObjectType, Query, RenameTableNameKind, Reset, ResetStatement, SelectItem,
-    Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor, TableObject, Truncate,
-    Update, Use, Value as SqlValue, Visit, Visitor, WildcardAdditionalOptions,
+    Merge, ObjectName, ObjectType, OnInsert, Query, RenameTableNameKind, Reset, ResetStatement,
+    SelectItem, Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor, TableObject,
+    Truncate, Update, Use, Value as SqlValue, Visit, Visitor, WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -2150,6 +2150,20 @@ impl SQLContext {
             return Err(DataFusionError::NotImplemented(
                 "OUTPUT is not supported in INSERT OVERWRITE PARTITION".into(),
             ));
+        }
+        let conflict_clause = match &insert.on {
+            Some(OnInsert::OnConflict(_)) => Some("ON CONFLICT"),
+            Some(OnInsert::DuplicateKeyUpdate(_)) => Some("ON DUPLICATE KEY UPDATE"),
+            Some(_) => Some("The conflict clause"),
+            None if insert.ignore => Some("IGNORE"),
+            None if insert.or.is_some() => Some("An OR conflict clause"),
+            None if insert.replace_into => Some("REPLACE"),
+            None => None,
+        };
+        if let Some(clause) = conflict_clause {
+            return Err(DataFusionError::NotImplemented(format!(
+                "{clause} is not supported in INSERT OVERWRITE PARTITION"
+            )));
         }
         self.ensure_no_time_travel_for_write("INSERT OVERWRITE")?;
         let table_name = match &insert.table {
