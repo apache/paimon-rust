@@ -394,7 +394,7 @@ async fn primary_key_update_rejects_unsupported_targets_and_syntax() {
         ),
         (
             "UPDATE OR IGNORE paimon.test_db.t SET v = 1",
-            "optional WHERE",
+            "OR IGNORE is not supported in UPDATE",
         ),
         (
             "UPDATE paimon.test_db.t WITH (NOLOCK) SET v = 1",
