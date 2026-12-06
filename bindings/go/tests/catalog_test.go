@@ -20,7 +20,10 @@
 package paimon_test
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -34,13 +37,6 @@ func TestCatalogCreateDatabaseAndTable(t *testing.T) {
 	}
 	defer catalog.Close()
 
-	requireCode := func(err error, code paimon.ErrorCode) {
-		t.Helper()
-		var paimonErr *paimon.Error
-		if !errors.As(err, &paimonErr) || paimonErr.Code() != code {
-			t.Fatalf("got error %v, want Paimon error code %d", err, code)
-		}
-	}
 	schema := []byte(`{
 		"fields": [
 			{"id": 0, "name": "id", "type": "INT"},
@@ -51,12 +47,12 @@ func TestCatalogCreateDatabaseAndTable(t *testing.T) {
 		"options": {"bucket": "1", "merge-engine": "partial-update"}
 	}`)
 	id := paimon.NewIdentifier("demo", "users")
-	requireCode(catalog.CreateTable(id, schema, false), paimon.CodeNotFound)
-	requireCode(catalog.CreateDatabase("demo", map[string]string{"location": "/unused"}, false), paimon.CodeInvalidInput)
+	requireCatalogError(t, catalog.CreateTable(id, schema, false), paimon.CodeNotFound)
+	requireCatalogError(t, catalog.CreateDatabase("demo", map[string]string{"location": "/unused"}, false), paimon.CodeInvalidInput)
 	if err := catalog.CreateDatabase("demo", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	requireCode(catalog.CreateDatabase("demo", nil, false), paimon.CodeAlreadyExist)
+	requireCatalogError(t, catalog.CreateDatabase("demo", nil, false), paimon.CodeAlreadyExist)
 	if err := catalog.CreateDatabase("demo", nil, true); err != nil {
 		t.Fatal(err)
 	}
@@ -65,20 +61,20 @@ func TestCatalogCreateDatabaseAndTable(t *testing.T) {
 		t.Fatalf("ListDatabases = %v, %v; want demo", databases, err)
 	}
 
-	requireCode(catalog.CreateTable(id, []byte("{"), false), paimon.CodeInvalidInput)
+	requireCatalogError(t, catalog.CreateTable(id, []byte("{"), false), paimon.CodeInvalidInput)
 	invalidSchema := []byte(`{
 		"fields": [{"id": 0, "name": "id", "type": "INT"}],
 		"partitionKeys": [],
 		"primaryKeys": ["missing"],
 		"options": {"bucket": "1"}
 	}`)
-	requireCode(catalog.CreateTable(id, invalidSchema, false), paimon.CodeInvalidInput)
-	requireCode(getTableError(catalog, id), paimon.CodeNotFound)
+	requireCatalogError(t, catalog.CreateTable(id, invalidSchema, false), paimon.CodeInvalidInput)
+	requireCatalogError(t, getTableError(catalog, id), paimon.CodeNotFound)
 
 	if err := catalog.CreateTable(id, schema, false); err != nil {
 		t.Fatal(err)
 	}
-	requireCode(catalog.CreateTable(id, schema, false), paimon.CodeAlreadyExist)
+	requireCatalogError(t, catalog.CreateTable(id, schema, false), paimon.CodeAlreadyExist)
 	if err := catalog.CreateTable(id, schema, true); err != nil {
 		t.Fatal(err)
 	}
@@ -139,4 +135,73 @@ func getTableError(catalog *paimon.Catalog, id paimon.Identifier) error {
 		table.Close()
 	}
 	return err
+}
+
+func requireCatalogError(t *testing.T, err error, code paimon.ErrorCode) {
+	t.Helper()
+	var paimonErr *paimon.Error
+	if !errors.As(err, &paimonErr) || paimonErr.Code() != code {
+		t.Fatalf("got error %v, want Paimon error code %d", err, code)
+	}
+}
+
+func TestCatalogAlterTable(t *testing.T) {
+	warehouse := t.TempDir()
+	catalog, err := paimon.NewCatalog(map[string]string{"warehouse": warehouse})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.Close()
+	if err := catalog.CreateDatabase("demo", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	id := paimon.NewIdentifier("demo", "orders")
+	changes := []byte(`[
+        {"action":"renameColumn","fieldNames":["amount"],"newName":"total"},
+        {"action":"updateColumnType","fieldNames":["total"],"newDataType":"BIGINT","keepNullability":true}
+    ]`)
+	requireCatalogError(t, catalog.AlterTable(id, changes, false), paimon.CodeNotFound)
+	if err := catalog.AlterTable(id, changes, true); err != nil {
+		t.Fatal(err)
+	}
+
+	schema := []byte(`{"fields":[{"id":0,"name":"amount","type":"INT NOT NULL"}],"partitionKeys":[],"primaryKeys":[],"options":{}}`)
+	if err := catalog.CreateTable(id, schema, false); err != nil {
+		t.Fatal(err)
+	}
+	requireCatalogError(t, catalog.AlterTable(id, []byte("{"), false), paimon.CodeInvalidInput)
+	requireCatalogError(t, catalog.AlterTable(id, []byte(`[{"action":"unknown"}]`), false), paimon.CodeInvalidInput)
+
+	// A failure late in the batch must leave "amount" available for the next call.
+	failingChanges := []byte(`[
+        {"action":"renameColumn","fieldNames":["amount"],"newName":"total"},
+        {"action":"dropColumn","fieldNames":["missing"]}
+    ]`)
+	requireCatalogError(t, catalog.AlterTable(id, failingChanges, true), paimon.CodeNotFound)
+	if err := catalog.AlterTable(id, changes, false); err != nil {
+		t.Fatal(err)
+	}
+
+	schemaFile := filepath.Join(warehouse, "demo.db", "orders", "schema", "schema-1")
+	data, err := os.ReadFile(schemaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type field struct {
+		ID   int
+		Name string
+		Type string
+	}
+	var updated struct{ Fields []field }
+	if err := json.Unmarshal(data, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if want := []field{{ID: 0, Name: "total", Type: "BIGINT NOT NULL"}}; !slices.Equal(updated.Fields, want) {
+		t.Fatalf("updated fields = %+v, want %+v", updated.Fields, want)
+	}
+
+	catalog.Close()
+	if err := catalog.AlterTable(id, changes, false); !errors.Is(err, paimon.ErrClosed) {
+		t.Fatalf("AlterTable on closed catalog = %v, want ErrClosed", err)
+	}
 }
