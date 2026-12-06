@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::io::{FileIO, FileIOBuilder};
+use crate::spec::DataEvolutionIndexSourceMeta;
 use crate::spec::{BinaryRow, FileKind, GlobalIndexMeta, IndexFileMeta, VectorIndexOptions};
+use crate::table::centroid_index::BatchRange;
 use crate::vector_search::GlobalIndexIOMeta;
 use paimon_vindex_core::io::PosWriter;
 use paimon_vindex_core::ivfflat::IVFFlatIndex;
@@ -99,8 +101,17 @@ fn entry(role: Role, size: usize, rows: usize, payload: Option<&[u8]>) -> IndexM
                 row_range_end: (8 * ROWS - 1) as i64,
                 index_field_id: 0,
                 extra_field_ids: None,
-                index_meta: Some(Descriptor { role, payload }.encode().unwrap()),
-                source_meta: None,
+                index_meta: Some(
+                    Descriptor {
+                        role,
+                        batch: matches!(role, Role::Shard(_))
+                            .then(|| BatchRange::new(0, (8 * ROWS) as i64).unwrap()),
+                        payload,
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+                source_meta: Some(DataEvolutionIndexSourceMeta::new(1).unwrap().serialize()),
             }),
         },
     }

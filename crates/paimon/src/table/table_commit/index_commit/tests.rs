@@ -109,19 +109,27 @@ fn retirements_check_current_metadata_and_membership_for_both_layouts() {
 
 #[test]
 fn centroid_shards_must_be_retired_with_their_generation() {
-    use crate::table::centroid_index::{Descriptor, Role};
+    use crate::spec::DataEvolutionIndexSourceMeta;
+    use crate::table::centroid_index::{BatchRange, Descriptor, Role};
 
     let domain = IndexDomain::GlobalRowIds;
     let centroid_entry = |name, row_count, role, payload| {
         let mut entry = entry(domain, name, 0, 1);
         entry.index_file.index_type = "diskann".into();
         entry.index_file.row_count = row_count;
-        entry
-            .index_file
-            .global_index_meta
-            .as_mut()
-            .unwrap()
-            .index_meta = Some(Descriptor { role, payload }.encode().unwrap());
+        let meta = entry.index_file.global_index_meta.as_mut().unwrap();
+        meta.index_meta = Some(
+            Descriptor {
+                role,
+                batch: matches!(role, Role::Shard(_)).then(|| {
+                    BatchRange::new(0, meta.row_range_end - meta.row_range_start + 1).unwrap()
+                }),
+                payload,
+            }
+            .encode()
+            .unwrap(),
+        );
+        meta.source_meta = Some(DataEvolutionIndexSourceMeta::new(1).unwrap().serialize());
         entry
     };
     let router = centroid_entry("router.index", 0, Role::Router(2), Some(b"l2"));

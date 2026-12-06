@@ -1114,6 +1114,12 @@ impl TableCommit {
         let table_path = self.table.location().trim_end_matches('/');
         let index_file_in_data_file_dir =
             CoreOptions::new(self.table.schema().options()).index_file_in_data_file_dir();
+        let retained_centroid_files: HashSet<_> = commit_messages
+            .iter()
+            .flat_map(|message| &message.deleted_index_files)
+            .filter(|file| super::centroid_index::Descriptor::is_wrapped(file))
+            .map(|file| (&file.index_type, &file.file_name, &file.external_path))
+            .collect();
 
         let mut failed = Vec::new();
         for message in commit_messages {
@@ -1147,6 +1153,14 @@ impl TableCommit {
                 .iter()
                 .chain(&message.compact_new_index_files)
             {
+                // A centroid extension republishes old files with a wider range.
+                if retained_centroid_files.contains(&(
+                    &file.index_type,
+                    &file.file_name,
+                    &file.external_path,
+                )) {
+                    continue;
+                }
                 let path = committed_index_file_path(
                     table_path,
                     &bucket_path,
@@ -2259,7 +2273,7 @@ impl TableCommit {
                     });
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
-                    || check_from_snapshot.is_some()
+                    || (check_from_snapshot.is_some() && !entries.is_empty())
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let base_data_files = if detect_conflicts {
@@ -2285,7 +2299,10 @@ impl TableCommit {
                     .resolve_indexes(
                         latest_snapshot,
                         entries,
-                        IndexChanges::Direct(new_index_entries),
+                        IndexChanges::Direct {
+                            entries: new_index_entries,
+                            check_from_snapshot: *check_from_snapshot,
+                        },
                     )
                     .await?;
 
@@ -2338,6 +2355,7 @@ impl TableCommit {
                         IndexChanges::Overwrite {
                             entries: &new_index_entries,
                             partition_filter: partition_filter.as_ref(),
+                            check_from_snapshot,
                         },
                     )
                     .await?;

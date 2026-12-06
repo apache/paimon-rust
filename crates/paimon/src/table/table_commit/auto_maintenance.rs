@@ -189,65 +189,11 @@ impl TableCommit {
     pub(super) async fn post_commit_table(&self, snapshot: Option<&Snapshot>) -> Result<Table> {
         // A historical writer can publish old-schema files against a newer
         // schema. Post-commit maintenance must use the current field layout.
-        let current_schema = if let Some(env) = &self.table.rest_env {
-            let response = env.current_table_identity_checked().await?;
-            let schema_id = response
-                .schema_id
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: "REST table response is missing schemaId".into(),
-                    source: None,
-                })?;
-            let schema = response.schema.ok_or_else(|| crate::Error::DataInvalid {
-                message: "REST table response is missing schema".into(),
-                source: None,
-            })?;
-            let schema = crate::spec::TableSchema::new(schema_id, &schema);
-            self.table
-                .schema_manager()
-                .cache_resolved_schema(schema.clone());
-            (schema_id != self.table.schema().id()).then_some(schema)
-        } else {
-            let schema_id = self.latest_schema_id().await?;
-            if schema_id == self.table.schema().id() {
-                None
-            } else {
-                Some(
-                    self.table
-                        .schema_manager()
-                        .schema(schema_id)
-                        .await?
-                        .as_ref()
-                        .clone(),
-                )
-            }
-        };
-        let table = if let Some(schema) = current_schema {
-            let overrides = self
-                .table
-                .applied_dynamic_option_keys
-                .iter()
-                .filter_map(|key| {
-                    self.table
-                        .schema()
-                        .options()
-                        .get(key)
-                        .map(|value| (key.clone(), value.clone()))
-                })
-                .collect();
-            self.table.copy_with_resolved_schema(
-                schema.copy_with_options(overrides),
-                self.table.branch(),
-            )?
-        } else {
-            self.table.clone()
-        };
-        let table = table.copy_with_pinned_snapshot(snapshot);
-        if self.table.rest_env.is_some() {
-            table
-                .schema_manager()
-                .inherit_cached_schemas(self.table.schema_manager())?;
-        }
-        Ok(table)
+        Ok(self
+            .table
+            .copy_with_current_schema()
+            .await?
+            .copy_with_pinned_snapshot(snapshot))
     }
 
     async fn compact_after_write(&self, written: &Snapshot, buckets: CompactBuckets) -> Result<()> {

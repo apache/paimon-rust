@@ -23,7 +23,7 @@ use crate::spec::{
     DataEvolutionIndexSourceMeta, FileKind, GlobalIndexMeta, IndexFileMeta, IndexManifestEntry,
     ROW_ID_FIELD_NAME,
 };
-use crate::table::centroid_index::{self, Descriptor, Role};
+use crate::table::centroid_index::{self, BatchRange, Descriptor, Role, Router};
 use crate::table::global_index_build_common::{vector::VectorIndexShard, GlobalIndexBuildView};
 use crate::table::index_build::{
     vector::{serialize_writer, VectorSpill},
@@ -39,10 +39,20 @@ use futures::TryStreamExt;
 use paimon_vindex_core::index::{CentroidRouter, VectorIndexConfig, VectorIndexWriter};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub(in crate::table) struct CentroidBuildOptions {
     nlist: String,
     max_points_per_centroid: Option<String>,
     pub(super) bitmap: Option<BitmapBuild>,
+}
+
+pub(super) struct CentroidBuild {
+    pub(super) options: VindexVectorIndexOptions,
+    pub(super) layout: CentroidBuildOptions,
+    pub(super) meta: GlobalIndexMeta,
+    pub(super) router: Option<Router>,
+    /// The original source snapshot also covers all-null spans in an extension.
+    pub(super) previous_router_source: Option<Vec<u8>>,
 }
 
 impl CentroidBuildOptions {
@@ -137,7 +147,7 @@ impl CentroidBuildOptions {
 }
 
 impl VindexIndexBuildBuilder<'_> {
-    pub(super) fn centroid_replacements(
+    pub(super) fn selected_index_entries(
         &self,
         view: &GlobalIndexBuildView,
         field_id: i32,
@@ -188,13 +198,11 @@ impl VindexIndexBuildBuilder<'_> {
         &self,
         shard: &VectorIndexShard,
         column: &str,
-        field_id: i32,
-        options: &VindexVectorIndexOptions,
-        centroid: CentroidBuildOptions,
+        build: CentroidBuild,
     ) -> Result<CommitMessage> {
         let mut read_builder = self.table.new_read_builder();
         let mut projection = vec![column, ROW_ID_FIELD_NAME];
-        if let Some(bitmap) = &centroid.bitmap {
+        if let Some(bitmap) = &build.layout.bitmap {
             projection.extend(bitmap.fields().map(|field| field.name()));
         }
         read_builder.with_projection(&projection)?;
@@ -202,16 +210,17 @@ impl VindexIndexBuildBuilder<'_> {
         let mut batches = read.to_arrow(&[data_split_for_shard(shard)?])?;
         let mut spill = VectorSpill::new(
             RowRange::new(shard.row_range_start, shard.row_range_end),
-            options.dimension(),
+            build.options.dimension(),
         )?;
-        let mut bitmap_spill = centroid
+        let mut bitmap_spill = build
+            .layout
             .bitmap
             .as_ref()
             .map(|_| BitmapSpill::new())
             .transpose()?;
         while let Some(batch) = batches.try_next().await? {
             spill.push_batch(&batch, column, false).await?;
-            if let (Some(bitmap), Some(bitmap_spill)) = (&centroid.bitmap, &mut bitmap_spill) {
+            if let (Some(bitmap), Some(bitmap_spill)) = (&build.layout.bitmap, &mut bitmap_spill) {
                 bitmap_spill.record(bitmap, &batch, column).await?;
             }
         }
@@ -220,13 +229,15 @@ impl VindexIndexBuildBuilder<'_> {
             None => None,
         };
 
+        let batch = BatchRange::new(
+            shard.row_range_start - build.meta.row_range_start,
+            shard.row_range_end - shard.row_range_start + 1,
+        )?;
         let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
         let outcome = self
             .write_centroid_generation(
-                shard,
-                field_id,
-                options,
-                centroid,
+                build,
+                batch,
                 spill,
                 bitmap_spill,
                 &mut message.new_index_files,
@@ -243,33 +254,46 @@ impl VindexIndexBuildBuilder<'_> {
         Ok(message)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn write_centroid_generation(
         &self,
-        shard: &VectorIndexShard,
-        field_id: i32,
-        options: &VindexVectorIndexOptions,
-        centroid: CentroidBuildOptions,
+        build: CentroidBuild,
+        batch: BatchRange,
         spill: VectorSpill,
         bitmap_spill: Option<BitmapSpillReader>,
         files: &mut Vec<IndexFileMeta>,
     ) -> Result<()> {
-        let extra_fields = centroid
-            .bitmap
-            .as_ref()
-            .map(|bitmap| bitmap.fields().map(|field| field.id()).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let CentroidBuild {
+            options,
+            layout,
+            mut meta,
+            router,
+            previous_router_source,
+        } = build;
         let metric = options.native_options["metric"].as_bytes();
+        let extending = previous_router_source.is_some();
+        let reuse_router = extending && router.is_some();
         let (nlist, model_file) = if let Some(mut spill) = spill.finish().await? {
             let vector_count = spill.vector_count();
-            let range_size = shard.row_range_end - shard.row_range_start + 1;
-            let config = centroid.router_config(options, vector_count)?;
+            let config = if router.is_none() {
+                Some(layout.router_config(&options, vector_count)?)
+            } else {
+                None
+            };
+            let routing_metric = router
+                .as_ref()
+                .map(|router| router.metric)
+                .unwrap_or_else(|| config.as_ref().unwrap().resolved().metric);
             let stores_local_nlist =
-                centroid_index::stores_local_nlist(&self.index_type, config.resolved().metric);
+                centroid_index::stores_local_nlist(&self.index_type, routing_metric);
             let ratio = options.train_sample_ratio;
             let (router, mut routed) = tokio::task::spawn_blocking(move || {
-                let router = CentroidRouter::from_training(spill.train_router(config, ratio)?)
-                    .map_err(centroid_index::router_error)?;
+                let router = match router {
+                    Some(router) => router.model,
+                    None => {
+                        CentroidRouter::from_training(spill.train_router(config.unwrap(), ratio)?)
+                            .map_err(centroid_index::router_error)?
+                    }
+                };
                 let routed = spill.route(router.nlist(), |vector| {
                     router
                         .assign_centroid(vector)
@@ -280,7 +304,7 @@ impl VindexIndexBuildBuilder<'_> {
             .await
             .map_err(task_error)??;
             let mut bitmap_rows =
-                bitmap_spill.zip(centroid.bitmap.as_ref().map(BitmapBuild::sorters));
+                bitmap_spill.zip(layout.bitmap.as_ref().map(BitmapBuild::sorters));
             for id in 0..router.nlist() {
                 let (next_routed, next_bitmap_rows, rows) =
                     tokio::task::spawn_blocking(move || {
@@ -288,7 +312,7 @@ impl VindexIndexBuildBuilder<'_> {
                         if let (Some(rows), Some((spill, sorters))) =
                             (rows.as_mut(), bitmap_rows.as_mut())
                         {
-                            let base = (id as i64).checked_mul(range_size).ok_or_else(|| {
+                            let base = (id as i64).checked_mul(batch.size).ok_or_else(|| {
                                 centroid_index::invalid("Centroid Bitmap position overflow")
                             })?;
                             spill.add_rows(sorters, rows.local_row_ids()?, base)?;
@@ -333,11 +357,10 @@ impl VindexIndexBuildBuilder<'_> {
                 };
                 files.push(
                     self.write_centroid_file(
-                        shard,
-                        field_id,
-                        &extra_fields,
+                        &meta,
                         Descriptor {
                             role: Role::Shard(id),
+                            batch: Some(batch),
                             payload: local_nlist.as_ref().map(|bytes| bytes.as_slice()),
                         },
                         count as i64,
@@ -347,22 +370,17 @@ impl VindexIndexBuildBuilder<'_> {
                     .await?,
                 );
             }
-            if let (Some(bitmap), Some((_, sorters))) = (&centroid.bitmap, bitmap_rows) {
+            if let (Some(bitmap), Some((_, sorters))) = (&layout.bitmap, bitmap_rows) {
                 for (field, sorter) in bitmap.fields().zip(sorters) {
                     let sorted = tokio::task::spawn_blocking(move || sorter.finish())
                         .await
                         .map_err(task_error)??;
                     let file = self
-                        .centroid_file_writer(
-                            shard,
-                            field_id,
-                            &extra_fields,
-                            new_global_index_file_name("bitmap"),
-                        )
+                        .centroid_file_writer(meta.clone(), new_global_index_file_name("bitmap"))
                         .await?
                         .write(self.table, |output| async move {
                             bitmap
-                                .write(output, sorted, vector_count as i64, field.id())
+                                .write(output, sorted, vector_count as i64, field.id(), batch)
                                 .await
                                 .map(Some)
                         })
@@ -371,17 +389,25 @@ impl VindexIndexBuildBuilder<'_> {
                     files.push(file);
                 }
             }
+            if reuse_router {
+                return Ok(());
+            }
             (router.nlist(), Bytes::from(router.serialize()))
         } else {
+            if extending {
+                return Ok(());
+            }
             (0, Bytes::new())
         };
+        if extending {
+            meta.source_meta = previous_router_source;
+        }
         files.push(
             self.write_centroid_file(
-                shard,
-                field_id,
-                &extra_fields,
+                &meta,
                 Descriptor {
                     role: Role::Router(nlist),
+                    batch: None,
                     payload: Some(metric),
                 },
                 0,
@@ -393,12 +419,9 @@ impl VindexIndexBuildBuilder<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn write_centroid_file(
         &self,
-        shard: &VectorIndexShard,
-        field_id: i32,
-        extra_fields: &[i32],
+        meta: &GlobalIndexMeta,
         descriptor: Descriptor<'_>,
         row_count: i64,
         writer: Option<VectorIndexWriter>,
@@ -414,7 +437,7 @@ impl VindexIndexBuildBuilder<'_> {
             new_global_index_file_name(&prefix)
         };
         let index_meta = descriptor.encode()?;
-        self.centroid_file_writer(shard, field_id, extra_fields, file_name)
+        self.centroid_file_writer(meta.clone(), file_name)
             .await?
             .write(self.table, |output| async move {
                 match writer {
@@ -429,18 +452,17 @@ impl VindexIndexBuildBuilder<'_> {
             .await
             .map(|result| result.expect("centroid index always writes a payload"))
     }
-    async fn centroid_file_writer(
+    pub(super) fn centroid_build_meta(
         &self,
         shard: &VectorIndexShard,
         field_id: i32,
-        extra_fields: &[i32],
-        file_name: String,
-    ) -> Result<IndexFileWriter> {
-        let meta = GlobalIndexMeta {
+        extra_field_ids: Option<Vec<i32>>,
+    ) -> Result<GlobalIndexMeta> {
+        Ok(GlobalIndexMeta {
             row_range_start: shard.row_range_start,
             row_range_end: shard.row_range_end,
             index_field_id: field_id,
-            extra_field_ids: (!extra_fields.is_empty()).then(|| extra_fields.to_vec()),
+            extra_field_ids,
             source_meta: Some(
                 DataEvolutionIndexSourceMeta::new_with_schema_id(
                     shard.snapshot_id,
@@ -449,7 +471,14 @@ impl VindexIndexBuildBuilder<'_> {
                 .serialize(),
             ),
             index_meta: None,
-        };
+        })
+    }
+
+    async fn centroid_file_writer(
+        &self,
+        meta: GlobalIndexMeta,
+        file_name: String,
+    ) -> Result<IndexFileWriter> {
         IndexFileWriter::new(
             self.table,
             &self.index_type,

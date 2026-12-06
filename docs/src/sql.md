@@ -1567,6 +1567,7 @@ applies that setting if the name is unquoted and no exact match exists.
 |---|---|---|
 | `rollback` | `table, version, snapshot, tag` | `previous_snapshot_id` and `current_snapshot_id` as BIGINT |
 | `drop_partition` | `table, partitions...` | `OK` after committing the partition drop |
+| `add_global_index_shards` | `table, index_column, index_type, partitions, options` | Boolean `result` |
 | `create_function` | `function, inputParams, returnParams, deterministic, comment, options` | Boolean `result` |
 | `drop_function` | `function` | Boolean `result` |
 | `vector_search` | `table, vector_column, query_vector, top_k, projection` | Rows from the existing vector search table function |
@@ -2315,6 +2316,34 @@ SELECT index_type, index_field_name, row_count, row_range_start, row_range_end
 FROM paimon.my_db.items$table_indexes;
 ```
 
+### add_global_index_shards
+
+Append vector shards for uncovered rows in partitions that already have a
+centroid index. Supply the existing vector column and index type. The optional
+`partitions` and `options` use the same syntax as `create_global_index`.
+Partition values may be quoted. An omitted, null, or blank `partitions`
+argument selects all partitions that have the centroid index.
+
+```sql
+CALL sys.add_global_index_shards(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  partitions => 'dt="2026-10-10"'
+);
+```
+
+An adjacent batch extends the previous range in one commit and reuses its
+routing model and index files. A row-ID gap starts a separate range. An all-null
+batch extends coverage. The first batch with vectors trains a router for a
+previously all-null range.
+For an array column with an empty router, supply the dimension if it is absent
+from the table options. The call returns `true` on success and skips the commit
+when every row is covered.
+
+Rust and Python callers can use `append_shards()` on a global index build
+builder. It returns the number of newly written files.
+
 ### drop_global_index
 
 Drop a committed global index:
@@ -3016,8 +3045,8 @@ CALL sys.create_global_index(
 );
 ```
 
-Each maximal contiguous row-ID range in a partition has a routing model and one
-local index per populated centroid. Centroids without a shard entry in the
+Each contiguous row-ID range in a partition has a routing model and one local
+index per populated centroid in each batch. Centroids without a shard entry in the
 manifest count toward the probe width and produce no candidates.
 The build replaces the previous indexes of the same type on the column in the
 selected partitions. Refresh routed indexes
@@ -3025,8 +3054,12 @@ explicitly with the build procedure. A Rust build plan also exposes
 `replacement_messages()` to publish with the completed shards in the same
 snapshot-guarded commit.
 
-Before upgrading, use the previous version to drop all indexes written in an
-earlier Centroid development format. Rebuild those indexes after upgrading.
+Centroid descriptors use the 30-byte format shared with Java. Rust can read
+the earlier 14-byte format and upgrades retained descriptors when extending
+such a range. Rebuild older ranges before reading them with current Java.
+Under `IGNORE`, an explicit range build checks each batch against its source
+snapshot and replaces the entire centroid range if any batch is stale. Spans
+without vector shards use the router's source snapshot.
 
 For unfiltered L2 searches over centroid-sharded `ivf-flat` or `ivf-pq`,
 automatic probing can choose both widths together. With 64 outer centers,
@@ -3045,7 +3078,7 @@ The current native DiskANN reader supports up to 1,024 dimensions.
 ### Bitmap Filters for Centroid Indexes
 
 Supply a JSON object named `extra_fields` when building a centroid index.
-Each row-ID range with indexed vectors gets one Bitmap file per scalar column.
+Each batch with indexed vectors gets one Bitmap file per scalar column.
 
 ```sql
 CALL sys.create_global_index(

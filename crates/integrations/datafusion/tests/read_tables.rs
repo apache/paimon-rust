@@ -1788,7 +1788,7 @@ mod vector_search_tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{
-        ArrayRef, Float32Builder, Int32Array, ListBuilder, StringArray,
+        ArrayRef, BooleanArray, Float32Builder, Int32Array, ListBuilder, StringArray,
     };
     use datafusion::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
@@ -2118,6 +2118,97 @@ mod vector_search_tests {
             .await
             .unwrap();
         assert_eq!(extract_ids_in_order(&batches), [1]);
+    }
+
+    #[tokio::test]
+    async fn test_add_global_index_shards_uses_selected_partitions_and_respects_gaps() {
+        let (ctx, catalog, _tmp) = create_empty_vector_search_context().await;
+        let table_name = "centroid_append_sql";
+        let append = r#"CALL sys.add_global_index_shards(table => 'default.centroid_append_sql',
+                      index_column => 'embedding', index_type => 'IVF-FLAT', partitions => 'p="1"')"#;
+        let assert_success = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert!(batches[0]
+                .schema()
+                .field_with_name("result")
+                .unwrap()
+                .is_nullable());
+            let result = batches[0]
+                .column_by_name("result")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap();
+            assert_eq!(result.iter().collect::<Vec<_>>(), [Some(true)]);
+        };
+        for sql in [
+            "CREATE TABLE paimon.default.centroid_append_sql
+             (id INT, embedding FLOAT[], p INT) PARTITIONED BY (p)
+             WITH ('bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+             'global-index.enabled'='true', 'vector-index.search-mode'='fast',
+             'vector-index.post-filter.candidates-factor'='1')",
+            "INSERT INTO paimon.default.centroid_append_sql (id, embedding, p) VALUES (0, [0.0, 0.0], 1)",
+            r#"CALL sys.create_global_index(table => 'default.centroid_append_sql',
+             index_column => 'embedding', index_type => 'ivf-flat',
+             options => 'ivf-flat.sharding=centroid,ivf-flat.centroid.nlist=1,ivf-flat.dimension=2,ivf-flat.metric=l2',
+             extra_fields => '{"id":"bitmap"}')"#,
+            "INSERT INTO paimon.default.centroid_append_sql (id, embedding, p) VALUES (1, [1.0, 0.0], 1), (2, NULL, 1)",
+            append,
+            "INSERT INTO paimon.default.centroid_append_sql (id, embedding, p) VALUES (3, [0.0, 0.0], 2)",
+            "INSERT INTO paimon.default.centroid_append_sql (id, embedding, p) VALUES (4, [4.0, 0.0], 1)",
+            append,
+        ] {
+            let result = ctx.sql(sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            if sql == append {
+                assert_success(&result);
+            }
+        }
+        let table = catalog
+            .get_table(&Identifier::new("default", table_name))
+            .await
+            .unwrap();
+        let manager = table.snapshot_manager();
+        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+        let entries = paimon::spec::IndexManifest::read(
+            table.file_io(),
+            &manager.manifest_path(snapshot.index_manifest().unwrap()),
+        )
+        .await
+        .unwrap();
+        let mut router_ranges = entries
+            .iter()
+            .filter_map(|entry| {
+                let meta = entry.index_file.global_index_meta.as_ref()?;
+                (meta.index_meta.as_deref()?.get(9) == Some(&b'R'))
+                    .then_some((meta.row_range_start, meta.row_range_end))
+            })
+            .collect::<Vec<_>>();
+        router_ranges.sort_unstable();
+        assert_eq!(router_ranges, [(0, 2), (4, 4)]);
+        for id in [1, 4] {
+            let sql = format!(
+                "SELECT id FROM vector_search('paimon.default.centroid_append_sql',
+                              'embedding', '[0.0, 0.0]', 1) WHERE id = {id}"
+            );
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(extract_ids_in_order(&batches), [id]);
+        }
+        for sql in [
+            append,
+            "CALL sys.add_global_index_shards('default.centroid_append_sql', 'embedding', 'ivf-flat', '', NULL)",
+        ] {
+            let result = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_success(&result);
+        }
+        assert_eq!(
+            manager.get_latest_snapshot_id().await.unwrap(),
+            Some(snapshot.id())
+        );
     }
 
     /// `vector_search` must return rows in relevance order, not file order. Querying

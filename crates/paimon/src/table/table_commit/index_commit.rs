@@ -31,10 +31,14 @@ pub(super) enum IndexChanges<'a> {
         active: &'a [ManifestEntry],
         prepared: Option<&'a [IndexManifestEntry]>,
     },
-    Direct(&'a [IndexManifestEntry]),
+    Direct {
+        entries: &'a [IndexManifestEntry],
+        check_from_snapshot: Option<i64>,
+    },
     Overwrite {
         entries: &'a [IndexManifestEntry],
         partition_filter: Option<&'a PartitionFilter>,
+        check_from_snapshot: Option<i64>,
     },
 }
 
@@ -106,16 +110,25 @@ impl TableCommit {
                 entries,
             });
         }
-        let (explicit, overwrite, partition_filter) = match changes {
-            IndexChanges::Direct(entries) => (entries, false, None),
+        let (explicit, overwrite, partition_filter, check_from_snapshot) = match changes {
+            IndexChanges::Direct {
+                entries,
+                check_from_snapshot,
+            } => (entries, false, None, check_from_snapshot),
             IndexChanges::Overwrite {
                 entries,
                 partition_filter,
-            } => (entries, true, partition_filter),
+                check_from_snapshot,
+            } => (entries, true, partition_filter, check_from_snapshot),
             IndexChanges::Compact { .. } => unreachable!("compaction handled above"),
         };
-        self.check_global_index_sources(latest_snapshot, data_entries, explicit)
-            .await?;
+        self.check_global_index_sources(
+            latest_snapshot,
+            data_entries,
+            explicit,
+            check_from_snapshot,
+        )
+        .await?;
         let mut updates = Cow::Borrowed(explicit);
         if !overwrite {
             let invalidated = self

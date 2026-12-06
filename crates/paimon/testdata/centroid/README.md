@@ -42,7 +42,9 @@ a populated range with two centroids and one shard file, and an all-null range.
 Spark builds this table with U+00A0 around `l2`. `centroid_metrics` has L2 IVF-PQ with 64 local lists,
 cosine IVF-FLAT, and inner product IVF-FLAT.
 
-To regenerate the Java tables, run the Spark suite in the Java checkout.
+The archive exercises reads of the original 14-byte descriptors. To reproduce
+it, run the Spark suite in the Java checkout at
+[`7d2acbdb35`](https://github.com/apache/paimon/commit/7d2acbdb35).
 
 ```sh
 PAIMON_JAVA_CENTROID_FIXTURE=/absolute/path/to/empty/warehouse \
@@ -55,7 +57,14 @@ Extract `centroid-java.tar.gz` into a temporary directory and replace its
 `options.owner` to `paimon-test` for a fixture independent of the Spark runner
 account. Repack the directory contents into `centroid-java.tar.gz`.
 
-To regenerate the corresponding Rust tables, run the Rust fixture writer.
+The separate `centroid-shard-batches-java.tar.gz` archive contains the table
+from the end of Spark's `add_global_index_shards extends one coverage range
+without rewriting existing files` test. It exercises the 30-byte format,
+adjacent and disconnected batches, added Bitmap fields, and deleted rows.
+To reproduce it, export the test table `T` as `test.db/centroid_shard_batches`
+and set its schema owners to `paimon-test` before archiving. [Apache Paimon commit](https://github.com/apache/paimon/commit/1fa696b206263da9ae4fe745290abb80541950d0)
+
+To generate Rust tables with Java's current 30-byte descriptors, run the Rust fixture writer.
 Zip the resulting `test.db` directory as `centroid-rust-warehouse.zip` at the
 root of Java's `paimon-vector/src/test/resources`.
 

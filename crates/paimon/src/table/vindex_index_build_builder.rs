@@ -16,6 +16,7 @@
 // under the License.
 
 pub(super) mod centroid;
+mod centroid_append;
 mod centroid_bitmap;
 mod extraction;
 mod pipeline;
@@ -27,13 +28,13 @@ mod writer;
 use planning::plan_vindex_shards;
 use validation::{checked_i32, find_index_field, validate_vector_field};
 
-use crate::spec::{CoreOptions, Predicate};
+use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
 use crate::table::{CommitMessage, RowRange, Table};
 use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct VindexIndexBuildBuilder<'a> {
     table: &'a Table,
@@ -75,6 +76,19 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         VindexVectorIndexOptions,
         Option<centroid::CentroidBuildOptions>,
     )> {
+        self.resolve_options(column, field, false)
+    }
+
+    fn resolve_options(
+        &self,
+        column: &str,
+        field: &crate::spec::DataField,
+        append_centroid: bool,
+    ) -> Result<(
+        HashMap<String, String>,
+        VindexVectorIndexOptions,
+        Option<centroid::CentroidBuildOptions>,
+    )> {
         let procedure = super::global_index_options::build_procedure_options(
             self.table.schema().options(),
             &self.options,
@@ -92,8 +106,11 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             &self.index_type,
             !multi_vector,
         )?;
-        let user =
+        let mut user =
             super::global_index_options::build_options(&procedure, column, &self.index_type)?;
+        if append_centroid {
+            user.insert(format!("fields.{column}.sharding"), "centroid".into());
+        }
         let mut centroid = centroid::CentroidBuildOptions::resolve(
             &effective,
             &defaults,
@@ -137,14 +154,17 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         )?;
         effective.extend(defaults);
         effective.extend(user);
-        if let Some(bitmap) = centroid_bitmap::BitmapBuild::resolve(self.table, column, &effective)?
-        {
-            let centroid = centroid.as_mut().ok_or_else(|| {
-                crate::table::centroid_index::invalid(
-                    "Vector Bitmap extra fields require centroid sharding",
-                )
-            })?;
-            centroid.bitmap = Some(bitmap);
+        if !append_centroid {
+            if let Some(bitmap) =
+                centroid_bitmap::BitmapBuild::resolve(self.table, column, &effective)?
+            {
+                let centroid = centroid.as_mut().ok_or_else(|| {
+                    crate::table::centroid_index::invalid(
+                        "Vector Bitmap extra fields require centroid sharding",
+                    )
+                })?;
+                centroid.bitmap = Some(bitmap);
+            }
         }
         Ok((effective, native, centroid))
     }
@@ -204,11 +224,41 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         let manifest_entries = view
             .manifest_entries(self.table, self.partition_filter.as_ref())
             .await?;
+        let replacements = if centroid.is_some() {
+            self.selected_index_entries(&view, index_field.id())?
+        } else if self.table.schema().core_options().data_evolution_enabled()
+            && core_options.global_index_column_update_action()?
+                == GlobalIndexColumnUpdateAction::Ignore
+            && view.index_entries().iter().any(|entry| {
+                entry.index_file.index_type == self.index_type
+                    && super::centroid_index::Descriptor::is_router(&entry.index_file)
+            })
+        {
+            let selected = self.selected_index_entries(&view, index_field.id())?;
+            super::global_index_freshness::stale_centroid_groups(
+                self.table,
+                &manifest_entries,
+                &selected,
+                index_field,
+            )
+            .await?
+        } else {
+            vec![]
+        };
+        let replaced: HashSet<_> = replacements
+            .iter()
+            .map(|entry| &entry.index_file.file_name)
+            .collect();
+        let retained = || {
+            view.index_entries()
+                .iter()
+                .filter(|entry| !replaced.contains(&entry.index_file.file_name))
+        };
         let indexed = if centroid.is_some() {
             vec![]
         } else {
             crate::table::global_index_build_common::indexed_row_ranges(
-                view.index_entries(),
+                retained(),
                 &self.index_type,
                 index_field.id(),
                 None,
@@ -233,7 +283,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
 
         if centroid.is_none() && !shards.is_empty() {
             crate::table::global_index_build_common::validate_existing_index_overlap(
-                view.index_entries(),
+                retained(),
                 &self.index_type,
                 index_field.id(),
                 None,
@@ -244,11 +294,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             )?;
         }
 
-        let replacements = if centroid.is_some() {
-            self.centroid_replacements(&view, index_field.id())?
-        } else {
-            vec![]
-        };
         Ok(GlobalIndexBuildPlan::new(
             self.table,
             Some(snapshot.clone()),
@@ -274,10 +319,21 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
         let (_, options, centroid) = self.configured_options(index_column, index_field)?;
-        if let Some(centroid) = centroid {
-            centroid.validate_table(self.table)?;
+        if let Some(layout) = centroid {
+            layout.validate_table(self.table)?;
+            let extra_fields = layout
+                .bitmap
+                .as_ref()
+                .map(|bitmap| bitmap.fields().map(|field| field.id()).collect::<Vec<_>>());
+            let build = centroid::CentroidBuild {
+                options,
+                layout,
+                meta: self.centroid_build_meta(shard, index_field.id(), extra_fields)?,
+                router: None,
+                previous_router_source: None,
+            };
             let message = self
-                .build_centroid_index(shard, index_column, index_field.id(), &options, centroid)
+                .build_centroid_index(shard, index_column, build)
                 .await?;
             return Ok(Some((message, None)));
         }

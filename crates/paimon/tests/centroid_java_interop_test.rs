@@ -276,6 +276,82 @@ async fn reads_java_centroid_metrics_and_ivf_pq_geometry() {
     }
 }
 
+#[tokio::test]
+async fn reads_and_extends_java_appended_centroid_shards_and_batch_bitmaps() {
+    let warehouse = tempfile::tempdir().unwrap();
+    let fixture = include_bytes!("../testdata/centroid/centroid-shard-batches-java.tar.gz");
+    let decoder = flate2::read::GzDecoder::new(fixture.as_slice());
+    tar::Archive::new(decoder).unpack(warehouse.path()).unwrap();
+    let table = catalog(warehouse.path())
+        .get_table(&Identifier::new("test", "centroid_shard_batches"))
+        .await
+        .unwrap();
+    let files = index_files(&table, "v").await;
+    let mut ranges = Vec::new();
+    let mut appended_roles = Vec::new();
+    for file in &files {
+        let meta = file.global_index_meta.as_ref().unwrap();
+        let header = descriptor(file);
+        let offset = i64::from_be_bytes(header[14..22].try_into().unwrap());
+        let size = i64::from_be_bytes(header[22..30].try_into().unwrap());
+        if header[9] == b'R' {
+            assert_eq!((offset, size), (0, 0));
+            ranges.push((meta.row_range_start, meta.row_range_end));
+        } else if offset == 3 {
+            assert_eq!((meta.row_range_start, meta.row_range_end, size), (1, 5, 1));
+            appended_roles.push(header[9]);
+        }
+    }
+    ranges.sort_unstable();
+    assert_eq!(ranges, [(1, 5), (7, 7)]);
+    appended_roles.sort_unstable();
+    assert_eq!(appended_roles, [b'B', b'B', b'S']);
+
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let tag = |value: &str| {
+        predicates
+            .equal("tag", Datum::String(value.into()))
+            .unwrap()
+    };
+    let before_delete = table.snapshot_manager().get_snapshot(9).await.unwrap();
+    let historical = table.copy_with_pinned_snapshot(Some(&before_delete));
+    assert_eq!(search(&historical, "v", Some(tag("new")), 1).await, [4]);
+    assert!(search(&table, "v", Some(tag("new")), 1).await.is_empty());
+    assert_eq!(search(&table, "v", Some(tag("old")), 1).await, [2]);
+    let gap = Predicate::and(vec![
+        tag("separate"),
+        predicates.equal("tier", Datum::Int(9)).unwrap(),
+    ]);
+    assert_eq!(search(&table, "v", Some(gap), 1).await, [7]);
+
+    let new_row = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![8])) as ArrayRef),
+        ("v", vectors([Some([1.0, 0.0])])),
+        (
+            "tag",
+            Arc::new(arrow_array::StringArray::from(vec!["rust"])) as ArrayRef,
+        ),
+        ("p", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+        ("tier", Arc::new(Int32Array::from(vec![9])) as ArrayRef),
+    ])
+    .unwrap();
+    append(&table, "rust-extends-java-centroid", new_row).await;
+    let mut build = table.new_global_index_build_builder();
+    build.with_index_column("v").with_index_type("ivf-flat");
+    assert_eq!(build.append_shards().await.unwrap(), 3);
+    let active = index_files(&table, "v").await;
+    for previous in files {
+        assert!(active
+            .iter()
+            .any(|file| file.file_name == previous.file_name));
+    }
+    let rust = Predicate::and(vec![
+        tag("rust"),
+        predicates.equal("tier", Datum::Int(9)).unwrap(),
+    ]);
+    assert_eq!(search(&table, "v", Some(rust), 1).await, [8]);
+}
+
 fn vectors(rows: impl IntoIterator<Item = Option<[f32; 2]>>) -> ArrayRef {
     Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
         rows.into_iter()

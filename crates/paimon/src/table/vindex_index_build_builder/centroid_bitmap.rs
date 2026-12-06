@@ -21,7 +21,7 @@ use crate::table::bitmap_global_index_format::{
     make_bitmap_key_comparator, serialize_bitmap_datum,
 };
 use crate::table::bitmap_global_index_writer::write_sorted_bitmap_file;
-use crate::table::centroid_index::{self, Descriptor, Role};
+use crate::table::centroid_index::{self, BatchRange, Descriptor, Role};
 use crate::table::index_build::{
     fields::validate_btree_field,
     sort::{IndexSorter, SortedRows},
@@ -77,10 +77,22 @@ impl BitmapBuild {
                     .ok_or_else(|| {
                         centroid_index::invalid(format!("Unknown centroid bitmap field '{column}'"))
                     })?;
-                validate_btree_field(field)?;
                 Ok(field.clone())
             })
             .collect::<Result<Vec<_>>>()?;
+        Self::from_fields(fields, options)
+    }
+
+    pub(super) fn from_fields(
+        fields: Vec<DataField>,
+        options: &HashMap<String, String>,
+    ) -> Result<Option<Self>> {
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        for field in &fields {
+            validate_btree_field(field)?;
+        }
         let sort_budget = CoreOptions::new(options).write_buffer_size()? / fields.len();
         Ok(Some(Self {
             fields,
@@ -110,6 +122,7 @@ impl BitmapBuild {
         rows: SortedRows,
         row_count: i64,
         field_id: i32,
+        batch: BatchRange,
     ) -> Result<IndexPayload> {
         let mut writer = output.writer().await?;
         let result = write_sorted_bitmap_file(writer.as_mut(), rows, &self.options).await?;
@@ -123,6 +136,7 @@ impl BitmapBuild {
             row_count,
             index_meta: Descriptor {
                 role: Role::Bitmap(field_id as usize),
+                batch: Some(batch),
                 payload: Some(&result.meta.serialize()),
             }
             .encode()?,

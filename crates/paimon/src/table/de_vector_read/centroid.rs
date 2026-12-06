@@ -21,7 +21,7 @@ use super::{
     VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
 };
 use crate::spec::{IndexManifestEntry, VectorIndexOptions};
-use crate::table::centroid_bitmap::{rows_for_centroid, BitmapPredicate};
+use crate::table::centroid_bitmap::{relative_rows, rows_for_centroid, BitmapPredicate};
 use crate::table::centroid_index::{self, Descriptor, Generation, Role, Router};
 use crate::table::RowRange;
 use crate::vector_search::{ScoredRowIds, VectorSearch};
@@ -32,7 +32,6 @@ use paimon_vindex_core::index::VectorIndexMetadata;
 use paimon_vindex_core::io::SeekRead;
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, HashMap};
-use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 type CentroidFiles<'a> = HashMap<&'a str, Generation<'a>>;
@@ -141,6 +140,25 @@ pub(super) struct BitmapWork {
     pub(super) deleted: Vec<RowRange>,
 }
 
+impl BitmapWork {
+    fn shard_rows(
+        &self,
+        rows: &RoaringTreemap,
+        range: &RowRange,
+        centroid: usize,
+    ) -> RoaringTreemap {
+        let mut rows = rows_for_centroid(rows, range.to().abs_diff(range.from()) + 1, centroid);
+        for deleted in &self.deleted {
+            if let Some(overlap) = deleted.intersect_inclusive(range.from(), range.to()) {
+                rows.remove_range(
+                    (overlap.from() - range.from()) as u64..=(overlap.to() - range.from()) as u64,
+                );
+            }
+        }
+        rows
+    }
+}
+
 struct Route {
     nearest: Vec<usize>,
     visited: usize,
@@ -192,6 +210,18 @@ pub(super) async fn execute_work(
     if group.router != &work.entry {
         return Err(centroid_index::invalid(
             "Centroid work does not match its router",
+        ));
+    }
+    let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
+    if work.bitmap.as_ref().is_some_and(|bitmap| {
+        bitmap.deleted.iter().any(|range| {
+            range.from() < meta.row_range_start
+                || range.to() > meta.row_range_end
+                || range.from() > range.to()
+        })
+    }) {
+        return Err(centroid_index::invalid(
+            "Invalid deletion range for centroid Bitmap task",
         ));
     }
     let Role::Router(nlist) = group.descriptor.role else {
@@ -289,7 +319,6 @@ pub(super) async fn execute_work(
         .table
         .ok_or_else(|| centroid_index::invalid("Vector post-filter requires table context"))?;
     let factor = post_filter::candidates_factor(&configuration.options)?;
-    let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
     let range_size = meta.row_range_end.abs_diff(meta.row_range_start) + 1;
     let targets: Vec<_> = work.queries.iter().map(|query| query.limit).collect();
     for (query, &original_top_k) in work.queries.iter_mut().zip(&work.top_ks) {
@@ -402,18 +431,30 @@ impl RoutedSearch<'_> {
             self.resolve_joint_routes(queries, &mut routes);
         }
 
-        let mut bitmap_matches = None;
+        let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
+        let mut batches_by_centroid = HashMap::<_, Vec<_>>::new();
+        for (&range, batch) in &group.batches {
+            for (&id, &shard) in &batch.shards {
+                batches_by_centroid
+                    .entry(id)
+                    .or_default()
+                    .push((range, batch, shard));
+            }
+        }
+        let mut bitmap_matches = HashMap::new();
         let mut shard_bitmap_matches = HashMap::new();
+        let include_ordinals = include_filter_ordinals(queries);
+        let mut localized_includes = HashMap::new();
         loop {
             let mut queries_by_centroid = BTreeMap::<_, Vec<_>>::new();
             for (index, route) in routes.iter_mut().enumerate() {
+                let probe = if route.joint {
+                    Probe::Joint
+                } else {
+                    Probe::Standard
+                };
                 for &centroid in &route.nearest[route.visited..route.width] {
-                    if group.shards.contains_key(&centroid) {
-                        let probe = if route.joint {
-                            Probe::Joint
-                        } else {
-                            Probe::Standard
-                        };
+                    if batches_by_centroid.contains_key(&centroid) {
                         queries_by_centroid
                             .entry(centroid)
                             .or_default()
@@ -424,49 +465,97 @@ impl RoutedSearch<'_> {
             }
             for (centroid, pending) in queries_by_centroid {
                 let (indices, probes): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-                let mut shard = self.shard_work(queries, centroid, &indices);
-                if let Some(bitmap) = self.bitmap {
-                    let matches = match &bitmap_matches {
-                        Some(matches) => matches,
-                        None => bitmap_matches.insert(self.load_bitmap_matches(bitmap).await?),
-                    };
-                    let (rows, deleted) = matches;
-                    let filter = shard_bitmap_matches.entry(centroid).or_insert_with(|| {
-                        let mut filter = rows_for_centroid(rows, group.range_size, centroid);
-                        for range in deleted {
-                            filter.remove_range(range.clone());
+                let probes = if probes.contains(&Probe::Joint) {
+                    probes
+                } else {
+                    vec![]
+                };
+                for &(range, batch, entry) in &batches_by_centroid[&centroid] {
+                    let mut shard_queries = Vec::with_capacity(indices.len());
+                    let start = range.offset as u64;
+                    let end = start + range.size as u64 - 1;
+                    for &index in &indices {
+                        let mut query = queries[index].clone();
+                        if let Some(include) = query.effective_include_row_ids() {
+                            if start != 0 || include.max().is_some_and(|last| last > end) {
+                                let local = localized_includes
+                                    .entry((range, include_ordinals[index]))
+                                    .or_insert_with(|| {
+                                        Arc::new(relative_rows(include, start, end))
+                                    });
+                                query.set_shared_include_row_ids(Arc::clone(local));
+                            }
                         }
-                        Arc::new(filter)
-                    });
-                    if filter.is_empty() {
+                        shard_queries.push(query);
+                    }
+                    if shard_queries.iter().all(|query| {
+                        query
+                            .effective_include_row_ids()
+                            .is_some_and(RoaringTreemap::is_empty)
+                    }) {
                         continue;
                     }
-                    for query in &mut shard.queries {
-                        let eligible = query.effective_include_row_ids().map_or_else(
-                            || Arc::clone(filter),
-                            |include| Arc::new(include & filter.as_ref()),
-                        );
-                        query.set_shared_include_row_ids(eligible);
+                    if let Some(bitmap) = self.bitmap {
+                        let table = self.evaluation.table.ok_or_else(|| {
+                            centroid_index::invalid("Centroid Bitmap search requires table context")
+                        })?;
+                        let rows = match bitmap_matches.entry(range) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                                bitmap
+                                    .predicate
+                                    .matching(table, batch, range.size as u64)
+                                    .await?,
+                            ),
+                        };
+                        let shard_range = range.row_range(meta)?;
+                        let filter = shard_bitmap_matches
+                            .entry((range, centroid))
+                            .or_insert_with(|| {
+                                Arc::new(bitmap.shard_rows(rows, &shard_range, centroid))
+                            });
+                        if filter.is_empty() {
+                            continue;
+                        }
+                        let mut shard_includes = HashMap::new();
+                        for (&index, query) in indices.iter().zip(&mut shard_queries) {
+                            let eligible = query.effective_include_row_ids().map_or_else(
+                                || Arc::clone(filter),
+                                |include| {
+                                    Arc::clone(
+                                        shard_includes
+                                            .entry(include_ordinals[index])
+                                            .or_insert_with(|| Arc::new(include & filter.as_ref())),
+                                    )
+                                },
+                            );
+                            query.set_shared_include_row_ids(eligible);
+                        }
                     }
-                }
-                let (results, stats) = execute_vector_file_probes(
-                    self.evaluation,
-                    shard,
-                    self.metric_check.clone(),
-                    self.range_read_limiter.clone(),
-                    self.batch_parallelism,
-                    if probes.contains(&Probe::Joint) {
-                        probes
-                    } else {
-                        vec![]
-                    },
-                    self.allow_buffered_read,
-                )
-                .await?;
-                add_timing(timing, stats);
-                for (index, hits) in indices.into_iter().zip(results) {
-                    let route = &mut routes[index];
-                    route.hits = route.hits.or(&hits).top_k(route.limit);
+                    let shard = VectorIndexWork {
+                        entry: entry.clone(),
+                        centroid_files: vec![],
+                        bitmap: None,
+                        queries: shard_queries,
+                        resolved: Some(self.configuration.clone()),
+                        filter: None,
+                        top_ks: vec![],
+                    };
+                    let (results, stats) = execute_vector_file_probes(
+                        self.evaluation,
+                        shard,
+                        self.metric_check.clone(),
+                        self.range_read_limiter.clone(),
+                        self.batch_parallelism,
+                        probes.clone(),
+                        self.allow_buffered_read,
+                    )
+                    .await?;
+                    add_timing(timing, stats);
+                    for (&index, hits) in indices.iter().zip(results) {
+                        let route = &mut routes[index];
+                        route.hits = route.hits.or(&hits).top_k(route.limit);
+                    }
                 }
             }
 
@@ -490,59 +579,6 @@ impl RoutedSearch<'_> {
         Ok(routes.into_iter().map(|route| route.hits).collect())
     }
 
-    async fn load_bitmap_matches(
-        &self,
-        bitmap: &BitmapWork,
-    ) -> Result<(RoaringTreemap, Vec<RangeInclusive<u64>>)> {
-        let table = self.evaluation.table.ok_or_else(|| {
-            centroid_index::invalid("Centroid Bitmap search requires table context")
-        })?;
-        let matches = bitmap.predicate.matching(table, self.group).await?;
-        let source = self
-            .group
-            .router
-            .index_file
-            .global_index_meta
-            .as_ref()
-            .unwrap();
-        let mut deleted = Vec::with_capacity(bitmap.deleted.len());
-        for range in &bitmap.deleted {
-            if range.from() < source.row_range_start
-                || range.to() > source.row_range_end
-                || range.from() > range.to()
-            {
-                return Err(centroid_index::invalid(
-                    "Invalid deletion range for centroid Bitmap task",
-                ));
-            }
-            deleted.push(
-                (range.from() - source.row_range_start) as u64
-                    ..=(range.to() - source.row_range_start) as u64,
-            );
-        }
-        Ok((matches, deleted))
-    }
-
-    fn shard_work(
-        &self,
-        queries: &[VectorSearch],
-        id: usize,
-        indices: &[usize],
-    ) -> VectorIndexWork {
-        VectorIndexWork {
-            entry: self.group.shards[&id].clone(),
-            centroid_files: vec![],
-            bitmap: None,
-            queries: indices
-                .iter()
-                .map(|&index| queries[index].clone())
-                .collect(),
-            resolved: Some(self.configuration.clone()),
-            filter: None,
-            top_ks: vec![],
-        }
-    }
-
     fn resolve_joint_routes(&self, queries: &[VectorSearch], routes: &mut [Route]) {
         for (route, query) in routes.iter_mut().zip(queries) {
             if route.width != AUTOMATIC_WIDTH
@@ -552,10 +588,15 @@ impl RoutedSearch<'_> {
                 continue;
             }
             let compatible = route.nearest[..JOINT_OUTER_PROBES].iter().all(|id| {
-                self.group.shards.get(id).is_some_and(|entry| {
-                    entry.index_file.row_count >= (JOINT_INNER_PROBES * query.limit) as i64
-                        && self.group.local_nlists.get(id) == Some(&SHARD_LISTS)
-                })
+                let mut shards = self.group.batches.values().filter_map(|batch| {
+                    batch
+                        .shards
+                        .get(id)
+                        .map(|entry| (entry, batch.local_nlists.get(id)))
+                });
+                matches!(shards.next(), Some((entry, Some(&SHARD_LISTS)))
+                    if entry.index_file.row_count >= (JOINT_INNER_PROBES * query.limit) as i64)
+                    && shards.next().is_none()
             });
             if compatible {
                 route.width = JOINT_OUTER_PROBES;
@@ -563,6 +604,19 @@ impl RoutedSearch<'_> {
             }
         }
     }
+}
+
+fn include_filter_ordinals(queries: &[VectorSearch]) -> Vec<usize> {
+    let mut shared_ordinals = HashMap::new();
+    queries
+        .iter()
+        .enumerate()
+        .map(|(index, query)| {
+            query.shared_include_row_ids.as_ref().map_or(index, |rows| {
+                *shared_ordinals.entry(Arc::as_ptr(rows)).or_insert(index)
+            })
+        })
+        .collect()
 }
 
 fn add_timing(timing: &mut IndexSearchTiming, stats: IndexSearchTiming) {

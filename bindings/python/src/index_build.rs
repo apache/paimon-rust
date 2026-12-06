@@ -335,6 +335,12 @@ impl PyGlobalIndexBuildBuilder {
         Ok(messages.into_iter().map(PyCommitMessage::new).collect())
     }
 
+    fn append_shards(&self, py: Python<'_>) -> PyResult<usize> {
+        let builder = self.builder().map_err(to_py_err)?;
+        py.detach(|| runtime().block_on(builder.append_shards()))
+            .map_err(to_py_err)
+    }
+
     fn execute(&self, py: Python<'_>) -> PyResult<usize> {
         let builder = self.builder().map_err(to_py_err)?;
         py.detach(|| runtime().block_on(builder.execute()))

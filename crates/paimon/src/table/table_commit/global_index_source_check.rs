@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::spec::DataEvolutionIndexSourceMeta;
+use crate::table::centroid_index::Descriptor;
 use crate::table::{merge_row_ranges, RowRange};
 
 impl TableCommit {
@@ -27,6 +28,7 @@ impl TableCommit {
         latest_snapshot: &Option<Snapshot>,
         data_entries: &[ManifestEntry],
         index_entries: &[IndexManifestEntry],
+        check_from_snapshot: Option<i64>,
     ) -> Result<()> {
         if !self.data_evolution_enabled {
             return Ok(());
@@ -36,7 +38,6 @@ impl TableCommit {
             .filter(|entry| {
                 entry.kind == FileKind::Add && entry.index_file.global_index_meta.is_some()
             })
-            .cloned()
             .collect::<Vec<_>>();
         if additions.is_empty() {
             return Ok(());
@@ -72,12 +73,27 @@ impl TableCommit {
             .map(|(key, ranges)| (key, merge_row_ranges(ranges)))
             .collect::<HashMap<_, _>>();
         let mut sources = Vec::new();
-        for entry in &additions {
+        let removed_routers: HashMap<_, _> = if check_from_snapshot.is_some() {
+            index_entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == FileKind::Delete && Descriptor::is_router(&entry.index_file)
+                })
+                .map(|entry| {
+                    let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+                    (router_key(entry, meta), meta.row_range_end)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        for &entry in &additions {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
             if !ranges
                 .get(&(partition_key(&entry.partition), entry.bucket))
                 .is_some_and(|ranges| {
-                    ranges.iter().any(|range| {
+                    let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
+                    ranges.get(first).is_some_and(|range| {
                         range.from() <= meta.row_range_start && meta.row_range_end <= range.to()
                     })
                 })
@@ -91,18 +107,39 @@ impl TableCommit {
                 let source = DataEvolutionIndexSourceMeta::deserialize(
                     meta.source_meta.as_deref().unwrap(),
                 )?;
-                let source_id = source.scan_snapshot_id();
                 let latest = latest_snapshot.as_ref().ok_or_else(|| {
                     index_conflict("Global index source conflict: no snapshot exists.")
                 })?;
-                if source_id > latest.id() {
+                if source.scan_snapshot_id() > latest.id() {
                     return Err(index_conflict("Global index source conflict: source snapshot is newer than the latest snapshot."));
                 }
-                // Missing/expired snapshots cannot prove that the indexed values are unchanged.
-                if source_id != latest.id() {
+                let router = Descriptor::is_router(&entry.index_file);
+                if Descriptor::is_wrapped(&entry.index_file) && !router {
+                    // A complete centroid group is checked by its router.
+                    continue;
+                }
+                let source_id = match check_from_snapshot {
+                    Some(baseline)
+                        if router
+                            && removed_routers
+                                .get(&router_key(entry, meta))
+                                .is_some_and(|end| *end < meta.row_range_end) =>
+                    {
+                        baseline
+                    }
+                    _ => source.scan_snapshot_id(),
+                };
+                if source_id <= 0 || source_id > latest.id() {
+                    return Err(index_conflict(
+                        "Global index source conflict: invalid check-from snapshot.",
+                    ));
+                }
+                // The centroid guard uses the complete delta history after its baseline.
+                // Retention can remove the baseline snapshot while keeping those deltas.
+                if !router && source_id != latest.id() {
                     self.snapshot_manager.get_snapshot(source_id).await?;
                 }
-                sources.push((source_id, entry.clone()));
+                sources.push((source_id, entry));
             }
         }
         if sources.is_empty() {
@@ -110,6 +147,11 @@ impl TableCommit {
         }
         self.check_index_column_changes(&sources, data_entries, None)
             .await?;
+        let centroid_sources = sources
+            .iter()
+            .copied()
+            .filter(|(_, entry)| Descriptor::is_router(&entry.index_file))
+            .collect::<Vec<_>>();
         let earliest = sources.iter().map(|(id, _)| *id).min().unwrap();
         let latest = latest_snapshot.as_ref().unwrap();
         for id in earliest + 1..=latest.id() {
@@ -118,11 +160,17 @@ impl TableCommit {
             } else {
                 self.snapshot_manager.get_snapshot(id).await?
             };
-            if snapshot.commit_kind() == &CommitKind::COMPACT {
+            // Java checks compaction deltas for centroid routes as well as writes.
+            let active = if snapshot.commit_kind() == &CommitKind::COMPACT {
+                &centroid_sources
+            } else {
+                &sources
+            };
+            if !active.iter().any(|(baseline, _)| *baseline < id) {
                 continue;
             }
             let changes = self.read_delta_entries(filter.as_ref(), &snapshot).await?;
-            self.check_index_column_changes(&sources, &changes, Some(id))
+            self.check_index_column_changes(active, &changes, Some(id))
                 .await?;
         }
         Ok(())
@@ -130,7 +178,7 @@ impl TableCommit {
 
     async fn check_index_column_changes(
         &self,
-        sources: &[(i64, IndexManifestEntry)],
+        sources: &[(i64, &IndexManifestEntry)],
         changes: &[ManifestEntry],
         snapshot_id: Option<i64>,
     ) -> Result<()> {
@@ -168,6 +216,19 @@ impl TableCommit {
         }
         Ok(())
     }
+}
+
+fn router_key<'a>(
+    entry: &'a IndexManifestEntry,
+    meta: &crate::spec::GlobalIndexMeta,
+) -> (Vec<u8>, i32, &'a str, i32, i64) {
+    (
+        partition_key(&entry.partition),
+        entry.bucket,
+        &entry.index_file.index_type,
+        meta.index_field_id,
+        meta.row_range_start,
+    )
 }
 
 fn index_conflict(message: impl Into<String>) -> crate::Error {
