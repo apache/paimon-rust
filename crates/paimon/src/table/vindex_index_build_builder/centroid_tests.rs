@@ -105,31 +105,21 @@ async fn centroid_append_uses_the_latest_snapshot_from_a_pinned_table() {
 }
 
 #[tokio::test]
-async fn centroid_append_resolves_current_schema_and_remaps_pinned_partition_filter() {
-    use crate::spec::{ColumnMove, SchemaChange};
-    use crate::{Catalog, CatalogOptions, FileSystemCatalog, Options};
-
-    let mut options = Options::new();
-    options.set(CatalogOptions::WAREHOUSE, "memory:/centroid_append_schema");
-    let catalog = FileSystemCatalog::new(options).unwrap();
-    let id = Identifier::new("db", "vectors");
-    catalog
-        .create_database("db", true, HashMap::new())
-        .await
-        .unwrap();
+async fn centroid_append_preparation_failure_keeps_reused_index_files() {
+    let path = "memory:/centroid_append_prepare_failure";
     let schema = vindex_schema_builder(vindex_e2e_options("8"))
         .column("p", DataType::Int(IntType::new()))
         .partition_keys(["p"])
         .build()
         .unwrap();
-    catalog.create_table(&id, schema, false).await.unwrap();
-    let table = catalog.get_table(&id).await.unwrap();
-    let write_rows = |ids, vectors, partitions| {
-        let batch = build_vector_batch(ids, vectors);
+    let table = test_table_with_io(FileIOBuilder::new("memory").build().unwrap(), path, schema);
+    setup_dirs(table.file_io(), path).await;
+    let write_row = |id, vector, partition: i32| {
+        let batch = build_vector_batch(vec![id], vec![vector]);
         let batch = RecordBatch::try_from_iter([
             ("id", batch.column(0).clone()),
             ("embedding", batch.column(1).clone()),
-            ("p", Arc::new(Int32Array::from(partitions)) as ArrayRef),
+            ("p", Arc::new(Int32Array::from(vec![partition])) as ArrayRef),
         ])
         .unwrap();
         let table = &table;
@@ -141,50 +131,44 @@ async fn centroid_append_resolves_current_schema_and_remaps_pinned_partition_fil
             write.new_commit().commit(messages).await.unwrap();
         }
     };
-    write_rows(vec![10], vec![vec![10., 0.]], vec![1]).await;
-    table
-        .new_global_index_build_builder()
+    write_row(10, vec![10., 0.], 2).await;
+    write_row(11, vec![11., 0.], 1).await;
+    let mut build = table.new_global_index_build_builder();
+    build
         .with_index_column("embedding")
         .with_index_type("ivf-flat")
         .with_options(centroid_options())
         .execute()
         .await
         .unwrap();
-    let indexed = table
-        .snapshot_manager()
-        .get_latest_snapshot()
+    // The first partition builds an adjacent batch before the second one fails.
+    write_row(12, vec![12., 0.], 1).await;
+    write_row(13, vec![13.], 2).await;
+    let index_paths = || async {
+        table
+            .file_io()
+            .list_status(&format!("{path}/{INDEX_DIR}/"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let before = index_paths().await;
+    assert_eq!(before.len(), 4);
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot_id().await.unwrap();
+    let error = build
+        .with_options(HashMap::from([(
+            "global-index.build.parallelism".into(),
+            "1".into(),
+        )]))
+        .append_shards()
         .await
-        .unwrap()
-        .unwrap();
-    let pinned = table.copy_with_pinned_snapshot(Some(&indexed));
-    write_rows(vec![11], vec![vec![0., 0.]], vec![1]).await;
-
-    // The newest data snapshot still references the old layout after this DDL.
-    catalog
-        .alter_table(
-            &id,
-            vec![
-                SchemaChange::rename_column("embedding".into(), "vector".into()),
-                SchemaChange::update_column_position(ColumnMove::move_first("p".into())),
-            ],
-            false,
-        )
-        .await
-        .unwrap();
-    let filter = PredicateBuilder::new(pinned.schema().fields())
-        .equal("p", Datum::Int(1))
-        .unwrap();
-    let mut append = pinned.new_global_index_build_builder();
-    append
-        .with_index_column("vector")
-        .with_index_type("ivf-flat");
-    append.with_partition_filter(filter).unwrap();
-    assert_eq!(append.append_shards().await.unwrap(), 1);
-
-    let entries = active_entries(&table).await;
-    let groups = centroid_index::group(&entries).unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].vector_count, 2);
+        .unwrap_err();
+    assert!(error.to_string().contains("dimension mismatch"), "{error}");
+    assert_eq!(index_paths().await, before);
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), snapshot);
 }
 
 #[tokio::test]
@@ -380,12 +364,11 @@ async fn centroid_append_checks_history_after_its_scan_snapshot_expires() {
         .unwrap();
 
     let commit = TableCommit::new(table.clone(), "centroid-compacted-source".into());
-    let error = commit.commit(staged.clone()).await.unwrap_err();
+    let error = commit.commit(staged).await.unwrap_err();
     assert!(
         error.to_string().contains("indexed values changed"),
         "{error}"
     );
-    commit.abort(&staged).await.unwrap();
     assert_eq!(active_entries(&table).await, entries);
 }
 
@@ -619,12 +602,11 @@ async fn centroid_append_handles_null_coverage_and_refreshes_only_stale_groups()
         .0;
     update_vector(4).await;
     let commit = TableCommit::new(table.clone(), "stale-centroid-append".into());
-    let error = commit.commit(staged.clone()).await.unwrap_err();
+    let error = commit.commit(staged).await.unwrap_err();
     assert!(
         error.to_string().contains("indexed values changed"),
         "{error}"
     );
-    commit.abort(&staged).await.unwrap();
     assert_eq!(active_entries(&table).await, extended);
     for entry in &extended {
         assert!(table

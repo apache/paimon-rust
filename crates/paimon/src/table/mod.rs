@@ -880,57 +880,6 @@ impl Table {
         })
     }
 
-    /// Use the current catalog or on-disk schema and preserve caller options.
-    pub(super) async fn copy_with_current_schema(&self) -> crate::Result<Self> {
-        let current_schema = if let Some(env) = &self.rest_env {
-            let response = env.current_table_identity_checked().await?;
-            let schema_id = response
-                .schema_id
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: "REST table response is missing schemaId".into(),
-                    source: None,
-                })?;
-            let schema = response.schema.ok_or_else(|| crate::Error::DataInvalid {
-                message: "REST table response is missing schema".into(),
-                source: None,
-            })?;
-            let schema = TableSchema::new(schema_id, &schema);
-            self.schema_manager.cache_resolved_schema(schema.clone());
-            (schema_id != self.schema.id()).then_some(schema)
-        } else {
-            match self.schema_manager.latest().await? {
-                Some(schema) if schema.id() != self.schema.id() => Some(schema.as_ref().clone()),
-                None if !self.is_main_branch() => {
-                    return Err(crate::Error::DataInvalid {
-                        message: format!("Branch '{}' does not exist.", self.branch),
-                        source: None,
-                    });
-                }
-                _ => None,
-            }
-        };
-        let Some(schema) = current_schema else {
-            return Ok(self.clone());
-        };
-        let overrides = self
-            .applied_dynamic_option_keys
-            .iter()
-            .filter_map(|key| {
-                self.schema
-                    .options()
-                    .get(key)
-                    .map(|value| (key.clone(), value.clone()))
-            })
-            .collect();
-        let table = self.copy_with_resolved_schema(schema, self.branch())?;
-        if self.rest_env.is_some() {
-            table
-                .schema_manager
-                .inherit_cached_schemas(&self.schema_manager)?;
-        }
-        Ok(table.copy_with_options(overrides))
-    }
-
     /// Create a read view pinned to an already resolved snapshot.
     ///
     /// Replaces any selector that originally resolved the snapshot with an

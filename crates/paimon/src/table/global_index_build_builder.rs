@@ -237,39 +237,15 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             message: "Global index column is required".into(),
             source: None,
         })?;
+        let fields = resolve_index_fields(self.table, columns, index_type)?;
         let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
-        let table = self.table.copy_with_current_schema().await?;
-        CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
-        super::write_builder::ensure_table_write_authorized(&table)?;
-        let fields = resolve_index_fields(&table, columns, index_type)?;
-        let mut builder = VindexIndexBuildBuilder::new(&table, index_type);
+        let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder.with_options(self.options.clone());
-        if let Some(filter) = &self.partition_filter {
-            let mapping = self
-                .table
-                .schema()
-                .fields()
-                .iter()
-                .map(|old_field| {
-                    table
-                        .schema()
-                        .fields()
-                        .iter()
-                        .position(|field| field.id() == old_field.id())
-                })
-                .collect::<Vec<_>>();
-            builder.partition_filter = Some(filter.remap_field_index(&mapping).ok_or_else(
-                || Error::DataInvalid {
-                    message:
-                        "Cannot map centroid build filter to the current partition fields".into(),
-                    source: None,
-                },
-            )?);
-        }
+        builder.partition_filter = self.partition_filter.clone();
         let (messages, count) = builder.prepare_centroid_append(fields[0], snapshot).await?;
         if !messages.is_empty() {
             TableCommit::new(
-                table,
+                self.table.clone(),
                 format!("global-index-add-shards-{}", uuid::Uuid::new_v4()),
             )
             .commit(messages)
