@@ -556,6 +556,9 @@ class GlobalIndexBuildBuilder:
     def execute(self) -> int:
         """Build and publish indexes, rejecting a change to the planned snapshot."""
         ...
+    def append_shards(self) -> int:
+        """Index uncovered rows in partitions that already have a centroid index."""
+        ...
 
 class GlobalIndexDropBuilder:
     @staticmethod

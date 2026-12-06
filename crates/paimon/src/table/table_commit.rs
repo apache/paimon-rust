@@ -2259,7 +2259,7 @@ impl TableCommit {
                     });
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
-                    || check_from_snapshot.is_some()
+                    || (check_from_snapshot.is_some() && !entries.is_empty())
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let base_data_files = if detect_conflicts {
@@ -2285,7 +2285,10 @@ impl TableCommit {
                     .resolve_indexes(
                         latest_snapshot,
                         entries,
-                        IndexChanges::Direct(new_index_entries),
+                        IndexChanges::Direct {
+                            entries: new_index_entries,
+                            check_from_snapshot: *check_from_snapshot,
+                        },
                     )
                     .await?;
 
@@ -2338,6 +2341,7 @@ impl TableCommit {
                         IndexChanges::Overwrite {
                             entries: &new_index_entries,
                             partition_filter: partition_filter.as_ref(),
+                            check_from_snapshot,
                         },
                     )
                     .await?;

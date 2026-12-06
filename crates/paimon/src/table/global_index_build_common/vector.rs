@@ -22,7 +22,7 @@ use crate::spec::{
     ManifestEntry, PartitionComputer,
 };
 use crate::table::source::exclude_row_ranges;
-use crate::table::{RowRange, Table};
+use crate::table::{merge_row_ranges, RowRange, Table};
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -109,6 +109,7 @@ pub(crate) fn plan_vector_index_shards(
             .push(file);
     }
 
+    let indexed = merge_row_ranges(indexed.to_vec());
     let mut result = Vec::new();
     for ((partition_bytes, source_bucket, total_buckets), files) in by_partition_bucket {
         let partition = if partition_keys.is_empty() {
@@ -157,13 +158,34 @@ pub(crate) fn plan_vector_index_shards(
                     .unwrap();
                 let coverage_start = group_start.max(shard_start);
                 let coverage_end = group_end.min(shard_end);
-                let build_segments =
-                    exclude_row_ranges(&[RowRange::new(coverage_start, coverage_end)], indexed);
-                for segment in build_segments {
+                let first = indexed.partition_point(|range| range.to() < coverage_start);
+                let past_last = indexed.partition_point(|range| range.from() <= coverage_end);
+                let build_segments = exclude_row_ranges(
+                    &[RowRange::new(coverage_start, coverage_end)],
+                    &indexed[first..past_last],
+                );
+                if build_segments.is_empty() {
+                    continue;
+                }
+                let mut files_by_segment = vec![Vec::new(); build_segments.len()];
+                for file in group {
+                    let (start, end) = file.row_id_range().unwrap();
+                    let first = build_segments.partition_point(|segment| segment.to() < start);
+                    let past_last = build_segments.partition_point(|segment| segment.from() <= end);
+                    if let Some((last, preceding)) =
+                        files_by_segment[first..past_last].split_last_mut()
+                    {
+                        for files in preceding {
+                            files.push(file.clone());
+                        }
+                        last.push(file);
+                    }
+                }
+                for (segment, files) in build_segments.into_iter().zip(files_by_segment) {
                     result.push(VectorIndexShard {
                         partition: partition.clone(),
                         partition_bytes: partition_bytes.clone(),
-                        files: group.clone(),
+                        files,
                         row_range_start: segment.from(),
                         row_range_end: segment.to(),
                         snapshot_id,

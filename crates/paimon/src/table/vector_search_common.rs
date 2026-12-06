@@ -73,12 +73,13 @@ pub(super) async fn read_index_vector_metric(
     {
         return Ok(None);
     }
-    if let Some(descriptor) = super::centroid_index::Descriptor::parse(&entry.index_file)? {
-        use super::centroid_index::Role;
-        let Role::Router(nlist) = descriptor.role else {
+    use super::centroid_index::{Descriptor, Role};
+    if Descriptor::is_wrapped(&entry.index_file) {
+        if !Descriptor::is_router(&entry.index_file) {
             return Ok(None);
-        };
-        if nlist == 0 {
+        }
+        let descriptor = Descriptor::parse(&entry.index_file)?.unwrap();
+        if descriptor.role == Role::Router(0) {
             return Ok(None);
         }
         return descriptor.router_metric().map(Some);
@@ -1002,6 +1003,7 @@ mod tests {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let descriptor = Descriptor {
             role: Role::Router(0),
+            batch: None,
             payload: Some(b"cosine"),
         };
         let mut entry = entry(Some(descriptor.encode().unwrap()));

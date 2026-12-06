@@ -405,10 +405,14 @@ async fn execute_vector_file_probes(
     let metric_file = VectorMetricCheck::file_key(&work.entry.index_file).to_owned();
     let file_size = work.entry.index_file.file_size as u64;
     let descriptor = super::centroid_index::Descriptor::parse(&work.entry.index_file)?;
-    let row_range_start = global_meta.row_range_start;
-    let max_centroid_label = descriptor
-        .is_some()
-        .then(|| global_meta.row_range_end.abs_diff(row_range_start));
+    let batch_range = descriptor
+        .and_then(|descriptor| descriptor.batch)
+        .map(|batch| batch.row_range(global_meta))
+        .transpose()?;
+    let row_range_start = batch_range
+        .as_ref()
+        .map_or(global_meta.row_range_start, RowRange::from);
+    let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
     let options = if let Some(resolved) = work.resolved {
         if resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {

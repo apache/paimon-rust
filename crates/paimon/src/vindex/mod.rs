@@ -258,6 +258,20 @@ impl VindexVectorIndexOptions {
     pub fn dimension(&self) -> usize {
         self.dimension
     }
+
+    pub(crate) fn bind_router(
+        &mut self,
+        metric: paimon_vindex_core::distance::MetricType,
+        dimension: Option<usize>,
+    ) {
+        self.native_options
+            .insert("metric".into(), metric.as_str().into());
+        if let Some(dimension) = dimension {
+            self.dimension = dimension;
+            self.native_options
+                .insert("dimension".into(), dimension.to_string());
+        }
+    }
 }
 
 fn compile_training_config(

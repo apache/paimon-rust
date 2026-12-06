@@ -18,6 +18,7 @@
 use super::*;
 use crate::spec::{Datum, PredicateBuilder};
 use crate::table::centroid_index::{self, Descriptor, Role};
+use crate::table::vindex_index_build_builder::VindexIndexBuildBuilder;
 use crate::table::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 use paimon_vindex_core::distance::MetricType;
 use std::fs;
@@ -58,6 +59,577 @@ fn centroid_options() -> HashMap<String, String> {
         ("ivf-flat.nlist".into(), "1".into()),
         ("ivf-flat.metric".into(), "l2".into()),
     ])
+}
+
+#[tokio::test]
+async fn centroid_append_uses_the_latest_snapshot_from_a_pinned_table() {
+    let path = "memory:/centroid_append_pinned_table";
+    let table = vindex_e2e_table(path, "8");
+    setup_dirs(table.file_io(), path).await;
+    write_vectors(&table, vec![10, 11], vec![vec![10., 0.], vec![11., 0.]]).await;
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options())
+        .execute()
+        .await
+        .unwrap();
+    let indexed = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    let pinned = table.copy_with_pinned_snapshot(Some(&indexed));
+    write_vectors(&table, vec![12], vec![vec![0., 0.]]).await;
+
+    let mut append = pinned.new_global_index_build_builder();
+    append
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    assert_eq!(append.append_shards().await.unwrap(), 1);
+    let result = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(1)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [2]);
+}
+
+#[tokio::test]
+async fn centroid_append_preparation_failure_keeps_reused_index_files() {
+    let path = "memory:/centroid_append_prepare_failure";
+    let schema = vindex_schema_builder(vindex_e2e_options("8"))
+        .column("p", DataType::Int(IntType::new()))
+        .partition_keys(["p"])
+        .build()
+        .unwrap();
+    let table = test_table_with_io(FileIOBuilder::new("memory").build().unwrap(), path, schema);
+    setup_dirs(table.file_io(), path).await;
+    let write_row = |id, vector, partition: i32| {
+        let batch = build_vector_batch(vec![id], vec![vector]);
+        let batch = RecordBatch::try_from_iter([
+            ("id", batch.column(0).clone()),
+            ("embedding", batch.column(1).clone()),
+            ("p", Arc::new(Int32Array::from(vec![partition])) as ArrayRef),
+        ])
+        .unwrap();
+        let table = &table;
+        async move {
+            let write = table.new_write_builder();
+            let mut writer = write.new_write().unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            let messages = writer.prepare_commit().await.unwrap();
+            write.new_commit().commit(messages).await.unwrap();
+        }
+    };
+    write_row(10, vec![10., 0.], 2).await;
+    write_row(11, vec![11., 0.], 1).await;
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options())
+        .execute()
+        .await
+        .unwrap();
+    // The first partition builds an adjacent batch before the second one fails.
+    write_row(12, vec![12., 0.], 1).await;
+    write_row(13, vec![13.], 2).await;
+    let index_paths = || async {
+        table
+            .file_io()
+            .list_status(&format!("{path}/{INDEX_DIR}/"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let before = index_paths().await;
+    assert_eq!(before.len(), 4);
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot_id().await.unwrap();
+    let error = build
+        .with_options(HashMap::from([(
+            "global-index.build.parallelism".into(),
+            "1".into(),
+        )]))
+        .append_shards()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("dimension mismatch"), "{error}");
+    assert_eq!(index_paths().await, before);
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), snapshot);
+}
+
+#[tokio::test]
+async fn centroid_range_refresh_respects_the_build_call_update_policy() {
+    let path = "memory:/centroid_range_refresh_call_policy";
+    let table = vindex_e2e_table(path, "8").copy_with_options(HashMap::from([(
+        "global-index.column-update-action".into(),
+        "IGNORE".into(),
+    )]));
+    setup_dirs(table.file_io(), path).await;
+    write_vectors(&table, vec![10, 11], vec![vec![10., 0.], vec![11., 0.]]).await;
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options());
+    build.execute().await.unwrap();
+    let original = active_entries(&table).await;
+
+    let updated_vectors = build_vector_batch(vec![10], vec![vec![0., 0.]]);
+    let update = RecordBatch::try_from_iter([
+        (
+            crate::spec::ROW_ID_FIELD_NAME,
+            Arc::new(arrow_array::Int64Array::from(vec![0])) as ArrayRef,
+        ),
+        ("embedding", updated_vectors.column(1).clone()),
+    ])
+    .unwrap();
+    let write = table
+        .new_write_builder()
+        .with_commit_user("centroid-refresh-call-policy")
+        .unwrap();
+    let messages = write
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![update])
+        .await
+        .unwrap();
+    write.new_commit().commit(messages).await.unwrap();
+
+    build.with_options(HashMap::from([(
+        "global-index.column-update-action".into(),
+        "THROW_ERROR".into(),
+    )]));
+    assert_eq!(build.execute().await.unwrap(), 0);
+    assert_eq!(active_entries(&table).await, original);
+
+    let strict = table.copy_with_options(HashMap::from([(
+        "global-index.column-update-action".into(),
+        "THROW_ERROR".into(),
+    )]));
+    assert_eq!(
+        strict
+            .new_global_index_build_builder()
+            .with_index_column("embedding")
+            .with_index_type("ivf-flat")
+            .with_options(HashMap::from([(
+                "global-index.column-update-action".into(),
+                "IGNORE".into(),
+            )]))
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(active_entries(&table)
+        .await
+        .iter()
+        .all(|entry| !Descriptor::is_wrapped(&entry.index_file)));
+}
+
+#[tokio::test]
+async fn centroid_range_refresh_keeps_bitmap_coverage() {
+    let path = "memory:/centroid_bitmap_range_refresh";
+    let table = vindex_e2e_table(path, "8");
+    setup_dirs(table.file_io(), path).await;
+    write_vectors(&table, vec![10, 11], vec![vec![0., 0.], vec![1., 0.]]).await;
+    let mut options = centroid_options();
+    options.insert("extra_fields".into(), r#"{"id":"bitmap"}"#.into());
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options);
+    build.execute().await.unwrap();
+
+    let sample = build_vector_batch(vec![12], vec![vec![0., 0.]]);
+    let null = RecordBatch::try_new(
+        sample.schema(),
+        vec![
+            sample.column(0).clone(),
+            arrow_array::new_null_array(sample.column(1).data_type(), 1),
+        ],
+    )
+    .unwrap();
+    let write = table
+        .new_write_builder()
+        .with_commit_user("centroid-bitmap-range-refresh")
+        .unwrap();
+    let mut writer = write.new_write().unwrap();
+    writer.write_arrow_batch(&null).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    write.new_commit().commit(messages).await.unwrap();
+
+    build.with_options(HashMap::new());
+    assert_eq!(build.append_shards().await.unwrap(), 0);
+    let extended = active_entries(&table).await;
+    assert!(extended.iter().any(|entry| {
+        let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+        meta.row_range_end == 2 && meta.extra_field_ids.as_deref() == Some(&[0])
+    }));
+
+    build.with_options(HashMap::from([(
+        "global-index.column-update-action".into(),
+        "IGNORE".into(),
+    )]));
+    assert_eq!(build.execute().await.unwrap(), 0);
+    assert_eq!(active_entries(&table).await, extended);
+}
+
+#[tokio::test]
+async fn centroid_append_checks_history_after_its_scan_snapshot_expires() {
+    let path = "memory:/centroid_append_expired_scan_snapshot";
+    let table = vindex_e2e_table(path, "8").copy_with_options(HashMap::from([(
+        "compaction.min.file-num".into(),
+        "2".into(),
+    )]));
+    setup_dirs(table.file_io(), path).await;
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(table.schema().id()))
+        .unwrap()
+        .write(serde_json::to_vec(table.schema()).unwrap().into())
+        .await
+        .unwrap();
+    write_vectors(&table, vec![10], vec![vec![10., 0.]]).await;
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options())
+        .execute()
+        .await
+        .unwrap();
+    write_vectors(&table, vec![11], vec![vec![11., 0.]]).await;
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let staged = VindexIndexBuildBuilder::new(&table, "ivf-flat")
+        .prepare_centroid_append(&table.schema().fields()[1], Some(snapshot.clone()))
+        .await
+        .unwrap()
+        .0;
+    write_vectors(&table, vec![12], vec![vec![12., 0.]]).await;
+    for id in 1..=snapshot.id() {
+        manager.delete_snapshot(id).await.unwrap();
+    }
+    manager
+        .write_earliest_hint(snapshot.id() + 1)
+        .await
+        .unwrap();
+    TableCommit::new(table.clone(), "centroid-expired-source".into())
+        .commit(staged)
+        .await
+        .unwrap();
+
+    let entries = active_entries(&table).await;
+    let groups = centroid_index::group(&entries).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].vector_count, 2);
+
+    let staged = VindexIndexBuildBuilder::new(&table, "ivf-flat")
+        .prepare_centroid_append(
+            &table.schema().fields()[1],
+            manager.get_latest_snapshot().await.unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+    let compact = table.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    assert_eq!(plan.tasks().len(), 1);
+    let result = compact
+        .new_executor()
+        .unwrap()
+        .execute(&plan.tasks()[0])
+        .await
+        .unwrap();
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(vec![result])
+        .await
+        .unwrap();
+
+    let commit = TableCommit::new(table.clone(), "centroid-compacted-source".into());
+    let error = commit.commit(staged).await.unwrap_err();
+    assert!(
+        error.to_string().contains("indexed values changed"),
+        "{error}"
+    );
+    assert_eq!(active_entries(&table).await, entries);
+}
+
+#[tokio::test]
+async fn centroid_append_reuses_files_and_searches_each_batch_with_local_filters() {
+    let path = "memory:/centroid_append";
+    let table = vindex_e2e_table(path, "8");
+    setup_dirs(table.file_io(), path).await;
+    write_vectors(&table, vec![10, 11], vec![vec![10., 0.], vec![11., 0.]]).await;
+    let mut options = centroid_options();
+    options.insert("ivf-flat.centroid.nlist".into(), "1".into());
+    options.insert("extra_fields".into(), r#"{"id":"bitmap"}"#.into());
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    assert_eq!(build.with_options(options).execute().await.unwrap(), 3);
+    let original = active_entries(&table).await;
+
+    write_vectors(
+        &table,
+        vec![12, 13, 14],
+        vec![vec![0., 0.], vec![1., 0.], vec![2., 0.]],
+    )
+    .await;
+    let manager = table.snapshot_manager();
+    let scan_snapshot = manager.get_latest_snapshot_id().await.unwrap().unwrap();
+    build.with_options(HashMap::from([
+        ("ivf-flat.dimension".into(), "3".into()),
+        ("ivf-flat.metric".into(), "cosine".into()),
+    ]));
+    assert_eq!(build.append_shards().await.unwrap(), 2);
+    let entries = active_entries(&table).await;
+    let groups = centroid_index::group(&entries).unwrap();
+    let [group] = groups.as_slice() else {
+        panic!("expected one extended group")
+    };
+    assert_eq!(group.vector_count, 5);
+    assert_eq!(
+        group
+            .batches
+            .keys()
+            .map(|range| (range.offset, range.size))
+            .collect::<Vec<_>>(),
+        [(0, 2), (2, 3)]
+    );
+    for entry in &entries {
+        let file = &entry.index_file;
+        let meta = file.global_index_meta.as_ref().unwrap();
+        assert_eq!((meta.row_range_start, meta.row_range_end), (0, 4));
+        if let Some(old) = original
+            .iter()
+            .find(|old| old.index_file.file_name == file.file_name)
+        {
+            let mut expected = old.index_file.clone();
+            expected.global_index_meta.as_mut().unwrap().row_range_end = 4;
+            assert_eq!(*file, expected);
+        } else {
+            assert_eq!(
+                centroid_index::source_meta(meta)
+                    .unwrap()
+                    .scan_snapshot_id(),
+                scan_snapshot
+            );
+            let bytes = meta.index_meta.as_deref().unwrap();
+            assert_eq!(&bytes[14..22], &2i64.to_be_bytes());
+            assert_eq!(&bytes[22..30], &3i64.to_be_bytes());
+        }
+    }
+    assert!(original.iter().all(|old| entries
+        .iter()
+        .any(|entry| entry.index_file.file_name == old.index_file.file_name)));
+
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(5)
+        .with_include_row_ids([0, 3, 4].into_iter().collect())
+        .with_options(HashMap::from([("centroid.nprobe".into(), "1".into())]));
+    let result = search.execute().await.unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [3, 4, 0]);
+
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(13))
+        .unwrap();
+    search.with_filter(predicate);
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let result = search
+        .new_read()
+        .unwrap()
+        .read_with_executor(plan, &Worker(&table))
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [3]);
+
+    let snapshot = manager.get_latest_snapshot_id().await.unwrap();
+    assert_eq!(build.append_shards().await.unwrap(), 0);
+    let error = build
+        .with_options(HashMap::from([(
+            "global-index.row-count-per-shard".into(),
+            "0".into(),
+        )]))
+        .append_shards()
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("global-index.row-count-per-shard"));
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), snapshot);
+}
+
+#[tokio::test]
+async fn centroid_append_handles_null_coverage_and_refreshes_only_stale_groups() {
+    let path = "memory:/centroid_append_refresh";
+    let table = vindex_e2e_table(path, "8").copy_with_options(HashMap::from([(
+        "global-index.column-update-action".into(),
+        "IGNORE".into(),
+    )]));
+    setup_dirs(table.file_io(), path).await;
+    let sample = build_vector_batch(vec![10], vec![vec![0., 0.]]);
+    let null = RecordBatch::try_new(
+        sample.schema(),
+        vec![
+            sample.column(0).clone(),
+            arrow_array::new_null_array(sample.column(1).data_type(), 1),
+        ],
+    )
+    .unwrap();
+    let append_null = |batch: RecordBatch| {
+        let table = &table;
+        async move {
+            let mut writer = TableWrite::new(table, "centroid-null".into()).unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            let messages = writer.prepare_commit().await.unwrap();
+            TableCommit::new(table.clone(), "centroid-null".into())
+                .commit(messages)
+                .await
+                .unwrap();
+        }
+    };
+    append_null(null.clone()).await;
+    let mut options = centroid_options();
+    options.insert("ivf-flat.centroid.nlist".into(), "1".into());
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    assert_eq!(build.with_options(options).execute().await.unwrap(), 1);
+    let original = active_entries(&table).await;
+    let original_router = &original[0].index_file;
+    assert_eq!(original_router.file_size, 0);
+
+    write_vectors(&table, vec![11, 12], vec![vec![10., 0.], vec![20., 0.]]).await;
+    build.with_options(HashMap::new());
+    assert_eq!(build.append_shards().await.unwrap(), 2);
+    let entries = active_entries(&table).await;
+    let groups = centroid_index::group(&entries).unwrap();
+    let router = &groups[0].router.index_file;
+    assert_ne!(router.file_name, original_router.file_name);
+    assert_eq!(
+        router.global_index_meta.as_ref().unwrap().source_meta,
+        original_router
+            .global_index_meta
+            .as_ref()
+            .unwrap()
+            .source_meta
+    );
+    assert_eq!(groups[0].batches.first_key_value().unwrap().0.offset, 1);
+    assert_eq!(build.execute().await.unwrap(), 0, "fresh appended coverage");
+
+    let update_vector = |row| {
+        let table = &table;
+        let update = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new(crate::spec::ROW_ID_FIELD_NAME, ArrowDataType::Int64, false),
+                sample.schema().field(1).clone(),
+            ])),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![row])),
+                sample.column(1).clone(),
+            ],
+        )
+        .unwrap();
+        async move {
+            let user = "centroid-refresh";
+            let messages = crate::table::TableUpdate::new(table, user.into())
+                .update_by_arrow_with_row_id(vec![update])
+                .await
+                .unwrap();
+            TableCommit::new(table.clone(), user.into())
+                .commit(messages)
+                .await
+                .unwrap();
+        }
+    };
+
+    // The router's original scan is the baseline for row 0, which had no shard.
+    update_vector(0).await;
+    let refresh = build.plan().await.unwrap();
+    assert_eq!(
+        refresh.replacement_messages()[0].deleted_index_files.len(),
+        entries.len()
+    );
+
+    append_null(null).await;
+    let manager = table.snapshot_manager();
+    let before = manager.get_latest_snapshot_id().await.unwrap().unwrap();
+    assert_eq!(build.append_shards().await.unwrap(), 0);
+    assert!(manager.get_latest_snapshot_id().await.unwrap().unwrap() > before);
+    let extended = active_entries(&table).await;
+    assert!(extended.iter().all(|entry| {
+        entry
+            .index_file
+            .global_index_meta
+            .as_ref()
+            .unwrap()
+            .row_range_end
+            == 3
+    }));
+
+    write_vectors(&table, vec![14], vec![vec![40., 0.]]).await;
+    let staged = VindexIndexBuildBuilder::new(&table, "ivf-flat")
+        .prepare_centroid_append(
+            &table.schema().fields()[1],
+            manager.get_latest_snapshot().await.unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+    update_vector(4).await;
+    let commit = TableCommit::new(table.clone(), "stale-centroid-append".into());
+    let error = commit.commit(staged).await.unwrap_err();
+    assert!(
+        error.to_string().contains("indexed values changed"),
+        "{error}"
+    );
+    assert_eq!(active_entries(&table).await, extended);
+    for entry in &extended {
+        assert!(table
+            .file_io()
+            .exists_file(&format!("{path}/index/{}", entry.index_file.file_name))
+            .await
+            .unwrap());
+    }
+    assert_eq!(build.append_shards().await.unwrap(), 1);
+    assert_eq!(build.execute().await.unwrap(), 1);
+    let refreshed = active_entries(&table).await;
+    assert!(!refreshed
+        .iter()
+        .any(|entry| Descriptor::is_wrapped(&entry.index_file)));
+    let result = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(1)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [0]);
 }
 
 #[tokio::test]
@@ -119,12 +691,14 @@ async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
         .unwrap();
     assert_eq!(
         router_meta.index_meta.as_deref().unwrap(),
-        b"PAIMCENT\x01R\0\0\0\x02l2"
+        [b"PAIMCENT\x01R\0\0\0\x02".as_slice(), &[0; 16], b"l2"].concat()
     );
+    let batches = &groups[0].batches;
     assert!(groups
         .iter()
-        .all(|group| group.shards.len() == 2 && group.vector_count == 8));
-    for shard in groups.iter().flat_map(|group| group.shards.values()) {
+        .all(|group| group.batches.len() == 1 && group.vector_count == 8));
+    assert_eq!(batches.first_key_value().unwrap().1.shards.len(), 2);
+    for shard in batches.first_key_value().unwrap().1.shards.values() {
         let descriptor = Descriptor::parse(&shard.index_file).unwrap().unwrap();
         assert_eq!(descriptor.local_nlist().unwrap(), 2);
     }
@@ -215,7 +789,7 @@ async fn centroid_partition_replacement_requires_valid_matching_partitions() {
     assert!(groups
         .iter()
         .all(|group| group.descriptor.role == Role::Router(2)
-            && group.shards.len() == 1
+            && group.batches.first_key_value().unwrap().1.shards.len() == 1
             && group.vector_count == 2));
 
     // An undecodable partition cannot be scheduled for a filtered deletion.
@@ -461,9 +1035,10 @@ async fn centroid_query_reads_java_model_and_native_shards_with_rebased_labels()
     let group = &groups[0];
     assert_eq!(group.descriptor.role, Role::Router(2));
     assert_eq!(group.descriptor.router_metric().unwrap(), MetricType::L2);
-    assert_eq!(group.local_nlists, [(0, 1), (1, 1)].into());
+    let batch = group.batches.first_key_value().unwrap().1;
+    assert_eq!(batch.local_nlists, [(0, 1), (1, 1)].into());
     assert_eq!(
-        Descriptor::parse(&group.shards[&0].index_file)
+        Descriptor::parse(&batch.shards[&0].index_file)
             .unwrap()
             .unwrap()
             .role,
@@ -563,7 +1138,7 @@ async fn centroid_query_reads_java_model_and_native_shards_with_rebased_labels()
     writer.add_vectors(&[4, 3], &vectors, 2).unwrap();
     let mut bytes = Vec::new();
     writer.write(&mut PosWriter::new(&mut bytes)).unwrap();
-    assert_eq!(bytes.len(), group.shards[&1].index_file.file_size as usize);
+    assert_eq!(bytes.len(), batch.shards[&1].index_file.file_size as usize);
     table
         .file_io()
         .new_output(&format!("{path}/index/shard-1.index"))
@@ -645,8 +1220,9 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
     let entries = active_entries(&table).await;
     let groups = centroid_index::group(&entries).unwrap();
     let group = &groups[0];
-    assert_eq!(group.bitmaps.keys().copied().collect::<Vec<_>>(), [0, 2]);
-    assert!(group
+    let (range, batch) = group.batches.first_key_value().unwrap();
+    assert_eq!(batch.bitmaps.keys().copied().collect::<Vec<_>>(), [0, 2]);
+    assert!(batch
         .bitmaps
         .values()
         .all(|entry| entry.index_file.row_count == 5));
@@ -658,7 +1234,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         .and_then(|name| name.strip_suffix(".index"))
         .unwrap();
     assert!(uuid::Uuid::parse_str(router_id).is_ok());
-    for entry in group.bitmaps.values() {
+    for entry in batch.bitmaps.values() {
         let id = entry
             .index_file
             .file_name
@@ -681,17 +1257,20 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         crate::spec::PredicateOperator::IsNotNull,
         vec![],
     );
-    let matches = all_ids.matching(&table, group).await.unwrap();
+    let matches = all_ids
+        .matching(&table, batch, range.size as u64)
+        .await
+        .unwrap();
     let mut skipped = false;
-    for &centroid in group.shards.keys() {
+    for &centroid in batch.shards.keys() {
         let matched =
-            crate::table::centroid_bitmap::rows_for_centroid(&matches, group.range_size, centroid);
+            crate::table::centroid_bitmap::rows_for_centroid(&matches, range.size as u64, centroid);
         if matched.contains(3) {
             table
                 .file_io()
                 .delete_file(&format!(
                     "{path}/index/{}",
-                    group.shards[&centroid].index_file.file_name
+                    batch.shards[&centroid].index_file.file_name
                 ))
                 .await
                 .unwrap();
@@ -766,7 +1345,16 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
     assert_eq!(build.execute().await.unwrap(), 4);
     let rebuilt = active_entries(&table).await;
     let rebuilt_groups = centroid_index::group(&rebuilt).unwrap();
-    assert_eq!(rebuilt_groups[0].bitmaps.len(), 1);
+    assert_eq!(
+        rebuilt_groups[0]
+            .batches
+            .first_key_value()
+            .unwrap()
+            .1
+            .bitmaps
+            .len(),
+        1
+    );
     assert_eq!(
         rebuilt_groups[0]
             .router
@@ -1022,8 +1610,8 @@ async fn centroid_bitmaps_check_referenced_fields_after_schema_changes() {
 
     let entries = active_entries(&table).await;
     let groups = centroid_index::group(&entries).unwrap();
-    let group = &groups[0];
-    assert_eq!(group.bitmap_schema_id, Some(table.schema().id()));
+    let batch = groups[0].batches.first_key_value().unwrap().1;
+    assert_eq!(batch.bitmap_schema_id, Some(table.schema().id()));
     table
         .file_io()
         .new_output(&table.schema_manager().schema_path(table.schema().id()))
@@ -1067,7 +1655,7 @@ async fn centroid_bitmaps_check_referenced_fields_after_schema_changes() {
         .copy_with_resolved_schema(changed_schema, table.branch())
         .unwrap();
     // The type change uses row filtering without opening the old Bitmap files.
-    for entry in group.bitmaps.values() {
+    for entry in batch.bitmaps.values() {
         table
             .file_io()
             .delete_file(&format!("{path}/index/{}", entry.index_file.file_name))
@@ -1229,7 +1817,7 @@ async fn centroid_bitmap_spill_preserves_sparse_source_labels() {
     let entries = active_entries(&table).await;
     let groups = centroid_index::group(&entries).unwrap();
     assert_eq!(groups.len(), 1);
-    let bitmap = &groups[0].bitmaps[&0].index_file;
+    let bitmap = &groups[0].batches.first_key_value().unwrap().1.bitmaps[&0].index_file;
     assert_eq!(bitmap.row_count, 3);
     let input = table
         .file_io()

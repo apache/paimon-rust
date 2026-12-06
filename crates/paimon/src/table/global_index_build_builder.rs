@@ -220,6 +220,40 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(count)
     }
 
+    /// Build shards for uncovered rows in partitions with a centroid index.
+    ///
+    /// Adjacent rows extend the preceding range and reuse its files. Gaps start
+    /// a new index range. The return value counts newly written index files.
+    pub async fn append_shards(&self) -> Result<usize> {
+        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        self.table.ensure_not_branch_reference_for_write()?;
+        super::write_builder::ensure_table_write_authorized(self.table)?;
+        let index_type = normalize_global_index_type(self.index_type.trim())
+            .filter(|kind| crate::vindex::is_vindex_index_type(kind))
+            .ok_or_else(|| Error::Unsupported {
+                message: format!("Unsupported centroid index type: '{}'", self.index_type),
+            })?;
+        let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {
+            message: "Global index column is required".into(),
+            source: None,
+        })?;
+        let fields = resolve_index_fields(self.table, columns, index_type)?;
+        let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
+        let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
+        builder.with_options(self.options.clone());
+        builder.partition_filter = self.partition_filter.clone();
+        let (messages, count) = builder.prepare_centroid_append(fields[0], snapshot).await?;
+        if !messages.is_empty() {
+            TableCommit::new(
+                self.table.clone(),
+                format!("global-index-add-shards-{}", uuid::Uuid::new_v4()),
+            )
+            .commit(messages)
+            .await?;
+        }
+        Ok(count)
+    }
+
     async fn prepare(&self) -> Result<PreparedBuild> {
         self.prepare_with_view(None).await
     }

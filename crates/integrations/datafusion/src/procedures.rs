@@ -34,6 +34,7 @@
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'btree')`
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'bitmap')`
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'ivf-pq')`
+//! - `CALL sys.add_global_index_shards(table => '...', index_column => '...', index_type => 'ivf-pq')`
 //! - `CALL sys.drop_global_index(table => '...', index_column => '...', index_type => 'btree')` (also 'bitmap', 'multivalue', 'fm', or a vindex type such as 'diskann')
 //! - `CALL sys.compact(table => '...'[, partitions => '...'])`
 //!
@@ -77,6 +78,10 @@ use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
     Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
     FunctionArguments, Ident, ObjectName, Value as SqlValue,
+};
+use datafusion::sql::sqlparser::{
+    dialect::GenericDialect,
+    tokenizer::{Token, Tokenizer},
 };
 use paimon::api::{
     ColumnMask, DataPolicy, ListPermissionsRequest, ListPoliciesRequest, PermissionAssignment,
@@ -268,6 +273,13 @@ fn declared_parameters(proc_name: &str) -> Option<&'static [&'static str]> {
             "options",
             "extra_fields",
         ],
+        "add_global_index_shards" => &[
+            "table",
+            "index_column",
+            "index_type",
+            "partitions",
+            "options",
+        ],
         "drop_global_index" => &[
             "table",
             "index_column",
@@ -441,7 +453,16 @@ async fn execute_procedure_with_context(
         "rename_branch" => proc_rename_branch(ctx, catalog, catalog_name, &args).await,
         "delete_branch" => proc_delete_branch(ctx, catalog, catalog_name, &args).await,
         "fast_forward" => proc_fast_forward(ctx, catalog, catalog_name, &args).await,
-        "create_global_index" => proc_create_global_index(ctx, catalog, catalog_name, &args).await,
+        "create_global_index" | "add_global_index_shards" => {
+            proc_build_global_index(
+                ctx,
+                catalog,
+                catalog_name,
+                &args,
+                proc_name == "add_global_index_shards",
+            )
+            .await
+        }
         "drop_global_index" => proc_drop_global_index(ctx, catalog, catalog_name, &args).await,
         "compact" => proc_compact(ctx, catalog, catalog_name, &args).await,
         "grant_permission" => proc_grant_permission(ctx, catalog, catalog_name, &args).await,
@@ -492,6 +513,7 @@ fn is_compatibility_procedure(name: &str) -> bool {
         name,
         "rollback"
             | "drop_partition"
+            | "add_global_index_shards"
             | "create_function"
             | "drop_function"
             | "vector_search"
@@ -1313,18 +1335,22 @@ async fn proc_create_tag_from_watermark(
     ok_result(ctx)
 }
 
-async fn proc_create_global_index(
+async fn proc_build_global_index(
     ctx: &SessionContext,
     catalog: &Arc<dyn Catalog>,
     catalog_name: &str,
     args: &HashMap<String, String>,
+    append_shards: bool,
 ) -> DFResult<DataFrame> {
     let table = get_table(catalog, catalog_name, args).await?;
     let index_column = require_arg(args, "index_column")?;
-    let index_type_arg = args
-        .get("index_type")
-        .map(String::as_str)
-        .unwrap_or(DEFAULT_GLOBAL_INDEX_TYPE);
+    let index_type_arg = if append_shards {
+        require_arg(args, "index_type")?
+    } else {
+        args.get("index_type")
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_GLOBAL_INDEX_TYPE)
+    };
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_column(index_column)
@@ -1338,13 +1364,26 @@ async fn proc_create_global_index(
         options.insert("extra_fields".into(), fields.clone());
     }
     builder.with_options(options);
-    if let Some(partitions) = args.get("partitions") {
+    if let Some(partitions) = args
+        .get("partitions")
+        .filter(|partitions| !append_shards || !partitions.trim().is_empty())
+    {
+        let syntax = if append_shards {
+            PartitionValueSyntax::AllowQuoted
+        } else {
+            PartitionValueSyntax::Trimmed
+        };
         builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(&table, partitions, syntax)?)
             .map_err(to_datafusion_error)?;
     }
-    builder.execute().await.map_err(to_datafusion_error)?;
-    ok_result(ctx)
+    if append_shards {
+        builder.append_shards().await.map_err(to_datafusion_error)?;
+        compat::boolean_success(ctx, true)
+    } else {
+        builder.execute().await.map_err(to_datafusion_error)?;
+        ok_result(ctx)
+    }
 }
 
 async fn proc_drop_global_index(
@@ -1375,7 +1414,11 @@ async fn proc_drop_global_index(
     builder.with_dry_run(dry_run);
     if let Some(partitions) = args.get("partitions") {
         builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(
+                &table,
+                partitions,
+                PartitionValueSyntax::Trimmed,
+            )?)
             .map_err(to_datafusion_error)?;
     }
     let dropped = builder.execute().await.map_err(to_datafusion_error)?;
@@ -1403,7 +1446,11 @@ async fn proc_compact(
     let mut builder = table.new_compact_builder().with_resources(resources);
     if let Some(partitions) = args.get("partitions") {
         builder = builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(
+                &table,
+                partitions,
+                PartitionValueSyntax::Trimmed,
+            )?)
             .map_err(to_datafusion_error)?;
     }
     let plan = builder
@@ -1464,9 +1511,13 @@ async fn proc_compact(
 }
 
 /// Semicolon-separated alternatives, each containing comma-separated key=value constraints.
-fn parse_partitions(table: &Table, partitions: &str) -> DFResult<Predicate> {
+fn parse_partitions(
+    table: &Table,
+    partitions: &str,
+    syntax: PartitionValueSyntax,
+) -> DFResult<Predicate> {
     let pb = PredicateBuilder::new(table.schema().fields());
-    let alternatives = parse_partition_specs(table, partitions.split(';'), false)?
+    let alternatives = parse_partition_specs(table, partitions.split(';'), syntax)?
         .into_iter()
         .map(|spec| {
             spec.into_iter()
@@ -1484,10 +1535,17 @@ fn parse_partitions(table: &Table, partitions: &str) -> DFResult<Predicate> {
 
 type PartitionSpec<'a> = Vec<(&'a str, Option<Datum>)>;
 
+#[derive(Clone, Copy)]
+enum PartitionValueSyntax {
+    Trimmed,
+    PreserveWhitespace,
+    AllowQuoted,
+}
+
 fn parse_partition_specs<'a>(
     table: &Table,
     partitions: impl IntoIterator<Item = &'a str>,
-    preserve_literal_whitespace: bool,
+    syntax: PartitionValueSyntax,
 ) -> DFResult<Vec<PartitionSpec<'a>>> {
     let partition_fields = table.schema().partition_fields();
     if partition_fields.is_empty() {
@@ -1514,7 +1572,7 @@ fn parse_partition_specs<'a>(
                 .ok_or_else(|| {
                     DataFusionError::Plan(format!("Column '{key}' is not a partition column"))
                 })?;
-            let value = if preserve_literal_whitespace
+            let value = if matches!(syntax, PartitionValueSyntax::PreserveWhitespace)
                 && matches!(
                     field.data_type(),
                     DataType::Char(_)
@@ -1536,6 +1594,11 @@ fn parse_partition_specs<'a>(
                     "Empty partitions value for column '{key}'"
                 )));
             }
+            let quoted = match syntax {
+                PartitionValueSyntax::AllowQuoted => parse_quoted_partition_value(value),
+                _ => None,
+            };
+            let value = quoted.as_deref().unwrap_or(value);
             let datum = if value == options.partition_default_name() {
                 None
             } else {
@@ -1557,6 +1620,21 @@ fn parse_partition_specs<'a>(
         alternatives.push(constraints);
     }
     Ok(alternatives)
+}
+
+fn parse_quoted_partition_value(value: &str) -> Option<String> {
+    if !value.starts_with(['\'', '"']) {
+        return None;
+    }
+    let mut tokens = Tokenizer::new(&GenericDialect {}, value).tokenize().ok()?;
+    if tokens.len() != 1 {
+        return None;
+    }
+    match tokens.pop()? {
+        Token::SingleQuotedString(value) => Some(value),
+        Token::Word(word) if word.quote_style == Some('"') => Some(word.value),
+        _ => None,
+    }
 }
 
 fn parse_partition_value(

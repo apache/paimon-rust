@@ -19,13 +19,133 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::centroid_index::{self, Generation};
+use super::data_evolution_fields::project_by_paths;
 use super::global_index_types::normalize_queryable_global_index_type;
 use super::key_normalization::canonical_partition_key;
-use super::{DataSplit, Table};
+use super::source::exclude_row_ranges;
+use super::{DataSplit, RowRange, Table};
 use crate::spec::{
-    BinaryRow, DataEvolutionIndexSourceMeta, DataField, DataFileMeta,
-    GlobalIndexColumnUpdateAction, IndexManifest, Snapshot,
+    BinaryRow, DataEvolutionIndexSourceMeta, DataField, DataFileMeta, FileKind,
+    GlobalIndexColumnUpdateAction, IndexManifest, IndexManifestEntry, ManifestEntry, Snapshot,
 };
+
+/// Find complete centroid groups to replace during a range build under IGNORE.
+pub(super) async fn stale_centroid_groups(
+    table: &Table,
+    data: &[ManifestEntry],
+    entries: &[IndexManifestEntry],
+    field: &DataField,
+) -> crate::Result<Vec<IndexManifestEntry>> {
+    // A vector-only range build counts Bitmap groups as indexed coverage.
+    // Refresh requires the same set of indexed fields as the existing group.
+    let groups = centroid_index::group(entries)?;
+    let partitioned = !table.schema().partition_keys().is_empty();
+    let mut baselines = HashMap::<_, i64>::new();
+    let mut checks = Vec::with_capacity(groups.len());
+    for group in groups {
+        let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
+        if meta
+            .extra_field_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            continue;
+        }
+        let ranges = centroid_source_ranges(&group)?;
+        let key = (
+            refresh_partition_key(partitioned, &group.router.partition),
+            group.router.bucket,
+        );
+        let earliest = ranges.iter().map(|(_, id)| *id).min().unwrap();
+        baselines
+            .entry(key)
+            .and_modify(|baseline| *baseline = (*baseline).min(earliest))
+            .or_insert(earliest);
+        checks.push((key, group, ranges));
+    }
+    if checks.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut schemas = HashMap::new();
+    let mut files = HashMap::<_, Vec<_>>::new();
+    for entry in data.iter().filter(|entry| *entry.kind() == FileKind::Add) {
+        let key = (
+            refresh_partition_key(partitioned, entry.partition()),
+            entry.bucket(),
+        );
+        let file = entry.file();
+        if file.first_row_id.is_none()
+            || baselines
+                .get(&key)
+                .is_none_or(|earliest| file.max_sequence_number <= *earliest)
+        {
+            continue;
+        }
+        if file.schema_id != table.schema().id() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = schemas.entry(file.schema_id) {
+                slot.insert(table.schema_manager().schema(file.schema_id).await?);
+            }
+        }
+        files.entry(key).or_default().push(file);
+    }
+    let lookups: HashMap<_, _> = files
+        .into_iter()
+        .map(|(key, files)| (key, FileRangeLookup::new(files)))
+        .collect();
+    let mut stale = Vec::new();
+    for (key, group, ranges) in checks {
+        let Some(lookup) = lookups.get(&key).and_then(|files| files.ranges.as_ref()) else {
+            continue;
+        };
+        if ranges.into_iter().any(|(range, baseline)| {
+            !lookup.all_overlapping(range.from(), range.to(), &mut |file| {
+                let schema = schemas
+                    .get(&file.schema_id)
+                    .map_or(table.schema(), |schema| schema.as_ref());
+                file.max_sequence_number <= baseline
+                    || file_columns_unchanged(file, schema, &[field], baseline, true)
+            })
+        }) {
+            stale.extend(group.files.into_iter().cloned());
+        }
+    }
+    Ok(stale)
+}
+
+fn centroid_source_ranges(group: &Generation<'_>) -> crate::Result<Vec<(RowRange, i64)>> {
+    let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
+    let mut populated = Vec::with_capacity(group.batches.len());
+    let mut sources = Vec::with_capacity(group.batches.len());
+    for (range, batch) in &group.batches {
+        let range = range.row_range(meta)?;
+        let sources_in_batch = batch.shards.values().chain(batch.bitmaps.values());
+        let mut earliest = i64::MAX;
+        for entry in sources_in_batch {
+            let source =
+                centroid_index::source_meta(entry.index_file.global_index_meta.as_ref().unwrap())?;
+            earliest = earliest.min(source.scan_snapshot_id());
+        }
+        populated.push(range.clone());
+        sources.push((range, earliest));
+    }
+    let router_source = centroid_index::source_meta(meta)?.scan_snapshot_id();
+    let manifest_range = RowRange::new(meta.row_range_start, meta.row_range_end);
+    sources.extend(
+        exclude_row_ranges(&[manifest_range], &populated)
+            .into_iter()
+            .map(|range| (range, router_source)),
+    );
+    Ok(sources)
+}
+
+fn refresh_partition_key(partitioned: bool, bytes: &[u8]) -> &[u8] {
+    if partitioned {
+        bytes
+    } else {
+        &[]
+    }
+}
 
 /// Under IGNORE, prove that indexed columns have not changed since the index's
 /// source snapshot. Other current update policies bypass this check.
@@ -328,20 +448,31 @@ fn file_columns_unchanged(
 ) -> bool {
     // Java aligns column sequences with the physical schema: omitted write
     // columns and row-tracking metadata do not occupy a sequence slot.
-    let fields = schema.data_file_fields(file.write_cols.as_deref());
+    let fields = if let Some(columns) = &file.write_cols {
+        let columns: Vec<_> = columns
+            .iter()
+            .filter(|name| {
+                !crate::spec::is_row_tracking_column(name)
+                    && name.as_str() != crate::spec::VALUE_KIND_FIELD_NAME
+            })
+            .cloned()
+            .collect();
+        if columns.iter().collect::<HashSet<_>>().len() != columns.len() {
+            return false;
+        }
+        let Ok(fields) = project_by_paths(schema.fields(), &columns) else {
+            return false;
+        };
+        fields
+    } else {
+        schema.data_file_fields(None)
+    };
     if fields
         .iter()
         .map(DataField::id)
         .collect::<HashSet<_>>()
         .len()
         != fields.len()
-        || file.write_cols.as_ref().is_some_and(|columns| {
-            columns.iter().any(|name| {
-                !crate::spec::is_row_tracking_column(name)
-                    && name != crate::spec::VALUE_KIND_FIELD_NAME
-                    && !schema.fields().iter().any(|field| field.name() == name)
-            })
-        })
     {
         return false;
     }
@@ -731,5 +862,34 @@ mod tests {
         file.write_cols = Some(vec!["blob".into()]);
         file.column_max_sequence_numbers = Some(vec![3]);
         assert!(file_columns_unchanged(&file, &schema, &[key], 2, true));
+    }
+
+    #[test]
+    fn indexed_column_freshness_uses_the_physical_nested_field_projection() {
+        let int = PaimonType::Int(IntType::new());
+        let schema = PaimonSchema::builder()
+            .column("key", int.clone())
+            .column(
+                "details",
+                PaimonType::Row(crate::spec::RowType::new(vec![
+                    DataField::new(2, "first".into(), int.clone()),
+                    DataField::new(3, "second".into(), int),
+                ])),
+            )
+            .build()
+            .unwrap();
+        let schema = TableSchema::new(0, &schema);
+        let key = &schema.fields()[0];
+        let mut file = test_file("nested-update.parquet", 0, 1);
+        file.max_sequence_number = 3;
+        file.write_cols = Some(vec!["details.second".into(), "details.first".into()]);
+        assert!(file_columns_unchanged(&file, &schema, &[key], 2, true));
+
+        file.write_cols.as_mut().unwrap().push("key".into());
+        file.column_max_sequence_numbers = Some(vec![3, 1]);
+        assert!(file_columns_unchanged(&file, &schema, &[key], 2, true));
+
+        file.column_max_sequence_numbers = Some(vec![1, 3]);
+        assert!(!file_columns_unchanged(&file, &schema, &[key], 2, true));
     }
 }

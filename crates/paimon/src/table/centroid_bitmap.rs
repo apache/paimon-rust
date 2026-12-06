@@ -18,7 +18,7 @@
 //! Scalar predicates over the Bitmap files of a centroid row-ID range.
 
 use super::bitmap_global_index_reader::BitmapGlobalIndexReader;
-use super::centroid_index::{self, Generation};
+use super::centroid_index::{self, Batch, Generation};
 use crate::btree::key_serde::normalize_key_literal;
 use crate::spec::{
     validate_datum_matches_type, DataField, DataType, Datum, IndexManifestEntry, Predicate,
@@ -28,7 +28,7 @@ use crate::table::{index_file_path::IndexFileLocation, Table};
 use crate::{Error, Result};
 use futures::future::BoxFuture;
 use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -147,9 +147,6 @@ impl BitmapPredicate {
         predicate: &Predicate,
         catalog_schema: &mut Option<TableSchema>,
     ) -> Result<Option<Self>> {
-        let Some(schema_id) = group.bitmap_schema_id else {
-            return Ok(None);
-        };
         let allowed = group
             .router
             .index_file
@@ -162,12 +159,22 @@ impl BitmapPredicate {
         let Some(bound) = Self::bind(predicate, table.schema().fields(), allowed) else {
             return Ok(None);
         };
-        if schema_id != table.schema().id()
-            && !bound
-                .matches_build_schema(table, schema_id, catalog_schema)
-                .await?
-        {
+        let schemas: HashSet<_> = group
+            .batches
+            .values()
+            .filter_map(|batch| batch.bitmap_schema_id)
+            .collect();
+        if schemas.is_empty() {
             return Ok(None);
+        }
+        for schema_id in schemas {
+            if schema_id != table.schema().id()
+                && !bound
+                    .matches_build_schema(table, schema_id, catalog_schema)
+                    .await?
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(bound))
     }
@@ -175,13 +182,14 @@ impl BitmapPredicate {
     pub(super) async fn matching(
         &self,
         table: &Table,
-        group: &Generation<'_>,
+        batch: &Batch<'_>,
+        batch_size: u64,
     ) -> Result<RoaringTreemap> {
         let rows = self
-            .evaluate(table, &group.bitmaps, &mut HashMap::new())
+            .evaluate(table, &batch.bitmaps, &mut HashMap::new())
             .await?;
         let count = rows.len();
-        if count > group.vector_count {
+        if count > batch.vector_count {
             return Err(centroid_index::invalid(
                 "Centroid bitmap contains invalid row IDs",
             ));
@@ -189,10 +197,10 @@ impl BitmapPredicate {
         if count != 0 {
             // Check the compressed cardinality inside populated shards without
             // expanding positions in centroids that the query may never probe.
-            let covered = group
+            let covered = batch
                 .shards
                 .keys()
-                .filter_map(|&centroid| position_range(group.range_size, centroid))
+                .filter_map(|&centroid| position_range(batch_size, centroid))
                 .map(|range| rows.range_cardinality(range))
                 .sum::<u64>();
             if covered != count {
@@ -277,28 +285,40 @@ pub(super) fn rows_for_centroid(
     let Some(range) = position_range(range_size, centroid) else {
         return RoaringTreemap::new();
     };
-    let (start, end) = (*range.start(), *range.end());
+    relative_rows(rows, *range.start(), *range.end())
+}
+
+pub(super) fn relative_rows(rows: &RoaringTreemap, start: u64, end: u64) -> RoaringTreemap {
     let (first_partition, last_partition) = ((start >> 32) as u32, (end >> 32) as u32);
-    rows.bitmaps()
+    let mut result = RoaringTreemap::new();
+    for (partition, bitmap) in rows
+        .bitmaps()
         .skip_while(|(partition, _)| *partition < first_partition)
         .take_while(|(partition, _)| *partition <= last_partition)
-        .flat_map(|(partition, bitmap)| {
-            let from = if partition == first_partition {
-                start as u32
+    {
+        let from = if partition == first_partition {
+            start as u32
+        } else {
+            0
+        };
+        let to = if partition == last_partition {
+            end as u32
+        } else {
+            u32::MAX
+        };
+        let relative = |row| (u64::from(partition) << 32) + u64::from(row) - start;
+        let mut selected = bitmap.range(from..=to);
+        while let Some(range) = selected.next_range() {
+            let from = relative(*range.start());
+            let to = relative(*range.end());
+            if from == to {
+                result.insert(from);
             } else {
-                0
-            };
-            let to = if partition == last_partition {
-                end as u32
-            } else {
-                u32::MAX
-            };
-            let base = u64::from(partition) << 32;
-            bitmap
-                .range(from..=to)
-                .map(move |row| base + u64::from(row) - start)
-        })
-        .collect()
+                result.insert_range(from..=to);
+            }
+        }
+    }
+    result
 }
 
 fn equality_literals(data_type: &DataType, literals: &[Datum]) -> Option<Vec<Datum>> {
@@ -360,6 +380,17 @@ mod tests {
             RoaringTreemap::from([0])
         );
         assert!(rows_for_centroid(&limit_rows, limit, 2).is_empty());
+
+        let mut dense = RoaringTreemap::new();
+        dense.insert_range(boundary - 100_000..boundary + 100_000);
+        dense.remove(boundary + 10);
+        let mut expected = RoaringTreemap::new();
+        expected.insert_range(0..100_001);
+        expected.remove(50_010);
+        assert_eq!(
+            relative_rows(&dense, boundary - 50_000, boundary + 50_000),
+            expected
+        );
     }
 
     #[tokio::test]
