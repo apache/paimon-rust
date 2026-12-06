@@ -233,10 +233,7 @@ enum Container {
 impl Container {
     fn cardinality(&self) -> usize {
         match self {
-            Container::Ranges(ranges) => ranges
-                .iter()
-                .map(|(start, end)| usize::from(*end) - usize::from(*start) + 1)
-                .sum(),
+            Container::Ranges(ranges) => ranges_cardinality(ranges),
             Container::Words(words) => words.iter().map(|word| word.count_ones() as usize).sum(),
         }
     }
@@ -268,12 +265,25 @@ impl Container {
     }
 
     /// OR `other` into `self`. A bitset on either side makes the result a
-    /// bitset; two range lists stay a normalized range list.
+    /// bitset. Two range lists stay a range list until encoding would write
+    /// them as a bitset; then they become one, as they would after an
+    /// encode and decode, so fragmented unions don't rescan a long list.
     fn union(&mut self, other: Container) {
         match (&mut *self, other) {
             (Container::Ranges(own), Container::Ranges(input)) => {
-                own.extend(input);
-                normalize_ranges(own);
+                match input.as_slice() {
+                    [range] => insert_range(own, *range),
+                    _ => *own = merge_ranges(own, &input),
+                }
+                // Fewer runs always encode as runs or an array, so the
+                // cardinality is only summed once the list gets this long.
+                if own.len() >= BITSET_MIN_RUNS
+                    && container_kind(ranges_cardinality(own), own.len()) == BITSET_CONTAINER
+                {
+                    let mut words = Box::new([0u64; 1024]);
+                    set_ranges(&mut words, own);
+                    *self = Container::Words(words);
+                }
             }
             (Container::Words(own), Container::Ranges(input)) => set_ranges(own, &input),
             (Container::Words(own), Container::Words(input)) => {
@@ -324,6 +334,69 @@ fn set_ranges(words: &mut [u64; 1024], ranges: &[(u16, u16)]) {
             words[last] |= tail;
         }
     }
+}
+
+fn ranges_cardinality(ranges: &[(u16, u16)]) -> usize {
+    ranges
+        .iter()
+        .map(|(start, end)| usize::from(*end) - usize::from(*start) + 1)
+        .sum()
+}
+
+const RUN_CONTAINER: u8 = 0;
+const BITSET_CONTAINER: u8 = 1;
+const ARRAY_CONTAINER: u8 = 2;
+/// The fewest runs whose run encoding is over 8 KiB, below which
+/// `container_kind` never picks a bitset.
+const BITSET_MIN_RUNS: usize = 2048;
+
+/// The container type Java's serializer picks for a 16-bit container,
+/// by the smaller of its run, array and 8 KiB bitset encodings.
+fn container_kind(cardinality: usize, runs: usize) -> u8 {
+    let array_bytes = cardinality * 2;
+    let run_bytes = 2 + runs * 4;
+    if run_bytes <= array_bytes && run_bytes <= 8192 {
+        RUN_CONTAINER
+    } else if array_bytes <= 8192 {
+        ARRAY_CONTAINER
+    } else {
+        BITSET_CONTAINER
+    }
+}
+
+/// Add one range to a normalized range list in place, merging the ranges
+/// it overlaps or touches.
+fn insert_range(ranges: &mut Vec<(u16, u16)>, (start, end): (u16, u16)) {
+    // The first range that ends at or after `start - 1`, and the first that
+    // starts after `end + 1`; the ones in between join the new range.
+    let from = ranges.partition_point(|r| u32::from(r.1) + 1 < u32::from(start));
+    let to = ranges.partition_point(|r| u32::from(r.0) <= u32::from(end) + 1);
+    if from == to {
+        ranges.insert(from, (start, end));
+    } else {
+        ranges[from] = (start.min(ranges[from].0), end.max(ranges[to - 1].1));
+        ranges.drain(from + 1..to);
+    }
+}
+
+/// Union of two normalized range lists in one pass.
+fn merge_ranges(left: &[(u16, u16)], right: &[(u16, u16)]) -> Vec<(u16, u16)> {
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(left.len() + right.len());
+    let (mut l, mut r) = (0, 0);
+    while l < left.len() || r < right.len() {
+        let next = if r == right.len() || (l < left.len() && left[l] <= right[r]) {
+            l += 1;
+            left[l - 1]
+        } else {
+            r += 1;
+            right[r - 1]
+        };
+        match merged.last_mut() {
+            Some(last) if u32::from(next.0) <= u32::from(last.1) + 1 => last.1 = last.1.max(next.1),
+            _ => merged.push(next),
+        }
+    }
+    merged
 }
 
 fn normalize_ranges(ranges: &mut Vec<(u16, u16)>) {
@@ -508,20 +581,12 @@ fn encode(values: &Ranges) -> crate::Result<Vec<u8>> {
     out.extend_from_slice(&count.to_le_bytes());
     for container in values.values() {
         let cardinality = container.cardinality();
-        let array_bytes = cardinality * 2;
-        let run_bytes = 2 + container.run_count() * 4;
-        let kind = if run_bytes <= array_bytes && run_bytes <= 8192 {
-            0
-        } else if array_bytes <= 8192 {
-            2
-        } else {
-            1
-        };
+        let kind = container_kind(cardinality, container.run_count());
         out.push(1); // non-null
         out.push(kind);
         out.extend_from_slice(&(cardinality as u32).to_le_bytes());
         match (kind, container) {
-            (0, _) => {
+            (RUN_CONTAINER, _) => {
                 let ranges = container.ranges();
                 out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
                 for &(start, end) in ranges.iter() {
@@ -531,12 +596,12 @@ fn encode(values: &Ranges) -> crate::Result<Vec<u8>> {
             }
             // The dense shape writes its words straight through, without
             // per-bit expansion on either side of the union.
-            (1, Container::Words(words)) => {
+            (BITSET_CONTAINER, Container::Words(words)) => {
                 for word in words.iter() {
                     out.extend_from_slice(&word.to_le_bytes());
                 }
             }
-            (1, Container::Ranges(ranges)) => {
+            (BITSET_CONTAINER, Container::Ranges(ranges)) => {
                 let mut words = [0u64; 1024];
                 set_ranges(&mut words, ranges);
                 for word in words {
@@ -838,5 +903,102 @@ mod tests {
         assert_eq!(single(&agg), None);
         agg.agg(&input, 1).unwrap();
         assert_eq!(single(&agg), Some(other));
+    }
+
+    /// Runs of three values one apart: 2047 of them still encode as runs,
+    /// the 2048th makes encoding pick a bitset, and the union follows.
+    #[test]
+    fn promotes_a_fragmented_union_where_encoding_writes_a_bitset() {
+        let base = 1u64 << 40;
+        let run = |k: u64| (0..3).map(move |i| base + 4 * k + i);
+        let rows: Vec<Vec<u8>> = (0..2048)
+            .map(|k| encode(&ranges_from_values(run(k))).unwrap())
+            .collect();
+        let input = BinaryArray::from(
+            rows.iter()
+                .map(|row| Some(row.as_slice()))
+                .collect::<Vec<_>>(),
+        );
+        let mut agg = Roaring64Agg::new(
+            "bitmap",
+            &DataType::VarBinary(VarBinaryType::new(VarBinaryType::MAX_LENGTH).unwrap()),
+        )
+        .unwrap();
+        for row in 0..rows.len() {
+            agg.agg(&input, row).unwrap();
+            let runs = row as u64 + 1;
+            if runs < 2047 {
+                continue;
+            }
+            let Some(Accumulator::Ranges(values)) = &agg.value else {
+                panic!("the union is not decoded");
+            };
+            assert_eq!(
+                matches!(values[&key(base)], Container::Words(_)),
+                runs == 2048
+            );
+            let output = agg.result().unwrap();
+            let output = output.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let expected = encode(&ranges_from_values((0..runs).flat_map(run))).unwrap();
+            assert_eq!(output.value(0), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn unions_single_values_two_apart_into_the_encoded_bitset() {
+        let values: Vec<u64> = (0..5000).map(|i| (1u64 << 40) + 2 * i).collect();
+        let rows: Vec<Vec<u8>> = values
+            .iter()
+            .map(|&value| encode(&ranges_from_values([value])).unwrap())
+            .collect();
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let output = union_rows(&rows);
+        assert_eq!(output, encode(&ranges_from_values(values)).unwrap());
+    }
+
+    type RangePair = (&'static [(u16, u16)], &'static [(u16, u16)]);
+
+    #[test]
+    fn merge_and_insert_ranges_match_sort_and_normalize() {
+        let cases: [RangePair; 6] = [
+            (&[], &[]),
+            (&[(1, 3)], &[]),
+            (&[], &[(0, 0), (65535, 65535)]),
+            (&[(0, 2), (10, 20)], &[(3, 4), (8, 9), (21, 21)]),
+            (&[(5, 100)], &[(0, 6), (50, 60), (99, 200)]),
+            (&[(0, 0), (2, 2), (4, 4)], &[(1, 1), (3, 3), (6, 65535)]),
+        ];
+        for (left, right) in cases {
+            let mut expected = [left, right].concat();
+            normalize_ranges(&mut expected);
+            assert_eq!(merge_ranges(left, right), expected, "{left:?} {right:?}");
+            let mut inserted = left.to_vec();
+            for &range in right {
+                insert_range(&mut inserted, range);
+            }
+            assert_eq!(inserted, expected, "{left:?} {right:?}");
+        }
+
+        let mut seed = 1u32;
+        let mut range = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let start = (seed >> 22) as u16;
+            (start, start.saturating_add((seed % 4) as u16))
+        };
+        for round in 0..500 {
+            let mut left: Vec<(u16, u16)> = (0..round % 50).map(|_| range()).collect();
+            normalize_ranges(&mut left);
+            let right: Vec<(u16, u16)> = (0..1 + round % 3).map(|_| range()).collect();
+            let mut normalized_right = right.clone();
+            normalize_ranges(&mut normalized_right);
+            let mut expected = [left.as_slice(), right.as_slice()].concat();
+            normalize_ranges(&mut expected);
+            assert_eq!(merge_ranges(&left, &normalized_right), expected);
+            let mut inserted = left.clone();
+            for &range in &right {
+                insert_range(&mut inserted, range);
+            }
+            assert_eq!(inserted, expected);
+        }
     }
 }
