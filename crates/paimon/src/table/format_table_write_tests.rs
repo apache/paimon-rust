@@ -35,7 +35,7 @@ use crate::spec::{
     BooleanType, DataType, DecimalType, IntType, Schema, TableSchema, VarBinaryType, VarCharType,
 };
 
-fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]) -> Table {
+fn format_table_schema(partitioned: bool, options: &[(&str, &str)]) -> Schema {
     let mut builder = Schema::builder();
     if partitioned {
         builder = builder.column("dt", DataType::VarChar(VarCharType::string_type()));
@@ -50,11 +50,15 @@ fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]
     for (key, value) in options {
         builder = builder.option(*key, *value);
     }
+    builder.build().unwrap()
+}
+
+fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]) -> Table {
     Table::new(
         io,
         Identifier::new("default", "format_write"),
         location.to_string(),
-        TableSchema::new(0, &builder.build().unwrap()),
+        TableSchema::new(0, &format_table_schema(partitioned, options)),
         None,
     )
 }
@@ -232,23 +236,42 @@ async fn append_partitioned_table_writes_data_without_partition_column() {
 #[cfg(all(feature = "storage-fs", not(windows)))]
 #[tokio::test]
 async fn partitioned_format_table_reads_through_local_file_uri() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("format");
-    let path = path.to_str().unwrap();
-    let io = FileIOBuilder::new("file").build().unwrap();
-    append(
-        &table(io.clone(), path, true, &[]),
-        &batch(&[("a", 1), ("b", 2)]),
-    )
-    .await;
+    use crate::catalog::{Catalog, FileSystemCatalog};
+    use crate::{CatalogOptions, Options};
 
-    for location in [
-        path.to_string(),
-        format!("file:{path}"),
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().to_str().unwrap();
+    let open_catalog = |warehouse: &str| {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, warehouse);
+        FileSystemCatalog::new(options).unwrap()
+    };
+    let catalog = open_catalog(path);
+    catalog
+        .create_database("demo", false, HashMap::new())
+        .await
+        .unwrap();
+    let identifier = Identifier::new("demo", "data");
+    catalog
+        .create_table(&identifier, format_table_schema(true, &[]), false)
+        .await
+        .unwrap();
+    let table = catalog.get_table(&identifier).await.unwrap();
+    append(&table, &batch(&[("a", 1), ("b", 2)])).await;
+
+    for uri in [
         format!("file://{path}"),
+        format!("file:{path}"),
+        path.to_string(),
     ] {
-        let table = table(io.clone(), &location, true, &[]);
-        assert_eq!(ids(&table).await, [1, 2], "location {location}");
+        for suffix in ["", "/"] {
+            let warehouse = format!("{uri}{suffix}");
+            let table = open_catalog(&warehouse)
+                .get_table(&identifier)
+                .await
+                .unwrap();
+            assert_eq!(ids(&table).await, [1, 2], "warehouse {warehouse}");
+        }
     }
 }
 
