@@ -308,20 +308,20 @@ impl FieldAggregator for SumAgg {
         true
     }
 
-    fn retraction_result(&self) -> crate::Result<Option<ArrayRef>> {
+    fn retraction_result(&self) -> crate::Result<ArrayRef> {
         macro_rules! negate_integer {
             ($acc:expr) => {
                 match $acc {
-                    // A checked sum at its minimum has no retracted value.
-                    Some(value) if self.fail_on_overflow => match value.checked_neg() {
-                        Some(negated) => Some(negated),
-                        None => return Ok(None),
-                    },
+                    Some(value) if self.fail_on_overflow => Some(
+                        value
+                            .checked_neg()
+                            .ok_or_else(|| overflow_error("sum", &self.field_name))?,
+                    ),
                     other => other.map(|value| value.wrapping_neg()),
                 }
             };
         }
-        Ok(Some(match &self.state {
+        Ok(match &self.state {
             SumState::I8(acc) => Arc::new(Int8Array::from(vec![negate_integer!(*acc)])),
             SumState::I16(acc) => Arc::new(Int16Array::from(vec![negate_integer!(*acc)])),
             SumState::I32(acc) => Arc::new(Int32Array::from(vec![negate_integer!(*acc)])),
@@ -338,7 +338,7 @@ impl FieldAggregator for SumAgg {
                     .filter(|v| decimal_fits_precision(*v, *precision));
                 decimal_array(*precision, *scale, fitted, "sum", &self.field_name)?
             }
-        }))
+        })
     }
 }
 

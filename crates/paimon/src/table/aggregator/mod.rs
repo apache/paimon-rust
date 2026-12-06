@@ -126,10 +126,8 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
 
     /// The cell of a retract result built only from retractions. A later merge
     /// retracts this value again, so it must undo the accumulated retractions.
-    /// Returns `None` when no retracted value undoes them, as for a checked
-    /// sum at its minimum.
-    fn retraction_result(&self) -> crate::Result<Option<ArrayRef>> {
-        self.result().map(Some)
+    fn retraction_result(&self) -> crate::Result<ArrayRef> {
+        self.result()
     }
 }
 

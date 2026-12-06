@@ -207,8 +207,22 @@ async fn required_sum_with_skipped_sequence_group() {
     assert_eq!(amounts(&table).await, vec![Some(22)]);
 }
 
-/// Retractions that sum to the minimum of a checked sum have no value to
-/// retract, so they are kept as an add of their sum.
+async fn try_write(
+    table: &Table,
+    rows: &[(RowKind, i64, Option<i32>)],
+    required: bool,
+) -> paimon::Result<()> {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write()?;
+    writer.write_arrow_batch(&batch(rows, required)).await?;
+    let messages = writer.prepare_commit().await?;
+    builder.new_commit().commit(messages).await
+}
+
+/// Retractions that sum to the minimum of a checked sum merge with the
+/// inserts of the same commit. When a key only has such retractions, no
+/// retraction can represent them, so the commit fails as in Java
+/// (apache/paimon#11636) and the key does not become a row.
 #[tokio::test]
 async fn checked_sum_retracted_to_its_minimum() {
     let inserts = [
@@ -220,28 +234,22 @@ async fn checked_sum_retracted_to_its_minimum() {
         (UpdateBefore, i64::MAX, Some(4)),
         (UpdateBefore, 1, Some(5)),
     ];
+    let options = [
+        ("bucket", "1"),
+        ("fields.amount.sum.fail-on-overflow", "true"),
+    ];
     for required in [false, true] {
-        for split in [false, true] {
-            let table = table_with(
-                required,
-                &[
-                    ("bucket", "1"),
-                    ("fields.amount.sum.fail-on-overflow", "true"),
-                ],
-            )
-            .await;
-            if split {
-                write(&table, &inserts, required).await;
-                write(&table, &retractions, required).await;
-            } else {
-                write(&table, &[&inserts[..], &retractions[..]].concat(), required).await;
-            }
-            assert_eq!(amounts(&table).await, vec![Some(-1)]);
-            compact(&table).await;
-            assert_eq!(amounts(&table).await, vec![Some(-1)]);
-            write(&table, &[(UpdateBefore, -1, Some(6))], required).await;
-            assert_eq!(amounts(&table).await, vec![Some(0)]);
-        }
+        let table = table_with(required, &options).await;
+        write(&table, &[&inserts[..], &retractions[..]].concat(), required).await;
+        assert_eq!(amounts(&table).await, vec![Some(-1)]);
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(-1)]);
+        write(&table, &[(UpdateBefore, -1, Some(6))], required).await;
+        assert_eq!(amounts(&table).await, vec![Some(0)]);
+
+        let table = table_with(required, &options).await;
+        assert!(try_write(&table, &retractions, required).await.is_err());
+        assert_eq!(amounts(&table).await, Vec::<Option<i64>>::new());
     }
 }
 
