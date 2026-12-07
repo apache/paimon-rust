@@ -988,3 +988,42 @@ async fn append_table_streams_from_each_startup_mode() {
         assert_eq!(values(&table, plan).await, vec![(4, 40)], "{options:?}");
     }
 }
+
+#[tokio::test]
+async fn append_overwrite_follow_up_streams_added_files_only_when_enabled() {
+    let name = "memory:/stream-append-overwrite";
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .build()
+        .unwrap();
+    let (file_io, table) = memory_table(name, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, name).await;
+    persist_table_schema(&file_io, name, table.schema()).await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    let builder = table.new_write_builder().with_overwrite();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&make_batch(vec![2], vec![20]))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder
+        .new_commit()
+        .overwrite(messages, None)
+        .await
+        .unwrap();
+
+    let mut default_scan = table.new_stream_scan().unwrap();
+    default_scan.restore(Some(2)).unwrap();
+    assert!(default_scan.plan().await.unwrap().is_none());
+    assert_eq!(default_scan.checkpoint(), Some(3));
+
+    let enabled = with_options(&table, &[("streaming-read-append-overwrite", "true")]);
+    let mut scan = enabled.new_stream_scan().unwrap();
+    scan.restore(Some(2)).unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert_eq!(values(&enabled, plan).await, vec![(2, 20)]);
+    assert_eq!(scan.checkpoint(), Some(3));
+}
