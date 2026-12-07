@@ -89,6 +89,16 @@ where
             .saturating_add(value_weight)
     }
 
+    /// Return an admitted value without starting or waiting for a load.
+    pub(super) fn get_if_ready(&self, key: &K) -> Option<Arc<V>> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entries.get(key)?;
+        if entry.weight.load(Ordering::Relaxed) == entry.base_weight {
+            return None;
+        }
+        entry.value.get().cloned()
+    }
+
     pub(super) async fn get_or_try_insert_with<E, F, Fut, W>(
         &self,
         key: Option<K>,
@@ -284,6 +294,7 @@ mod tests {
 
         assert_eq!(loads.load(Ordering::Relaxed), 1);
         assert_eq!(weights.load(Ordering::Relaxed), 1);
+        assert_eq!(*cache.get_if_ready(&"shared".to_string()).unwrap(), 7);
     }
 
     #[tokio::test]
@@ -306,6 +317,7 @@ mod tests {
                 .await
         });
         started_rx.await.unwrap();
+        assert!(cache.get_if_ready(&"cancelled".to_string()).is_none());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
 
@@ -436,5 +448,7 @@ mod tests {
 
         assert_eq!(small_loads.load(Ordering::Relaxed), 1);
         assert_eq!(oversized_loads.load(Ordering::Relaxed), 2);
+        assert!(cache.get_if_ready(&"oversized".to_string()).is_none());
+        assert_eq!(*cache.get_if_ready(&"small".to_string()).unwrap(), 1);
     }
 }
