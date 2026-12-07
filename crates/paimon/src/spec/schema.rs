@@ -461,13 +461,24 @@ impl TableSchema {
         // Operate on an owned field list, then write it back.
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
+        // Keep sequence names intact across renames until the ALTER batch is complete.
+        let mut renamed_sequence_fields: Option<Vec<String>> = None;
+        let mut java_sequence_fields_before_rename = None;
 
         for change in changes {
             match change {
                 SchemaChange::SetOption { key, value } => {
+                    if key == SEQUENCE_FIELD_OPTION {
+                        renamed_sequence_fields = None;
+                        java_sequence_fields_before_rename = None;
+                    }
                     new_schema.options.insert(key, value);
                 }
                 SchemaChange::RemoveOption { key } => {
+                    if key == SEQUENCE_FIELD_OPTION {
+                        renamed_sequence_fields = None;
+                        java_sequence_fields_before_rename = None;
+                    }
                     new_schema.options.remove(&key);
                 }
                 SchemaChange::UpdateComment { comment } => {
@@ -562,6 +573,35 @@ impl TableSchema {
                             column: new_name,
                         });
                     }
+                    if name != new_name {
+                        java_sequence_fields_before_rename.get_or_insert_with(|| {
+                            let Some(option) = new_schema.options.get(SEQUENCE_FIELD_OPTION) else {
+                                return Vec::new();
+                            };
+                            // Java cannot read legacy schemas containing blank field names.
+                            if fields
+                                .iter()
+                                .any(|field| is_java_whitespace_only(field.name()))
+                            {
+                                return Vec::new();
+                            }
+                            java_sequence_field_ids(option, &fields).unwrap_or_default()
+                        });
+                        if let Some(sequence_fields) = &mut renamed_sequence_fields {
+                            rename_in_keys(sequence_fields, name, &new_name);
+                        } else {
+                            let core_options = new_schema.core_options();
+                            let sequence_fields = core_options.sequence_fields();
+                            if sequence_fields.contains(&name) {
+                                let mut sequence_fields = sequence_fields
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>();
+                                rename_in_keys(&mut sequence_fields, name, &new_name);
+                                renamed_sequence_fields = Some(sequence_fields);
+                            }
+                        }
+                    }
                     fields[idx] = fields[idx].clone().with_name(new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
                     rename_in_option_list(
@@ -570,17 +610,8 @@ impl TableSchema {
                         name,
                         &new_name,
                     );
-                    rename_in_option_list(
-                        &mut new_schema.options,
-                        SEQUENCE_FIELD_OPTION,
-                        name,
-                        &new_name,
-                    );
-                    // Field-scoped options encode column names in the key
-                    // (`fields.<col>.aggregate-function`, `fields.<cols>.sequence-group`,
-                    // ...) and, for field-list options, in the value too, so they
-                    // must be rewritten as well, mirroring Java
-                    // `SchemaManager.applyRenameColumnsToOptions`.
+                    // Field-scoped options can reference the column in their keys
+                    // or in values that list top-level fields.
                     rename_field_scoped_options(&mut new_schema.options, name, &new_name);
                 }
                 SchemaChange::DropColumn { field_names } => {
@@ -621,7 +652,11 @@ impl TableSchema {
                                 ),
                             });
                         }
-                        if core_options.sequence_fields().contains(&name) {
+                        let is_sequence_field = renamed_sequence_fields.as_ref().map_or_else(
+                            || core_options.sequence_fields().contains(&name),
+                            |sequence_fields| sequence_fields.iter().any(|field| field == name),
+                        );
+                        if is_sequence_field {
                             return Err(crate::Error::Unsupported {
                                 message: format!(
                                     "Cannot drop column '{name}' referenced by '{SEQUENCE_FIELD_OPTION}'"
@@ -789,6 +824,27 @@ impl TableSchema {
                     apply_move(&mut fields, &column_move, full_name)?;
                 }
             }
+        }
+
+        if let Some(sequence_fields) = renamed_sequence_fields {
+            if let Some(name) = sequence_fields
+                .iter()
+                .find(|name| name.contains(',') || name.trim() != name.as_str())
+            {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Cannot represent column '{name}' in '{SEQUENCE_FIELD_OPTION}'."
+                    ),
+                });
+            }
+            new_schema
+                .options
+                .insert(SEQUENCE_FIELD_OPTION.to_string(), sequence_fields.join(","));
+        }
+        if let Some(java_field_ids) =
+            java_sequence_fields_before_rename.filter(|ids| !ids.is_empty())
+        {
+            preserve_java_sequence_fields(&mut new_schema.options, &fields, &java_field_ids)?;
         }
 
         // Java rebuilds Schema after ALTER, reapplying the key option even if
@@ -1069,8 +1125,82 @@ fn rename_in_keys(keys: &mut [String], old: &str, new: &str) {
     }
 }
 
-/// Rename a column inside a comma-separated column-list option (`bucket-key`,
-/// `sequence.field`), if the option is set and references the column.
+fn sequence_field_ids<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    fields: &[DataField],
+) -> Option<Vec<i32>> {
+    names
+        .into_iter()
+        .map(|name| field_index(fields, name).map(|index| fields[index].id()))
+        .collect()
+}
+
+fn java_sequence_field_ids(value: &str, fields: &[DataField]) -> Option<Vec<i32>> {
+    // Java String.split(",") drops trailing empty tokens. String.trim() then
+    // removes code points up to U+0020 from both ends of each name.
+    let names = value
+        .trim_end_matches(',')
+        .split(',')
+        .map(trim_java_sequence_field);
+    if names.clone().any(is_java_whitespace_only) {
+        return None;
+    }
+    sequence_field_ids(names, fields)
+}
+
+fn trim_java_sequence_field(name: &str) -> &str {
+    name.trim_matches(|ch| ch <= '\u{20}')
+}
+
+fn preserve_java_sequence_fields(
+    options: &mut HashMap<String, String>,
+    fields: &[DataField],
+    java_field_ids: &[i32],
+) -> crate::Result<()> {
+    if java_sequence_field_ids(&options[SEQUENCE_FIELD_OPTION], fields).as_deref()
+        == Some(java_field_ids)
+    {
+        return Ok(());
+    }
+
+    let incompatible = || {
+        crate::Error::ConfigInvalid {
+        message: format!(
+            "Cannot preserve '{SEQUENCE_FIELD_OPTION}' bindings in both Rust and Java after renaming columns."
+        ),
+    }
+    };
+    let rust_field_ids = sequence_field_ids(CoreOptions::new(options).sequence_fields(), fields);
+    // Keep each entry that still works in Java. Other entries can use a
+    // different spelling, such as an NBSP-prefixed name that Rust trims.
+    let mut entries = options[SEQUENCE_FIELD_OPTION].split(',');
+    let names = java_field_ids
+        .iter()
+        .map(|id| {
+            let java_name = fields.iter().find(|field| field.id() == *id)?.name();
+            Some(
+                entries
+                    .next()
+                    .filter(|entry| trim_java_sequence_field(entry) == java_name)
+                    .unwrap_or(java_name),
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(incompatible)?;
+    let value = names.join(",");
+    if java_sequence_field_ids(&value, fields).as_deref() != Some(java_field_ids) {
+        return Err(incompatible());
+    }
+    options.insert(SEQUENCE_FIELD_OPTION.to_string(), value);
+    if rust_field_ids.is_some()
+        && sequence_field_ids(CoreOptions::new(options).sequence_fields(), fields) != rust_field_ids
+    {
+        return Err(incompatible());
+    }
+    Ok(())
+}
+
+/// Rename an exact entry in the comma-separated bucket key option.
 ///
 /// Mirrors Java `SchemaManager.applyRenameColumnsToOptions`.
 fn rename_in_option_list(
@@ -5715,9 +5845,132 @@ mod tests {
     }
 
     #[test]
+    fn test_sequence_field_rename_through_temporary_names() {
+        use crate::spec::SchemaChange;
+
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("t0", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .column("other_ts", DataType::Int(IntType::new()))
+                .column("amount", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, "t0, ts")
+                .build()
+                .unwrap(),
+        );
+
+        for temporary in [" other_ts ", "other_ts,amount"] {
+            let rename = SchemaChange::rename_column("ts".into(), temporary.into());
+            let error = table.apply_changes(vec![rename.clone()]).unwrap_err();
+            assert!(matches!(error, crate::Error::ConfigInvalid { message }
+                if message == format!("Cannot represent column '{temporary}' in '{SEQUENCE_FIELD_OPTION}'.")));
+
+            let updated = table
+                .apply_changes(vec![
+                    rename.clone(),
+                    SchemaChange::rename_column(temporary.into(), "stamp".into()),
+                    SchemaChange::rename_column("other_ts".into(), "ts".into()),
+                ])
+                .unwrap();
+            assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t0,stamp");
+
+            let drop = SchemaChange::drop_column(temporary.into());
+            let error = table
+                .apply_changes(vec![rename.clone(), drop.clone()])
+                .unwrap_err();
+            assert!(error.to_string().contains("referenced by 'sequence.field'"));
+
+            let replaced = table
+                .apply_changes(vec![
+                    rename.clone(),
+                    SchemaChange::set_option(SEQUENCE_FIELD_OPTION.into(), "t0, other_ts".into()),
+                    drop.clone(),
+                ])
+                .unwrap();
+            assert_eq!(replaced.options()[SEQUENCE_FIELD_OPTION], "t0, other_ts");
+
+            let reset = table
+                .apply_changes(vec![
+                    rename,
+                    SchemaChange::remove_option(SEQUENCE_FIELD_OPTION.into()),
+                    drop,
+                ])
+                .unwrap();
+            assert!(!reset.options().contains_key(SEQUENCE_FIELD_OPTION));
+        }
+    }
+
+    #[test]
+    fn test_rename_sequence_fields_with_different_java_spellings() {
+        use crate::spec::SchemaChange;
+
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("\u{a0}ts", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .column("\u{1c}version", DataType::Int(IntType::new()))
+                .column("version", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, "\u{a0}ts,\u{1c}version")
+                .build()
+                .unwrap(),
+        );
+        let renamed = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("\u{a0}ts".into(), "\u{a0}stamp".into()),
+                SchemaChange::rename_column("ts".into(), "stamp".into()),
+                SchemaChange::rename_column("\u{1c}version".into(), "\u{1c}ordering".into()),
+                SchemaChange::rename_column("version".into(), "ordering".into()),
+            ])
+            .unwrap();
+        assert_eq!(
+            renamed.options()[SEQUENCE_FIELD_OPTION],
+            "\u{a0}stamp,\u{1c}ordering"
+        );
+    }
+
+    #[test]
+    fn test_rename_legacy_sequence_field() {
+        use crate::spec::SchemaChange;
+
+        // Rust can read the empty name in the first schema. Java can read the
+        // NBSP-prefixed name in the second one.
+        for (name, option) in [("", "t0,"), ("\u{a0}ts", "t0,\u{a0}ts")] {
+            let table = TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .column("t0", DataType::Int(IntType::new()))
+                    .column("ts", DataType::Int(IntType::new()))
+                    .primary_key(["id"])
+                    .build()
+                    .unwrap(),
+            );
+            // Load a stored schema: CREATE rejects the legacy empty field name.
+            let mut json = serde_json::to_value(table).unwrap();
+            json["fields"][2]["name"] = name.into();
+            json["options"][SEQUENCE_FIELD_OPTION] = option.into();
+            let table: TableSchema = serde_json::from_value(json).unwrap();
+            table.validate_resolved_structure().unwrap();
+
+            let updated = table
+                .apply_changes(vec![SchemaChange::rename_column(
+                    name.into(),
+                    "stamp".into(),
+                )])
+                .unwrap();
+            assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t0,stamp");
+            assert_eq!(updated.fields()[2].id(), table.fields()[2].id());
+        }
+    }
+
+    #[test]
     fn test_rename_column_rewrites_nested_key_options() {
-        // Same rationale as the sequence-group test: `nested-key` cannot be
-        // created through Rust, but Java-written tables carry it.
         let table_schema = TableSchema::new(
             0,
             &Schema::builder()
@@ -5742,7 +5995,7 @@ mod tests {
                 .options()
                 .get("fields.info.nested-key")
                 .map(String::as_str),
-            Some("area")
+            Some("region")
         );
         assert_eq!(new_schema.options().get("fields.profile.nested-key"), None);
     }
