@@ -113,7 +113,10 @@ impl ManifestSidecarSelection {
 
     pub(crate) async fn read_bytes(&self, file_io: &FileIO, manifest_path: &str) -> Result<Bytes> {
         if self.should_read_full()? {
-            file_io.new_input(manifest_path)?.read().await
+            file_io
+                .new_input(manifest_path)?
+                .read_with_size(self.manifest_size)
+                .await
         } else {
             ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await
         }
@@ -613,7 +616,10 @@ impl ManifestSidecar {
         if selection.blocks.is_empty() {
             return Ok(selection.header.clone());
         }
-        let reader = file_io.new_input(manifest_path)?.reader().await?;
+        let reader = file_io
+            .new_input(manifest_path)?
+            .reader_with_size(selection.manifest_size)
+            .await?;
         let total_block_bytes = selection.blocks.iter().try_fold(0usize, |total, block| {
             let length = usize::try_from(block.length).map_err(|_| invalid_sidecar())?;
             total.checked_add(length).ok_or_else(invalid_sidecar)
