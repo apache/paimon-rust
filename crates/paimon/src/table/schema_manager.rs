@@ -25,9 +25,37 @@ use futures::future::try_join_all;
 use opendal::raw::get_basename;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 const SCHEMA_DIR: &str = "schema";
 const SCHEMA_PREFIX: &str = "schema-";
+
+type SchemaCell = Arc<OnceCell<Arc<TableSchema>>>;
+
+struct SchemaLoad<'a> {
+    schema_id: i64,
+    cell: SchemaCell,
+    cache: &'a Mutex<HashMap<i64, SchemaCell>>,
+}
+
+impl Drop for SchemaLoad<'_> {
+    fn drop(&mut self) {
+        if self.cell.initialized() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        // Failed or cancelled loads must not retain an empty entry once the
+        // last waiting caller leaves. The map owns the other strong reference.
+        if Arc::strong_count(&self.cell) == 2
+            && !self.cell.initialized()
+            && cache
+                .get(&self.schema_id)
+                .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
+        {
+            cache.remove(&self.schema_id);
+        }
+    }
+}
 
 /// Manager for versioned table schema files.
 ///
@@ -45,7 +73,7 @@ pub struct SchemaManager {
     file_io: FileIO,
     table_path: String,
     /// Shared cache of loaded schemas by ID.
-    cache: Arc<Mutex<HashMap<i64, Arc<TableSchema>>>>,
+    cache: Arc<Mutex<HashMap<i64, SchemaCell>>>,
 }
 
 impl SchemaManager {
@@ -64,11 +92,15 @@ impl SchemaManager {
             .lock()
             .unwrap()
             .entry(schema.id())
-            .or_insert_with(|| Arc::new(schema));
+            .or_insert_with(|| Arc::new(OnceCell::new_with(Some(Arc::new(schema)))));
     }
 
     pub(super) fn cached_schema(&self, schema_id: i64) -> Option<Arc<TableSchema>> {
-        self.cache.lock().unwrap().get(&schema_id).cloned()
+        self.cache
+            .lock()
+            .unwrap()
+            .get(&schema_id)
+            .and_then(|schema| schema.get().cloned())
     }
 
     /// Carry immutable, already loaded metadata to a same-table read view.
@@ -81,7 +113,14 @@ impl SchemaManager {
                 source: None,
             });
         }
-        let schemas = source.cache.lock().unwrap().clone();
+        let schemas = source
+            .cache
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, schema)| schema.initialized())
+            .map(|(&id, schema)| (id, schema.clone()))
+            .collect::<Vec<_>>();
         let mut cache = self.cache.lock().unwrap();
         for (id, schema) in schemas {
             cache.entry(id).or_insert(schema);
@@ -162,41 +201,186 @@ impl SchemaManager {
     ///
     /// Reference: [SchemaManager.schema(long)](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java)
     pub async fn schema(&self, schema_id: i64) -> crate::Result<Arc<TableSchema>> {
-        // Fast path: check cache under a short lock.
-        {
-            let cache = self.cache.lock().unwrap();
-            if let Some(schema) = cache.get(&schema_id) {
-                return Ok(schema.clone());
-            }
-        }
-
-        // Cache miss — load from file (no lock held during I/O).
-        let path = self.schema_path(schema_id);
-        let input = self.file_io.new_input(&path)?;
-        let bytes = input.read().await?;
-        let schema: TableSchema =
-            serde_json::from_slice(&bytes).map_err(|e| crate::Error::DataInvalid {
-                message: format!("Failed to parse schema file: {path}"),
-                source: Some(Box::new(e)),
-            })?;
-        let schema = Arc::new(schema);
-
-        // Insert into shared cache (short lock).
-        {
-            let mut cache = self.cache.lock().unwrap();
-            cache.entry(schema_id).or_insert_with(|| schema.clone());
-        }
-
-        Ok(schema)
+        let load = SchemaLoad {
+            schema_id,
+            cell: self
+                .cache
+                .lock()
+                .unwrap()
+                .entry(schema_id)
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone(),
+            cache: &self.cache,
+        };
+        let schema = load
+            .cell
+            .get_or_try_init(|| async {
+                let path = self.schema_path(schema_id);
+                let input = self.file_io.new_input(&path)?;
+                let bytes = input.read().await?;
+                let schema =
+                    serde_json::from_slice(&bytes).map_err(|e| crate::Error::DataInvalid {
+                        message: format!("Failed to parse schema file: {path}"),
+                        source: Some(Box::new(e)),
+                    })?;
+                Ok::<_, crate::Error>(Arc::new(schema))
+            })
+            .await?;
+        Ok(schema.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::FileIOBuilder;
+    use crate::io::{FileIOBuilder, FileIOProvider};
     use crate::spec::Schema;
     use bytes::Bytes;
+    use opendal::Operator;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Notify, Semaphore};
+
+    #[derive(Debug)]
+    struct CountingSchemaProvider {
+        operator: Operator,
+        loads: AtomicUsize,
+        entered: Notify,
+        gate: Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl FileIOProvider for CountingSchemaProvider {
+        async fn create(&self, path: &str) -> crate::Result<(Operator, String)> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.gate.acquire().await.unwrap().forget();
+            Ok((
+                self.operator.clone(),
+                path.strip_prefix("memory:/").unwrap().to_string(),
+            ))
+        }
+    }
+
+    fn counting_schema_manager() -> (SchemaManager, Arc<CountingSchemaProvider>) {
+        let provider = Arc::new(CountingSchemaProvider {
+            operator: Operator::new(opendal::services::Memory::default()).unwrap(),
+            loads: AtomicUsize::new(0),
+            entered: Notify::new(),
+            gate: Semaphore::new(0),
+        });
+        let file_io = FileIOBuilder::new("memory")
+            .with_provider(provider.clone())
+            .build()
+            .unwrap();
+        (
+            SchemaManager::new(file_io, "memory:/table".to_string()),
+            provider,
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_schema_misses_load_once_per_id_across_clones() {
+        let (manager, provider) = counting_schema_manager();
+        let schema = Schema::builder().build().unwrap();
+        for id in [0, 1] {
+            provider
+                .operator
+                .write(
+                    &format!("table/schema/schema-{id}"),
+                    serde_json::to_vec(&TableSchema::new(id, &schema)).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let all_started = Arc::new(Notify::new());
+        let tasks = (0..32)
+            .map(|index| {
+                let manager = manager.clone();
+                let started = started.clone();
+                let all_started = all_started.clone();
+                tokio::spawn(async move {
+                    if started.fetch_add(1, Ordering::SeqCst) == 31 {
+                        all_started.notify_one();
+                    }
+                    manager.schema(index % 2).await.unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        all_started.notified().await;
+        // Both IDs load independently while callers of the same ID wait.
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+        provider.gate.add_permits(32);
+        for (index, task) in tasks.into_iter().enumerate() {
+            let schema = task.await.unwrap();
+            assert!(Arc::ptr_eq(
+                &schema,
+                &manager.schema(index as i64 % 2).await.unwrap()
+            ));
+        }
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_schema_loads_are_retried() {
+        let (manager, provider) = counting_schema_manager();
+        provider.gate.add_permits(3);
+        assert!(manager.schema(0).await.is_err());
+        assert!(manager.cache.lock().unwrap().is_empty());
+        provider
+            .operator
+            .write("table/schema/schema-0", "invalid JSON")
+            .await
+            .unwrap();
+        assert!(manager.schema(0).await.is_err());
+        assert!(manager.cached_schema(0).is_none());
+        assert!(manager.cache.lock().unwrap().is_empty());
+        let schema = TableSchema::new(0, &Schema::builder().build().unwrap());
+        provider
+            .operator
+            .write(
+                "table/schema/schema-0",
+                serde_json::to_vec(&schema).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.schema(0).await.unwrap().id(), 0);
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_schema_load_can_be_retried_and_is_not_inherited() {
+        let (manager, provider) = counting_schema_manager();
+        let schema = TableSchema::new(0, &Schema::builder().build().unwrap());
+        provider
+            .operator
+            .write(
+                "table/schema/schema-0",
+                serde_json::to_vec(&schema).unwrap(),
+            )
+            .await
+            .unwrap();
+        let loading = manager.clone();
+        let task = tokio::spawn(async move { loading.schema(0).await });
+        provider.entered.notified().await;
+
+        let view = SchemaManager::new(manager.file_io.clone(), manager.table_path.clone());
+        view.inherit_cached_schemas(&manager).unwrap();
+        assert!(view.cache.lock().unwrap().is_empty());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(manager.cache.lock().unwrap().is_empty());
+
+        provider.gate.add_permits(1);
+        let schema = tokio::time::timeout(std::time::Duration::from_secs(5), manager.schema(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+        view.inherit_cached_schemas(&manager).unwrap();
+        assert!(Arc::ptr_eq(&schema, &view.schema(0).await.unwrap()));
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+    }
 
     fn memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
