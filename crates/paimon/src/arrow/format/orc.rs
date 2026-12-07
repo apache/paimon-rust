@@ -17,6 +17,7 @@
 
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
 use crate::arrow::shredding::{map::MapShreddingReadPlan, ShreddingReadPlan};
+use crate::common::date_time::local_offset;
 use crate::io::{FileRead, FileWrite, OutputFile};
 use crate::spec::{
     is_row_tracking_column, DataField, DataType, Datum, Predicate, PredicateOperator,
@@ -31,6 +32,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
 use futures::{future::BoxFuture, StreamExt};
+use jiff::tz::{TimeZone, TimeZoneDatabase};
 use orc_rust::predicate::PredicateValue;
 use orc_rust::projection::ProjectionMask;
 use orc_rust::reader::AsyncChunkReader;
@@ -44,7 +46,320 @@ use tokio::sync::{mpsc, oneshot};
 
 const ORC_IN_PREDICATE_MAX_LITERALS: usize = 20;
 
-pub(crate) struct OrcFormatReader;
+pub(crate) struct OrcFormatReader {
+    legacy_time_zone: Option<String>,
+}
+
+impl OrcFormatReader {
+    pub(crate) fn with_options(options: &HashMap<String, String>) -> Self {
+        // Java Paimon defaults to its legacy LTZ representation. The embedding
+        // engine supplies the JVM's zone, not the SQL session's display zone.
+        Self {
+            legacy_time_zone: crate::spec::CoreOptions::new(options)
+                .orc_legacy_ltz_zone()
+                .map(str::to_owned),
+        }
+    }
+}
+
+// OpenJDK ZoneInfoFile starts its transition table at 1900-01-01T00:00:00Z.
+// Before the first entry, java.util.TimeZone uses the zone's last standard offset.
+const JAVA_ZONEINFO_START: i64 = -2_208_988_800;
+
+fn java_raw_offset_seconds(zone: &TimeZone) -> i32 {
+    // IANA models winter time in these zones as negative DST. The JDK
+    // represents the same rules with winter as standard and nonnegative DST.
+    match zone.iana_name() {
+        Some("Europe/Dublin" | "Eire" | "Africa/Casablanca" | "Africa/El_Aaiun") => 0,
+        Some("Africa/Windhoek") => 3600,
+        _ => {
+            let last = zone.to_offset_info(jiff::Timestamp::MAX);
+            if last.dst().is_std() {
+                return last.offset().seconds();
+            }
+            zone.preceding(jiff::Timestamp::MAX)
+                .find(|transition| transition.dst().is_std())
+                .map_or(last.offset(), |transition| transition.offset())
+                .seconds()
+        }
+    }
+}
+
+/// TZif can express a weekday on/after the 24th as a fourth weekday plus
+/// a clock past 24:00. OpenJDK ZoneInfoFile builds its final SimpleTimeZone
+/// from the normalized weekday and interprets a day-of-month >= 24 as "last".
+/// For example, the fourth Thursday at 50:00 becomes the last Saturday at 02:00.
+fn java_recurring_rule(rule: &str) -> String {
+    fn transition(rule: &str) -> Option<String> {
+        let (date, clock) = rule.strip_prefix('M')?.split_once('/')?;
+        let mut date = date.split('.');
+        let month = date.next()?;
+        let week: u32 = date.next()?.parse().ok()?;
+        let weekday: u32 = date.next()?.parse().ok()?;
+        let hours_end = clock.find(':').unwrap_or(clock.len());
+        let hours: u32 = clock[..hours_end].parse().ok()?;
+        let days = hours / 24;
+        if !(1..=4).contains(&week) || (week - 1) * 7 + 1 + days < 24 {
+            return None;
+        }
+        Some(format!(
+            "M{month}.5.{}/{}{}",
+            (weekday + days) % 7,
+            hours % 24,
+            &clock[hours_end..]
+        ))
+    }
+    rule.split(',')
+        .map(|part| transition(part).unwrap_or_else(|| part.to_owned()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+enum LegacyLtzZone {
+    Zone {
+        zone: TimeZone,
+        raw_offset: i32,
+        tail: Option<(i64, TimeZone)>,
+    },
+    SystemVDaylight(i32),
+    Fixed(i32),
+}
+
+impl LegacyLtzZone {
+    fn parse(id: &str) -> crate::Result<Self> {
+        let name = java_ltz_zone_id(id);
+        let standard_hours = match name {
+            "SystemV/AST4ADT" => Some(-4),
+            "SystemV/EST5EDT" => Some(-5),
+            "SystemV/CST6CDT" => Some(-6),
+            "SystemV/MST7MDT" => Some(-7),
+            "SystemV/PST8PDT" => Some(-8),
+            "SystemV/YST9YDT" => Some(-9),
+            _ => None,
+        };
+        if let Some(hours) = standard_hours {
+            return Ok(Self::SystemVDaylight(hours * 3600));
+        }
+        if let Some(custom) = id.strip_prefix("GMT").filter(|s| s.starts_with(['+', '-'])) {
+            let invalid = || Error::DataInvalid {
+                message: format!("Invalid legacy ORC LTZ zone {id}"),
+                source: None,
+            };
+            let digits = &custom[1..];
+            let (hours, minutes) = match digits.split_once(':') {
+                Some((h, m)) if h.len() <= 2 && m.len() == 2 => {
+                    (if h.is_empty() { "0" } else { h }, m)
+                }
+                None if digits.len() > 2 && digits.is_ascii() => digits.split_at(digits.len() - 2),
+                None => (digits, "00"),
+                _ => return Err(invalid()),
+            };
+            let number = |s: &str| {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                s.parse::<i32>().map_err(|_| invalid())
+            };
+            let (h, m) = (number(hours)?, number(minutes)?);
+            if h > 23 || m > 59 {
+                return Err(invalid());
+            }
+            let offset = (h * 3600 + m * 60) * if custom.starts_with('-') { -1 } else { 1 };
+            return Ok(Self::Fixed(offset));
+        }
+        let zone = if name.starts_with(['+', '-']) {
+            jiff::fmt::temporal::DateTimeParser::new().parse_time_zone(name)
+        } else {
+            TimeZoneDatabase::bundled().get(name)
+        }
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Invalid legacy ORC LTZ zone {id}: {error}"),
+            source: None,
+        })?;
+        let raw_offset = java_raw_offset_seconds(&zone);
+        // ZoneInfoFile retains explicit transitions through 2037. After its last
+        // entry the JVM uses the final recurring rules, even if the IANA file
+        // has more explicit transitions (e.g. Ramadan exceptions in Palestine).
+        let end = jiff::Timestamp::from_second(2_145_916_800).expect("2038 is in range");
+        let last = zone
+            .preceding(end)
+            .next()
+            .map(|t| t.timestamp().as_second());
+        let tail = if let (Some(last), Some((_, tzif))) = (last, jiff_tzdb::get(name)) {
+            // TZif v2+ stores the POSIX rule between two final newlines.
+            let rule = tzif
+                .strip_suffix(b"\n")
+                .and_then(|data| data.rsplit(|&b| b == b'\n').next())
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            if let Some(rule) = rule.filter(|rule| rule.contains(',')) {
+                let recurring = TimeZone::posix(&java_recurring_rule(rule)).map_err(|error| {
+                    Error::DataInvalid {
+                        message: format!("Invalid TZif recurrence for {id}: {error}"),
+                        source: None,
+                    }
+                })?;
+                Some((last + 1, recurring))
+            } else {
+                // For finite tables ending before 2037, ZoneInfoFile inserts a
+                // raw-offset entry at the start of 2037 in local standard time.
+                let raw_start = 2_114_380_800 - i64::from(raw_offset);
+                let raw = jiff::tz::Offset::from_seconds(raw_offset).expect("valid zone offset");
+                Some(((last + 1).max(raw_start), TimeZone::fixed(raw)))
+            }
+        } else {
+            None
+        };
+        Ok(Self::Zone {
+            zone,
+            raw_offset,
+            tail,
+        })
+    }
+
+    fn offset(&self, seconds: i64) -> i64 {
+        i64::from(match self {
+            Self::Fixed(offset) => *offset,
+            Self::Zone { raw_offset, .. } if seconds < JAVA_ZONEINFO_START => *raw_offset,
+            Self::Zone {
+                tail: Some((start, rule)),
+                ..
+            } if seconds >= *start => local_offset(seconds, rule),
+            Self::Zone { zone, .. } => local_offset(seconds, zone),
+            Self::SystemVDaylight(standard) if seconds < JAVA_ZONEINFO_START => *standard,
+            Self::SystemVDaylight(standard) => {
+                // OpenJDK's jdk11_backward defines one SystemV rule set in local
+                // wall time for all six zones, with exceptions in 1974 and 1975.
+                static RULES: std::sync::LazyLock<[TimeZone; 3]> = std::sync::LazyLock::new(|| {
+                    [
+                        "STD0DST,M4.5.0,M10.5.0",
+                        "STD0DST,J6,M11.5.0",
+                        "STD0DST,J54,M10.5.0",
+                    ]
+                    .map(|rule| TimeZone::posix(rule).expect("valid SystemV transition rule"))
+                });
+                let local_standard = seconds + i64::from(*standard);
+                let rule = match local_standard {
+                    126_230_400..157_766_400 => &RULES[1], // 1974
+                    157_766_400..189_302_400 => &RULES[2], // 1975
+                    _ => &RULES[0],
+                };
+                *standard + local_offset(local_standard, rule)
+            }
+        })
+    }
+}
+
+// java.time.ZoneId.SHORT_IDS defines how the default JVM interprets three-letter IDs.
+fn java_ltz_zone_id(zone: &str) -> &str {
+    match zone {
+        "ACT" => "Australia/Darwin",
+        "AET" => "Australia/Sydney",
+        "AGT" => "America/Argentina/Buenos_Aires",
+        "ART" => "Africa/Cairo",
+        "AST" => "America/Anchorage",
+        "BET" => "America/Sao_Paulo",
+        "BST" => "Asia/Dhaka",
+        "CAT" => "Africa/Harare",
+        "CNT" => "America/St_Johns",
+        "CST" => "America/Chicago",
+        "CTT" => "Asia/Shanghai",
+        "EAT" => "Africa/Addis_Ababa",
+        "ECT" => "Europe/Paris",
+        "IET" => "America/Indiana/Indianapolis",
+        "IST" => "Asia/Kolkata",
+        "JST" => "Asia/Tokyo",
+        "MIT" => "Pacific/Apia",
+        "NET" => "Asia/Yerevan",
+        "NST" => "Pacific/Auckland",
+        "PLT" => "Asia/Karachi",
+        "PNT" => "America/Phoenix",
+        "PRT" => "America/Puerto_Rico",
+        "PST" => "America/Los_Angeles",
+        "SST" => "Pacific/Guadalcanal",
+        "VST" => "Asia/Ho_Chi_Minh",
+        "SystemV/AST4" => "-04:00",
+        "EST" | "SystemV/EST5" => "-05:00",
+        "SystemV/CST6" => "-06:00",
+        "MST" | "SystemV/MST7" => "-07:00",
+        "SystemV/PST8" => "-08:00",
+        "SystemV/YST9" => "-09:00",
+        "HST" | "SystemV/HST10" => "-10:00",
+        _ => zone,
+    }
+}
+
+fn normalize_legacy_ltz(array: &ArrayRef, zone: &str) -> crate::Result<ArrayRef> {
+    if zone == "UTC" {
+        return Ok(Arc::clone(array));
+    }
+    // Arrow casts can merely relabel timezone metadata. Legacy Java Paimon
+    // instead adds the JVM offset to the stored UTC instant's numeric value.
+    if let ArrowDataType::Timestamp(unit, Some(_)) = array.data_type() {
+        let tz = LegacyLtzZone::parse(zone)?;
+        macro_rules! shift {
+            ($array_type:ty, $factor:expr) => {{
+                let input = array
+                    .as_any()
+                    .downcast_ref::<$array_type>()
+                    .ok_or_else(|| Error::DataInvalid {
+                        message: "Invalid ORC timestamp array".to_string(),
+                        source: None,
+                    })?;
+                let values = input
+                    .iter()
+                    .map(|value| {
+                        value
+                            .map(|value| {
+                                let offset = tz.offset(value.div_euclid($factor));
+                                value.checked_add(offset * $factor).ok_or_else(|| {
+                                    Error::DataInvalid {
+                                        message: "Legacy ORC LTZ timestamp overflow".to_string(),
+                                        source: None,
+                                    }
+                                })
+                            })
+                            .transpose()
+                    })
+                    .collect::<crate::Result<Vec<_>>>()?;
+                Ok(
+                    Arc::new(<$array_type>::from(values).with_timezone_opt(input.timezone()))
+                        as ArrayRef,
+                )
+            }};
+        }
+        return match unit {
+            arrow_schema::TimeUnit::Second => shift!(arrow_array::TimestampSecondArray, 1),
+            arrow_schema::TimeUnit::Millisecond => {
+                shift!(arrow_array::TimestampMillisecondArray, 1_000)
+            }
+            arrow_schema::TimeUnit::Microsecond => {
+                shift!(arrow_array::TimestampMicrosecondArray, 1_000_000)
+            }
+            arrow_schema::TimeUnit::Nanosecond => {
+                shift!(arrow_array::TimestampNanosecondArray, 1_000_000_000)
+            }
+        };
+    }
+    let data = array.to_data();
+    if data.child_data().is_empty() {
+        return Ok(Arc::clone(array));
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| {
+            normalize_legacy_ltz(&arrow_array::make_array(child.clone()), zone).map(|a| a.to_data())
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    data.into_builder()
+        .child_data(children)
+        .build()
+        .map(arrow_array::make_array)
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Invalid nested legacy ORC LTZ array: {error}"),
+            source: Some(Box::new(error)),
+        })
+}
 
 /// Java/PyPaimon store field metadata in a base64 Arrow IPC schema in the ORC
 /// user metadata. Keep ORC's physical types and use the IPC schema only for
@@ -536,8 +851,27 @@ impl FormatFileReader for OrcFormatReader {
             builder.file_metadata().user_custom_metadata(),
         );
         let map_read_plan = MapShreddingReadPlan::create(&scan_fields, &file_schema)?;
-        let projected_names: Vec<String> =
+        let mut projected_names: Vec<String> =
             scan_fields.iter().map(|f| f.name().to_string()).collect();
+        // Thick KV files have dedicated physical key columns. Thin files store
+        // each key once in the user row, so retain that array before converting it.
+        let stored_keys: Vec<_> = scan_fields
+            .iter()
+            .filter(|f| f.id() >= crate::spec::KEY_FIELD_ID_START)
+            .filter_map(|f| {
+                f.name()
+                    .strip_prefix("_KEY_")
+                    .map(|source| (f.name().to_string(), source.to_string()))
+            })
+            .collect();
+        for (name, source) in &stored_keys {
+            if file_schema.index_of(name).is_err() && !projected_names.contains(source) {
+                projected_names.push(source.clone());
+            }
+        }
+        // Timestamp comparisons are not pushed into ORC statistics (see
+        // datum_to_orc_value). The exact residual runs on normalized values.
+        let legacy_time_zone = self.legacy_time_zone.clone();
         let orc_predicate = build_orc_predicate(predicates);
         let projection =
             ProjectionMask::named_roots(builder.file_metadata().root_data_type(), &projected_names);
@@ -593,6 +927,47 @@ impl FormatFileReader for OrcFormatReader {
                     Some(plan) => plan.assemble_batch(&batch)?,
                     None => batch,
                 };
+                if let Some(zone) = &legacy_time_zone {
+                    let schema = batch.schema();
+                    let mut fields = schema.fields().to_vec();
+                    let mut columns = schema
+                        .fields()
+                        .iter()
+                        .zip(batch.columns())
+                        .map(|(field, column)| {
+                            if stored_keys.iter().any(|(name, _)| name == field.name()) {
+                                Ok(column.clone())
+                            } else {
+                                normalize_legacy_ltz(column, zone)
+                            }
+                        })
+                        .collect::<crate::Result<Vec<_>>>()?;
+                    for (name, source) in &stored_keys {
+                        if schema.index_of(name).is_err() {
+                            if let Ok(i) = schema.index_of(source) {
+                                fields.push(Arc::new(schema.field(i).clone().with_name(name)));
+                                columns.push(batch.column(i).clone());
+                            }
+                        }
+                    }
+                    if columns.len() != batch.num_columns()
+                        || columns
+                            .iter()
+                            .zip(batch.columns())
+                            .any(|(a, b)| !Arc::ptr_eq(a, b))
+                    {
+                        let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                            fields,
+                            schema.metadata().clone(),
+                        ));
+                        batch = RecordBatch::try_new(schema, columns).map_err(|e| {
+                            Error::DataInvalid {
+                                message: format!("Failed to rebuild legacy ORC batch: {e}"),
+                                source: Some(Box::new(e)),
+                            }
+                        })?;
+                    }
+                }
                 let schema = batch.schema();
                 let columns = schema
                     .fields()
@@ -971,6 +1346,258 @@ mod tests {
 
     use crate::spec::{DateType, DecimalType, DoubleType, FloatType, IntType};
 
+    #[test]
+    fn legacy_ltz_normalization_preserves_nulls_and_respects_dst() {
+        use arrow_array::TimestampMicrosecondArray;
+        let input: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(vec![
+                Some(-28_800_000_000),
+                Some(1_699_971_200_123_456),
+                None,
+            ])
+            .with_timezone("UTC"),
+        );
+        let output = normalize_legacy_ltz(&input, "Asia/Shanghai").unwrap();
+        let values = output
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(values.value(0), 0);
+        assert_eq!(values.value(1), 1_700_000_000_123_456);
+        assert!(values.is_null(2));
+        // New York: winter UTC-5, summer UTC-4. Never use a constant offset.
+        let input: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(vec![1_704_067_200_000_000, 1_719_792_000_000_000])
+                .with_timezone("UTC"),
+        );
+        let output = normalize_legacy_ltz(&input, "America/New_York").unwrap();
+        let values = output
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(values.value(0), 1_704_049_200_000_000);
+        assert_eq!(values.value(1), 1_719_777_600_000_000);
+        let modern = OrcFormatReader::with_options(&HashMap::from([
+            (
+                "orc.timestamp-ltz.legacy.type".to_string(),
+                "false".to_string(),
+            ),
+            (
+                "orc.timestamp-ltz.legacy.time-zone".to_string(),
+                "Asia/Shanghai".to_string(),
+            ),
+        ]));
+        assert!(modern.legacy_time_zone.is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_orc_ltz_with_java_time_zone_ids() {
+        use crate::io::FileIOBuilder;
+        use crate::spec::LocalZonedTimestampType;
+        use arrow_array::TimestampNanosecondArray;
+
+        const NANOS: i64 = 1_000_000_000;
+        // 1890-01-01 UTC, the last second before the JDK transition table,
+        // its first second, then winter and summer instants in 2024 and 2100.
+        let seconds = [
+            -2_524_521_600,
+            -2_208_988_801,
+            -2_208_988_800,
+            1_704_067_200,
+            1_719_792_000,
+            4_103_699_400,
+            4_118_128_200,
+        ];
+        for (zone, legacy, offsets) in [
+            (
+                "Asia/Shanghai",
+                true,
+                [28_800, 28_800, 29_143, 28_800, 28_800, 28_800, 28_800],
+            ),
+            ("Asia/Shanghai", false, [0; 7]),
+            (
+                "PST",
+                true,
+                [
+                    -28_800, -28_800, -28_800, -28_800, -25_200, -28_800, -25_200,
+                ],
+            ),
+            ("EST", true, [-18_000; 7]),
+            ("SystemV/EST5", true, [-18_000; 7]),
+            (
+                "SystemV/EST5EDT",
+                true,
+                [
+                    -18_000, -18_000, -18_000, -18_000, -14_400, -18_000, -14_400,
+                ],
+            ),
+            (
+                "America/New_York",
+                true,
+                [
+                    -18_000, -18_000, -18_000, -18_000, -14_400, -18_000, -14_400,
+                ],
+            ),
+            ("GMT+05:30", true, [19_800; 7]),
+            ("GMT+5:30", true, [19_800; 7]),
+            ("GMT+530", true, [19_800; 7]),
+            ("GMT-3", true, [-10_800; 7]),
+            ("GMT-03:30", true, [-12_600; 7]),
+            ("+05:30", true, [19_800; 7]),
+        ] {
+            check(&seconds, zone, legacy, &offsets).await;
+        }
+
+        let end = 2_114_380_800 - 3600;
+        check(
+            &[end - 1, end, 2_145_916_800],
+            "Africa/Windhoek",
+            true,
+            &[7200, 3600, 3600],
+        )
+        .await;
+
+        // JDK 17 ZoneInfo uses recurring DST here; ZoneRules still sees
+        // the explicit autumn 2038 transitions from the IANA table.
+        for zone in ["Asia/Gaza", "Asia/Hebron"] {
+            // OpenJDK 17/21 TimeZone.getOffset: the fourth and last
+            // Saturdays differ in March 2040 and October 2043. Check both
+            // reviewer probes and the seconds on either side of the actual changes.
+            check(
+                &[
+                    2_145_916_800,
+                    2_169_504_000,
+                    2_216_203_200,
+                    2_216_764_799,
+                    2_216_764_800,
+                    2_329_300_800,
+                    2_329_858_799,
+                    2_329_858_800,
+                ],
+                zone,
+                true,
+                &[7200, 10800, 7200, 7200, 10800, 10800, 10800, 7200],
+            )
+            .await;
+        }
+
+        async fn check(seconds: &[i64], zone: &str, legacy: bool, offsets: &[i64]) {
+            let instants = TimestampNanosecondArray::from_iter(
+                seconds.iter().map(|s| Some(s * NANOS)).chain([None]),
+            )
+            .with_timezone("UTC");
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "ts",
+                instants.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(instants)]).unwrap();
+            let bytes = Bytes::from(write_single_stripe_orc(schema, &batch));
+            let size = bytes.len() as u64;
+            let io = FileIOBuilder::new("memory").build().unwrap();
+            let path = "memory:/historical-and-fixed-offsets.orc";
+            io.new_output(path).unwrap().write(bytes).await.unwrap();
+            let fields = [field(
+                0,
+                "ts",
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+            )];
+
+            let reader = OrcFormatReader::with_options(&HashMap::from([
+                ("orc.timestamp-ltz.legacy.time-zone".into(), zone.into()),
+                ("orc.timestamp-ltz.legacy.type".into(), legacy.to_string()),
+            ]));
+            let input = io.new_input(path).unwrap().reader().await.unwrap();
+            let mut stream = reader
+                .read_batch_stream(Box::new(input), size, &fields, None, None, None)
+                .await
+                .unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
+            let expected = seconds
+                .iter()
+                .zip(offsets)
+                .map(|(s, offset)| Some((s + offset) * NANOS))
+                .chain([None])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                expected,
+                "{zone} legacy={legacy}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_java_transitions_cover_a_gregorian_cycle() {
+        use chrono::{NaiveDate, Weekday};
+        // SimpleTimeZone uses the last Saturday at 02:00 local wall time.
+        // A full cycle covers every arrangement of weekdays and leap years.
+        for id in ["Asia/Gaza", "Asia/Hebron"] {
+            let zone = LegacyLtzZone::parse(id).unwrap();
+            for year in 2038..2438 {
+                for (month, before, after) in [(3, 7200, 10800), (10, 10800, 7200)] {
+                    let last_saturday =
+                        NaiveDate::from_weekday_of_month_opt(year, month, Weekday::Sat, 5)
+                            .or_else(|| {
+                                NaiveDate::from_weekday_of_month_opt(year, month, Weekday::Sat, 4)
+                            })
+                            .unwrap();
+                    let change = last_saturday
+                        .and_hms_opt(2, 0, 0)
+                        .unwrap()
+                        .and_utc()
+                        .timestamp()
+                        - before;
+                    assert_eq!(zone.offset(change - 1), before, "{id} {last_saturday}");
+                    assert_eq!(zone.offset(change), after, "{id} {last_saturday}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_v_daylight_changes_at_java_transition_instants() {
+        let zone = LegacyLtzZone::parse("SystemV/EST5EDT").unwrap();
+        for (transition, before, after) in [
+            (126_687_600, -18_000, -14_400),   // 1974-01-06
+            (154_504_800, -14_400, -18_000),   // 1974-11-24
+            (162_370_800, -18_000, -14_400),   // 1975-02-23
+            (1_714_287_600, -18_000, -14_400), // 2024-04-28
+            (1_730_008_800, -14_400, -18_000), // 2024-10-27
+        ] {
+            assert_eq!(zone.offset(transition - 1), before);
+            assert_eq!(zone.offset(transition), after);
+        }
+    }
+
+    #[test]
+    fn pre_1900_java_raw_offset_uses_standard_time() {
+        use arrow_array::TimestampSecondArray;
+
+        let seconds = -2_524_521_600;
+        let input: ArrayRef =
+            Arc::new(TimestampSecondArray::from(vec![seconds]).with_timezone("UTC"));
+        for (zone, raw) in [
+            ("America/New_York", -18_000),
+            ("Australia/Sydney", 36_000),
+            ("Europe/Dublin", 0),
+            ("Africa/Casablanca", 0),
+            ("Africa/Windhoek", 3600),
+        ] {
+            let output = normalize_legacy_ltz(&input, zone).unwrap();
+            let values = output
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .unwrap();
+            assert_eq!(values.value(0), seconds + raw, "{zone}");
+        }
+    }
+
     fn field(index: i32, name: &str, data_type: DataType) -> DataField {
         DataField::new(index, name.to_string(), data_type)
     }
@@ -1347,7 +1974,7 @@ mod tests {
         };
         let fields = vec![field(0, "id", DataType::Int(IntType::new()))];
 
-        let error = match OrcFormatReader
+        let error = match OrcFormatReader::with_options(&HashMap::new())
             .read_batch_stream(
                 Box::new(file_read.clone()),
                 file_size,
@@ -1372,7 +1999,7 @@ mod tests {
         assert!(matches!(error, Error::ProcessForkUnsupported { .. }));
 
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut stream = OrcFormatReader
+        let mut stream = OrcFormatReader::with_options(&HashMap::new())
             .read_batch_stream(Box::new(file_read), file_size, &fields, None, None, None)
             .await
             .unwrap();
@@ -1450,7 +2077,7 @@ mod tests {
             (vec![id], None, None, vec![]),
         ] {
             let input = io.new_input(path).unwrap();
-            let mut stream = OrcFormatReader
+            let mut stream = OrcFormatReader::with_options(&HashMap::new())
                 .read_batch_stream(
                     Box::new(input.reader().await.unwrap()),
                     bytes.len() as u64,
@@ -1625,7 +2252,7 @@ mod tests {
         let input = file_io.new_input(path).unwrap();
         let size = input.metadata().await.unwrap().size;
         let read_fields = [field(0, "id", DataType::Int(IntType::new()))];
-        let mut stream = OrcFormatReader
+        let mut stream = OrcFormatReader::with_options(&HashMap::new())
             .read_batch_stream(
                 Box::new(input.reader().await.unwrap()),
                 size,
@@ -1680,7 +2307,7 @@ mod tests {
             let input = file_io.new_input(&path).unwrap();
             let size = input.metadata().await.unwrap().size;
             let fields = [field(0, "id", DataType::Int(IntType::new()))];
-            let mut stream = OrcFormatReader
+            let mut stream = OrcFormatReader::with_options(&HashMap::new())
                 .read_batch_stream(
                     Box::new(input.reader().await.unwrap()),
                     size,
@@ -1745,7 +2372,7 @@ mod tests {
         );
 
         let reader_input = input.reader().await.unwrap();
-        let reader = OrcFormatReader;
+        let reader = OrcFormatReader::with_options(&HashMap::new());
         let mut stream = reader
             .read_batch_stream(
                 Box::new(reader_input),
@@ -1806,7 +2433,7 @@ mod tests {
             fields.clone(),
         );
         let input = io.new_input(path).unwrap().reader().await.unwrap();
-        let mut stream = OrcFormatReader
+        let mut stream = OrcFormatReader::with_options(&HashMap::new())
             .read_batch_stream(
                 Box::new(input),
                 size,
@@ -1892,7 +2519,7 @@ mod tests {
         );
 
         let reader_input = input.reader().await.unwrap();
-        let reader = OrcFormatReader;
+        let reader = OrcFormatReader::with_options(&HashMap::new());
         let mut stream = reader
             .read_batch_stream(
                 Box::new(reader_input),
@@ -1970,7 +2597,7 @@ mod tests {
         );
 
         let reader_input = input.reader().await.unwrap();
-        let reader = OrcFormatReader;
+        let reader = OrcFormatReader::with_options(&HashMap::new());
         let mut stream = reader
             .read_batch_stream(
                 Box::new(reader_input),

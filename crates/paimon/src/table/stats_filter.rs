@@ -25,8 +25,8 @@ use crate::predicate_stats::{
     predicates_may_match_with_schema, StatsAccessor,
 };
 use crate::spec::{
-    extract_datum, is_row_tracking_column, BinaryRow, DataField, DataFileMeta, DataType, Datum,
-    Predicate,
+    extract_datum, is_row_tracking_column, BinaryRow, CoreOptions, DataField, DataFileMeta,
+    DataType, Datum, Predicate,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,6 +37,7 @@ pub(super) struct FileStatsRows {
     min_values: Option<BinaryRow>,
     max_values: Option<BinaryRow>,
     null_counts: Vec<Option<i64>>,
+    skip_ltz_bounds: bool,
     supports_in_min_max_pruning: bool,
     /// Maps schema field index → stats index. `None` means identity mapping
     /// (stats cover all schema fields in order). `Some` maps dense stats such
@@ -72,6 +73,7 @@ impl FileStatsRows {
             min_values,
             max_values,
             null_counts,
+            skip_ltz_bounds: false,
             supports_in_min_max_pruning: false,
             stats_col_mapping: None,
         }
@@ -82,7 +84,11 @@ impl FileStatsRows {
     /// When `value_stats_cols` is `None`, stats cover all fields in `schema_fields` order.
     /// When `value_stats_cols` is `Some`, stats are in dense mode — only covering those
     /// columns, and the mapping from schema field index to stats index is built by name.
-    pub(super) fn from_data_file(file: &DataFileMeta, schema_fields: &[DataField]) -> Self {
+    pub(super) fn from_data_file(
+        file: &DataFileMeta,
+        schema_fields: &[DataField],
+        orc_legacy_ltz: bool,
+    ) -> Self {
         let stats_col_mapping = file
             .value_stats_cols
             .as_ref()
@@ -94,6 +100,7 @@ impl FileStatsRows {
             min_values: BinaryRow::from_serialized_bytes(file.value_stats.min_values()).ok(),
             max_values: BinaryRow::from_serialized_bytes(file.value_stats.max_values()).ok(),
             null_counts: file.value_stats.null_counts().clone(),
+            skip_ltz_bounds: orc_legacy_ltz && file.is_orc(),
             supports_in_min_max_pruning: true,
             stats_col_mapping,
         }
@@ -107,12 +114,14 @@ impl FileStatsRows {
         file: &DataFileMeta,
         schema_fields: &[DataField],
         key_fields: &[String],
+        orc_legacy_ltz: bool,
     ) -> Self {
         Self {
             row_count: file.row_count,
             min_values: BinaryRow::from_serialized_bytes(file.key_stats.min_values()).ok(),
             max_values: BinaryRow::from_serialized_bytes(file.key_stats.max_values()).ok(),
             null_counts: file.key_stats.null_counts().clone(),
+            skip_ltz_bounds: orc_legacy_ltz && file.is_orc(),
             supports_in_min_max_pruning: true,
             stats_col_mapping: Some(dense_stats_col_mapping(schema_fields, key_fields)),
         }
@@ -124,6 +133,14 @@ impl FileStatsRows {
             None => Some(schema_index),
             Some(mapping) => mapping.get(schema_index).copied().flatten(),
         }
+    }
+
+    fn bound(&self, row: Option<&BinaryRow>, index: usize, data_type: &DataType) -> Option<Datum> {
+        // Java legacy ORC bounds use the writer JVM's zone. File metadata does not record that zone.
+        if self.skip_ltz_bounds && matches!(data_type, DataType::LocalZonedTimestamp(_)) {
+            return None;
+        }
+        extract_stats_datum(row?, self.stats_index(index)?, data_type)
     }
 
     fn stats_null_count(&self, stats_index: usize) -> Option<i64> {
@@ -142,17 +159,11 @@ impl StatsAccessor for FileStatsRows {
     }
 
     fn min_value(&self, index: usize, data_type: &DataType) -> Option<Datum> {
-        let stats_index = self.stats_index(index)?;
-        self.min_values
-            .as_ref()
-            .and_then(|row| extract_stats_datum(row, stats_index, data_type))
+        self.bound(self.min_values.as_ref(), index, data_type)
     }
 
     fn max_value(&self, index: usize, data_type: &DataType) -> Option<Datum> {
-        let stats_index = self.stats_index(index)?;
-        self.max_values
-            .as_ref()
-            .and_then(|row| extract_stats_datum(row, stats_index, data_type))
+        self.bound(self.max_values.as_ref(), index, data_type)
     }
 
     fn supports_in_min_max_pruning(&self) -> bool {
@@ -196,6 +207,7 @@ fn matches_file_stats(
     field_mapping: &[Option<usize>],
     schema_fields: &[DataField],
     key_fields: &[String],
+    orc_legacy_ltz: bool,
 ) -> bool {
     let field_source = |index: usize| {
         let file_index = (*field_mapping.get(index)?)?;
@@ -203,7 +215,7 @@ fn matches_file_stats(
     };
     let predicates = file_pruning_predicates(predicates, field_source);
     if !predicates.is_empty() {
-        let value_stats = FileStatsRows::from_data_file(file, schema_fields);
+        let value_stats = FileStatsRows::from_data_file(file, schema_fields, orc_legacy_ltz);
         if !predicates_may_match_with_schema(
             &predicates,
             &value_stats,
@@ -219,7 +231,7 @@ fn matches_file_stats(
         return true;
     }
 
-    let key_stats = FileStatsRows::from_key_stats(file, schema_fields, key_fields);
+    let key_stats = FileStatsRows::from_key_stats(file, schema_fields, key_fields, orc_legacy_ltz);
     predicates_may_match_with_schema(&key_predicates, &key_stats, field_mapping, schema_fields)
 }
 
@@ -239,6 +251,7 @@ pub(super) fn data_file_matches_predicates_with_key_stats(
     current_schema_id: i64,
     schema_fields: &[DataField],
     key_fields: &[String],
+    orc_legacy_ltz: bool,
 ) -> bool {
     if predicates.is_empty() && key_predicates.is_empty() {
         return true;
@@ -260,6 +273,7 @@ pub(super) fn data_file_matches_predicates_with_key_stats(
         &field_mapping,
         schema_fields,
         key_fields,
+        orc_legacy_ltz,
     )
 }
 
@@ -277,6 +291,7 @@ pub(super) fn data_file_matches_predicates(
         current_schema_id,
         schema_fields,
         &[],
+        true,
     )
 }
 
@@ -363,6 +378,7 @@ pub(super) async fn data_file_matches_predicates_for_table(
         return false;
     }
 
+    let orc_legacy_ltz = CoreOptions::new(table.schema().options()).orc_legacy_ltz();
     if file.schema_id == table.schema().id() {
         if predicates_reference_unwritten_partitions(
             predicates,
@@ -379,6 +395,7 @@ pub(super) async fn data_file_matches_predicates_for_table(
             table.schema().id(),
             table.schema().fields(),
             &table.schema().trimmed_primary_keys(),
+            orc_legacy_ltz,
         );
     }
 
@@ -401,6 +418,7 @@ pub(super) async fn data_file_matches_predicates_for_table(
         &resolved.field_mapping,
         &resolved.file_fields,
         &resolved.key_fields,
+        orc_legacy_ltz,
     )
 }
 
@@ -464,6 +482,7 @@ pub(super) async fn data_evolution_group_matches_predicates_for_table(
         predicates,
         table.schema().fields(),
         &schemas,
+        CoreOptions::new(table.schema().options()).orc_legacy_ltz(),
     )
 }
 
@@ -483,6 +502,7 @@ pub(super) fn data_evolution_group_matches_predicates(
         predicates,
         table_fields,
         &vec![schema; group.len()],
+        true,
     )
 }
 
@@ -491,6 +511,7 @@ fn data_evolution_group_matches_resolved_predicates(
     predicates: &[Predicate],
     table_fields: &[DataField],
     schemas: &[Arc<ResolvedStatsSchema>],
+    orc_legacy_ltz: bool,
 ) -> bool {
     if predicates.is_empty() || group.is_empty() {
         return true;
@@ -570,7 +591,8 @@ fn data_evolution_group_matches_resolved_predicates(
     let file_stats: Vec<FileStatsRows> = sorted_files
         .iter()
         .map(|(file, schema)| {
-            let mut stats = FileStatsRows::from_data_file(file, &schema.file_fields);
+            let mut stats =
+                FileStatsRows::from_data_file(file, &schema.file_fields, orc_legacy_ltz);
             let mapping = table_fields
                 .iter()
                 .enumerate()
