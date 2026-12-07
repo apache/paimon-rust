@@ -464,7 +464,7 @@ serde@1.0.229		X									X
 serde_bytes@0.11.19		X									X							
 serde_core@1.0.229		X									X							
 serde_derive@1.0.229		X									X							
-serde_json@1.0.151		X									X							
+serde_json@1.0.157		X									X							
 serde_repr@0.1.21		X									X							
 serde_urlencoded@0.7.1		X									X							
 serde_with@3.21.0		X									X							
