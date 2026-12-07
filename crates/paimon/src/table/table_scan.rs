@@ -147,8 +147,15 @@ async fn read_manifest_bytes_with_sidecar(
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
 ) -> crate::Result<bytes::Bytes> {
+    let read_full = || async {
+        let input = file_io.new_input(path)?;
+        match u64::try_from(manifest.file_size()) {
+            Ok(size) if size > 0 => input.read_with_size(size).await,
+            _ => input.read().await,
+        }
+    };
     if !enabled || !pruning.has_filter() {
-        return file_io.new_input(path)?.read().await;
+        return read_full().await;
     }
 
     let ManifestSidecarPruning {
@@ -201,7 +208,7 @@ async fn read_manifest_bytes_with_sidecar(
 
     match selection.as_ref() {
         Some(selection) => selection.read_bytes(file_io, path).await,
-        None => file_io.new_input(path)?.read().await,
+        None => read_full().await,
     }
 }
 
@@ -5070,6 +5077,139 @@ mod tests {
             .map(|file| file.file_name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(delta_files, vec!["a-new", "a-old"]);
+    }
+
+    #[cfg(all(feature = "storage-oss", feature = "storage-fs"))]
+    #[tokio::test]
+    async fn test_full_manifest_reads_use_recorded_size_without_head() {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, Method, Response};
+        use axum::Router;
+        use opendal::Configurator;
+        use std::sync::{Arc, Mutex};
+
+        type Requests = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+        async fn read_manifest(
+            State(requests): State<Requests>,
+            method: Method,
+            headers: HeaderMap,
+        ) -> Response<Body> {
+            let range = headers
+                .get(header::RANGE)
+                .map(|value| value.to_str().unwrap().to_string());
+            requests.lock().unwrap().push((method.clone(), range));
+            Response::builder()
+                .header(header::CONTENT_LENGTH, "8")
+                .header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT")
+                .body(if method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from("manifest")
+                })
+                .unwrap()
+        }
+
+        let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(read_manifest)
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = opendal_service_oss::OssConfig::default();
+        config.endpoint = Some(format!("http://{address}"));
+        config.bucket = "bucket".to_string();
+        config.addressing_style = Some("path".to_string());
+        config.skip_signature = true;
+        let operator = opendal::Operator::new(config.into_builder())
+            .unwrap()
+            .with_context(opendal::OperationContext::new().with_http_transport(
+                opendal::HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                ),
+            ));
+        let manifest = ManifestFileMeta::new(
+            "manifest-test".to_string(),
+            8,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        );
+        let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
+        for cached in [false, true] {
+            requests.lock().unwrap().clear();
+            let file_io = FileIOBuilder::new("file")
+                .with_fs_operator(operator.clone())
+                .with_prop("local-cache.enabled", cached.to_string())
+                .build()
+                .unwrap();
+            for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))] {
+                let bytes = read_manifest_bytes_with_sidecar(
+                    &file_io,
+                    "file:///manifest-test",
+                    &manifest,
+                    enabled,
+                    ManifestSidecarPruning {
+                        row_range_index,
+                        partition_filter: None,
+                        partition_arity: 0,
+                        bucket_predicate: None,
+                        bucket_key_fields: &[],
+                        bucket_function_type: BucketFunctionType::Default,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(bytes.as_ref(), b"manifest");
+            }
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if cached { 1 } else { 3 });
+            assert!(requests.iter().all(|(method, range)| {
+                *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+            }));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_full_manifest_reads_fall_back_when_recorded_size_is_unknown() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/unknown_manifest_size/manifest-test";
+        file_io
+            .new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        for size in [-1, 0] {
+            let manifest = ManifestFileMeta::new(
+                "manifest-test".to_string(),
+                size,
+                1,
+                0,
+                BinaryTableStats::empty(),
+                0,
+            );
+            let bytes = read_manifest_bytes_with_sidecar(
+                &file_io,
+                path,
+                &manifest,
+                false,
+                ManifestSidecarPruning {
+                    row_range_index: None,
+                    partition_filter: None,
+                    partition_arity: 0,
+                    bucket_predicate: None,
+                    bucket_key_fields: &[],
+                    bucket_function_type: BucketFunctionType::Default,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes.as_ref(), b"manifest");
+        }
     }
 
     #[tokio::test]

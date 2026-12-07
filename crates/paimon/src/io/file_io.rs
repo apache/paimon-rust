@@ -1979,6 +1979,25 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
+    /// Read an immutable file using its recorded length, without a status request.
+    pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
+        let bytes = match self.reader_with_size_hint(Some(size)).await? {
+            InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+            InputFileReader::Cached { reader, .. } => reader.read_full().await?,
+        };
+        if bytes.len() as u64 != size {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "File '{}' has length {}, expected {size}",
+                    self.path,
+                    bytes.len()
+                ),
+                source: None,
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await
@@ -2384,6 +2403,25 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_read_with_size_rejects_truncated_files() {
+        for cached in [false, true] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, cached.to_string())
+                .build()
+                .unwrap();
+            let path = "memory:/known-size/manifest-test";
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"manifest"))
+                .await
+                .unwrap();
+            let input = io.new_input(path).unwrap();
+            assert_eq!(input.read_with_size(8).await.unwrap().as_ref(), b"manifest");
+            assert!(input.read_with_size(9).await.is_err());
+        }
     }
 
     #[tokio::test]
