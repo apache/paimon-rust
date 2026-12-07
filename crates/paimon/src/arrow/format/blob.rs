@@ -361,7 +361,19 @@ pub(crate) fn build_blob_batch(
     target_schema: &Arc<arrow_schema::Schema>,
     values: Vec<BlobReadValue>,
 ) -> crate::Result<RecordBatch> {
-    let mut builder = LargeBinaryBuilder::new();
+    // All values are already loaded; reserve their combined payload size so a
+    // large media batch does not retain geometric buffer growth slack.
+    let data_capacity = values.iter().try_fold(0usize, |size, value| match value {
+        BlobReadValue::Value(bytes) => {
+            size.checked_add(bytes.len())
+                .ok_or_else(|| Error::DataInvalid {
+                    message: "Scalar BLOB batch byte length exceeds usize".to_string(),
+                    source: None,
+                })
+        }
+        _ => Ok(size),
+    })?;
+    let mut builder = LargeBinaryBuilder::with_capacity(values.len(), data_capacity);
     for value in values {
         match value {
             BlobReadValue::Value(bytes) => builder.append_value(bytes.as_ref()),
@@ -2514,6 +2526,79 @@ mod tests {
         }
         assert_eq!(legacy_requests, 32);
         assert_eq!((requests, bytes, legacy_bytes), (16, 65536, 24680));
+    }
+
+    #[test]
+    fn test_scalar_blob_batch_does_not_retain_geometric_capacity_slack() {
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "payload".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        let first = Bytes::from(vec![17; 65_537]);
+        let second = Bytes::from(vec![39; 31_337]);
+        let payload_bytes = first.len() + second.len();
+        let batch = build_blob_batch(
+            &schema,
+            vec![
+                BlobReadValue::Value(first.clone()),
+                BlobReadValue::Null,
+                BlobReadValue::Value(Bytes::new()),
+                BlobReadValue::Value(second.clone()),
+                BlobReadValue::Placeholder,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            collect_binary_values(&batch),
+            vec![
+                Some(first.to_vec()),
+                None,
+                Some(Vec::new()),
+                Some(second.to_vec()),
+                None
+            ]
+        );
+        let output = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        // Retained capacity should follow the known payload size, allowing
+        // allocator alignment rather than geometric growth of a large buffer.
+        assert!(
+            output.values().capacity() <= payload_bytes + 64,
+            "retained {} bytes for {} payload bytes",
+            output.values().capacity(),
+            payload_bytes
+        );
+    }
+
+    #[test]
+    fn test_scalar_blob_batch_empty_null_and_invalid_values() {
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "payload".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        assert!(collect_binary_values(&build_blob_batch(&schema, Vec::new()).unwrap()).is_empty());
+        let nulls = build_blob_batch(
+            &schema,
+            vec![BlobReadValue::Null, BlobReadValue::Placeholder],
+        )
+        .unwrap();
+        assert_eq!(collect_binary_values(&nulls), vec![None, None]);
+        for invalid in [
+            BlobReadValue::Array(Vec::new()),
+            BlobReadValue::Map(Vec::new()),
+        ] {
+            assert!(matches!(
+                build_blob_batch(&schema, vec![invalid]),
+                Err(Error::UnexpectedError { .. })
+            ));
+        }
     }
 
     #[tokio::test]
