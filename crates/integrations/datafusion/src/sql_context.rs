@@ -501,6 +501,17 @@ impl SQLContext {
 
     /// Execute a SQL statement with options for statements delegated to DataFusion.
     pub async fn sql_with_options(&self, sql: &str, options: SQLOptions) -> DFResult<DataFrame> {
+        Box::pin(self.sql_with_copy_policy(sql, options, true)).await
+    }
+
+    /// Execute SQL with an independent policy for COPY statements.
+    #[doc(hidden)]
+    pub async fn sql_with_copy_policy(
+        &self,
+        sql: &str,
+        options: SQLOptions,
+        allow_copy: bool,
+    ) -> DFResult<DataFrame> {
         let is_create_table = looks_like_create_table(sql);
         let enable_ident_normalization = self.ctx.enable_ident_normalization();
         let (rewritten_sql, partition_keys) = if is_create_table {
@@ -510,7 +521,8 @@ impl SQLContext {
         };
         if contains_time_travel_keyword(&rewritten_sql) {
             // Time-travel queries are not DDL; skip our own parsing and handle directly.
-            return Box::pin(self.handle_time_travel_query(&rewritten_sql, options)).await;
+            return Box::pin(self.handle_time_travel_query(&rewritten_sql, options, allow_copy))
+                .await;
         }
         if let Some(show_partitions) =
             crate::format_partition_ddl::parse_show_partitions(&rewritten_sql)?
@@ -535,6 +547,9 @@ impl SQLContext {
             return Err(DataFusionError::Plan(
                 "Expected exactly one SQL statement".to_string(),
             ));
+        }
+        if !allow_copy && is_copy_statement(&statements[0]) {
+            return Err(plan_datafusion_err!("COPY is not allowed"));
         }
 
         let rewritten;
@@ -1006,12 +1021,15 @@ impl SQLContext {
                         Box::pin(plan_single_table_wildcard(&self.ctx, query, &sql)).await?
                     {
                         options.verify_plan(&plan)?;
+                        if !allow_copy {
+                            verify_no_copy(&plan)?;
+                        }
                         return self.ctx.execute_logical_plan(plan).await;
                     }
                 }
-                crate::read_files::sql(&self.ctx, &sql, options).await
+                execute_sql_with_copy_policy(&self.ctx, &sql, options, allow_copy).await
             }
-            _ => crate::read_files::sql(&self.ctx, sql, options).await,
+            _ => execute_sql_with_copy_policy(&self.ctx, sql, options, allow_copy).await,
         }
     }
 
@@ -1073,6 +1091,7 @@ impl SQLContext {
         &self,
         sql: &str,
         sql_options: SQLOptions,
+        allow_copy: bool,
     ) -> DFResult<DataFrame> {
         let mut tracker = crate::merge_into::TempTableTracker::new(self);
 
@@ -1176,7 +1195,7 @@ impl SQLContext {
             &current_database,
         )
         .await?;
-        crate::read_files::sql(&self.ctx, &expanded, sql_options).await
+        execute_sql_with_copy_policy(&self.ctx, &expanded, sql_options, allow_copy).await
     }
 
     async fn time_travel_provider(
@@ -3602,6 +3621,43 @@ fn validate_persistent_create_function(create_function: &CreateFunction) -> DFRe
         return Err(DataFusionError::Plan(message.to_string()));
     }
     Ok(())
+}
+
+fn is_copy_statement(statement: &Statement) -> bool {
+    match statement {
+        Statement::Copy { .. } | Statement::CopyIntoSnowflake { .. } => true,
+        Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => {
+            is_copy_statement(statement)
+        }
+        _ => false,
+    }
+}
+
+fn verify_no_copy(plan: &LogicalPlan) -> DFResult<()> {
+    plan.apply_with_subqueries(|node| match node {
+        LogicalPlan::Copy(_) => Err(plan_datafusion_err!("COPY is not allowed")),
+        _ => Ok(TreeNodeRecursion::Continue),
+    })?;
+    Ok(())
+}
+
+fn execute_sql_with_copy_policy<'a>(
+    ctx: &'a SessionContext,
+    sql: &'a str,
+    options: SQLOptions,
+    allow_copy: bool,
+) -> futures::future::BoxFuture<'a, DFResult<DataFrame>> {
+    if allow_copy {
+        return crate::read_files::sql(ctx, sql, options);
+    }
+    Box::pin(async move {
+        let frame =
+            crate::read_files::sql_with_plan(ctx, sql, options, |plan| verify_no_copy(plan))
+                .await?;
+        // EXECUTE resolves the stored plan after the initial policy check.
+        verify_no_copy(frame.logical_plan())?;
+        Ok(frame)
+    })
 }
 
 fn parse_sql_statements(sql: &str) -> DFResult<(Vec<Statement>, bool)> {

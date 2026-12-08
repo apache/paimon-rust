@@ -206,6 +206,27 @@ def test_sql_with_options_disables_dml(tmp_path, method):
         )
 
 
+@pytest.mark.parametrize("method", ["sql_with_options", "sql_stream_with_options"])
+def test_sql_options_disable_copy_without_disabling_writes(tmp_path, method):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path / "warehouse")})
+    ctx.sql("CREATE TABLE paimon.default.test_table (id INT)")
+    options = SQLOptions().with_allow_copy(False)
+    execute = getattr(ctx, method)
+    execute("INSERT INTO paimon.default.test_table VALUES (1)", options)
+    batches = ctx.sql("SELECT id FROM paimon.default.test_table")
+    assert pa.Table.from_batches(batches)["id"].to_pylist() == [1]
+
+    destination = tmp_path / "blocked.parquet"
+    copy_sql = f"COPY (SELECT 1) TO '{destination}'"
+    for sql in [copy_sql, f"EXPLAIN {copy_sql}", f"EXPLAIN ANALYZE {copy_sql}"]:
+        with pytest.raises(ValueError, match="COPY is not allowed"):
+            execute(sql, options)
+        assert not destination.exists()
+
+    execute("SELECT 'COPY' AS copy_name", options)
+
+
 def test_video_snapshot_builtin_registered_on_context_init():
     ctx = SQLContext()
 

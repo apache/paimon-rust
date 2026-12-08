@@ -2104,6 +2104,41 @@ async fn test_sql_with_options_propagates_to_explain() {
     }
 }
 
+#[tokio::test]
+async fn test_copy_policy_checks_prepared_copy_before_collection() {
+    use datafusion::logical_expr::logical_plan::Prepare;
+    use datafusion::logical_expr::{LogicalPlan, Statement};
+
+    let temp_dir = TempDir::new().unwrap();
+    let destination = temp_dir.path().join("prepared.parquet");
+    let ctx = SQLContext::new();
+    let sql = format!("COPY (VALUES (1)) TO '{}'", destination.display());
+    let input = ctx.ctx().state().create_logical_plan(&sql).await.unwrap();
+    ctx.ctx()
+        .execute_logical_plan(LogicalPlan::Statement(Statement::Prepare(Prepare {
+            name: "prepared_copy".to_string(),
+            input: Arc::new(input),
+            fields: vec![],
+        })))
+        .await
+        .unwrap();
+
+    let error = ctx
+        .sql_with_copy_policy("EXECUTE prepared_copy", SQLOptions::new(), false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("COPY is not allowed"), "{error}");
+    assert!(!destination.exists());
+
+    ctx.sql("EXECUTE prepared_copy")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(destination.exists());
+}
+
 // ======================= MULTI-CATALOG =======================
 
 #[tokio::test]
