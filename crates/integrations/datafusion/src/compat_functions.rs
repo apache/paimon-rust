@@ -16,12 +16,16 @@
 // under the License.
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float64Array, Int64Array, ListBuilder, StringArray, StringBuilder,
+    Array, ArrayRef, Float64Array, GenericListArray, Int64Array, ListBuilder, OffsetSizeTrait,
+    StringArray, StringBuilder,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::cast::{as_float64_array, as_generic_list_array};
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::utils::take_function_args;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -89,30 +93,88 @@ impl ScalarUDFImpl for CosineSimilarity {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        Ok(match self.inner.invoke_with_args(args)? {
-            ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
-                ColumnarValue::Scalar(ScalarValue::Float64(value.map(|distance| 1.0 - distance)))
-            }
-            ColumnarValue::Array(array) => {
-                let distances = array
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal("cosine_distance must return Float64".to_string())
-                    })?;
-                let values: Float64Array = distances
-                    .iter()
-                    .map(|value| value.map(|distance| 1.0 - distance))
-                    .collect();
-                ColumnarValue::Array(Arc::new(values))
-            }
-            _ => {
-                return Err(DataFusionError::Internal(
-                    "cosine_distance must return Float64".to_string(),
-                ))
+        make_scalar_function(
+            |arrays| {
+                let [left, right] = take_function_args(self.name(), arrays)?;
+                match (left.data_type(), right.data_type()) {
+                    (DataType::List(_), DataType::List(_)) => {
+                        cosine_similarity_rows::<i32>(left, right)
+                    }
+                    (DataType::LargeList(_), DataType::LargeList(_)) => {
+                        cosine_similarity_rows::<i64>(left, right)
+                    }
+                    (left, right) => Err(DataFusionError::Internal(format!(
+                        "cosine_similarity received unexpected types after coercion: {left} and {right}"
+                    ))),
+                }
+            },
+            vec![],
+        )(&args.args)
+    }
+}
+
+fn cosine_similarity_rows<O: OffsetSizeTrait>(
+    left: &ArrayRef,
+    right: &ArrayRef,
+) -> Result<ArrayRef> {
+    let left: &GenericListArray<O> = as_generic_list_array(left)?;
+    let right: &GenericListArray<O> = as_generic_list_array(right)?;
+    let left_values = as_float64_array(left.values())?;
+    let right_values = as_float64_array(right.values())?;
+    let mut scores = Float64Array::builder(left.len());
+    for row in 0..left.len() {
+        if left.is_null(row) || right.is_null(row) {
+            scores.append_null();
+            continue;
+        }
+        let left_offsets = left.value_offsets();
+        let right_offsets = right.value_offsets();
+        let left_start = left_offsets[row].as_usize();
+        let right_start = right_offsets[row].as_usize();
+        let left_len = left_offsets[row + 1].as_usize() - left_start;
+        let right_len = right_offsets[row + 1].as_usize() - right_start;
+        if left_len != right_len {
+            return Err(DataFusionError::Execution(format!(
+                "cosine_similarity requires both list inputs to have the same length, got {left_len} and {right_len}"
+            )));
+        }
+        let left = left_values.slice(left_start, left_len);
+        let right = right_values.slice(right_start, right_len);
+        if left.null_count() != 0 || right.null_count() != 0 {
+            scores.append_null();
+        } else {
+            scores.append_option(cosine_similarity(left.values(), right.values()));
+        }
+    }
+    Ok(Arc::new(scores.finish()))
+}
+
+fn cosine_similarity(left: &[f64], right: &[f64]) -> Option<f64> {
+    // Scaling each input before multiplying makes the score independent of its magnitude.
+    let max_abs = |values: &[f64]| {
+        values.iter().fold(0.0_f64, |scale, value| {
+            if scale.is_nan() || value.is_nan() {
+                f64::NAN
+            } else {
+                scale.max(value.abs())
             }
         })
+    };
+    let left_scale = max_abs(left);
+    let right_scale = max_abs(right);
+    if left_scale == 0.0 || right_scale == 0.0 {
+        return None;
     }
+
+    let (mut dot, mut left_squared, mut right_squared) = (0.0, 0.0, 0.0);
+    for (left, right) in left.iter().zip(right) {
+        let left = left / left_scale;
+        let right = right / right_scale;
+        dot += left * right;
+        left_squared += left * left;
+        right_squared += right * right;
+    }
+    Some((dot / (left_squared.sqrt() * right_squared.sqrt())).clamp(-1.0, 1.0))
 }
 
 /// Concatenate a GROUP_CONCAT row, skipping the entire row if any input is NULL.

@@ -18,10 +18,11 @@
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::Volatility;
+use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
     visit_expressions, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, Ident, NullTreatment, ObjectName, Select,
-    SelectItem, Statement, Value, VisitMut, VisitorMut,
+    FunctionArgumentClause, FunctionArguments, Ident, NullTreatment, ObjectName, Query, Select,
+    SelectItem, SetExpr, Statement, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
@@ -76,14 +77,17 @@ fn set_args(call: &mut Function, args: Vec<Expr>) {
     }
 }
 
-fn lower_explode_projection(select: &mut Select) -> Result<bool> {
-    let mut changed = false;
-    for item in &mut select.projection {
-        let (expr, alias) = match item {
-            SelectItem::UnnamedExpr(expr) => (expr, Ident::new("col")),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, alias.clone()),
+fn lower_explode_projection(select: &mut Select, order_by_has_window: bool) -> Result<bool> {
+    let mut generator = None;
+    for (index, item) in select.projection.iter().enumerate() {
+        let (mut expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
             _ => continue,
         };
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
         let Expr::Function(call) = expr else { continue };
         let Some(name) = call.name.0.first().and_then(|part| part.as_ident()) else {
             continue;
@@ -94,42 +98,110 @@ fn lower_explode_projection(select: &mut Select) -> Result<bool> {
         {
             continue;
         }
-        if changed {
+        if generator.replace((index, call, alias)).is_some() {
             return Err(error(
                 "SELECT supports one explode generator; use LATERAL VIEW to chain generators",
             ));
         }
-        let FunctionArguments::List(args) = &call.args else {
-            return Err(error("explode expects one array"));
-        };
-        if args.args.len() != 1
-            || args.duplicate_treatment.is_some()
-            || !args.clauses.is_empty()
-            || call.filter.is_some()
-            || call.over.is_some()
-            || !call.within_group.is_empty()
-            || call.null_treatment.is_some()
-            || !matches!(call.parameters, FunctionArguments::None)
-        {
-            return Err(error(
-                "explode expects one array without function modifiers",
-            ));
-        }
-        let mut checked = call.clone();
-        checked.name = ObjectName::from(vec![Ident::new(
-            crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
-        )]);
-        let mut unnest = call.clone();
-        unnest.name = ObjectName::from(vec![Ident::new("unnest")]);
-        set_args(&mut unnest, vec![Expr::Function(checked)]);
-        *item = SelectItem::ExprWithAlias {
-            expr: Expr::Function(unnest),
-            alias,
-        };
-        changed = true;
     }
-    Ok(changed)
+    let Some((index, call, alias)) = generator else {
+        return Ok(false);
+    };
+    let FunctionArguments::List(args) = &call.args else {
+        return Err(error("explode expects one array"));
+    };
+    if !matches!(
+        args.args.as_slice(),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))]
+    ) || args.duplicate_treatment.is_some()
+        || !args.clauses.is_empty()
+        || call.filter.is_some()
+        || call.over.is_some()
+        || !call.within_group.is_empty()
+        || call.null_treatment.is_some()
+        || !matches!(call.parameters, FunctionArguments::None)
+        || call.uses_odbc_syntax
+    {
+        return Err(error(
+            "explode expects one positional array without function modifiers",
+        ));
+    }
+    let operations = SelectOperations::inspect(select);
+    if operations.window || order_by_has_window {
+        return Err(error(
+            "explode in SELECT cannot share a query block with a window function; use LATERAL VIEW or expand in a subquery",
+        ));
+    }
+    if operations.unnest {
+        return Err(error(
+            "explode in SELECT cannot share a query block with UNNEST; use LATERAL VIEW or expand in separate subqueries",
+        ));
+    }
+    let mut checked = call.clone();
+    checked.name = ObjectName::from(vec![Ident::new(
+        crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
+    )]);
+    let mut unnest = call.clone();
+    unnest.name = ObjectName::from(vec![Ident::new("unnest")]);
+    set_args(&mut unnest, vec![Expr::Function(checked)]);
+    select.projection[index] = SelectItem::ExprWithAlias {
+        expr: Expr::Function(unnest),
+        alias: alias.cloned().unwrap_or_else(|| Ident::new("col")),
+    };
+    Ok(true)
 }
+
+#[derive(Default)]
+struct SelectOperations {
+    nested_queries: usize,
+    window: bool,
+    unnest: bool,
+}
+
+impl SelectOperations {
+    fn inspect(node: &impl Visit) -> Self {
+        let mut operations = Self::default();
+        let _ = node.visit(&mut operations);
+        operations
+    }
+}
+
+impl Visitor for SelectOperations {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.nested_queries == 0 {
+            if let Expr::Function(call) = expr {
+                self.window |= call.over.is_some();
+                if let [name] = call.name.0.as_slice() {
+                    self.unnest |= name.as_ident().is_some_and(|name| {
+                        let name = IdentNormalizer::default().normalize(name.clone());
+                        matches!(name.as_str(), "unnest" | "unnest_outer")
+                    });
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn registered_function(state: &SessionState, name: &str) -> bool {
+    state.scalar_functions().contains_key(name)
+        || state.aggregate_functions().contains_key(name)
+        || state.window_functions().contains_key(name)
+        || state.higher_order_functions().contains_key(name)
+}
+
 fn lower_aggregate(call: &Function, name: &str, state: &SessionState) -> Result<Expr> {
     if name == "group_concat" {
         return lower_group_concat(call, state);
@@ -393,9 +465,24 @@ struct Rewriter<'a> {
     state: &'a SessionState,
     changed: bool,
     projections: Vec<Vec<(usize, Expr)>>,
+    order_by_has_window: Vec<bool>,
 }
 impl VisitorMut for Rewriter<'_> {
     type Break = DataFusionError;
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.order_by_has_window.push(
+            matches!(query.body.as_ref(), SetExpr::Select(_))
+                && query
+                    .order_by
+                    .as_ref()
+                    .is_some_and(|order_by| SelectOperations::inspect(order_by).window),
+        );
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.order_by_has_window.pop();
+        ControlFlow::Continue(())
+    }
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
         self.projections.push(
             select
@@ -411,6 +498,13 @@ impl VisitorMut for Rewriter<'_> {
         ControlFlow::Continue(())
     }
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        if !registered_function(self.state, "explode") {
+            let order_by_has_window = self.order_by_has_window.last().copied().unwrap_or(false);
+            match lower_explode_projection(select, order_by_has_window) {
+                Ok(changed) => self.changed |= changed,
+                Err(error) => return ControlFlow::Break(error),
+            }
+        }
         for (index, original) in self.projections.pop().unwrap() {
             if let SelectItem::UnnamedExpr(current) = &select.projection[index] {
                 if current != &original {
@@ -419,12 +513,6 @@ impl VisitorMut for Rewriter<'_> {
                         alias: Ident::with_quote('"', original.to_string()),
                     };
                 }
-            }
-        }
-        if !self.state.scalar_functions().contains_key("explode") {
-            match lower_explode_projection(select) {
-                Ok(changed) => self.changed |= changed,
-                Err(error) => return ControlFlow::Break(error),
             }
         }
         ControlFlow::Continue(())
@@ -439,11 +527,7 @@ impl VisitorMut for Rewriter<'_> {
                         } else {
                             id.value.to_ascii_lowercase()
                         };
-                        let registered = self.state.scalar_functions().contains_key(&name)
-                            || self.state.aggregate_functions().contains_key(&name)
-                            || self.state.window_functions().contains_key(&name)
-                            || self.state.higher_order_functions().contains_key(&name);
-                        if is_aggregate(&name) && !registered {
+                        if is_aggregate(&name) && !registered_function(self.state, &name) {
                             return lower_aggregate(call, &name, self.state).map(Some);
                         }
                     }
@@ -514,8 +598,9 @@ pub(crate) fn rewrite(statement: &mut Statement, state: &SessionState) -> Result
         state,
         changed: false,
         projections: Vec::new(),
+        order_by_has_window: Vec::new(),
     };
-    match statement.visit(&mut rewriter) {
+    match VisitMut::visit(statement, &mut rewriter) {
         ControlFlow::Break(error) => Err(error),
         _ => Ok(rewriter.changed),
     }

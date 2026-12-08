@@ -540,18 +540,21 @@ impl SQLContext {
         let rewritten;
         let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.materialized || view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
             || matches!(&statements[0], Statement::CreateFunction(_));
+        let expands_functions = matches!(
+            statements[0],
+            Statement::Query(_) | Statement::Explain { .. }
+        );
         let changed = !stored_definition && {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
             let regex_changed = crate::regex_operators::rewrite(&mut statements[0]);
             let lateral_changed = crate::lateral_views::rewrite(&mut statements[0])?;
-            let compat_changed =
-                crate::expression_compat::rewrite(&mut statements[0], &self.ctx.state())?;
+            // Query expansion resolves catalog functions before applying compatibility syntax.
+            let compat_changed = !expands_functions
+                && crate::expression_compat::rewrite(&mut statements[0], &self.ctx.state())?;
             let state = self.ctx.state();
             // Queries and temporary view bodies resolve after SQL function expansion below.
-            let max_pt_changed = if matches!(
-                statements[0],
-                Statement::Query(_) | Statement::Explain { .. }
-            ) || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
+            let max_pt_changed = if expands_functions
+                || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
             {
                 false
             } else {
@@ -7113,6 +7116,33 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(answers.value(0), 42);
+    }
+
+    #[tokio::test]
+    async fn persistent_rest_catalog_function_resolves_before_projection_explode() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql("CREATE FUNCTION explode(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW exploded AS SELECT explode(41) AS answer")
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT explode(41) AS answer",
+            "SELECT paimon.default.explode(41) AS answer",
+            "SELECT answer FROM exploded",
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let answers = batches[0]
+                .column_by_name("answer")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(answers.values().as_ref(), &[42], "{sql}");
+        }
     }
 
     #[tokio::test]

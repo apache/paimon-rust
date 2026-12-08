@@ -48,14 +48,19 @@ async fn assert_error(ctx: &SQLContext, expression: &str, expected: &str) {
 }
 
 #[tokio::test]
-async fn cosine_similarity_agrees_with_cosine_distance() {
+async fn cosine_similarity_preserves_sign_and_vector_magnitude_independence() {
     let ctx = SQLContext::new();
     assert_true(
         &ctx,
         &[
             "cosine_similarity([1, 0], [1, 0]) = 1.0",
             "cosine_similarity([1, 0], [-1, 0]) = -1.0",
+            "cosine_similarity([1, 0], [1e-17, 1]) > 0.0",
+            "cosine_similarity([1e200], [1e-200]) = 1.0",
+            "cosine_similarity([1e200], [1e200]) = 1.0",
             "cosine_similarity([1, 0], [0, 0]) IS NULL",
+            "cosine_similarity([1, NULL], [1, 0]) IS NULL",
+            "cosine_similarity(NULL, [1, 0]) IS NULL",
         ],
     )
     .await;
