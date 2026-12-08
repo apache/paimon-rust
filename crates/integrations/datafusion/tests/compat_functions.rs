@@ -224,12 +224,19 @@ async fn from_unixtime_preserves_native_timestamp_overloads() {
         ],
     )
     .await;
-    assert_error(
-        &ctx,
-        "from_unixtime(1, concat('U', 'TC'))",
-        "Unsupported datetime pattern field",
-    )
-    .await;
+    let batches = ctx
+        .sql("SELECT from_unixtime(1, concat('U', 'TC')), from_unixtime(1, CAST('UTC' AS VARCHAR))")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    for column in batches[0].columns() {
+        assert_eq!(
+            ScalarValue::try_from_array(column, 0).unwrap(),
+            ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
+        );
+    }
 }
 
 #[tokio::test]
@@ -251,6 +258,24 @@ async fn unix_time_uses_type_specific_conversion_and_spark_patterns() {
 }
 
 #[tokio::test]
+async fn unix_time_requires_spark_pattern_widths() {
+    let ctx = SQLContext::new();
+    assert_true(
+        &ctx,
+        &[
+            "unix_timestamp('2024-2-3 1:2:3') IS NULL",
+            "unix_timestamp('2024-2-03', 'yyyy-MM-dd') IS NULL",
+            "unix_timestamp('2024-2-3', 'yyyy-M-d') = 1706918400",
+            "unix_timestamp('2024-02-03 01:02:03+00:00', 'yyyy-MM-dd HH:mm:ssXX') IS NULL",
+            "unix_timestamp('2024-02-03 01:02:03+0000', 'yyyy-MM-dd HH:mm:ssXXX') IS NULL",
+            "unix_timestamp('2024-02-03 01:02:03+00:00', 'yyyy-MM-dd HH:mm:ssXXX') = 1706922123",
+            "unix_timestamp('2024-02-03 01:02:03+0000', 'yyyy-MM-dd HH:mm:ssXX') = 1706922123",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn unix_time_resolves_skipped_and_repeated_local_times() {
     let ctx = SQLContext::new();
     ctx.sql("SET TIME ZONE = 'America/Los_Angeles'")
@@ -260,7 +285,9 @@ async fn unix_time_resolves_skipped_and_repeated_local_times() {
         "unix_timestamp('2024-03-10 02:30:00') = unix_timestamp('2024-03-10 03:30:00')",
         "unix_timestamp('2024-03-10 02:30', 'yyyy-MM-dd HH:mm') = unix_timestamp('2024-03-10 03:30:00')",
         "unix_timestamp('2024-11-03 01:30:00') = unix_timestamp(TIMESTAMPTZ '2024-11-03 08:30:00Z')",
-        "from_timestamp(arrow_cast(TIMESTAMP '2024-03-10 02:30:00', 'Timestamp(Microsecond, None)'), 'HH:mm:ss') = '02:30:00'",
+        "from_timestamp(arrow_cast('2024-03-10 02:30:00', 'Timestamp(Microsecond, None)'), 'HH:mm:ss') = '03:30:00'",
+        "from_timestamp(arrow_cast('2024-02-03 01:02:03', 'Timestamp(Microsecond, None)'), 'HH:mm:ss XXX') = '01:02:03 -08:00'",
+        "from_timestamp('2024-02-03T01:02:03', 'yyyy-MM-dd HH:mm:ss') = '2024-02-03 01:02:03'",
     ]).await;
     ctx.sql("SET TIME ZONE = 'Australia/Lord_Howe'")
         .await
@@ -295,6 +322,57 @@ async fn calendar_fields_and_timestampdiff_use_the_session_time_zone() {
         "timestampdiff(HOUR, TIMESTAMP '2024-03-10 04:00:00', TIMESTAMPTZ '2024-03-10 01:00:00-08') = -3",
         "timestampdiff(HOUR, '2024-03-10 01:00:00-08:00', '2024-03-10 04:00:00-07:00') = 3",
         "timestampdiff(MINUTE, '2024-03-10 02:30:00', '2024-03-10 03:31:00') = 1",
+    ]).await;
+}
+
+#[tokio::test]
+async fn calendar_fields_use_the_date_in_spark_strings() {
+    let ctx = SQLContext::new();
+    assert_true(
+        &ctx,
+        &[
+            "year('2023-12-31T23:30:00-02:00') = 2023 AND month('2023-12-31T23:30:00-02:00') = 12",
+            "month('2024-02') = 2 AND year('2024') = 2024",
+            "year(CAST(NULL AS VARCHAR)) IS NULL",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timestampdiff_counts_calendar_units_in_argument_order() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "timestampdiff(MONTH, TIMESTAMP '2024-01-31 12:00:00', TIMESTAMP '2024-03-01 11:00:00') = 0",
+        "timestampdiff(MONTH, TIMESTAMP '2024-03-01 11:00:00', TIMESTAMP '2024-01-31 12:00:00') = -1",
+        "timestampdiff(QUARTER, TIMESTAMP '2024-01-31 12:00:00', TIMESTAMP '2024-05-01 11:00:00') = 0",
+        "timestampdiff(YEAR, TIMESTAMP '2024-02-29 12:00:00', TIMESTAMP '2025-03-01 11:00:00') = 0",
+        "date_diff('month', DATE '2024-01-31', DATE '2024-02-29') = 1",
+    ]).await;
+}
+
+#[tokio::test]
+async fn timestampdiff_resolves_date_and_naive_timestamp_gaps() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET TIME ZONE = 'America/Sao_Paulo'")
+        .await
+        .unwrap();
+    assert_true(
+        &ctx,
+        &["timestampdiff(HOUR, DATE '2018-11-04', DATE '2018-11-05') = 23"],
+    )
+    .await;
+    ctx.sql("SET TIME ZONE = 'Pacific/Apia'").await.unwrap();
+    assert_true(
+        &ctx,
+        &["timestampdiff(DAY, DATE '2011-12-30', DATE '2011-12-31') = 0"],
+    )
+    .await;
+    ctx.sql("SET TIME ZONE = 'America/Los_Angeles'")
+        .await
+        .unwrap();
+    assert_true(&ctx, &[
+        "timestampdiff(MINUTE, arrow_cast('2024-03-10 02:30:00', 'Timestamp(Microsecond, None)'), arrow_cast('2024-03-10 03:31:00', 'Timestamp(Microsecond, None)')) = 1",
     ]).await;
 }
 

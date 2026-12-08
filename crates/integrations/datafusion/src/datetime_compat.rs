@@ -19,8 +19,12 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
 
-use chrono::format::{parse_and_remainder, Fixed, Item, Parsed, StrftimeItems};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use chrono::format::{
+    parse, parse_and_remainder, Fixed, Item, Numeric, Pad, Parsed, StrftimeItems,
+};
+use chrono::{
+    DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike, Utc,
+};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, Int64Builder, StringBuilder};
 use datafusion::arrow::compute::cast;
@@ -34,7 +38,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::SessionContext;
 
-const DEFAULT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+const DEFAULT_PATTERN: &str = "yyyy-MM-dd HH:mm:ss";
 pub(crate) const FORMAT_UNIXTIME_FUNCTION: &str = "__paimon_format_unixtime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,13 +169,7 @@ impl ScalarUDFImpl for TimestampFunction {
             }
         }
 
-        let naive_timestamp_output =
-            output_text && matches!(input.data_type(), DataType::Timestamp(_, None));
-        let zone = if naive_timestamp_output {
-            "UTC".parse().expect("UTC is a built-in time zone")
-        } else {
-            session_time_zone(&args.config_options)?
-        };
+        let zone = session_time_zone(&args.config_options)?;
         // Only text input uses a parse pattern. Formatting always uses the supplied output pattern.
         let date_input = matches!(input.data_type(), DataType::Date32 | DataType::Date64);
         let formats = if output_text || !date_input {
@@ -179,6 +177,9 @@ impl ScalarUDFImpl for TimestampFunction {
         } else {
             None
         };
+        let default_pattern = (!output_text && !date_input && formats.is_none())
+            .then(|| datetime_pattern(DEFAULT_PATTERN))
+            .transpose()?;
         let (micros, absolute) = match input.data_type() {
             DataType::Date32 | DataType::Date64 => (
                 Some(cast(
@@ -210,17 +211,18 @@ impl ScalarUDFImpl for TimestampFunction {
             }
             let pattern = if let Some(formats) = formats {
                 let text = formats.value(row);
-                Some(match patterns.entry(text) {
+                let pattern = match patterns.entry(text) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(datetime_pattern(text)?),
-                })
+                };
+                Some(&*pattern)
             } else {
-                None
+                default_pattern.as_ref()
             };
             let instant = if let Some(micros) = &micros {
                 let value = micros.as_primitive::<TimestampMicrosecondType>().value(row);
                 DateTime::from_timestamp_micros(value).and_then(|time| {
-                    if absolute || naive_timestamp_output {
+                    if absolute {
                         Some(time)
                     } else {
                         local_timestamp(&zone, time.naive_utc(), date_input)
@@ -231,22 +233,16 @@ impl ScalarUDFImpl for TimestampFunction {
             } else {
                 let text = input.as_string::<i32>().value(row);
                 if output_text {
-                    DateTime::parse_from_rfc3339(text)
-                        .ok()
-                        .map(|time| time.with_timezone(&Utc))
-                        .or_else(|| parse_timestamp(text, "%Y-%m-%d %H:%M:%S%.f", &zone))
-                        .or_else(|| parse_timestamp(text, "%Y-%m-%d", &zone))
-                } else if let Some(pattern) = &pattern {
-                    pattern.parse(text, &zone)
+                    parse_sql_timestamp(text, &zone).ok()
                 } else {
-                    parse_timestamp(text, DEFAULT_FORMAT, &zone)
+                    pattern.and_then(|pattern| pattern.parse(text, &zone))
                 }
             };
             if output_text {
                 strings.append_option(
-                    instant
-                        .zip(pattern)
-                        .map(|(instant, pattern)| pattern.format(instant.with_timezone(&zone))),
+                    instant.zip(pattern).and_then(|(instant, pattern)| {
+                        pattern.format(instant.with_timezone(&zone))
+                    }),
                 );
             } else {
                 seconds
@@ -310,6 +306,7 @@ pub(crate) fn local_timestamp(
 }
 
 pub(crate) fn parse_sql_timestamp(value: &str, zone: &Tz) -> Result<DateTime<Utc>> {
+    let value = value.trim();
     match string_to_datetime(zone, value) {
         Ok(timestamp) => Ok(timestamp.with_timezone(&Utc)),
         Err(error) => {
@@ -317,23 +314,135 @@ pub(crate) fn parse_sql_timestamp(value: &str, zone: &Tz) -> Result<DateTime<Utc
             string_to_datetime(&Utc, value)
                 .ok()
                 .and_then(|civil| local_timestamp(zone, civil.naive_utc(), false))
+                .or_else(|| {
+                    if value.contains([' ', 'T']) {
+                        return None;
+                    }
+                    let date = parse_spark_date(value)?;
+                    local_timestamp(zone, date.and_time(NaiveTime::MIN), false)
+                })
                 .ok_or_else(|| error.into())
         }
     }
 }
 
-fn parse_timestamp(value: &str, format: &str, zone: &Tz) -> Option<DateTime<Utc>> {
-    if let Ok(time) = DateTime::parse_from_str(value, format) {
-        return Some(time.with_timezone(&Utc));
+pub(crate) fn parse_spark_date(value: &str) -> Option<NaiveDate> {
+    let value = value.trim();
+    let end = value.find([' ', 'T']).unwrap_or(value.len());
+    let date = &value[..end];
+    let negative = date.starts_with('-');
+    let mut fields = date.strip_prefix(['-', '+']).unwrap_or(date).split('-');
+    let year = decimal_field(fields.next()?, 4, 7)? as i32;
+    let month = fields
+        .next()
+        .map_or(Some(1), |part| decimal_field(part, 1, 2))?;
+    let day = fields.next();
+    if fields.next().is_some() || (end < value.len() && day.is_none()) {
+        return None;
     }
-    let time = NaiveDateTime::parse_from_str(value, format)
-        .ok()
-        .or_else(|| {
-            NaiveDate::parse_from_str(value, format)
-                .ok()?
-                .and_hms_opt(0, 0, 0)
-        })?;
-    local_timestamp(zone, time, false)
+    let day = day.map_or(Some(1), |part| decimal_field(part, 1, 2))?;
+    NaiveDate::from_ymd_opt(if negative { -year } else { year }, month, day)
+}
+
+fn decimal_field(text: &str, min: usize, max: usize) -> Option<u32> {
+    if !(min..=max).contains(&text.len()) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_chrono_items<'a>(
+    parsed: &mut Parsed,
+    mut value: &'a str,
+    items: &[Item<'static>],
+) -> Option<&'a str> {
+    for item in items {
+        value = match item {
+            Item::Numeric(field, pad) => {
+                // Chrono's parser ignores padding. Spark requires the width in the pattern.
+                let sign = usize::from(*field == Numeric::Year && value.starts_with(['+', '-']));
+                let (min, max) = match (field, pad) {
+                    (Numeric::Year, _) if sign != 0 => (4 + usize::from(value.starts_with('+')), 6),
+                    (Numeric::Year, _) => (4, 4),
+                    (_, Pad::Zero) => (2, 2),
+                    _ => (1, 2),
+                };
+                let digits = value
+                    .bytes()
+                    .skip(sign)
+                    .take(max)
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                if digits < min {
+                    return None;
+                }
+                let (field, rest) = value.split_at(sign + digits);
+                parse(parsed, field, std::iter::once(item)).ok()?;
+                rest
+            }
+            Item::Space(space) => value.strip_prefix(*space)?,
+            Item::OwnedSpace(space) => value.strip_prefix(space.as_ref())?,
+            Item::Fixed(Fixed::TimezoneOffset | Fixed::TimezoneOffsetZ) => parse_pattern_offset(
+                parsed,
+                value,
+                false,
+                *item == Item::Fixed(Fixed::TimezoneOffsetZ),
+            )?,
+            Item::Fixed(Fixed::TimezoneOffsetColon | Fixed::TimezoneOffsetColonZ) => {
+                parse_pattern_offset(
+                    parsed,
+                    value,
+                    true,
+                    *item == Item::Fixed(Fixed::TimezoneOffsetColonZ),
+                )?
+            }
+            Item::Fixed(Fixed::LongMonthName) => {
+                let rest = parse_and_remainder(parsed, value, std::iter::once(item)).ok()?;
+                let month = chrono::Month::try_from(parsed.month()? as u8).ok()?;
+                if value.len() - rest.len() != month.name().len() {
+                    return None;
+                }
+                rest
+            }
+            _ => parse_and_remainder(parsed, value, std::iter::once(item)).ok()?,
+        };
+    }
+    Some(value)
+}
+
+fn parse_pattern_offset<'a>(
+    parsed: &mut Parsed,
+    value: &'a str,
+    colon: bool,
+    allow_z: bool,
+) -> Option<&'a str> {
+    if allow_z && value.starts_with(['Z', 'z']) {
+        parsed.set_offset(0).ok()?;
+        return Some(&value[1..]);
+    }
+    let sign = match value.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours = decimal_field(value.get(1..3)?, 2, 2)?;
+    let minutes_start = if colon {
+        if value.as_bytes().get(3) != Some(&b':') {
+            return None;
+        }
+        4
+    } else {
+        3
+    };
+    let (minutes, rest) = value.get(minutes_start..)?.split_at_checked(2)?;
+    let minutes = decimal_field(minutes, 2, 2)?;
+    if minutes >= 60 || hours > 18 || (hours == 18 && minutes != 0) {
+        return None;
+    }
+    parsed
+        .set_offset(i64::from(hours * 3600 + minutes * 60) * sign)
+        .ok()?;
+    Some(rest)
 }
 
 enum PatternPart {
@@ -348,9 +457,7 @@ impl DatetimePattern {
         let mut parsed = Parsed::new();
         for part in &self.0 {
             value = match part {
-                PatternPart::Chrono(items) => {
-                    parse_and_remainder(&mut parsed, value, items.iter()).ok()?
-                }
+                PatternPart::Chrono(items) => parse_chrono_items(&mut parsed, value, items)?,
                 PatternPart::Fraction(width) => {
                     let digits = value
                         .bytes()
@@ -392,7 +499,8 @@ impl DatetimePattern {
         }
     }
 
-    fn format(&self, value: DateTime<Tz>) -> String {
+    fn format(&self, value: DateTime<Tz>) -> Option<String> {
+        value.naive_utc().checked_add_offset(value.offset().fix())?;
         let mut output = String::new();
         for part in &self.0 {
             match part {
@@ -406,7 +514,7 @@ impl DatetimePattern {
                 }
             }
         }
-        output
+        Some(output)
     }
 }
 

@@ -16,10 +16,11 @@
 // under the License.
 
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{tree_node::TreeNode, DFSchema, DataFusionError, Result};
 use datafusion::execution::SessionState;
 use datafusion::functions::datetime::from_unixtime::FromUnixtimeFunc;
-use datafusion::logical_expr::Volatility;
+use datafusion::logical_expr::{simplify::SimplifyContext, Expr as LogicalExpr, Volatility};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::sql::sqlparser::ast::{
     visit_expressions, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, NullTreatment, ObjectName, Select,
@@ -27,6 +28,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 pub(crate) fn is_aggregate(name: &str) -> bool {
     matches!(
@@ -70,34 +72,71 @@ fn arguments(call: &Function) -> Result<Vec<Expr>> {
         .collect()
 }
 
-fn lower_from_unixtime_format(call: &Function) -> Option<Expr> {
-    let FunctionArguments::List(args) = &call.args else {
+fn lower_from_unixtime_format(call: &Function, state: &SessionState) -> Option<Expr> {
+    let mut lowered = call.clone();
+    let FunctionArguments::List(args) = &mut lowered.args else {
         return None;
     };
-    let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(format))] = args.args.as_slice() else {
+    let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(format))] = args.args.as_mut_slice() else {
         return None;
     };
-    let mut format = format;
-    while let Expr::Nested(inner) = format {
-        format = inner;
+    let mut value = &*format;
+    while let Expr::Nested(inner) = value {
+        value = inner;
     }
-    let is_literal_zone = match format {
-        Expr::Value(value) => value
+    if let Expr::Value(value) = value {
+        if value
             .clone()
             .into_string()
-            .is_some_and(|text| text.parse::<Tz>().is_ok()),
-        _ => false,
-    };
-    if is_literal_zone {
-        return None;
+            .is_some_and(|text| text.parse::<Tz>().is_ok())
+        {
+            return None;
+        }
+    } else if let Some(zone) = constant_time_zone(value, state) {
+        // The native function needs the zone literal when inferring its timestamp type.
+        *format = Expr::Value(Value::SingleQuotedString(zone).into());
+        return Some(Expr::Function(lowered));
     }
-    // Resolve the overload before the optimizer folds scalar arguments.
-    let mut lowered = call.clone();
     lowered.name = ObjectName::from(vec![Ident::new(
         crate::datetime_compat::FORMAT_UNIXTIME_FUNCTION,
     )]);
     Some(Expr::Function(lowered))
 }
+
+fn constant_time_zone(expr: &Expr, state: &SessionState) -> Option<String> {
+    let schema = Arc::new(DFSchema::empty());
+    let expr = state.create_logical_expr(&expr.to_string(), &schema).ok()?;
+    let non_constant = expr
+        .exists(|expr| {
+            Ok(match expr {
+                LogicalExpr::ScalarFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                LogicalExpr::HigherOrderFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                _ => false,
+            })
+        })
+        .ok()?;
+    if non_constant {
+        return None;
+    }
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(state.config_options().clone())
+            .build(),
+    );
+    let expr = simplifier.coerce(expr, &schema).ok()?;
+    let LogicalExpr::Literal(value, _) = simplifier.simplify(expr).ok()? else {
+        return None;
+    };
+    let zone = value.try_as_str().flatten()?;
+    zone.parse::<Tz>().ok()?;
+    Some(zone.to_string())
+}
+
 fn set_args(call: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut call.args {
         list.args = args
@@ -422,7 +461,7 @@ impl VisitorMut for Rewriter<'_> {
                                     |function| function.inner().is::<FromUnixtimeFunc>(),
                                 )
                             {
-                                return Ok(lower_from_unixtime_format(call));
+                                return Ok(lower_from_unixtime_format(call, self.state));
                             }
                             if name == "timestampdiff"
                                 && id.quote_style.is_none()

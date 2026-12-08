@@ -2848,10 +2848,10 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
-| `year(value)`, `month(value)` | Extract an INT calendar year or month in the session time zone for timestamps with time zones. |
-| `unix_timestamp([value[, pattern]])`, `to_unix_timestamp(value[, pattern])` | Convert to Unix seconds. Text uses the supplied datetime pattern or `yyyy-MM-dd HH:mm:ss`. An unparsable value returns NULL. Dates use the start of day in the session time zone. |
-| `timestampdiff(unit, start, end)` | Return elapsed whole units as BIGINT. Use a unit keyword such as `SECOND`, `DAY`, or `MONTH`. Timestamp arguments with time zones are converted to local time in the session time zone before comparison. |
-| `from_timestamp(value, pattern)`, `from_unixtime(seconds, pattern)` | Format a timestamp or Unix seconds in the session time zone. Patterns support common datetime fields such as `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss` and `SSS`. `from_unixtime(seconds)` and `from_unixtime(seconds, 'America/New_York')` return native DataFusion timestamps. |
+| `year(value)`, `month(value)` | Extract an INT calendar year or month. Timestamp instants use the session time zone. For text, Spark date conversion uses the date written in the input, including abbreviated dates such as `2024-02`. |
+| `unix_timestamp([value[, pattern]])`, `to_unix_timestamp(value[, pattern])` | Convert to Unix seconds. Text must match the supplied Spark datetime pattern or the default `yyyy-MM-dd HH:mm:ss`. An unparsable value returns NULL. Dates use the start of day in the session time zone. |
+| `timestampdiff(unit, start, end)` | Return elapsed whole units as BIGINT. Use a unit keyword such as `SECOND`, `DAY`, or `MONTH`. Both operands use the local calendar in the session time zone. Dates use the start of day, and nonexistent timestamp times advance by the length of the daylight-saving gap. |
+| `from_timestamp(value, pattern)`, `from_unixtime(seconds, pattern)` | Format a timestamp or Unix seconds in the session time zone. Patterns support common datetime fields such as `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss` and `SSS`. `from_unixtime(seconds)` and `from_unixtime(seconds, zone)` return native DataFusion timestamps when the second argument is omitted or a constant time zone. |
 
 Except for `typeof` and `size`, NULL inputs produce NULL. SIZE returns -1 for
 NULL collections. Empty collections have size zero.

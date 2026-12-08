@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, BooleanArray, Int32Array};
+use datafusion::arrow::array::{
+    new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Date32Array, Int32Array,
+};
 use datafusion::arrow::compute::kernels::length::length;
 use datafusion::arrow::compute::{cast, filter};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -98,18 +100,21 @@ impl ScalarUDFImpl for CalendarField {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types {
-            [ty @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(..))] => {
-                Ok(vec![ty.clone()])
-            }
-            [DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8] => {
-                Ok(vec![DataType::Date32])
-            }
-            _ => Err(DataFusionError::Plan(format!(
-                "{} expects one date or timestamp",
-                self.part
-            ))),
+        let invalid_type =
+            || DataFusionError::Plan(format!("{} expects one date or timestamp", self.part));
+        let [ty] = types else {
+            return Err(invalid_type());
+        };
+        let mut ty = ty;
+        while let DataType::Dictionary(_, value) = ty {
+            ty = value;
         }
+        Ok(vec![match ty {
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => ty.clone(),
+            DataType::Null => DataType::Date32,
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            _ => return Err(invalid_type()),
+        }])
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
@@ -117,13 +122,23 @@ impl ScalarUDFImpl for CalendarField {
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if let DataType::Timestamp(unit, Some(_)) = args.args[0].data_type() {
-            let zone = crate::datetime_compat::session_time_zone_name(&args.config_options);
-            let target = DataType::Timestamp(unit, Some(Arc::from(zone)));
-            args.args[0] = args.args[0].cast_to(&target, None)?;
-            args.arg_fields[0] =
-                Arc::new(args.arg_fields[0].as_ref().clone().with_data_type(target));
+        match args.args[0].data_type() {
+            DataType::Timestamp(unit, Some(_)) => {
+                let zone = crate::datetime_compat::session_time_zone_name(&args.config_options);
+                let target = DataType::Timestamp(unit, Some(Arc::from(zone)));
+                args.args[0] = args.args[0].cast_to(&target, None)?;
+            }
+            DataType::Utf8 => {
+                args.args[0] = calendar_dates(&args.args[0])?;
+            }
+            _ => {}
         }
+        args.arg_fields[0] = Arc::new(
+            args.arg_fields[0]
+                .as_ref()
+                .clone()
+                .with_data_type(args.args[0].data_type()),
+        );
         args.args.insert(
             0,
             ColumnarValue::Scalar(ScalarValue::Utf8(Some(self.part.to_string()))),
@@ -131,6 +146,34 @@ impl ScalarUDFImpl for CalendarField {
         args.arg_fields
             .insert(0, Arc::new(Field::new("part", DataType::Utf8, false)));
         datafusion::functions::datetime::date_part().invoke_with_args(args)
+    }
+}
+
+fn calendar_dates(input: &ColumnarValue) -> Result<ColumnarValue> {
+    let parse = |value: Option<&str>| {
+        value
+            .map(|value| {
+                crate::datetime_compat::parse_spark_date(value)
+                    .map(Date32Type::from_naive_date)
+                    .ok_or_else(|| DataFusionError::Execution(format!("Invalid date '{value}'")))
+            })
+            .transpose()
+    };
+    match input {
+        ColumnarValue::Scalar(ScalarValue::Utf8(value)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Date32(parse(value.as_deref())?),
+        )),
+        ColumnarValue::Array(array) => {
+            let dates: Date32Array = array
+                .as_string::<i32>()
+                .iter()
+                .map(parse)
+                .collect::<Result<_>>()?;
+            Ok(ColumnarValue::Array(Arc::new(dates)))
+        }
+        _ => Err(DataFusionError::Internal(
+            "Expected a string date".to_string(),
+        )),
     }
 }
 

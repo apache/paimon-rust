@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, Offset, TimeZone};
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Int64Array, Int64Builder, NullArray,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBuilder, Int64Array, Int64Builder, NullArray,
     StringArray, StringBuilder, TimestampMicrosecondArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
@@ -242,15 +242,9 @@ impl ScalarUDFImpl for Extra {
             Kind::DateDiff | Kind::TimestampDiff => {
                 let mut output = Int64Builder::new();
                 let unit = arrays[0].as_any().downcast_ref::<StringArray>().unwrap();
-                let zone = (self.kind == Kind::TimestampDiff
-                    && arrays[1..].iter().any(|array| {
-                        matches!(
-                            array.data_type(),
-                            DataType::Utf8 | DataType::Timestamp(_, Some(_))
-                        )
-                    }))
-                .then(|| crate::datetime_compat::session_time_zone(&args.config_options))
-                .transpose()?;
+                let zone = (self.kind == Kind::TimestampDiff)
+                    .then(|| crate::datetime_compat::session_time_zone(&args.config_options))
+                    .transpose()?;
                 for row in 0..len {
                     if arrays.iter().any(|a| a.is_null(row)) {
                         output.append_null();
@@ -350,32 +344,48 @@ fn timestamp_diff_operand_type(ty: &DataType) -> DataType {
         DataType::Timestamp(_, zone) => DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
         DataType::Dictionary(_, value) => timestamp_diff_operand_type(value),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::Date32 | DataType::Date64 => DataType::Date32,
         _ => DataType::Timestamp(TimeUnit::Microsecond, None),
     }
 }
 
 fn civil_timestamp_micros(array: &dyn Array, row: usize, zone: Option<&Tz>) -> Result<i64> {
-    let (micros, zone) = if let Some(strings) = array.as_any().downcast_ref::<StringArray>() {
-        let zone = zone.ok_or_else(|| error("timestampdiff text input requires a time zone"))?;
-        let instant = crate::datetime_compat::parse_sql_timestamp(strings.value(row), zone)?;
-        (instant.timestamp_micros(), Some(zone))
-    } else {
-        let timestamps = array
+    use crate::datetime_compat::{local_timestamp, parse_sql_timestamp};
+
+    let timestamp_value = || {
+        array
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
-            .unwrap();
-        (
-            timestamps.value(row),
-            zone.filter(|_| timestamps.timezone().is_some()),
-        )
+            .unwrap()
+            .value(row)
     };
-    let Some(zone) = zone else { return Ok(micros) };
-    let instant = chrono::DateTime::from_timestamp_micros(micros)
-        .ok_or_else(|| error("timestampdiff timestamp out of range"))?;
+    let Some(zone) = zone else {
+        return Ok(timestamp_value());
+    };
+    let out_of_range = || error("timestampdiff timestamp out of range");
+    let instant = match array.data_type() {
+        DataType::Utf8 => parse_sql_timestamp(array.as_string::<i32>().value(row), zone)?,
+        DataType::Date32 => {
+            let date = Date32Type::to_naive_date_opt(array.as_primitive::<Date32Type>().value(row))
+                .ok_or_else(out_of_range)?;
+            local_timestamp(zone, date.and_time(NaiveTime::MIN), true).ok_or_else(out_of_range)?
+        }
+        DataType::Timestamp(_, time_zone) => {
+            let time =
+                DateTime::from_timestamp_micros(timestamp_value()).ok_or_else(out_of_range)?;
+            if time_zone.is_some() {
+                time
+            } else {
+                local_timestamp(zone, time.naive_utc(), false).ok_or_else(out_of_range)?
+            }
+        }
+        ty => return Err(error(format!("timestampdiff cannot compare {ty}"))),
+    };
     let offset = zone.offset_from_utc_datetime(&instant.naive_utc()).fix();
-    micros
+    instant
+        .timestamp_micros()
         .checked_add(i64::from(offset.local_minus_utc()) * 1_000_000)
-        .ok_or_else(|| error("timestampdiff timestamp out of range"))
+        .ok_or_else(out_of_range)
 }
 
 fn fixed_time_unit_micros(unit: &str) -> Option<i128> {
@@ -410,34 +420,44 @@ fn date_diff(unit: &str, start: i64, end: i64, clamp_month_end: bool) -> Result<
     let end = chrono::DateTime::from_timestamp_micros(end)
         .ok_or_else(|| error("date_diff timestamp out of range"))?
         .naive_utc();
-    let (earlier, later, sign) = if start <= end {
-        (start, end, 1)
-    } else {
-        (end, start, -1)
-    };
-    let mut months = (i64::from(later.year()) - i64::from(earlier.year())) * 12
-        + i64::from(later.month())
-        - i64::from(earlier.month());
-    let partial_month = if clamp_month_end {
-        earlier
+    let months = if clamp_month_end {
+        let (earlier, later, sign) = if start <= end {
+            (start, end, 1)
+        } else {
+            (end, start, -1)
+        };
+        let months = month_number(later.date()) - month_number(earlier.date());
+        let candidate = earlier
             .checked_add_months(Months::new(
                 u32::try_from(months).map_err(|_| error("date_diff calendar overflow"))?,
             ))
-            .ok_or_else(|| error("date_diff calendar overflow"))?
-            > later
+            .ok_or_else(|| error("date_diff calendar overflow"))?;
+        (months - i64::from(candidate > later)) * sign
     } else {
-        (later.day(), later.time()) < (earlier.day(), earlier.time())
+        let start_date = start.date();
+        let end_date = end.date();
+        // Spark uses LocalDateTime.until, which adjusts the end date before counting months.
+        let end_date = if end_date > start_date && end.time() < start.time() {
+            end_date.pred_opt()
+        } else if end_date < start_date && end.time() > start.time() {
+            end_date.succ_opt()
+        } else {
+            Some(end_date)
+        }
+        .ok_or_else(|| error("timestampdiff calendar overflow"))?;
+        let months = month_number(end_date) - month_number(start_date);
+        (months * 32 + i64::from(end_date.day()) - i64::from(start_date.day())) / 32
     };
-    if partial_month {
-        months -= 1;
-    }
-    let months = months * sign;
     match normalized {
         "month" => Ok(months),
         "quarter" => Ok(months / 3),
         "year" => Ok(months / 12),
         _ => Err(error(format!("Unsupported date_diff unit: {unit}"))),
     }
+}
+
+fn month_number(date: NaiveDate) -> i64 {
+    i64::from(date.year()) * 12 + i64::from(date.month0())
 }
 fn convert_tz(input: &str, from: &str, to: &str) -> Option<i64> {
     let value = NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M:%S%.f")
