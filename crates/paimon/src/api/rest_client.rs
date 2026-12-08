@@ -139,40 +139,22 @@ impl HttpClient {
             None => HashMap::new(),
         };
 
-        let headers = self
-            .build_auth_headers("GET", path, None, params_map)
-            .await?;
-
-        let mut request = self.client.get(&url);
-        if let Some(p) = params {
-            for (key, value) in p {
-                request = request.query(&[(key.as_ref(), value.as_ref())]);
-            }
-        }
-
-        let request = Self::apply_headers(request, &headers)?
-            .build()
-            .map_err(|e| Error::UnexpectedError {
-                message: "http get failed".to_string(),
-                source: Some(Box::new(e)),
-            })?;
-        // Retry only idempotent reads. Connection failures include DNS failures.
-        // A mutation may have been published before an intermediary returned an
-        // error, so POST/DELETE must never enter this loop.
+        // Rebuild and sign each GET; a failed response may have consumed its nonce.
         let mut connect_retries = 0;
         for attempt in 0..=5 {
-            let pending = request
-                .try_clone()
-                .expect("GET requests have no streaming body");
-            let response = match self.client.execute(pending).await {
+            let headers = self
+                .build_auth_headers("GET", path, None, params_map.clone())
+                .await?;
+            let mut request = self.client.get(&url);
+            if let Some(p) = params {
+                for (key, value) in p {
+                    request = request.query(&[(key.as_ref(), value.as_ref())]);
+                }
+            }
+            let response = match Self::apply_headers(request, &headers)?.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    if e.is_connect() && connect_retries < 2 && attempt < 5 {
-                        let delay = Duration::from_millis(
-                            rand::thread_rng().gen_range(100..=200) << connect_retries,
-                        );
-                        connect_retries += 1;
-                        tokio::time::sleep(delay).await;
+                    if Self::retry_get_error(&e, &mut connect_retries, attempt).await {
                         continue;
                     }
                     return Err(Error::UnexpectedError {
@@ -181,18 +163,63 @@ impl HttpClient {
                     });
                 }
             };
-            if attempt == 5 || !matches!(response.status().as_u16(), 429 | 503) {
+            if attempt < 5 && matches!(response.status().as_u16(), 429 | 502 | 503 | 504) {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok());
+                let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
+                drop(response);
+                let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=100));
+                tokio::time::sleep(delay + jitter).await;
+                continue;
+            }
+            if !response.status().is_success() {
                 return self.parse_response(response).await;
             }
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok());
-            let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
-            drop(response);
-            tokio::time::sleep(delay).await;
+            match response.text().await {
+                Ok(text) => return Self::parse_json(&text),
+                Err(e) => {
+                    if Self::retry_get_error(&e, &mut connect_retries, attempt).await {
+                        continue;
+                    }
+                    return Err(Error::UnexpectedError {
+                        message: "failed to read response".to_string(),
+                        source: Some(Box::new(e)),
+                    });
+                }
+            }
         }
         unreachable!("the final attempt returns its response")
+    }
+
+    async fn retry_get_error(error: &reqwest::Error, retries: &mut u32, attempt: u32) -> bool {
+        if attempt == 5
+            || !(error.is_connect()
+                || error.is_request()
+                || error.is_body()
+                || error.is_timeout()
+                || error.is_decode())
+        {
+            return false;
+        }
+        let delay = if error.is_connect() {
+            if *retries == 2 {
+                return false;
+            }
+            let delay = Duration::from_millis(rand::thread_rng().gen_range(100..=200) << *retries);
+            *retries += 1;
+            delay
+        } else {
+            Duration::from_secs(1 << attempt)
+                + Duration::from_millis(rand::thread_rng().gen_range(0..=100))
+        };
+        log::warn!(
+            "Retrying REST GET after a transport failure ({}/5)",
+            attempt + 1
+        );
+        tokio::time::sleep(delay).await;
+        true
     }
 
     fn retry_delay(
@@ -380,7 +407,10 @@ impl HttpClient {
 
     async fn parse_response<T: DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T> {
         let text = Self::response_text(resp).await?;
+        Self::parse_json(&text)
+    }
 
+    fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T> {
         // Handle empty response body - return null as default for types like serde_json::Value
         if text.trim().is_empty() {
             return serde_json::from_str("null").map_err(|e| Error::UnexpectedError {
@@ -389,7 +419,7 @@ impl HttpClient {
             });
         }
 
-        serde_json::from_str(&text).map_err(|e| Error::UnexpectedError {
+        serde_json::from_str(text).map_err(|e| Error::UnexpectedError {
             message: "failed to parse json".to_string(),
             source: Some(Box::new(e)),
         })
@@ -409,6 +439,147 @@ mod tests {
 
     use super::*;
     use crate::api::auth::AuthProvider;
+
+    struct NonceProvider(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl AuthProvider for NonceProvider {
+        async fn merge_auth_header(
+            &self,
+            mut headers: HashMap<String, String>,
+            _: &RESTAuthParameter,
+        ) -> Result<HashMap<String, String>> {
+            let nonce = self.0.fetch_add(1, Ordering::SeqCst);
+            headers.insert("x-test-nonce".to_string(), nonce.to_string());
+            Ok(headers)
+        }
+    }
+
+    async fn flaky_server(
+        actions: Vec<&'static str>,
+    ) -> (
+        HttpClient,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let requests = received.clone();
+        let auth = RESTAuthFunction::new(
+            HashMap::new(),
+            Box::new(NonceProvider(Arc::new(AtomicUsize::new(0)))),
+        );
+        let mut client = HttpClient::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Some(auth),
+        )
+        .unwrap();
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let len = stream.read(&mut buffer).await.unwrap();
+                    if len == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..len]);
+                }
+                let action = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(String::from_utf8(request).unwrap());
+                    actions[(requests.len() - 1).min(actions.len() - 1)]
+                };
+                if action == "disconnect" {
+                    continue;
+                }
+                let (status, length, body) = match action {
+                    "truncated" => (200, 100, "{"),
+                    "invalid" => (200, 2, "no"),
+                    "ok" => (200, 2, "{}"),
+                    code => (code.parse().unwrap(), 2, "{}"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\nRetry-After: 1\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (client, received, server)
+    }
+
+    #[tokio::test]
+    async fn get_recovers_from_disconnect_and_resigns_each_attempt() {
+        for action in ["disconnect", "truncated", "429", "502", "503", "504"] {
+            let (client, received, server) = flaky_server(vec![action, "ok"]).await;
+            let result = client
+                .get::<serde_json::Value>("/v1/config", Some(&[("warehouse", "test")]))
+                .await;
+            server.abort();
+            assert_eq!(result.unwrap(), serde_json::json!({}), "{action}");
+            let requests = received.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{action}");
+            for (nonce, request) in requests.iter().enumerate() {
+                assert!(request.starts_with("GET /v1/config?warehouse=test HTTP/1.1\r\n"));
+                assert!(request.contains(&format!("x-test-nonce: {nonce}\r\n")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_retry_budgets_are_bounded() {
+        for (actions, expected) in [
+            (vec!["disconnect"], 6),
+            (vec!["truncated"], 6),
+            (vec!["503"], 6),
+            (vec!["503", "disconnect", "truncated", "503"], 6),
+        ] {
+            let (client, received, server) = flaky_server(actions).await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(45),
+                client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+            )
+            .await;
+            server.abort();
+            assert!(result.unwrap().is_err());
+            assert_eq!(received.lock().unwrap().len(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_does_not_retry_permanent_errors_or_invalid_json() {
+        for action in ["400", "401", "403", "404", "invalid"] {
+            let (client, received, server) = flaky_server(vec![action]).await;
+            let result = client
+                .get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>)
+                .await;
+            server.abort();
+            assert!(result.is_err());
+            assert_eq!(received.lock().unwrap().len(), 1, "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mutations_do_not_retry_disconnect_or_gateway_errors() {
+        for action in ["disconnect", "truncated", "502", "503", "504"] {
+            let (client, received, server) = flaky_server(vec![action]).await;
+            assert!(client
+                .post::<serde_json::Value, _>("/v1/commit", &serde_json::json!({}))
+                .await
+                .is_err());
+            assert_eq!(received.lock().unwrap().len(), 1, "{action}");
+            assert!(client
+                .delete::<serde_json::Value>("/v1/table", None::<&[(&str, &str)]>)
+                .await
+                .is_err());
+            server.abort();
+            assert_eq!(received.lock().unwrap().len(), 2, "{action}");
+        }
+    }
 
     struct FlakyResolver {
         calls: AtomicUsize,
