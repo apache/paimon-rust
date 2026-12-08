@@ -18,6 +18,7 @@
 //! Scan implementation for Java-compatible `type=format-table` metadata.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use super::format_partition::{
     format_partition_value, is_storage_not_found, parse_format_partition_value,
@@ -768,6 +769,31 @@ fn partition_path_from_row(
     Ok(segments.join("/"))
 }
 
+fn local_file_path(location: &str) -> Option<&Path> {
+    if let Some(path) = location.strip_prefix("file:") {
+        let path = path.strip_prefix("//").unwrap_or(path);
+        // Only accept an absolute file URI with no authority.
+        return path.starts_with('/').then_some(Path::new(path));
+    }
+    let path = Path::new(location);
+    path.is_absolute().then_some(path)
+}
+
+fn relative_partition_path<'a>(table_path: &str, file_parent: &'a str) -> Option<&'a str> {
+    file_parent
+        .trim_end_matches('/')
+        .strip_prefix(table_path.trim_end_matches('/'))
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .or_else(|| {
+            // Local listings can shorten `file:///` to `file:/` and collapse
+            // repeated separators. Compare components without changing the read path.
+            local_file_path(file_parent)?
+                .strip_prefix(local_file_path(table_path)?)
+                .ok()?
+                .to_str()
+        })
+}
+
 fn partition_row_from_path(
     table_path: &str,
     file_parent: &str,
@@ -776,16 +802,11 @@ fn partition_row_from_path(
     default_partition_name: &str,
     only_value_in_path: bool,
 ) -> crate::Result<Option<BinaryRow>> {
-    let relative = match file_parent
-        .trim_end_matches('/')
-        .strip_prefix(table_path.trim_end_matches('/'))
-    {
-        Some(path) => path.trim_start_matches('/'),
-        None => return Ok(None),
-    };
-    if relative.is_empty() {
+    let Some(relative) =
+        relative_partition_path(table_path, file_parent).filter(|path| !path.is_empty())
+    else {
         return Ok(None);
-    }
+    };
 
     let mut values = Vec::with_capacity(partition_keys.len());
     if only_value_in_path {
@@ -939,6 +960,35 @@ mod tests {
     use crate::spec::{IntType, Schema, TableSchema, VarCharType};
     use bytes::Bytes;
     use std::collections::HashSet;
+
+    #[test]
+    fn partition_paths_must_be_inside_the_table() {
+        let fields = [DataField::new(
+            0,
+            "dt".into(),
+            DataType::VarChar(VarCharType::string_type()),
+        )];
+        let keys = ["dt".into()];
+        for parent in [
+            "file:/warehouse/table_backup/dt=a",
+            "file://warehouse/table/dt=a",
+            "s3://warehouse/table/dt=a",
+        ] {
+            assert!(
+                partition_row_from_path(
+                    "file:///warehouse//table",
+                    parent,
+                    &fields,
+                    &keys,
+                    "DEFAULT",
+                    false,
+                )
+                .unwrap()
+                .is_none(),
+                "{parent}"
+            );
+        }
+    }
 
     #[test]
     fn null_partition_reconstruction_uses_java_non_compact_slots() {
