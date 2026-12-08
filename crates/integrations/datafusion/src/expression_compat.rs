@@ -72,7 +72,7 @@ fn arguments(call: &Function) -> Result<Vec<Expr>> {
         .collect()
 }
 
-fn lower_from_unixtime_format(call: &Function, state: &SessionState) -> Option<Expr> {
+fn resolve_from_unixtime(call: &Function, state: &SessionState) -> Option<Expr> {
     let mut lowered = call.clone();
     let FunctionArguments::List(args) = &mut lowered.args else {
         return None;
@@ -406,6 +406,7 @@ fn lower_group_concat(call: &Function, state: &SessionState) -> Result<Expr> {
 
 struct Rewriter<'a> {
     state: &'a SessionState,
+    resolve_from_unixtime: bool,
     changed: bool,
     projections: Vec<Vec<(usize, Expr)>>,
 }
@@ -456,12 +457,13 @@ impl VisitorMut for Rewriter<'_> {
                             if is_aggregate(&name) && !registered {
                                 return lower_aggregate(call, &name, self.state).map(Some);
                             }
-                            if name == "from_unixtime"
+                            if self.resolve_from_unixtime
+                                && name == "from_unixtime"
                                 && self.state.scalar_functions().get(&name).is_some_and(
                                     |function| function.inner().is::<FromUnixtimeFunc>(),
                                 )
                             {
-                                return Ok(lower_from_unixtime_format(call, self.state));
+                                return Ok(resolve_from_unixtime(call, self.state));
                             }
                             if name == "timestampdiff"
                                 && id.quote_style.is_none()
@@ -558,9 +560,14 @@ impl VisitorMut for Rewriter<'_> {
         }
     }
 }
-pub(crate) fn rewrite(statement: &mut Statement, state: &SessionState) -> Result<bool> {
+pub(crate) fn rewrite(
+    statement: &mut Statement,
+    state: &SessionState,
+    resolve_from_unixtime: bool,
+) -> Result<bool> {
     let mut rewriter = Rewriter {
         state,
+        resolve_from_unixtime,
         changed: false,
         projections: Vec::new(),
     };

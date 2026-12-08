@@ -254,6 +254,8 @@ async fn unix_time_uses_type_specific_conversion_and_spark_patterns() {
         "unix_timestamp('2024-02', 'yyyy-MM') = unix_timestamp('2024-02-01 00:00:00')",
         "unix_timestamp('09:15', 'HH:mm') = unix_timestamp('1970-01-01 09:15:00')",
         "from_timestamp(TIMESTAMPTZ '2024-02-03 01:02:03.123456Z', 'HH:mm:ss.SSSSS') = '09:02:03.12345'",
+        "from_timestamp(arrow_cast(9223372036854775807, 'Timestamp(Second, None)'), 'yyyy-MM-dd') IS NULL",
+        "unix_timestamp(arrow_cast(CAST(2147483647 AS INT), 'Date32')) IS NULL",
     ]).await;
 }
 
@@ -336,7 +338,8 @@ async fn calendar_fields_and_timestampdiff_use_the_session_time_zone() {
     assert_true(&ctx, &[
         r#"year(arrow_cast(TIMESTAMPTZ '2023-12-31 17:00:00Z', 'Timestamp(Microsecond, Some("UTC"))')) = 2024"#,
         r#"month(arrow_cast(TIMESTAMPTZ '2023-12-31 17:00:00Z', 'Timestamp(Microsecond, Some("UTC"))')) = 1"#,
-        "timestampdiff(MONTH, TIMESTAMPTZ '2024-01-30 23:00:00+00', TIMESTAMPTZ '2024-02-29 22:30:00+00') = 1",
+        "timestampdiff(MONTH, TIMESTAMPTZ '2024-01-30 23:00:00+00', TIMESTAMPTZ '2024-02-29 22:30:00+00') = 0",
+        "timestampdiff(MONTH, TIMESTAMPTZ '2024-01-31 20:00:00+00', TIMESTAMPTZ '2024-02-29 20:00:00+00') = 1",
     ]).await;
     ctx.sql("SET TIME ZONE = 'America/Los_Angeles'")
         .await
@@ -398,6 +401,29 @@ async fn timestampdiff_resolves_date_and_naive_timestamp_gaps() {
     assert_true(&ctx, &[
         "timestampdiff(MINUTE, arrow_cast('2024-03-10 02:30:00', 'Timestamp(Microsecond, None)'), arrow_cast('2024-03-10 03:31:00', 'Timestamp(Microsecond, None)')) = 1",
     ]).await;
+}
+
+#[tokio::test]
+async fn timestamp_arithmetic_accepts_spark_timestamp_strings() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "timestampdiff(SECOND, '2024-2-3 1:2:3', '2024-02-03 01:02:04') = 1",
+        "timestampdiff(SECOND, '2024-02-03 01:02', '2024-02-03 01:02:04') = 4",
+        "timestampdiff(SECOND, '2024-03-10 02:30:00 America/Los_Angeles', '2024-03-10 10:30:01Z') = 1",
+        "timestampdiff(SECOND, '2024-11-03 01:30:00 America/Los_Angeles', '2024-11-03 08:30:01Z') = 1",
+        "timestampdiff(SECOND, '2024-02-03 01:02:03 UTC+5:30', '2024-02-03 01:02:04Z') = 19801",
+        "timestampdiff(SECOND, '2024-02-03 01:02:03+05:30:20', '2024-02-03 01:02:04Z') = 19821",
+        "timestampdiff(SECOND, '2024-02-03 01:02:03 PST', '2024-02-03 01:02:04Z') = -28799",
+        "from_timestamp('2024-2-3T1:2', 'yyyy-MM-dd HH:mm:ss') = '2024-02-03 01:02:00'",
+    ]).await;
+    for value in ["2024-02-03 01:02:03+00:60", "2024-02-03 010203"] {
+        assert_error(
+            &ctx,
+            &format!("timestampdiff(SECOND, '{value}', '2024-02-03 01:02:04Z')"),
+            "Invalid timestamp",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

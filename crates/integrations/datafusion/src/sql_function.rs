@@ -608,7 +608,7 @@ async fn expand_statement_internal(
             return Err(error);
         }
         if expanded_count == 0 {
-            crate::expression_compat::rewrite(&mut statement, state)?;
+            crate::expression_compat::rewrite(&mut statement, state, true)?;
             crate::binary_cast::rewrite(&mut statement)?;
             crate::regex_operators::rewrite(&mut statement);
             Box::pin(crate::partition_functions::rewrite(

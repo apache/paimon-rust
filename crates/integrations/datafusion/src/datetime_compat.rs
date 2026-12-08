@@ -28,7 +28,6 @@ use chrono::{
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, Int64Builder, StringBuilder};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -201,7 +200,12 @@ impl ScalarUDFImpl for TimestampFunction {
         let mut strings = StringBuilder::new();
         let mut seconds = Int64Builder::new();
         for row in 0..input.len() {
-            if input.is_null(row) || formats.is_some_and(|format| format.is_null(row)) {
+            if input.is_null(row)
+                || micros
+                    .as_ref()
+                    .is_some_and(|timestamps| timestamps.is_null(row))
+                || formats.is_some_and(|format| format.is_null(row))
+            {
                 if output_text {
                     strings.append_null();
                 } else {
@@ -306,24 +310,162 @@ pub(crate) fn local_timestamp(
 }
 
 pub(crate) fn parse_sql_timestamp(value: &str, zone: &Tz) -> Result<DateTime<Utc>> {
+    spark_timestamp(value, zone)
+        .ok_or_else(|| DataFusionError::Execution(format!("Invalid timestamp '{value}'")))
+}
+
+fn spark_timestamp(value: &str, session_zone: &Tz) -> Option<DateTime<Utc>> {
     let value = value.trim();
-    match string_to_datetime(zone, value) {
-        Ok(timestamp) => Ok(timestamp.with_timezone(&Utc)),
-        Err(error) => {
-            // A second parse in UTC recovers civil fields from a time that falls in a gap or overlap.
-            string_to_datetime(&Utc, value)
-                .ok()
-                .and_then(|civil| local_timestamp(zone, civil.naive_utc(), false))
-                .or_else(|| {
-                    if value.contains([' ', 'T']) {
-                        return None;
-                    }
-                    let date = parse_spark_date(value)?;
-                    local_timestamp(zone, date.and_time(NaiveTime::MIN), false)
-                })
-                .ok_or_else(|| error.into())
+    let date_end = value.find([' ', 'T']).unwrap_or(value.len());
+    let (date, clock) = if let Some(clock) = value.strip_prefix('T') {
+        (None, clock)
+    } else if value[..date_end].contains(':') {
+        (None, value)
+    } else {
+        let year = value[..date_end]
+            .trim_start_matches(['+', '-'])
+            .split('-')
+            .next()?;
+        if year.len() > 6 {
+            return None;
         }
+        let date = parse_spark_date(value)?;
+        if date_end == value.len() {
+            return local_timestamp(session_zone, date.and_time(NaiveTime::MIN), false);
+        }
+        (Some(date), &value[date_end + 1..])
+    };
+    let (time, text_zone) = parse_spark_clock(clock)?;
+    let text_zone = spark_zone_id(text_zone.trim());
+    let offset_id = ["UTC", "GMT", "UT"]
+        .into_iter()
+        .find_map(|prefix| text_zone.strip_prefix(prefix))
+        .unwrap_or(text_zone);
+    if offset_id.starts_with(['+', '-']) {
+        let offset = numeric_zone(offset_id)?;
+        let date = date.unwrap_or_else(|| Utc::now().with_timezone(&offset).date_naive());
+        return offset
+            .from_local_datetime(&date.and_time(time))
+            .single()
+            .map(|timestamp| timestamp.with_timezone(&Utc));
     }
+    let zone = if text_zone.is_empty() {
+        *session_zone
+    } else {
+        text_zone.parse::<Tz>().ok()?
+    };
+    let date = date.unwrap_or_else(|| Utc::now().with_timezone(&zone).date_naive());
+    local_timestamp(&zone, date.and_time(time), false)
+}
+
+fn parse_spark_clock(value: &str) -> Option<(NaiveTime, &str)> {
+    let (hours, value) = clock_digits(value)?;
+    let Some(value) = value.strip_prefix(':') else {
+        return value
+            .is_empty()
+            .then_some((NaiveTime::from_hms_opt(hours, 0, 0)?, value));
+    };
+    let (minutes, value) = clock_digits(value)?;
+    let Some(value) = value.strip_prefix(':') else {
+        return value
+            .is_empty()
+            .then_some((NaiveTime::from_hms_opt(hours, minutes, 0)?, value));
+    };
+    let (seconds, mut rest) = clock_digits(value)?;
+    let mut micros = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        let used = digits.min(6);
+        micros = decimal_field(&fraction[..used], 1, 6).unwrap_or_default()
+            * 10_u32.pow(6 - used as u32);
+        rest = &fraction[digits..];
+    }
+    Some((
+        NaiveTime::from_hms_micro_opt(hours, minutes, seconds, micros)?,
+        rest,
+    ))
+}
+
+fn clock_digits(value: &str) -> Option<(u32, &str)> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, rest) = value.split_at(digits);
+    Some((decimal_field(number, 1, 2)?, rest))
+}
+
+fn spark_zone_id(value: &str) -> &str {
+    // Spark recognizes Java's legacy short IDs in timestamp strings.
+    match value {
+        "Z" | "UT" => "UTC",
+        "ACT" => "Australia/Darwin",
+        "AET" => "Australia/Sydney",
+        "AGT" => "America/Argentina/Buenos_Aires",
+        "ART" => "Africa/Cairo",
+        "AST" => "America/Anchorage",
+        "BET" => "America/Sao_Paulo",
+        "BST" => "Asia/Dhaka",
+        "CAT" => "Africa/Harare",
+        "CNT" => "America/St_Johns",
+        "CST" => "America/Chicago",
+        "CTT" => "Asia/Shanghai",
+        "EAT" => "Africa/Addis_Ababa",
+        "ECT" => "Europe/Paris",
+        "EST" => "-05:00",
+        "HST" => "-10:00",
+        "IET" => "America/Indiana/Indianapolis",
+        "IST" => "Asia/Kolkata",
+        "JST" => "Asia/Tokyo",
+        "MIT" => "Pacific/Apia",
+        "MST" => "-07:00",
+        "NET" => "Asia/Yerevan",
+        "NST" => "Pacific/Auckland",
+        "PLT" => "Asia/Karachi",
+        "PNT" => "America/Phoenix",
+        "PRT" => "America/Puerto_Rico",
+        "PST" => "America/Los_Angeles",
+        "SST" => "Pacific/Guadalcanal",
+        "VST" => "Asia/Ho_Chi_Minh",
+        _ => value,
+    }
+}
+
+fn numeric_zone(value: &str) -> Option<FixedOffset> {
+    let (sign, value) = if let Some(value) = value.strip_prefix('-') {
+        (-1, value)
+    } else {
+        (1, value.strip_prefix('+')?)
+    };
+    let (hours, minutes, seconds) = if let Some((hours, rest)) = value.split_once(':') {
+        let (minutes, seconds) = if let Some((minutes, seconds)) = rest.split_once(':') {
+            (decimal_field(minutes, 2, 2)?, decimal_field(seconds, 2, 2)?)
+        } else {
+            (decimal_field(rest, 1, 2)?, 0)
+        };
+        (decimal_field(hours, 1, 2)?, minutes, seconds)
+    } else {
+        match value.len() {
+            1 | 2 => (decimal_field(value, 1, 2)?, 0, 0),
+            4 => (
+                decimal_field(value.get(..2)?, 2, 2)?,
+                decimal_field(value.get(2..)?, 2, 2)?,
+                0,
+            ),
+            6 => (
+                decimal_field(value.get(..2)?, 2, 2)?,
+                decimal_field(value.get(2..4)?, 2, 2)?,
+                decimal_field(value.get(4..)?, 2, 2)?,
+            ),
+            _ => return None,
+        }
+    };
+    checked_offset(sign, hours, minutes, seconds)
+}
+
+fn checked_offset(sign: i32, hours: u32, minutes: u32, seconds: u32) -> Option<FixedOffset> {
+    let offset = hours * 3600 + minutes * 60 + seconds;
+    if minutes >= 60 || seconds >= 60 || offset > 18 * 3600 {
+        return None;
+    }
+    FixedOffset::east_opt(sign * offset as i32)
 }
 
 pub(crate) fn parse_spark_date(value: &str) -> Option<NaiveDate> {
@@ -472,11 +614,10 @@ impl OffsetPattern {
         } else {
             (0, rest)
         };
-        let offset = hours * 3600 + minutes * 60 + seconds;
-        if minutes >= 60 || seconds >= 60 || offset > 18 * 3600 {
-            return None;
-        }
-        parsed.set_offset(i64::from(offset) * sign).ok()?;
+        let offset = checked_offset(sign, hours, minutes, seconds)?;
+        parsed
+            .set_offset(i64::from(offset.local_minus_utc()))
+            .ok()?;
         Some(rest)
     }
 

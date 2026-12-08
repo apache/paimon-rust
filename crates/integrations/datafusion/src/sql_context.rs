@@ -545,14 +545,17 @@ impl SQLContext {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
             let regex_changed = crate::regex_operators::rewrite(&mut statements[0]);
             let lateral_changed = crate::lateral_views::rewrite(&mut statements[0])?;
-            let compat_changed =
-                crate::expression_compat::rewrite(&mut statements[0], &self.ctx.state())?;
             let state = self.ctx.state();
-            // Queries and temporary view bodies resolve after SQL function expansion below.
-            let max_pt_changed = if matches!(
+            let expands_functions = matches!(
                 statements[0],
                 Statement::Query(_) | Statement::Explain { .. }
-            ) || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
+            );
+            // A catalog function may expand to a constant time zone.
+            let compat_changed =
+                crate::expression_compat::rewrite(&mut statements[0], &state, !expands_functions)?;
+            // Queries and temporary view bodies resolve after SQL function expansion below.
+            let max_pt_changed = if expands_functions
+                || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
             {
                 false
             } else {
@@ -2560,7 +2563,7 @@ impl SQLContext {
         crate::binary_cast::rewrite(&mut query)?;
         crate::regex_operators::rewrite(&mut query);
         crate::lateral_views::rewrite(&mut query)?;
-        crate::expression_compat::rewrite(&mut query, &state)?;
+        crate::expression_compat::rewrite(&mut query, &state, true)?;
         let plan = state
             .statement_to_plan(DataFusionStatement::Statement(Box::new(query)))
             .await?;
@@ -5991,6 +5994,30 @@ mod tests {
             assert_eq!(&actual, function.return_params().unwrap()[0].data_type());
             assert!(batches[0].column(0).is_null(0));
         }
+    }
+
+    #[tokio::test]
+    async fn from_unixtime_resolves_the_zone_after_catalog_function_expansion() {
+        use datafusion::common::ScalarValue;
+
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE FUNCTION zone_for_unixtime() RETURNS STRING \
+             LANGUAGE SQL IMMUTABLE RETURN 'UTC'",
+        )
+        .await
+        .unwrap();
+        let batches = ctx
+            .sql("SELECT from_unixtime(1, zone_for_unixtime()) AS ts")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
+        );
     }
 
     #[tokio::test]
