@@ -20,7 +20,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 use paimon::catalog::Identifier;
-use paimon::spec::Schema;
+use paimon::spec::{Schema, SchemaChange};
 use paimon::{Catalog, CatalogFactory, Options};
 
 use crate::error::{check_non_null, paimon_error, validate_cstr, PaimonErrorCode};
@@ -189,6 +189,46 @@ pub unsafe extern "C" fn paimon_catalog_create_table(
     let catalog = &*((*catalog).inner as *const Arc<dyn Catalog>);
     let identifier = &*((*identifier).inner as *const Identifier);
     match runtime().block_on(catalog.create_table(identifier, schema, ignore_if_exists)) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => paimon_error::from_paimon(error),
+    }
+}
+
+/// Apply an ordered JSON array of Paimon schema changes in one catalog call.
+/// Returns null on success, or an error to free with `paimon_error_free`.
+///
+/// # Safety
+/// `catalog` and `identifier` must be valid handles from previous paimon C calls.
+/// `changes_json` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_catalog_alter_table(
+    catalog: *const paimon_catalog,
+    identifier: *const paimon_identifier,
+    changes_json: *const c_char,
+    ignore_if_not_exists: bool,
+) -> *mut paimon_error {
+    if let Err(error) = check_non_null(catalog, "catalog") {
+        return error;
+    }
+    if let Err(error) = check_non_null(identifier, "identifier") {
+        return error;
+    }
+    let json = match validate_cstr(changes_json, "changes_json") {
+        Ok(json) => json,
+        Err(error) => return error,
+    };
+    let changes = match serde_json::from_str::<Vec<SchemaChange>>(&json) {
+        Ok(changes) => changes,
+        Err(error) => {
+            return paimon_error::new(
+                PaimonErrorCode::InvalidInput,
+                format!("Failed to parse table changes JSON: {error}"),
+            );
+        }
+    };
+    let catalog = &*((*catalog).inner as *const Arc<dyn Catalog>);
+    let identifier = &*((*identifier).inner as *const Identifier);
+    match runtime().block_on(catalog.alter_table(identifier, changes, ignore_if_not_exists)) {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => paimon_error::from_paimon(error),
     }
