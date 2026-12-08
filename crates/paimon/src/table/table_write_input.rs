@@ -156,7 +156,11 @@ impl TableWrite {
                 .collect::<Vec<_>>(),
         ));
         let batch = self.normalize_batch_schema(&batch, &schema)?;
-        let batch = self.column_defaults.apply(&batch)?;
+        let batch = if self.sparse_write.is_some() {
+            batch
+        } else {
+            self.column_defaults.apply(&batch)?
+        };
         Ok(RoutingInput { batch, fields })
     }
 
@@ -164,6 +168,10 @@ impl TableWrite {
         &self,
         input: &RecordBatch,
     ) -> Result<Option<RoutingInput>> {
+        if self.sparse_write.is_some() {
+            // The sparse write projection already restored table positions.
+            return Ok(None);
+        }
         let mut names = self.partition_keys.clone();
         if CoreOptions::new(self.table.schema().options()).bucket() > 1 {
             names.extend(self.table.schema().bucket_keys());

@@ -36,7 +36,7 @@ use futures::channel::mpsc;
 use futures::future::try_join;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt, StreamExt, TryStreamExt};
-use paimon::spec::{CoreOptions, ROW_ID_FIELD_NAME};
+use paimon::spec::{CoreOptions, MergeEngine, ROW_ID_FIELD_NAME};
 use paimon::table::{CommitMessage, Table, WriteBuilder};
 
 use crate::error::to_datafusion_error;
@@ -266,6 +266,22 @@ impl DataSink for PaimonDataSink {
             self.write_parallel(&wb, writers, data).await?
         } else {
             let mut tw = wb.new_write().map_err(to_datafusion_error)?;
+            if !self.table.schema().primary_keys().is_empty()
+                && self
+                    .table
+                    .schema()
+                    .core_options()
+                    .merge_engine()
+                    .is_ok_and(|engine| engine == MergeEngine::SparseUpdate)
+            {
+                let columns = self
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect();
+                tw.with_write_type(columns).map_err(to_datafusion_error)?;
+            }
             let mut row_count = 0u64;
             while let Some(batch) = data.next().await {
                 let batch = to_paimon_batch(batch?, self.strip_internal_row_id)?;

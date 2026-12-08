@@ -36,6 +36,11 @@ pub(in crate::table) fn new_merge_function(
 ) -> crate::Result<Box<dyn MergeFunction>> {
     let options = &config.table_options;
     let engine = config.merge_engine;
+    if engine == MergeEngine::SparseUpdate {
+        return Ok(Box::new(AuditSparseMergeFunction(
+            crate::table::kv_file_reader::KeyValueFileReader::new_merge_function(config, fields)?,
+        )));
+    }
     if matches!(engine, MergeEngine::Deduplicate | MergeEngine::FirstRow) {
         return Ok(Box::new(AuditKeyMergeFunction {
             first_row: engine == MergeEngine::FirstRow,
@@ -78,6 +83,27 @@ pub(in crate::table) fn new_merge_function(
         value_schema: crate::arrow::build_read_arrow_schema(&value_fields)?,
         fields: fields.to_vec(),
     }))
+}
+
+struct AuditSparseMergeFunction(Box<dyn MergeFunction>);
+
+impl MergeFunction for AuditSparseMergeFunction {
+    fn merge(
+        &self,
+        rows: &[MergeRow],
+        batches: &[BufferedBatch],
+        columns: &[usize],
+        schema: &SchemaRef,
+    ) -> crate::Result<MergeResult> {
+        if let [row] = rows {
+            RowKind::from_value(row.value_kind)?;
+            return Ok(MergeResult::SourceRow {
+                batch_idx: row.batch_idx,
+                row_idx: row.row_idx,
+            });
+        }
+        self.0.merge(rows, batches, columns, schema)
+    }
 }
 
 // Reuse the ordinary value merge, then expose its logical INSERT and latest add sequence.

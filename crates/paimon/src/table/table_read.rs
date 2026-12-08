@@ -1949,6 +1949,7 @@ impl<'a> PaimonTableRead<'a> {
                 MergeEngine::Deduplicate
                     | MergeEngine::FirstRow
                     | MergeEngine::PartialUpdate
+                    | MergeEngine::SparseUpdate
                     | MergeEngine::Aggregation
             )
         {
@@ -2037,10 +2038,11 @@ impl<'a> PaimonTableRead<'a> {
         }
         let merge_engine = core_options.merge_engine()?;
         let dv_enabled = core_options.deletion_vectors_enabled();
-        if matches!(
-            merge_engine,
-            MergeEngine::PartialUpdate | MergeEngine::Aggregation
-        ) && !dv_enabled
+        if merge_engine == MergeEngine::SparseUpdate
+            || (matches!(
+                merge_engine,
+                MergeEngine::PartialUpdate | MergeEngine::Aggregation
+            ) && !dv_enabled)
         {
             return self.read_kv(data_splits, core_options);
         }

@@ -182,6 +182,12 @@ impl GlobalPartitionIndex {
                         bucket: *existing_bucket,
                     });
                 }
+                MergeEngine::SparseUpdate => {
+                    return Err(crate::Error::Unsupported {
+                        message: "Dynamic cross-partition writes do not support sparse-update"
+                            .into(),
+                    });
+                }
             }
         }
 

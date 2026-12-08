@@ -416,9 +416,10 @@ impl WriteTarget {
                 writer.with_write_type(columns)?;
                 Ok(())
             }
-            Self::PostponeFixed(_) => Err(paimon::Error::Unsupported {
-                message: "with_write_type requires a Paimon append table".into(),
-            }),
+            Self::PostponeFixed(writer) => {
+                writer.with_write_type(columns)?;
+                Ok(())
+            }
         }
     }
 

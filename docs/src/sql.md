@@ -4081,7 +4081,28 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'merge-engine' = 'deduplicate'` | Deduplicate engine (default for PK tables), last write wins |
 | `'merge-engine' = 'first-row'` | Keeps the first written row |
 | `'merge-engine' = 'partial-update'` | Basic partial-update engine for PK tables |
+| `'merge-engine' = 'sparse-update'` | Replaces supplied fields, including explicit NULLs |
 | `'merge-engine' = 'aggregation'` | Basic aggregation engine for PK tables |
+
+Use `sparse-update` on a primary-key table when writes supply different sets
+of top-level columns. An omitted column keeps its stored value for an existing
+key. For a new key it gets its declared default, or NULL if it is nullable and
+has no default. An explicit NULL writes NULL to a nullable column.
+
+```sql
+CREATE TABLE paimon.default.profiles (
+    id INT, city STRING, score INT DEFAULT 0, PRIMARY KEY (id)
+) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update');
+INSERT INTO paimon.default.profiles VALUES (1, 'London', 25);
+INSERT INTO paimon.default.profiles (id, city) VALUES (1, NULL), (2, 'Paris');
+```
+
+The result is `(1, NULL, 25)` and `(2, 'Paris', 0)`. Arrow writers select
+the input columns and their order with `TableWrite::with_write_type`.
+Supply the key and routing columns and any non-nullable column without a default.
+SQL `VALUES` can use `DEFAULT` for stored defaults that can be expressed as
+scalar SQL literals.
+Use `changelog-producer=lookup` or `full-compaction` for merged changes.
 
 For deletion-vector-enabled primary-key tables using the default `deduplicate`
 engine, batch scans hide uncompacted level-0 files by default. Set

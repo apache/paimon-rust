@@ -38,6 +38,7 @@ use super::managed_blob_writer::managed_blob_fields;
 use super::partition_filter::{validate_partition_filter, PartitionFilter};
 use super::pk_index_maintenance::MaintenanceRound;
 use super::snapshot_manifest::read_snapshot_entries;
+use super::sparse_update;
 use super::write_builder::{ensure_table_write_authorized, validate_commit_user};
 use super::{DataSplit, Plan, Table, TableCommit, TableScan};
 use crate::resource::ResourceContext;
@@ -167,7 +168,10 @@ impl<'a> CompactBuilder<'a> {
             || (!self.table.schema().primary_keys().is_empty()
                 && options.merge_engine()? == MergeEngine::FirstRow)
             || (options.deletion_vectors_enabled()
-                && !self.table.schema().primary_keys().is_empty());
+                && !self.table.schema().primary_keys().is_empty())
+            || (!self.table.schema().primary_keys().is_empty()
+                && options.merge_engine()? == MergeEngine::SparseUpdate
+                && sparse_update::uses_lookup(self.table.schema().options()));
         let local_cache = self.table.file_io().local_cache();
         if lookup && !automatic && local_cache.is_none() {
             return Err(Error::ConfigInvalid {
@@ -645,16 +649,34 @@ impl CompactExecutor {
         }
         if let CompactRound::PrimaryKey(maintenance) = round {
             let mut deletions = None;
-            let lookup = if let Some(cache) = &self.lookup_cache {
-                let history = active
+            let bucket_files = || {
+                active
                     .iter()
                     .filter(|entry| {
                         entry.partition() == task.partition
                             && entry.bucket() == task.bucket
                             && entry.total_buckets() == task.total_buckets
-                            && entry.file().level > task.output_level()
                     })
-                    .map(|entry| entry.file().clone())
+                    .map(ManifestEntry::file)
+            };
+            let output_level = task.output_level();
+            let sparse = options.merge_engine()? == MergeEngine::SparseUpdate;
+            let full_compaction = primary_key::planner::sparse_full_compaction(table.schema())?
+                && output_level
+                    == primary_key::planner::configured_max_level(table.schema().options())?
+                && bucket_files().all(|file| file.level <= output_level);
+            let mode = if full_compaction {
+                primary_key::RewriteMode::FullChangelog
+            } else {
+                primary_key::RewriteMode::Standard {
+                    drop_delete: (options.deletion_vectors_enabled() && output_level > 0)
+                        || (sparse && bucket_files().all(|file| file.level <= output_level)),
+                }
+            };
+            let lookup = if let Some(cache) = &self.lookup_cache {
+                let history = bucket_files()
+                    .filter(|file| file.level > output_level)
+                    .cloned()
                     .collect::<Vec<_>>();
                 if history.is_empty() {
                     None
@@ -681,6 +703,7 @@ impl CompactExecutor {
                 self.resources.clone(),
                 lookup,
                 self.emit_changelog,
+                mode,
             )
             .await?;
             let mut deletion_vector_updates = Vec::new();
@@ -838,18 +861,29 @@ impl CompactTask {
             .map(|entry| (entry.file().file_name.as_str(), entry))
             .collect::<HashMap<_, _>>();
         if self.is_primary_key() && primary_key::planner::enabled(&self.context.schema)? {
-            let selected = primary_key::planner::select(
-                bucket_files
-                    .values()
-                    .map(|entry| entry.file().clone())
-                    .collect(),
-                self.context.schema.options(),
-            )?
-            .ok_or_else(|| invalid("No incremental PK compaction is eligible"))?;
-            if selected.0 != self.files || Some(selected.1) != self.output_level {
-                return Err(invalid(
-                    "PK compaction inputs do not match incremental run selection",
-                ));
+            let files: Vec<_> = bucket_files
+                .values()
+                .map(|entry| entry.file().clone())
+                .collect();
+            if primary_key::planner::sparse_full_compaction(&self.context.schema)?
+                && files.len() == self.files.len()
+            {
+                if self.output_level
+                    != Some(primary_key::planner::max_level(
+                        files.iter(),
+                        self.context.schema.options(),
+                    )?)
+                {
+                    return Err(invalid("Invalid full compaction output level"));
+                }
+            } else {
+                let selected = primary_key::planner::select(files, self.context.schema.options())?
+                    .ok_or_else(|| invalid("No incremental PK compaction is eligible"))?;
+                if selected.0 != self.files || Some(selected.1) != self.output_level {
+                    return Err(invalid(
+                        "PK compaction inputs do not match incremental run selection",
+                    ));
+                }
             }
         } else if self.is_primary_key() && bucket_files.len() != self.files.len() {
             return Err(invalid(
@@ -950,7 +984,17 @@ pub(super) fn validate_primary_key_changes(
         }
     }
     let incremental = primary_key::planner::enabled(schema)?;
+    let sparse_full = primary_key::planner::sparse_full_compaction(schema)?;
+    let options = schema.core_options();
+    let sparse_without_dv =
+        options.merge_engine()? == MergeEngine::SparseUpdate && !options.deletion_vectors_enabled();
+    let added_buckets = changes
+        .iter()
+        .filter(|entry| *entry.kind() == FileKind::Add)
+        .map(group)
+        .collect::<HashSet<_>>();
     let mut output_levels = HashMap::new();
+    let mut full_buckets = HashSet::new();
     for (key, removed) in inputs {
         let files = active
             .remove(&key)
@@ -958,7 +1002,14 @@ pub(super) fn validate_primary_key_changes(
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        let (selected, output_level) = if incremental {
+        let highest_level = files.iter().map(|file| file.level).max().unwrap_or(0);
+        let (selected, output_level) = if sparse_full && files.len() == removed.len() {
+            let level = primary_key::planner::max_level(files.iter(), schema.options())?;
+            if level == primary_key::planner::configured_max_level(schema.options())? {
+                full_buckets.insert(key);
+            }
+            (files, level)
+        } else if incremental {
             primary_key::planner::select(files, schema.options())?
                 .ok_or_else(|| invalid("No incremental PK compaction is eligible"))?
         } else {
@@ -985,6 +1036,11 @@ pub(super) fn validate_primary_key_changes(
                 "PK compaction inputs do not match captured run selection",
             ));
         }
+        if sparse_without_dv && highest_level > output_level && !added_buckets.contains(&key) {
+            return Err(invalid(
+                "Sparse compaction must retain rows when a higher level remains",
+            ));
+        }
         output_levels.insert(key, output_level);
     }
     if changes
@@ -995,6 +1051,15 @@ pub(super) fn validate_primary_key_changes(
     {
         return Err(invalid(
             "PK compaction output level does not match captured run selection",
+        ));
+    }
+    if sparse_full
+        && changelog
+            .iter()
+            .any(|entry| !full_buckets.contains(&group(entry)))
+    {
+        return Err(invalid(
+            "Full compaction changelog requires the complete captured bucket",
         ));
     }
     Ok(())
@@ -1120,11 +1185,19 @@ pub(super) fn prepare_results(table: &Table, results: &[CompactResult]) -> Resul
         let dv = task.is_primary_key() && options.deletion_vectors_enabled();
         // First-row can leave every accepted key in retained history, even
         // with ignore-delete=false, and therefore produce no data files.
+        let sparse_full = primary_key::planner::sparse_full_compaction(&task.context.schema)?;
         let can_omit_keys = dv
             || (task.is_primary_key()
-                && (options.merge_engine()? == MergeEngine::FirstRow
-                    || (options.ignore_delete()
-                        && options.merge_engine()? == MergeEngine::PartialUpdate)));
+                && match options.merge_engine()? {
+                    MergeEngine::FirstRow => true,
+                    MergeEngine::PartialUpdate => options.ignore_delete(),
+                    MergeEngine::SparseUpdate => task.files.iter().all(|file| {
+                        // Older files may lack the count.
+                        file.delete_row_count
+                            .is_none_or(|deletes| deletes == file.row_count)
+                    }),
+                    _ => false,
+                });
         if dv
             && result.files.iter().any(|file| {
                 file.delete_row_count != Some(0) || file.row_count > i64::from(u32::MAX) + 1
@@ -1158,9 +1231,9 @@ pub(super) fn prepare_results(table: &Table, results: &[CompactResult]) -> Resul
             ));
         }
         let lookup = options.try_changelog_producer()? == ChangelogProducer::Lookup;
-        if !lookup && !result.changelog_files.is_empty() {
+        if !lookup && !sparse_full && !result.changelog_files.is_empty() {
             return Err(invalid(
-                "Only lookup compaction may produce changelog files",
+                "Only lookup or supported full compaction may produce changelog files",
             ));
         }
         let mut changelog_rows = 0u64;
@@ -1188,16 +1261,24 @@ pub(super) fn prepare_results(table: &Table, results: &[CompactResult]) -> Resul
                 2,
             ));
         }
-        let l0_rows = task
+        let changelog_inputs = task
             .files
             .iter()
-            .filter(|file| file.level == 0)
+            .filter(|file| {
+                if sparse_full {
+                    file.level < task.output_level()
+                } else {
+                    file.level == 0
+                }
+            })
             .map(|file| file.row_count as u64)
             .sum::<u64>();
-        if changelog_rows > l0_rows.saturating_mul(2) {
-            return Err(invalid(
-                "Lookup changelogs must be generated by level-0 records",
-            ));
+        if changelog_rows > changelog_inputs.saturating_mul(2) {
+            return Err(invalid(if sparse_full {
+                "Full compaction changelogs must be generated by records below the top level"
+            } else {
+                "Lookup changelogs must be generated by level-0 records"
+            }));
         }
         let part = result.metrics();
         metrics.files_removed += part.files_removed;
@@ -1307,10 +1388,10 @@ pub(super) fn ensure_supported(table: &Table) -> Result<()> {
     }
     if !table.schema().primary_keys().is_empty()
         && (options.bucket() == 0
-            || !matches!(
+            || !(matches!(
                 options.try_changelog_producer()?,
                 ChangelogProducer::None | ChangelogProducer::Input | ChangelogProducer::Lookup
-            )
+            ) || primary_key::planner::sparse_full_compaction(table.schema())?)
             || (options.merge_engine()? == MergeEngine::FirstRow
                 && !matches!(
                     options.try_changelog_producer()?,
@@ -1318,15 +1399,23 @@ pub(super) fn ensure_supported(table: &Table) -> Result<()> {
                 )))
     {
         return Err(Error::Unsupported {
-            message: "PK compaction requires fixed or dynamic buckets and changelog-producer=none, input or lookup; first-row requires changelog-producer=none or lookup".into(),
+            message: "Unsupported bucket or changelog producer for the PK merge engine".into(),
         });
     }
-    if options.deletion_vectors_enabled() && options.merge_engine()? != MergeEngine::Deduplicate {
+    if options.deletion_vectors_enabled()
+        && !matches!(
+            options.merge_engine()?,
+            MergeEngine::Deduplicate | MergeEngine::SparseUpdate
+        )
+    {
         return Err(Error::Unsupported {
-            message: "Primary-key deletion-vector compaction requires deduplicate".into(),
+            message: "Primary-key deletion-vector compaction requires deduplicate or sparse-update"
+                .into(),
         });
     }
-    if options.try_changelog_producer()? == ChangelogProducer::Lookup {
+    if options.try_changelog_producer()? == ChangelogProducer::Lookup
+        || primary_key::planner::sparse_full_compaction(table.schema())?
+    {
         primary_key::lookup::validate_options(properties)?;
     }
     options.validate_data_file_path_directory()

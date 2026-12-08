@@ -209,6 +209,8 @@ pub enum MergeEngine {
     Deduplicate,
     /// Merge same-key rows field-by-field, usually keeping non-null updates.
     PartialUpdate,
+    /// Update supplied fields, including explicit nulls.
+    SparseUpdate,
     /// Keep the first row for each key (ignore later updates).
     FirstRow,
     /// Apply per-field aggregate functions across rows sharing the same key.
@@ -825,6 +827,7 @@ impl<'a> CoreOptions<'a> {
             Some(v) => match v.to_ascii_lowercase().as_str() {
                 "deduplicate" => Ok(MergeEngine::Deduplicate),
                 "partial-update" => Ok(MergeEngine::PartialUpdate),
+                "sparse-update" => Ok(MergeEngine::SparseUpdate),
                 "first-row" => Ok(MergeEngine::FirstRow),
                 "aggregation" => Ok(MergeEngine::Aggregation),
                 other => Err(crate::Error::Unsupported {

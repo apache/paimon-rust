@@ -162,6 +162,7 @@ pub struct TableWrite {
     write_schema: Arc<arrow_schema::Schema>,
     write_fields: Vec<DataField>,
     column_defaults: super::column_defaults::ColumnDefaults,
+    sparse_write: Option<super::sparse_update::WriteProjection>,
     written: bool,
     partition_writers: HashMap<PartitionBucketKey, FileWriter>,
     append_write_configs: HashMap<PartitionBucketKey, AppendWriteConfig>,
@@ -234,6 +235,7 @@ impl TableWrite {
             write_schema: build_target_arrow_schema(schema.fields())?,
             write_fields: schema.fields().to_vec(),
             column_defaults: Default::default(),
+            sparse_write: None,
             written: false,
             partition_writers: HashMap::new(),
             append_write_configs: HashMap::new(),
@@ -431,6 +433,20 @@ impl TableWrite {
             .collect();
 
         let merge_engine = core_options.merge_engine()?;
+        let sparse_write = if merge_engine == MergeEngine::SparseUpdate {
+            if !has_primary_keys || is_dynamic_cross_partition {
+                return Err(crate::Error::Unsupported {
+                    message: "merge-engine=sparse-update requires primary keys and does not support dynamic cross-partition writes".into(),
+                });
+            }
+            Some(super::sparse_update::WriteProjection::new(
+                fields,
+                fields,
+                &column_defaults,
+            )?)
+        } else {
+            None
+        };
 
         if merge_engine == MergeEngine::FirstRow
             && !first_row_supports_changelog_producer(changelog_producer)
@@ -533,6 +549,7 @@ impl TableWrite {
             write_schema,
             write_fields: fields.to_vec(),
             column_defaults,
+            sparse_write,
             written: false,
             partition_writers: HashMap::new(),
             append_write_configs: HashMap::new(),
@@ -663,9 +680,12 @@ impl TableWrite {
         self
     }
 
-    /// Select the top-level columns written by an append table, as Java
-    /// `BaseAppendFileStoreWrite.withWriteType` does. Input follows this order;
-    /// omitted columns are recorded in file metadata rather than filled with NULL.
+    /// Select the top-level columns supplied to an append or sparse-update table.
+    /// Input follows this order. Sparse updates keep omitted values on existing
+    /// keys and use defaults on new keys. A sparse writer can change its
+    /// selection between batches.
+    ///
+    /// For append tables, omitted columns are recorded in file metadata.
     /// Full-table inputs may provide routing columns which are not written.
     /// Selected inputs must include partition columns and, unless a bucket is
     /// supplied through [`Self::write_arrow`], the columns used for hashing.
@@ -674,9 +694,11 @@ impl TableWrite {
     /// including after prepares. Empty or ignored input does not lock it.
     pub fn with_write_type(&mut self, write_columns: Vec<String>) -> Result<&mut Self> {
         self.ensure_active()?;
-        if self.format_writer.is_some() || !self.table.schema().primary_keys().is_empty() {
+        if self.format_writer.is_some()
+            || (!self.table.schema().primary_keys().is_empty() && self.sparse_write.is_none())
+        {
             return Err(crate::Error::Unsupported {
-                message: "with_write_type requires a Paimon append table".into(),
+                message: "with_write_type requires a Paimon append or sparse-update table".into(),
             });
         }
         if write_columns.is_empty() {
@@ -708,6 +730,30 @@ impl TableWrite {
             })
             .collect::<Result<Vec<_>>>()?;
         if fields == self.write_fields {
+            return Ok(self);
+        }
+        if self.sparse_write.is_some() {
+            for name in schema
+                .primary_keys()
+                .iter()
+                .chain(schema.partition_keys())
+                .chain(&schema.bucket_keys())
+            {
+                if !seen.contains(name) {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!("Sparse write must supply key column '{name}'"),
+                        source: None,
+                    });
+                }
+            }
+            let projection = super::sparse_update::WriteProjection::new(
+                schema.fields(),
+                &fields,
+                &self.column_defaults,
+            )?;
+            self.write_schema = build_target_arrow_schema(&fields)?;
+            self.write_fields = fields;
+            self.sparse_write = Some(projection);
             return Ok(self);
         }
         if self.written {
@@ -847,6 +893,18 @@ impl TableWrite {
 
     fn normalize_filtered_write_batch(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
         let batch = self.validate_write_batch_schema(batch)?;
+        if let Some(projection) = &self.sparse_write {
+            if batch.num_rows() == 0 {
+                return Ok(None);
+            }
+            let batch = projection.expand(&batch, &self.column_defaults)?;
+            let batch = self.generate_rowkind_batch(&batch)?;
+            super::inline_blob::validate_inline_blob_columns(
+                &batch,
+                self.table.schema().options(),
+            )?;
+            return Ok(Some(batch));
+        }
         // Filtering already precedes value normalization. Generate the system
         // column now so every surviving PK batch has the same buffer schema.
         let batch = self.generate_rowkind_batch(&batch)?;
@@ -933,10 +991,16 @@ impl TableWrite {
         // Empty arrays check equivalent layouts without examining row values.
         self.validate_write_batch_schema(&RecordBatch::new_empty(batch.schema()))?;
         let kinds = if let Some(generator) = &self.row_kind_generator {
-            generator.generate_batch(
-                batch,
-                self.column_defaults.string_value(generator.field_name()),
-            )?
+            let default = self.column_defaults.string_value(generator.field_name());
+            if self.sparse_write.is_none() {
+                generator.generate_batch(batch, default)?
+            } else if batch.column_by_name(generator.field_name()).is_some() {
+                generator.generate_batch(batch, None)?
+            } else if let Some(default) = default {
+                vec![RowKind::from_short_string(default)?; batch.num_rows()]
+            } else {
+                generator.generate_batch(batch, None)?
+            }
         } else if let Some(column) = batch.column_by_name(VALUE_KIND_FIELD_NAME) {
             column
                 .as_any()
@@ -1207,7 +1271,11 @@ impl TableWrite {
             }
         }
 
-        let fields = self.write_fields.clone();
+        let fields = if self.sparse_write.is_some() {
+            self.table.schema().fields().to_vec()
+        } else {
+            self.write_fields.clone()
+        };
         let output = self.bucket_assigner.assign_batch(batch, &fields).await?;
         if matches!(self.bucket_assigner, BucketAssignerEnum::CrossPartition(_)) {
             return self.divide_cross_partition_batch(batch, output);
@@ -1370,7 +1438,10 @@ impl TableWrite {
         let kinds = generator
             .generate_batch(
                 batch,
-                self.column_defaults.string_value(generator.field_name()),
+                self.sparse_write
+                    .is_none()
+                    .then(|| self.column_defaults.string_value(generator.field_name()))
+                    .flatten(),
             )?
             .into_iter()
             .map(|kind| kind.to_value())
@@ -1892,7 +1963,7 @@ impl TableWrite {
                     target_file_size: self.target_file_size,
                     target_file_row_num: self.target_file_row_num,
                     primary_key_indices: self.primary_key_indices.clone(),
-                    value_fields: self.table.schema().fields().to_vec(),
+                    value_fields: self.storage_value_fields(),
                     file_compression: self.file_compression.clone(),
                     file_compression_zstd_level: self.file_compression_zstd_level,
                     write_buffer_size: self.write_buffer_size,
@@ -1968,7 +2039,7 @@ impl TableWrite {
                     primary_keys: self.table.schema().primary_keys().to_vec(),
                     primary_key_indices: self.primary_key_indices.clone(),
                     primary_key_types: self.primary_key_types.clone(),
-                    value_fields: self.table.schema().fields().to_vec(),
+                    value_fields: self.storage_value_fields(),
                     sequence_field_indices: self.sequence_field_indices.clone(),
                     merge_engine: self.merge_engine,
                     file_index_options: self.file_index_options.clone(),
@@ -1978,6 +2049,14 @@ impl TableWrite {
             .with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())
             .with_resources(self.resources.clone()),
         ))
+    }
+
+    fn storage_value_fields(&self) -> Vec<DataField> {
+        let mut fields = self.table.schema().fields().to_vec();
+        if self.sparse_write.is_some() {
+            fields.push(super::sparse_update::storage_field());
+        }
+        fields
     }
 }
 

@@ -47,7 +47,7 @@ impl PostponeRetractValidator {
     pub(super) fn new(config: &PostponeWriteConfig) -> Result<Self> {
         let options = CoreOptions::new(&config.table_options);
         let merge = match options.merge_engine()? {
-            MergeEngine::Deduplicate => RetractMerge::Deduplicate,
+            MergeEngine::Deduplicate | MergeEngine::SparseUpdate => RetractMerge::Deduplicate,
             MergeEngine::FirstRow => RetractMerge::FirstRow(FirstRowMergeFunction {
                 ignore_delete: options.ignore_delete(),
             }),

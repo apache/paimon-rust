@@ -35,6 +35,7 @@ pub(in crate::table::compact) fn enabled(schema: &TableSchema) -> Result<bool> {
             producer,
             ChangelogProducer::None | ChangelogProducer::Input | ChangelogProducer::Lookup
         ),
+        MergeEngine::SparseUpdate => true,
         MergeEngine::FirstRow => {
             !options.deletion_vectors_enabled()
                 && matches!(
@@ -148,6 +149,39 @@ pub(in crate::table::compact) fn select(
     select_with_force_level_zero(files, properties, true)
 }
 
+pub(in crate::table::compact) fn sparse_full_compaction(schema: &TableSchema) -> Result<bool> {
+    let options = schema.core_options();
+    Ok(options.merge_engine()? == MergeEngine::SparseUpdate
+        && options.try_changelog_producer()? == ChangelogProducer::FullCompaction)
+}
+
+pub(in crate::table::compact) fn max_level<'a>(
+    files: impl Iterator<Item = &'a DataFileMeta>,
+    properties: &std::collections::HashMap<String, String>,
+) -> Result<i32> {
+    let strategy = UniversalCompaction::from_options(properties, "")?;
+    max_level_for_trigger(files, properties, strategy.trigger)
+}
+
+pub(in crate::table::compact) fn configured_max_level(
+    properties: &std::collections::HashMap<String, String>,
+) -> Result<i32> {
+    max_level(std::iter::empty(), properties)
+}
+
+fn max_level_for_trigger<'a>(
+    files: impl Iterator<Item = &'a DataFileMeta>,
+    properties: &std::collections::HashMap<String, String>,
+    trigger: i32,
+) -> Result<i32> {
+    let configured = integer_option(properties, "num-levels", trigger.saturating_add(1), 2)?;
+    let existing = files
+        .map(|file| file.level.saturating_add(1))
+        .max()
+        .unwrap_or(2);
+    Ok(configured.max(existing) - 1)
+}
+
 /// Automatic writes honor Java's normal triggers; explicit compaction can
 /// always force L0 progress. Both paths choose normal triggered runs first.
 pub(in crate::table::compact) fn select_with_force_level_zero(
@@ -156,19 +190,7 @@ pub(in crate::table::compact) fn select_with_force_level_zero(
     force_level_zero: bool,
 ) -> Result<Option<(Vec<DataFileMeta>, i32)>> {
     let strategy = UniversalCompaction::from_options(properties, "")?;
-    let configured_levels = integer_option(
-        properties,
-        "num-levels",
-        strategy.trigger.saturating_add(1),
-        2,
-    )?;
-    let levels = configured_levels.max(
-        files
-            .iter()
-            .map(|file| file.level.saturating_add(1))
-            .max()
-            .unwrap_or(2),
-    );
+    let max_level = max_level_for_trigger(files.iter(), properties, strategy.trigger)?;
     let mut l0 = files
         .iter()
         .filter(|file| file.level == 0)
@@ -213,7 +235,7 @@ pub(in crate::table::compact) fn select_with_force_level_zero(
         return Ok(None);
     };
     let output_level = if count == runs.len() {
-        levels - 1
+        max_level
     } else {
         (runs[count].0 - 1).max(1)
     };

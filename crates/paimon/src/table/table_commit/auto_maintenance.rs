@@ -46,9 +46,12 @@ impl TableCommit {
         if !self.table.schema().primary_keys().is_empty() {
             let options = self.table.schema().core_options();
             options.compaction_force_up_level0()?;
+            let merge_engine = options.merge_engine()?;
             let lookup = options.try_changelog_producer()?
                 == crate::spec::ChangelogProducer::Lookup
-                || options.merge_engine()? == crate::spec::MergeEngine::FirstRow
+                || merge_engine == crate::spec::MergeEngine::FirstRow
+                || (merge_engine == crate::spec::MergeEngine::SparseUpdate
+                    && crate::table::sparse_update::force_lookup(self.table.schema().options()))
                 || options.deletion_vectors_enabled();
             if lookup {
                 match self.table.schema().options().get("lookup-compact").map(|value| value.to_ascii_lowercase()).as_deref() {
