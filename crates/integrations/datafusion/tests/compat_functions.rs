@@ -238,6 +238,49 @@ async fn aes_reads_spark_ciphertexts_and_authenticates_gcm() {
 }
 
 #[tokio::test]
+async fn aes_writes_spark_ciphertexts_and_enforces_gcm_aad() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "base64(aes_encrypt('Spark', 'abcdefghijklmnop12345678', 'GCM', 'DEFAULT', X'000000000000000000000000', 'metadata')) = 'AAAAAAAAAAAAAAAA82eY254x9qReJYlIexpiY3iqRdMp'",
+        "CAST(aes_decrypt(unbase64('AAAAAAAAAAAAAAAA82eY254x9qReJYlIexpiY3iqRdMp'), 'abcdefghijklmnop12345678', 'GCM', 'DEFAULT', 'metadata') AS STRING) = 'Spark'",
+        "base64(aes_encrypt('Spark', 'abcdefghijklmnop12345678ABCDEFGH', 'CBC', 'DEFAULT', X'00000000000000000000000000000000')) = 'AAAAAAAAAAAAAAAAAAAAAPSd4mWyMZ5mhvjiAPQJnfg='",
+        "base64(aes_encrypt('Spark SQL', '1234567890abcdef', 'ECB', 'PKCS')) = '3lmwu+Mw0H3fi5NDvcu9lg=='",
+    ]).await;
+    assert_error(
+        &ctx,
+        "aes_decrypt(unbase64('3lmwu+Mw0H3fi5NDvcu9lg=='), '1234567890abcdef', 'ECB', 'PKCS', 'metadata')",
+        "AES additional authenticated data requires GCM",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn aes_uses_each_rows_values_with_scalar_parameters() {
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql(
+            "SELECT count(*) FROM (
+                SELECT payload, CAST(aes_decrypt(
+                    aes_encrypt(payload, key, 'GCM', 'DEFAULT', '', 'metadata'),
+                    key, 'GCM', 'DEFAULT', 'metadata'
+                ) AS STRING) AS plaintext
+                FROM (VALUES ('first', '0123456789abcdef'),
+                             ('second', 'abcdefghijklmnop12345678'),
+                             (NULL, 'unused')) AS t(payload, key)
+            ) AS decoded_rows WHERE payload IS NOT DISTINCT FROM plaintext",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(3))
+    );
+}
+
+#[tokio::test]
 async fn aes_requires_binary_or_string_parameters() {
     let ctx = SQLContext::new();
     for (expression, argument) in [

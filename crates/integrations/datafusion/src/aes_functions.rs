@@ -107,49 +107,57 @@ impl ScalarUDFImpl for AesFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar_inputs = args
-            .args
-            .iter()
-            .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let scalar_result = self.operation == Operation::Decrypt
+            && args
+                .args
+                .iter()
+                .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+        let arrays = argument_arrays(&args.args, args.number_rows)?;
+        let argument_row = |index, row| {
+            if matches!(&args.args[index], ColumnarValue::Scalar(_)) {
+                0
+            } else {
+                row
+            }
+        };
         let input = arrays[0].as_binary::<i64>();
         let key = arrays[1].as_binary::<i64>();
         let names = arrays.get(2).map(|array| array.as_string::<i64>());
         let paddings = arrays.get(3).map(|array| array.as_string::<i64>());
         let binary_at = |index: usize, row: usize| {
-            arrays
-                .get(index)
-                .map_or(&[][..], |array| array.as_binary::<i64>().value(row))
+            arrays.get(index).map_or(&[][..], |array| {
+                array.as_binary::<i64>().value(argument_row(index, row))
+            })
         };
         let mut output = BinaryBuilder::new();
         // Even literal encryption arguments must generate a fresh IV per row.
-        let rows = if scalar_inputs && self.operation == Operation::Encrypt {
-            args.number_rows
-        } else {
-            input.len()
-        };
-        for index in 0..rows {
-            let row = if scalar_inputs { 0 } else { index };
-            if arrays.iter().any(|array| array.is_null(row)) {
+        let rows = if scalar_result { 1 } else { args.number_rows };
+        for row in 0..rows {
+            if arrays
+                .iter()
+                .enumerate()
+                .any(|(index, array)| array.is_null(argument_row(index, row)))
+            {
                 output.append_null();
                 continue;
             }
             let mode = Mode::parse(
-                names.map_or("GCM", |array| array.value(row)),
-                paddings.map_or("DEFAULT", |array| array.value(row)),
+                names.map_or("GCM", |array| array.value(argument_row(2, row))),
+                paddings.map_or("DEFAULT", |array| array.value(argument_row(3, row))),
             )?;
-            let key = AesKey::new(key.value(row))?;
+            let input = input.value(argument_row(0, row));
+            let key = AesKey::new(key.value(argument_row(1, row)))?;
             let value = match self.operation {
                 Operation::Encrypt => {
-                    mode.encrypt(input.value(row), key, binary_at(4, row), binary_at(5, row))?
+                    mode.encrypt(input, key, binary_at(4, row), binary_at(5, row))?
                 }
-                Operation::Decrypt => mode.decrypt(input.value(row), key, binary_at(4, row))?,
+                Operation::Decrypt => mode.decrypt(input, key, binary_at(4, row))?,
             };
             check_output_size(output.values_slice().len(), value.len())?;
             output.append_value(value);
         }
         let output: ArrayRef = Arc::new(output.finish());
-        if scalar_inputs && self.operation == Operation::Decrypt {
+        if scalar_result {
             Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
                 output.as_ref(),
                 0,
@@ -158,6 +166,20 @@ impl ScalarUDFImpl for AesFunction {
             Ok(ColumnarValue::Array(output))
         }
     }
+}
+
+fn argument_arrays(args: &[ColumnarValue], number_rows: usize) -> Result<Vec<ArrayRef>> {
+    // Materialize each scalar once, even when other arguments are arrays.
+    args.iter()
+        .map(|arg| {
+            let rows = if matches!(arg, ColumnarValue::Scalar(_)) {
+                1
+            } else {
+                number_rows
+            };
+            arg.to_array_of_size(rows)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -321,6 +343,20 @@ fn check_output_size(current_bytes: usize, value_bytes: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aes_keeps_scalars_single_row_in_mixed_batches() {
+        let column = ScalarValue::LargeBinary(Some(b"row".to_vec()))
+            .to_array_of_size(2)
+            .unwrap();
+        let args = [
+            ColumnarValue::Array(Arc::clone(&column)),
+            ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b"metadata".to_vec()))),
+        ];
+        let arrays = argument_arrays(&args, 2).unwrap();
+        assert!(Arc::ptr_eq(&arrays[0], &column));
+        assert_eq!(arrays[1].len(), 1);
+    }
 
     #[test]
     fn aes_checks_total_output_bytes_before_appending() {
