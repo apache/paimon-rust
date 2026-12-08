@@ -356,46 +356,16 @@ fn parse_chrono_items<'a>(
     mut value: &'a str,
     items: &[Item<'static>],
 ) -> Option<&'a str> {
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         value = match item {
             Item::Numeric(field, pad) => {
                 // Chrono's parser ignores padding. Spark requires the width in the pattern.
-                let sign = usize::from(*field == Numeric::Year && value.starts_with(['+', '-']));
-                let (min, max) = match (field, pad) {
-                    (Numeric::Year, _) if sign != 0 => (4 + usize::from(value.starts_with('+')), 6),
-                    (Numeric::Year, _) => (4, 4),
-                    (_, Pad::Zero) => (2, 2),
-                    _ => (1, 2),
-                };
-                let digits = value
-                    .bytes()
-                    .skip(sign)
-                    .take(max)
-                    .take_while(u8::is_ascii_digit)
-                    .count();
-                if digits < min {
-                    return None;
-                }
-                let (field, rest) = value.split_at(sign + digits);
-                parse(parsed, field, std::iter::once(item)).ok()?;
-                rest
+                parse_numeric_item(parsed, value, field, pad, &items[index + 1..], item)?
             }
+            Item::Literal(literal) => strip_pattern_literal(value, literal)?,
+            Item::OwnedLiteral(literal) => strip_pattern_literal(value, literal)?,
             Item::Space(space) => value.strip_prefix(*space)?,
             Item::OwnedSpace(space) => value.strip_prefix(space.as_ref())?,
-            Item::Fixed(Fixed::TimezoneOffset | Fixed::TimezoneOffsetZ) => parse_pattern_offset(
-                parsed,
-                value,
-                false,
-                *item == Item::Fixed(Fixed::TimezoneOffsetZ),
-            )?,
-            Item::Fixed(Fixed::TimezoneOffsetColon | Fixed::TimezoneOffsetColonZ) => {
-                parse_pattern_offset(
-                    parsed,
-                    value,
-                    true,
-                    *item == Item::Fixed(Fixed::TimezoneOffsetColonZ),
-                )?
-            }
             Item::Fixed(Fixed::LongMonthName) => {
                 let rest = parse_and_remainder(parsed, value, std::iter::once(item)).ok()?;
                 let month = chrono::Month::try_from(parsed.month()? as u8).ok()?;
@@ -410,44 +380,150 @@ fn parse_chrono_items<'a>(
     Some(value)
 }
 
-fn parse_pattern_offset<'a>(
+fn parse_numeric_item<'a>(
     parsed: &mut Parsed,
     value: &'a str,
-    colon: bool,
-    allow_z: bool,
+    field: &Numeric,
+    pad: &Pad,
+    following: &[Item<'static>],
+    item: &Item<'static>,
 ) -> Option<&'a str> {
-    if allow_z && value.starts_with(['Z', 'z']) {
-        parsed.set_offset(0).ok()?;
-        return Some(&value[1..]);
-    }
-    let sign = match value.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let hours = decimal_field(value.get(1..3)?, 2, 2)?;
-    let minutes_start = if colon {
-        if value.as_bytes().get(3) != Some(&b':') {
-            return None;
-        }
-        4
+    let is_year = *field == Numeric::Year;
+    let sign = usize::from(is_year && value.starts_with(['+', '-']));
+    let min = if is_year {
+        4 + usize::from(value.starts_with('+'))
+    } else if *pad == Pad::Zero {
+        2
     } else {
-        3
+        1
     };
-    let (minutes, rest) = value.get(minutes_start..)?.split_at_checked(2)?;
-    let minutes = decimal_field(minutes, 2, 2)?;
-    if minutes >= 60 || hours > 18 || (hours == 18 && minutes != 0) {
+    let count = if is_year || *pad == Pad::None {
+        // Adjacent fixed-width fields reserve their digits before a variable-width field parses.
+        let reserved = following
+            .iter()
+            .take_while(
+                |item| matches!(item, Item::Numeric(field, Pad::Zero) if *field != Numeric::Year),
+            )
+            .count()
+            * 2;
+        let run = value
+            .bytes()
+            .skip(sign)
+            .take_while(u8::is_ascii_digit)
+            .count();
+        run.saturating_sub(reserved).min(19)
+    } else {
+        2
+    };
+    if count < min || (is_year && sign == 0 && count != 4) {
         return None;
     }
-    parsed
-        .set_offset(i64::from(hours * 3600 + minutes * 60) * sign)
-        .ok()?;
+    let (number, rest) = value.split_at_checked(count + sign)?;
+    if !number.as_bytes()[sign..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = if *pad == Pad::None {
+        // A one-letter field can consume leading zeroes beyond Chrono's intrinsic width.
+        let trimmed = number.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0"
+        } else {
+            trimmed
+        }
+    } else {
+        number
+    };
+    parse(parsed, number, std::iter::once(item)).ok()?;
     Some(rest)
+}
+
+fn strip_pattern_literal<'a>(value: &'a str, literal: &str) -> Option<&'a str> {
+    let (prefix, rest) = value.split_at_checked(literal.len())?;
+    prefix.eq_ignore_ascii_case(literal).then_some(rest)
+}
+
+struct OffsetPattern {
+    width: usize,
+    zero_is_z: bool,
+}
+
+impl OffsetPattern {
+    fn parse<'a>(&self, parsed: &mut Parsed, value: &'a str) -> Option<&'a str> {
+        if self.zero_is_z && value.starts_with(['Z', 'z']) {
+            parsed.set_offset(0).ok()?;
+            return Some(&value[1..]);
+        }
+        let sign = match value.as_bytes().first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let (hours, rest) = offset_digits(value.get(1..)?)?;
+        let separator = self.separator();
+        let (minutes, rest) = if self.width == 1 {
+            offset_digits(rest).unwrap_or((0, rest))
+        } else {
+            offset_digits(rest.strip_prefix(separator)?)?
+        };
+        let (seconds, rest) = if self.width >= 4 {
+            rest.strip_prefix(separator)
+                .and_then(offset_digits)
+                .unwrap_or((0, rest))
+        } else {
+            (0, rest)
+        };
+        let offset = hours * 3600 + minutes * 60 + seconds;
+        if minutes >= 60 || seconds >= 60 || offset > 18 * 3600 {
+            return None;
+        }
+        parsed.set_offset(i64::from(offset) * sign).ok()?;
+        Some(rest)
+    }
+
+    fn format(&self, output: &mut String, offset: i32) {
+        let magnitude = offset.unsigned_abs();
+        let hours = magnitude / 3600;
+        let minutes = magnitude / 60 % 60;
+        let seconds = if self.width >= 4 { magnitude % 60 } else { 0 };
+        if self.zero_is_z && hours == 0 && minutes == 0 && seconds == 0 {
+            output.push('Z');
+            return;
+        }
+        let sign = if offset < 0 && hours + minutes + seconds != 0 {
+            '-'
+        } else {
+            '+'
+        };
+        write!(output, "{sign}{hours:02}").unwrap();
+        let separator = self.separator();
+        if self.width != 1 || minutes != 0 {
+            write!(output, "{separator}{minutes:02}").unwrap();
+        }
+        if seconds != 0 {
+            write!(output, "{separator}{seconds:02}").unwrap();
+        }
+    }
+
+    fn separator(&self) -> &'static str {
+        if matches!(self.width, 3 | 5) {
+            ":"
+        } else {
+            ""
+        }
+    }
+}
+
+fn offset_digits(value: &str) -> Option<(u32, &str)> {
+    let (digits, rest) = value.split_at_checked(2)?;
+    Some((decimal_field(digits, 2, 2)?, rest))
 }
 
 enum PatternPart {
     Chrono(Vec<Item<'static>>),
     Fraction(usize),
+    Offset(OffsetPattern),
+    OptionalStart { after: usize },
+    OptionalEnd,
 }
 
 struct DatetimePattern(Vec<PatternPart>);
@@ -455,23 +531,28 @@ struct DatetimePattern(Vec<PatternPart>);
 impl DatetimePattern {
     fn parse(&self, mut value: &str, zone: &Tz) -> Option<DateTime<Utc>> {
         let mut parsed = Parsed::new();
-        for part in &self.0 {
-            value = match part {
-                PatternPart::Chrono(items) => parse_chrono_items(&mut parsed, value, items)?,
-                PatternPart::Fraction(width) => {
-                    let digits = value
-                        .bytes()
-                        .take(*width)
-                        .take_while(u8::is_ascii_digit)
-                        .count();
-                    let (fraction, remainder) = value.split_at(digits);
-                    let fraction: i64 = fraction.parse().ok()?;
-                    parsed
-                        .set_nanosecond(fraction * 10_i64.pow(9 - digits as u32))
-                        .ok()?;
-                    remainder
+        let mut optional = Vec::new();
+        let mut index = 0;
+        while let Some(part) = self.0.get(index) {
+            index += 1;
+            let rest = match part {
+                PatternPart::Chrono(items) => parse_chrono_items(&mut parsed, value, items),
+                PatternPart::Fraction(width) => parse_fraction(&mut parsed, value, *width),
+                PatternPart::Offset(pattern) => pattern.parse(&mut parsed, value),
+                PatternPart::OptionalStart { after } => {
+                    optional.push((*after, value, parsed.clone()));
+                    continue;
+                }
+                PatternPart::OptionalEnd => {
+                    optional.pop();
+                    continue;
                 }
             };
+            if let Some(rest) = rest {
+                value = rest;
+            } else {
+                (index, value, parsed) = optional.pop()?;
+            }
         }
         if !value.is_empty() {
             return None;
@@ -512,10 +593,28 @@ impl DatetimePattern {
                         value.nanosecond() % 1_000_000_000 / 10_u32.pow(9 - *width as u32);
                     write!(output, "{fraction:0width$}", width = *width).unwrap();
                 }
+                PatternPart::Offset(pattern) => {
+                    pattern.format(&mut output, value.offset().fix().local_minus_utc());
+                }
+                PatternPart::OptionalStart { .. } | PatternPart::OptionalEnd => {}
             }
         }
         Some(output)
     }
+}
+
+fn parse_fraction<'a>(parsed: &mut Parsed, value: &'a str, width: usize) -> Option<&'a str> {
+    let digits = value
+        .bytes()
+        .take(width)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let (fraction, remainder) = value.split_at(digits);
+    let fraction: i64 = fraction.parse().ok()?;
+    parsed
+        .set_nanosecond(fraction * 10_i64.pow(9 - digits as u32))
+        .ok()?;
+    Some(remainder)
 }
 
 fn push_chrono(parts: &mut Vec<PatternPart>, format: &mut String) -> Result<()> {
@@ -535,6 +634,7 @@ fn datetime_pattern(pattern: &str) -> Result<DatetimePattern> {
     let mut chars = pattern.chars().peekable();
     let mut format = String::with_capacity(pattern.len());
     let mut parts = Vec::new();
+    let mut optional = Vec::new();
     let mut quoted = false;
     while let Some(ch) = chars.next() {
         if ch == '\'' {
@@ -545,6 +645,18 @@ fn datetime_pattern(pattern: &str) -> Result<DatetimePattern> {
             }
         } else if ch == '%' {
             format.push_str("%%");
+        } else if !quoted && matches!(ch, '[' | ']') {
+            push_chrono(&mut parts, &mut format)?;
+            if ch == '[' {
+                optional.push(parts.len());
+                parts.push(PatternPart::OptionalStart { after: 0 });
+            } else {
+                let start = optional.pop().ok_or_else(|| {
+                    DataFusionError::Execution("Unmatched ']' in datetime pattern".to_string())
+                })?;
+                parts.push(PatternPart::OptionalEnd);
+                parts[start] = PatternPart::OptionalStart { after: parts.len() };
+            }
         } else if quoted || !ch.is_ascii_alphabetic() {
             format.push(ch);
         } else {
@@ -557,14 +669,14 @@ fn datetime_pattern(pattern: &str) -> Result<DatetimePattern> {
                 parts.push(PatternPart::Fraction(count));
                 continue;
             }
-            if ch == 'X' && matches!(count, 2 | 3) {
+            if let Some((width, zero_is_z)) = match (ch, count) {
+                ('X' | 'x', 1..=5) => Some((count, ch == 'X')),
+                ('Z', 1..=3) => Some((2, false)),
+                ('Z', 5) => Some((5, true)),
+                _ => None,
+            } {
                 push_chrono(&mut parts, &mut format)?;
-                let offset = if count == 2 {
-                    Fixed::TimezoneOffsetZ
-                } else {
-                    Fixed::TimezoneOffsetColonZ
-                };
-                parts.push(PatternPart::Chrono(vec![Item::Fixed(offset)]));
+                parts.push(PatternPart::Offset(OffsetPattern { width, zero_is_z }));
                 continue;
             }
             format.push_str(match (ch, count) {
@@ -585,8 +697,6 @@ fn datetime_pattern(pattern: &str) -> Result<DatetimePattern> {
                 ('s', 1) => "%-S",
                 ('s', 2) => "%S",
                 ('a', 1) => "%p",
-                ('Z', 1..=3) | ('x', 2) => "%z",
-                ('x', 3) => "%:z",
                 _ => {
                     return Err(DataFusionError::Execution(format!(
                         "Unsupported datetime pattern field {ch} (width {count})"
@@ -601,5 +711,9 @@ fn datetime_pattern(pattern: &str) -> Result<DatetimePattern> {
         ));
     }
     push_chrono(&mut parts, &mut format)?;
+    while let Some(start) = optional.pop() {
+        parts.push(PatternPart::OptionalEnd);
+        parts[start] = PatternPart::OptionalStart { after: parts.len() };
+    }
     Ok(DatetimePattern(parts))
 }

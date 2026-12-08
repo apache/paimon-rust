@@ -266,10 +266,34 @@ async fn unix_time_requires_spark_pattern_widths() {
             "unix_timestamp('2024-2-3 1:2:3') IS NULL",
             "unix_timestamp('2024-2-03', 'yyyy-MM-dd') IS NULL",
             "unix_timestamp('2024-2-3', 'yyyy-M-d') = 1706918400",
+            "unix_timestamp('2024-002-3', 'yyyy-M-d') = 1706918400",
+            "unix_timestamp('-00010203', 'yyyyMMdd') = -62195904000",
             "unix_timestamp('2024-02-03 01:02:03+00:00', 'yyyy-MM-dd HH:mm:ssXX') IS NULL",
             "unix_timestamp('2024-02-03 01:02:03+0000', 'yyyy-MM-dd HH:mm:ssXXX') IS NULL",
             "unix_timestamp('2024-02-03 01:02:03+00:00', 'yyyy-MM-dd HH:mm:ssXXX') = 1706922123",
             "unix_timestamp('2024-02-03 01:02:03+0000', 'yyyy-MM-dd HH:mm:ssXX') = 1706922123",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unix_time_supports_optional_fields_and_spark_offsets() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "unix_timestamp('2024-02-03 01:02:03', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]') = 1706922123",
+        "unix_timestamp('2024-02-03 01:02:03.1+00:00', 'yyyy-MM-dd HH:mm:ss[.SSS[XXX]]') = 1706922123",
+        "unix_timestamp('2024-02-03 01:02:03.', 'yyyy-MM-dd HH:mm:ss[.SSS]') IS NULL",
+        "unix_timestamp('2024-02-03t01:02:03Z', 'yyyy-MM-dd''T''HH:mm:ssX') = 1706922123",
+        "unix_timestamp('2024-02-03 01:02:03+08', 'yyyy-MM-dd HH:mm:ssX') = 1706893323",
+        "unix_timestamp('2024-02-03 01:02:03+0830', 'yyyy-MM-dd HH:mm:ssX') = 1706891523",
+    ]).await;
+    ctx.sql("SET TIME ZONE = 'Asia/Shanghai'").await.unwrap();
+    assert_true(
+        &ctx,
+        &[
+            "from_unixtime(-2208988800, 'yyyy-MM-dd HH:mm:ss XXX') = '1900-01-01 08:05:43 +08:05'",
+            "from_unixtime(-2208988800, 'XXXXX') = '+08:05:43'",
         ],
     )
     .await;
