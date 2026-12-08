@@ -280,7 +280,7 @@ impl HttpClient {
         let mut source = std::error::Error::source(error);
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<native_tls::Error>() {
-                #[cfg(not(target_vendor = "apple"))]
+                #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
                 {
                     // Follow TLS I/O causes. OpenSSL also reports a cause-less syscall EOF
                     // through native-tls's exact "unexpected EOF" display text.
@@ -290,6 +290,10 @@ impl HttpClient {
                 #[cfg(target_vendor = "apple")]
                 {
                     retryable = Self::retryable_apple_tls_error(&error.to_string());
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    retryable = Self::retryable_windows_tls_error(&error.to_string());
                 }
             }
             // OpenSSL 3 exposes a peer EOF as an SSL reason instead of a syscall error.
@@ -342,6 +346,23 @@ impl HttpClient {
         ]
         .iter()
         .any(|&code| message == Error::from_code(code).to_string())
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn retryable_windows_tls_error(message: &str) -> bool {
+        // Schannel's native-tls wrapper hides io::Error's kind and OS code.
+        // Match its EOF literal or system-generated Winsock messages, including locale.
+        message == "unexpected EOF during handshake"
+            || [
+                10052, // WSAENETRESET
+                10053, // WSAECONNABORTED
+                10054, // WSAECONNRESET
+                10057, // WSAENOTCONN
+                10058, // WSAESHUTDOWN
+                10061, // WSAECONNREFUSED
+            ]
+            .iter()
+            .any(|&code| message == std::io::Error::from_raw_os_error(code).to_string())
     }
 
     fn retry_delay(
@@ -704,12 +725,40 @@ mod tests {
         assert!(!HttpClient::retryable_apple_tls_error("unknown TLS error"));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn windows_tls_retries_only_transport_errors() {
+        assert!(HttpClient::retryable_windows_tls_error(
+            "unexpected EOF during handshake"
+        ));
+        for code in [10052, 10053, 10054, 10057, 10058, 10061] {
+            assert!(HttpClient::retryable_windows_tls_error(
+                &std::io::Error::from_raw_os_error(code).to_string()
+            ));
+        }
+        // Socket timeout plus Schannel protocol, certificate and hostname errors.
+        for code in [
+            10060,
+            0x80090308u32 as i32,
+            0x80090326u32 as i32,
+            0x80090325u32 as i32,
+            0x80090328u32 as i32,
+            0x80090322u32 as i32,
+            0x800B0109u32 as i32,
+        ] {
+            assert!(!HttpClient::retryable_windows_tls_error(
+                &std::io::Error::from_raw_os_error(code).to_string()
+            ));
+        }
+        assert!(!HttpClient::retryable_windows_tls_error(
+            "unknown TLS error"
+        ));
+    }
+
     #[tokio::test]
-    async fn tls_handshake_eof_uses_connection_retries_but_protocol_errors_do_not() {
+    async fn tls_handshake_disconnects_use_connection_retries_but_protocol_errors_do_not() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        for (protocol_error, expected) in [(false, 3), (true, 1)] {
+        for (action, expected) in [("eof", 3), ("reset", 3), ("protocol", 1)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let connections = Arc::new(AtomicUsize::new(0));
@@ -723,7 +772,9 @@ mod tests {
                     let length = u16::from_be_bytes([header[3], header[4]]) as usize;
                     let mut hello = vec![0; length];
                     stream.read_exact(&mut hello).await.unwrap();
-                    if protocol_error {
+                    if action == "reset" {
+                        stream.set_zero_linger().unwrap();
+                    } else if action == "protocol" {
                         stream
                             .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                             .await
@@ -756,8 +807,8 @@ mod tests {
                     ..
                 }
             ));
-            assert_eq!(connections.load(Ordering::SeqCst), expected);
-            assert_eq!(signatures.load(Ordering::SeqCst), expected);
+            assert_eq!(connections.load(Ordering::SeqCst), expected, "{action}");
+            assert_eq!(signatures.load(Ordering::SeqCst), expected, "{action}");
         }
     }
 
