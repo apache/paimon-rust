@@ -18,6 +18,9 @@
 """Branch operations use core REST APIs and release the GIL during requests."""
 
 import json
+import shutil
+import ssl
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote_plus
@@ -65,6 +68,8 @@ def rest_server(monkeypatch):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(output)))
+            if status in (429, 502, 503, 504):
+                self.send_header("Retry-After", "1")
             self.end_headers()
             self.wfile.write(output)
 
@@ -178,7 +183,9 @@ def test_duplicate_branch_is_reported(catalog):
     ("list_branches", "db.forbidden", (), 403, None, None, "denied"),
     ("list_branches", "db.nocode", (), 403, None, None, "denied"),
     ("create_branch", "db.status_429", ("dev",), 429, None, None, "unmapped status"),
+    ("list_branches", "db.status_429", (), 429, None, None, "unmapped status"),
     ("list_branches", "db.status_502", (), 502, None, None, "unmapped status"),
+    ("list_branches", "db.status_503", (), 503, None, None, "unmapped status"),
     ("list_branches", "db.status_504", (), 504, None, None, "unmapped status"),
     ("list_branches", "db.invalidjson", (), 0, None, None, "failed to parse json"),
 ])
@@ -193,7 +200,7 @@ def test_catalog_errors_preserve_structured_details(
     assert error.resource_name == resource_name
     assert message in error.message
     assert isinstance(error, ValueError)
-    assert len(requests) == 1
+    assert len(requests) == (6 if operation == "list_branches" and code in (429, 502, 503, 504) else 1)
 
 
 def test_transport_failure_has_structured_catalog_error():
@@ -211,6 +218,47 @@ def test_transport_failure_has_structured_catalog_error():
     assert raised.value.resource_type is None
     assert raised.value.resource_name is None
     assert "http delete failed" in raised.value.message
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires openssl")
+def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    handshakes = []
+
+    class TLSServer(HTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            handshakes.append(address)
+            connection.settimeout(5)
+            try:
+                return context.wrap_socket(connection, server_side=True), address
+            except OSError:
+                connection.close()
+                raise
+
+    server = TLSServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        native = PaimonCatalog({
+            "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
+            "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
+        }, config_required=False)
+        with pytest.raises(CatalogError):
+            native.list_branches("db.t")
+        assert len(handshakes) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @pytest.mark.parametrize("operation", ["create_branch", "drop_branch", "fast_forward", "list_branches"])

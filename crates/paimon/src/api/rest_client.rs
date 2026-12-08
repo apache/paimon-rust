@@ -130,6 +130,7 @@ impl HttpClient {
         params: Option<&[(impl AsRef<str>, impl AsRef<str>)]>,
     ) -> Result<T> {
         let url = self.request_url(path);
+        let log_path = path.split(['?', '#']).next().unwrap_or("");
 
         let params_map: HashMap<String, String> = match params {
             Some(p) => p
@@ -155,8 +156,14 @@ impl HttpClient {
             let response = match Self::apply_headers(request, &headers)?.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    if Self::retry_get_error(&e, &mut connect_retries, attempt, &mut remaining_wait)
-                        .await?
+                    if Self::retry_get_error(
+                        &e,
+                        &mut connect_retries,
+                        attempt,
+                        &mut remaining_wait,
+                        log_path,
+                    )
+                    .await?
                     {
                         continue;
                     }
@@ -167,14 +174,19 @@ impl HttpClient {
                 }
             };
             if attempt < 5 && matches!(response.status().as_u16(), 429 | 502 | 503 | 504) {
+                let status = response.status();
                 let retry_after = response
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok());
                 let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
                 drop(response);
-                let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=100));
+                let jitter = Self::retry_jitter(delay);
                 let delay = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)?;
+                log::warn!(
+                    "Retrying REST GET {log_path} after HTTP {status} ({}/5), waiting {delay:?}",
+                    attempt + 1
+                );
                 tokio::time::sleep(delay).await;
                 continue;
             }
@@ -184,8 +196,14 @@ impl HttpClient {
             match response.text().await {
                 Ok(text) => return Self::parse_json(&text),
                 Err(e) => {
-                    if Self::retry_get_error(&e, &mut connect_retries, attempt, &mut remaining_wait)
-                        .await?
+                    if Self::retry_get_error(
+                        &e,
+                        &mut connect_retries,
+                        attempt,
+                        &mut remaining_wait,
+                        log_path,
+                    )
+                    .await?
                     {
                         continue;
                     }
@@ -220,36 +238,68 @@ impl HttpClient {
         retries: &mut u32,
         attempt: u32,
         remaining_wait: &mut Duration,
+        path: &str,
     ) -> Result<bool> {
-        if attempt == 5
-            || !(error.is_connect()
-                || error.is_request()
-                || error.is_body()
-                || error.is_timeout()
-                || error.is_decode())
-        {
+        if attempt == 5 || error.is_timeout() || !Self::retryable_transport_error(error) {
             return Ok(false);
         }
-        let (delay, jitter) = if error.is_connect() {
+        let (delay, jitter, retry_count, retry_limit) = if error.is_connect() {
             if *retries == 2 {
                 return Ok(false);
             }
             let delay = Duration::from_millis(rand::thread_rng().gen_range(100..=200) << *retries);
             *retries += 1;
-            (delay, Duration::ZERO)
+            (delay, Duration::ZERO, *retries, 2)
         } else {
-            (
-                Duration::from_secs(1 << attempt),
-                Duration::from_millis(rand::thread_rng().gen_range(0..=100)),
-            )
+            let delay = Duration::from_secs(1 << attempt);
+            (delay, Self::retry_jitter(delay), attempt + 1, 5)
         };
         let delay = Self::bounded_retry_delay(delay, jitter, remaining_wait)?;
+        let reason = if error.is_connect() {
+            "connect"
+        } else if error.is_decode() {
+            "decode"
+        } else {
+            "read"
+        };
         log::warn!(
-            "Retrying REST GET after a transport failure ({}/5)",
-            attempt + 1
+            "Retrying REST GET {path} after {reason} failure ({retry_count}/{retry_limit}), waiting {delay:?}"
         );
         tokio::time::sleep(delay).await;
         Ok(true)
+    }
+
+    fn retry_jitter(delay: Duration) -> Duration {
+        rand::thread_rng().gen_range(Duration::ZERO..=delay / 10)
+    }
+
+    fn retryable_transport_error(error: &reqwest::Error) -> bool {
+        let mut retryable = error.is_connect();
+        let mut source = std::error::Error::source(error);
+        while let Some(error) = source {
+            if error.is::<native_tls::Error>() {
+                return false;
+            }
+            if let Some(error) = error.downcast_ref::<hyper::Error>() {
+                if error.is_parse() || error.is_user() {
+                    return false;
+                }
+                retryable |=
+                    error.is_incomplete_message() || error.is_closed() || error.is_canceled();
+            }
+            if let Some(error) = error.downcast_ref::<std::io::Error>() {
+                retryable |= matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotConnected
+                );
+            }
+            source = error.source();
+        }
+        retryable
     }
 
     fn retry_delay(
@@ -528,6 +578,30 @@ mod tests {
                 if action == "disconnect" {
                     continue;
                 }
+                if action == "malformed" {
+                    let _ = stream.write_all(b"not an HTTP response\r\n\r\n").await;
+                    continue;
+                }
+                if action == "truncated_gzip" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"
+                    ).await;
+                    let _ = stream
+                        .write_all(&[
+                            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 174, 5, 0, 67, 191, 166, 163, 2,
+                        ])
+                        .await;
+                    continue;
+                }
+                if action == "timeout_headers" || action == "timeout_body" {
+                    if action == "timeout_body" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                        ).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 let (status, length, body) = match action {
                     "truncated" => (200, 100, "{"),
                     "invalid" => (200, 2, "no"),
@@ -545,7 +619,15 @@ mod tests {
 
     #[tokio::test]
     async fn get_recovers_from_disconnect_and_resigns_each_attempt() {
-        for action in ["disconnect", "truncated", "429", "502", "503", "504"] {
+        for action in [
+            "disconnect",
+            "truncated",
+            "truncated_gzip",
+            "429",
+            "502",
+            "503",
+            "504",
+        ] {
             let (client, received, server) = flaky_server(vec![action, "ok"], "1").await;
             let result = client
                 .get::<serde_json::Value>("/v1/config", Some(&[("warehouse", "test")]))
@@ -583,13 +665,39 @@ mod tests {
 
     #[tokio::test]
     async fn get_does_not_retry_permanent_errors_or_invalid_json() {
-        for action in ["400", "401", "403", "404", "invalid"] {
+        for action in ["400", "401", "403", "404", "500", "invalid", "malformed"] {
             let (client, received, server) = flaky_server(vec![action], "1").await;
             let result = client
                 .get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>)
                 .await;
             server.abort();
             assert!(result.is_err());
+            assert_eq!(received.lock().unwrap().len(), 1, "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_does_not_repeat_request_or_body_timeouts() {
+        for action in ["timeout_headers", "timeout_body"] {
+            let (mut client, received, server) = flaky_server(vec![action], "1").await;
+            client.client = reqwest::Client::builder()
+                .no_proxy()
+                .read_timeout(Duration::from_millis(30))
+                .build()
+                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+            )
+            .await;
+            server.abort();
+            let error = result
+                .expect("a timeout must fail without backoff")
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::UnexpectedError { source: Some(source), .. }
+                if source.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout()))
+            );
             assert_eq!(received.lock().unwrap().len(), 1, "{action}");
         }
     }
