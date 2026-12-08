@@ -6383,6 +6383,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regenerated_temporary_view_keeps_its_native_unnest_binding() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE TEMPORARY VIEW paimon.default.bound_generators AS \
+             SELECT explode([1,2]) AS item, src FROM \
+             (SELECT unnest_outer(CAST([] AS BIGINT[])) AS src) AS source",
+        )
+        .await
+        .unwrap();
+        let definition = shown_view_definition(&ctx, "paimon.default.bound_generators").await;
+        ctx.sql("DROP TEMPORARY VIEW paimon.default.bound_generators")
+            .await
+            .unwrap();
+        ctx.sql(
+            "CREATE FUNCTION paimon.other.unnest_outer(xs ARRAY<BIGINT>) RETURNS BIGINT RETURN 99",
+        )
+        .await
+        .unwrap();
+        ctx.sql("USE paimon.other").await.unwrap();
+        ctx.sql(&definition).await.unwrap();
+        let batches = ctx
+            .sql("SELECT count(*), count(src) FROM paimon.default.bound_generators")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let counts = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            counts,
+            [ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(0))]
+        );
+    }
+
+    #[tokio::test]
     async fn temporary_view_ddl_preserves_cte_shadowing_and_catalog_function_namespace() {
         let catalog = Arc::new(MockCatalog::new());
         add_unary_sql_function_in_database(&catalog, "a", "adjust", "x + 10", true);

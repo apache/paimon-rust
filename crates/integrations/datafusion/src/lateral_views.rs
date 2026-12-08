@@ -95,6 +95,11 @@ impl ScalarUDFImpl for ExplodeArray {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // A second argument encodes the outer flag of a bound native UNNEST.
+        // The expression planner reads both arguments before this UDF is evaluated.
+        if matches!(types, [_, DataType::Boolean]) {
+            return Ok(types.to_vec());
+        }
         let [input] = types else {
             return Err(plan_error("explode expects one array"));
         };

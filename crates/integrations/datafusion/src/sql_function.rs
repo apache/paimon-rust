@@ -44,13 +44,7 @@ pub(crate) fn bind_view_query(
     current_database: &str,
 ) -> DFResult<String> {
     let mut statement = parse_view_query(sql)?;
-    bind_view_statement(
-        &mut statement,
-        state,
-        current_catalog,
-        current_database,
-        &[],
-    )?;
+    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
     Ok(statement.to_string())
 }
 
@@ -94,13 +88,8 @@ pub(crate) async fn bind_temp_view_query(
             }
         }
     }
-    bind_view_statement(
-        &mut statement,
-        state,
-        current_catalog,
-        current_database,
-        &native_generators,
-    )?;
+    crate::expression_compat::bind_native_unnests(&mut statement, &native_generators)?;
+    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
     Ok(statement.to_string())
 }
 
@@ -156,7 +145,6 @@ fn bind_view_statement(
     state: &SessionState,
     current_catalog: &str,
     current_database: &str,
-    native_generators: &[&str],
 ) -> DFResult<()> {
     let mut physical_tables = HashSet::new();
     if let Statement::Query(query) = statement {
@@ -175,7 +163,6 @@ fn bind_view_statement(
         database: &'a str,
         physical_tables: HashSet<usize>,
         table_functions: HashSet<usize>,
-        native_generators: &'a [&'a str],
     }
     impl VisitorMut for Binder<'_> {
         type Break = ();
@@ -231,10 +218,6 @@ fn bind_view_statement(
                 if self
                     .table_functions
                     .remove(&(function as *const _ as usize))
-                    || bare_function_name(function).is_some_and(|name| {
-                        self.native_generators
-                            .contains(&normalize_identifier(&name).as_str())
-                    })
                 {
                     return ControlFlow::Continue(());
                 }
@@ -254,7 +237,6 @@ fn bind_view_statement(
         database: current_database,
         physical_tables,
         table_functions: HashSet::new(),
-        native_generators,
     };
     let _: ControlFlow<()> = statement.visit(&mut binder);
     Ok(())

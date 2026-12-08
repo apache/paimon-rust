@@ -20,9 +20,10 @@ use datafusion::execution::SessionState;
 use datafusion::logical_expr::Volatility;
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
-    visit_expressions, Array, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, Ident, NullTreatment, ObjectName, Query, Select,
-    SelectItem, SetExpr, Statement, Value, Visit, VisitMut, Visitor, VisitorMut,
+    visit_expressions, visit_expressions_mut, Array, DuplicateTreatment, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, NullTreatment,
+    ObjectName, Query, Select, SelectItem, SetExpr, Statement, Value, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
@@ -112,6 +113,63 @@ fn projection_explode(item: &SelectItem) -> Option<(&Function, Option<&Ident>)> 
     has_function_name(call, "explode").then_some((call, alias))
 }
 
+fn generator_marker(mut call: Function) -> Expr {
+    call.name = ObjectName::from(vec![Ident::new(
+        crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
+    )]);
+    Expr::Array(Array {
+        elem: vec![Expr::Function(call)],
+        named: false,
+    })
+}
+
+fn has_generator_arguments(call: &Function, count: usize) -> bool {
+    has_function_name(call, crate::lateral_views::EXPLODE_ARRAY_FUNCTION)
+        && matches!(&call.args, FunctionArguments::List(args) if args.args.len() == count)
+}
+
+pub(crate) fn bind_native_unnests(statement: &mut Statement, native: &[&str]) -> Result<()> {
+    if native.is_empty() {
+        return Ok(());
+    }
+    let result = visit_expressions_mut(statement, |expr| {
+        let Expr::Function(call) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(&name) = native.iter().find(|name| has_function_name(call, name)) else {
+            return ControlFlow::Continue(());
+        };
+        let FunctionArguments::List(args) = &call.args else {
+            return ControlFlow::Break(error(format!("{name} requires exactly one argument")));
+        };
+        let [arg] = args.args.as_slice() else {
+            return ControlFlow::Break(error(format!("{name} requires exactly one argument")));
+        };
+        let argument = match arg {
+            FunctionArg::Unnamed(arg)
+            | FunctionArg::Named { arg, .. }
+            | FunctionArg::ExprNamed { arg, .. } => arg,
+        };
+        let FunctionArgExpr::Expr(argument) = argument else {
+            return ControlFlow::Break(error(format!("{name} requires an expression")));
+        };
+        let mut bound = call.clone();
+        set_args(
+            &mut bound,
+            vec![
+                argument.clone(),
+                Expr::Value(Value::Boolean(name == "unnest_outer").into()),
+            ],
+        );
+        *expr = generator_marker(bound);
+        ControlFlow::Continue(())
+    });
+    match result {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
 pub(crate) fn has_projection_explode(statement: &Statement) -> bool {
     struct FindExplode;
     impl Visitor for FindExplode {
@@ -165,17 +223,10 @@ fn lower_explode_projection(select: &mut Select) -> Result<bool> {
             "explode expects one positional array without function modifiers",
         ));
     }
-    let mut checked = call.clone();
-    checked.name = ObjectName::from(vec![Ident::new(
-        crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
-    )]);
     // The expression planner recognizes the marker in a singleton array literal.
     // The public UNNEST name can resolve to a user-defined function.
     select.projection[index] = SelectItem::ExprWithAlias {
-        expr: Expr::Array(Array {
-            elem: vec![Expr::Function(checked)],
-            named: false,
-        }),
+        expr: generator_marker(call.clone()),
         alias: alias.cloned().unwrap_or_else(|| Ident::new("col")),
     };
     Ok(true)
@@ -192,8 +243,7 @@ fn validate_explode_projection(
         };
         matches!(
             array.elem.as_slice(),
-            [Expr::Function(call)]
-                if has_function_name(call, crate::lateral_views::EXPLODE_ARRAY_FUNCTION)
+            [Expr::Function(call)] if has_generator_arguments(call, 1)
         )
     });
     if !has_explode_marker {
@@ -250,6 +300,7 @@ impl Visitor for SelectOperations<'_> {
         if self.nested_queries == 0 {
             if let Expr::Function(call) = expr {
                 self.window |= call.over.is_some();
+                self.unnest |= has_generator_arguments(call, 2);
                 if let [name] = call.name.0.as_slice() {
                     self.unnest |= name.as_ident().is_some_and(|name| {
                         let name = IdentNormalizer::default().normalize(name.clone());

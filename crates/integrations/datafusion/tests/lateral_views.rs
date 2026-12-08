@@ -93,6 +93,9 @@ async fn temporary_view_distinguishes_native_unnest_in_separate_query_blocks() {
     )
     .await
     .unwrap();
+    let definition = rows(&ctx, "SHOW CREATE VIEW expanded").await[0][3].clone();
+    ctx.sql("DROP TEMPORARY VIEW expanded").await.unwrap();
+    ctx.sql(&definition).await.unwrap();
     assert_eq!(
         rows(&ctx, "SELECT item, src FROM expanded ORDER BY item").await,
         vec![vec!["1", "3"], vec!["2", "3"]],

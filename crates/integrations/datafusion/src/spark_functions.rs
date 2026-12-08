@@ -28,8 +28,8 @@ use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, EmitTo, Expr, GroupsAccumulator,
-    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, EmitTo, Expr, ExprSchemable,
+    GroupsAccumulator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
@@ -83,19 +83,46 @@ impl ExprPlanner for FunctionPlanner {
     fn plan_array_literal(
         &self,
         mut args: Vec<Expr>,
-        _schema: &DFSchema,
+        schema: &DFSchema,
     ) -> Result<PlannerResult<Vec<Expr>>> {
-        if matches!(
-            args.as_slice(),
-            [Expr::ScalarFunction(function)]
-                if function.func.name() == crate::lateral_views::EXPLODE_ARRAY_FUNCTION
-        ) {
-            return Ok(PlannerResult::Planned(Expr::Unnest(Unnest {
-                expr: Box::new(args.remove(0)),
-                outer: false,
-            })));
+        let [Expr::ScalarFunction(marker)] = args.as_slice() else {
+            return Ok(PlannerResult::Original(args));
+        };
+        if marker.func.name() != crate::lateral_views::EXPLODE_ARRAY_FUNCTION {
+            return Ok(PlannerResult::Original(args));
         }
-        Ok(PlannerResult::Original(args))
+        let (input, outer) = match marker.args.as_slice() {
+            [_] => (args.remove(0), false),
+            [input, Expr::Literal(ScalarValue::Boolean(Some(outer)), _)] => {
+                match input.get_type(schema)? {
+                    DataType::List(_)
+                    | DataType::LargeList(_)
+                    | DataType::FixedSizeList(..)
+                    | DataType::ListView(_)
+                    | DataType::LargeListView(_)
+                    | DataType::Struct(_) => (input.clone(), *outer),
+                    DataType::Null => {
+                        return Err(DataFusionError::NotImplemented(
+                            "unnest() does not support null yet".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(DataFusionError::Plan(
+                            "unnest() can only be applied to array, struct and null".to_string(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(DataFusionError::Plan(
+                    "Invalid generator arguments".to_string(),
+                ))
+            }
+        };
+        Ok(PlannerResult::Planned(Expr::Unnest(Unnest {
+            expr: Box::new(input),
+            outer,
+        })))
     }
 
     fn plan_extract(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
