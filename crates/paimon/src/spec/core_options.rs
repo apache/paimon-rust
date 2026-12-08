@@ -131,6 +131,7 @@ pub(crate) const CHANGELOG_PRODUCER_OPTION: &str = "changelog-producer";
 const ROWKIND_FIELD_OPTION: &str = "rowkind.field";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";
 const IGNORE_UPDATE_BEFORE_OPTION: &str = "ignore-update-before";
+const STREAMING_READ_APPEND_OVERWRITE_OPTION: &str = "streaming-read-append-overwrite";
 pub(super) const IGNORE_DELETE_FALLBACK_KEYS: &[&str] = &[
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
@@ -890,6 +891,14 @@ impl<'a> CoreOptions<'a> {
     pub fn ignore_update_before(&self) -> bool {
         self.options
             .get(IGNORE_UPDATE_BEFORE_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether streaming reads of an append table emit the files that
+    /// `OVERWRITE` commits add. Disabled by default, as in Java.
+    pub fn streaming_read_append_overwrite(&self) -> bool {
+        self.options
+            .get(STREAMING_READ_APPEND_OVERWRITE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 

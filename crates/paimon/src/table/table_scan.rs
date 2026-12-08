@@ -36,8 +36,8 @@ use super::stats_filter::{
 use super::{find_field_id_by_name, Table};
 use crate::io::FileIO;
 use crate::spec::{
-    avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CoreOptions, DataField,
-    DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
+    avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
+    DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
     ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot,
     ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
     VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
@@ -215,6 +215,12 @@ fn validate_incremental_entries(entries: &[ManifestEntry]) -> crate::Result<()> 
     Ok(())
 }
 
+/// Whether streams read the files that OVERWRITE commits add, as Java
+/// `AppendOnlyFileStoreTable#supportStreamingReadOverwrite`.
+pub(super) fn streams_append_overwrite(schema: &crate::spec::TableSchema) -> bool {
+    schema.primary_keys().is_empty() && schema.core_options().streaming_read_append_overwrite()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum IncrementalSplitMode {
     Batch,
@@ -225,6 +231,10 @@ enum ManifestListSource<'a> {
     Snapshot(&'a Snapshot),
     IncrementalLists(Vec<String>),
     IncrementalList(&'a str),
+    /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
+    /// DELTA mode, its DELETE entries are netted and the remaining ADD files
+    /// are read.
+    OverwriteList(&'a str),
 }
 
 /// Reads all manifest entries for a snapshot (base + delta manifest lists, then each manifest file).
@@ -261,12 +271,13 @@ async fn read_all_manifest_entries(
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
     let incremental = !matches!(&source, ManifestListSource::Snapshot(_));
+    let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
     let (mut manifest_files, delta) = match source {
         ManifestListSource::Snapshot(snapshot) => futures::try_join!(
             read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
             read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
         )?,
-        ManifestListSource::IncrementalList(name) => (
+        ManifestListSource::IncrementalList(name) | ManifestListSource::OverwriteList(name) => (
             Vec::new(),
             read_manifest_list(file_io, table_path, name).await?,
         ),
@@ -418,8 +429,12 @@ async fn read_all_manifest_entries(
         )
         .await?;
     let mut all_entries = if incremental {
-        validate_incremental_entries(&all_entries)?;
-        let mut entries = all_entries;
+        let mut entries = if overwrite {
+            merge_manifest_entries(all_entries)
+        } else {
+            validate_incremental_entries(&all_entries)?;
+            all_entries
+        };
         if let Some(bucket) = selected_bucket {
             let before = entries.len();
             entries.retain(|entry| entry.bucket() == bucket);
@@ -2745,7 +2760,9 @@ impl<'a> PaimonTableScan<'a> {
         retain_primary_key_conjuncts(predicates, self.table.schema().fields(), &key_fields)
     }
 
-    /// Plan data splits from a snapshot's delta manifest list (APPEND deltas).
+    /// Plan data splits from a snapshot's delta manifest list: the files of
+    /// an APPEND delta, or, on an append table that streams overwrites, the
+    /// files an OVERWRITE adds.
     ///
     /// Reuses the same split-building path as a full snapshot plan, but only
     /// reads the delta manifest list and keeps ADD entries.
@@ -2758,9 +2775,17 @@ impl<'a> PaimonTableScan<'a> {
         let data_evolution_read_field_ids = self.projected_read_field_ids()?;
         let mut scan = self.clone();
         scan.incremental_split_mode = Some(IncrementalSplitMode::Streaming);
-        scan.plan_snapshot_manifest_list(
+        let list = snapshot.delta_manifest_list();
+        let source = if snapshot.commit_kind() == &CommitKind::OVERWRITE
+            && streams_append_overwrite(self.table.schema())
+        {
+            ManifestListSource::OverwriteList(list)
+        } else {
+            ManifestListSource::IncrementalList(list)
+        };
+        scan.plan_snapshot_from_lists(
             snapshot,
-            snapshot.delta_manifest_list(),
+            source,
             data_evolution_read_field_ids.as_ref(),
             scan_stats,
         )
