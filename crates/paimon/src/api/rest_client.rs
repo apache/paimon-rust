@@ -180,9 +180,12 @@ impl HttpClient {
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok());
                 let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
-                drop(response);
                 let jitter = Self::retry_jitter(delay);
-                let delay = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)?;
+                let Some(delay) = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)
+                else {
+                    return self.parse_response(response).await;
+                };
+                drop(response);
                 log::warn!(
                     "Retrying REST GET {log_path} after HTTP {status} ({}/5), waiting {delay:?}",
                     attempt + 1
@@ -221,16 +224,13 @@ impl HttpClient {
         delay: Duration,
         jitter: Duration,
         remaining_wait: &mut Duration,
-    ) -> Result<Duration> {
+    ) -> Option<Duration> {
         if delay > *remaining_wait {
-            return Err(Error::UnexpectedError {
-                message: "REST GET retry wait budget exceeded".to_string(),
-                source: None,
-            });
+            return None;
         }
         let delay = delay + jitter.min(*remaining_wait - delay);
         *remaining_wait -= delay;
-        Ok(delay)
+        Some(delay)
     }
 
     async fn retry_get_error(
@@ -254,7 +254,9 @@ impl HttpClient {
             let delay = Duration::from_secs(1 << attempt);
             (delay, Self::retry_jitter(delay), attempt + 1, 5)
         };
-        let delay = Self::bounded_retry_delay(delay, jitter, remaining_wait)?;
+        let Some(delay) = Self::bounded_retry_delay(delay, jitter, remaining_wait) else {
+            return Ok(false);
+        };
         let reason = if error.is_connect() {
             "connect"
         } else if error.is_decode() {
@@ -606,7 +608,10 @@ mod tests {
                     "truncated" => (200, 100, "{"),
                     "invalid" => (200, 2, "no"),
                     "ok" => (200, 2, "{}"),
-                    code => (code.parse().unwrap(), 2, "{}"),
+                    code => {
+                        let body = r#"{"message":"service temporarily unavailable"}"#;
+                        (code.parse().unwrap(), body.len(), body)
+                    }
                 };
                 let response = format!(
                     "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n{body}"
@@ -715,12 +720,50 @@ mod tests {
                 server.abort();
                 assert!(matches!(
                     result.unwrap(),
-                    Err(Error::UnexpectedError { message, source: None })
-                        if message == "REST GET retry wait budget exceeded"
+                    Err(Error::RestApi { source })
+                        if source.to_string().contains("service temporarily unavailable")
+                            && match source {
+                                RestError::ServiceUnavailable { .. } => status == "503",
+                                RestError::Unexpected { code, .. } => code.to_string() == status,
+                                _ => false,
+                            }
                 ));
                 assert_eq!(received.lock().unwrap().len(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn exhausted_transport_budget_preserves_the_original_error() {
+        let (client, received, server) = flaky_server(vec!["disconnect"], "0").await;
+        let error = client
+            .client
+            .get(client.request_url("/v1/config"))
+            .send()
+            .await
+            .unwrap_err();
+        let mut retries = 0;
+        let mut remaining = Duration::ZERO;
+        assert!(!HttpClient::retry_get_error(
+            &error,
+            &mut retries,
+            0,
+            &mut remaining,
+            "/v1/config"
+        )
+        .await
+        .unwrap());
+        let original_message = error.to_string();
+        let error = Error::UnexpectedError {
+            message: "http get failed".to_string(),
+            source: Some(Box::new(error)),
+        };
+        assert!(
+            matches!(error, Error::UnexpectedError { source: Some(source), .. }
+            if source.to_string() == original_message)
+        );
+        assert_eq!(received.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[test]
@@ -731,7 +774,7 @@ mod tests {
             HttpClient::bounded_retry_delay(delay, Duration::ZERO, &mut remaining).unwrap(),
             delay
         );
-        assert!(HttpClient::bounded_retry_delay(delay, Duration::ZERO, &mut remaining).is_err());
+        assert!(HttpClient::bounded_retry_delay(delay, Duration::ZERO, &mut remaining).is_none());
         assert_eq!(remaining, Duration::from_secs(24));
 
         for seconds in [60, 64] {
