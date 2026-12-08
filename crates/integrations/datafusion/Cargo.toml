@@ -54,7 +54,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 wkb = "0.9.3"
-wkt = { version = "0.14.0", default-features = false }
+wkt = { version = "0.15.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

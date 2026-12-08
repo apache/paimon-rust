@@ -20,7 +20,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, BooleanBuilder, StringBuilder,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, BooleanArray, BooleanBuilder,
+    StringBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -29,9 +30,12 @@ use datafusion::logical_expr::{
     Volatility,
 };
 use datafusion::prelude::SessionContext;
-use geo::{Geometry, GeometryCollection, MultiPoint, Point, Relate, Validation};
+use geo::{Geometry, GeometryCollection, MultiPoint, Point, PreparedGeometry, Relate, Validation};
 use geo_traits::to_geo::{ToGeoGeometry, ToGeoPoint};
-use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType, MultiPointTrait};
+use geo_traits::{
+    GeometryCollectionTrait, GeometryTrait, GeometryType, MultiLineStringTrait, MultiPointTrait,
+    MultiPolygonTrait,
+};
 use paimon::spec::{DataType as PaimonType, GeometryType as PaimonGeometryType};
 use wkb::reader::{read_wkb, Wkb};
 use wkb::writer::{write_geometry, WriteOptions};
@@ -135,14 +139,12 @@ impl ScalarUDFImpl for GeometryFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let rows = 0..arrays[0].len();
-        let is_null = |row| arrays.iter().any(|array| array.is_null(row));
         let output: ArrayRef = match self.kind {
             Kind::FromText | Kind::Point => {
+                let arrays = ColumnarValue::values_to_arrays(&args.args)?;
                 let mut builder = BinaryBuilder::new();
-                for row in rows {
-                    if is_null(row) {
+                for row in 0..arrays[0].len() {
+                    if arrays.iter().any(|array| array.is_null(row)) {
                         builder.append_null();
                         continue;
                     }
@@ -166,6 +168,7 @@ impl ScalarUDFImpl for GeometryFunction {
                 Arc::new(builder.finish())
             }
             Kind::AsText => {
+                let arrays = ColumnarValue::values_to_arrays(&args.args)?;
                 let input = arrays[0].as_binary::<i32>();
                 let mut builder = StringBuilder::new();
                 for bytes in input {
@@ -181,24 +184,7 @@ impl ScalarUDFImpl for GeometryFunction {
                 }
                 Arc::new(builder.finish())
             }
-            Kind::Contains => {
-                let left = arrays[0].as_binary::<i32>();
-                let right = arrays[1].as_binary::<i32>();
-                let mut builder = BooleanBuilder::new();
-                for (left, right) in left.iter().zip(right.iter()) {
-                    let Some((left, right)) = left.zip(right) else {
-                        builder.append_null();
-                        continue;
-                    };
-                    let left = planar_geometry(left)?;
-                    let right = planar_geometry(right)?;
-                    builder.append_value(
-                        left.zip(right)
-                            .is_some_and(|(left, right)| left.relate(&right).is_contains()),
-                    );
-                }
-                Arc::new(builder.finish())
-            }
+            Kind::Contains => return contains(&args.args[0], &args.args[1]),
         };
         if args
             .args
@@ -213,6 +199,75 @@ impl ScalarUDFImpl for GeometryFunction {
             Ok(ColumnarValue::Array(output))
         }
     }
+}
+
+fn contains(left: &ColumnarValue, right: &ColumnarValue) -> Result<ColumnarValue> {
+    use ColumnarValue::{Array, Scalar};
+    use ScalarValue::Binary;
+
+    let output = match (left, right) {
+        (Scalar(Binary(left)), Scalar(Binary(right))) => {
+            let value = contains_pair(left.as_deref(), right.as_deref())?;
+            return Ok(Scalar(ScalarValue::Boolean(value)));
+        }
+        (Scalar(Binary(left)), Array(right)) => {
+            contains_scalar(left.as_deref(), right.as_binary::<i32>(), true)?
+        }
+        (Array(left), Scalar(Binary(right))) => {
+            contains_scalar(right.as_deref(), left.as_binary::<i32>(), false)?
+        }
+        (Array(left), Array(right)) => {
+            let left = left.as_binary::<i32>();
+            let right = right.as_binary::<i32>();
+            let mut builder = BooleanBuilder::with_capacity(left.len());
+            for (left, right) in left.iter().zip(right.iter()) {
+                builder.append_option(contains_pair(left, right)?);
+            }
+            builder.finish()
+        }
+        _ => return Err(execution_error("st_contains requires binary WKB arguments")),
+    };
+    Ok(Array(Arc::new(output)))
+}
+
+fn contains_pair(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<Option<bool>> {
+    let Some((left, right)) = left.zip(right) else {
+        return Ok(None);
+    };
+    let left = planar_geometry(left)?;
+    let right = planar_geometry(right)?;
+    Ok(Some(left.zip(right).is_some_and(|(left, right)| {
+        left.relate(&right).is_contains()
+    })))
+}
+
+fn contains_scalar(
+    scalar: Option<&[u8]>,
+    column: &BinaryArray,
+    scalar_is_left: bool,
+) -> Result<BooleanArray> {
+    let Some(scalar) = scalar.filter(|_| column.null_count() < column.len()) else {
+        return Ok(BooleanArray::new_null(column.len()));
+    };
+    let prepared = planar_geometry(scalar)?.map(PreparedGeometry::from);
+    let mut builder = BooleanBuilder::with_capacity(column.len());
+    for value in column {
+        let Some(value) = value else {
+            builder.append_null();
+            continue;
+        };
+        let geometry = planar_geometry(value)?;
+        builder.append_value(prepared.as_ref().zip(geometry.as_ref()).is_some_and(
+            |(scalar, geometry)| {
+                if scalar_is_left {
+                    scalar.relate(geometry).is_contains()
+                } else {
+                    geometry.relate(scalar).is_contains()
+                }
+            },
+        ));
+    }
+    Ok(builder.finish())
 }
 
 fn parse_wkt(text: &str) -> Result<Wkt<f64>> {
@@ -269,7 +324,13 @@ fn parse_wkb(bytes: &[u8]) -> Result<Wkb<'_>> {
 }
 
 fn planar_geometry(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
-    let geometry = without_empty_points(&parse_wkb(bytes)?);
+    let wkb = parse_wkb(bytes)?;
+    if has_embedded_srid(&wkb) {
+        return Err(execution_error(
+            "st_contains does not accept WKB with an embedded SRID",
+        ));
+    }
+    let geometry = without_empty_points(&wkb);
     if geometry
         .as_ref()
         .is_some_and(|geometry| !geometry.is_valid())
@@ -279,6 +340,35 @@ fn planar_geometry(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
         ));
     }
     Ok(geometry)
+}
+
+fn has_embedded_srid(wkb: &Wkb<'_>) -> bool {
+    if header_has_srid(wkb.buf()) {
+        return true;
+    }
+    match wkb.as_type() {
+        GeometryType::MultiPoint(points) => (0..points.num_points()).any(|index| {
+            let offset = points.point_offset(index as u64) as usize;
+            header_has_srid(&points.buf()[offset..])
+        }),
+        GeometryType::MultiLineString(lines) => {
+            lines.line_strings().any(|line| header_has_srid(line.buf()))
+        }
+        GeometryType::MultiPolygon(polygons) => polygons
+            .polygons()
+            .any(|polygon| header_has_srid(polygon.buf())),
+        GeometryType::GeometryCollection(collection) => {
+            collection.geometries().any(has_embedded_srid)
+        }
+        _ => false,
+    }
+}
+
+fn header_has_srid(wkb: &[u8]) -> bool {
+    const EWKB_SRID_BIT: u8 = 0x20;
+    // The caller has already checked the WKB header. Its type is a 32-bit integer.
+    let high_byte = if wkb[0] == 1 { wkb[4] } else { wkb[1] };
+    high_byte & EWKB_SRID_BIT != 0
 }
 
 fn without_empty_points(geometry: &impl GeometryTrait<T = f64>) -> Option<Geometry<f64>> {

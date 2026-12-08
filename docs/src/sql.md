@@ -461,7 +461,9 @@ Equality compares WKB bytes, even across different CRSs.
 `ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
 default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
 applies the geometry containment predicate in a shared planar CRS. A point on
-the boundary alone is outside the containment predicate.
+the boundary alone is outside the containment predicate. Supply untagged WKB
+in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
+by `ST_Contains`.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.

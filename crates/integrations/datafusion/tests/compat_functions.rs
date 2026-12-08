@@ -394,6 +394,76 @@ async fn spatial_functions_use_geometry_not_its_envelope() {
 }
 
 #[tokio::test]
+async fn spatial_wkt_round_trips_empty_members() {
+    let ctx = SQLContext::new();
+    for text in [
+        "MULTIPOINT(EMPTY,(1 2))",
+        "MULTILINESTRING(EMPTY,(0 0,4 4))",
+        "MULTIPOLYGON(EMPTY,((0 0,4 0,4 4,0 0)))",
+        "GEOMETRYCOLLECTION(MULTIPOINT(EMPTY,(1 2)),MULTIPOLYGON(EMPTY))",
+        "MULTIPOINT Z (EMPTY,(1 2 3))",
+    ] {
+        let wkb = format!("st_geomfromtext('{text}')");
+        let formatted = format!("st_astext({wkb})");
+        assert_true(
+            &ctx,
+            &[
+                &format!("{formatted} LIKE '%EMPTY%'"),
+                &format!("st_geomfromtext({formatted}) = {wkb}"),
+            ],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn spatial_contains_rejects_embedded_srids() {
+    let ctx = SQLContext::new();
+    let point_4326 = "0101000020E6100000000000000000F03F0000000000000040";
+    let point_3857 = "0101000020110F0000000000000000F03F0000000000000040";
+    let collection = "0107000000010000000020000001000010E63FF00000000000004000000000000000";
+    for expression in [
+        format!("st_contains(unhex('{point_4326}'), unhex('{point_3857}'))"),
+        format!("st_contains(st_point(1, 2), unhex('{collection}'))"),
+    ] {
+        assert_error(&ctx, &expression, "embedded SRID").await;
+    }
+}
+
+#[tokio::test]
+async fn spatial_contains_reuses_large_scalar_geometry() {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ctx = SQLContext::new();
+    let rows = Arc::new(Int64Array::from_iter_values(0..8192)) as ArrayRef;
+    ctx.ctx()
+        .register_batch(
+            "locations",
+            RecordBatch::try_from_iter([("x", rows)]).unwrap(),
+        )
+        .unwrap();
+    let coordinates = (0..16384)
+        .map(|x| format!("{x} 0"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let line = format!("st_geomfromtext('LINESTRING({coordinates})')");
+    // Points are inside the line, off the line, or null. Reversing the
+    // arguments changes the result for the point in the line's interior.
+    let sql = format!(
+        "WITH points AS (SELECT st_point(x, CASE x WHEN 1 THEN 0 WHEN 2 THEN NULL ELSE 1 END) AS p FROM locations)
+         SELECT count(*) FROM points WHERE st_contains({line}, p) AND NOT st_contains(p, {line})"
+    );
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(1)),
+    );
+}
+
+#[tokio::test]
 async fn date_and_timestamp_aliases_follow_session_timezone_and_epoch_units() {
     let ctx = SQLContext::new();
     for timezone in ["+00:00", "Asia/Shanghai"] {
