@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{create_udf, Volatility};
 use paimon_datafusion::SQLContext;
 
 async fn assert_true(ctx: &SQLContext, expressions: &[&str]) {
@@ -163,6 +167,161 @@ async fn regexp_extraction_evaluates_dynamic_patterns_and_indices() {
             ScalarValue::Utf8(expected.map(str::to_string))
         );
     }
+}
+
+#[tokio::test]
+async fn timestamp_compatibility_uses_units_and_session_time_zone() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "year(DATE '2026-12-08') = 2026 AND month(DATE '2026-12-08') = 12",
+        "to_unix_timestamp(TIMESTAMP '1970-01-01 00:00:01') = 1",
+        "unix_timestamp('bad value') IS NULL",
+        "timestampdiff(SECOND, TIMESTAMP '2026-12-08 00:00:03', TIMESTAMP '2026-12-08 00:00:01') = -2",
+        "timestampdiff(MONTH, DATE '2026-01-31', DATE '2026-02-28') = 0",
+        "from_timestamp(TIMESTAMP '2026-12-08 01:02:03', 'yyyy/MM/dd HH:mm:ss') = '2026/12/08 01:02:03'",
+    ]).await;
+    ctx.sql("SET datafusion.execution.time_zone = '+08:00'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_true(
+        &ctx,
+        &[
+            "unix_timestamp('1970/01/01 08:00:01', 'yyyy/MM/dd HH:mm:ss') = 1",
+            "from_unixtime(1, 'yyyy-MM-dd HH:mm:ss') = '1970-01-01 08:00:01'",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn from_unixtime_preserves_native_timestamp_overloads() {
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql("SELECT from_unixtime(s), from_unixtime(s, 'America/New_York') FROM (VALUES (1)) AS t(s)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let first = ScalarValue::try_from_array(batches[0].column(0), 0).unwrap();
+    let second = ScalarValue::try_from_array(batches[0].column(1), 0).unwrap();
+    assert_eq!(first, ScalarValue::TimestampSecond(Some(1), None));
+    assert_eq!(
+        second,
+        ScalarValue::TimestampSecond(Some(1), Some("America/New_York".into()))
+    );
+    assert_true(
+        &ctx,
+        &[
+            "from_unixtime(1, concat('yyyy', '-MM-dd')) = '1970-01-01'",
+            "unix_timestamp('2024-02-03T01:02:03Z', 'yyyy-MM-dd''T''HH:mm:ssXXX') = 1706922123",
+            "unix_timestamp('2024-02-03T01:02:03Z', 'yyyy-MM-dd''T''HH:mm:ssXX') = 1706922123",
+            "from_timestamp(TIMESTAMPTZ '2024-02-03 01:02:03Z', 'XXX') = 'Z'",
+            "from_timestamp(TIMESTAMPTZ '2024-02-03 01:02:03Z', 'xxx') = '+00:00'",
+        ],
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "from_unixtime(1, concat('U', 'TC'))",
+        "Unsupported datetime pattern field",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unix_time_uses_type_specific_conversion_and_spark_patterns() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET TIME ZONE = 'Asia/Shanghai'").await.unwrap();
+    assert_true(&ctx, &[
+        r#"to_unix_timestamp(arrow_cast(1, 'Timestamp(Second, None)'), NULL) = 1"#,
+        r#"to_unix_timestamp(arrow_cast(-1500, 'Timestamp(Millisecond, None)')) = -1"#,
+        "unix_timestamp(DATE '1970-01-02', NULL) = 57600",
+        "unix_timestamp('2024-02-03 01:02:03.1', 'yyyy-MM-dd HH:mm:ss.SSS') = unix_timestamp('2024-02-03 01:02:03')",
+        "unix_timestamp('2024-02-03 01:02:03.1000', 'yyyy-MM-dd HH:mm:ss.SSS') IS NULL",
+        "unix_timestamp('99-01-02', 'yy-MM-dd') = unix_timestamp('2099-01-02 00:00:00')",
+        "unix_timestamp('2024-02-03 09', 'yyyy-MM-dd HH') = unix_timestamp('2024-02-03 09:00:00')",
+        "unix_timestamp('2024-02', 'yyyy-MM') = unix_timestamp('2024-02-01 00:00:00')",
+        "unix_timestamp('09:15', 'HH:mm') = unix_timestamp('1970-01-01 09:15:00')",
+        "from_timestamp(TIMESTAMPTZ '2024-02-03 01:02:03.123456Z', 'HH:mm:ss.SSSSS') = '09:02:03.12345'",
+    ]).await;
+}
+
+#[tokio::test]
+async fn unix_time_resolves_skipped_and_repeated_local_times() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET TIME ZONE = 'America/Los_Angeles'")
+        .await
+        .unwrap();
+    assert_true(&ctx, &[
+        "unix_timestamp('2024-03-10 02:30:00') = unix_timestamp('2024-03-10 03:30:00')",
+        "unix_timestamp('2024-03-10 02:30', 'yyyy-MM-dd HH:mm') = unix_timestamp('2024-03-10 03:30:00')",
+        "unix_timestamp('2024-11-03 01:30:00') = unix_timestamp(TIMESTAMPTZ '2024-11-03 08:30:00Z')",
+        "from_timestamp(arrow_cast(TIMESTAMP '2024-03-10 02:30:00', 'Timestamp(Microsecond, None)'), 'HH:mm:ss') = '02:30:00'",
+    ]).await;
+    ctx.sql("SET TIME ZONE = 'Australia/Lord_Howe'")
+        .await
+        .unwrap();
+    assert_true(
+        &ctx,
+        &["unix_timestamp('2024-10-06 02:15:00') = unix_timestamp('2024-10-06 02:45:00')"],
+    )
+    .await;
+    ctx.sql("SET TIME ZONE = 'Pacific/Apia'").await.unwrap();
+    assert_true(
+        &ctx,
+        &["unix_timestamp(DATE '2011-12-30') = unix_timestamp(DATE '2011-12-31')"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn calendar_fields_and_timestampdiff_use_the_session_time_zone() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET TIME ZONE = 'Asia/Shanghai'").await.unwrap();
+    assert_true(&ctx, &[
+        r#"year(arrow_cast(TIMESTAMPTZ '2023-12-31 17:00:00Z', 'Timestamp(Microsecond, Some("UTC"))')) = 2024"#,
+        r#"month(arrow_cast(TIMESTAMPTZ '2023-12-31 17:00:00Z', 'Timestamp(Microsecond, Some("UTC"))')) = 1"#,
+        "timestampdiff(MONTH, TIMESTAMPTZ '2024-01-30 23:00:00+00', TIMESTAMPTZ '2024-02-29 22:30:00+00') = 1",
+    ]).await;
+    ctx.sql("SET TIME ZONE = 'America/Los_Angeles'")
+        .await
+        .unwrap();
+    assert_true(&ctx, &[
+        "timestampdiff(HOUR, TIMESTAMPTZ '2024-03-10 01:00:00-08', TIMESTAMPTZ '2024-03-10 04:00:00-07') = 3",
+        "timestampdiff(HOUR, TIMESTAMP '2024-03-10 04:00:00', TIMESTAMPTZ '2024-03-10 01:00:00-08') = -3",
+        "timestampdiff(HOUR, '2024-03-10 01:00:00-08:00', '2024-03-10 04:00:00-07:00') = 3",
+        "timestampdiff(MINUTE, '2024-03-10 02:30:00', '2024-03-10 03:31:00') = 1",
+    ]).await;
+}
+
+#[tokio::test]
+async fn timestampdiff_rewrite_leaves_application_udf_arguments_intact() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "(SELECT timestampdiff(unit, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:00:02') FROM (VALUES ('SECOND')) AS t(unit)) = 2",
+    ]).await;
+    ctx.ctx().register_udf(create_udf(
+        "timestampdiff",
+        vec![DataType::Utf8, DataType::Int64, DataType::Int64],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(|args| Ok(args[0].clone())),
+    ));
+    let batches = ctx
+        .sql("SELECT timestampdiff(unit, 0, 1) FROM (VALUES ('SECOND')) AS t(unit)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::Utf8(Some("SECOND".to_string()))
+    );
 }
 
 #[tokio::test]

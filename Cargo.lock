@@ -5021,6 +5021,7 @@ dependencies = [
  "bytes",
  "cap-std",
  "chrono",
+ "chrono-tz",
  "constant_time_eq",
  "datafusion",
  "datafusion-spark",

@@ -43,6 +43,7 @@ mod blob_reader;
 mod blob_view;
 mod catalog;
 mod compat_functions;
+mod datetime_compat;
 mod delete;
 mod error;
 mod expression_compat;

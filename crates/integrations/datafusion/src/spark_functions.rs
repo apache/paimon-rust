@@ -40,6 +40,12 @@ pub(crate) fn apply_compatibility_fixes(ctx: &SessionContext) {
     // and default RESPECT NULLS semantics. DataFusion 55's native UDAF ignores nulls.
     ctx.deregister_udaf("any_value");
     ctx.register_udf(date_part().as_ref().clone());
+    for part in ["year", "month"] {
+        ctx.register_udf(ScalarUDF::from(CalendarField {
+            part,
+            signature: Signature::user_defined(datafusion::logical_expr::Volatility::Stable),
+        }));
+    }
     for bits in [false, true] {
         ctx.register_udf(ScalarUDF::from(ByteLength {
             bits,
@@ -74,6 +80,58 @@ fn date_part() -> Arc<ScalarUDF> {
     Arc::new(ScalarUDF::from(DatePart {
         inner: datafusion_spark::function::datetime::date_part(),
     }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CalendarField {
+    part: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for CalendarField {
+    fn name(&self) -> &str {
+        self.part
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [ty @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(..))] => {
+                Ok(vec![ty.clone()])
+            }
+            [DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8] => {
+                Ok(vec![DataType::Date32])
+            }
+            _ => Err(DataFusionError::Plan(format!(
+                "{} expects one date or timestamp",
+                self.part
+            ))),
+        }
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int32)
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let DataType::Timestamp(unit, Some(_)) = args.args[0].data_type() {
+            let zone = crate::datetime_compat::session_time_zone_name(&args.config_options);
+            let target = DataType::Timestamp(unit, Some(Arc::from(zone)));
+            args.args[0] = args.args[0].cast_to(&target, None)?;
+            args.arg_fields[0] =
+                Arc::new(args.arg_fields[0].as_ref().clone().with_data_type(target));
+        }
+        args.args.insert(
+            0,
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(self.part.to_string()))),
+        );
+        args.arg_fields
+            .insert(0, Arc::new(Field::new("part", DataType::Utf8, false)));
+        datafusion::functions::datetime::date_part().invoke_with_args(args)
+    }
 }
 
 #[derive(Debug)]

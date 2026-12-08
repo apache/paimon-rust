@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionState;
+use datafusion::functions::datetime::from_unixtime::FromUnixtimeFunc;
 use datafusion::logical_expr::Volatility;
 use datafusion::sql::sqlparser::ast::{
     visit_expressions, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -66,6 +68,35 @@ fn arguments(call: &Function) -> Result<Vec<Expr>> {
             _ => Err(error("Expected positional expression arguments")),
         })
         .collect()
+}
+
+fn lower_from_unixtime_format(call: &Function) -> Option<Expr> {
+    let FunctionArguments::List(args) = &call.args else {
+        return None;
+    };
+    let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(format))] = args.args.as_slice() else {
+        return None;
+    };
+    let mut format = format;
+    while let Expr::Nested(inner) = format {
+        format = inner;
+    }
+    let is_literal_zone = match format {
+        Expr::Value(value) => value
+            .clone()
+            .into_string()
+            .is_some_and(|text| text.parse::<Tz>().is_ok()),
+        _ => false,
+    };
+    if is_literal_zone {
+        return None;
+    }
+    // Resolve the overload before the optimizer folds scalar arguments.
+    let mut lowered = call.clone();
+    lowered.name = ObjectName::from(vec![Ident::new(
+        crate::datetime_compat::FORMAT_UNIXTIME_FUNCTION,
+    )]);
+    Some(Expr::Function(lowered))
 }
 fn set_args(call: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut call.args {
@@ -369,74 +400,114 @@ impl VisitorMut for Rewriter<'_> {
         ControlFlow::Continue(())
     }
     fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<Self::Break> {
-        let replacement = (|| -> Result<Option<Expr>> {
-            if let Expr::Function(call) = node {
-                if call.name.0.len() == 1 {
-                    if let Some(id) = call.name.0[0].as_ident() {
-                        let name = if id.quote_style.is_some() {
-                            id.value.clone()
-                        } else {
-                            id.value.to_ascii_lowercase()
-                        };
-                        let registered = self.state.scalar_functions().contains_key(&name)
-                            || self.state.aggregate_functions().contains_key(&name)
-                            || self.state.window_functions().contains_key(&name)
-                            || self.state.higher_order_functions().contains_key(&name);
-                        if is_aggregate(&name) && !registered {
-                            return lower_aggregate(call, &name, self.state).map(Some);
+        let replacement =
+            (|| -> Result<Option<Expr>> {
+                if let Expr::Function(call) = node {
+                    if call.name.0.len() == 1 {
+                        if let Some(id) = call.name.0[0].as_ident() {
+                            let name = if id.quote_style.is_some() {
+                                id.value.clone()
+                            } else {
+                                id.value.to_ascii_lowercase()
+                            };
+                            let registered = self.state.scalar_functions().contains_key(&name)
+                                || self.state.aggregate_functions().contains_key(&name)
+                                || self.state.window_functions().contains_key(&name)
+                                || self.state.higher_order_functions().contains_key(&name);
+                            if is_aggregate(&name) && !registered {
+                                return lower_aggregate(call, &name, self.state).map(Some);
+                            }
+                            if name == "from_unixtime"
+                                && self.state.scalar_functions().get(&name).is_some_and(
+                                    |function| function.inner().is::<FromUnixtimeFunc>(),
+                                )
+                            {
+                                return Ok(lower_from_unixtime_format(call));
+                            }
+                            if name == "timestampdiff"
+                                && id.quote_style.is_none()
+                                && self.state.scalar_functions().get(&name).is_some_and(
+                                    |function| crate::scalar_extra::is_timestampdiff(function),
+                                )
+                            {
+                                if let FunctionArguments::List(args) = &call.args {
+                                    if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                                        Expr::Identifier(unit),
+                                    )), _, _] = args.args.as_slice()
+                                    {
+                                        if unit.quote_style.is_none()
+                                            && crate::scalar_extra::is_timestampdiff_unit(
+                                                &unit.value,
+                                            )
+                                        {
+                                            let mut lowered = call.clone();
+                                            let FunctionArguments::List(args) = &mut lowered.args
+                                            else {
+                                                unreachable!()
+                                            };
+                                            args.args[0] = FunctionArg::Unnamed(
+                                                FunctionArgExpr::Expr(Expr::Value(
+                                                    Value::SingleQuotedString(unit.value.clone())
+                                                        .into(),
+                                                )),
+                                            );
+                                            return Ok(Some(Expr::Function(lowered)));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            let (negated, any, input, pattern, escape, insensitive) = match node {
-                Expr::Like {
-                    negated,
-                    any,
-                    expr,
-                    pattern,
-                    escape_char: Some(escape),
-                } => (*negated, *any, expr, pattern, escape, false),
-                Expr::ILike {
-                    negated,
-                    any,
-                    expr,
-                    pattern,
-                    escape_char: Some(escape),
-                } => (*negated, *any, expr, pattern, escape, true),
-                _ => return Ok(None),
-            };
-            let Value::SingleQuotedString(escape) = &escape.value else {
-                return Err(error(
-                    "LIKE ESCAPE must be a single-character string literal",
-                ));
-            };
-            if escape.chars().count() != 1 {
-                return Err(error("LIKE ESCAPE must contain exactly one character"));
-            }
-            if escape == "\\" {
-                return Ok(None);
-            }
-            if any {
-                return Err(error("LIKE ANY with a custom escape is not supported"));
-            }
-            let mut replacement =
-                expression(&format!("__paimon_like(NULL,NULL,NULL,{insensitive})"))?;
-            if let Expr::Function(call) = &mut replacement {
-                set_args(
-                    call,
-                    vec![
-                        (**input).clone(),
-                        (**pattern).clone(),
-                        expression(&format!("'{}'", escape.replace('\'', "''")))?,
-                        expression(if insensitive { "TRUE" } else { "FALSE" })?,
-                    ],
-                );
-            }
-            if negated {
-                replacement = expression(&format!("NOT ({replacement})"))?;
-            }
-            Ok(Some(replacement))
-        })();
+                let (negated, any, input, pattern, escape, insensitive) = match node {
+                    Expr::Like {
+                        negated,
+                        any,
+                        expr,
+                        pattern,
+                        escape_char: Some(escape),
+                    } => (*negated, *any, expr, pattern, escape, false),
+                    Expr::ILike {
+                        negated,
+                        any,
+                        expr,
+                        pattern,
+                        escape_char: Some(escape),
+                    } => (*negated, *any, expr, pattern, escape, true),
+                    _ => return Ok(None),
+                };
+                let Value::SingleQuotedString(escape) = &escape.value else {
+                    return Err(error(
+                        "LIKE ESCAPE must be a single-character string literal",
+                    ));
+                };
+                if escape.chars().count() != 1 {
+                    return Err(error("LIKE ESCAPE must contain exactly one character"));
+                }
+                if escape == "\\" {
+                    return Ok(None);
+                }
+                if any {
+                    return Err(error("LIKE ANY with a custom escape is not supported"));
+                }
+                let mut replacement =
+                    expression(&format!("__paimon_like(NULL,NULL,NULL,{insensitive})"))?;
+                if let Expr::Function(call) = &mut replacement {
+                    set_args(
+                        call,
+                        vec![
+                            (**input).clone(),
+                            (**pattern).clone(),
+                            expression(&format!("'{}'", escape.replace('\'', "''")))?,
+                            expression(if insensitive { "TRUE" } else { "FALSE" })?,
+                        ],
+                    );
+                }
+                if negated {
+                    replacement = expression(&format!("NOT ({replacement})"))?;
+                }
+                Ok(Some(replacement))
+            })();
         match replacement {
             Ok(Some(replacement)) => {
                 *node = replacement;
