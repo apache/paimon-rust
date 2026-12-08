@@ -18,8 +18,10 @@
 use super::{invalid, BoundingBox};
 use std::io;
 
-pub(crate) const HEADER_SIZE: usize = 80;
-pub(crate) const MAX_PARTITION_ROWS: usize = 1_048_576;
+pub(crate) const FOOTER_SIZE: usize = 104;
+pub(crate) const PAGE_OVERHEAD: usize = 12;
+pub(crate) const ENTRY_SIZE: usize = 40;
+pub(super) const CRC_SIZE: usize = 4;
 const MAGIC: u32 = 0x5052_5431;
 const VERSION: u32 = 1;
 
@@ -28,67 +30,53 @@ const VERSION: u32 = 1;
 pub struct RTreeFileMeta {
     pub name: String,
     pub file_size: u64,
-    pub row_count: usize,
-    pub header: [u8; HEADER_SIZE],
+    pub row_count: u64,
+    pub footer: [u8; FOOTER_SIZE],
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Metadata {
     pub page_size: usize,
-    pub items: usize,
-    pub pages: usize,
-    pub nulls: usize,
-    pub non_nulls: usize,
+    pub items: u64,
+    pub pages: u64,
+    pub nulls: u64,
+    pub non_nulls: u64,
     pub first: u64,
     pub last: u64,
     pub bounds: BoundingBox,
+    pub null_block_size: usize,
+    pub non_null_block_size: usize,
 }
 
 pub(crate) fn page_bytes(capacity: usize) -> usize {
-    12 + 40 * capacity
+    PAGE_OVERHEAD + ENTRY_SIZE * capacity
 }
 
-pub(crate) fn page_count(mut items: usize, capacity: usize) -> usize {
-    let mut count = 0;
+pub(super) fn tree_shape(mut items: u64, capacity: usize) -> (u64, u32) {
+    let mut pages = 0;
+    let mut levels = 0;
     while items > 0 {
-        items = items.div_ceil(capacity);
-        count += items;
+        items = items.div_ceil(capacity as u64);
+        pages += items;
+        levels += 1;
         if items == 1 {
             break;
         }
     }
-    count
-}
-
-pub(crate) fn level_starts(mut items: usize, capacity: usize) -> Vec<u32> {
-    let mut starts = Vec::new();
-    let mut start = 0;
-    while items > 0 {
-        starts.push(start);
-        items = items.div_ceil(capacity);
-        start += items as u32;
-        if items == 1 {
-            break;
-        }
-    }
-    starts
+    (pages, levels)
 }
 
 pub(crate) fn checksum(bytes: &mut [u8]) {
-    let at = bytes.len() - 4;
+    let at = bytes.len() - CRC_SIZE;
     let checksum = crc32fast::hash(&bytes[..at]);
     bytes[at..].copy_from_slice(&checksum.to_be_bytes());
 }
 
 pub(crate) fn verify(bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() < 4
-        || crc32fast::hash(&bytes[..bytes.len() - 4])
-            != u32::from_be_bytes(
-                bytes[bytes.len() - 4..]
-                    .try_into()
-                    .expect("checked checksum length"),
-            )
-    {
+    let Some((data, crc)) = bytes.split_last_chunk::<CRC_SIZE>() else {
+        return Err(invalid("Missing R-tree checksum"));
+    };
+    if crc32fast::hash(data) != u32::from_be_bytes(*crc) {
         return Err(invalid("R-tree checksum mismatch"));
     }
     Ok(())
@@ -129,87 +117,104 @@ pub(crate) fn long(bytes: &[u8], offset: usize) -> u64 {
 }
 
 impl Metadata {
-    pub fn row_count(&self) -> usize {
+    pub fn row_count(&self) -> u64 {
         self.nulls + self.non_nulls
     }
     pub fn rows_offset(&self) -> u64 {
-        HEADER_SIZE as u64 + (self.pages * page_bytes(self.page_size)) as u64
+        self.pages * page_bytes(self.page_size) as u64
     }
-    pub fn file_size(&self) -> u64 {
-        self.rows_offset() + self.row_count() as u64 * 8 + 8
+    pub fn file_size(&self) -> io::Result<u64> {
+        let trailer =
+            self.null_block_size as u64 + self.non_null_block_size as u64 + FOOTER_SIZE as u64;
+        self.pages
+            .checked_mul(page_bytes(self.page_size) as u64)
+            .and_then(|pages| pages.checked_add(trailer))
+            .filter(|size| *size <= i64::MAX as u64)
+            .ok_or_else(|| invalid("R-tree file size exceeds the signed 64-bit range"))
     }
 
-    pub fn encode(&self) -> [u8; HEADER_SIZE] {
-        let mut result = [0; HEADER_SIZE];
+    pub fn encode(&self) -> [u8; FOOTER_SIZE] {
+        let mut result = [0; FOOTER_SIZE];
+        result[..4].copy_from_slice(&MAGIC.to_be_bytes());
+        result[4..8].copy_from_slice(&VERSION.to_be_bytes());
+        result[8..12].copy_from_slice(&(self.page_size as u32).to_be_bytes());
         for (index, value) in [
-            MAGIC,
-            VERSION,
-            self.page_size as u32,
-            self.items as u32,
-            self.pages as u32,
-            self.nulls as u32,
-            self.non_nulls as u32,
+            self.items,
+            self.pages,
+            self.nulls,
+            self.non_nulls,
+            self.first,
+            self.last,
         ]
         .into_iter()
         .enumerate()
         {
-            result[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
+            let offset = 12 + index * 8;
+            result[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
         }
-        result[28..36].copy_from_slice(&self.first.to_be_bytes());
-        result[36..44].copy_from_slice(&self.last.to_be_bytes());
-        put_box(&mut result[44..76], self.bounds);
+        put_box(&mut result[60..92], self.bounds);
+        result[92..96].copy_from_slice(&(self.null_block_size as u32).to_be_bytes());
+        result[96..100].copy_from_slice(&(self.non_null_block_size as u32).to_be_bytes());
         checksum(&mut result);
         result
     }
 
     pub fn parse(file: &RTreeFileMeta, total_rows: u64) -> io::Result<Self> {
-        let meta = Self::from_header(&file.header, total_rows)?;
-        if file.row_count != meta.row_count() || file.file_size != meta.file_size() {
+        let meta = Self::from_footer(&file.footer, total_rows)?;
+        if file.row_count != meta.row_count() || file.file_size != meta.file_size()? {
             return Err(invalid("R-tree file size or row count mismatch"));
         }
         Ok(meta)
     }
 
-    pub(crate) fn from_header(bytes: &[u8; HEADER_SIZE], total_rows: u64) -> io::Result<Self> {
+    pub(crate) fn from_footer(bytes: &[u8; FOOTER_SIZE], total_rows: u64) -> io::Result<Self> {
         verify(bytes)?;
         let version = int(bytes, 4);
         if int(bytes, 0) != MAGIC || version != VERSION {
             return Err(invalid("Unsupported R-tree file format"));
         }
         let page_size = int(bytes, 8) as usize;
-        let items = int(bytes, 12) as usize;
-        let pages = int(bytes, 16) as usize;
-        let nulls = int(bytes, 20) as usize;
-        let non_nulls = int(bytes, 24) as usize;
-        let first = long(bytes, 28);
-        let last = long(bytes, 36);
-        if !(2..=4096).contains(&page_size)
-            || nulls > MAX_PARTITION_ROWS
-            || non_nulls > MAX_PARTITION_ROWS
-            || nulls + non_nulls == 0
-            || nulls + non_nulls > MAX_PARTITION_ROWS
+        let items = long(bytes, 12);
+        let pages = long(bytes, 20);
+        let nulls = long(bytes, 28);
+        let non_nulls = long(bytes, 36);
+        let first = long(bytes, 44);
+        let last = long(bytes, 52);
+        let row_count = nulls
+            .checked_add(non_nulls)
+            .filter(|count| (1..=i64::MAX as u64).contains(count))
+            .ok_or_else(|| invalid("Invalid R-tree footer row count"))?;
+        let max_page_size = (i32::MAX as usize - PAGE_OVERHEAD) / ENTRY_SIZE;
+        if !(2..=max_page_size).contains(&page_size)
             || items > non_nulls
             || first > last
-            || (nulls + non_nulls - 1) as u64 > last - first
-            || (nulls + non_nulls == 1 && first != last)
+            || row_count - 1 > last - first
+            || (row_count == 1 && first != last)
             || total_rows > i64::MAX as u64
             || last >= total_rows
-            || pages != page_count(items, page_size)
+            || pages != tree_shape(items, page_size).0
         {
-            return Err(invalid("Invalid R-tree header counts or row range"));
+            return Err(invalid("Invalid R-tree footer counts or row range"));
+        }
+        let null_block_size = int(bytes, 92) as usize;
+        let non_null_block_size = int(bytes, 96) as usize;
+        if !valid_bitmap_size(nulls, null_block_size)
+            || !valid_bitmap_size(non_nulls, non_null_block_size)
+        {
+            return Err(invalid("Invalid R-tree bitmap block size"));
         }
         let bounds = if items == 0 {
             let expected = BoundingBox::empty();
             let mut encoded = [0; 32];
             put_box(&mut encoded, expected);
-            if bytes[44..76] != encoded {
+            if bytes[60..92] != encoded {
                 return Err(invalid("Invalid empty R-tree bounds"));
             }
             expected
         } else {
-            get_box(&bytes[44..76])?
+            get_box(&bytes[60..92])?
         };
-        Ok(Self {
+        let meta = Self {
             page_size,
             items,
             pages,
@@ -218,6 +223,18 @@ impl Metadata {
             first,
             last,
             bounds,
-        })
+            null_block_size,
+            non_null_block_size,
+        };
+        meta.file_size()?;
+        Ok(meta)
+    }
+}
+
+fn valid_bitmap_size(rows: u64, bytes: usize) -> bool {
+    if rows == 0 {
+        bytes == 0
+    } else {
+        (CRC_SIZE + 1..=i32::MAX as usize).contains(&bytes)
     }
 }

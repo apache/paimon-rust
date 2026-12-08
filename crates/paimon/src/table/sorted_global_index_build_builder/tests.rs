@@ -357,6 +357,42 @@ fn test_planner_keeps_partial_file_in_read_group_without_expanding_coverage() {
 }
 
 #[test]
+fn test_planner_keeps_only_the_source_files_that_overlap_each_shard() {
+    let shards = plan(
+        vec![
+            manifest_entry(data_file("b", Some(10), 5)),
+            manifest_entry(partial_file("sidecar.blob", Some(8), 2)),
+            manifest_entry(data_file("a", Some(0), 10)),
+            manifest_entry(data_file("c", Some(20), 5)),
+            manifest_entry(partial_file("partial", Some(0), 10)),
+        ],
+        5,
+    )
+    .unwrap();
+
+    assert_eq!(
+        shards
+            .iter()
+            .map(|shard| (
+                shard.row_range_start,
+                shard.row_range_end,
+                shard
+                    .files
+                    .iter()
+                    .map(|file| file.file_name.as_str())
+                    .collect::<Vec<_>>(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 4, vec!["a", "partial"]),
+            (5, 9, vec!["a", "partial", "sidecar.blob"]),
+            (10, 14, vec!["b"]),
+            (20, 24, vec!["c"]),
+        ]
+    );
+}
+
+#[test]
 fn test_build_read_splits_groups_only_overlapping_partial_files() {
     let shards = plan(
         vec![
@@ -1302,7 +1338,10 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
             DataType::Geometry(GeometryType::new("EPSG:3857").unwrap()),
         )
         .options(table_options("4"))
-        .option("rtree-index.partition-row-count", "2")
+        .option(
+            "fields.geom.index-options",
+            r#"{"records-per-file": 2, "block-size": "132 B"}"#,
+        )
         .build()
         .unwrap();
     let table = Table::new(
@@ -1373,7 +1412,13 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
     assert!(predicates.bbox_intersects("id", 0., 0., 2., 2.).is_err());
     assert!(predicates.bbox_intersects("geom", 2., 2., 1., 1.).is_err());
     let mut build = table.new_global_index_build_builder();
-    build.with_index_type("rtree").with_index_column("geom");
+    build
+        .with_index_type("rtree")
+        .with_index_column("geom")
+        .with_options(HashMap::from([
+            ("rtree-index.records-per-file".into(), "4".into()),
+            ("rtree-index.block-size".into(), "172 B".into()),
+        ]));
     build.execute().await.unwrap();
     assert_eq!(build.execute().await.unwrap(), 0);
     let snap = table
@@ -1393,19 +1438,15 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
         .map(|e| {
             let f = &e.index_file;
             let m = f.global_index_meta.as_ref().unwrap();
-            assert_eq!(m.index_meta.as_ref().unwrap().len(), 80);
+            assert_eq!(m.index_meta.as_ref().unwrap().len(), 104);
+            assert_eq!(&m.index_meta.as_ref().unwrap()[8..12], &3_u32.to_be_bytes());
             assert_eq!(f.index_type, "rtree");
             (m.row_range_start, m.row_range_end, f.row_count)
         })
         .collect();
     files.sort();
-    assert_eq!(files, vec![(0, 3, 2), (0, 3, 2), (4, 6, 1), (4, 6, 2)]);
-    use crate::table::rtree_manifest::{file_metadata, logical_additions};
-    assert_eq!(logical_additions(&entries).unwrap().len(), 2);
-    assert!(logical_additions(&[entries[0].clone(), entries[0].clone()])
-        .unwrap_err()
-        .to_string()
-        .contains("Overlapping physical R-tree files"));
+    assert_eq!(files, vec![(0, 1, 2), (2, 3, 2), (4, 5, 2), (6, 6, 1)]);
+    use crate::table::rtree_manifest::file_metadata;
     let mut file = entries[0].index_file.clone();
     let rows = file.row_count;
     file.row_count = -1;
@@ -1442,7 +1483,7 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
         .unwrap();
     assert_eq!(scan_ids(&table, bounds.clone()).await, vec![0, 4, 6, 7]);
 
-    // Automatic maintenance must keep sibling files in the same shard together.
+    // Automatic maintenance uses the same R-tree-specific shard size.
     let mut options = table.schema().options().clone();
     options.insert("global-index.rtree.index-columns".into(), "geom".into());
     options.insert("write-only".into(), "false".into());
@@ -1472,7 +1513,19 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
     )
     .await
     .unwrap();
-    assert_eq!(indexes.len(), 3);
+    let mut ranges: Vec<_> = indexes
+        .iter()
+        .map(|entry| {
+            let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+            (
+                meta.row_range_start,
+                meta.row_range_end,
+                entry.index_file.row_count,
+            )
+        })
+        .collect();
+    ranges.sort_unstable();
+    assert_eq!(ranges, vec![(0, 1, 2), (2, 3, 2), (4, 5, 2)]);
     assert_eq!(scan_ids(&auto, bounds).await, vec![0, 2, 4]);
 }
 

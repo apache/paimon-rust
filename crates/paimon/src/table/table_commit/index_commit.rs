@@ -362,7 +362,15 @@ impl TableCommit {
     pub(super) fn validate_added_global_index_overlap(
         added_entries: &[IndexManifestEntry],
     ) -> Result<()> {
-        let mut added_entries = crate::table::rtree_manifest::logical_additions(added_entries)?;
+        let mut added_entries = added_entries
+            .iter()
+            .filter(|entry| entry.kind == FileKind::Add)
+            .collect::<Vec<_>>();
+        for entry in &added_entries {
+            if entry.index_file.index_type == "rtree" {
+                crate::table::rtree_manifest::file_metadata(&entry.index_file)?;
+            }
+        }
         let routers = centroid_index::group(added_entries.iter().copied())?
             .into_iter()
             .map(|generation| generation.router)

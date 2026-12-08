@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::format::{checksum, page_bytes, FOOTER_SIZE};
 use super::*;
 use crate::btree::test_util::{BytesFileRead, VecFileWrite};
 use crate::io::FileWrite;
@@ -55,6 +56,13 @@ fn line(bounds: BoundingBox) -> Vec<u8> {
     bytes
 }
 
+fn options_with_page_size(page_size: usize) -> RTreeIndexOptions {
+    RTreeIndexOptions {
+        block_size: page_bytes(page_size),
+        ..Default::default()
+    }
+}
+
 fn reader(
     output: &Output,
     meta: &[RTreeFileMeta],
@@ -92,21 +100,16 @@ async fn randomized_partitions_match_independent_scan() {
     }
     for capacity in [2, 3, 16, 256] {
         let output = Output::default();
-        let mut writer = RTreeIndexWriter::new(
-            output.clone(),
-            RTreeIndexOptions {
-                page_size: capacity,
-                partition_rows: 37,
-            },
-        )
-        .unwrap();
-        for (index, bounds) in values.iter().enumerate() {
-            writer
-                .write(Some(&line(*bounds)), index as u64 * 17 + (1 << 33))
-                .await
-                .unwrap();
+        let mut meta = Vec::new();
+        for (shard, rows) in values.chunks(37).enumerate() {
+            let mut writer =
+                RTreeIndexWriter::new(output.clone(), options_with_page_size(capacity)).unwrap();
+            for (index, bounds) in rows.iter().enumerate() {
+                let id = (shard * 37 + index) as u64 * 17 + (1 << 33);
+                writer.write(Some(&line(*bounds)), id).await.unwrap();
+            }
+            meta.push(writer.finish().await.unwrap().unwrap());
         }
-        let meta = writer.finish().await.unwrap();
         assert_eq!(meta.len(), 14);
         let reader = reader(
             &output,
@@ -138,22 +141,15 @@ async fn randomized_partitions_match_independent_scan() {
 #[tokio::test]
 async fn null_empty_touching_and_sparse_rows() {
     let output = Output::default();
-    let mut writer = RTreeIndexWriter::new(
-        output.clone(),
-        RTreeIndexOptions {
-            page_size: 2,
-            partition_rows: 2,
-        },
-    )
-    .unwrap();
+    let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(2)).unwrap();
     writer.write(None, 4).await.unwrap();
     writer
         .write(Some(&point(f64::NAN, f64::NAN)), 12)
         .await
         .unwrap();
     writer.write(Some(&point(1.0, 1.0)), 1 << 40).await.unwrap();
-    let files = writer.finish().await.unwrap();
-    assert_eq!(files.iter().map(|file| file.row_count).sum::<usize>(), 3);
+    let files = [writer.finish().await.unwrap().unwrap()];
+    assert_eq!(files[0].row_count, 3);
     let reader = reader(
         &output,
         &files,
@@ -198,16 +194,16 @@ fn fixture(text: &str) -> Vec<u8> {
         .unwrap()
 }
 
-fn fixture_meta(body: &[u8], rows: usize) -> RTreeFileMeta {
+fn fixture_meta(body: &[u8], rows: u64) -> RTreeFileMeta {
     RTreeFileMeta {
         name: "fixture".into(),
-        header: body[..80].try_into().unwrap(),
+        footer: body[body.len() - FOOTER_SIZE..].try_into().unwrap(),
         file_size: body.len() as u64,
         row_count: rows,
     }
 }
 
-fn open_fixture(body: Vec<u8>, rows: usize, total: u64) -> std::io::Result<RTreeIndexReader> {
+fn open_fixture(body: Vec<u8>, rows: u64, total: u64) -> std::io::Result<RTreeIndexReader> {
     let source = RTreeFileSource {
         meta: fixture_meta(&body, rows),
         reader: Arc::new(BytesFileRead(body.into())),
@@ -221,11 +217,11 @@ async fn interleaved_children_follow_explicit_page_ids() {
     let index = open_fixture(body.clone(), 8, 8).unwrap();
     let query = BoundingBox::new(0.0, 0.0, 3.0, 0.0).unwrap();
     assert_eq!(index.query(query).await.unwrap(), (0..4).collect());
-    for child in [0_u64, 4] {
-        // wrong level or repeated child under the root
+    for (at, child) in [(40, 0_u64), (40, 6), (80, 2)] {
+        // A child at the wrong level, a cycle, or a second reference to the same child.
         let mut bad = body.clone();
-        let root = &mut bad[80 + 6 * 92..80 + 7 * 92];
-        root[80..88].copy_from_slice(&child.to_be_bytes());
+        let root = &mut bad[6 * 92..7 * 92];
+        root[at..at + 8].copy_from_slice(&child.to_be_bytes());
         super::format::checksum(root);
         assert!(open_fixture(bad, 8, 8).unwrap().query(query).await.is_err());
     }
@@ -238,9 +234,9 @@ async fn maximum_signed_row_domain() {
     let mut writer = RTreeIndexWriter::new(output.clone(), RTreeIndexOptions::default()).unwrap();
     assert!(writer.write(None, max).await.is_err());
     writer.write(None, max - 1).await.unwrap();
-    writer.finish().await.unwrap();
+    let meta = writer.finish().await.unwrap().unwrap();
     let body = output.0.lock().unwrap()[0].to_vec();
-    assert_eq!(&body[body.len() - 4..], &[0; 4]); // empty non-null block CRC
+    assert_eq!(Metadata::parse(&meta, max).unwrap().non_null_block_size, 0);
     assert!(open_fixture(body.clone(), 1, max - 1).is_err());
     assert!(open_fixture(body.clone(), 1, max + 1).is_err());
     let index = open_fixture(body, 1, max).unwrap();
@@ -257,30 +253,23 @@ async fn maximum_signed_row_domain() {
 }
 
 #[tokio::test]
-async fn corrupt_metadata_header_pages_and_rows_are_rejected() {
+async fn corrupt_metadata_footer_pages_and_rows_are_rejected() {
     for kind in 0..5 {
         let output = Output::default();
-        let mut writer = RTreeIndexWriter::new(
-            output.clone(),
-            RTreeIndexOptions {
-                page_size: 2,
-                partition_rows: 10,
-            },
-        )
-        .unwrap();
+        let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(2)).unwrap();
         writer.write(Some(&point(1.0, 2.0)), 0).await.unwrap();
         writer.write(None, 1).await.unwrap();
-        let mut files = writer.finish().await.unwrap();
+        let mut meta = writer.finish().await.unwrap().unwrap();
         let mut body = output.0.lock().unwrap()[0].to_vec();
+        let footer_start = body.len() - FOOTER_SIZE;
         if kind == 0 {
-            files[0].header[12] ^= 1;
+            meta.footer[12] ^= 1;
         } else if kind == 1 {
-            body[20] ^= 1;
+            body[footer_start + 20] ^= 1;
         } else if kind == 2 {
             body[88] ^= 1;
         } else if kind == 3 {
-            let at = body.len() - 5;
-            body[at] ^= 1;
+            body[footer_start - 1] ^= 1;
         } else {
             body.truncate(body.len() - 1);
         }
@@ -294,13 +283,13 @@ async fn corrupt_metadata_header_pages_and_rows_are_rejected() {
             }
         }
         let sources = vec![RTreeFileSource {
-            meta: files.remove(0),
+            meta,
             reader: Arc::new(Truncated(Bytes::from(body))),
         }];
         let reader = RTreeIndexReader::new(sources, 2, Arc::new(RTreePageCache::new(0)), 4096);
         if kind == 0 {
             assert!(reader.is_err());
-        } else if kind <= 2 {
+        } else if kind != 3 {
             assert!(reader
                 .unwrap()
                 .query(BoundingBox::new(0.0, 0.0, 3.0, 3.0).unwrap())
@@ -346,34 +335,30 @@ fn wkb_endian_collections_and_invalid_input() {
 }
 
 #[test]
-fn invalid_options_and_signed_row_range_are_rejected() {
-    assert!(RTreeIndexWriter::new(
-        Output::default(),
-        RTreeIndexOptions {
-            page_size: 1,
-            partition_rows: 1
-        }
-    )
-    .is_err());
-    assert!(RTreeIndexWriter::new(
-        Output::default(),
-        RTreeIndexOptions {
-            page_size: 2,
-            partition_rows: 1_048_577
-        }
-    )
-    .is_err());
+fn block_size_matches_java_and_rejects_invalid_sizes() {
+    assert_eq!(RTreeIndexOptions::default().page_size().unwrap(), 1638);
+    for block_size in [91, i32::MAX as usize + 1] {
+        assert!(RTreeIndexWriter::new(
+            Output::default(),
+            RTreeIndexOptions {
+                block_size,
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
 }
 
 #[tokio::test]
 async fn java_multilevel_hilbert_fixture_is_byte_identical() {
     let golden = fixture(include_str!("../../testdata/rtree/mixed-v1.b64"));
     let output = Output::default();
+    // Force disk runs while sorting the same envelopes as Java's normalized extractor.
     let mut writer = RTreeIndexWriter::new(
         output.clone(),
         RTreeIndexOptions {
-            page_size: 3,
-            partition_rows: 65536,
+            write_buffer_size: 256,
+            ..options_with_page_size(3)
         },
     )
     .unwrap();
@@ -390,9 +375,9 @@ async fn java_multilevel_hilbert_fixture_is_byte_identical() {
             .await
             .unwrap();
     }
-    let files = writer.finish().await.unwrap();
+    let file = writer.finish().await.unwrap().unwrap();
     assert_eq!(output.0.lock().unwrap()[0].to_vec(), golden);
-    assert_eq!(files[0].file_size, 4032);
+    assert_eq!(file.file_size, golden.len() as u64);
     let index = open_fixture(golden, 64, (1 << 33) + 64 * 13).unwrap();
     let ids = |p: fn(u64) -> bool| -> RoaringTreemap {
         (0..64)
@@ -421,7 +406,7 @@ async fn java_multilevel_hilbert_fixture_is_byte_identical() {
 async fn row_blocks_read_exact_ranges_and_reject_unknown_versions() {
     let golden = fixture(include_str!("../../testdata/rtree/mixed-v1.b64"));
     // 26 pages of 132 bytes, 10 nulls and 54 non-nulls.
-    let rows = 80 + 26 * 132;
+    let rows = 26 * 132;
     struct Ranges {
         data: Bytes,
         calls: Mutex<Vec<std::ops::Range<u64>>>,
@@ -438,24 +423,96 @@ async fn row_blocks_read_exact_ranges_and_reject_unknown_versions() {
         data: golden.clone().into(),
         calls: Mutex::default(),
     });
+    let meta = fixture_meta(&golden, 64);
+    let footer_start = meta.file_size - FOOTER_SIZE as u64;
+    let non_null_start = rows + Metadata::parse(&meta, total).unwrap().null_block_size as u64;
     let source = RTreeFileSource {
-        meta: fixture_meta(&golden, 64),
+        meta,
         reader: data.clone(),
     };
     let index =
         RTreeIndexReader::new(vec![source], total, Arc::new(RTreePageCache::new(0)), 4096).unwrap();
-    index.query_nulls(true).await.unwrap();
+    let nulls = index.query_nulls(true).await.unwrap();
     index.query_nulls(false).await.unwrap();
+    assert_eq!(index.query_nulls(true).await.unwrap(), nulls);
     assert_eq!(
         *data.calls.lock().unwrap(),
-        vec![0..80, rows..rows + 84, 0..80, rows + 84..4032]
+        vec![
+            footer_start..golden.len() as u64,
+            rows..non_null_start,
+            non_null_start..footer_start,
+        ]
     );
 
     for version in [0_u32, 2] {
         let mut bad = golden.clone();
-        bad[4..8].copy_from_slice(&version.to_be_bytes());
-        super::format::checksum(&mut bad[..80]);
+        let footer = &mut bad[footer_start as usize..];
+        footer[4..8].copy_from_slice(&version.to_be_bytes());
+        checksum(footer);
         assert!(open_fixture(bad, 64, total).is_err());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_failed_block_reads_are_retried() {
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RetryRead {
+        bytes: Bytes,
+        retry_offset: u64,
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::FileRead for RetryRead {
+        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+            if range.start == self.retry_offset {
+                match self.attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => return std::future::pending().await,
+                    1 => return Ok(Bytes::new()),
+                    _ => {}
+                }
+            }
+            Ok(self.bytes.slice(range.start as usize..range.end as usize))
+        }
+    }
+
+    let body = fixture(include_str!("../../testdata/rtree/mixed-v1.b64"));
+    let total = (1 << 33) + 64 * 13;
+    let meta = fixture_meta(&body, 64);
+    let rows_offset = Metadata::parse(&meta, total).unwrap().rows_offset();
+    for retry_offset in [meta.file_size - FOOTER_SIZE as u64, rows_offset] {
+        let input = Arc::new(RetryRead {
+            bytes: body.clone().into(),
+            retry_offset,
+            attempts: AtomicUsize::new(0),
+        });
+        let reader = RTreeIndexReader::new(
+            vec![RTreeFileSource {
+                meta: meta.clone(),
+                reader: input.clone(),
+            }],
+            total,
+            Arc::new(RTreePageCache::new(0)),
+            4096,
+        )
+        .unwrap();
+        let mut cancelled = Box::pin(reader.query_nulls(true));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert_eq!(
+                reader.query_nulls(true).await.unwrap_err().to_string(),
+                "Truncated R-tree read"
+            );
+            for _ in 0..2 {
+                assert_eq!(reader.query_nulls(true).await.unwrap().len(), 10);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(input.attempts.load(Ordering::Relaxed), 3);
     }
 }
 
@@ -476,7 +533,7 @@ async fn unordered_source_ids_must_be_unique_within_each_file() {
                 .contains("Duplicate"));
             assert!(output.0.lock().unwrap().is_empty());
         } else {
-            let files = writer.finish().await.unwrap();
+            let files = [writer.finish().await.unwrap().unwrap()];
             let index = reader(&output, &files, 6, Arc::new(RTreePageCache::new(0)));
             assert_eq!(
                 index
@@ -492,17 +549,20 @@ async fn unordered_source_ids_must_be_unique_within_each_file() {
 }
 
 #[tokio::test]
-async fn empty_geometry_only_and_physical_row_limit() {
+async fn empty_geometry_is_only_in_the_non_null_bitmap() {
     let output = Output::default();
+    let mut empty = RTreeIndexWriter::new(output.clone(), RTreeIndexOptions::default()).unwrap();
+    assert!(empty.finish().await.unwrap().is_none());
+    assert!(output.0.lock().unwrap().is_empty());
     let mut writer = RTreeIndexWriter::new(output.clone(), RTreeIndexOptions::default()).unwrap();
     writer
         .write(Some(&point(f64::NAN, f64::NAN)), 0)
         .await
         .unwrap();
-    let mut file = writer.finish().await.unwrap().remove(0);
+    let file = writer.finish().await.unwrap().unwrap();
+    let meta = Metadata::parse(&file, 1).unwrap();
+    assert_eq!((meta.pages, meta.null_block_size), (0, 0));
     let body = output.0.lock().unwrap()[0].to_vec();
-    assert_eq!(body.len(), 96);
-    assert_eq!(&body[80..84], &[0; 4]);
     let index = open_fixture(body, 1, 1).unwrap();
     assert!(index
         .query(BoundingBox::new(0.0, 0.0, 1.0, 1.0).unwrap())
@@ -518,22 +578,89 @@ async fn empty_geometry_only_and_physical_row_limit() {
             .collect::<Vec<_>>(),
         vec![0]
     );
-    for rows in [1_u32 << 20, (1 << 20) + 1] {
-        file.header[24..28].copy_from_slice(&rows.to_be_bytes());
-        file.header[36..44].copy_from_slice(&(u64::from(rows) - 1).to_be_bytes());
-        super::format::checksum(&mut file.header);
-        file.file_size = 88 + u64::from(rows) * 8;
-        file.row_count = rows as usize;
-        assert_eq!(
-            super::format::Metadata::parse(&file, u64::from(rows)).is_ok(),
-            rows == 1 << 20
-        );
+}
+
+#[tokio::test]
+async fn null_bitmap_cardinality_can_exceed_a_signed_int() {
+    let count = 1_u64 << 31;
+    let mut bitmap = RoaringTreemap::new();
+    bitmap.insert_range(0..count);
+    bitmap.optimize();
+    let mut body = Vec::new();
+    bitmap.serialize_into(&mut body).unwrap();
+    body.extend_from_slice(&[0; 4]);
+    checksum(&mut body);
+    let footer = Metadata {
+        page_size: 2,
+        items: 0,
+        pages: 0,
+        nulls: count,
+        non_nulls: 0,
+        first: 0,
+        last: count - 1,
+        bounds: BoundingBox::empty(),
+        null_block_size: body.len(),
+        non_null_block_size: 0,
     }
+    .encode();
+    body.extend_from_slice(&footer);
+    let reader = open_fixture(body, count, count).unwrap();
+    let rows = reader.query_nulls(true).await.unwrap();
+    assert_eq!(rows.len(), count);
+    assert_eq!(rows.max(), Some(count - 1));
+    assert!(reader.query_nulls(false).await.unwrap().is_empty());
 }
 
 struct CountedRead {
     bytes: Bytes,
     reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[tokio::test]
+async fn shared_cache_does_not_retain_the_backing_file_of_range_slices() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BackingFile {
+        bytes: Vec<u8>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for BackingFile {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for BackingFile {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let bytes = fixture(include_str!("../../testdata/rtree/mixed-v1.b64"));
+    let meta = fixture_meta(&bytes, 64);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let file_size = bytes.len();
+    let cache = Arc::new(RTreePageCache::new(file_size));
+    let source = RTreeFileSource {
+        meta,
+        reader: Arc::new(CountedRead {
+            bytes: Bytes::from_owner(BackingFile {
+                bytes,
+                dropped: dropped.clone(),
+            }),
+            reads: Arc::new(AtomicUsize::new(0)),
+        }),
+    };
+    let reader =
+        RTreeIndexReader::new(vec![source], (1 << 33) + 64 * 13, cache.clone(), 4096).unwrap();
+    assert_eq!(reader.query_nulls(true).await.unwrap().len(), 10);
+    assert_eq!(reader.query_nulls(false).await.unwrap().len(), 54);
+    let bounds = BoundingBox::new(-4.0, -6.0, 4.0, 6.0).unwrap();
+    assert_eq!(reader.query(bounds).await.unwrap().len(), 49);
+    drop(reader);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.cached_page_bytes(), file_size);
 }
 
 #[async_trait::async_trait]
@@ -549,11 +676,11 @@ impl crate::io::FileRead for CountedRead {
 async fn shared_cache_survives_reader_drop_and_obeys_byte_budget() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let output = Output::default();
-    let mut writer = RTreeIndexWriter::new(output.clone(), RTreeIndexOptions::default()).unwrap();
+    let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(256)).unwrap();
     for i in 0..1024 {
         writer.write(Some(&point(i as f64, 0.0)), i).await.unwrap();
     }
-    let files = writer.finish().await.unwrap();
+    let files = [writer.finish().await.unwrap().unwrap()];
     let body = Bytes::from(output.0.lock().unwrap()[0].to_vec());
     let cache = Arc::new(RTreePageCache::new(65536));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -575,7 +702,7 @@ async fn shared_cache_survives_reader_drop_and_obeys_byte_budget() {
             1024
         );
         assert!(cache.cached_page_bytes() <= 65536);
-        assert_eq!(reads.load(Ordering::Relaxed), 6); // header, root, four leaf pages
+        assert_eq!(reads.load(Ordering::Relaxed), 6); // footer, root, four leaf pages
     }
     let small_cache = Arc::new(RTreePageCache::new(100));
     let index = reader(&output, &files, 1024, small_cache.clone());
@@ -584,6 +711,52 @@ async fn shared_cache_survives_reader_drop_and_obeys_byte_budget() {
         .await
         .unwrap();
     assert_eq!(small_cache.cached_page_bytes(), 0); // oversized pages are never retained
+}
+
+#[tokio::test]
+async fn branch_pages_and_footer_survive_leaf_cache_pressure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let output = Output::default();
+    let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(4)).unwrap();
+    for id in 0..16 {
+        writer
+            .write(Some(&point(id as f64, 0.0)), id)
+            .await
+            .unwrap();
+    }
+    let file = writer.finish().await.unwrap().unwrap();
+    let cache = RTreeReadContext::from_options(&std::collections::HashMap::from([
+        ("rtree-index.cache-size".into(), "512 B".into()),
+        ("rtree-index.high-priority-pool-ratio".into(), "0.6".into()),
+    ]))
+    .unwrap()
+    .cache;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let source = RTreeFileSource {
+        meta: file,
+        reader: Arc::new(CountedRead {
+            bytes: output.0.lock().unwrap()[0].to_vec().into(),
+            reads: reads.clone(),
+        }),
+    };
+    let index = RTreeIndexReader::new(vec![source], 16, cache.clone(), 4096).unwrap();
+    assert_eq!(
+        index
+            .query(BoundingBox::new(0.0, 0.0, 15.0, 0.0).unwrap())
+            .await
+            .unwrap(),
+        (0..16).collect()
+    );
+    let before = reads.load(Ordering::Relaxed);
+    assert_eq!(
+        index
+            .query(BoundingBox::new(0.0, 0.0, 0.0, 0.0).unwrap())
+            .await
+            .unwrap(),
+        [0].into_iter().collect()
+    );
+    assert_eq!(reads.load(Ordering::Relaxed) - before, 1);
+    assert_eq!(cache.cached_page_bytes(), FOOTER_SIZE + 2 * page_bytes(4));
 }
 
 #[tokio::test]
@@ -598,10 +771,10 @@ async fn empty_null_lookup_and_nonintersecting_bounds_do_not_read() {
     let output = Output::default();
     let mut writer = RTreeIndexWriter::new(output, RTreeIndexOptions::default()).unwrap();
     writer.write(Some(&point(1.0, 1.0)), 0).await.unwrap();
-    let files = writer.finish().await.unwrap();
+    let file = writer.finish().await.unwrap().unwrap();
     let index = RTreeIndexReader::new(
         vec![RTreeFileSource {
-            meta: files[0].clone(),
+            meta: file,
             reader: Arc::new(NoRead),
         }],
         1,
@@ -640,7 +813,7 @@ async fn disjoint_reads_have_bounded_parallelism_and_release_on_failure() {
             let running = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             let _active = Active(self.active.clone());
             self.maximum.fetch_max(running, Ordering::SeqCst);
-            if range.start >= 80 && range.start < 80 + 1024 * 172 {
+            if range.start < 1024 * 172 {
                 let started = self.started.fetch_add(1, Ordering::SeqCst);
                 if started < 4 {
                     self.barrier.wait().await;
@@ -657,14 +830,7 @@ async fn disjoint_reads_have_bounded_parallelism_and_release_on_failure() {
     }
     for fail in [false, true] {
         let output = Output::default();
-        let mut writer = RTreeIndexWriter::new(
-            output.clone(),
-            RTreeIndexOptions {
-                page_size: 4,
-                partition_rows: 8192,
-            },
-        )
-        .unwrap();
+        let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(4)).unwrap();
         for y in 0..64_u64 {
             for x in 0..64_u64 {
                 writer
@@ -673,7 +839,7 @@ async fn disjoint_reads_have_bounded_parallelism_and_release_on_failure() {
                     .unwrap();
             }
         }
-        let files = writer.finish().await.unwrap();
+        let file = writer.finish().await.unwrap().unwrap();
         let input = Arc::new(ParallelRead {
             bytes: Bytes::from(output.0.lock().unwrap()[0].to_vec()),
             barrier: tokio::sync::Barrier::new(4),
@@ -684,7 +850,7 @@ async fn disjoint_reads_have_bounded_parallelism_and_release_on_failure() {
         });
         let index = RTreeIndexReader::new(
             vec![RTreeFileSource {
-                meta: files[0].clone(),
+                meta: file,
                 reader: input.clone(),
             }],
             4096,
@@ -723,18 +889,11 @@ async fn output_failure_prevents_unsafe_retry() {
             Err(std::io::Error::other("injected output failure"))
         }
     }
-    let mut writer = RTreeIndexWriter::new(
-        FailingOutput,
-        RTreeIndexOptions {
-            page_size: 2,
-            partition_rows: 1,
-        },
-    )
-    .unwrap();
+    let mut writer = RTreeIndexWriter::new(FailingOutput, options_with_page_size(2)).unwrap();
     assert!(writer.write(None, u64::MAX).await.is_err());
     writer.write(None, 0).await.unwrap();
     assert_eq!(
-        writer.write(None, 1).await.unwrap_err().to_string(),
+        writer.finish().await.unwrap_err().to_string(),
         "injected output failure"
     );
     assert!(writer.write(None, 1).await.is_err());
@@ -745,14 +904,7 @@ async fn output_failure_prevents_unsafe_retry() {
 async fn semantic_corruption_is_rejected_even_with_valid_checksums() {
     for kind in 0..4 {
         let output = Output::default();
-        let mut writer = RTreeIndexWriter::new(
-            output.clone(),
-            RTreeIndexOptions {
-                page_size: 2,
-                partition_rows: 10,
-            },
-        )
-        .unwrap();
+        let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(2)).unwrap();
         for row in 0..3 {
             writer
                 .write(Some(&point(row as f64, 0.0)), row)
@@ -760,11 +912,11 @@ async fn semantic_corruption_is_rejected_even_with_valid_checksums() {
                 .unwrap();
         }
         writer.write(None, 3).await.unwrap();
-        let files = writer.finish().await.unwrap();
+        let file = writer.finish().await.unwrap().unwrap();
         let mut body = output.0.lock().unwrap()[0].to_vec();
-        let page_size = super::format::page_bytes(2);
+        let page_size = page_bytes(2);
         if kind < 2 {
-            let root = &mut body[80 + 2 * page_size..80 + 3 * page_size];
+            let root = &mut body[2 * page_size..3 * page_size];
             if kind == 0 {
                 root[40..48].copy_from_slice(&2_u64.to_be_bytes());
             } else {
@@ -772,17 +924,20 @@ async fn semantic_corruption_is_rejected_even_with_valid_checksums() {
             }
             super::format::checksum(root);
         } else if kind == 2 {
-            let leaf = &mut body[80..80 + page_size];
+            let leaf = &mut body[..page_size];
             leaf[40..48].copy_from_slice(&100_u64.to_be_bytes());
             super::format::checksum(leaf);
         } else {
-            let rows = &mut body[80 + 3 * page_size + 12..];
-            rows[8..16].copy_from_slice(&0_u64.to_be_bytes());
-            super::format::checksum(rows);
+            let meta = Metadata::parse(&file, 4).unwrap();
+            let start = meta.rows_offset() as usize + meta.null_block_size;
+            let rows = &mut body[start..start + meta.non_null_block_size];
+            // Change the high 32 bits of the bitmap's only bucket to put its IDs out of range.
+            rows[8..12].copy_from_slice(&1_u32.to_le_bytes());
+            checksum(rows);
         }
         let index = RTreeIndexReader::new(
             vec![RTreeFileSource {
-                meta: files[0].clone(),
+                meta: file,
                 reader: Arc::new(BytesFileRead(Bytes::from(body))),
             }],
             4,
@@ -801,7 +956,7 @@ async fn semantic_corruption_is_rejected_even_with_valid_checksums() {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("Duplicate"));
+                .contains("Invalid R-tree row ID"));
         }
     }
 }
@@ -822,7 +977,7 @@ async fn bounded_file_queries_refill_merge_and_drain_after_error() {
     #[async_trait::async_trait]
     impl crate::io::FileRead for GatedFile {
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
-            if range.start == 0 {
+            if range.start == (self.bytes.len() - FOOTER_SIZE) as u64 {
                 self.opened.fetch_add(1, Ordering::SeqCst);
                 self.gate.acquire().await.unwrap().forget();
                 if self.corrupt {
@@ -834,22 +989,16 @@ async fn bounded_file_queries_refill_merge_and_drain_after_error() {
     }
 
     let output = Output::default();
-    let mut writer = RTreeIndexWriter::new(
-        output.clone(),
-        RTreeIndexOptions {
-            partition_rows: 2,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    for id in 0..8 {
-        let value = point(id as f64, 0.0);
+    let mut files = Vec::new();
+    for first in (0..8).step_by(2) {
+        let mut writer = RTreeIndexWriter::new(output.clone(), options_with_page_size(2)).unwrap();
+        writer.write(None, first).await.unwrap();
         writer
-            .write((id % 2 == 1).then_some(value.as_slice()), id)
+            .write(Some(&point((first + 1) as f64, 0.0)), first + 1)
             .await
             .unwrap();
+        files.push(writer.finish().await.unwrap().unwrap());
     }
-    let files = writer.finish().await.unwrap();
     let bounds = BoundingBox::new(0., 0., 5., 0.).unwrap();
     for (kind, corrupt) in [
         (None, false),
@@ -947,8 +1096,10 @@ async fn reject_impossible_row_domains_before_pruning() {
     writer.finish().await.unwrap();
     let mut bytes = output.0.lock().unwrap()[0].to_vec();
     assert!(open_fixture(bytes.clone(), 2, 9).is_ok());
-    bytes[36..44].copy_from_slice(&2u64.to_be_bytes());
-    super::format::checksum(&mut bytes[..80]);
+    let footer_start = bytes.len() - FOOTER_SIZE;
+    let footer = &mut bytes[footer_start..];
+    footer[52..60].copy_from_slice(&2u64.to_be_bytes());
+    checksum(footer);
     assert!(open_fixture(bytes, 2, 9).is_err());
 
     let output = Output::default();
@@ -956,7 +1107,9 @@ async fn reject_impossible_row_domains_before_pruning() {
     writer.write(None, 2).await.unwrap();
     writer.finish().await.unwrap();
     let mut bytes = output.0.lock().unwrap()[0].to_vec();
-    bytes[36..44].copy_from_slice(&3u64.to_be_bytes());
-    super::format::checksum(&mut bytes[..80]);
+    let footer_start = bytes.len() - FOOTER_SIZE;
+    let footer = &mut bytes[footer_start..];
+    footer[52..60].copy_from_slice(&3u64.to_be_bytes());
+    checksum(footer);
     assert!(open_fixture(bytes, 1, 9).is_err());
 }

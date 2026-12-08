@@ -1284,6 +1284,18 @@ impl<'a> CoreOptions<'a> {
         Ok(value)
     }
 
+    pub(crate) fn rtree_index_records_per_file(&self) -> crate::Result<i64> {
+        let option = "rtree-index.records-per-file";
+        match self.parse_i64_option(option)? {
+            Some(value) if value > 0 => Ok(value),
+            Some(value) => Err(crate::Error::DataInvalid {
+                message: format!("Option '{option}' must be greater than 0, got: {value}"),
+                source: None,
+            }),
+            None => self.sorted_index_records_per_range(),
+        }
+    }
+
     /// Write buffer budget, matching Java `CoreOptions.WRITE_BUFFER_SIZE`.
     /// Sorted global-index builds use it for retained serialized sort keys,
     /// excluding the active Arrow batch, writer buffers and disk-merge keys.

@@ -22,7 +22,7 @@ use super::{ShardWriteOptions, SortedGlobalIndexBuildBuilder};
 use crate::spec::{
     DataEvolutionIndexSourceMeta, DataField, GlobalIndexMeta, IndexFileMeta, ROW_ID_FIELD_NAME,
 };
-use crate::table::index_build::{scalar, IndexFileWriter};
+use crate::table::index_build::{rtree, scalar, IndexFileWriter};
 use crate::table::index_file_path::{new_global_index_file_name, IndexFileLocation};
 use crate::table::RowRange;
 use crate::Result;
@@ -56,16 +56,10 @@ impl SortedGlobalIndexBuildBuilder<'_> {
             ),
             index_meta: None,
         };
-        let options = match options {
-            ShardWriteOptions::RTree(options) => {
-                return crate::table::index_build::rtree::write_files(
-                    self.table, stream, range, meta, options,
-                )
-                .await
-            }
-            ShardWriteOptions::Scalar(options) => options,
+        let kind = match options {
+            ShardWriteOptions::RTree(_) => "rtree",
+            ShardWriteOptions::Scalar(options) => options.index_type(),
         };
-        let kind = options.index_type();
         IndexFileWriter::new(
             self.table,
             kind,
@@ -78,9 +72,16 @@ impl SortedGlobalIndexBuildBuilder<'_> {
         )
         .await?
         .write(self.table, |output| async move {
-            scalar::write_payload(stream, output, fields, range, options)
-                .await
-                .map(Some)
+            match options {
+                ShardWriteOptions::RTree(options) => {
+                    rtree::write_payload(stream, output, range, options).await
+                }
+                ShardWriteOptions::Scalar(options) => {
+                    scalar::write_payload(stream, output, fields, range, options)
+                        .await
+                        .map(Some)
+                }
+            }
         })
         .await
         .map(|file| vec![file.expect("a scalar shard contains source rows")])
