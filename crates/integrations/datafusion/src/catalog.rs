@@ -29,6 +29,7 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{expr_fn::cast, Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::physical_expr::expressions::{cast as physical_cast, Column as PhysicalColumn};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{Ident, ObjectName, Statement};
@@ -1386,9 +1387,13 @@ fn enforce_view_schema(plan: LogicalPlan, view: &View) -> DFResult<LogicalPlan> 
     if actual_fields.len() != declared_fields.len() {
         return Err(DataFusionError::External(Box::new(
             crate::ViewSchemaMismatch {
-                view_name: view.full_name().to_string(),
-                declared_fields: declared_fields.len(),
-                actual_fields: actual_fields.len(),
+                message: format!(
+                    "REST catalog view '{}' declares {} fields but its query returns {}",
+                    view.full_name(),
+                    declared_fields.len(),
+                    actual_fields.len()
+                ),
+                source: None,
             },
         )));
     }
@@ -1402,13 +1407,33 @@ fn enforce_view_schema(plan: LogicalPlan, view: &View) -> DFResult<LogicalPlan> 
                 Some(qualifier) => Column::new(Some(qualifier.clone()), actual.name()),
                 None => Column::new_unqualified(actual.name()),
             };
-            let target =
+            let target = Arc::new(
                 paimon::arrow::paimon_type_to_arrow_field(declared.name(), declared.data_type())
-                    .map_err(to_datafusion_error)?;
+                    .map_err(to_datafusion_error)?,
+            );
+            if actual.data_type() != target.data_type() {
+                physical_cast(
+                    Arc::new(PhysicalColumn::new(actual.name(), index)),
+                    plan.schema().as_arrow(),
+                    target.data_type().clone(),
+                )
+                .map_err(|source| {
+                    DataFusionError::External(Box::new(crate::ViewSchemaMismatch {
+                        message: format!(
+                            "REST catalog view '{}' declares column '{}' as {} but its query returns {}",
+                            view.full_name(),
+                            declared.name(),
+                            target.data_type(),
+                            actual.data_type()
+                        ),
+                        source: Some(source),
+                    }))
+                })?;
+            }
             let expr = if target.extension_type_name().is_some() {
                 Expr::Cast(datafusion::logical_expr::Cast::new_from_field(
                     Box::new(Expr::Column(column)),
-                    Arc::new(target),
+                    target,
                 ))
             } else {
                 cast(Expr::Column(column), target.data_type().clone())

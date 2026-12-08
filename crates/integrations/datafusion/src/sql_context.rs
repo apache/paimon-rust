@@ -7817,6 +7817,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "arity_mismatch",
+            "SELECT 1 AS answer, 2 AS extra",
+        );
+        add_bigint_view(
+            &catalog,
+            "default",
+            "type_mismatch",
+            "SELECT make_array(1, 2) AS answer",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        for (name, message) in [
+            (
+                "arity_mismatch",
+                "declares 1 fields but its query returns 2",
+            ),
+            (
+                "type_mismatch",
+                "declares column 'answer' as Int64 but its query returns List",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!("SELECT * FROM paimon.default.{name}"))
+                .await
+                .expect_err("stored view should fail during planning");
+            assert!(
+                matches!(&error, DataFusionError::External(source) if source.is::<crate::ViewSchemaMismatch>()),
+                "{error}"
+            );
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn persistent_rest_catalog_view_rejects_duplicate_column_names() {
         let catalog = Arc::new(MockCatalog::new());
         let ctx = make_sql_context(catalog).await;

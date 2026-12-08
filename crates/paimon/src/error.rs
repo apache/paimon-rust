@@ -209,7 +209,18 @@ impl From<opendal::Error> for Error {
     }
 }
 
+#[derive(Debug, Snafu)]
+#[snafu(display("No snapshot matches the time-travel selector"))]
+struct SnapshotSelectionNotFound;
+
 impl Error {
+    pub(crate) fn snapshot_selection_not_found(message: String) -> Self {
+        Self::DataInvalid {
+            message,
+            source: Some(Box::new(SnapshotSelectionNotFound)),
+        }
+    }
+
     /// Machine-readable category for failures a query client can diagnose.
     pub fn diagnostic_code(&self) -> Option<&'static str> {
         let mut error: &(dyn std::error::Error + 'static) = self;
@@ -228,6 +239,9 @@ impl Error {
                     }
                     _ => {}
                 }
+            }
+            if error.is::<SnapshotSelectionNotFound>() {
+                return Some("PAIMON_SNAPSHOT_NOT_FOUND");
             }
             if let Some(storage_error) = error.downcast_ref::<opendal::Error>() {
                 match storage_error.kind() {

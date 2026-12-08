@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::common::error::GenericError;
 use std::fmt;
+
+use datafusion::common::error::GenericError;
+use datafusion::error::DataFusionError;
 
 /// The registered schema of a persistent view differs from its query output.
 #[derive(Debug)]
 pub struct ViewSchemaMismatch {
-    pub(crate) view_name: String,
-    pub(crate) declared_fields: usize,
-    pub(crate) actual_fields: usize,
+    pub(crate) message: String,
+    pub(crate) source: Option<DataFusionError>,
 }
 
 impl ViewSchemaMismatch {
@@ -33,15 +34,15 @@ impl ViewSchemaMismatch {
 
 impl fmt::Display for ViewSchemaMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "REST catalog view '{}' declares {} fields but its query returns {}",
-            self.view_name, self.declared_fields, self.actual_fields
-        )
+        f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for ViewSchemaMismatch {}
+impl std::error::Error for ViewSchemaMismatch {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|source| source as _)
+    }
+}
 
 /// Converts a Paimon error into a DataFusion error.
 pub fn to_datafusion_error(error: paimon::Error) -> datafusion::error::DataFusionError {
