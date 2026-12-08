@@ -19,6 +19,7 @@ use std::fmt;
 
 use datafusion::common::error::GenericError;
 use datafusion::error::DataFusionError;
+use paimon::catalog::Identifier;
 
 /// The registered schema of a persistent view differs from its query output.
 #[derive(Debug)]
@@ -51,5 +52,21 @@ pub fn to_datafusion_error(error: paimon::Error) -> datafusion::error::DataFusio
             datafusion::error::DataFusionError::ResourcesExhausted(message)
         }
         other => datafusion::error::DataFusionError::External(GenericError::from(other)),
+    }
+}
+
+pub(crate) fn to_datafusion_table_error(
+    error: paimon::Error,
+    identifier: &Identifier,
+) -> DataFusionError {
+    let missing_snapshot = error.diagnostic_code() == Some("PAIMON_SNAPSHOT_NOT_FOUND");
+    let error = to_datafusion_error(error);
+    if missing_snapshot {
+        error.context(format!(
+            "Resolving time travel for {}",
+            identifier.full_name()
+        ))
+    } else {
+        error
     }
 }

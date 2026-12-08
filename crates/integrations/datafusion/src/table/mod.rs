@@ -41,7 +41,7 @@ use paimon::table::Table;
 use crate::physical_plan::PaimonDataSink;
 use crate::BlobReaderRegistry;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 #[cfg(test)]
 use crate::filter_pushdown::build_pushed_predicate;
 use crate::filter_pushdown::{analyze_filters, classify_filter_pushdown};
@@ -555,18 +555,9 @@ impl TableProvider for PaimonTableProvider {
         // Tokio runtime. `scan.plan()` can reach OpenDAL/Tokio filesystem calls while
         // reading Paimon metadata, so we must provide a runtime here instead of
         // assuming the caller already entered one.
-        let plan = await_with_runtime(scan.plan()).await.map_err(|error| {
-            let missing_snapshot = error.diagnostic_code() == Some("PAIMON_SNAPSHOT_NOT_FOUND");
-            let error = to_datafusion_error(error);
-            if missing_snapshot {
-                error.context(format!(
-                    "Resolving time travel for {}",
-                    self.table.identifier().full_name()
-                ))
-            } else {
-                error
-            }
-        })?;
+        let plan = await_with_runtime(scan.plan())
+            .await
+            .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
         let target = state.config_options().execution.target_partitions;
         let filter_exact = !filter_analysis.requires_residual

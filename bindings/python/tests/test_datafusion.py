@@ -101,6 +101,28 @@ def test_missing_sql_snapshot_has_diagnostic(golden_warehouse, selector, message
     assert "default.simple_log_table" in str(failure.value)
 
 
+@pytest.mark.parametrize(
+    ("projection", "suffix"),
+    [
+        ("COUNT(*)", ""),
+        ("*", "$partitions"),
+        ("*", "$files"),
+        ("*", "$audit_log"),
+    ],
+)
+def test_missing_snapshot_in_other_sql_scans_has_diagnostic(tmp_path, projection, suffix):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.events (id INT, dt STRING) PARTITIONED BY (dt)")
+    ctx.sql("INSERT INTO paimon.default.events VALUES (1, '2026-01-01')")
+
+    with pytest.raises(ValueError, match="Snapshot 9999 does not exist") as failure:
+        ctx.sql(f"SELECT {projection} FROM paimon.default.events{suffix} VERSION AS OF 9999")
+
+    assert failure.value.paimon_error_code == "PAIMON_SNAPSHOT_NOT_FOUND"
+    assert "default.events" in str(failure.value)
+
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 BLOB_DESCRIPTOR_MAGIC = 0x424C4F4244455343
 

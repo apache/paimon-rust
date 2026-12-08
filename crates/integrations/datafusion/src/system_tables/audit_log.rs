@@ -29,7 +29,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::DataField;
 use paimon::table::{AuditLogTable as PaimonAuditLogTable, Table};
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::{analyze_filters, classify_filter_pushdown};
 use crate::physical_plan::PaimonAuditLogScan;
 use crate::runtime::await_with_runtime;
@@ -98,7 +98,7 @@ impl TableProvider for AuditLogTable {
         let scan = read_builder.new_audit_scan();
         let plan = await_with_runtime(scan.plan())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
         let scan = PaimonScanBuilder {
             table: &self.table,

@@ -50,7 +50,7 @@ use paimon::spec::{
 };
 use paimon::table::{GlobalIndexResult, HybridSearchRanker, HybridSearchRoute, Table};
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::physical_plan::{SearchScoreExec, SearchScoreOutputColumn};
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{
@@ -226,7 +226,10 @@ impl TableProvider for HybridSearchTableProvider {
                 .with_limit(self.limit)
                 .with_ranker(&self.ranker)
                 .map_err(to_datafusion_error)?;
-            builder.execute().await.map_err(to_datafusion_error)
+            builder
+                .execute()
+                .await
+                .map_err(|error| to_datafusion_table_error(error, table.identifier()))
         })
         .await?;
 
