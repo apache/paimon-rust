@@ -304,6 +304,18 @@ impl TableSchema {
                 None => extra.remove(key),
             };
         }
+        // The sparse engine changes the physical KV value schema.
+        if matches!(
+            self.core_options().table_type(),
+            Ok(TableType::Table | TableType::MaterializedTable)
+        ) && (is_sparse_update_option(self.options.get(MERGE_ENGINE_OPTION))
+            || is_sparse_update_option(extra.get(MERGE_ENGINE_OPTION)))
+        {
+            match self.options.get(MERGE_ENGINE_OPTION) {
+                Some(stored) => extra.insert(MERGE_ENGINE_OPTION.into(), stored.clone()),
+                None => extra.remove(MERGE_ENGINE_OPTION),
+            };
+        }
     }
 
     /// Create a copy of this schema with the options replaced entirely,
@@ -804,6 +816,16 @@ impl TableSchema {
         // Older tables may have an unsupported spelling. Keep unrelated ALTERs possible.
         if new_schema.options.get(MERGE_ENGINE_OPTION) != self.options.get(MERGE_ENGINE_OPTION) {
             Schema::validate_merge_engine(&new_schema.options)?;
+            if matches!(
+                self.core_options().table_type(),
+                Ok(TableType::Table | TableType::MaterializedTable)
+            ) && is_sparse_update_option(new_schema.options.get(MERGE_ENGINE_OPTION))
+                != is_sparse_update_option(self.options.get(MERGE_ENGINE_OPTION))
+            {
+                return Err(crate::Error::Unsupported {
+                    message: "Cannot change merge-engine to or from sparse-update".into(),
+                });
+            }
         }
         Schema::validate_final_schema(
             &new_schema.fields,
@@ -1296,6 +1318,10 @@ pub const VALUE_KIND_FIELD_NAME: &str = "_VALUE_KIND";
 /// Must match Java Paimon's `SpecialFields.VALUE_KIND` (Integer.MAX_VALUE - 2).
 pub const VALUE_KIND_FIELD_ID: i32 = i32::MAX - 2;
 
+/// Hidden value column used by Java's SparseUpdateMergeFunction.
+pub(crate) const SPARSE_UPDATE_FIELD_NAME: &str = "_SPARSE_UPDATE";
+pub(crate) const SPARSE_UPDATE_FIELD_ID: i32 = i32::MAX - 6;
+
 pub const ROW_KIND_FIELD_NAME: &str = "rowkind";
 
 /// A row's global id. Nullable: a data file lacking `first_row_id` yields nulls.
@@ -1437,6 +1463,10 @@ pub const PRIMARY_KEY_OPTION: &str = "primary-key";
 pub const PARTITION_OPTION: &str = "partition";
 const MERGE_ENGINE_OPTION: &str = "merge-engine";
 
+fn is_sparse_update_option(value: Option<&String>) -> bool {
+    value.is_some_and(|value| value.eq_ignore_ascii_case("sparse-update"))
+}
+
 /// Schema of a table (logical DDL schema).
 ///
 /// Corresponds to [org.apache.paimon.schema.Schema](https://github.com/apache/paimon/blob/release-1.3/paimon-api/src/main/java/org/apache/paimon/schema/Schema.java).
@@ -1497,7 +1527,7 @@ impl Schema {
         options: &HashMap<String, String>,
     ) -> crate::Result<()> {
         // Create and alter share this, so an unparsable type never lands.
-        CoreOptions::new(options).table_type()?;
+        let table_type = CoreOptions::new(options).table_type()?;
         if primary_keys.is_empty() && CoreOptions::new(options).primary_key_nullable() {
             return Err(crate::Error::ConfigInvalid {
                 message: format!(
@@ -1531,6 +1561,19 @@ impl Schema {
         let core_options = CoreOptions::new(options);
         if !core_options.is_format_table() {
             core_options.target_file_row_num()?;
+        }
+        if matches!(table_type, TableType::Table | TableType::MaterializedTable)
+            && is_sparse_update_option(options.get(MERGE_ENGINE_OPTION))
+            && (primary_keys.is_empty()
+                || fields
+                    .iter()
+                    .any(|field| field.name() == SPARSE_UPDATE_FIELD_NAME))
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "merge-engine=sparse-update requires primary keys and reserves the {SPARSE_UPDATE_FIELD_NAME} column"
+                ),
+            });
         }
         if !core_options.data_evolution_enabled()
             && (!primary_keys.is_empty()

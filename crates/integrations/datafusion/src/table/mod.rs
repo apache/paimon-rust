@@ -222,6 +222,11 @@ impl PaimonTableProvider {
 pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
     let identifier = table.identifier();
     let schema = table.schema();
+    let sparse_update = !schema.primary_keys().is_empty()
+        && schema
+            .core_options()
+            .merge_engine()
+            .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
     let mut ddl = String::new();
     let _ = write!(
         ddl,
@@ -247,6 +252,13 @@ pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
             let _ = write!(ddl, "{} {}", quote_identifier(field.name()), ty);
         } else {
             let _ = write!(ddl, "{} {} NOT NULL", quote_identifier(field.name()), ty);
+        }
+        if let Some(default) = field.default_value().filter(|_| sparse_update) {
+            let default = default
+                .strip_prefix('\'')
+                .and_then(|text| text.strip_suffix('\''))
+                .unwrap_or(default);
+            let _ = write!(ddl, " DEFAULT {}", quote_string_literal(default));
         }
     }
 
@@ -588,7 +600,19 @@ impl TableProvider for PaimonTableProvider {
                 )));
             }
         };
-        let sink = PaimonDataSink::new(self.table.clone(), self.schema.clone(), overwrite);
+        let sparse_update = !self.table.schema().primary_keys().is_empty()
+            && self
+                .table
+                .schema()
+                .core_options()
+                .merge_engine()
+                .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
+        let write_schema = if sparse_update {
+            input.schema()
+        } else {
+            self.schema.clone()
+        };
+        let sink = PaimonDataSink::new(self.table.clone(), write_schema, overwrite);
         Ok(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))
     }
 

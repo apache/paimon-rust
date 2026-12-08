@@ -24,7 +24,7 @@ use arrow_array::{cast::AsArray, Array, ArrayRef, Int8Array, MapArray, RecordBat
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 
-use crate::spec::{DataField, MergeEngine, RowKind, VALUE_KIND_FIELD_NAME};
+use crate::spec::{DataField, MergeEngine, RowKind, SPARSE_UPDATE_FIELD_ID, VALUE_KIND_FIELD_NAME};
 use crate::table::kv_file_reader::KeyValueReadConfig;
 use crate::table::sort_merge::{lookup_rows, BufferedBatch, MergeFunction, MergeResult, MergeRow};
 use crate::{Error, Result};
@@ -69,9 +69,10 @@ pub(in crate::table::compact) fn validate_options(options: &HashMap<String, Stri
     ChangelogOptions::parse(options).map(|_| ())
 }
 
-struct LookupChangelogMergeFunction {
+struct ChangelogMergeFunction {
     inner: Box<dyn MergeFunction>,
     first_row: bool,
+    full_compaction_level: Option<i32>,
     options: ChangelogOptions,
     value_columns: Vec<usize>,
 }
@@ -80,19 +81,22 @@ pub(super) fn new_merge_function(
     config: &KeyValueReadConfig,
     fields: &[DataField],
     output_level: i32,
+    full_compaction: bool,
 ) -> Result<Box<dyn MergeFunction>> {
     let options = ChangelogOptions::parse(&config.table_options)?;
-    Ok(Box::new(LookupChangelogMergeFunction {
+    Ok(Box::new(ChangelogMergeFunction {
         inner: super::new_merge_function(config, fields, output_level)?,
         first_row: config.merge_engine == MergeEngine::FirstRow,
+        full_compaction_level: full_compaction.then_some(output_level),
         value_columns: fields
             .iter()
             .enumerate()
             .filter(|(_, field)| {
-                config
-                    .table_fields
-                    .iter()
-                    .any(|value| value.id() == field.id())
+                (field.id() == SPARSE_UPDATE_FIELD_ID
+                    || config
+                        .table_fields
+                        .iter()
+                        .any(|value| value.id() == field.id()))
                     && !options.ignored_fields.contains(field.name())
             })
             .map(|(index, _)| index)
@@ -281,7 +285,7 @@ fn map_entries_equal(left: &arrow_array::StructArray, right: &arrow_array::Struc
     true
 }
 
-impl MergeFunction for LookupChangelogMergeFunction {
+impl MergeFunction for ChangelogMergeFunction {
     fn merge(
         &self,
         rows: &[MergeRow],
@@ -300,16 +304,39 @@ impl MergeFunction for LookupChangelogMergeFunction {
         columns: &[usize],
         schema: &SchemaRef,
     ) -> Result<(MergeResult, Option<RecordBatch>)> {
-        let (base, has_l0, selected) = lookup_rows(rows, batches)?;
+        let selected;
+        let (base, changed, merge_rows) = if let Some(top_level) = self.full_compaction_level {
+            let mut base = None;
+            let mut changed = false;
+            for row in rows {
+                if row.level(batches)? == top_level {
+                    if base.replace(row.clone()).is_some() {
+                        return Err(invalid(
+                            "Full compaction found multiple top-level rows for one key",
+                        ));
+                    }
+                } else {
+                    changed = true;
+                }
+            }
+            (base, changed, rows)
+        } else {
+            let (base, has_l0, lookup_selected) = lookup_rows(rows, batches)?;
+            selected = lookup_selected;
+            (
+                base,
+                has_l0,
+                if self.first_row {
+                    rows
+                } else {
+                    selected.as_slice()
+                },
+            )
+        };
         // Java deliberately excludes first-row from LookupMergeFunction: an
         // older, higher-level row can still be the first accepted record.
-        let result = self.inner.merge(
-            if self.first_row { rows } else { &selected },
-            batches,
-            columns,
-            schema,
-        )?;
-        if !has_l0 {
+        let result = self.inner.merge(merge_rows, batches, columns, schema)?;
+        if !changed {
             return Ok((result, None));
         }
         if self.first_row {

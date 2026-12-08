@@ -429,10 +429,14 @@ If a declaration is removed to change a scalar column's type, retained files wit
 different source types use the normal read path until rewritten. Maintenance and
 reads share this codec check, including when a type is changed back later.
 
-The same API compacts primary-key tables with `deduplicate`,
-`first-row`, `partial-update` or `aggregation` merge engines. Changelog producers
+The same API compacts primary-key tables with `deduplicate`, `first-row`,
+`partial-update`, `sparse-update` or `aggregation` merge engines. Changelog producers
 `none`, `input` and `lookup` are supported; `first-row` supports `none` or `lookup`.
-For `deduplicate` with `none`, `input` or `lookup`, and non-DV `first-row` with
+Sparse update also supports `full-compaction`. A full compaction keeps per-column
+sequences and emits changes when it rewrites the bucket at the configured top
+level. Deletion-vector compaction supports both `deduplicate` and `sparse-update`.
+
+For `deduplicate` and `sparse-update` with `none`, `input` or `lookup`, and non-DV `first-row` with
 `none` or `lookup`, the planner chooses incremental sorted runs using Java's
 universal-compaction size and count policy. Each L0 file is a
 run; all files at one positive level form a single run. Normal size and run-count
@@ -863,8 +867,9 @@ supporting managed BLOBs does not force compaction after every write.
 
 ## Current scope
 
-The `full-compaction` changelog producer is unsupported. Primary-key deletion-vector
-compaction supports `deduplicate` with `none`, `input` or `lookup`.
+The `full-compaction` changelog producer is supported for `sparse-update`.
+Primary-key deletion-vector compaction supports `deduplicate` and `sparse-update`
+with `none`, `input` or `lookup`.
 Outside Data Evolution mode, row tracking, append-table dedicated BLOB storage,
 and dedicated vector storage are unsupported. Primary-key managed BLOB storage
 is supported as described above; tables containing only inline BLOB descriptors

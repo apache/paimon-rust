@@ -62,14 +62,16 @@ use datafusion::catalog::{
     MemorySchemaProvider, SchemaProvider,
 };
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{plan_datafusion_err, DFSchema, ScalarValue, TableReference};
-use datafusion::datasource::{empty::EmptyTable, MemTable, TableProvider};
+use datafusion::common::{plan_datafusion_err, Column, DFSchema, ScalarValue, TableReference};
+use datafusion::datasource::{empty::EmptyTable, source_as_provider, MemTable, TableProvider};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionState;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{ColumnarValue, Expr as LogicalExpr, LogicalPlan, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Volatility,
+};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::parser::Statement as DataFusionStatement;
 use datafusion::sql::planner::{object_name_to_table_reference, IdentNormalizer};
@@ -78,11 +80,12 @@ use datafusion::sql::sqlparser::ast::{
     ColumnOption, CommentDef, CommentObject, CreateFunction, CreateFunctionBody, CreateTable,
     CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
     Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
-    Merge, ObjectName, ObjectType, Query, RenameTableNameKind, Reset, ResetStatement, SelectItem,
-    Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor, TableObject, Truncate,
-    Update, Use, Value as SqlValue, Visit, Visitor, WildcardAdditionalOptions,
+    Merge, ObjectName, ObjectNamePart, ObjectType, Query, RenameTableNameKind, Reset,
+    ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor,
+    TableObject, Truncate, Update, Use, Value as SqlValue, Visit, Visitor,
+    WildcardAdditionalOptions,
 };
-use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::dialect::{GenericDialect, HiveDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
@@ -93,8 +96,8 @@ use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
     CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
     DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType, MapType as PaimonMapType,
-    RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType, TinyIntType,
-    VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
+    MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
+    TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
 };
 
 use crate::catalog::{PaimonCatalogProvider, PaimonSchemaProvider};
@@ -507,7 +510,7 @@ impl SQLContext {
         };
         if contains_time_travel_keyword(&rewritten_sql) {
             // Time-travel queries are not DDL; skip our own parsing and handle directly.
-            return self.handle_time_travel_query(&rewritten_sql, options).await;
+            return Box::pin(self.handle_time_travel_query(&rewritten_sql, options)).await;
         }
         if let Some(show_partitions) =
             crate::format_partition_ddl::parse_show_partitions(&rewritten_sql)?
@@ -715,8 +718,23 @@ impl SQLContext {
                 if insert.overwrite
                     && insert.partitioned.as_ref().is_some_and(|p| !p.is_empty()) =>
             {
-                self.handle_insert_overwrite_partition(insert, enable_ident_normalization, options)
-                    .await
+                Box::pin(self.handle_insert_overwrite_partition(
+                    insert,
+                    enable_ident_normalization,
+                    options,
+                ))
+                .await
+            }
+            statement @ (Statement::Insert(_) | Statement::Prepare { .. })
+                if statement_insert(statement).is_some_and(sparse_insert_needs_planning) =>
+            {
+                Box::pin(self.insert_with_columns(
+                    sql,
+                    statement,
+                    enable_ident_normalization,
+                    options,
+                ))
+                .await
             }
             Statement::Set(Set::SingleAssignment {
                 variable, values, ..
@@ -974,6 +992,15 @@ impl SQLContext {
                 )
                 .await?;
                 let sql = expanded.to_string();
+                if statement_insert(&expanded).is_some_and(sparse_insert_needs_planning) {
+                    return Box::pin(self.insert_with_columns(
+                        &sql,
+                        &expanded,
+                        enable_ident_normalization,
+                        options,
+                    ))
+                    .await;
+                }
                 if let Statement::Query(query) = &expanded {
                     if let Some(plan) =
                         Box::pin(plan_single_table_wildcard(&self.ctx, query, &sql)).await?
@@ -986,6 +1013,58 @@ impl SQLContext {
             }
             _ => crate::read_files::sql(&self.ctx, sql, options).await,
         }
+    }
+
+    async fn insert_with_columns(
+        &self,
+        sql: &str,
+        statement: &Statement,
+        enable_ident_normalization: bool,
+        options: SQLOptions,
+    ) -> DFResult<DataFrame> {
+        let insert = statement_insert(statement).expect("caller resolved an INSERT statement");
+        let rewrite = insert.partitioned.is_some() || insert_has_default(insert);
+        let mut rewritten = None;
+        if rewrite {
+            let mut sparse = false;
+            if let TableObject::TableName(name) = &insert.table {
+                let name =
+                    object_name_to_table_reference(name.clone(), enable_ident_normalization)?;
+                let provider = self.ctx.table_provider(name).await?;
+                if let Some(provider) = provider.downcast_ref::<PaimonTableProvider>() {
+                    let schema = provider.table().schema();
+                    sparse = is_sparse_insert_table(schema);
+                    if sparse {
+                        rewritten = Some(rewrite_sparse_insert(
+                            insert,
+                            schema,
+                            enable_ident_normalization,
+                            &self.ctx.state(),
+                        )?);
+                    }
+                }
+            }
+            if !sparse {
+                return crate::read_files::sql(&self.ctx, sql, options).await;
+            }
+        }
+        let columns = &rewritten.as_ref().unwrap_or(insert).columns;
+        let rewritten_sql = rewritten.as_ref().map(|insert| {
+            let mut statement = statement.clone();
+            match &mut statement {
+                Statement::Insert(target) => *target = insert.clone(),
+                Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+                    **statement = Statement::Insert(insert.clone());
+                }
+                _ => unreachable!("caller resolved an INSERT statement"),
+            }
+            statement.to_string()
+        });
+        let sql = rewritten_sql.as_deref().unwrap_or(sql);
+        crate::read_files::sql_with_plan(&self.ctx, sql, options, |plan| {
+            project_sparse_insert(plan, columns, enable_ident_normalization)
+        })
+        .await
     }
 
     /// Rewrite time-travel references to temporary snapshot providers.
@@ -1068,6 +1147,27 @@ impl SQLContext {
             .catalog
             .default_schema
             .clone();
+        if let Ok((mut statements, _)) = parse_sql_statements(&rewritten_sql) {
+            if statements.len() == 1
+                && statement_insert(&statements[0]).is_some_and(sparse_insert_needs_planning)
+            {
+                let statement = crate::sql_function::expand_statement(
+                    &self.ctx.state(),
+                    statements.remove(0),
+                    &self.catalogs,
+                    &current_catalog,
+                    &current_database,
+                )
+                .await?;
+                return Box::pin(self.insert_with_columns(
+                    &statement.to_string(),
+                    &statement,
+                    self.ctx.enable_ident_normalization(),
+                    sql_options,
+                ))
+                .await;
+            }
+        }
         let expanded = crate::sql_function::expand_sql(
             &self.ctx.state(),
             &rewritten_sql,
@@ -1289,7 +1389,15 @@ impl SQLContext {
         {
             builder = builder.comment(Some(comment.clone()));
         }
-        let table_options = extract_options(&ct.table_options)?;
+        let table_options: HashMap<_, _> =
+            extract_options(&ct.table_options)?.into_iter().collect();
+        let core_options = CoreOptions::new(&table_options);
+        let sparse = matches!(
+            core_options.table_type(),
+            Ok(TableType::Table | TableType::MaterializedTable)
+        ) && core_options
+            .merge_engine()
+            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate);
         let column_names: Vec<String> = ct
             .columns
             .iter()
@@ -1300,7 +1408,16 @@ impl SQLContext {
         for (col, column_name) in ct.columns.iter().zip(&column_names) {
             let paimon_type = column_def_to_paimon_type(col)?;
             let comment = column_def_comment(col);
-            builder = builder.column_with_description(column_name.clone(), paimon_type, comment);
+            let default = if sparse {
+                sparse_column_default(col)?
+            } else {
+                None
+            };
+            builder = builder.field(
+                PaimonDataField::new(0, column_name.clone(), paimon_type)
+                    .with_description(comment)
+                    .with_default_value(default),
+            );
         }
 
         builder = builder.primary_key(extract_primary_keys(ct, enable_ident_normalization)?);
@@ -3540,8 +3657,31 @@ fn parse_sql_statements(sql: &str) -> DFResult<(Vec<Statement>, bool)> {
             .map(|(_, token)| token)
             .collect();
     }
-    let (mut statements, vector_changed) = crate::vector_type::parse_statements(tokens)
-        .map_err(|error| DataFusionError::Plan(format!("SQL parse error: {error}")))?;
+    let (mut statements, vector_changed) = match crate::vector_type::parse_statements(tokens) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // Hive accepts target columns after PARTITION. Keep the generic
+            // tokens for quoted names, generated names and SQL parameters.
+            let fallback = Tokenizer::new(&dialect, sql)
+                .tokenize_with_location()
+                .ok()
+                .and_then(|tokens| {
+                    Parser::new(&HiveDialect {})
+                        .with_tokens_with_locations(tokens)
+                        .parse_statements()
+                        .ok()
+                });
+            match fallback {
+                Some(statements)
+                    if matches!(&statements[..], [statement] if
+                    statement_insert(statement).is_some_and(|insert| insert.partitioned.is_some())) =>
+                {
+                    (statements, true)
+                }
+                _ => return Err(DataFusionError::Plan(format!("SQL parse error: {error}"))),
+            }
+        }
+    };
     crate::geospatial::quote_cast_types(&mut statements);
     if create_function_if_not_exists {
         let Some(Statement::CreateFunction(create_function)) = statements.first_mut() else {
@@ -4031,6 +4171,246 @@ fn column_def_comment(col: &ColumnDef) -> Option<String> {
         ColumnOption::Comment(comment) => Some(comment.clone()),
         _ => None,
     })
+}
+
+fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
+    let Some(default) = column.options.iter().find_map(|opt| match &opt.option {
+        ColumnOption::Default(expr) => Some(expr),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    match default {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::Null => Ok(None),
+            SqlValue::SingleQuotedString(text) => Ok(Some(format!("'{text}'"))),
+            SqlValue::Number(..) | SqlValue::Boolean(_) => Ok(Some(default.to_string())),
+            _ => Err(plan_datafusion_err!(
+                "Unsupported default for column '{}': {default}",
+                column.name
+            )),
+        },
+        SqlExpr::TypedString(value) => Ok(Some(value.value.to_string())),
+        SqlExpr::UnaryOp { expr, .. } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
+            Ok(Some(default.to_string()))
+        }
+        _ => Err(plan_datafusion_err!(
+            "Expected a literal default for column '{}': {default}",
+            column.name
+        )),
+    }
+}
+
+fn is_insert_default(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Identifier(ident) if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
+}
+
+fn insert_has_default(insert: &Insert) -> bool {
+    matches!(insert.source.as_deref().map(|query| query.body.as_ref()),
+        Some(SetExpr::Values(values)) if values.rows.iter().any(|row| row.content.iter().any(is_insert_default))
+    )
+}
+
+fn sparse_insert_needs_planning(insert: &Insert) -> bool {
+    if insert.overwrite && insert.partitioned.is_some() {
+        // The dedicated partition-overwrite handler supplies the partition
+        // scope to commit, including when the source produces no rows.
+        return false;
+    }
+    !insert.columns.is_empty() || insert.partitioned.is_some() || insert_has_default(insert)
+}
+
+fn statement_insert(statement: &Statement) -> Option<&Insert> {
+    let inner = match statement {
+        Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+            statement.as_ref()
+        }
+        statement => statement,
+    };
+    match inner {
+        Statement::Insert(insert) => Some(insert),
+        _ => None,
+    }
+}
+
+fn is_sparse_insert_table(schema: &paimon::spec::TableSchema) -> bool {
+    !schema.primary_keys().is_empty()
+        && schema
+            .core_options()
+            .merge_engine()
+            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate)
+}
+
+fn project_sparse_insert(
+    plan: &mut LogicalPlan,
+    columns: &[ObjectName],
+    normalize: bool,
+) -> DFResult<()> {
+    use datafusion::logical_expr::Statement as LogicalStatement;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let dml = match plan {
+        LogicalPlan::Dml(dml) => dml,
+        LogicalPlan::Analyze(analyze) => {
+            return project_sparse_insert(Arc::make_mut(&mut analyze.input), columns, normalize)
+        }
+        LogicalPlan::Explain(explain) => {
+            return project_sparse_insert(Arc::make_mut(&mut explain.plan), columns, normalize)
+        }
+        LogicalPlan::Statement(LogicalStatement::Prepare(prepare)) => {
+            return project_sparse_insert(Arc::make_mut(&mut prepare.input), columns, normalize);
+        }
+        _ => return Ok(()),
+    };
+    if !source_as_provider(&dml.target)
+        .ok()
+        .is_some_and(|provider| {
+            provider
+                .downcast_ref::<PaimonTableProvider>()
+                .is_some_and(|provider| is_sparse_insert_table(provider.table().schema()))
+        })
+    {
+        return Ok(());
+    }
+    // DataFusion's INSERT planner resolves and casts each supplied expression.
+    // Remove its default/NULL projections for omitted fields before the sink
+    // validates and expands the sparse write.
+    let columns = columns
+        .iter()
+        .map(|name| {
+            object_name_to_single_identifier(name, normalize)
+                .map(|name| LogicalExpr::Column(Column::from_name(name)))
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    dml.input = Arc::new(
+        LogicalPlanBuilder::from(Arc::clone(&dml.input))
+            .project(columns)?
+            .build()?,
+    );
+    Ok(())
+}
+
+fn rewrite_sparse_insert(
+    insert: &Insert,
+    schema: &paimon::spec::TableSchema,
+    normalize: bool,
+    state: &SessionState,
+) -> DFResult<Insert> {
+    let mut insert = insert.clone();
+    let partitioned = insert.partitioned.take().unwrap_or_default();
+    let partitions = parse_static_partitions(
+        &partitioned,
+        &schema.partition_fields(),
+        schema.fields(),
+        normalize,
+        state,
+    )?;
+    let supplied = if !insert.columns.is_empty() {
+        insert
+            .columns
+            .iter()
+            .map(|name| object_name_to_single_identifier(name, normalize))
+            .collect::<DFResult<Vec<_>>>()?
+    } else if !insert.after_columns.is_empty() {
+        insert
+            .after_columns
+            .iter()
+            .map(|name| normalize_schema_identifier(name, normalize))
+            .collect()
+    } else {
+        schema
+            .fields()
+            .iter()
+            .filter(|field| !partitions.contains_key(field.name()))
+            .map(|field| field.name().to_string())
+            .collect()
+    };
+    let source = insert
+        .source
+        .as_mut()
+        .ok_or_else(|| plan_datafusion_err!("INSERT requires a source query"))?;
+    if let SetExpr::Values(values) = source.body.as_mut() {
+        let mut defaults = HashMap::new();
+        for row in &mut values.rows {
+            for (index, expr) in row.content.iter_mut().enumerate() {
+                if !is_insert_default(expr) {
+                    continue;
+                }
+                let name = supplied
+                    .get(index)
+                    .ok_or_else(|| plan_datafusion_err!("DEFAULT has no target column"))?;
+                let default = match defaults.entry(index) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let field = schema
+                            .fields()
+                            .iter()
+                            .find(|field| field.name() == name)
+                            .ok_or_else(|| {
+                                plan_datafusion_err!("Unknown target column '{name}'")
+                            })?;
+                        let value = paimon::table::column_default_value(field)
+                            .map_err(to_datafusion_error)?
+                            .map(|value| ScalarValue::try_from_array(&value, 0))
+                            .transpose()?
+                            .unwrap_or(ScalarValue::Null);
+                        entry.insert(datafusion::sql::unparser::expr_to_sql(
+                            &LogicalExpr::Literal(value, None),
+                        )?)
+                    }
+                };
+                *expr = default.clone();
+            }
+        }
+    }
+    let mut columns = supplied
+        .into_iter()
+        .map(|name| {
+            ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote(
+                '"', name,
+            ))])
+        })
+        .collect::<Vec<_>>();
+    if !partitions.is_empty() {
+        let mut static_values = Vec::with_capacity(partitions.len());
+        let source_aliases = (0..columns.len())
+            .map(|index| format!("_paimon_input_{index}"))
+            .collect::<Vec<_>>();
+        for expr in partitioned {
+            let SqlExpr::BinaryOp { left, right, .. } = expr else {
+                continue;
+            };
+            let SqlExpr::Identifier(name) = *left else {
+                unreachable!("validated partition column")
+            };
+            let name = Ident::with_quote('"', normalize_schema_identifier(&name, normalize));
+            static_values.push(*right);
+            columns.push(ObjectName(vec![ObjectNamePart::Identifier(name)]));
+        }
+        if let SetExpr::Values(values) = source.body.as_mut() {
+            for row in &mut values.rows {
+                row.content.extend(static_values.iter().cloned());
+            }
+        } else {
+            let projection = static_values
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| format!("{expr} AS _paimon_partition_{index}"))
+                .collect::<Vec<_>>();
+            let query = format!(
+                "SELECT _paimon_insert_source.*, {} FROM ({source}) AS _paimon_insert_source({})",
+                projection.join(", "),
+                source_aliases.join(", "),
+            );
+            *source = Parser::new(&GenericDialect {})
+                .try_with_sql(&query)?
+                .parse_query()?;
+        }
+    }
+    insert.columns = columns;
+    insert.after_columns.clear();
+    Ok(insert)
 }
 
 fn extract_primary_keys(
@@ -10196,6 +10576,110 @@ mod tests {
             .unwrap();
 
         (temp_dir, sql_context)
+    }
+
+    #[tokio::test]
+    async fn sparse_update_insert_preserves_omitted_columns() {
+        let (warehouse, ctx) = setup_fs_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.test_db.profiles (
+                id INT, city STRING, score INT DEFAULT 7, PRIMARY KEY (id)
+            ) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update', 'write-only' = 'true')",
+            "INSERT INTO paimon.test_db.profiles VALUES (1, 'London', 25)",
+            "INSERT INTO paimon.test_db.profiles (city, id) VALUES (NULL, 1), ('Paris', 2)",
+            "INSERT INTO paimon.test_db.profiles (id, score) SELECT 3, CAST(NULL AS INT)",
+            "PREPARE set_city AS INSERT INTO paimon.test_db.profiles (id, city) VALUES (1, 'Berlin')",
+            "EXECUTE set_city",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let input = warehouse.path().join("profiles.csv");
+        std::fs::write(&input, "id,city\n2,Nice\n").unwrap();
+        let sql = format!(
+            "EXPLAIN ANALYZE INSERT INTO paimon.test_db.profiles (id, city)
+                SELECT * FROM read_files('{}', format => 'csv', header => true)",
+            input.display(),
+        );
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let batches = ctx
+            .sql("SELECT id, city, score FROM paimon.test_db.profiles ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+----+--------+-------+",
+                "| id | city   | score |",
+                "+----+--------+-------+",
+                "| 1  | Berlin | 25    |",
+                "| 2  | Nice   | 7     |",
+                "| 3  |        |       |",
+                "+----+--------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn sparse_update_insert_supports_static_partitions_defaults_and_time_travel() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.test_db.profiles (
+                id INT, score INT DEFAULT 7, city STRING DEFAULT 'new', pt STRING,
+                PRIMARY KEY (id, pt)
+            ) PARTITIONED BY (pt) WITH ('bucket' = '2', 'merge-engine' = 'sparse-update', 'write-only' = 'true')",
+            "INSERT INTO paimon.test_db.profiles VALUES (1, 25, 'London', 'p')",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (city, id)
+                VALUES ('Oslo', 1), ('Paris', 2)",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, score)
+                VALUES (1, DEFAULT), (3, NULL)",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, city)
+                SELECT 2 AS id, 'Lyon' AS pt",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, city)
+                SELECT id, city FROM paimon.test_db.profiles VERSION AS OF 1",
+        ] {
+            ctx.sql(sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .collect().await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let batches = ctx
+            .sql("SELECT id, score, city, pt FROM paimon.test_db.profiles ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+----+-------+--------+----+",
+                "| id | score | city   | pt |",
+                "+----+-------+--------+----+",
+                "| 1  | 7     | London | p  |",
+                "| 2  | 7     | Lyon   | p  |",
+                "| 3  |       | new    | p  |",
+                "+----+-------+--------+----+",
+            ],
+            &batches
+        );
+        let ddl = ctx
+            .sql("SHOW CREATE TABLE paimon.test_db.profiles")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(ddl[0].columns().iter().any(|column| {
+            column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    strings
+                        .iter()
+                        .flatten()
+                        .any(|ddl| ddl.contains("DEFAULT '7'"))
+                })
+        }));
     }
 
     #[tokio::test]

@@ -179,6 +179,7 @@ mod sort_merge;
 mod sorted_global_index_build_builder;
 mod sorted_global_index_options;
 mod source;
+mod sparse_update;
 mod stats_filter;
 mod stream_table_scan;
 pub(crate) mod table_commit;
@@ -218,6 +219,7 @@ pub use batch_vector_search_builder::BatchVectorSearchBuilder;
 pub use blob_resolver::{BlobReader, BlobStream};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
+pub use column_defaults::column_default_value;
 pub(crate) use column_defaults::validate_default_value;
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
 pub use commit_message::{CommitMessage, COMMIT_MESSAGE_SERIALIZER_VERSION};
@@ -476,6 +478,10 @@ impl Table {
         let key_value_fields = kv_file_reader::key_value_fields_extractor(
             self.schema.fields(),
             &self.schema.trimmed_primary_keys(),
+            self.schema
+                .core_options()
+                .merge_engine()
+                .is_ok_and(|engine| engine == crate::spec::MergeEngine::SparseUpdate),
         );
         move |fields| {
             if primary_key {

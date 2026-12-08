@@ -23,6 +23,9 @@ mod index_tests;
 #[path = "pk_compact/merge_engines.rs"]
 mod engine_tests;
 
+#[path = "pk_compact/sparse_update.rs"]
+mod sparse_update_tests;
+
 #[path = "pk_compact/lookup_changelog.rs"]
 mod lookup_changelog_tests;
 

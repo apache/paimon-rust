@@ -2338,6 +2338,7 @@ impl<'a> PaimonTableScan<'a> {
         let by_file_name = if has_primary_keys {
             !initial_state
                 && !includes_level_zero
+                && options.merge_engine()? != crate::spec::MergeEngine::SparseUpdate
                 && (options.deletion_vectors_enabled()
                     || options.merge_engine()? == crate::spec::MergeEngine::FirstRow)
         } else {
@@ -2713,6 +2714,7 @@ impl<'a> PaimonTableScan<'a> {
                 .is_some_and(|options| !options.skip_level0)
             || match options.merge_engine() {
                 Ok(crate::spec::MergeEngine::FirstRow) => !self.skip_level_zero(),
+                Ok(crate::spec::MergeEngine::SparseUpdate) => true,
                 _ => {
                     !options.deletion_vectors_enabled() || options.deletion_vectors_merge_on_read()
                 }
@@ -3309,6 +3311,10 @@ impl<'a> PaimonTableScan<'a> {
                     result
                 }
             } else if pk_comparator.is_some()
+                && !matches!(
+                    core_options.merge_engine(),
+                    Ok(crate::spec::MergeEngine::SparseUpdate)
+                )
                 && (deletion_vectors_enabled
                     || matches!(
                         core_options.merge_engine(),
