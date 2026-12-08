@@ -457,8 +457,13 @@ Supply WKB bytes in the column's declared CRS on insert. Direct projections
 return Arrow binary fields with the `geoarrow.wkb` extension, CRS, and geography
 edge algorithm. Assignments copy the WKB bytes. The target column supplies the
 CRS and edge algorithm, so reproject the coordinates before inserting if needed.
-Equality compares WKB bytes, even across different CRSs. Spatial functions
-such as `ST_Intersects` require a separate spatial function provider.
+Equality compares WKB bytes, even across different CRSs.
+`ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
+default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
+applies the geometry containment predicate in a shared planar CRS. A point on
+the boundary alone is outside the containment predicate. Supply untagged WKB
+in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
+by `ST_Contains`.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -2846,7 +2851,9 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `typeof(value)` | Returns SQL-style names for common scalar, array, map, struct and Variant types, including typed NULLs. Other Arrow types retain their Arrow type labels. |
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
+| `aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `aes_decrypt(input, key[, mode[, padding[, aad]]])` | Read and write Spark AES ciphertext. GCM is the default. CBC and ECB use PKCS padding. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
+| `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length, one-dimensional numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
 | `year(value)`, `month(value)` | Extract an INT calendar year or month. Timestamp instants use the session time zone. For text, Spark date conversion uses the date written in the input, including abbreviated dates such as `2024-02`. |
 | `unix_timestamp([value[, pattern]])`, `to_unix_timestamp(value[, pattern])` | Convert to Unix seconds. Text must match the supplied Spark datetime pattern or the default `yyyy-MM-dd HH:mm:ss`. An unparsable value returns NULL. Dates use the start of day in the session time zone. |
@@ -2855,10 +2862,21 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 
 Except for `typeof` and `size`, NULL inputs produce NULL. SIZE returns -1 for
 NULL collections. Empty collections have size zero.
-These functions are registered locally and do not require REST function metadata.
+These functions are implemented locally. For `cosine_similarity`, SQLContext
+resolves a registered or REST catalog function of the same name first.
 Split patterns follow the same Rust regex restrictions as the other regex
 compatibility functions. SQLContext's `date` alias follows native DataFusion
 behavior when session configuration changes.
+
+AES accepts binary values or UTF-8 text for the input, key, IV, and AAD. Keys
+must contain 16, 24, or 32 bytes. GCM uses a 12-byte IV and CBC uses a 16-byte
+IV. In either mode, omit the IV or pass an empty value to generate one
+automatically. Use a unique IV for each encryption with a given GCM key.
+ECB requires the IV to be omitted or empty. Nonempty AAD is supported only
+in GCM and must match during encryption and decryption.
+Pass the full ciphertext to `aes_decrypt`, including the IV and authentication
+tag when present. Both functions return binary values with 64-bit Arrow offsets
+(`LargeBinary`).
 
 ### Column Projection
 
@@ -2886,6 +2904,11 @@ An explicit AS list must have the matching number of column names. A NULL array
 element remains an element with its position. Outer expansion of an empty or
 NULL collection emits one row with NULL positions and values; ordinary
 expansion emits no rows. Empty parent inputs emit no rows in either mode.
+
+A SELECT projection can also contain one top-level `explode(array)`. It
+expands the array to rows under the supplied alias or the default `col` name.
+To use window functions or another projection generator, expand the array in
+a subquery first or use `LATERAL VIEW`.
 
 Multiple lateral views can reference columns produced by earlier views.
 Qualified/quoted aliases, joins, filters, subqueries and set operations retain
@@ -3025,19 +3048,20 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', 'query_vector_json', limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector_json` | STRING | JSON vector, or a matrix of floats for an embedding-list column |
+| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
 | `limit` | INT | Maximum number of results (top-k) |
 
-Example:
+The same query can pass its vector as a SQL array or JSON string.
 
 ```sql
+SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10);
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
@@ -3262,7 +3286,8 @@ distances or Top-K order across the two runtimes.
 
 ### Lateral Joins
 
-Use `CROSS JOIN LATERAL` when query vectors come from another relation. In this mode, the third `vector_search` argument is a column reference from the left side of the join instead of a JSON literal:
+Use `CROSS JOIN LATERAL` when query vectors come from another relation. The
+third `vector_search` argument can reference the vector column on the left.
 
 ```sql
 SELECT q.id AS query_id, r.id AS result_id

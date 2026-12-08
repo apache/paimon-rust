@@ -189,7 +189,7 @@ impl SQLContextBuilder {
         if let Some(runtime_env) = self.runtime_env {
             state_builder = state_builder.with_runtime_env(runtime_env);
         }
-        // EXTRACT and SUBSTRING bypass the registry; apply the same adapters to their syntax.
+        // Apply Paimon adapters to syntax that bypasses the function registry.
         state_builder
             .expr_planners()
             .get_or_insert_with(Vec::new)
@@ -200,9 +200,11 @@ impl SQLContextBuilder {
         ctx.register_udf(datafusion::logical_expr::ScalarUDF::from(
             crate::geospatial::BBoxIntersects::default(),
         ));
+        crate::geospatial::functions::register(&ctx);
         crate::compat_functions::register_compat_functions(&ctx);
         crate::datetime_compat::register(&ctx);
         crate::binary_cast::register(&ctx);
+        crate::aes_functions::register(&ctx);
         crate::lateral_views::register(&ctx);
         crate::scalar_compat::register(&ctx);
         crate::scalar_extra::register(&ctx);
@@ -541,18 +543,45 @@ impl SQLContext {
         let rewritten;
         let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.materialized || view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
             || matches!(&statements[0], Statement::CreateFunction(_));
+        let expands_functions = matches!(
+            statements[0],
+            Statement::Query(_) | Statement::Explain { .. }
+        );
         let changed = !stored_definition && {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
             let regex_changed = crate::regex_operators::rewrite(&mut statements[0]);
             let lateral_changed = crate::lateral_views::rewrite(&mut statements[0])?;
             let state = self.ctx.state();
-            let expands_functions = matches!(
-                statements[0],
-                Statement::Query(_) | Statement::Explain { .. }
-            );
-            // A catalog function may expand to a constant time zone.
-            let compat_changed =
-                crate::expression_compat::rewrite(&mut statements[0], &state, !expands_functions)?;
+            let compat_changed = if expands_functions {
+                let namespace = &state.config_options().catalog;
+                let catalog = self
+                    .catalogs
+                    .get(&namespace.default_catalog)
+                    .map(Arc::as_ref);
+                let projection_explode =
+                    crate::expression_compat::has_projection_explode(&statements[0])
+                        && crate::sql_function::can_use_fallback(
+                            &state,
+                            catalog,
+                            &namespace.default_schema,
+                            "explode",
+                        )
+                        .await?;
+                crate::expression_compat::rewrite_with_array_fallbacks(
+                    &mut statements[0],
+                    &state,
+                    crate::expression_compat::ArrayFallbacks {
+                        projection_explode,
+                        cosine_similarity: false,
+                        // A catalog scalar named unnest resolves during expansion.
+                        defer_generator_validation: true,
+                    },
+                    // A catalog function may expand to a constant time zone.
+                    false,
+                )?
+            } else {
+                crate::expression_compat::rewrite(&mut statements[0], &state)?
+            };
             // Queries and temporary view bodies resolve after SQL function expansion below.
             let max_pt_changed = if expands_functions
                 || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
@@ -1260,7 +1289,12 @@ impl SQLContext {
         let table = table
             .copy_with_time_travel(options)
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| {
+                to_datafusion_error(error).context(format!(
+                    "Resolving time travel for {catalog_name}.{}",
+                    identifier.full_name()
+                ))
+            })?;
         if let Some(system_name) = system_name {
             crate::system_tables::provider_for_table(
                 Arc::clone(catalog),
@@ -2563,7 +2597,7 @@ impl SQLContext {
         crate::binary_cast::rewrite(&mut query)?;
         crate::regex_operators::rewrite(&mut query);
         crate::lateral_views::rewrite(&mut query)?;
-        crate::expression_compat::rewrite(&mut query, &state, true)?;
+        crate::expression_compat::rewrite(&mut query, &state)?;
         let plan = state
             .statement_to_plan(DataFusionStatement::Statement(Box::new(query)))
             .await?;
@@ -2680,12 +2714,14 @@ impl SQLContext {
                 self.ctx.enable_ident_normalization(),
             )?;
             let state = self.ctx.state();
-            let query_sql = crate::sql_function::bind_view_query(
+            let query_sql = crate::sql_function::bind_temp_view_query(
                 &state,
                 &query_sql,
+                &self.catalogs,
                 &state.config_options().catalog.default_catalog,
                 &state.config_options().catalog.default_schema,
-            )?;
+            )
+            .await?;
             let (df, reads_metadata) = crate::partition_functions::track_metadata_reads(async {
                 let expanded_query = crate::sql_function::expand_sql(
                     &state,
@@ -6007,17 +6043,30 @@ mod tests {
         )
         .await
         .unwrap();
-        let batches = ctx
-            .sql("SELECT from_unixtime(1, zone_for_unixtime()) AS ts")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(
-            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
-            ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
-        );
+        ctx.sql(
+            "CREATE TEMP VIEW zone_view AS
+             SELECT explode([1,2]) AS n, from_unixtime(1, zone_for_unixtime()) AS ts",
+        )
+        .await
+        .unwrap();
+        for (sql, expected_rows) in [
+            ("SELECT from_unixtime(1, zone_for_unixtime()) AS ts", 1),
+            ("SELECT ts FROM zone_view ORDER BY n", 2),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected_rows
+            );
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    assert_eq!(
+                        ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                        ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -6377,6 +6426,45 @@ mod tests {
         assert_eq!(
             datafusion::common::ScalarValue::try_from_array(recreated[0].column(0), 0).unwrap(),
             datafusion::common::ScalarValue::Int64(Some(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn regenerated_temporary_view_keeps_its_native_unnest_binding() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE TEMPORARY VIEW paimon.default.bound_generators AS \
+             SELECT explode([1,2]) AS item, src FROM \
+             (SELECT unnest_outer(CAST([] AS BIGINT[])) AS src) AS source",
+        )
+        .await
+        .unwrap();
+        let definition = shown_view_definition(&ctx, "paimon.default.bound_generators").await;
+        ctx.sql("DROP TEMPORARY VIEW paimon.default.bound_generators")
+            .await
+            .unwrap();
+        ctx.sql(
+            "CREATE FUNCTION paimon.other.unnest_outer(xs ARRAY<BIGINT>) RETURNS BIGINT RETURN 99",
+        )
+        .await
+        .unwrap();
+        ctx.sql("USE paimon.other").await.unwrap();
+        ctx.sql(&definition).await.unwrap();
+        let batches = ctx
+            .sql("SELECT count(*), count(src) FROM paimon.default.bound_generators")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let counts = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            counts,
+            [ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(0))]
         );
     }
 
@@ -7144,6 +7232,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistent_rest_catalog_function_resolves_before_projection_explode() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql("CREATE FUNCTION explode(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW exploded AS SELECT explode(41) AS answer")
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT explode(41) AS answer",
+            "SELECT paimon.default.explode(41) AS answer",
+            "SELECT answer FROM exploded",
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let answers = batches[0]
+                .column_by_name("answer")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(answers.values().as_ref(), &[42], "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cosine_similarity_checks_the_catalog_before_using_its_builtin() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql(
+            "CREATE FUNCTION paimon.owner.score(x BIGINT) RETURNS DOUBLE \
+             RETURN cosine_similarity([x,0], [1,0])",
+        )
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TEMP VIEW builtin_score AS SELECT cosine_similarity([1,0], [1,0]) AS score",
+        )
+        .await
+        .unwrap();
+        ctx.sql("CREATE FUNCTION cosine_similarity(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW custom_score AS SELECT cosine_similarity(41) AS score")
+            .await
+            .unwrap();
+
+        let batches = ctx
+            .sql(
+                "SELECT cosine_similarity(41) AS direct, paimon.owner.score(1) AS owner_score, \
+                 b.score AS builtin, c.score AS stored \
+                 FROM builtin_score b CROSS JOIN custom_score c",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [
+                ScalarValue::Int64(Some(42)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Int64(Some(42)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_function_expansion_preserves_compatibility_projection_names() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION custom_echo(x STRING) RETURNS STRING RETURN x")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql(
+                r#"SELECT "custom_echo('abc') LIKE 'a%' ESCAPE '!'" FROM
+                   (SELECT custom_echo('abc') LIKE 'a%' ESCAPE '!') AS t"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Boolean(Some(true)),
+        );
+    }
+
+    #[tokio::test]
+    async fn projection_explode_can_share_a_select_with_a_catalog_scalar_named_unnest() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION unnest(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        let query = "SELECT explode([1,2]) AS item, unnest(41) AS answer";
+        ctx.sql(&format!("CREATE TEMP VIEW catalog_unnest AS {query}"))
+            .await
+            .unwrap();
+        for sql in [
+            format!("{query} ORDER BY item"),
+            "SELECT item, answer FROM catalog_unnest ORDER BY item".to_string(),
+        ] {
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            let rows: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        (
+                            ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                            ScalarValue::try_from_array(batch.column(1), row).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(42))),
+                    (ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(42))),
+                ],
+                "{sql}",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn persistent_rest_catalog_function_supports_array_argument() {
         let catalog = Arc::new(MockCatalog::new());
         let ctx = make_sql_context(Arc::clone(&catalog)).await;
@@ -7837,6 +8060,45 @@ mod tests {
         assert!(error
             .to_string()
             .contains("view column list has 2 columns but query produces 1 columns"));
+    }
+
+    #[tokio::test]
+    async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "arity_mismatch",
+            "SELECT 1 AS answer, 2 AS extra",
+        );
+        add_bigint_view(
+            &catalog,
+            "default",
+            "type_mismatch",
+            "SELECT make_array(1, 2) AS answer",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        for (name, message) in [
+            (
+                "arity_mismatch",
+                "declares 1 fields but its query returns 2",
+            ),
+            (
+                "type_mismatch",
+                "declares column 'answer' as Int64 but its query returns List",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!("SELECT * FROM paimon.default.{name}"))
+                .await
+                .expect_err("stored view should fail during planning");
+            assert!(
+                matches!(&error, DataFusionError::External(source) if source.is::<crate::ViewSchemaMismatch>()),
+                "{error}"
+            );
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[tokio::test]

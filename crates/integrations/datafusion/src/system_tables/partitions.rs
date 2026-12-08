@@ -36,7 +36,7 @@ use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
 use paimon::spec::{CoreOptions, LocalZonedTimestampType, Partition, TimestampType};
 use paimon::table::Table;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 
 pub(super) fn build(
     catalog: Arc<dyn Catalog>,
@@ -123,7 +123,12 @@ impl TableProvider for PartitionsTable {
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let table = self.table.clone();
-        let partitions = if table.travel_snapshot().is_some() || table.is_time_traveled() {
+        let options = table.schema().core_options();
+        // A requested historical view resolves its own snapshot before listing partitions.
+        let read_historical_partitions = table.travel_snapshot().is_some()
+            || table.is_time_traveled()
+            || (!options.is_format_table() && options.has_time_travel_selector());
+        let partitions = if read_historical_partitions {
             crate::runtime::await_with_runtime(async move {
                 list_partitions_from_file_system(&table).await
             })
@@ -146,7 +151,7 @@ impl TableProvider for PartitionsTable {
             })
             .await
         }
-        .map_err(to_datafusion_error)?;
+        .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
         let mut rows: Vec<(String, Partition)> = partitions
             .into_iter()

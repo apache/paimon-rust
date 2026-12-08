@@ -26,9 +26,10 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, MemorySchemaProvider, SchemaProvider};
 use datafusion::common::{plan_datafusion_err, Column};
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::Result as DFResult;
+use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{expr_fn::cast, Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::physical_expr::expressions::{cast as physical_cast, Column as PhysicalColumn};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{Ident, ObjectName, Statement};
@@ -1030,7 +1031,12 @@ impl PaimonSchemaProvider {
                         let table = table
                             .copy_with_time_travel(opts)
                             .await
-                            .map_err(to_datafusion_error)?;
+                            .map_err(|error| {
+                                to_datafusion_error(error).context(format!(
+                                    "Resolving time travel for {}",
+                                    identifier.full_name()
+                                ))
+                            })?;
                         PaimonTableProvider::try_new_with_blob_reader_registry_and_definition(
                             table,
                             blob_reader_registry,
@@ -1379,12 +1385,17 @@ fn enforce_view_schema(plan: LogicalPlan, view: &View) -> DFResult<LogicalPlan> 
     let declared_fields = view.schema().fields();
     let actual_fields = plan.schema().fields();
     if actual_fields.len() != declared_fields.len() {
-        return Err(plan_datafusion_err!(
-            "REST catalog view '{}' declares {} fields but its query returns {}",
-            view.full_name(),
-            declared_fields.len(),
-            actual_fields.len()
-        ));
+        return Err(DataFusionError::External(Box::new(
+            crate::ViewSchemaMismatch {
+                message: format!(
+                    "REST catalog view '{}' declares {} fields but its query returns {}",
+                    view.full_name(),
+                    declared_fields.len(),
+                    actual_fields.len()
+                ),
+                source: None,
+            },
+        )));
     }
 
     let expressions = declared_fields
@@ -1396,13 +1407,33 @@ fn enforce_view_schema(plan: LogicalPlan, view: &View) -> DFResult<LogicalPlan> 
                 Some(qualifier) => Column::new(Some(qualifier.clone()), actual.name()),
                 None => Column::new_unqualified(actual.name()),
             };
-            let target =
+            let target = Arc::new(
                 paimon::arrow::paimon_type_to_arrow_field(declared.name(), declared.data_type())
-                    .map_err(to_datafusion_error)?;
+                    .map_err(to_datafusion_error)?,
+            );
+            if actual.data_type() != target.data_type() {
+                physical_cast(
+                    Arc::new(PhysicalColumn::new(actual.name(), index)),
+                    plan.schema().as_arrow(),
+                    target.data_type().clone(),
+                )
+                .map_err(|source| {
+                    DataFusionError::External(Box::new(crate::ViewSchemaMismatch {
+                        message: format!(
+                            "REST catalog view '{}' declares column '{}' as {} but its query returns {}",
+                            view.full_name(),
+                            declared.name(),
+                            target.data_type(),
+                            actual.data_type()
+                        ),
+                        source: Some(source),
+                    }))
+                })?;
+            }
             let expr = if target.extension_type_name().is_some() {
                 Expr::Cast(datafusion::logical_expr::Cast::new_from_field(
                     Box::new(Expr::Column(column)),
-                    Arc::new(target),
+                    target,
                 ))
             } else {
                 cast(Expr::Column(column), target.data_type().clone())

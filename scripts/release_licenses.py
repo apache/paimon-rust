@@ -151,6 +151,19 @@ COMMON_MIT_CORRECTIONS = (
     ),
 )
 
+PYTHON_MIT_CORRECTIONS = (
+    *COMMON_MIT_CORRECTIONS,
+    LicenseCorrection(
+        crates=("i_key_sort",),
+        license_crate="i_key_sort",
+        license_path="third-party-licenses/i_key_sort-0.10.3.LICENSE",
+        license_name="MIT License (iKeySort workspace)",
+        anchor="mit-i-key-sort-workspace",
+        license_from_repository=True,
+        expected_versions=(("i_key_sort", "0.10.3"),),
+    ),
+)
+
 BUNDLED_COMPONENTS = (
     BundledComponent(
         crate="zstd-sys",
@@ -593,7 +606,11 @@ def complete_report(
         root, base_report, metadata, ALLOC_PLACEHOLDER, ALLOC_CORRECTIONS
     )
     result = replace_placeholder_entry(
-        root, result, metadata, MIT_PLACEHOLDER, COMMON_MIT_CORRECTIONS
+        root,
+        result,
+        metadata,
+        MIT_PLACEHOLDER,
+        PYTHON_MIT_CORRECTIONS if report.component == "python" else COMMON_MIT_CORRECTIONS,
     )
 
     for placeholder in LICENSE_PLACEHOLDERS:

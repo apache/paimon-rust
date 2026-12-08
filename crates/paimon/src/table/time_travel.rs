@@ -72,10 +72,9 @@ pub(crate) async fn travel_to_snapshot(
         Some(TimeTravelSelector::TimestampMillis(ts)) => {
             match snapshot_manager.earlier_or_equal_time_millis(ts).await? {
                 Some(s) => Ok(Some(s)),
-                None => Err(Error::DataInvalid {
-                    message: format!("No snapshot found with timestamp <= {ts}"),
-                    source: None,
-                }),
+                None => Err(Error::snapshot_selection_not_found(format!(
+                    "No snapshot found with timestamp <= {ts}"
+                ))),
             }
         }
         Some(TimeTravelSelector::Watermark(w)) => {
@@ -121,12 +120,9 @@ async fn resolve_watermark(
     match snapshot_manager.later_or_equal_watermark(watermark).await? {
         Some(snapshot) => Ok(snapshot),
         // Mirrors Java StaticFromWatermarkStartingScanner's error.
-        None => Err(Error::DataInvalid {
-            message: format!(
-                "There is currently no snapshot later than or equal to watermark[{watermark}]"
-            ),
-            source: None,
-        }),
+        None => Err(Error::snapshot_selection_not_found(format!(
+            "There is currently no snapshot later than or equal to watermark[{watermark}]"
+        ))),
     }
 }
 

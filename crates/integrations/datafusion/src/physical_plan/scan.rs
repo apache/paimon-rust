@@ -47,7 +47,9 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, ExecutionPlan, Partitioning, PlanProperties,
@@ -959,7 +961,7 @@ impl PaimonTableScan {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Self {
+        let scan = Self {
             table,
             read_type,
             pushed_predicate,
@@ -974,7 +976,34 @@ impl PaimonTableScan {
             runtime_filters: Vec::new(),
             decoder_filters: Vec::new(),
             parquet_read_budget,
+        };
+        // These counts describe the plan before query authorization and
+        // reader-side pruning. Register them once, even if partitions are
+        // executed more than once or never start.
+        if !scan.table.schema().core_options().query_auth_enabled() && !scan.has_query_auth_rules()
+        {
+            for (partition, splits) in scan.planned_partitions.iter().enumerate() {
+                let (files, bytes) = splits.iter().flat_map(|split| split.data_files()).fold(
+                    (0_usize, 0_usize),
+                    |(files, bytes), file| {
+                        (
+                            files + 1,
+                            bytes.saturating_add(usize::try_from(file.file_size).unwrap_or(0)),
+                        )
+                    },
+                );
+                for (name, value) in [
+                    ("planned_splits", splits.len()),
+                    ("planned_files", files),
+                    ("planned_file_bytes", bytes),
+                ] {
+                    MetricBuilder::new(&scan.metrics)
+                        .counter(name, partition)
+                        .add(value);
+                }
+            }
         }
+        scan
     }
 
     pub fn table(&self) -> &Table {

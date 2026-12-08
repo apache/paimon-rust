@@ -116,6 +116,7 @@ async fn test_query_auth_system_tables_fail_closed() {
         "SELECT value FROM paimon.default.qa$options WHERE key = 's3.secret-key'",
         "SELECT * FROM paimon.default.qa$schemas",
         "SELECT * FROM paimon.default.qa$partitions",
+        "SELECT * FROM paimon.default.qa$partitions VERSION AS OF 9999",
         "SELECT * FROM paimon.default.qa$manifests",
         "SELECT * FROM paimon.default.qa$table_indexes",
         "SELECT * FROM paimon.default.qa$buckets",

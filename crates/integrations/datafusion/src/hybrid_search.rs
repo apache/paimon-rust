@@ -50,14 +50,14 @@ use paimon::spec::{
 };
 use paimon::table::{GlobalIndexResult, HybridSearchRanker, HybridSearchRoute, Table};
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::physical_plan::{SearchScoreExec, SearchScoreOutputColumn};
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{
     datafusion_arrow_schema, datafusion_read_fields, PaimonScanBuilder, PaimonTableProvider,
 };
 use crate::table_function_args::{
-    extract_int_literal, extract_string_literal, parse_table_identifier,
+    extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
 };
 use crate::table_loader::load_data_table_for_read;
 
@@ -226,7 +226,10 @@ impl TableProvider for HybridSearchTableProvider {
                 .with_limit(self.limit)
                 .with_ranker(&self.ranker)
                 .map_err(to_datafusion_error)?;
-            builder.execute().await.map_err(to_datafusion_error)
+            builder
+                .execute()
+                .await
+                .map_err(|error| to_datafusion_table_error(error, table.identifier()))
         })
         .await?;
 
@@ -513,18 +516,11 @@ fn extract_literal_array_values(expr: &Expr, name: &str) -> DFResult<Option<Vec<
 }
 
 fn scalar_array_values(scalar: &ScalarValue, name: &str) -> DFResult<Vec<ScalarValue>> {
-    let values = match scalar {
-        ScalarValue::List(array) => array.value(0),
-        ScalarValue::LargeList(array) => array.value(0),
-        ScalarValue::ListView(array) => array.value(0),
-        ScalarValue::LargeListView(array) => array.value(0),
-        ScalarValue::FixedSizeList(array) => array.value(0),
-        _ => {
-            return Err(DataFusionError::Plan(format!(
-                "hybrid_search: {name} must be an array, got: {scalar}"
-            )));
-        }
-    };
+    let values = list_scalar_values(scalar).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "hybrid_search: {name} must be an array, got: {scalar}"
+        ))
+    })?;
 
     (0..values.len())
         .map(|index| ScalarValue::try_from_array(values.as_ref(), index))

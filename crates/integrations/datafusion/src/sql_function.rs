@@ -43,6 +43,91 @@ pub(crate) fn bind_view_query(
     current_catalog: &str,
     current_database: &str,
 ) -> DFResult<String> {
+    let mut statement = parse_view_query(sql)?;
+    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
+    Ok(statement.to_string())
+}
+
+pub(crate) async fn bind_temp_view_query(
+    state: &SessionState,
+    sql: &str,
+    catalogs: &HashMap<String, Arc<dyn Catalog>>,
+    current_catalog: &str,
+    current_database: &str,
+) -> DFResult<String> {
+    let mut statement = parse_view_query(sql)?;
+    let catalog = catalogs.get(current_catalog).map(Arc::as_ref);
+    let array_fallbacks = crate::expression_compat::ArrayFallbacks {
+        projection_explode: crate::expression_compat::has_projection_explode(&statement)
+            && can_use_fallback(state, catalog, current_database, "explode").await?,
+        cosine_similarity: has_bare_call(&statement, crate::compat_functions::COSINE_SIMILARITY)
+            && can_use_fallback(
+                state,
+                catalog,
+                current_database,
+                crate::compat_functions::COSINE_SIMILARITY,
+            )
+            .await?,
+        defer_generator_validation: true,
+    };
+    if array_fallbacks.projection_explode || array_fallbacks.cosine_similarity {
+        // Bind the built-ins before qualifying catalog references in the stored SQL.
+        crate::expression_compat::rewrite_with_array_fallbacks(
+            &mut statement,
+            state,
+            array_fallbacks,
+            false,
+        )?;
+    }
+    let mut native_generators = Vec::new();
+    if array_fallbacks.projection_explode {
+        for name in ["unnest", "unnest_outer"] {
+            if has_bare_call(&statement, name)
+                && can_use_fallback(state, catalog, current_database, name).await?
+            {
+                native_generators.push(name);
+            }
+        }
+    }
+    crate::expression_compat::bind_native_unnests(&mut statement, &native_generators)?;
+    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
+    Ok(statement.to_string())
+}
+
+fn has_bare_call(statement: &Statement, expected: &str) -> bool {
+    visit_expressions(statement, |expr| {
+        if let SqlExpr::Function(call) = expr {
+            if bare_function_name(call).is_some_and(|name| normalize_identifier(&name) == expected)
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
+}
+
+pub(crate) async fn can_use_fallback(
+    state: &SessionState,
+    catalog: Option<&dyn Catalog>,
+    current_database: &str,
+    name: &str,
+) -> DFResult<bool> {
+    if is_registered_function(state, name) {
+        return Ok(false);
+    }
+    match catalog {
+        Some(catalog) => Ok(find_catalog_function(
+            catalog,
+            &Identifier::new(current_database, name),
+        )
+        .await?
+        .is_none()),
+        None => Ok(true),
+    }
+}
+
+fn parse_view_query(sql: &str) -> DFResult<Statement> {
     let regex_sql = crate::regex_operators::parseable_sql(sql)?;
     let parseable = crate::lateral_views::parseable_sql(regex_sql.as_ref())?;
     let mut statements = crate::vector_type::parse_sql(parseable.as_ref())
@@ -53,8 +138,17 @@ pub(crate) fn bind_view_query(
             "View SQL must contain one query".into(),
         ));
     }
+    Ok(statements.remove(0))
+}
+
+fn bind_view_statement(
+    statement: &mut Statement,
+    state: &SessionState,
+    current_catalog: &str,
+    current_database: &str,
+) -> DFResult<()> {
     let mut physical_tables = HashSet::new();
-    if let Statement::Query(query) = &statements[0] {
+    if let Statement::Query(query) = statement {
         visit_view_table_dependencies(
             query,
             state.config_options().sql_parser.enable_ident_normalization,
@@ -145,8 +239,8 @@ pub(crate) fn bind_view_query(
         physical_tables,
         table_functions: HashSet::new(),
     };
-    let _: ControlFlow<()> = statements[0].visit(&mut binder);
-    Ok(statements.remove(0).to_string())
+    let _: ControlFlow<()> = statement.visit(&mut binder);
+    Ok(())
 }
 
 fn quoted_name(parts: &[&str]) -> ObjectName {
@@ -548,12 +642,7 @@ async fn expand_statement_internal(
             let function = if candidate_reference.as_ref() == Some(&reference) {
                 candidate.cloned()
             } else {
-                match catalog.get_function(&reference.1).await {
-                    Ok(function) => Some(function),
-                    Err(paimon::Error::FunctionNotExist { .. })
-                    | Err(paimon::Error::Unsupported { .. }) => None,
-                    Err(error) => return Err(crate::to_datafusion_error(error)),
-                }
+                find_catalog_function(catalog.as_ref(), &reference.1).await?
             };
             if let Some(function) = &function {
                 let nested =
@@ -608,7 +697,7 @@ async fn expand_statement_internal(
             return Err(error);
         }
         if expanded_count == 0 {
-            crate::expression_compat::rewrite(&mut statement, state, true)?;
+            crate::expression_compat::rewrite(&mut statement, state)?;
             crate::binary_cast::rewrite(&mut statement)?;
             crate::regex_operators::rewrite(&mut statement);
             Box::pin(crate::partition_functions::rewrite(
@@ -741,16 +830,26 @@ fn function_reference(
     }
 }
 
+async fn find_catalog_function(
+    catalog: &dyn Catalog,
+    identifier: &Identifier,
+) -> DFResult<Option<Function>> {
+    match catalog.get_function(identifier).await {
+        Ok(function) => Ok(Some(function)),
+        Err(paimon::Error::FunctionNotExist { .. }) | Err(paimon::Error::Unsupported { .. }) => {
+            Ok(None)
+        }
+        Err(error) => Err(crate::to_datafusion_error(error)),
+    }
+}
+
 fn normalize_identifier(identifier: &Ident) -> String {
     IdentNormalizer::default().normalize(identifier.clone())
 }
 
 fn is_registered_function(state: &SessionState, name: &str) -> bool {
     crate::expression_compat::is_aggregate(name)
-        || state.scalar_functions().contains_key(name)
-        || state.higher_order_functions().contains_key(name)
-        || state.aggregate_functions().contains_key(name)
-        || state.window_functions().contains_key(name)
+        || crate::expression_compat::registered_function(state, name)
 }
 
 fn expand_call(
@@ -884,6 +983,14 @@ fn expand_call(
                 Ident::with_quote('"', function.identifier().database()),
                 Ident::with_quote('"', function_name),
             ]);
+        } else if function_name == crate::compat_functions::COSINE_SIMILARITY
+            && state
+                .scalar_functions()
+                .contains_key(crate::compat_functions::COSINE_SIMILARITY_UDF)
+        {
+            call.name = ObjectName::from(vec![Ident::new(
+                crate::compat_functions::COSINE_SIMILARITY_UDF,
+            )]);
         }
         ControlFlow::Continue(())
     });

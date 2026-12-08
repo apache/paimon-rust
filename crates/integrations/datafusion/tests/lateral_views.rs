@@ -17,6 +17,142 @@
 
 use datafusion::common::ScalarValue;
 use paimon_datafusion::SQLContext;
+
+mod common;
+
+#[tokio::test]
+async fn explode_in_projection_skips_empty_and_null_arrays() {
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql(
+            "SELECT x FROM (SELECT explode(items) AS x FROM (VALUES ([2, 1]), ([]), \
+         (CAST(NULL AS INT[]))) AS t(items)) AS expanded ORDER BY x",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap();
+            array.values().iter().copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [1, 2]);
+}
+
+#[tokio::test]
+async fn explode_in_projection_preserves_its_default_column_name() {
+    let ctx = SQLContext::new();
+    assert_eq!(
+        rows(
+            &ctx,
+            r#"SELECT col FROM (SELECT ("explode"([label LIKE '_%' ESCAPE '!']))
+               FROM (VALUES ('ab')) AS t(label)) AS expanded"#,
+        )
+        .await,
+        vec![vec!["true"]],
+    );
+}
+
+#[tokio::test]
+async fn explode_in_projection_works_in_native_and_temporary_views() {
+    let (_warehouse, ctx) = common::setup_sql_context().await;
+    for (ddl, name) in [
+        ("CREATE VIEW", "datafusion.public.native_exploded"),
+        ("CREATE TEMP VIEW", "temp_exploded"),
+    ] {
+        ctx.sql(&format!("{ddl} {name} AS SELECT explode([2,1])"))
+            .await
+            .unwrap_or_else(|error| panic!("{ddl} {name}: {error}"));
+        assert_eq!(
+            rows(&ctx, &format!("SELECT col FROM {name} ORDER BY col")).await,
+            vec![vec!["1"], vec!["2"]],
+        );
+    }
+}
+
+#[tokio::test]
+async fn temporary_view_distinguishes_native_unnest_in_separate_query_blocks() {
+    let (_warehouse, ctx) = common::setup_sql_context().await;
+    common::assert_sql_error(
+        &ctx,
+        "CREATE TEMP VIEW mixed AS SELECT explode([1,2]), unnest([3])",
+        "cannot share a query block with UNNEST",
+    )
+    .await;
+    ctx.sql(
+        "CREATE TEMP VIEW expanded AS SELECT explode([1,2]) AS item, src \
+         FROM (SELECT unnest([3]) AS src) AS source",
+    )
+    .await
+    .unwrap();
+    let definition = rows(&ctx, "SHOW CREATE VIEW expanded").await[0][3].clone();
+    ctx.sql("DROP TEMPORARY VIEW expanded").await.unwrap();
+    ctx.sql(&definition).await.unwrap();
+    assert_eq!(
+        rows(&ctx, "SELECT item, src FROM expanded ORDER BY item").await,
+        vec![vec!["1", "3"], vec!["2", "3"]],
+    );
+}
+
+#[tokio::test]
+async fn explode_in_projection_does_not_call_a_registered_unnest() {
+    let ctx = SQLContext::new();
+    let cardinality = ctx.ctx().state().scalar_functions()["cardinality"].clone();
+    ctx.ctx()
+        .register_udf(cardinality.as_ref().clone().with_aliases(["unnest"]));
+
+    assert_eq!(
+        rows(
+            &ctx,
+            "SELECT explode([1,2]), unnest([10,20,30]) AS size ORDER BY col",
+        )
+        .await,
+        vec![vec!["1", "3"], vec!["2", "3"]],
+    );
+}
+
+#[tokio::test]
+async fn explode_in_projection_requires_a_separate_expansion_for_windows_and_unnest() {
+    let ctx = SQLContext::new();
+    for (sql, conflict) in [
+        (
+            "SELECT explode([10,20]), count(*) OVER ()",
+            "window function",
+        ),
+        (
+            "SELECT explode([10,20]) ORDER BY count(*) OVER ()",
+            "window function",
+        ),
+        (
+            "SELECT explode(CAST(NULL AS INT[])), unnest([10])",
+            "UNNEST",
+        ),
+    ] {
+        let error = ctx.sql(sql).await.unwrap_err().to_string();
+        assert!(
+            error.contains(conflict) && error.contains("use LATERAL VIEW"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &ctx,
+            "SELECT item, count(*) OVER () FROM \
+             (SELECT explode([10,20]) AS item) AS expanded ORDER BY item",
+        )
+        .await,
+        vec![vec!["10", "2"], vec!["20", "2"]],
+    );
+}
+
 #[tokio::test]
 async fn lateral_posexplode_outer_preserves_parent_rows_and_zero_based_positions() {
     let ctx = SQLContext::new();
