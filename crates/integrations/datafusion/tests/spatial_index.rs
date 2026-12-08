@@ -31,7 +31,7 @@ async fn bbox_intersects_uses_the_geometry_index_in_sql() {
                 'data-evolution.enabled'='true',
                 'global-index.enabled'='true',
                 'scalar-index.search-mode'='fast',
-                'rtree-index.partition-row-count'='1'
+                'rtree-index.records-per-file'='1'
             )"
         ),
     )
@@ -110,7 +110,7 @@ async fn failed_build_removes_already_written_spatial_files() {
         "CREATE TABLE paimon.test_db.invalid_wkb (shape GEOMETRY) WITH (
             'row-tracking.enabled'='true',
             'data-evolution.enabled'='true',
-            'rtree-index.partition-row-count'='1'
+            'rtree-index.records-per-file'='1'
         )",
     )
     .await;

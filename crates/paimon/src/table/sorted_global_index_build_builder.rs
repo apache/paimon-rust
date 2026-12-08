@@ -36,7 +36,7 @@ use super::global_index_types::{normalize_queryable_global_index_type, BTREE_GLO
 use super::global_index_types::{BITMAP_GLOBAL_INDEX_TYPE, FM_GLOBAL_INDEX_TYPE};
 #[cfg(test)]
 use crate::btree::{make_key_comparator, serialize_datum};
-use crate::spec::{CoreOptions, Predicate};
+use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 #[cfg(test)]
 use crate::spec::{DataType, Datum};
 #[cfg(test)]
@@ -46,7 +46,7 @@ use crate::table::index_build::scalar::make_index_key_codec;
 use crate::table::index_build::scalar::ScalarIndexOptions;
 use crate::table::{CommitMessage, RowRange, Table, TableCommit};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 enum ShardWriteOptions {
     Scalar(ScalarIndexOptions),
@@ -140,17 +140,23 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         resolved_options.extend(self.options.clone());
         let core_options = CoreOptions::new(&resolved_options);
         super::global_index_build_common::validate_build_table(self.table)?;
-        let records_per_range = core_options.sorted_index_records_per_range()?;
-        let write_options = if index_type == super::global_index_types::RTREE_GLOBAL_INDEX_TYPE {
-            ShardWriteOptions::RTree(crate::rtree::RTreeIndexOptions::from_options(
-                &resolved_options,
-            )?)
-        } else {
-            ShardWriteOptions::Scalar(ScalarIndexOptions::from_options(
-                index_type,
-                &resolved_options,
-            )?)
-        };
+        let (records_per_range, write_options) =
+            if index_type == super::global_index_types::RTREE_GLOBAL_INDEX_TYPE {
+                (
+                    core_options.rtree_index_records_per_file()?,
+                    ShardWriteOptions::RTree(crate::rtree::RTreeIndexOptions::from_options(
+                        &resolved_options,
+                    )?),
+                )
+            } else {
+                (
+                    core_options.sorted_index_records_per_range()?,
+                    ShardWriteOptions::Scalar(ScalarIndexOptions::from_options(
+                        index_type,
+                        &resolved_options,
+                    )?),
+                )
+            };
 
         let index_fields = super::global_index_build_common::resolve_index_fields(
             self.table,
@@ -180,19 +186,43 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         let manifest_entries = view
             .manifest_entries(self.table, self.partition_filter.as_ref())
             .await?;
-        let mut index_schema = GlobalIndexSchema::new(self.table);
-        let mut retained_indexes = Vec::new();
-        let mut replaced_by_bucket = HashMap::new();
-        let unpartitioned = self.table.schema().partition_keys().is_empty();
-        for entry in view.index_entries() {
-            if matching_index_meta(
+        let matches_definition = |entry| {
+            matching_index_meta(
                 entry,
                 index_type,
                 index_field.id(),
                 extra_field_ids.as_deref(),
             )
             .is_some()
-                && !index_schema.compatible(&entry.index_file).await
+        };
+        let stale = if matches!(&write_options, ShardWriteOptions::RTree(_))
+            && self.table.schema().core_options().data_evolution_enabled()
+            && core_options.global_index_column_update_action()?
+                == GlobalIndexColumnUpdateAction::Ignore
+        {
+            let selected: Vec<_> = view
+                .index_entries()
+                .iter()
+                .filter(|entry| matches_definition(entry))
+                .collect();
+            super::global_index_freshness::stale_rtree_files(
+                self.table,
+                &manifest_entries,
+                &selected,
+                index_field,
+            )
+            .await?
+        } else {
+            HashSet::new()
+        };
+        let mut index_schema = GlobalIndexSchema::new(self.table);
+        let mut retained_indexes = Vec::new();
+        let mut replaced_by_bucket = HashMap::new();
+        let unpartitioned = self.table.schema().partition_keys().is_empty();
+        for entry in view.index_entries() {
+            if matches_definition(entry)
+                && (stale.contains(entry.index_file.file_name.as_str())
+                    || !index_schema.compatible(&entry.index_file).await)
             {
                 let partition = if unpartitioned {
                     Vec::new()

@@ -254,8 +254,8 @@ impl GlobalIndexScanner {
                 _ => unreachable!("normalized queryable global index type"),
             };
             let parsed_meta = if kind == GlobalIndexFileKind::RTree {
-                let (meta, header) = super::rtree_manifest::file_metadata(&entry.index_file)?;
-                GlobalIndexEntryMeta::RTree(meta, header)
+                let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
+                GlobalIndexEntryMeta::RTree(meta, footer)
             } else if kind == GlobalIndexFileKind::FM {
                 let (first_row_id, row_count) =
                     manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {

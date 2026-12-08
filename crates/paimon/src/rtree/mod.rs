@@ -24,9 +24,11 @@ mod bounds;
 mod format;
 mod options;
 mod reader;
+mod sort;
+mod writer;
+
 pub(crate) use format::Metadata;
 pub(crate) use options::RTreeReadContext;
-mod writer;
 
 pub use bounds::BoundingBox;
 pub use format::RTreeFileMeta;
@@ -35,18 +37,18 @@ pub use writer::{RTreeIndexWriter, RTreeOutput};
 
 use std::io;
 
-/// Build bounds matching the Java implementation.
+/// File layout and external sort budget for a single R-tree build shard.
 #[derive(Clone, Debug)]
 pub struct RTreeIndexOptions {
-    pub page_size: usize,
-    pub partition_rows: usize,
+    pub block_size: usize,
+    pub write_buffer_size: usize,
 }
 
 impl Default for RTreeIndexOptions {
     fn default() -> Self {
         Self {
-            page_size: 256,
-            partition_rows: 65_536,
+            block_size: 64 << 10,
+            write_buffer_size: 256 << 20,
         }
     }
 }
@@ -55,32 +57,29 @@ impl RTreeIndexOptions {
     pub(crate) fn from_options(
         options: &std::collections::HashMap<String, String>,
     ) -> crate::Result<Self> {
-        let defaults = Self::default();
-        let parse = |key: &str, default| -> crate::Result<usize> {
-            options.get(key).map_or(Ok(default), |value| {
-                value.parse().map_err(|_| crate::Error::ConfigInvalid {
-                    message: format!("Invalid {key}: {value}"),
-                })
-            })
-        };
         let result = Self {
-            page_size: parse("rtree-index.page-size", defaults.page_size)?,
-            partition_rows: parse("rtree-index.partition-row-count", defaults.partition_rows)?,
+            block_size: self::options::memory_size(
+                options,
+                "rtree-index.block-size",
+                Self::default().block_size,
+            )?,
+            write_buffer_size: crate::spec::CoreOptions::new(options).write_buffer_size()?,
         };
-        result.validate().map_err(|e| crate::Error::ConfigInvalid {
-            message: e.to_string(),
-        })?;
+        result
+            .page_size()
+            .map_err(|e| crate::Error::ConfigInvalid {
+                message: e.to_string(),
+            })?;
         Ok(result)
     }
 
-    fn validate(&self) -> io::Result<()> {
-        if !(2..=4096).contains(&self.page_size) || !(1..=1_048_576).contains(&self.partition_rows)
-        {
+    fn page_size(&self) -> io::Result<usize> {
+        if !(format::page_bytes(2)..=i32::MAX as usize).contains(&self.block_size) {
             return Err(invalid(
-                "R-tree page size or partition row count is out of range",
+                "rtree-index.block-size must be in [92 B, i32::MAX B]",
             ));
         }
-        Ok(())
+        Ok((self.block_size - format::PAGE_OVERHEAD) / format::ENTRY_SIZE)
     }
 }
 

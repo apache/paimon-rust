@@ -845,17 +845,17 @@ impl GlobalIndexScanner {
                                 bitmap_cmp.as_ref(),
                             ),
                             GlobalIndexFileKind::RTree => {
-                                let super::entry::GlobalIndexEntryMeta::RTree(_, header) =
+                                let super::entry::GlobalIndexEntryMeta::RTree(_, footer) =
                                     &entry.meta
                                 else {
                                     unreachable!("R-tree metadata")
                                 };
                                 match op {
-                                    PredicateOperator::IsNull => header.nulls > 0,
-                                    PredicateOperator::IsNotNull => header.non_nulls > 0,
+                                    PredicateOperator::IsNull => footer.nulls > 0,
+                                    PredicateOperator::IsNotNull => footer.non_nulls > 0,
                                     PredicateOperator::BBoxIntersects => bounds
                                         .as_ref()
-                                        .is_some_and(|q| q.intersects(&header.bounds)),
+                                        .is_some_and(|q| q.intersects(&footer.bounds)),
                                     _ => false,
                                 }
                             }

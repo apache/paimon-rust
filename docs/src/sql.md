@@ -2147,12 +2147,22 @@ An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
 the column's coordinate system. Touching envelopes match. Empty geometries have
 no envelope but still match `IS NOT NULL`. SQL returns null for a null argument.
-The reader and writer use the [Apache Paimon R-tree V1 file format](https://github.com/apache/paimon/blob/79b8ec4788e2cd8ed87b1745d5ca54aa8db0e293/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1). Exact shape intersection
-requires a separate geometry predicate.
+The reader and writer use the [Apache Paimon R-tree V1 footer format](https://github.com/apache/paimon/blob/0e4aa2a7b7fd48dc4287e72e93e62400f577b1c4/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1).
+Drop and rebuild R-tree indexes written with the earlier header format before
+querying them with this version. Exact shape intersection requires a separate
+geometry predicate.
+
+Each build shard with source rows produces one R-tree file. Null and empty
+geometries count toward the shard size. The build stages envelopes on disk and
+spills the Hilbert sort when it exceeds `write-buffer-size`.
 
 A bbox lookup in `fast` mode returns matches from indexed ranges. In `full` and
 `detail`, the scan also checks original geometries in uncovered ranges. A covered
 range with zero matches needs no additional scan.
+
+For manually managed indexes, run the R-tree build again after changing an
+indexed geometry with `global-index.column-update-action=IGNORE`. The build
+refreshes the affected ranges.
 
 Full-text global indexes support character-string columns and serve the
 [`full_text_search`](#full-text-search) function. The build splits the table's
@@ -4239,7 +4249,7 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `fields.<column>.global-index.vector.index-type` | required for declared vector columns | Vector algorithm, such as `diskann` or `ivf-flat`. Changes replace incompatible payloads atomically during maintenance. |
 | `fields.<column>.global-index.vector.distance-metric` | `inner_product` | Vector distance metric for builds and FULL/DETAIL raw fallback: `inner_product`, `cosine`, or `l2`. Changes replace incompatible payloads atomically during maintenance. |
 | `global-index.row-count-per-shard` | `100000` | Maximum row count per vector global-index shard. |
-| `sorted-index.records-per-range` | `100000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard; falls back to legacy `btree-index.records-per-range`. |
+| `sorted-index.records-per-file` | `25000000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard. The fallback keys are `sorted-index.records-per-range` and `btree-index.records-per-range`. |
 | `btree-index.block-size` | `64kb` | Target BTree data-block size. |
 | `btree-index.file-version` | `1` | BTree file version to write: `1` or `2`. V2 uses adaptive postings and requires V2-capable readers. |
 | `btree-index.bloom-filter.enabled` | `false` | Writes a Bloom filter used to avoid BTree data-block reads for missing equality and `IN` keys. |
@@ -4251,11 +4261,10 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `multivalue-index.dictionary-block-size` | `16kb` | Target multivalue dictionary-block size. |
 | `multivalue-index.compression` | `none` | Multivalue dictionary/index block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `multivalue-index.compression-level` | `1` | Multivalue compression level (used by codecs that support levels). |
-| `rtree-index.page-size` | `256` | Entries per packed page (2 to 4096). |
-| `rtree-index.partition-row-count` | `65536` | Source rows per physical R-tree file (1 to 1048576). |
-| `rtree-index.read-cache-size` | `8 MiB` | Shared page-cache budget. Zero disables caching. |
-| `rtree-index.read-batch-size` | `1 MiB` | Maximum bytes per coalesced read (4 KiB to 16 MiB, with at least one page per read). |
-| `rtree-index.read-file-concurrency` | `4` | Maximum concurrent file traversals sharing an index read context. |
+| `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per R-tree shard and file. |
+| `rtree-index.block-size` | `64 KiB` | Maximum size of a leaf or branch page. The minimum is 92 bytes. |
+| `rtree-index.cache-size` | `128 MiB` | Shared block cache budget. Zero disables the shared cache. |
+| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 | `fm-index.partition-size` | `16mb` | Maximum encoded symbol count targeted by each FM partition. A single encoded value must be smaller than this limit. |
 | `fm-index.partition-row-count` | `100000` | Maximum row count per FM partition. |
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |

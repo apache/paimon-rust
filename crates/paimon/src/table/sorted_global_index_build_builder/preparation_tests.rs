@@ -133,6 +133,149 @@ async fn update_name(table: &Table, value: &str) -> Vec<CommitMessage> {
 }
 
 #[tokio::test]
+async fn rtree_refreshes_only_shards_with_changed_geometry_under_ignore() {
+    use crate::spec::{GeometryType, IndexManifest, ROW_ID_FIELD_NAME};
+    use arrow_array::{ArrayRef, BinaryArray};
+    use std::collections::BTreeMap;
+
+    fn points(xs: &[f64]) -> BinaryArray {
+        BinaryArray::from_iter_values(xs.iter().map(|&x| {
+            let mut wkb = vec![1, 1, 0, 0, 0];
+            wkb.extend_from_slice(&x.to_le_bytes());
+            wkb.extend_from_slice(&0.0_f64.to_le_bytes());
+            wkb
+        }))
+    }
+
+    async fn index_files(table: &Table) -> BTreeMap<i64, String> {
+        let manager = table.snapshot_manager();
+        let latest = manager.get_latest_snapshot().await.unwrap().unwrap();
+        let path = manager.manifest_path(latest.index_manifest().unwrap());
+        let entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+        let count = entries.len();
+        let by_start = entries
+            .into_iter()
+            .map(|entry| {
+                let file = entry.index_file;
+                let meta = file.global_index_meta.unwrap();
+                (meta.row_range_start, file.file_name)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(by_start.len(), count);
+        by_start
+    }
+
+    async fn write_update(table: &Table, id: &str, batch: RecordBatch) {
+        let update = table.new_write_builder().new_update().unwrap();
+        let messages = update
+            .update_by_arrow_with_row_id(vec![batch])
+            .await
+            .unwrap();
+        TableCommit::new(table.clone(), id.into())
+            .commit(messages)
+            .await
+            .unwrap();
+    }
+
+    for auto_index in [false, true] {
+        let mut schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column(
+                "geom",
+                DataType::Geometry(GeometryType::new("EPSG:3857").unwrap()),
+            )
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", "true")
+            .option("global-index.column-update-action", "IGNORE")
+            .option("scalar-index.search-mode", "fast")
+            .option("rtree-index.records-per-file", "2");
+        if auto_index {
+            schema = schema
+                .option("global-index.rtree.index-columns", "geom")
+                .option("write-only", "false");
+        }
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "spatial_refresh"),
+            format!("memory:/rtree-refresh-{auto_index}"),
+            TableSchema::new(0, &schema.build().unwrap()),
+            None,
+        );
+        // An update rewrites the projected column over its source file's range.
+        // Use a separate source file for each shard so the second stays untouched.
+        for (first, xs) in [(0, [10.0, 0.0]), (2, [0.0, 30.0])] {
+            let batch = RecordBatch::try_new(
+                crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+                vec![
+                    Arc::new(Int32Array::from(vec![first, first + 1])),
+                    Arc::new(points(&xs)),
+                ],
+            )
+            .unwrap();
+            let user = format!("insert-{first}");
+            let mut writer = TableWrite::new(&table, user.clone()).unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            TableCommit::new(table.clone(), user)
+                .commit(writer.prepare_commit().await.unwrap())
+                .await
+                .unwrap();
+        }
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("geom").with_index_type("rtree");
+        if !auto_index {
+            assert_eq!(builder.execute().await.unwrap(), 2);
+        }
+
+        let bounds = PredicateBuilder::new(table.schema().fields())
+            .bbox_intersects("geom", 0.0, 0.0, 0.0, 0.0)
+            .unwrap();
+        assert_eq!(read_ids(&table, bounds.clone()).await, vec![1, 2]);
+        let original = index_files(&table).await;
+        assert_eq!(original.keys().copied().collect::<Vec<_>>(), [0, 2]);
+
+        write_update(
+            &table,
+            "update-id",
+            RecordBatch::try_from_iter([
+                (
+                    ROW_ID_FIELD_NAME,
+                    Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+                ),
+                ("id", Arc::new(Int32Array::from(vec![10])) as ArrayRef),
+            ])
+            .unwrap(),
+        )
+        .await;
+        if !auto_index {
+            assert_eq!(builder.execute().await.unwrap(), 0);
+        }
+        assert_eq!(index_files(&table).await, original);
+
+        write_update(
+            &table,
+            "update-geometry",
+            RecordBatch::try_from_iter([
+                (
+                    ROW_ID_FIELD_NAME,
+                    Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef,
+                ),
+                ("geom", Arc::new(points(&[0.0, 100.0])) as ArrayRef),
+            ])
+            .unwrap(),
+        )
+        .await;
+        if !auto_index {
+            assert_eq!(builder.execute().await.unwrap(), 1);
+        }
+        let refreshed = index_files(&table).await;
+        assert_ne!(refreshed[&0], original[&0]);
+        assert_eq!(refreshed[&2], original[&2]);
+        assert_eq!(read_ids(&table, bounds).await, vec![2, 10]);
+        assert_eq!(builder.execute().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn staged_indexes_reject_target_column_changes_and_preserve_files() {
     for kind in ["btree", "bitmap"] {
         for same_commit in [false, true] {

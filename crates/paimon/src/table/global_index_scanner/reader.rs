@@ -340,10 +340,9 @@ impl GlobalIndexScanner {
                     vec![crate::rtree::RTreeFileSource { meta, reader }],
                     (entry.row_range_end - entry.row_range_start + 1) as u64,
                     context.cache.clone(),
-                    context.batch_bytes,
+                    crate::rtree::RTreeIndexReader::DEFAULT_BATCH_BYTES,
                 )
-                .map_err(|e| Self::query_error(entry, e))?
-                .with_permits(context.permits.clone());
+                .map_err(|e| Self::query_error(entry, e))?;
                 Ok(OpenedGlobalIndexReader::RTree(reader))
             }
             GlobalIndexFileKind::FM => self
