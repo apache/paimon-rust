@@ -22,7 +22,7 @@ use aws_lc_rs::cipher::{
     self, DecryptionContext, EncryptionContext, PaddedBlockDecryptingKey, PaddedBlockEncryptingKey,
     UnboundCipherKey,
 };
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, LargeBinaryBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
@@ -103,7 +103,8 @@ impl ScalarUDFImpl for AesFunction {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Binary)
+        // Keep wide offsets when DataFusion expands a folded decryption result.
+        Ok(DataType::LargeBinary)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -129,7 +130,7 @@ impl ScalarUDFImpl for AesFunction {
                 array.as_binary::<i64>().value(argument_row(index, row))
             })
         };
-        let mut output = BinaryBuilder::new();
+        let mut output = LargeBinaryBuilder::new();
         // Even literal encryption arguments must generate a fresh IV per row.
         let rows = if scalar_result { 1 } else { args.number_rows };
         for row in 0..rows {
@@ -153,7 +154,6 @@ impl ScalarUDFImpl for AesFunction {
                 }
                 Operation::Decrypt => mode.decrypt(input, key, binary_at(4, row))?,
             };
-            check_output_size(output.values_slice().len(), value.len())?;
             output.append_value(value);
         }
         let output: ArrayRef = Arc::new(output.finish());
@@ -331,15 +331,6 @@ fn invalid(message: &str) -> DataFusionError {
     DataFusionError::Execution(message.to_string())
 }
 
-fn check_output_size(current_bytes: usize, value_bytes: usize) -> Result<()> {
-    if current_bytes.saturating_add(value_bytes) > i32::MAX as usize {
-        return Err(invalid(
-            "AES result exceeds the Arrow Binary array size limit",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,15 +347,5 @@ mod tests {
         let arrays = argument_arrays(&args, 2).unwrap();
         assert!(Arc::ptr_eq(&arrays[0], &column));
         assert_eq!(arrays[1].len(), 1);
-    }
-
-    #[test]
-    fn aes_checks_total_output_bytes_before_appending() {
-        let limit = i32::MAX as usize;
-        check_output_size(limit - 1, 1).unwrap();
-        assert!(matches!(
-            check_output_size(limit - 1, 2),
-            Err(DataFusionError::Execution(_))
-        ));
     }
 }

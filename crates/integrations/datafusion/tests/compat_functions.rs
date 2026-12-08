@@ -281,6 +281,33 @@ async fn aes_uses_each_rows_values_with_scalar_parameters() {
 }
 
 #[tokio::test]
+async fn aes_uses_wide_offsets_in_output_batches() {
+    use datafusion::arrow::datatypes::DataType;
+
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql(
+            "SELECT aes_encrypt('hello', '0123456789abcdef'),
+                    aes_decrypt(unbase64('3lmwu+Mw0H3fi5NDvcu9lg=='), '1234567890abcdef', 'ECB', 'PKCS')
+             FROM (VALUES (1), (2)) AS t(id)",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    for batch in &batches {
+        for column in batch.columns() {
+            assert_eq!(column.data_type(), &DataType::LargeBinary);
+        }
+    }
+}
+
+#[tokio::test]
 async fn aes_requires_binary_or_string_parameters() {
     let ctx = SQLContext::new();
     for (expression, argument) in [

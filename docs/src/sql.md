@@ -2864,7 +2864,8 @@ automatically. Use a unique IV for each encryption with a given GCM key.
 ECB requires the IV to be omitted or empty. Nonempty AAD is supported only
 in GCM and must match during encryption and decryption.
 Pass the full ciphertext to `aes_decrypt`, including the IV and authentication
-tag when present.
+tag when present. Both functions return binary values with 64-bit Arrow offsets
+(`LargeBinary`).
 
 ### Column Projection
 
