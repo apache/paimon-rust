@@ -30,6 +30,8 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::SessionContext;
 
+use crate::spark_functions::decoded;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Operation {
     Encrypt,
@@ -78,15 +80,26 @@ impl ScalarUDFImpl for AesFunction {
                 self.name()
             )));
         }
-        Ok((0..types.len())
-            .map(|index| {
+        types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| {
+                // Wide offsets avoid narrowing view arrays before the UDF runs.
                 if matches!(index, 2 | 3) {
-                    DataType::Utf8
+                    return Ok(DataType::LargeUtf8);
+                }
+                let data_type = decoded(data_type);
+                if data_type.is_binary() || data_type.is_string() || data_type.is_null() {
+                    Ok(DataType::LargeBinary)
                 } else {
-                    DataType::Binary
+                    Err(DataFusionError::Plan(format!(
+                        "{} argument {} requires binary or string input, got {data_type}",
+                        self.name(),
+                        index + 1
+                    )))
                 }
             })
-            .collect())
+            .collect()
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
@@ -99,14 +112,14 @@ impl ScalarUDFImpl for AesFunction {
             .iter()
             .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let input = arrays[0].as_binary::<i32>();
-        let key = arrays[1].as_binary::<i32>();
-        let names = arrays.get(2).map(|array| array.as_string::<i32>());
-        let paddings = arrays.get(3).map(|array| array.as_string::<i32>());
+        let input = arrays[0].as_binary::<i64>();
+        let key = arrays[1].as_binary::<i64>();
+        let names = arrays.get(2).map(|array| array.as_string::<i64>());
+        let paddings = arrays.get(3).map(|array| array.as_string::<i64>());
         let binary_at = |index: usize, row: usize| {
             arrays
                 .get(index)
-                .map_or(&[][..], |array| array.as_binary::<i32>().value(row))
+                .map_or(&[][..], |array| array.as_binary::<i64>().value(row))
         };
         let mut output = BinaryBuilder::new();
         // Even literal encryption arguments must generate a fresh IV per row.
@@ -132,6 +145,7 @@ impl ScalarUDFImpl for AesFunction {
                 }
                 Operation::Decrypt => mode.decrypt(input.value(row), key, binary_at(4, row))?,
             };
+            check_output_size(output.values_slice().len(), value.len())?;
             output.append_value(value);
         }
         let output: ArrayRef = Arc::new(output.finish());
@@ -293,4 +307,28 @@ impl Mode {
 
 fn invalid(message: &str) -> DataFusionError {
     DataFusionError::Execution(message.to_string())
+}
+
+fn check_output_size(current_bytes: usize, value_bytes: usize) -> Result<()> {
+    if current_bytes.saturating_add(value_bytes) > i32::MAX as usize {
+        return Err(invalid(
+            "AES result exceeds the Arrow Binary array size limit",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes_checks_total_output_bytes_before_appending() {
+        let limit = i32::MAX as usize;
+        check_output_size(limit - 1, 1).unwrap();
+        assert!(matches!(
+            check_output_size(limit - 1, 2),
+            Err(DataFusionError::Execution(_))
+        ));
+    }
 }

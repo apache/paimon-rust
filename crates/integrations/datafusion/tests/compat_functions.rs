@@ -238,6 +238,39 @@ async fn aes_reads_spark_ciphertexts_and_authenticates_gcm() {
 }
 
 #[tokio::test]
+async fn aes_requires_binary_or_string_parameters() {
+    let ctx = SQLContext::new();
+    for (expression, argument) in [
+        ("aes_encrypt(42, '0123456789abcdef')", 1),
+        ("aes_encrypt('hello', 42)", 2),
+        (
+            "aes_encrypt('hello', '0123456789abcdef', 'GCM', 'DEFAULT', 42)",
+            5,
+        ),
+        (
+            "aes_encrypt('hello', '0123456789abcdef', 'GCM', 'DEFAULT', '', 42)",
+            6,
+        ),
+        (
+            "aes_decrypt(X'00', '0123456789abcdef', 'GCM', 'DEFAULT', 42)",
+            5,
+        ),
+    ] {
+        assert_error(
+            &ctx,
+            expression,
+            &format!("argument {argument} requires binary or string input"),
+        )
+        .await;
+    }
+
+    assert_true(&ctx, &[
+        "hex(aes_decrypt(aes_encrypt(arrow_cast(X'00FF', 'FixedSizeBinary(2)'), '0123456789abcdef'), '0123456789abcdef')) = '00FF'",
+        "hex(aes_decrypt(aes_encrypt(arrow_cast(X'00FF', 'BinaryView'), '0123456789abcdef'), '0123456789abcdef')) = '00FF'",
+    ]).await;
+}
+
+#[tokio::test]
 async fn binary_encoding_preserves_non_utf8_bytes_across_arrow_types() {
     let ctx = SQLContext::new();
     assert_true(&ctx, &[

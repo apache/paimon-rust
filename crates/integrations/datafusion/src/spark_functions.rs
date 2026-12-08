@@ -346,7 +346,7 @@ impl Inputs {
         Self { signature, inner }
     }
 }
-fn decoded(mut ty: &DataType) -> &DataType {
+pub(crate) fn decoded(mut ty: &DataType) -> &DataType {
     loop {
         ty = match ty {
             DataType::Dictionary(_, value) => value,
