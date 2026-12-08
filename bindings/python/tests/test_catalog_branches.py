@@ -318,7 +318,7 @@ def test_truncated_http_errors_keep_status(catalog, code, budget_exceeded):
     with pytest.raises(CatalogError) as raised:
         native.list_branches(table)
     assert raised.value.code == code
-    assert "failed to read response" in raised.value.message
+    assert "message length" in raised.value.message
     assert len(requests) == (1 if budget_exceeded else 6)
 
 
@@ -332,7 +332,7 @@ def test_truncated_error_does_not_retry_permanent_status_or_mutations(catalog, o
     with pytest.raises(CatalogError) as raised:
         getattr(native, operation)("db.truncated_%d" % code, *args)
     assert raised.value.code == code
-    assert "failed to read response" in raised.value.message
+    assert "message length" in raised.value.message
     assert len(requests) == 1
 
 

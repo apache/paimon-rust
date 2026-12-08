@@ -78,6 +78,7 @@ impl HttpClient {
                 .expect("the default User-Agent is visible ASCII")
         });
         reqwest::Client::builder()
+            .use_native_tls()
             // Java and PyPaimon allow three minutes for connection and response
             // reads. A short total deadline aborts otherwise valid REST calls.
             .connect_timeout(Duration::from_secs(180))
@@ -163,7 +164,7 @@ impl HttpClient {
                         &mut remaining_wait,
                         log_path,
                     )
-                    .await?
+                    .await
                     {
                         continue;
                     }
@@ -206,7 +207,7 @@ impl HttpClient {
                         &mut remaining_wait,
                         log_path,
                     )
-                    .await?
+                    .await
                     {
                         continue;
                     }
@@ -239,13 +240,13 @@ impl HttpClient {
         attempt: u32,
         remaining_wait: &mut Duration,
         path: &str,
-    ) -> Result<bool> {
+    ) -> bool {
         if attempt == 5 || error.is_timeout() || !Self::retryable_transport_error(error) {
-            return Ok(false);
+            return false;
         }
         let (delay, jitter, retry_count, retry_limit) = if error.is_connect() {
             if *retries == 2 {
-                return Ok(false);
+                return false;
             }
             let delay = Duration::from_millis(rand::thread_rng().gen_range(100..=200) << *retries);
             *retries += 1;
@@ -255,7 +256,7 @@ impl HttpClient {
             (delay, Self::retry_jitter(delay), attempt + 1, 5)
         };
         let Some(delay) = Self::bounded_retry_delay(delay, jitter, remaining_wait) else {
-            return Ok(false);
+            return false;
         };
         let reason = if error.is_connect() {
             "connect"
@@ -268,7 +269,7 @@ impl HttpClient {
             "Retrying REST GET {path} after {reason} failure ({retry_count}/{retry_limit}), waiting {delay:?}"
         );
         tokio::time::sleep(delay).await;
-        Ok(true)
+        true
     }
 
     fn retry_jitter(delay: Duration) -> Duration {
@@ -371,6 +372,7 @@ impl HttpClient {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Duration {
         if let Some(value) = retry_after {
+            let value = value.trim();
             let delay = value
                 .parse::<u64>()
                 .ok()
@@ -536,7 +538,15 @@ impl HttpClient {
         let status = resp.status();
         let text = match resp.text().await {
             Ok(text) => text,
-            Err(error) if !status.is_success() => format!("failed to read response: {error}"),
+            Err(error) if !status.is_success() => {
+                let mut message = format!("failed to read response: {error}");
+                let mut source = std::error::Error::source(&error);
+                while let Some(cause) = source {
+                    message.push_str(&format!(": {cause}"));
+                    source = cause.source();
+                }
+                message
+            }
             Err(error) => {
                 return Err(Error::UnexpectedError {
                     message: "failed to read response".to_string(),
@@ -660,6 +670,13 @@ mod tests {
                             31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 174, 5, 0, 67, 191, 166, 163, 2,
                         ])
                         .await;
+                    continue;
+                }
+                if action == "timeout_error_body" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Test\r\nContent-Length: 100\r\nRetry-After: 3600\r\nConnection: close\r\n\r\n"
+                    ).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 if action == "timeout_headers" || action == "timeout_body" {
@@ -825,21 +842,27 @@ mod tests {
 
     #[tokio::test]
     async fn get_retry_budgets_are_bounded() {
+        let mut cases = tokio::task::JoinSet::new();
         for (actions, expected) in [
             (vec!["disconnect"], 6),
             (vec!["truncated"], 6),
             (vec!["503"], 6),
             (vec!["503", "disconnect", "truncated", "503"], 6),
         ] {
-            let (client, received, server) = flaky_server(actions, "1").await;
-            let result = tokio::time::timeout(
-                Duration::from_secs(45),
-                client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
-            )
-            .await;
-            server.abort();
-            assert!(result.unwrap().is_err());
-            assert_eq!(received.lock().unwrap().len(), expected);
+            cases.spawn(async move {
+                let (client, received, server) = flaky_server(actions, "1").await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(45),
+                    client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+                )
+                .await;
+                server.abort();
+                assert!(result.unwrap().is_err());
+                assert_eq!(received.lock().unwrap().len(), expected);
+            });
+        }
+        while let Some(result) = cases.join_next().await {
+            result.unwrap();
         }
     }
 
@@ -931,7 +954,7 @@ mod tests {
                 assert!(matches!(
                     result.unwrap(),
                     Err(Error::RestApi { source })
-                        if source.to_string().contains("failed to read response")
+                        if source.to_string().contains("message length")
                             && match source {
                                 RestError::ServiceUnavailable { .. } => status == 503,
                                 RestError::Unexpected { code, .. } => code == status,
@@ -941,6 +964,26 @@ mod tests {
                 assert_eq!(received.lock().unwrap().len(), expected_requests);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn error_body_timeout_keeps_status_and_cause() {
+        let (mut client, received, server) = flaky_server(vec!["timeout_error_body"], "3600").await;
+        client.client = reqwest::Client::builder()
+            .use_native_tls()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(30))
+            .build()
+            .unwrap();
+        let error = client
+            .get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(matches!(error, Error::RestApi {
+            source: RestError::ServiceUnavailable { message }
+        } if message.contains("timed out")));
+        assert_eq!(received.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -954,15 +997,10 @@ mod tests {
             .unwrap_err();
         let mut retries = 0;
         let mut remaining = Duration::ZERO;
-        assert!(!HttpClient::retry_get_error(
-            &error,
-            &mut retries,
-            0,
-            &mut remaining,
-            "/v1/config"
-        )
-        .await
-        .unwrap());
+        assert!(
+            !HttpClient::retry_get_error(&error, &mut retries, 0, &mut remaining, "/v1/config")
+                .await
+        );
         let original_message = error.to_string();
         let error = Error::UnexpectedError {
             message: "http get failed".to_string(),
@@ -1159,6 +1197,10 @@ mod tests {
         let now = chrono::DateTime::parse_from_rfc3339("1994-11-06T08:49:34Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
+        assert_eq!(
+            HttpClient::retry_delay(Some(" 3 "), 0, now),
+            Duration::from_secs(3)
+        );
         for header in [
             "Sun, 06 Nov 1994 08:49:37 GMT",
             "Sunday, 06-Nov-94 08:49:37 GMT",
