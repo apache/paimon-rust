@@ -34,6 +34,7 @@ vortex = ["paimon/vortex"]
 [dependencies]
 arrow-select = { workspace = true }
 async-trait = "0.1"
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.22"
 bigdecimal = "0.4"
 cap-std = "4.0.3"

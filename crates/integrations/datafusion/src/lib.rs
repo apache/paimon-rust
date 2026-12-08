@@ -36,6 +36,7 @@
 //! This version supports partition predicate pushdown by extracting
 //! translatable partition-only conjuncts from DataFusion filters.
 
+mod aes_functions;
 mod approx_percentile;
 mod binary_cast;
 mod blob_descriptor_functions;

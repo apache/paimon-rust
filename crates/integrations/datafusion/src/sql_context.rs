@@ -202,6 +202,7 @@ impl SQLContextBuilder {
         ));
         crate::compat_functions::register_compat_functions(&ctx);
         crate::binary_cast::register(&ctx);
+        crate::aes_functions::register(&ctx);
         crate::lateral_views::register(&ctx);
         crate::scalar_compat::register(&ctx);
         crate::scalar_extra::register(&ctx);

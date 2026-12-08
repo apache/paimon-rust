@@ -2846,6 +2846,7 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `typeof(value)` | Returns SQL-style names for common scalar, array, map, struct and Variant types, including typed NULLs. Other Arrow types retain their Arrow type labels. |
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
+| `aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `aes_decrypt(input, key[, mode[, padding[, aad]]])` | Read and write Spark AES ciphertext. GCM is the default. CBC and ECB use PKCS padding. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
 | `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length, one-dimensional numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
@@ -2857,6 +2858,16 @@ resolves a registered or REST catalog function of the same name first.
 Split patterns follow the same Rust regex restrictions as the other regex
 compatibility functions. SQLContext's `date` alias follows native DataFusion
 behavior when session configuration changes.
+
+AES accepts binary values or UTF-8 text for the input, key, IV, and AAD. Keys
+must contain 16, 24, or 32 bytes. GCM uses a 12-byte IV and CBC uses a 16-byte
+IV. In either mode, omit the IV or pass an empty value to generate one
+automatically. Use a unique IV for each encryption with a given GCM key.
+ECB requires the IV to be omitted or empty. Nonempty AAD is supported only
+in GCM and must match during encryption and decryption.
+Pass the full ciphertext to `aes_decrypt`, including the IV and authentication
+tag when present. Both functions return binary values with 64-bit Arrow offsets
+(`LargeBinary`).
 
 ### Column Projection
 
