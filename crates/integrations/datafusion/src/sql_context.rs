@@ -189,7 +189,7 @@ impl SQLContextBuilder {
         if let Some(runtime_env) = self.runtime_env {
             state_builder = state_builder.with_runtime_env(runtime_env);
         }
-        // EXTRACT and SUBSTRING bypass the registry; apply the same adapters to their syntax.
+        // Apply Paimon adapters to syntax that bypasses the function registry.
         state_builder
             .expr_planners()
             .get_or_insert_with(Vec::new)
@@ -548,10 +548,33 @@ impl SQLContext {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
             let regex_changed = crate::regex_operators::rewrite(&mut statements[0]);
             let lateral_changed = crate::lateral_views::rewrite(&mut statements[0])?;
-            // Query expansion resolves catalog functions before applying compatibility syntax.
-            let compat_changed = !expands_functions
-                && crate::expression_compat::rewrite(&mut statements[0], &self.ctx.state())?;
             let state = self.ctx.state();
+            let compat_changed = if expands_functions {
+                let namespace = &state.config_options().catalog;
+                let catalog = self
+                    .catalogs
+                    .get(&namespace.default_catalog)
+                    .map(Arc::as_ref);
+                let projection_explode =
+                    crate::expression_compat::has_projection_explode(&statements[0])
+                        && crate::sql_function::can_use_fallback(
+                            &state,
+                            catalog,
+                            &namespace.default_schema,
+                            "explode",
+                        )
+                        .await?;
+                crate::expression_compat::rewrite_with_array_fallbacks(
+                    &mut statements[0],
+                    &state,
+                    crate::expression_compat::ArrayFallbacks {
+                        projection_explode,
+                        cosine_similarity: false,
+                    },
+                )?
+            } else {
+                crate::expression_compat::rewrite(&mut statements[0], &state)?
+            };
             // Queries and temporary view bodies resolve after SQL function expansion below.
             let max_pt_changed = if expands_functions
                 || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
@@ -2679,12 +2702,14 @@ impl SQLContext {
                 self.ctx.enable_ident_normalization(),
             )?;
             let state = self.ctx.state();
-            let query_sql = crate::sql_function::bind_view_query(
+            let query_sql = crate::sql_function::bind_temp_view_query(
                 &state,
                 &query_sql,
+                &self.catalogs,
                 &state.config_options().catalog.default_catalog,
                 &state.config_options().catalog.default_schema,
-            )?;
+            )
+            .await?;
             let (df, reads_metadata) = crate::partition_functions::track_metadata_reads(async {
                 let expanded_query = crate::sql_function::expand_sql(
                     &state,
@@ -7143,6 +7168,77 @@ mod tests {
                 .unwrap();
             assert_eq!(answers.values().as_ref(), &[42], "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn cosine_similarity_checks_the_catalog_before_using_its_builtin() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql(
+            "CREATE FUNCTION paimon.owner.score(x BIGINT) RETURNS DOUBLE \
+             RETURN cosine_similarity([x,0], [1,0])",
+        )
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TEMP VIEW builtin_score AS SELECT cosine_similarity([1,0], [1,0]) AS score",
+        )
+        .await
+        .unwrap();
+        ctx.sql("CREATE FUNCTION cosine_similarity(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW custom_score AS SELECT cosine_similarity(41) AS score")
+            .await
+            .unwrap();
+
+        let batches = ctx
+            .sql(
+                "SELECT cosine_similarity(41) AS direct, paimon.owner.score(1) AS owner_score, \
+                 b.score AS builtin, c.score AS stored \
+                 FROM builtin_score b CROSS JOIN custom_score c",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [
+                ScalarValue::Int64(Some(42)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Int64(Some(42)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_function_expansion_preserves_compatibility_projection_names() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION custom_echo(x STRING) RETURNS STRING RETURN x")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql(
+                r#"SELECT "custom_echo('abc') LIKE 'a%' ESCAPE '!'" FROM
+                   (SELECT custom_echo('abc') LIKE 'a%' ESCAPE '!') AS t"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Boolean(Some(true)),
+        );
     }
 
     #[tokio::test]

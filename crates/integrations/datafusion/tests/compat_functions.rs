@@ -58,6 +58,8 @@ async fn cosine_similarity_preserves_sign_and_vector_magnitude_independence() {
             "cosine_similarity([1, 0], [1e-17, 1]) > 0.0",
             "cosine_similarity([1e200], [1e-200]) = 1.0",
             "cosine_similarity([1e200], [1e200]) = 1.0",
+            "cosine_similarity(arrow_cast([1,0], 'ListView(Int64)'), [1,0]) = 1.0",
+            "cosine_similarity(arrow_cast([1,0], 'LargeListView(Int64)'), [1,0]) = 1.0",
             "cosine_similarity([1, 0], [0, 0]) IS NULL",
             "cosine_similarity([1, NULL], [1, 0]) IS NULL",
             "cosine_similarity(NULL, [1, 0]) IS NULL",
@@ -65,6 +67,18 @@ async fn cosine_similarity_preserves_sign_and_vector_magnitude_independence() {
     )
     .await;
     assert_error(&ctx, "cosine_similarity([1, 0], [1])", "same length").await;
+    assert_error(
+        &ctx,
+        "cosine_similarity([[1]], [[1]])",
+        "one-dimensional numeric arrays",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "cosine_similarity(['1'], ['1'])",
+        "one-dimensional numeric arrays",
+    )
+    .await;
 }
 
 #[tokio::test]

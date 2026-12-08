@@ -18,6 +18,8 @@
 use datafusion::common::ScalarValue;
 use paimon_datafusion::SQLContext;
 
+mod common;
+
 #[tokio::test]
 async fn explode_in_projection_skips_empty_and_null_arrays() {
     let ctx = SQLContext::new();
@@ -51,11 +53,45 @@ async fn explode_in_projection_preserves_its_default_column_name() {
     assert_eq!(
         rows(
             &ctx,
-            "SELECT col FROM (SELECT (explode([label LIKE '_%' ESCAPE '!'])) \
-             FROM (VALUES ('ab')) AS t(label)) AS expanded",
+            r#"SELECT col FROM (SELECT ("explode"([label LIKE '_%' ESCAPE '!']))
+               FROM (VALUES ('ab')) AS t(label)) AS expanded"#,
         )
         .await,
         vec![vec!["true"]],
+    );
+}
+
+#[tokio::test]
+async fn explode_in_projection_works_in_native_and_temporary_views() {
+    let (_warehouse, ctx) = common::setup_sql_context().await;
+    for (ddl, name) in [
+        ("CREATE VIEW", "datafusion.public.native_exploded"),
+        ("CREATE TEMP VIEW", "temp_exploded"),
+    ] {
+        ctx.sql(&format!("{ddl} {name} AS SELECT explode([2,1])"))
+            .await
+            .unwrap_or_else(|error| panic!("{ddl} {name}: {error}"));
+        assert_eq!(
+            rows(&ctx, &format!("SELECT col FROM {name} ORDER BY col")).await,
+            vec![vec!["1"], vec!["2"]],
+        );
+    }
+}
+
+#[tokio::test]
+async fn explode_in_projection_does_not_call_a_registered_unnest() {
+    let ctx = SQLContext::new();
+    let cardinality = ctx.ctx().state().scalar_functions()["cardinality"].clone();
+    ctx.ctx()
+        .register_udf(cardinality.as_ref().clone().with_aliases(["unnest"]));
+
+    assert_eq!(
+        rows(
+            &ctx,
+            "SELECT explode([1,2]), unnest([10,20,30]) AS size ORDER BY col",
+        )
+        .await,
+        vec![vec!["1", "3"], vec!["2", "3"]],
     );
 }
 

@@ -2847,12 +2847,13 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
-| `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
+| `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length, one-dimensional numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
 
 Except for `typeof` and `size`, NULL inputs produce NULL. SIZE returns -1 for
 NULL collections. Empty collections have size zero.
-These functions are registered locally and do not require REST function metadata.
+These functions are implemented locally. For `cosine_similarity`, SQLContext
+resolves a registered or REST catalog function of the same name first.
 Split patterns follow the same Rust regex restrictions as the other regex
 compatibility functions. SQLContext's `date` alias follows native DataFusion
 behavior when session configuration changes.

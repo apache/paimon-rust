@@ -36,6 +36,9 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) const COSINE_SIMILARITY: &str = "cosine_similarity";
+pub(crate) const COSINE_SIMILARITY_UDF: &str = "__paimon_cosine_similarity";
+
 pub(crate) fn register_compat_functions(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::from(GroupConcatRow {
         signature: Signature::variadic(vec![DataType::Utf8], Volatility::Immutable),
@@ -77,7 +80,7 @@ struct CosineSimilarity {
 
 impl ScalarUDFImpl for CosineSimilarity {
     fn name(&self) -> &str {
-        "cosine_similarity"
+        COSINE_SIMILARITY_UDF
     }
 
     fn signature(&self) -> &Signature {
@@ -85,7 +88,30 @@ impl ScalarUDFImpl for CosineSimilarity {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        self.inner.inner().coerce_types(types)
+        let [left, right] = take_function_args(COSINE_SIMILARITY, types)?;
+        let types = [left, right].map(|data_type| match data_type {
+            DataType::ListView(field) => DataType::List(field.clone()),
+            DataType::LargeListView(field) => DataType::LargeList(field.clone()),
+            _ => data_type.clone(),
+        });
+        for data_type in &types {
+            let numeric_array = match data_type {
+                DataType::Null => true,
+                DataType::List(field)
+                | DataType::LargeList(field)
+                | DataType::FixedSizeList(field, _) => {
+                    let element_type = field.data_type();
+                    element_type.is_numeric() || matches!(element_type, DataType::Null)
+                }
+                _ => false,
+            };
+            if !numeric_array {
+                return Err(DataFusionError::Plan(format!(
+                    "cosine_similarity expects one-dimensional numeric arrays, got {data_type}"
+                )));
+            }
+        }
+        self.inner.inner().coerce_types(&types)
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
@@ -95,7 +121,7 @@ impl ScalarUDFImpl for CosineSimilarity {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         make_scalar_function(
             |arrays| {
-                let [left, right] = take_function_args(self.name(), arrays)?;
+                let [left, right] = take_function_args(COSINE_SIMILARITY, arrays)?;
                 match (left.data_type(), right.data_type()) {
                     (DataType::List(_), DataType::List(_)) => {
                         cosine_similarity_rows::<i32>(left, right)

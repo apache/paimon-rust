@@ -21,8 +21,8 @@ use datafusion::arrow::compute::{cast, filter};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::SingleRowListArrayBuilder;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::expr::{ScalarFunction, Unnest};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -80,6 +80,24 @@ fn date_part() -> Arc<ScalarUDF> {
 pub(crate) struct FunctionPlanner;
 
 impl ExprPlanner for FunctionPlanner {
+    fn plan_array_literal(
+        &self,
+        mut args: Vec<Expr>,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        if matches!(
+            args.as_slice(),
+            [Expr::ScalarFunction(function)]
+                if function.func.name() == crate::lateral_views::EXPLODE_ARRAY_FUNCTION
+        ) {
+            return Ok(PlannerResult::Planned(Expr::Unnest(Unnest {
+                expr: Box::new(args.remove(0)),
+                outer: false,
+            })));
+        }
+        Ok(PlannerResult::Original(args))
+    }
+
     fn plan_extract(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(date_part(), args),
