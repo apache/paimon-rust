@@ -4968,6 +4968,8 @@ dependencies = [
  "reqwest 0.12.28",
  "roaring",
  "ryu",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_bytes",
  "serde_json",

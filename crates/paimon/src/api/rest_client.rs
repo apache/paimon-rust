@@ -280,10 +280,17 @@ impl HttpClient {
         let mut source = std::error::Error::source(error);
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<native_tls::Error>() {
-                // Follow TLS I/O causes. OpenSSL also reports a cause-less syscall EOF
-                // through native-tls's exact "unexpected EOF" display text.
-                retryable = std::error::Error::source(error).is_none()
-                    && error.to_string() == "unexpected EOF";
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    // Follow TLS I/O causes. OpenSSL also reports a cause-less syscall EOF
+                    // through native-tls's exact "unexpected EOF" display text.
+                    retryable = std::error::Error::source(error).is_none()
+                        && error.to_string() == "unexpected EOF";
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    retryable = Self::retryable_apple_tls_error(&error.to_string());
+                }
             }
             // OpenSSL 3 exposes a peer EOF as an SSL reason instead of a syscall error.
             #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
@@ -314,6 +321,27 @@ impl HttpClient {
             source = error.source();
         }
         retryable
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn retryable_apple_tls_error(message: &str) -> bool {
+        use security_framework::base::Error;
+        use security_framework_sys::secure_transport::{
+            errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLConnectionRefused,
+        };
+
+        // native-tls hides OSStatus and its source on Apple. Generate the same system
+        // messages instead of depending on English text or private Debug formatting.
+        const ERR_SSL_TRANSPORT_RESET: i32 = -9852;
+        [
+            errSSLClosedGraceful,
+            errSSLClosedAbort,
+            errSSLClosedNoNotify,
+            errSSLConnectionRefused,
+            ERR_SSL_TRANSPORT_RESET,
+        ]
+        .iter()
+        .any(|&code| message == Error::from_code(code).to_string())
     }
 
     fn retry_delay(
@@ -660,7 +688,23 @@ mod tests {
         }
     }
 
-    #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_tls_retries_only_transport_statuses() {
+        use security_framework::base::Error;
+
+        // Include certificate, protocol, fatal peer alerts and network timeouts.
+        for code in -9866..=-9800 {
+            assert_eq!(
+                HttpClient::retryable_apple_tls_error(&Error::from_code(code).to_string()),
+                matches!(code, -9805 | -9806 | -9816 | -9844 | -9852),
+                "OSStatus {code}"
+            );
+        }
+        assert!(!HttpClient::retryable_apple_tls_error("unknown TLS error"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn tls_handshake_eof_uses_connection_retries_but_protocol_errors_do_not() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -697,7 +741,7 @@ mod tests {
                 .build()
                 .unwrap();
             let result = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
             )
             .await;
