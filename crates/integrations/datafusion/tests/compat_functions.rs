@@ -353,6 +353,47 @@ async fn binary_encoding_preserves_dictionary_bytes_and_value_nulls() {
 }
 
 #[tokio::test]
+async fn spatial_functions_use_geometry_not_its_envelope() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "st_contains(st_geomfromtext('POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,1 3,3 3,3 1,1 1))'), st_point(0.5, 0.5))",
+        "NOT st_contains(st_geomfromtext('POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,1 3,3 3,3 1,1 1))'), st_point(2, 2))",
+        "NOT st_contains(st_geomfromtext('POLYGON((0 0,4 0,4 4,0 4,0 0))'), st_point(0, 2))",
+        "replace(st_astext(st_point(1, 2)), ' (', '(') = 'POINT(1 2)'",
+        "st_contains(st_geomfromtext('POINT EMPTY'), st_point(1, 2)) = FALSE",
+        "st_contains(st_geomfromtext('GEOMETRYCOLLECTION(POINT EMPTY, POINT(1 2))'), st_point(1, 2))",
+        "st_astext(st_point(NULL, 2)) IS NULL",
+    ]).await;
+    assert_error(&ctx, "st_geomfromtext('bad_wkt')", "Invalid WKT").await;
+    for expression in [
+        "st_geomfromtext('POINT(1 2), POINT(3 4)')",
+        "st_geomfromtext('POINT(1 2)junk')",
+        "st_geomfromtext('POINT EMPTY POINT EMPTY')",
+        "st_astext(unhex('0101000000000000000000f03f000000000000004000'))",
+    ] {
+        assert_error(&ctx, expression, "trailing input").await;
+    }
+    let nested = format!(
+        "{}POINT(1 2){}",
+        "GEOMETRYCOLLECTION(".repeat(128),
+        ")".repeat(128)
+    );
+    assert_true(
+        &ctx,
+        &[&format!(
+            "st_astext(st_geomfromtext('{nested}')) LIKE '%POINT%1 2%'"
+        )],
+    )
+    .await;
+    assert_error(
+        &ctx,
+        &format!("st_geomfromtext('GEOMETRYCOLLECTION({nested})')"),
+        "nesting depth",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn date_and_timestamp_aliases_follow_session_timezone_and_epoch_units() {
     let ctx = SQLContext::new();
     for timezone in ["+00:00", "Asia/Shanghai"] {

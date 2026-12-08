@@ -200,6 +200,7 @@ impl SQLContextBuilder {
         ctx.register_udf(datafusion::logical_expr::ScalarUDF::from(
             crate::geospatial::BBoxIntersects::default(),
         ));
+        crate::geospatial::functions::register(&ctx);
         crate::compat_functions::register_compat_functions(&ctx);
         crate::binary_cast::register(&ctx);
         crate::lateral_views::register(&ctx);
