@@ -202,6 +202,7 @@ impl SQLContextBuilder {
         ));
         crate::geospatial::functions::register(&ctx);
         crate::compat_functions::register_compat_functions(&ctx);
+        crate::datetime_compat::register(&ctx);
         crate::binary_cast::register(&ctx);
         crate::aes_functions::register(&ctx);
         crate::lateral_views::register(&ctx);
@@ -575,6 +576,8 @@ impl SQLContext {
                         // A catalog scalar named unnest resolves during expansion.
                         defer_generator_validation: true,
                     },
+                    // A catalog function may expand to a constant time zone.
+                    false,
                 )?
             } else {
                 crate::expression_compat::rewrite(&mut statements[0], &state)?
@@ -6026,6 +6029,43 @@ mod tests {
                     .unwrap();
             assert_eq!(&actual, function.return_params().unwrap()[0].data_type());
             assert!(batches[0].column(0).is_null(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn from_unixtime_resolves_the_zone_after_catalog_function_expansion() {
+        use datafusion::common::ScalarValue;
+
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE FUNCTION zone_for_unixtime() RETURNS STRING \
+             LANGUAGE SQL IMMUTABLE RETURN 'UTC'",
+        )
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TEMP VIEW zone_view AS
+             SELECT explode([1,2]) AS n, from_unixtime(1, zone_for_unixtime()) AS ts",
+        )
+        .await
+        .unwrap();
+        for (sql, expected_rows) in [
+            ("SELECT from_unixtime(1, zone_for_unixtime()) AS ts", 1),
+            ("SELECT ts FROM zone_view ORDER BY n", 2),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected_rows
+            );
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    assert_eq!(
+                        ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                        ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
+                    );
+                }
+            }
         }
     }
 

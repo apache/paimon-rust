@@ -76,6 +76,7 @@ pub(crate) async fn bind_temp_view_query(
             &mut statement,
             state,
             array_fallbacks,
+            false,
         )?;
     }
     let mut native_generators = Vec::new();

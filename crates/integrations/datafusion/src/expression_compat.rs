@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::common::{DataFusionError, Result};
+use datafusion::arrow::array::timezone::Tz;
+use datafusion::common::{tree_node::TreeNode, DFSchema, DataFusionError, Result};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::Volatility;
+use datafusion::functions::datetime::from_unixtime::FromUnixtimeFunc;
+use datafusion::logical_expr::{simplify::SimplifyContext, Expr as LogicalExpr, Volatility};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
     visit_expressions, visit_expressions_mut, Array, DuplicateTreatment, Expr, Function,
@@ -27,6 +30,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::compat_functions::{COSINE_SIMILARITY, COSINE_SIMILARITY_UDF};
 
@@ -71,6 +75,92 @@ fn arguments(call: &Function) -> Result<Vec<Expr>> {
         })
         .collect()
 }
+
+fn resolve_from_unixtime(call: &Function, state: &SessionState) -> Option<Expr> {
+    let mut lowered = call.clone();
+    let FunctionArguments::List(args) = &mut lowered.args else {
+        return None;
+    };
+    let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(format))] = args.args.as_mut_slice() else {
+        return None;
+    };
+    let mut value = &*format;
+    while let Expr::Nested(inner) = value {
+        value = inner;
+    }
+    if let Expr::Value(value) = value {
+        if value
+            .clone()
+            .into_string()
+            .is_some_and(|text| text.parse::<Tz>().is_ok())
+        {
+            return None;
+        }
+    } else if let Some(zone) = constant_time_zone(value, state) {
+        // The native function needs the zone literal when inferring its timestamp type.
+        *format = Expr::Value(Value::SingleQuotedString(zone).into());
+        return Some(Expr::Function(lowered));
+    }
+    lowered.name = ObjectName::from(vec![Ident::new(
+        crate::datetime_compat::FORMAT_UNIXTIME_FUNCTION,
+    )]);
+    Some(Expr::Function(lowered))
+}
+
+fn constant_time_zone(expr: &Expr, state: &SessionState) -> Option<String> {
+    let schema = Arc::new(DFSchema::empty());
+    let expr = state.create_logical_expr(&expr.to_string(), &schema).ok()?;
+    let non_constant = expr
+        .exists(|expr| {
+            Ok(match expr {
+                LogicalExpr::ScalarFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                LogicalExpr::HigherOrderFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                _ => false,
+            })
+        })
+        .ok()?;
+    if non_constant {
+        return None;
+    }
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(state.config_options().clone())
+            .build(),
+    );
+    let expr = simplifier.coerce(expr, &schema).ok()?;
+    let LogicalExpr::Literal(value, _) = simplifier.simplify(expr).ok()? else {
+        return None;
+    };
+    let zone = value.try_as_str().flatten()?;
+    zone.parse::<Tz>().ok()?;
+    Some(zone.to_string())
+}
+
+fn lower_timestampdiff_unit(call: &Function) -> Option<Expr> {
+    let mut lowered = call.clone();
+    let FunctionArguments::List(args) = &mut lowered.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(unit)), _, _] = args.args.as_mut_slice() else {
+        return None;
+    };
+    let Expr::Identifier(identifier) = unit else {
+        return None;
+    };
+    if identifier.quote_style.is_some()
+        || !crate::scalar_extra::is_timestampdiff_unit(&identifier.value)
+    {
+        return None;
+    }
+    *unit = Expr::Value(Value::SingleQuotedString(identifier.value.clone()).into());
+    Some(Expr::Function(lowered))
+}
+
 fn set_args(call: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut call.args {
         list.args = args
@@ -590,6 +680,7 @@ fn lower_group_concat(call: &Function, state: &SessionState) -> Result<Expr> {
 
 struct Rewriter<'a> {
     state: &'a SessionState,
+    resolve_from_unixtime: bool,
     changed: bool,
     projections: Vec<Vec<(usize, Expr)>>,
     order_by_has_window: Vec<bool>,
@@ -664,6 +755,22 @@ impl VisitorMut for Rewriter<'_> {
                         };
                         if is_aggregate(&name) && !registered_function(self.state, &name) {
                             return lower_aggregate(call, &name, self.state).map(Some);
+                        }
+                        let scalar = self.state.scalar_functions().get(&name);
+                        if self.resolve_from_unixtime
+                            && name == "from_unixtime"
+                            && scalar
+                                .is_some_and(|function| function.inner().is::<FromUnixtimeFunc>())
+                        {
+                            return Ok(resolve_from_unixtime(call, self.state));
+                        }
+                        if name == "timestampdiff"
+                            && id.quote_style.is_none()
+                            && scalar.is_some_and(|function| {
+                                crate::scalar_extra::is_timestampdiff(function)
+                            })
+                        {
+                            return Ok(lower_timestampdiff_unit(call));
                         }
                         if self.array_fallbacks.cosine_similarity
                             && name == COSINE_SIMILARITY
@@ -748,6 +855,7 @@ pub(crate) fn rewrite(statement: &mut Statement, state: &SessionState) -> Result
             cosine_similarity: true,
             defer_generator_validation: false,
         },
+        true,
     )
 }
 
@@ -755,9 +863,11 @@ pub(crate) fn rewrite_with_array_fallbacks(
     statement: &mut Statement,
     state: &SessionState,
     array_fallbacks: ArrayFallbacks,
+    resolve_from_unixtime: bool,
 ) -> Result<bool> {
     let mut rewriter = Rewriter {
         state,
+        resolve_from_unixtime,
         changed: false,
         projections: Vec::new(),
         order_by_has_window: Vec::new(),

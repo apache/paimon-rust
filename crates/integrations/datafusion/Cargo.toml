@@ -39,6 +39,7 @@ base64 = "0.22"
 bigdecimal = "0.4"
 cap-std = "4.0.3"
 chrono = "0.4"
+chrono-tz = "0.10"
 constant_time_eq = { workspace = true }
 datafusion = { workspace = true }
 datafusion-spark = { workspace = true }
