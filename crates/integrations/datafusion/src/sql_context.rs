@@ -570,6 +570,8 @@ impl SQLContext {
                     crate::expression_compat::ArrayFallbacks {
                         projection_explode,
                         cosine_similarity: false,
+                        // A catalog scalar named unnest resolves during expansion.
+                        defer_generator_validation: true,
                     },
                 )?
             } else {
@@ -7239,6 +7241,43 @@ mod tests {
             ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
             ScalarValue::Boolean(Some(true)),
         );
+    }
+
+    #[tokio::test]
+    async fn projection_explode_can_share_a_select_with_a_catalog_scalar_named_unnest() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION unnest(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        let query = "SELECT explode([1,2]) AS item, unnest(41) AS answer";
+        ctx.sql(&format!("CREATE TEMP VIEW catalog_unnest AS {query}"))
+            .await
+            .unwrap();
+        for sql in [
+            format!("{query} ORDER BY item"),
+            "SELECT item, answer FROM catalog_unnest ORDER BY item".to_string(),
+        ] {
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            let rows: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        (
+                            ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                            ScalarValue::try_from_array(batch.column(1), row).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(42))),
+                    (ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(42))),
+                ],
+                "{sql}",
+            );
+        }
     }
 
     #[tokio::test]

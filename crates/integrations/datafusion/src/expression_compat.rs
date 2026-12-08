@@ -92,7 +92,7 @@ fn has_function_name(call: &Function, expected: &str) -> bool {
     })
 }
 
-fn projection_explode(item: &SelectItem) -> Option<(&Function, Option<&Ident>)> {
+fn projected_expr(item: &SelectItem) -> Option<(&Expr, Option<&Ident>)> {
     let (mut expr, alias) = match item {
         SelectItem::UnnamedExpr(expr) => (expr, None),
         SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
@@ -101,6 +101,11 @@ fn projection_explode(item: &SelectItem) -> Option<(&Function, Option<&Ident>)> 
     while let Expr::Nested(inner) = expr {
         expr = inner;
     }
+    Some((expr, alias))
+}
+
+fn projection_explode(item: &SelectItem) -> Option<(&Function, Option<&Ident>)> {
+    let (expr, alias) = projected_expr(item)?;
     let Expr::Function(call) = expr else {
         return None;
     };
@@ -126,11 +131,7 @@ pub(crate) fn has_projection_explode(statement: &Statement) -> bool {
     statement.visit(&mut FindExplode).is_break()
 }
 
-fn lower_explode_projection(
-    select: &mut Select,
-    state: &SessionState,
-    order_by_has_window: bool,
-) -> Result<bool> {
+fn lower_explode_projection(select: &mut Select) -> Result<bool> {
     let mut generator = None;
     for (index, item) in select.projection.iter().enumerate() {
         let Some((call, alias)) = projection_explode(item) else {
@@ -164,17 +165,6 @@ fn lower_explode_projection(
             "explode expects one positional array without function modifiers",
         ));
     }
-    let operations = SelectOperations::inspect(select, state);
-    if operations.window || order_by_has_window {
-        return Err(error(
-            "explode in SELECT cannot share a query block with a window function; use LATERAL VIEW or expand in a subquery",
-        ));
-    }
-    if operations.unnest {
-        return Err(error(
-            "explode in SELECT cannot share a query block with UNNEST; use LATERAL VIEW or expand in separate subqueries",
-        ));
-    }
     let mut checked = call.clone();
     checked.name = ObjectName::from(vec![Ident::new(
         crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
@@ -189,6 +179,38 @@ fn lower_explode_projection(
         alias: alias.cloned().unwrap_or_else(|| Ident::new("col")),
     };
     Ok(true)
+}
+
+fn validate_explode_projection(
+    select: &Select,
+    state: &SessionState,
+    order_by_has_window: bool,
+) -> Result<()> {
+    let has_explode_marker = select.projection.iter().any(|item| {
+        let Some((Expr::Array(array), _)) = projected_expr(item) else {
+            return false;
+        };
+        matches!(
+            array.elem.as_slice(),
+            [Expr::Function(call)]
+                if has_function_name(call, crate::lateral_views::EXPLODE_ARRAY_FUNCTION)
+        )
+    });
+    if !has_explode_marker {
+        return Ok(());
+    }
+    let operations = SelectOperations::inspect(select, state);
+    if operations.window || order_by_has_window {
+        return Err(error(
+            "explode in SELECT cannot share a query block with a window function; use LATERAL VIEW or expand in a subquery",
+        ));
+    }
+    if operations.unnest {
+        return Err(error(
+            "explode in SELECT cannot share a query block with UNNEST; use LATERAL VIEW or expand in separate subqueries",
+        ));
+    }
+    Ok(())
 }
 
 struct SelectOperations<'a> {
@@ -253,6 +275,7 @@ pub(crate) fn registered_function(state: &SessionState, name: &str) -> bool {
 pub(crate) struct ArrayFallbacks {
     pub projection_explode: bool,
     pub cosine_similarity: bool,
+    pub defer_generator_validation: bool,
 }
 
 fn lower_aggregate(call: &Function, name: &str, state: &SessionState) -> Result<Expr> {
@@ -525,7 +548,8 @@ impl VisitorMut for Rewriter<'_> {
     type Break = DataFusionError;
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         self.order_by_has_window.push(
-            matches!(query.body.as_ref(), SetExpr::Select(_))
+            !self.array_fallbacks.defer_generator_validation
+                && matches!(query.body.as_ref(), SetExpr::Select(_))
                 && query
                     .order_by
                     .as_ref()
@@ -553,10 +577,16 @@ impl VisitorMut for Rewriter<'_> {
     }
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
         if self.array_fallbacks.projection_explode && !registered_function(self.state, "explode") {
-            let order_by_has_window = self.order_by_has_window.last().copied().unwrap_or(false);
-            match lower_explode_projection(select, self.state, order_by_has_window) {
+            match lower_explode_projection(select) {
                 Ok(changed) => self.changed |= changed,
                 Err(error) => return ControlFlow::Break(error),
+            }
+        }
+        if !self.array_fallbacks.defer_generator_validation {
+            let order_by_has_window = self.order_by_has_window.last().copied().unwrap_or(false);
+            if let Err(error) = validate_explode_projection(select, self.state, order_by_has_window)
+            {
+                return ControlFlow::Break(error);
             }
         }
         for (index, original) in self.projections.pop().unwrap() {
@@ -665,6 +695,7 @@ pub(crate) fn rewrite(statement: &mut Statement, state: &SessionState) -> Result
         ArrayFallbacks {
             projection_explode: true,
             cosine_similarity: true,
+            defer_generator_validation: false,
         },
     )
 }

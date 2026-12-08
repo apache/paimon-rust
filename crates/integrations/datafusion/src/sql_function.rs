@@ -79,6 +79,7 @@ pub(crate) async fn bind_temp_view_query(
                 crate::compat_functions::COSINE_SIMILARITY,
             )
             .await?,
+        defer_generator_validation: true,
     };
     if array_fallbacks.projection_explode || array_fallbacks.cosine_similarity {
         // Bind the built-ins before qualifying catalog references in the stored SQL.
