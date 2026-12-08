@@ -19,8 +19,11 @@
 
 import json
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote_plus
@@ -142,6 +145,88 @@ def test_branch_paths_do_not_mutate_parent_resources(catalog, operation, name):
     with pytest.raises(ValueError):
         getattr(native, operation)("db.table", name)
     assert requests == []
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires openssl")
+@pytest.mark.skipif(sys.platform != "linux", reason="SSL_CERT_FILE requires the OpenSSL backend")
+@pytest.mark.parametrize("fault", ["none", "reset", "eof", "protocol"])
+def test_tls_handshake_transport_failures_are_retried(tmp_path, monkeypatch, fault):
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=IP:127.0.0.1",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    handshakes = []
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            body = b'{"branches":["dev"]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class TLSServer(HTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            handshakes.append(address)
+            connection.settimeout(5)
+            try:
+                if len(handshakes) == 1 and fault != "none":
+                    # Read one complete ClientHello record before injecting the failure.
+                    record = connection.makefile('rb')
+                    header = record.read(5)
+                    assert len(header) == 5
+                    remaining = int.from_bytes(header[3:5], 'big')
+                    while remaining:
+                        chunk = record.read(remaining)
+                        assert chunk
+                        remaining -= len(chunk)
+                    record.close()
+                    if fault == "reset":
+                        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    elif fault == "protocol":
+                        connection.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+                    else:
+                        connection.shutdown(socket.SHUT_WR)
+                    raise ConnectionAbortedError("injected TLS handshake failure")
+                return context.wrap_socket(connection, server_side=True), address
+            except OSError:
+                connection.close()
+                raise
+
+    server = TLSServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        native = PaimonCatalog({
+            "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
+            "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
+        }, config_required=False)
+        if fault == "protocol":
+            with pytest.raises(CatalogError):
+                native.list_branches("db.t")
+            assert len(handshakes) == 1
+            assert not requests
+        else:
+            assert native.list_branches("db.t") == ["dev"]
+            assert len(handshakes) == (1 if fault == "none" else 2)
+            assert len(requests) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @pytest.mark.parametrize("operation", ["create_branch", "drop_branch", "fast_forward", "list_branches"])

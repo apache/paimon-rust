@@ -175,6 +175,9 @@ log = "0.4"
 # The 1.13.3 resolver update correlates with Linux Vortex tests hanging.
 unicode-segmentation = "=1.13.2"
 
+[target.'cfg(not(any(target_os = "windows", target_vendor = "apple")))'.dependencies]
+openssl = "0.10"
+
 [build-dependencies]
 cc = "1"
 

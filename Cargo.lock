@@ -4955,6 +4955,7 @@ dependencies = [
  "opendal-service-obs",
  "opendal-service-oss",
  "opendal-service-s3",
+ "openssl",
  "orc-rust",
  "paimon-ftindex-core",
  "paimon-mosaic-core",

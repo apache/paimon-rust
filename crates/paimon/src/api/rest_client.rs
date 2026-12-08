@@ -279,8 +279,20 @@ impl HttpClient {
         let mut retryable = error.is_connect();
         let mut source = std::error::Error::source(error);
         while let Some(error) = source {
-            if error.is::<native_tls::Error>() {
-                return false;
+            if let Some(error) = error.downcast_ref::<native_tls::Error>() {
+                // Follow TLS I/O causes. OpenSSL also reports a cause-less syscall EOF
+                // through native-tls's exact "unexpected EOF" display text.
+                retryable = std::error::Error::source(error).is_none()
+                    && error.to_string() == "unexpected EOF";
+            }
+            // OpenSSL 3 exposes a peer EOF as an SSL reason instead of a syscall error.
+            #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
+            if let Some(errors) = error.downcast_ref::<openssl::error::ErrorStack>() {
+                retryable |= !errors.errors().is_empty()
+                    && errors.errors().iter().all(|error| {
+                        error.library() == Some("SSL routines")
+                            && error.reason() == Some("unexpected eof while reading")
+                    });
             }
             if let Some(error) = error.downcast_ref::<hyper::Error>() {
                 if error.is_parse() || error.is_user() {
@@ -645,6 +657,63 @@ mod tests {
                 assert!(request.starts_with("GET /v1/config?warehouse=test HTTP/1.1\r\n"));
                 assert!(request.contains(&format!("x-test-nonce: {nonce}\r\n")));
             }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
+    #[tokio::test]
+    async fn tls_handshake_eof_uses_connection_retries_but_protocol_errors_do_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (protocol_error, expected) in [(false, 3), (true, 1)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let mut header = [0; 5];
+                    stream.read_exact(&mut header).await.unwrap();
+                    let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+                    let mut hello = vec![0; length];
+                    stream.read_exact(&mut hello).await.unwrap();
+                    if protocol_error {
+                        stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let signatures = Arc::new(AtomicUsize::new(0));
+            let auth =
+                RESTAuthFunction::new(HashMap::new(), Box::new(NonceProvider(signatures.clone())));
+            let mut client = HttpClient::new(&format!("https://{address}"), Some(auth)).unwrap();
+            client.client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+            )
+            .await;
+            server.abort();
+            let error = result
+                .expect("handshake failures must remain bounded")
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                Error::UnexpectedError {
+                    source: Some(_),
+                    ..
+                }
+            ));
+            assert_eq!(connections.load(Ordering::SeqCst), expected);
+            assert_eq!(signatures.load(Ordering::SeqCst), expected);
         }
     }
 
