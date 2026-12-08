@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, MemorySchemaProvider, SchemaProvider};
 use datafusion::common::{plan_datafusion_err, Column};
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::Result as DFResult;
+use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{expr_fn::cast, Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::prelude::SessionContext;
@@ -1030,7 +1030,12 @@ impl PaimonSchemaProvider {
                         let table = table
                             .copy_with_time_travel(opts)
                             .await
-                            .map_err(to_datafusion_error)?;
+                            .map_err(|error| {
+                                to_datafusion_error(error).context(format!(
+                                    "Resolving time travel for {}",
+                                    identifier.full_name()
+                                ))
+                            })?;
                         PaimonTableProvider::try_new_with_blob_reader_registry_and_definition(
                             table,
                             blob_reader_registry,
@@ -1379,12 +1384,13 @@ fn enforce_view_schema(plan: LogicalPlan, view: &View) -> DFResult<LogicalPlan> 
     let declared_fields = view.schema().fields();
     let actual_fields = plan.schema().fields();
     if actual_fields.len() != declared_fields.len() {
-        return Err(plan_datafusion_err!(
-            "REST catalog view '{}' declares {} fields but its query returns {}",
-            view.full_name(),
-            declared_fields.len(),
-            actual_fields.len()
-        ));
+        return Err(DataFusionError::External(Box::new(
+            crate::ViewSchemaMismatch {
+                view_name: view.full_name().to_string(),
+                declared_fields: declared_fields.len(),
+                actual_fields: actual_fields.len(),
+            },
+        )));
     }
 
     let expressions = declared_fields

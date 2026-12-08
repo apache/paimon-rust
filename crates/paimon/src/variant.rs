@@ -358,6 +358,25 @@ impl<'a> VariantRef<'a> {
         Ok(out)
     }
 
+    /// Returns the field names of an object in its encoded order.
+    pub fn object_keys(&self) -> Result<Option<Vec<&'a str>>> {
+        if self.kind()? != VariantKind::Object {
+            return Ok(None);
+        }
+        let layout = object_layout(self.value, self.pos)?;
+        let keys = (0..layout.size)
+            .map(|index| {
+                let id = read_unsigned(
+                    self.value,
+                    layout.id_start + layout.id_size * index,
+                    layout.id_size,
+                )?;
+                get_metadata_key_ref(self.metadata, id)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(keys))
+    }
+
     pub(crate) fn get_field_by_key(&self, key: &str) -> Result<Option<VariantRef<'a>>> {
         let layout = object_layout(self.value, self.pos)?;
         if layout.size < BINARY_SEARCH_THRESHOLD {

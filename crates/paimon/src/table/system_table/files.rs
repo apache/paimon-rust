@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use crate::spec::{BinaryRow, DataField, DataFileMeta, TableSchema};
+use crate::spec::{BinaryRow, DataField, DataFileMeta, DataType, TableSchema};
 use crate::table::{DataSplit, Table};
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
@@ -400,8 +400,8 @@ fn decode_stats_row(bytes: &[u8]) -> crate::Result<Option<BinaryRow>> {
 fn format_stats_value(
     row: Option<&BinaryRow>,
     stats_index: Option<usize>,
-    data_type: &crate::spec::DataType,
-    target_type: &crate::spec::DataType,
+    data_type: &DataType,
+    target_type: &DataType,
 ) -> crate::Result<Option<String>> {
     let Some(row) = row else {
         return Ok(None);
@@ -412,7 +412,13 @@ fn format_stats_value(
     if stats_index >= row.arity() as usize {
         return Ok(None);
     }
-    if data_type == target_type {
+    // Float arrays have the same BinaryArray layout across nullability changes.
+    let same_float_array_layout = matches!(
+        (data_type, target_type),
+        (DataType::Array(source), DataType::Array(target))
+            if matches!((source.element_type(), target.element_type()), (DataType::Float(_), DataType::Float(_)))
+    );
+    if data_type == target_type || same_float_array_layout {
         return format_row_field_as_java_object_string(row, stats_index, data_type);
     }
     let source = row.field_to_arrow(stats_index, data_type)?;
@@ -654,6 +660,50 @@ mod tests {
             format_stats_value(Some(&row), Some(0), &source_type, &target).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn file_stats_include_float_array_bounds() {
+        use crate::spec::{ArrayType, BinaryRowBuilder, BinaryTableStats, DataType, FloatType};
+
+        let array_type = DataType::Array(ArrayType::with_nullable(
+            false,
+            DataType::Float(FloatType::new()),
+        ));
+        let schema = crate::spec::Schema::builder()
+            .column("embedding", array_type.clone())
+            .build()
+            .unwrap();
+        let schema = TableSchema::new(0, &schema);
+        let evolved_fields = [DataField::new(
+            schema.fields()[0].id(),
+            "embedding".to_string(),
+            array_type.copy_with_nullable(true).unwrap(),
+        )];
+
+        // Java BinaryArrayWriter: element count, null bitmap, float slots and padding.
+        let mut array = [0; 24];
+        array[..4].copy_from_slice(&3_i32.to_le_bytes());
+        array[4] = 0b010;
+        array[8..12].copy_from_slice(&1.25_f32.to_le_bytes());
+        array[16..20].copy_from_slice(&(-2_f32).to_le_bytes());
+        let mut min = BinaryRowBuilder::new(1);
+        min.write_binary(0, &array);
+        let mut max = BinaryRowBuilder::new(1);
+        max.write_binary(0, &[0; 8]);
+
+        let mut file = stats_file(None);
+        file.value_stats = BinaryTableStats::new(
+            min.build_serialized(),
+            max.build_serialized(),
+            vec![Some(0)],
+        );
+        for fields in [schema.fields(), &evolved_fields] {
+            let result = format_file_value_stats(fields, &schema, &file).unwrap();
+            assert_eq!(result.null_value_counts, "{embedding=0}");
+            assert_eq!(result.min_value_stats, "{embedding=[1.25, null, -2.0]}");
+            assert_eq!(result.max_value_stats, "{embedding=[]}");
+        }
     }
 
     #[test]

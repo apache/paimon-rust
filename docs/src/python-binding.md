@@ -139,6 +139,16 @@ reads do not perform catalog table permission checks. HTTP/HTTPS file URLs are
 unsupported. See [Reading files](sql.md#reading-files-with-read_files) for named
 options, metadata and compatibility limits.
 
+### SQL Error Codes
+
+SQL errors can carry a `paimon_error_code` attribute. The binding exposes
+`PAIMON_STORAGE_PERMISSION_DENIED`, `PAIMON_INVALID_CONFIGURATION`,
+`PAIMON_SNAPSHOT_NOT_FOUND`, and `PAIMON_VIEW_SCHEMA_MISMATCH` when the
+underlying query error identifies one of those causes.
+
+Use `SQLOptions().with_allow_copy(False)` with `sql_with_options` or
+`sql_stream_with_options` to disable COPY independently of other DML.
+
 ### Runtime Resource Configuration
 
 `SQLContext` can use a bounded DataFusion memory pool and a dedicated temporary

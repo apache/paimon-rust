@@ -36,6 +36,7 @@
 //! This version supports partition predicate pushdown by extracting
 //! translatable partition-only conjuncts from DataFusion filters.
 
+mod aes_functions;
 mod approx_percentile;
 mod binary_cast;
 mod blob_descriptor_functions;
@@ -43,6 +44,7 @@ mod blob_reader;
 mod blob_view;
 mod catalog;
 mod compat_functions;
+mod datetime_compat;
 mod delete;
 mod error;
 mod expression_compat;
@@ -106,7 +108,7 @@ pub use catalog::{
     register_catalog_table_engine, EngineTableRequest, PaimonCatalogProvider, PaimonSchemaProvider,
     TableEngineResolver,
 };
-pub use error::to_datafusion_error;
+pub use error::{to_datafusion_error, ViewSchemaMismatch};
 pub use full_text_search::{register_full_text_search, FullTextSearchFunction};
 pub use hybrid_search::{register_hybrid_search, HybridSearchFunction};
 pub use merge_condition::compile_merge_condition;

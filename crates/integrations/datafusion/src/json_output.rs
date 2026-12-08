@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::table_function_args::list_scalar_values;
 use crate::variant_functions::{variant_arrow_type, variant_children};
 use base64::Engine;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, ListArray, MapArray, StringArray, StringBuilder,
+    Array, ArrayRef, AsArray, BinaryArray, Float64Array, MapArray, StringArray, StringBuilder,
     StructArray,
 };
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
+use datafusion::arrow::util::display::{array_value_to_string, ArrayFormatter, FormatOptions};
 use datafusion::common::{
     config::ConfigOptions, tree_node::Transformed, DFSchema, DataFusionError, Result, ScalarValue,
 };
@@ -32,6 +33,7 @@ use datafusion::logical_expr::{
     ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::SessionContext;
+use paimon::spec::{decode_java_utf8, format_java_double, format_java_float};
 use paimon::variant::{VariantKind, VariantRef};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -51,9 +53,13 @@ fn error(message: impl Into<String>) -> DataFusionError {
     DataFusionError::Execution(message.into())
 }
 fn udf(kind: Kind) -> ScalarUDF {
+    let volatility = match kind {
+        Kind::Json | Kind::Object => Volatility::Immutable,
+        Kind::Cast | Kind::TryCast => Volatility::Stable,
+    };
     ScalarUDF::from(Output {
         kind,
-        signature: Signature::user_defined(Volatility::Immutable),
+        signature: Signature::user_defined(volatility),
     })
 }
 pub(crate) fn register(ctx: &mut SessionContext) {
@@ -63,17 +69,17 @@ pub(crate) fn register(ctx: &mut SessionContext) {
     let try_cast = Arc::new(udf(Kind::TryCast));
     SessionContext::register_udf(ctx, (*cast).clone());
     SessionContext::register_udf(ctx, (*try_cast).clone());
-    ctx.register_function_rewrite(Arc::new(VariantStringCast { cast, try_cast }))
-        .expect("register Variant CAST rewrite");
+    ctx.register_function_rewrite(Arc::new(PaimonStringCast { cast, try_cast }))
+        .expect("register Paimon CAST rewrite");
 }
 #[derive(Debug)]
-struct VariantStringCast {
+struct PaimonStringCast {
     cast: Arc<ScalarUDF>,
     try_cast: Arc<ScalarUDF>,
 }
-impl FunctionRewrite for VariantStringCast {
+impl FunctionRewrite for PaimonStringCast {
     fn name(&self) -> &str {
-        "paimon_variant_string_cast"
+        "paimon_string_cast"
     }
     fn rewrite(
         &self,
@@ -97,7 +103,7 @@ impl FunctionRewrite for VariantStringCast {
             DataType::Dictionary(_, inner) => inner.as_ref(),
             other => other,
         };
-        if decoded != &variant_arrow_type() {
+        if !matches!(decoded, DataType::Map(..)) && decoded != &variant_arrow_type() {
             return Ok(Transformed::no(expr));
         }
         let func = if try_cast { &self.try_cast } else { &self.cast };
@@ -156,6 +162,7 @@ impl ScalarUDFImpl for Output {
             .map(decoded)
             .collect::<Result<Vec<_>>>()?;
         let len = arrays.first().map_or(args.number_rows.max(1), |a| a.len());
+        let session_zone = crate::datetime_compat::session_time_zone_name(&args.config_options);
         let mut output = StringBuilder::new();
         for row in 0..len {
             if self.kind == Kind::Object {
@@ -178,16 +185,11 @@ impl ScalarUDFImpl for Output {
                 output.append_value(serialize(arrays[0].as_ref(), row)?);
             } else {
                 let input = &arrays[0];
-                let value = (|| {
-                    let (values, metadata) = variant_children(input.as_ref())?
-                        .ok_or_else(|| error("Expected Variant input"))?;
-                    let variant = VariantRef::new(values.value(row), metadata.value(row), 0)
-                        .map_err(crate::to_datafusion_error)?;
-                    if variant.kind().map_err(crate::to_datafusion_error)? == VariantKind::Null {
-                        return Ok(None);
-                    }
-                    crate::variant_functions::cast_to_string(variant).map(Some)
-                })();
+                let value = if matches!(input.data_type(), DataType::Map(..)) {
+                    spark_string(input.as_ref(), row, session_zone).map(Some)
+                } else {
+                    variant_string(input.as_ref(), row)
+                };
                 match value {
                     Ok(Some(value)) => output.append_value(value),
                     Ok(None) => output.append_null(),
@@ -217,6 +219,102 @@ fn decoded(input: &ArrayRef) -> Result<ArrayRef> {
         _ => Ok(Arc::clone(input)),
     }
 }
+
+fn variant_string(input: &dyn Array, row: usize) -> Result<Option<String>> {
+    let (values, metadata) =
+        variant_children(input)?.ok_or_else(|| error("Expected Variant input"))?;
+    let variant = VariantRef::new(values.value(row), metadata.value(row), 0)
+        .map_err(crate::to_datafusion_error)?;
+    if variant.kind().map_err(crate::to_datafusion_error)? == VariantKind::Null {
+        return Ok(None);
+    }
+    crate::variant_functions::cast_to_string(variant).map(Some)
+}
+
+fn spark_string(input: &dyn Array, row: usize, session_zone: &str) -> Result<String> {
+    if input.is_null(row) {
+        return Ok("null".to_string());
+    }
+    if input.data_type() == &variant_arrow_type() {
+        return Ok(variant_string(input, row)?.unwrap_or_else(|| "null".to_string()));
+    }
+    match input.data_type() {
+        DataType::Dictionary(_, inner) => {
+            spark_string(cast(&input.slice(row, 1), inner)?.as_ref(), 0, session_zone)
+        }
+        DataType::Map(..) => {
+            let entries = input
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .unwrap()
+                .value(row);
+            let keys = entries.column(0);
+            let values = entries.column(1);
+            let fields = (0..entries.len())
+                .map(|index| {
+                    let key = spark_string(keys.as_ref(), index, session_zone)?;
+                    let value = spark_string(values.as_ref(), index, session_zone)?;
+                    Ok(format!("{key} -> {value}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("{{{}}}", fields.join(", ")))
+        }
+        DataType::Struct(_) => {
+            let array = input.as_any().downcast_ref::<StructArray>().unwrap();
+            let values = array
+                .columns()
+                .iter()
+                .map(|column| spark_string(column.as_ref(), row, session_zone))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("{{{}}}", values.join(", ")))
+        }
+        kind if kind.is_list() => {
+            let values = list_elements(input, row)?;
+            let elements = (0..values.len())
+                .map(|i| spark_string(values.as_ref(), i, session_zone))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("[{}]", elements.join(", ")))
+        }
+        DataType::Binary => Ok(decode_java_utf8(input.as_binary::<i32>().value(row))),
+        DataType::LargeBinary => Ok(decode_java_utf8(input.as_binary::<i64>().value(row))),
+        DataType::BinaryView => Ok(decode_java_utf8(input.as_binary_view().value(row))),
+        DataType::FixedSizeBinary(_) => {
+            Ok(decode_java_utf8(input.as_fixed_size_binary().value(row)))
+        }
+        DataType::Float32 => Ok(format_java_float(
+            input.as_primitive::<Float32Type>().value(row),
+        )),
+        DataType::Float64 => Ok(format_java_double(
+            input.as_primitive::<Float64Type>().value(row),
+        )),
+        DataType::Timestamp(unit, timezone) => {
+            let mut timestamp = input.slice(row, 1);
+            if timezone.is_some() {
+                let target = DataType::Timestamp(*unit, Some(session_zone.into()));
+                timestamp = cast(timestamp.as_ref(), &target)?;
+            }
+            let format = Some("%Y-%m-%d %H:%M:%S%.f");
+            let options = FormatOptions::default()
+                .with_timestamp_format(format)
+                .with_timestamp_tz_format(format);
+            let mut value = ArrayFormatter::try_new(timestamp.as_ref(), &options)?
+                .value(0)
+                .try_to_string()?;
+            if value.contains('.') {
+                let len = value.trim_end_matches('0').trim_end_matches('.').len();
+                value.truncate(len);
+            }
+            Ok(value)
+        }
+        _ => Ok(array_value_to_string(input, row)?),
+    }
+}
+
+fn list_elements(input: &dyn Array, row: usize) -> Result<ArrayRef> {
+    let scalar = ScalarValue::try_from_array(input, row)?;
+    list_scalar_values(&scalar).ok_or_else(|| error("Expected list input"))
+}
+
 fn quoted(input: &str) -> Result<String> {
     serde_json::to_string(input).map_err(|e| error(e.to_string()))
 }
@@ -265,21 +363,8 @@ fn serialize(input: &dyn Array, row: usize) -> Result<String> {
             }
             object(output)
         }
-        DataType::List(_)
-        | DataType::LargeList(_)
-        | DataType::FixedSizeList(_, _)
-        | DataType::ListView(_)
-        | DataType::LargeListView(_) => {
-            let field = match input.data_type() {
-                DataType::List(f)
-                | DataType::LargeList(f)
-                | DataType::FixedSizeList(f, _)
-                | DataType::ListView(f)
-                | DataType::LargeListView(f) => Arc::clone(f),
-                _ => unreachable!(),
-            };
-            let array = cast(&input.slice(row, 1), &DataType::List(field))?;
-            let values = array.as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        kind if kind.is_list() => {
+            let values = list_elements(input, row)?;
             (0..values.len())
                 .map(|i| serialize(values.as_ref(), i))
                 .collect::<Result<Vec<_>>>()

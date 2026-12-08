@@ -17,6 +17,33 @@
 
 use datafusion::common::ScalarValue;
 use paimon_datafusion::SQLContext;
+
+#[tokio::test]
+async fn explode_in_projection_skips_empty_and_null_arrays() {
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql(
+            "SELECT x FROM (SELECT explode(items) AS x FROM (VALUES ([2, 1]), ([]), \
+         (CAST(NULL AS INT[]))) AS t(items)) AS expanded ORDER BY x",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap();
+            array.values().iter().copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [1, 2]);
+}
 #[tokio::test]
 async fn lateral_posexplode_outer_preserves_parent_rows_and_zero_based_positions() {
     let ctx = SQLContext::new();

@@ -569,6 +569,7 @@ impl PaimonCatalog {
 #[pyclass(name = "SQLOptions", module = "pypaimon_rust.datafusion")]
 pub struct PySQLOptions {
     inner: SQLOptions,
+    allow_copy: bool,
 }
 
 #[pymethods]
@@ -577,6 +578,7 @@ impl PySQLOptions {
     fn new() -> Self {
         Self {
             inner: SQLOptions::new(),
+            allow_copy: true,
         }
     }
 
@@ -589,6 +591,12 @@ impl PySQLOptions {
     #[pyo3(signature = (allow = true))]
     fn with_allow_dml(mut slf: PyRefMut<'_, Self>, allow: bool) -> PyRefMut<'_, Self> {
         slf.inner = slf.inner.with_allow_dml(allow);
+        slf
+    }
+
+    #[pyo3(signature = (allow = true))]
+    fn with_allow_copy(mut slf: PyRefMut<'_, Self>, allow: bool) -> PyRefMut<'_, Self> {
+        slf.allow_copy = allow;
         slf
     }
 
@@ -611,12 +619,13 @@ impl PySQLContext {
         py: Python<'_>,
         sql: &str,
         options: SQLOptions,
+        allow_copy: bool,
     ) -> PyResult<PyRecordBatchReader> {
         let stream = py.detach(|| {
             runtime().block_on(async {
                 let df = self
                     .inner
-                    .sql_with_options(sql, options)
+                    .sql_with_copy_policy(sql, options, allow_copy)
                     .await
                     .map_err(df_to_py_err)?;
                 if !is_write_plan(df.logical_plan()) {
@@ -954,12 +963,13 @@ impl PySQLContext {
         options: PyRef<'_, PySQLOptions>,
     ) -> PyResult<Vec<Py<PyAny>>> {
         let rt = runtime();
+        let allow_copy = options.allow_copy;
         let options = options.inner;
         let batches = py.detach(|| {
             rt.block_on(async {
                 let df = self
                     .inner
-                    .sql_with_options(&sql, options)
+                    .sql_with_copy_policy(&sql, options, allow_copy)
                     .await
                     .map_err(df_to_py_err)?;
                 df.collect().await.map_err(df_to_py_err)
@@ -970,7 +980,7 @@ impl PySQLContext {
 
     /// Stream SQL results. Close the reader when stopping early.
     fn sql_stream(&self, py: Python<'_>, sql: String) -> PyResult<PyRecordBatchReader> {
-        self.execute_sql_stream(py, &sql, SQLOptions::new())
+        self.execute_sql_stream(py, &sql, SQLOptions::new(), true)
     }
 
     /// Stream SQL results using the supplied options.
@@ -980,7 +990,7 @@ impl PySQLContext {
         sql: String,
         options: PyRef<'_, PySQLOptions>,
     ) -> PyResult<PyRecordBatchReader> {
-        self.execute_sql_stream(py, &sql, options.inner)
+        self.execute_sql_stream(py, &sql, options.inner, options.allow_copy)
     }
 }
 

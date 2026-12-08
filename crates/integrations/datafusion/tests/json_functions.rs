@@ -44,6 +44,9 @@ async fn json_extraction_distinguishes_scalars_fragments_and_nulls() {
         ("get_json_string('{\"a\":\"text\"}', '$.a')", Some("text")),
         ("json_extract_string('{\"a\":false}', '$.a')", Some("false")),
         ("json_get_str('{\"a\":\"text\"}', '$.a')", Some("text")),
+        ("json_extract('{\"a\":\"text\"}', '$.a')", Some("\"text\"")),
+        ("json_extract('{\"a\":null}', '$.a')", Some("null")),
+        ("json_extract('{}', '$.missing')", None),
         ("json_value('{\"a\":null}', '$.a')", None),
         ("get_json_object('{\"a\":1}', '$.missing')", None),
         ("json_value('invalid', '$')", None),
@@ -59,6 +62,206 @@ async fn json_extraction_distinguishes_scalars_fragments_and_nulls() {
             value(&ctx, &format!("SELECT {expression}")).await,
             ScalarValue::Utf8(expected.map(str::to_string)),
             "{expression}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_object_keys_distinguishes_empty_and_missing_objects() {
+    let ctx = SQLContext::new();
+    for (sql, expected) in [
+        (
+            "SELECT to_json(json_keys('{\"a\":1,\"b\":2}'))",
+            Some("[\"a\",\"b\"]"),
+        ),
+        (
+            "SELECT to_json(json_keys('{\"a\":{\"b\":2}}', '$.a'))",
+            Some("[\"b\"]"),
+        ),
+        ("SELECT to_json(json_object_keys('{}'))", Some("[]")),
+        ("SELECT to_json(json_keys('[]'))", None),
+        ("SELECT to_json(json_keys('{\"a\":1}', '$.missing'))", None),
+    ] {
+        assert_eq!(
+            value(&ctx, sql).await,
+            ScalarValue::Utf8(expected.map(String::from))
+        );
+    }
+}
+
+#[tokio::test]
+async fn from_json_decodes_typed_arrays_without_poisoning_other_rows() {
+    let ctx = SQLContext::new();
+    let rows = ctx.sql(
+        r#"SELECT id, to_json(from_json(body, 'ARRAY<STRUCT<name:STRING, score:INT>>')) AS parsed
+           FROM (VALUES (0, '[{"name":"a","score":3}]'), (1, 'invalid'),
+           (2, '[{"name":"\uD800","score":2}]'), (3, '[{"name":"\uDC00","score":3}]'),
+           (4, '[{"name":"\uD83D\uDE00","score":4}]'),
+           (5, '[{"name":"b","score":"invalid"}]')) AS rows(id, body) ORDER BY id"#
+    ).await.unwrap().collect().await.unwrap();
+    let values = rows
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows())
+                .map(|row| ScalarValue::try_from_array(batch.column(1), row).unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        vec![
+            ScalarValue::Utf8(Some("[{\"name\":\"a\",\"score\":3}]".to_string())),
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(Some("[{\"name\":\"😀\",\"score\":4}]".to_string())),
+            ScalarValue::Utf8(Some("[{\"name\":\"b\",\"score\":null}]".to_string())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn from_json_accepts_spark_and_legacy_map_types() {
+    let ctx = SQLContext::new();
+    for (body, schema) in [
+        (r#"{"a":1}"#, "MAP(STRING, INT)"),
+        (r#"{"a":1}"#, "MAP<STRING, INT>"),
+        (
+            r#"{"a":[{"scores":{"math":1}}]}"#,
+            "MAP<STRING, ARRAY<STRUCT<scores: MAP<STRING, INT>>>>",
+        ),
+        (r#"{"scores":{"math":1}}"#, "scores MAP<STRING, INT>"),
+    ] {
+        let sql = format!("SELECT to_json(from_json('{body}', '{schema}'))");
+        assert_eq!(
+            value(&ctx, &sql).await,
+            ScalarValue::Utf8(Some(body.into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn from_json_isolates_rows_with_invalid_map_keys() {
+    let ctx = SQLContext::new();
+    let batches = ctx
+        .sql(
+            r#"SELECT to_json(from_json(body, 'MAP(INT, INT)'))
+           FROM (VALUES (0, '{"1":4}'), (1, '{"oops":5}'), (2, '{"2":6}')) AS rows(id, body)
+           ORDER BY id"#,
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows())
+                .map(|row| ScalarValue::try_from_array(batch.column(0), row).unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        [
+            ScalarValue::Utf8(Some(r#"{"1":4}"#.into())),
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(Some(r#"{"2":6}"#.into())),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn from_json_round_trips_binary_values() {
+    let ctx = SQLContext::new();
+    for (sql, expected) in [
+        (
+            "SELECT to_json(from_json(to_json(named_struct('payload', [unhex('0061ff'), unhex('616263')])), 'STRUCT<payload:ARRAY<BINARY>>'))",
+            r#"{"payload":["AGH/","YWJj"]}"#,
+        ),
+        (
+            r#"SELECT CAST(from_json('{"z":"Yg==","a":"YQ=="}', 'MAP<STRING,BINARY>') AS STRING)"#,
+            "{z -> b, a -> a}",
+        ),
+        (
+            r#"SELECT to_json(from_json('{"payload":["not base64!","YWJj"]}', 'STRUCT<payload:ARRAY<BINARY>>'))"#,
+            r#"{"payload":[null,"YWJj"]}"#,
+        ),
+    ] {
+        assert_eq!(
+            value(&ctx, sql).await.try_as_str().flatten(),
+            Some(expected),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn from_json_decodes_zoned_timestamps_using_session_zone_and_epoch_seconds() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET datafusion.execution.time_zone = 'Asia/Shanghai'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    for (timestamp, expected) in [
+        (r#""1970-01-01T08:00:01""#, Some(1000)),
+        (r#""1970-01-01T00:00:01Z""#, Some(1000)),
+        (r#""1970-01-01T08:00:01+08:00""#, Some(1000)),
+        ("1", Some(1000)),
+        ("1.5", None),
+    ] {
+        let sql = format!(
+            r#"SELECT get_field(from_json('{{"ts":{timestamp}}}', 'STRUCT<ts:TIMESTAMP WITH TIME ZONE>'), 'ts')"#
+        );
+        assert_eq!(
+            value(&ctx, &sql).await,
+            ScalarValue::TimestampMillisecond(expected, Some("UTC".into())),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        value(
+            &ctx,
+            r#"SELECT CAST(from_json('{"ts":[1,"1970-01-01T00:00:01Z"]}', 'MAP<STRING,ARRAY<TIMESTAMP(6) WITH TIME ZONE>>') AS STRING)"#
+        )
+        .await
+        .try_as_str()
+        .flatten(),
+        Some("{ts -> [1970-01-01 08:00:01, 1970-01-01 08:00:01]}"),
+    );
+}
+
+#[tokio::test]
+async fn map_string_cast_formats_nested_binary_and_timestamps() {
+    let ctx = SQLContext::new();
+    ctx.sql("SET datafusion.execution.time_zone = 'Asia/Shanghai'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    for (expr, expected) in [
+        ("MAP([unhex('61')], ['b'])", "{a -> b}"),
+        (
+            "MAP(['a'], [[unhex('6162'), CAST(NULL AS BINARY)]])",
+            "{a -> [ab, null]}",
+        ),
+        (
+            "MAP(['k'], [TIMESTAMP '2024-01-01 00:00:00.120'])",
+            "{k -> 2024-01-01 00:00:00.12}",
+        ),
+        (
+            "MAP(['k'], [TIMESTAMPTZ '2024-01-01 00:00:00.120+00'])",
+            "{k -> 2024-01-01 08:00:00.12}",
+        ),
+        ("MAP(['k'], [CAST('Infinity' AS FLOAT)])", "{k -> Infinity}"),
+    ] {
+        let sql = format!("SELECT CAST({expr} AS STRING)");
+        assert_eq!(
+            value(&ctx, &sql).await.try_as_str().flatten(),
+            Some(expected),
+            "{sql}"
         );
     }
 }
