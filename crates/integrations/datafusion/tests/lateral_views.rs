@@ -79,6 +79,27 @@ async fn explode_in_projection_works_in_native_and_temporary_views() {
 }
 
 #[tokio::test]
+async fn temporary_view_distinguishes_native_unnest_in_separate_query_blocks() {
+    let (_warehouse, ctx) = common::setup_sql_context().await;
+    common::assert_sql_error(
+        &ctx,
+        "CREATE TEMP VIEW mixed AS SELECT explode([1,2]), unnest([3])",
+        "cannot share a query block with UNNEST",
+    )
+    .await;
+    ctx.sql(
+        "CREATE TEMP VIEW expanded AS SELECT explode([1,2]) AS item, src \
+         FROM (SELECT unnest([3]) AS src) AS source",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&ctx, "SELECT item, src FROM expanded ORDER BY item").await,
+        vec![vec!["1", "3"], vec!["2", "3"]],
+    );
+}
+
+#[tokio::test]
 async fn explode_in_projection_does_not_call_a_registered_unnest() {
     let ctx = SQLContext::new();
     let cardinality = ctx.ctx().state().scalar_functions()["cardinality"].clone();

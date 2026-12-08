@@ -44,7 +44,13 @@ pub(crate) fn bind_view_query(
     current_database: &str,
 ) -> DFResult<String> {
     let mut statement = parse_view_query(sql)?;
-    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
+    bind_view_statement(
+        &mut statement,
+        state,
+        current_catalog,
+        current_database,
+        &[],
+    )?;
     Ok(statement.to_string())
 }
 
@@ -56,22 +62,11 @@ pub(crate) async fn bind_temp_view_query(
     current_database: &str,
 ) -> DFResult<String> {
     let mut statement = parse_view_query(sql)?;
-    let has_cosine_similarity = visit_expressions(&statement, |expr| {
-        if let SqlExpr::Function(call) = expr {
-            if bare_function_name(call).is_some_and(|name| {
-                normalize_identifier(&name) == crate::compat_functions::COSINE_SIMILARITY
-            }) {
-                return ControlFlow::Break(());
-            }
-        }
-        ControlFlow::Continue(())
-    })
-    .is_break();
     let catalog = catalogs.get(current_catalog).map(Arc::as_ref);
     let array_fallbacks = crate::expression_compat::ArrayFallbacks {
         projection_explode: crate::expression_compat::has_projection_explode(&statement)
             && can_use_fallback(state, catalog, current_database, "explode").await?,
-        cosine_similarity: has_cosine_similarity
+        cosine_similarity: has_bare_call(&statement, crate::compat_functions::COSINE_SIMILARITY)
             && can_use_fallback(
                 state,
                 catalog,
@@ -89,8 +84,37 @@ pub(crate) async fn bind_temp_view_query(
             array_fallbacks,
         )?;
     }
-    bind_view_statement(&mut statement, state, current_catalog, current_database)?;
+    let mut native_generators = Vec::new();
+    if array_fallbacks.projection_explode {
+        for name in ["unnest", "unnest_outer"] {
+            if has_bare_call(&statement, name)
+                && can_use_fallback(state, catalog, current_database, name).await?
+            {
+                native_generators.push(name);
+            }
+        }
+    }
+    bind_view_statement(
+        &mut statement,
+        state,
+        current_catalog,
+        current_database,
+        &native_generators,
+    )?;
     Ok(statement.to_string())
+}
+
+fn has_bare_call(statement: &Statement, expected: &str) -> bool {
+    visit_expressions(statement, |expr| {
+        if let SqlExpr::Function(call) = expr {
+            if bare_function_name(call).is_some_and(|name| normalize_identifier(&name) == expected)
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
 }
 
 pub(crate) async fn can_use_fallback(
@@ -132,6 +156,7 @@ fn bind_view_statement(
     state: &SessionState,
     current_catalog: &str,
     current_database: &str,
+    native_generators: &[&str],
 ) -> DFResult<()> {
     let mut physical_tables = HashSet::new();
     if let Statement::Query(query) = statement {
@@ -150,6 +175,7 @@ fn bind_view_statement(
         database: &'a str,
         physical_tables: HashSet<usize>,
         table_functions: HashSet<usize>,
+        native_generators: &'a [&'a str],
     }
     impl VisitorMut for Binder<'_> {
         type Break = ();
@@ -205,6 +231,10 @@ fn bind_view_statement(
                 if self
                     .table_functions
                     .remove(&(function as *const _ as usize))
+                    || bare_function_name(function).is_some_and(|name| {
+                        self.native_generators
+                            .contains(&normalize_identifier(&name).as_str())
+                    })
                 {
                     return ControlFlow::Continue(());
                 }
@@ -224,6 +254,7 @@ fn bind_view_statement(
         database: current_database,
         physical_tables,
         table_functions: HashSet::new(),
+        native_generators,
     };
     let _: ControlFlow<()> = statement.visit(&mut binder);
     Ok(())
