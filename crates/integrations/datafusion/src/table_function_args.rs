@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use datafusion::arrow::array::ArrayRef;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::Expr;
@@ -63,6 +64,17 @@ pub(crate) fn extract_int_literal(function_name: &str, expr: &Expr, name: &str) 
             "{function_name}: {name} must be a literal, got: {expr}"
         ))),
     }
+}
+
+pub(crate) fn list_scalar_values(scalar: &ScalarValue) -> Option<ArrayRef> {
+    Some(match scalar {
+        ScalarValue::List(array) => array.value(0),
+        ScalarValue::LargeList(array) => array.value(0),
+        ScalarValue::ListView(array) => array.value(0),
+        ScalarValue::LargeListView(array) => array.value(0),
+        ScalarValue::FixedSizeList(array) => array.value(0),
+        _ => return None,
+    })
 }
 
 pub(crate) fn parse_table_identifier(

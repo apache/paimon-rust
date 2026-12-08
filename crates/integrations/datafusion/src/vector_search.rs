@@ -21,15 +21,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Float32Type, SchemaRef as ArrowSchemaRef,
+};
 use datafusion::catalog::Session;
 use datafusion::catalog::TableFunctionImpl;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{internal_err, project_schema, Statistics};
+use datafusion::common::{internal_err, project_schema, ScalarValue, Statistics};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -55,7 +57,7 @@ use crate::filter_pushdown::analyze_filters;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{datafusion_read_fields, PaimonTableProvider};
 use crate::table_function_args::{
-    extract_int_literal, extract_string_literal, parse_table_identifier,
+    extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
 };
 use crate::table_loader::load_data_table_for_read;
 use crate::DynamicOptions;
@@ -133,13 +135,105 @@ impl VectorQuery {
             .map(Self::Single)
             .or_else(|_| serde_json::from_str::<Vec<Vec<f32>>>(json).map(Self::Matrix))
     }
+
+    fn from_literal(expr: &Expr) -> DFResult<Self> {
+        let query = if let Expr::Literal(scalar, _) = expr {
+            if let Some(json) = scalar.try_as_str().flatten() {
+                Self::parse(json).map_err(|error| {
+                    DataFusionError::Plan(format!(
+                        "vector_search: query vector must be a JSON vector or matrix of floats: {error}"
+                    ))
+                })?
+            } else {
+                Self::from_array(scalar)?
+            }
+        } else {
+            return Err(DataFusionError::Plan(
+                "vector_search: query vector must be an array literal, a JSON string or a lateral column"
+                    .to_string(),
+            ));
+        };
+
+        let vectors = match &query {
+            Self::Single(vector) => std::slice::from_ref(vector),
+            Self::Matrix(vectors) => vectors.as_slice(),
+        };
+        let dimension = vectors.first().map_or(0, Vec::len);
+        if dimension == 0 {
+            return Err(DataFusionError::Plan(
+                "vector_search: query vector cannot be empty".to_string(),
+            ));
+        }
+        if vectors.iter().any(|vector| vector.len() != dimension) {
+            return Err(DataFusionError::Plan(
+                "vector_search: query vector matrix must be rectangular".to_string(),
+            ));
+        }
+        if vectors.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(DataFusionError::Plan(
+                "vector_search: query vector must contain finite floats".to_string(),
+            ));
+        }
+        Ok(query)
+    }
+
+    fn from_array(scalar: &ScalarValue) -> DFResult<Self> {
+        let values = vector_array_values(scalar)?;
+        if values.data_type().is_list() {
+            let vectors = (0..values.len())
+                .map(|index| {
+                    let scalar = ScalarValue::try_from_array(values.as_ref(), index)?;
+                    numeric_vector(&vector_array_values(&scalar)?)
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            Ok(Self::Matrix(vectors))
+        } else {
+            Ok(Self::Single(numeric_vector(&values)?))
+        }
+    }
+}
+
+fn vector_array_values(scalar: &ScalarValue) -> DFResult<ArrayRef> {
+    if scalar.is_null() {
+        return Err(DataFusionError::Plan(
+            "vector_search: query vector cannot contain NULL values".to_string(),
+        ));
+    }
+    list_scalar_values(scalar).ok_or_else(|| {
+        DataFusionError::Plan(
+            "vector_search: query vector must be a numeric array or JSON string".to_string(),
+        )
+    })
+}
+
+fn numeric_vector(values: &ArrayRef) -> DFResult<Vec<f32>> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    if values.null_count() != 0 {
+        return Err(DataFusionError::Plan(
+            "vector_search: query vector cannot contain NULL values".to_string(),
+        ));
+    }
+    if !values.data_type().is_numeric() {
+        return Err(DataFusionError::Plan(
+            "vector_search: query vector elements must be numeric".to_string(),
+        ));
+    }
+    let floats = cast(values, &ArrowDataType::Float32)?;
+    if floats.null_count() != 0 {
+        return Err(DataFusionError::Plan(
+            "vector_search: query vector must contain finite floats".to_string(),
+        ));
+    }
+    Ok(floats.as_primitive::<Float32Type>().values().to_vec())
 }
 
 impl TableFunctionImpl for VectorSearchFunction {
     fn call(&self, args: &[Expr]) -> DFResult<Arc<dyn TableProvider>> {
         if args.len() != 4 {
             return Err(datafusion::error::DataFusionError::Plan(
-                "vector_search requires 4 arguments: (table_name, column_name, query_vector_json, limit)".to_string(),
+                "vector_search requires 4 arguments: (table_name, column_name, query_vector, limit)".to_string(),
             ));
         }
 
@@ -153,6 +247,11 @@ impl TableFunctionImpl for VectorSearchFunction {
             ));
         }
 
+        let query_vector = if matches!(args[2], Expr::Column(_)) {
+            None
+        } else {
+            Some(VectorQuery::from_literal(&args[2])?)
+        };
         let identifier =
             parse_table_identifier(FUNCTION_NAME, &table_name, &self.default_database)?;
 
@@ -175,32 +274,14 @@ impl TableFunctionImpl for VectorSearchFunction {
         )?;
 
         let inner = PaimonTableProvider::try_new(table)?;
-        let query_vector_json =
-            match extract_string_literal(FUNCTION_NAME, &args[2], "query_vector_json") {
-                Ok(value) => value,
-                Err(_) if matches!(args[2], Expr::Column(_)) => {
-                    return Ok(Arc::new(LateralVectorSearchTableProvider {
-                        inner,
-                        column_name,
-                        query_vector_expr: args[2].clone(),
-                        limit: limit as usize,
-                    }));
-                }
-                Err(err) => return Err(err),
-            };
-
-        let query_vector = VectorQuery::parse(&query_vector_json).map_err(|e| {
-            DataFusionError::Plan(format!(
-                "vector_search: query_vector_json must be a JSON vector or matrix of floats, got '{}': {}",
-                query_vector_json, e
-            ))
-        })?;
-
-        if matches!(&query_vector, VectorQuery::Single(vector) if vector.is_empty()) {
-            return Err(DataFusionError::Plan(
-                "vector_search: query vector cannot be empty".to_string(),
-            ));
-        }
+        let Some(query_vector) = query_vector else {
+            return Ok(Arc::new(LateralVectorSearchTableProvider {
+                inner,
+                column_name,
+                query_vector_expr: args[2].clone(),
+                limit: limit as usize,
+            }));
+        };
 
         Ok(Arc::new(VectorSearchTableProvider {
             inner,

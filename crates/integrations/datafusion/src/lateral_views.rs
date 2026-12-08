@@ -73,7 +73,61 @@ pub(crate) fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::from(Explode {
         signature: Signature::user_defined(Volatility::Immutable),
     }));
+    ctx.register_udf(ScalarUDF::from(ExplodeArray {
+        signature: Signature::user_defined(Volatility::Immutable),
+    }));
 }
+
+pub(crate) const EXPLODE_ARRAY_FUNCTION: &str = "__paimon_explode_array";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExplodeArray {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for ExplodeArray {
+    fn name(&self) -> &str {
+        EXPLODE_ARRAY_FUNCTION
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // A second argument encodes the outer flag of a bound native UNNEST.
+        // The expression planner reads both arguments before this UDF is evaluated.
+        if matches!(types, [_, DataType::Boolean]) {
+            return Ok(types.to_vec());
+        }
+        let [input] = types else {
+            return Err(plan_error("explode expects one array"));
+        };
+        Ok(vec![match decoded(input) {
+            ty @ (DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => {
+                ty.clone()
+            }
+            DataType::ListView(field) | DataType::LargeListView(field) => {
+                DataType::List(field.clone())
+            }
+            DataType::Null => DataType::List(Arc::new(Field::new_list_field(DataType::Null, true))),
+            _ => {
+                return Err(plan_error(
+                    "explode in SELECT expects an array; use LATERAL VIEW for a map",
+                ))
+            }
+        }])
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(types[0].clone())
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(args.args.remove(0))
+    }
+}
+
 impl ScalarUDFImpl for Explode {
     fn name(&self) -> &str {
         "__paimon_explode"
