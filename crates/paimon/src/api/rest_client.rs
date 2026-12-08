@@ -376,9 +376,9 @@ impl HttpClient {
                 .ok()
                 .map(Duration::from_secs)
                 .or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(value)
+                    httpdate::parse_http_date(value)
                         .ok()
-                        .and_then(|date| date.signed_duration_since(now).to_std().ok())
+                        .and_then(|date| date.duration_since(now.into()).ok())
                 });
             if let Some(delay) = delay.filter(|delay| !delay.is_zero()) {
                 return delay;
@@ -534,10 +534,16 @@ impl HttpClient {
 
     async fn response_text(resp: reqwest::Response) -> Result<String> {
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| Error::UnexpectedError {
-            message: "failed to read response".to_string(),
-            source: Some(Box::new(e)),
-        })?;
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(error) if !status.is_success() => format!("failed to read response: {error}"),
+            Err(error) => {
+                return Err(Error::UnexpectedError {
+                    message: "failed to read response".to_string(),
+                    source: Some(Box::new(error)),
+                });
+            }
+        };
         if !status.is_success() {
             // Parse error response as ErrorResponse and map code to corresponding error
             let error_response: super::ErrorResponse =
@@ -671,7 +677,12 @@ mod tests {
                     "ok" => (200, 2, "{}"),
                     code => {
                         let body = r#"{"message":"service temporarily unavailable"}"#;
-                        (code.parse().unwrap(), body.len(), body)
+                        let truncated = code.strip_prefix("truncated_");
+                        (
+                            truncated.unwrap_or(code).parse().unwrap(),
+                            body.len() + if truncated.is_some() { 100 } else { 0 },
+                            body,
+                        )
                     }
                 };
                 let response = format!(
@@ -873,7 +884,11 @@ mod tests {
 
     #[tokio::test]
     async fn get_rejects_retry_after_exceeding_wait_budget() {
-        for retry_after in ["3600", "Fri, 01 Jan 2100 00:00:00 GMT"] {
+        for retry_after in [
+            "3600",
+            "Fri, 01 Jan 2100 00:00:00 GMT",
+            "Fri Jan  1 00:00:00 2100",
+        ] {
             for status in ["429", "502", "503", "504"] {
                 let (client, received, server) = flaky_server(vec![status], retry_after).await;
                 let result = tokio::time::timeout(
@@ -893,6 +908,37 @@ mod tests {
                             }
                 ));
                 assert_eq!(received.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_error_response_keeps_status_when_retries_stop() {
+        for (retry_after, expected_requests) in [("1", 6), ("3600", 1)] {
+            for (action, status) in [
+                ("truncated_429", 429),
+                ("truncated_502", 502),
+                ("truncated_503", 503),
+                ("truncated_504", 504),
+            ] {
+                let (client, received, server) = flaky_server(vec![action], retry_after).await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+                )
+                .await;
+                server.abort();
+                assert!(matches!(
+                    result.unwrap(),
+                    Err(Error::RestApi { source })
+                        if source.to_string().contains("failed to read response")
+                            && match source {
+                                RestError::ServiceUnavailable { .. } => status == 503,
+                                RestError::Unexpected { code, .. } => code == status,
+                                _ => false,
+                            }
+                ));
+                assert_eq!(received.lock().unwrap().len(), expected_requests);
             }
         }
     }
@@ -1104,6 +1150,27 @@ mod tests {
             assert_eq!(
                 HttpClient::retry_delay(header, attempt, now),
                 Duration::from_secs(seconds)
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_accepts_all_http_date_formats() {
+        let now = chrono::DateTime::parse_from_rfc3339("1994-11-06T08:49:34Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for header in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(
+                HttpClient::retry_delay(Some(header), 0, now),
+                Duration::from_secs(3)
+            );
+            assert_eq!(
+                HttpClient::retry_delay(Some(header), 2, now + chrono::Duration::seconds(4)),
+                Duration::from_secs(4)
             );
         }
     }

@@ -46,6 +46,8 @@ def rest_server(monkeypatch):
             body = json.loads(self.rfile.read(size)) if size else None
             requests.append((self.command, self.path, body))
             parts = [unquote_plus(part) for part in self.path.split("/")]
+            truncated = False
+            retry_after = "1"
             if self.path.startswith("/v1/config?"):
                 payload, status = {"defaults": {"prefix": "test"}}, 200
             elif "missing" in parts:
@@ -56,8 +58,11 @@ def rest_server(monkeypatch):
                 payload, status = {"message": "exists", "code": 409}, 409
             elif "nocode" in parts:
                 payload, status = {"message": "denied"}, 403
-            elif any(part.startswith("status_") for part in parts):
-                status = int(next(part for part in parts if part.startswith("status_")).split("_")[1])
+            elif any(part.startswith(("status_", "truncated_")) for part in parts):
+                target = next(part for part in parts if part.startswith(("status_", "truncated_")))
+                status = int(target.rsplit("_", 1)[1])
+                truncated = target.startswith("truncated_")
+                retry_after = "3600" if target.startswith("truncated_budget_") else "1"
                 payload = {"message": "unmapped status"}
             elif "invalidjson" in parts:
                 payload, status = "not a branches response", 200
@@ -70,9 +75,9 @@ def rest_server(monkeypatch):
             output = json.dumps(payload).encode() if status != 204 else b""
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(output)))
+            self.send_header("Content-Length", str(len(output) + (100 if truncated else 0)))
             if status in (429, 502, 503, 504):
-                self.send_header("Retry-After", "1")
+                self.send_header("Retry-After", retry_after)
             self.end_headers()
             self.wfile.write(output)
 
@@ -303,6 +308,32 @@ def test_transport_failure_has_structured_catalog_error():
     assert raised.value.resource_type is None
     assert raised.value.resource_name is None
     assert "http delete failed" in raised.value.message
+
+
+@pytest.mark.parametrize("code", [429, 502, 503, 504])
+@pytest.mark.parametrize("budget_exceeded", [False, True])
+def test_truncated_http_errors_keep_status(catalog, code, budget_exceeded):
+    native, requests = catalog
+    table = "db.truncated_%s%d" % ("budget_" if budget_exceeded else "", code)
+    with pytest.raises(CatalogError) as raised:
+        native.list_branches(table)
+    assert raised.value.code == code
+    assert "failed to read response" in raised.value.message
+    assert len(requests) == (1 if budget_exceeded else 6)
+
+
+@pytest.mark.parametrize("operation,code,args", [
+    ("list_branches", 403, ()),
+    ("create_branch", 503, ("dev",)),
+    ("drop_branch", 503, ("dev",)),
+])
+def test_truncated_error_does_not_retry_permanent_status_or_mutations(catalog, operation, code, args):
+    native, requests = catalog
+    with pytest.raises(CatalogError) as raised:
+        getattr(native, operation)("db.truncated_%d" % code, *args)
+    assert raised.value.code == code
+    assert "failed to read response" in raised.value.message
+    assert len(requests) == 1
 
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="requires openssl")
