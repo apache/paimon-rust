@@ -213,6 +213,31 @@ async fn sha2_and_base64_preserve_padding_binary_and_null_contracts() {
 }
 
 #[tokio::test]
+async fn aes_reads_spark_ciphertexts_and_authenticates_gcm() {
+    let ctx = SQLContext::new();
+    assert_true(&ctx, &[
+        "CAST(aes_decrypt(unhex('83F16B2AA704794132802D248E6BFD4E380078182D1544813898AC97E709B28A94'), '0000111122223333') AS STRING) = 'Spark'",
+        "CAST(aes_decrypt(unbase64('3lmwu+Mw0H3fi5NDvcu9lg=='), '1234567890abcdef', 'ECB', 'PKCS') AS STRING) = 'Spark SQL'",
+        "CAST(aes_decrypt(unbase64('2NYmDCjgXTbbxGA3/SnJEfFC/JQ7olk2VQWReIAAFKo='), '1234567890abcdef', 'CBC') AS STRING) = 'Apache Spark'",
+        "CAST(aes_decrypt(aes_encrypt('hello', '0123456789abcdef'), '0123456789abcdef') AS STRING) = 'hello'",
+        "CAST(aes_decrypt(aes_encrypt('hello', '0123456789abcdef', 'CBC'), '0123456789abcdef', 'CBC') AS STRING) = 'hello'",
+        "aes_decrypt(NULL, '0123456789abcdef') IS NULL",
+    ]).await;
+    assert_error(&ctx, "aes_decrypt(aes_encrypt('hello', '0123456789abcdef', 'GCM', 'DEFAULT', '', 'correct'), '0123456789abcdef', 'GCM', 'DEFAULT', 'incorrect')", "AES decryption failed").await;
+    let batches = ctx
+        .sql("SELECT count(DISTINCT aes_encrypt('hello', '0123456789abcdef')) FROM (VALUES (1), (2)) AS t(id)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(2))
+    );
+}
+
+#[tokio::test]
 async fn binary_encoding_preserves_non_utf8_bytes_across_arrow_types() {
     let ctx = SQLContext::new();
     assert_true(&ctx, &[

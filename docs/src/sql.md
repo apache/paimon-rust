@@ -2846,6 +2846,7 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `typeof(value)` | Returns SQL-style names for common scalar, array, map, struct and Variant types, including typed NULLs. Other Arrow types retain their Arrow type labels. |
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
+| `aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `aes_decrypt(input, key[, mode[, padding[, aad]]])` | Spark-compatible binary AES. GCM is the default. CBC and ECB use PKCS padding. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
 
