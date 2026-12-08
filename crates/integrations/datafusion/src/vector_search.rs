@@ -50,7 +50,7 @@ use paimon::spec::{
 };
 use paimon::table::Table;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{datafusion_read_fields, PaimonTableProvider};
@@ -397,7 +397,7 @@ impl VectorSearchExec {
     async fn compute_batch(&self) -> DFResult<RecordBatch> {
         let snapshot = await_with_runtime(self.table.resolve_read_snapshot())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
         let search_table = self.table.copy_with_pinned_snapshot(snapshot.as_ref());
 
         // Best-first row-ids from the index, searched at the full top-k so the ANN

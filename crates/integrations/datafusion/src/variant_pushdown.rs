@@ -46,7 +46,7 @@ use paimon::spec::{
 };
 use paimon::table::Table;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
@@ -231,7 +231,7 @@ impl ExtensionPlanner for VariantExtractionExtensionPlanner {
         let scan = read_builder.new_scan();
         let plan = await_with_runtime(scan.plan())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, node.table.identifier()))?;
 
         let scan_stats = Some(plan.stats().clone());
         let splits = plan.into_splits();

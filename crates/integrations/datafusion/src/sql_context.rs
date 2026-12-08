@@ -1256,7 +1256,12 @@ impl SQLContext {
         let table = table
             .copy_with_time_travel(options)
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| {
+                to_datafusion_error(error).context(format!(
+                    "Resolving time travel for {catalog_name}.{}",
+                    identifier.full_name()
+                ))
+            })?;
         if let Some(system_name) = system_name {
             crate::system_tables::provider_for_table(
                 Arc::clone(catalog),
@@ -7809,6 +7814,45 @@ mod tests {
         assert!(error
             .to_string()
             .contains("view column list has 2 columns but query produces 1 columns"));
+    }
+
+    #[tokio::test]
+    async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "arity_mismatch",
+            "SELECT 1 AS answer, 2 AS extra",
+        );
+        add_bigint_view(
+            &catalog,
+            "default",
+            "type_mismatch",
+            "SELECT make_array(1, 2) AS answer",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        for (name, message) in [
+            (
+                "arity_mismatch",
+                "declares 1 fields but its query returns 2",
+            ),
+            (
+                "type_mismatch",
+                "declares column 'answer' as Int64 but its query returns List",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!("SELECT * FROM paimon.default.{name}"))
+                .await
+                .expect_err("stored view should fail during planning");
+            assert!(
+                matches!(&error, DataFusionError::External(source) if source.is::<crate::ViewSchemaMismatch>()),
+                "{error}"
+            );
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[tokio::test]

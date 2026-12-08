@@ -40,7 +40,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use paimon::catalog::Catalog;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{PaimonScanBuilder, PaimonTableProvider};
 use crate::table_function_args::{
@@ -175,15 +175,17 @@ impl TableProvider for FullTextSearchTableProvider {
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let table = self.inner.table();
         let result = await_with_runtime(async {
-            let mut builder = self.inner.table().new_full_text_search_builder();
+            let mut builder = table.new_full_text_search_builder();
             builder
                 .with_text_column(&self.column_name)
                 .with_query_text(&self.query_text)
                 .with_limit(self.limit);
-            builder.execute().await.map_err(to_datafusion_error)
+            builder.execute().await
         })
-        .await?;
+        .await
+        .map_err(|error| to_datafusion_table_error(error, table.identifier()))?;
         let row_ranges = result
             .row_ids()
             .and_then(|hits| hits.to_row_ranges())

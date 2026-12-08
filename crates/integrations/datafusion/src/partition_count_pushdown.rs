@@ -74,7 +74,7 @@ use futures::{stream, TryStreamExt};
 use paimon::spec::{CoreOptions, DataField, Datum, Predicate};
 use paimon::table::Table;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::physical_plan::scan::datum_to_scalar;
 use crate::table::PaimonTableProvider;
@@ -317,7 +317,7 @@ impl TableProvider for PartitionRowCountProvider {
             Ok(Some(table.copy_with_pinned_snapshot(Some(&snapshot))))
         })
         .await
-        .map_err(to_datafusion_error)?;
+        .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
         let fallback_provider = match table.as_ref().and_then(Table::travel_snapshot) {
             Some(snapshot) => self
                 .fallback_provider
