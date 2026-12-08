@@ -321,3 +321,88 @@ async fn persisted_metric_survives_table_and_query_overrides() {
         }
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn transported_plan_preserves_pruned_source_ann_in_fast_and_detail_modes() {
+    let (_tmp, base) = open_java_fixture().await;
+    let mut scan_builder = base.new_vector_search_builder();
+    scan_builder.with_vector_column(VECTOR_COLUMN);
+    let plan = scan_builder.new_scan().unwrap().plan().await.unwrap();
+    let snapshot = plan.snapshot().cloned();
+    assert_eq!(plan.splits().len(), 1);
+
+    let paimon::table::SearchScanSplit::PrimaryKey {
+        data_split,
+        payloads,
+        uncovered_data_files,
+        ..
+    } = &plan.splits()[0]
+    else {
+        panic!("expected primary-key vector search split");
+    };
+    assert!(uncovered_data_files.is_empty());
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(data_split.data_files().len(), 1);
+
+    // Append a synthetic pruned sibling file after the real file so the real
+    // file's ordinals [0..5) remain intact while the payload becomes a strict
+    // superset of the split's active files.
+    let mut pruned_payload = payloads[0].clone();
+    let gim = pruned_payload.global_index_meta.as_mut().unwrap();
+    let existing = paimon::spec::PrimaryKeyIndexSourceMeta::from_global_index_meta(gim).unwrap();
+    let mut expanded_sources = existing.source_files().to_vec();
+    expanded_sources.push(
+        paimon::spec::PrimaryKeyIndexSourceFile::new("zzz-pruned.parquet".to_string(), 3).unwrap(),
+    );
+    let expanded =
+        paimon::spec::PrimaryKeyIndexSourceMeta::new(existing.data_level(), expanded_sources)
+            .unwrap();
+    gim.source_meta = Some(expanded.serialize().unwrap());
+
+    let transported = paimon::table::VectorScanPlan::new(
+        snapshot,
+        vec![paimon::table::SearchScanSplit::PrimaryKey {
+            data_split: data_split.clone(),
+            payloads: vec![pruned_payload],
+            uncovered_data_files: Vec::new(),
+            row_ranges_by_file: HashMap::from([(
+                data_split.data_files()[0].file_name.clone(),
+                vec![paimon::table::RowRange::new(3, 3)],
+            )]),
+        }],
+    )
+    .unwrap();
+
+    for mode in ["fast", "detail"] {
+        let table = base.copy_with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            mode.into(),
+        )]));
+        let mut builder = table.new_vector_search_builder();
+        builder
+            .with_vector_column(VECTOR_COLUMN)
+            .with_query_vector(vec![0.0, 0.0])
+            .with_limit(2);
+        let result = builder
+            .new_read()
+            .unwrap()
+            .read(transported.clone())
+            .await
+            .unwrap();
+        let batches = result
+            .new_read_builder()
+            .with_projection(&["id"])
+            .read()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch_i32(&batches, "id"),
+            vec![3],
+            "transported pruned-source plan must keep surviving file in {mode} mode"
+        );
+    }
+}

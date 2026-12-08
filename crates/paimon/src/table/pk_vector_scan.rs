@@ -66,12 +66,110 @@ fn source_files_unique(files: &[PrimaryKeyIndexSourceFile]) -> bool {
     files.iter().all(|file| seen.insert(file.file_name()))
 }
 
+struct SelectedSegment {
+    segment: BucketAnnSegment,
+    exact_match: bool,
+}
+
+fn has_data_filter(table: &Table, filter: Option<&Predicate>) -> bool {
+    let Some(filter) = filter else {
+        return false;
+    };
+    let (_partition_predicate, data_predicates) = split_partition_and_data_predicates(
+        filter.clone(),
+        table.schema().fields(),
+        table.schema().partition_keys(),
+    );
+    !data_predicates.is_empty()
+}
+
+fn has_active_file_in_other_level(
+    source_files: &[PrimaryKeyIndexSourceFile],
+    data_level: i32,
+    active_level_by_file: &HashMap<&str, i32>,
+) -> bool {
+    source_files.iter().any(|source| {
+        active_level_by_file
+            .get(source.file_name())
+            .is_some_and(|&level| level != data_level)
+    })
+}
+
+fn contains_all_pruned(
+    source_files: &[PrimaryKeyIndexSourceFile],
+    desired: &[PrimaryKeyIndexSourceFile],
+) -> bool {
+    if source_files.len() <= desired.len() {
+        return false;
+    }
+    let mut desired_index = 0;
+    for (i, source) in source_files.iter().enumerate() {
+        if i > 0 && source_files[i - 1].file_name() >= source.file_name() {
+            return false;
+        }
+        if desired_index < desired.len() && desired[desired_index] == *source {
+            desired_index += 1;
+        }
+    }
+    desired_index == desired.len()
+}
+
+fn unique_exact_winner_index(
+    indices: impl IntoIterator<Item = usize>,
+    candidates: &[SelectedSegment],
+) -> Option<usize> {
+    let mut winner = None;
+    for index in indices {
+        if !candidates[index].exact_match {
+            continue;
+        }
+        if winner.is_some() {
+            return None;
+        }
+        winner = Some(index);
+    }
+    winner
+}
+
+fn resolve_cross_level_overlaps(selected: Vec<SelectedSegment>) -> Vec<BucketAnnSegment> {
+    let mut conflicted = vec![false; selected.len()];
+    {
+        let mut by_source: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, candidate) in selected.iter().enumerate() {
+            for source in candidate.segment.source_meta.source_files() {
+                by_source.entry(source.file_name()).or_default().push(index);
+            }
+        }
+        for group in by_source.values() {
+            if group.len() <= 1 {
+                continue;
+            }
+            let winner = unique_exact_winner_index(group.iter().copied(), &selected);
+            for &idx in group {
+                if Some(idx) != winner {
+                    conflicted[idx] = true;
+                }
+            }
+        }
+    }
+    selected
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| (!conflicted[index]).then_some(candidate.segment))
+        .collect()
+}
+
 fn current_ann_segments(
     active_data_files: &[DataFileMeta],
     ann_segments: Vec<BucketAnnSegment>,
+    allow_pruned_sources: bool,
 ) -> crate::Result<Vec<BucketAnnSegment>> {
     let mut sources_by_level: BTreeMap<i32, Vec<PrimaryKeyIndexSourceFile>> = BTreeMap::new();
+    let mut active_level_by_file: HashMap<&str, i32> = HashMap::new();
     for file in active_data_files {
+        if allow_pruned_sources {
+            active_level_by_file.insert(file.file_name.as_str(), file.level);
+        }
         if should_read_pk_index_source(file) {
             sources_by_level
                 .entry(file.level)
@@ -88,26 +186,60 @@ fn current_ann_segments(
 
     // Duplicate matches invalidate one format's level. Distinct valid formats
     // remain visible so the reader can reject a mixed-algorithm snapshot.
-    let mut segments_by_level: BTreeMap<(String, i32), Vec<BucketAnnSegment>> = BTreeMap::new();
+    let mut segments_by_level: BTreeMap<(String, i32), Vec<SelectedSegment>> = BTreeMap::new();
     for segment in ann_segments {
         let source_meta = &segment.source_meta;
-        let Some(desired) = sources_by_level.get(&source_meta.data_level()) else {
+        let data_level = source_meta.data_level();
+        let Some(desired) = sources_by_level.get(&data_level) else {
             continue;
         };
-        if source_files_unique(source_meta.source_files())
-            && desired.as_slice() == source_meta.source_files()
-        {
+        if desired.is_empty() {
+            continue;
+        }
+        let source_files = source_meta.source_files();
+        let exact_match = source_files_unique(source_files) && desired.as_slice() == source_files;
+        let subset_match = !exact_match
+            && allow_pruned_sources
+            && !has_active_file_in_other_level(source_files, data_level, &active_level_by_file)
+            && contains_all_pruned(source_files, desired);
+        if exact_match || subset_match {
             segments_by_level
-                .entry((segment.index_type.clone(), source_meta.data_level()))
+                .entry((segment.index_type.clone(), data_level))
                 .or_default()
-                .push(segment);
+                .push(SelectedSegment {
+                    segment,
+                    exact_match,
+                });
+        }
+    }
+
+    // Resolve cross-level overlaps per format so distinct valid formats stay
+    // visible for the reader's mixed-algorithm check.
+    let mut selected_by_type: BTreeMap<String, (Vec<SelectedSegment>, bool)> = BTreeMap::new();
+    for ((index_type, _level), mut level_segments) in segments_by_level {
+        let winner_idx = if level_segments.len() == 1 {
+            Some(0)
+        } else if allow_pruned_sources {
+            unique_exact_winner_index(0..level_segments.len(), &level_segments)
+        } else {
+            None
+        };
+        if let Some(idx) = winner_idx {
+            let winner = level_segments.swap_remove(idx);
+            let entry = selected_by_type.entry(index_type).or_default();
+            if !winner.exact_match {
+                entry.1 = true;
+            }
+            entry.0.push(winner);
         }
     }
 
     let mut current = Vec::new();
-    for mut level_segments in segments_by_level.into_values() {
-        if level_segments.len() == 1 {
-            current.push(level_segments.remove(0));
+    for (_index_type, (selected, has_subset_selected)) in selected_by_type {
+        if has_subset_selected {
+            current.extend(resolve_cross_level_overlaps(selected));
+        } else {
+            current.extend(selected.into_iter().map(|candidate| candidate.segment));
         }
     }
     Ok(current)
@@ -272,16 +404,22 @@ impl PkVectorScan {
         // Partition conjuncts only. Data conjuncts stay a per-row residual applied
         // during the search: pruning a whole bucket on them would drop rows that
         // still match.
+        let mut has_data_predicates = false;
         let partition_filter = self.filter.as_ref().and_then(|filter| {
-            let (partition_predicate, _data_predicates) = split_partition_and_data_predicates(
+            let (partition_predicate, data_predicates) = split_partition_and_data_predicates(
                 filter.clone(),
                 self.table.schema().fields(),
                 self.table.schema().partition_keys(),
             );
+            has_data_predicates = !data_predicates.is_empty();
             partition_predicate.map(|predicate| {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
             })
         });
+        let allow_pruned_sources = has_data_predicates
+            || splits
+                .iter()
+                .any(|split| !split.row_ranges_by_file().is_empty());
         plan_from_bucket_splits(
             self.vector_field_id,
             partition_filter.as_ref(),
@@ -291,6 +429,7 @@ impl PkVectorScan {
                 .core_options()
                 .index_file_in_data_file_dir(),
             splits,
+            allow_pruned_sources,
         )
     }
 }
@@ -419,6 +558,7 @@ impl Scan for PkVectorScan {
             entries,
             table_path,
             index_file_in_data_file_dir,
+            has_data_filter(&self.table, self.filter.as_ref()),
         )?;
         Ok(PkVectorScanPlan {
             snapshot: Some(snapshot),
@@ -439,6 +579,7 @@ fn plan_from_bucket_splits(
     table_path: &str,
     index_file_in_data_file_dir: bool,
     splits: Vec<BucketVectorSearchSplit>,
+    allow_pruned_sources: bool,
 ) -> crate::Result<PkVectorScanPlan> {
     // A plan's snapshot id stays authoritative even when nothing is searchable, and
     // empty input pins no snapshot to report. Reject rather than invent one.
@@ -557,6 +698,7 @@ fn plan_from_bucket_splits(
         index_entries,
         table_path,
         index_file_in_data_file_dir,
+        allow_pruned_sources,
     )?;
 
     // Re-key the row ranges against the planned splits, which are grouped by bucket
@@ -759,12 +901,16 @@ pub(super) fn plan_from_search_splits(
             uncovered_data_files.iter().cloned().collect::<HashSet<_>>(),
         );
     }
+    // Transported plans already reflect upstream filter pruning and explicit
+    // uncovered-file accounting; keep valid subset ANN coverage regardless of
+    // whether the receiving reader repeats a data filter.
     let mut splits = plan_from_inputs(
         snapshot_id,
         data,
         entries,
         table.location(),
         core.index_file_in_data_file_dir(),
+        true,
     )?;
     let physical_row_ranges_by_split = splits
         .iter_mut()
@@ -807,6 +953,7 @@ fn plan_from_inputs(
     index_entries: Vec<(BinaryRow, i32, UnresolvedAnnSegment)>,
     table_path: &str,
     index_file_in_data_file_dir: bool,
+    allow_pruned_sources: bool,
 ) -> crate::Result<Vec<PkVectorSearchSplit>> {
     type Key = (Vec<u8>, i32);
 
@@ -851,7 +998,11 @@ fn plan_from_inputs(
                 row_count: p.row_count,
             })
             .collect();
-        let ann_segments = current_ann_segments(data_split.data_files(), resolved_segments)?;
+        let ann_segments = current_ann_segments(
+            data_split.data_files(),
+            resolved_segments,
+            allow_pruned_sources,
+        )?;
         let active_files: Vec<BucketActiveFile> = data_split
             .data_files()
             .iter()
@@ -1004,7 +1155,7 @@ mod tests {
             0,
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
-        let splits = plan_from_inputs(1, Vec::new(), entries, "memory:/t", false).unwrap();
+        let splits = plan_from_inputs(1, Vec::new(), entries, "memory:/t", false, false).unwrap();
         assert!(splits.is_empty());
     }
 
@@ -1030,7 +1181,7 @@ mod tests {
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
         let data = bucket_split("memory:/t/bucket-0");
-        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", false).unwrap();
+        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", false, false).unwrap();
         assert_eq!(splits.len(), 1);
         assert_eq!(splits[0].ann_segments.len(), 1);
         let seg = &splits[0].ann_segments[0];
@@ -1053,7 +1204,7 @@ mod tests {
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
         let data = bucket_split("s3://elsewhere/t/pt=1/bucket-0");
-        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", true).unwrap();
+        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", true, false).unwrap();
         assert_eq!(
             splits[0].ann_segments[0].path,
             "s3://elsewhere/t/pt=1/bucket-0/seg0"
@@ -1075,6 +1226,7 @@ mod tests {
                 entries,
                 "memory:/t",
                 index_file_in_data_file_dir,
+                false,
             )
             .unwrap();
             assert_eq!(splits[0].ann_segments[0].path, "s3://other/ann/seg0");
@@ -1098,6 +1250,7 @@ mod tests {
                 // Incomplete level 6 coverage -> stale.
                 ann_segment(6, "partial-l6", &[("c", 2)]),
             ],
+            false,
         )
         .unwrap();
         assert_eq!(current.len(), 1);
@@ -1113,6 +1266,7 @@ mod tests {
                 ann_segment(5, "first", &[("a", 1)]),
                 ann_segment(5, "second", &[("a", 1)]),
             ],
+            false,
         )
         .unwrap();
         assert!(current.is_empty());
@@ -1129,6 +1283,7 @@ mod tests {
         let current = current_ann_segments(
             &active,
             vec![ann_segment(5, "flat", &[("a", 1)]), other, stale],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1172,7 +1327,7 @@ mod tests {
             ],
             &[],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         assert_eq!(plan.splits[0].ann_segments.len(), 1);
         assert_eq!(plan.splits[0].ann_segments[0].index_type, "ivf-pq");
     }
@@ -1188,7 +1343,7 @@ mod tests {
             .with_data_files(vec![dfm("d0", 3, 5, Some(1))])
             .build()
             .unwrap();
-        assert!(plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false).is_err());
+        assert!(plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, false).is_err());
     }
 
     #[test]
@@ -1213,9 +1368,15 @@ mod tests {
             .with_data_files(vec![dfm("dup", 3, 5, Some(1))])
             .build()
             .unwrap();
-        assert!(
-            plan_from_inputs(1, vec![split_a, split_b], Vec::new(), "memory:/t", false).is_err()
-        );
+        assert!(plan_from_inputs(
+            1,
+            vec![split_a, split_b],
+            Vec::new(),
+            "memory:/t",
+            false,
+            false
+        )
+        .is_err());
     }
 
     #[test]
@@ -1234,7 +1395,8 @@ mod tests {
             .with_data_deletion_files(vec![None, Some(dv)])
             .build()
             .unwrap();
-        let splits = plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false).unwrap();
+        let splits =
+            plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, false).unwrap();
         assert_eq!(splits.len(), 1);
         let dvs = splits[0]
             .data_split
@@ -1647,7 +1809,7 @@ mod tests {
             vec![payload],
             &[],
         );
-        let plan = plan_from_bucket_splits(1, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(1, None, "/tbl", false, vec![split], false).unwrap();
         let split = &plan.splits[0];
         assert_eq!(split.ann_segments[0].row_count, 0);
         assert_eq!(split.active_files[0].row_count, 6);
@@ -1720,7 +1882,7 @@ mod tests {
             .unwrap()
             .planned(None);
         let split = BucketVectorSearchSplit::new_for_test(data_split, vec![], Default::default());
-        let Err(err) = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]) else {
+        let Err(err) = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false) else {
             panic!("a marked split must not plan")
         };
         assert!(
@@ -1732,7 +1894,7 @@ mod tests {
     #[test]
     fn plans_the_java_golden_bucket_split() {
         let split = BucketVectorSearchSplit::deserialize(BUCKET_SPLIT_GOLDEN).unwrap();
-        let plan = plan_from_bucket_splits(7, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(7, None, "/tbl", false, vec![split], false).unwrap();
 
         // The snapshot the split pins, not one re-resolved from the table.
         assert_eq!(plan.snapshot_id, 11);
@@ -1770,7 +1932,7 @@ mod tests {
             vec![engine_payload(gim(2, 5, &[("d0", i64::MAX)]))],
             &[],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         let selections = plan
             .physical_row_ranges_by_split
             .expect("split-driven plan");
@@ -1795,7 +1957,8 @@ mod tests {
         let payload = &split.payload_files()[0];
         let field_id = payload.global_index_meta().index_field_id;
 
-        let plan = plan_from_bucket_splits(field_id, None, "/tbl", false, vec![split]).unwrap();
+        let plan =
+            plan_from_bucket_splits(field_id, None, "/tbl", false, vec![split], false).unwrap();
         let selections = plan
             .physical_row_ranges_by_split
             .expect("split-driven plan");
@@ -1820,7 +1983,8 @@ mod tests {
         let source_meta =
             PrimaryKeyIndexSourceMeta::from_global_index_meta(payload.global_index_meta()).unwrap();
 
-        let plan = plan_from_bucket_splits(field_id, None, "/tbl", false, vec![split]).unwrap();
+        let plan =
+            plan_from_bucket_splits(field_id, None, "/tbl", false, vec![split], false).unwrap();
         let row_ranges_by_file = plan
             .physical_row_ranges_by_split
             .expect("split-driven plan")
@@ -1846,7 +2010,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_bucket_split_input() {
-        let error = plan_from_bucket_splits(2, None, "/tbl", false, Vec::new())
+        let error = plan_from_bucket_splits(2, None, "/tbl", false, Vec::new(), false)
             .map(|_| ())
             .expect_err("empty input pins no snapshot to report");
         assert!(
@@ -1863,6 +2027,7 @@ mod tests {
             "/tbl",
             false,
             vec![one_file_split(11, 0, &[]), one_file_split(12, 1, &[])],
+            false,
         )
         .map(|_| ())
         .expect_err("candidates from two snapshots cannot merge into one Top-K");
@@ -1880,6 +2045,7 @@ mod tests {
             "/tbl",
             false,
             vec![one_file_split(11, 0, &[]), one_file_split(11, 0, &[])],
+            false,
         )
         .map(|_| ())
         .expect_err("one bucket twice would search its rows twice");
@@ -1903,7 +2069,7 @@ mod tests {
             vec![engine_payload(gim(2, 5, &[("d0", 4)]))],
             IndexMap::new(),
         );
-        let error = plan_from_bucket_splits(2, None, "/tbl", false, vec![split])
+        let error = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false)
             .map(|_| ())
             .expect_err("two row-range authorities may disagree");
         assert!(
@@ -1925,7 +2091,7 @@ mod tests {
             vec![engine_payload(gim(2, 5, &[("d0", 4), ("d1", 3)]))],
             &[("d0", &[])],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         let ranges = plan
             .physical_row_ranges_by_split
             .expect("split-driven plan");
@@ -1953,7 +2119,7 @@ mod tests {
             )],
             &[],
         );
-        let error = plan_from_bucket_splits(2, None, "/tbl", false, vec![split])
+        let error = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false)
             .map(|_| ())
             .expect_err("a signed wire size can be negative, segment addressing cannot");
         assert!(
@@ -1993,7 +2159,7 @@ mod tests {
             )],
             &[],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         assert_eq!(plan.splits.len(), 1);
         assert_eq!(plan.splits[0].ann_segments.len(), 1);
         let ranges = plan
@@ -2026,7 +2192,7 @@ mod tests {
             ],
             &[],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         assert_eq!(plan.splits.len(), 1);
         assert!(plan.splits[0].ann_segments.is_empty());
         // Still exact-fallback eligible: no ANN segment covers the file.
@@ -2072,6 +2238,7 @@ mod tests {
                     &[],
                 ),
             ],
+            false,
         )
         .map(|_| ())
         .expect_err("a snapshot mismatch outranks pruning");
@@ -2097,6 +2264,7 @@ mod tests {
                 vec![engine_payload(gim(2, 5, &[("d0", 4)]))],
                 &[],
             )],
+            false,
         )
         .unwrap();
         assert!(plan.splits.is_empty());
@@ -2111,11 +2279,159 @@ mod tests {
     #[test]
     fn resolves_a_payload_without_an_external_path_into_the_bucket_directory() {
         let split = one_file_split(11, 0, &[]);
-        let plan = plan_from_bucket_splits(2, None, "/tbl", true, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", true, vec![split], false).unwrap();
         assert_eq!(plan.splits[0].ann_segments[0].path, "bucket-0/seg0");
 
         let split = one_file_split(11, 0, &[]);
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split]).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         assert_eq!(plan.splits[0].ann_segments[0].path, "/tbl/index/seg0");
+    }
+
+    #[test]
+    fn current_segments_allow_pruned_subset_only_when_enabled() {
+        let pruned_active = vec![dfm("data-2", 20, 5, Some(1))];
+        let seg = ann_segment(5, "ann-l5", &[("data-1", 10), ("data-2", 20)]);
+
+        let strict = current_ann_segments(&pruned_active, vec![seg.clone()], false).unwrap();
+        assert!(strict.is_empty());
+
+        let allowed = current_ann_segments(&pruned_active, vec![seg], true).unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path, "ann-l5");
+    }
+
+    #[test]
+    fn pruned_source_matching_rejects_missing_file_row_mismatch_and_out_of_order() {
+        let seg = ann_segment(5, "ann-l5", &[("data-1", 10), ("data-2", 20)]);
+
+        let missing = current_ann_segments(
+            &[dfm("data-2", 20, 5, Some(1)), dfm("data-3", 5, 5, Some(1))],
+            vec![seg.clone()],
+            true,
+        )
+        .unwrap();
+        assert!(missing.is_empty());
+
+        let wrong_rows =
+            current_ann_segments(&[dfm("data-2", 21, 5, Some(1))], vec![seg], true).unwrap();
+        assert!(wrong_rows.is_empty());
+
+        let out_of_order = current_ann_segments(
+            &[dfm("data-1", 10, 5, Some(1)), dfm("data-2", 20, 5, Some(1))],
+            vec![ann_segment(
+                5,
+                "ann-unordered",
+                &[("data-2", 20), ("data-1", 10)],
+            )],
+            true,
+        )
+        .unwrap();
+        assert!(out_of_order.is_empty());
+    }
+
+    #[test]
+    fn pruned_source_matching_prefers_exact_and_rejects_ambiguous_supersets() {
+        let active = vec![dfm("data-2", 20, 5, Some(1))];
+        let old_superset = ann_segment(5, "ann-old", &[("data-1", 10), ("data-2", 20)]);
+        let exact = ann_segment(5, "ann-exact", &[("data-2", 20)]);
+        let other_superset = ann_segment(5, "ann-other", &[("data-2", 20), ("data-3", 30)]);
+
+        let prefers_exact =
+            current_ann_segments(&active, vec![old_superset.clone(), exact], true).unwrap();
+        assert_eq!(prefers_exact.len(), 1);
+        assert_eq!(prefers_exact[0].path, "ann-exact");
+
+        let ambiguous =
+            current_ann_segments(&active, vec![old_superset, other_superset], true).unwrap();
+        assert!(ambiguous.is_empty());
+    }
+
+    #[test]
+    fn pruned_source_matching_rejects_cross_level_upgrade_and_overlap() {
+        let old_l1 = ann_segment(1, "ann-l1-ab", &[("data-a", 10), ("data-b", 20)]);
+        let new_l2 = ann_segment(2, "ann-l2-b", &[("data-b", 20)]);
+        let upgraded = vec![dfm("data-a", 10, 1, Some(1)), dfm("data-b", 20, 2, Some(1))];
+
+        let with_new = current_ann_segments(&upgraded, vec![old_l1.clone(), new_l2], true).unwrap();
+        assert_eq!(with_new.len(), 1);
+        assert_eq!(with_new[0].path, "ann-l2-b");
+
+        let without_new = current_ann_segments(&upgraded, vec![old_l1.clone()], true).unwrap();
+        assert!(without_new.is_empty());
+
+        let overlap_l2 = ann_segment(2, "ann-l2-bc", &[("data-b", 20), ("data-c", 30)]);
+        let pruned_upgraded = vec![dfm("data-a", 10, 1, Some(1)), dfm("data-c", 30, 2, Some(1))];
+        let overlap =
+            current_ann_segments(&pruned_upgraded, vec![old_l1.clone(), overlap_l2], true).unwrap();
+        assert!(overlap.is_empty());
+
+        let active_l0 = vec![dfm("data-a", 10, 1, Some(1)), dfm("data-b", 20, 0, Some(0))];
+        let with_l0 = current_ann_segments(&active_l0, vec![old_l1], true).unwrap();
+        assert!(with_l0.is_empty());
+    }
+
+    #[test]
+    fn pruned_source_overlap_check_keeps_distinct_formats_visible() {
+        let active = vec![dfm("data-a", 10, 1, Some(1)), dfm("data-c", 30, 2, Some(1))];
+        let flat_l1 = ann_segment(1, "flat-l1", &[("data-a", 10)]);
+        let flat_l2 = ann_segment(2, "flat-l2", &[("data-b", 20), ("data-c", 30)]);
+        let mut pq_l1 = ann_segment(1, "pq-l1", &[("data-a", 10)]);
+        pq_l1.index_type = "ivf-pq".into();
+
+        let selected = current_ann_segments(&active, vec![flat_l1, flat_l2, pq_l1], true).unwrap();
+        assert_eq!(selected.len(), 3);
+    }
+
+    #[test]
+    fn plan_from_bucket_splits_preserves_pruned_subset_when_enabled() {
+        let split = engine_split(
+            11,
+            0,
+            BinaryRow::new(0),
+            vec![dfm("d1", 3, 5, Some(1))],
+            vec![engine_payload(gim(2, 5, &[("d0", 4), ("d1", 3)]))],
+            &[("d1", &[(0, 2)])],
+        );
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], true).unwrap();
+        assert_eq!(plan.splits.len(), 1);
+        assert_eq!(plan.splits[0].ann_segments.len(), 1);
+        assert_eq!(plan.splits[0].ann_segments[0].path, "/tbl/index/seg0");
+        assert_eq!(plan.splits[0].active_files.len(), 1);
+        assert_eq!(plan.splits[0].active_files[0].file_name, "d1");
+    }
+
+    #[test]
+    fn has_data_filter_distinguishes_partition_only_and_data_predicates() {
+        use crate::catalog::Identifier;
+        use crate::io::FileIOBuilder;
+        use crate::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema};
+
+        let schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("pt", DataType::Int(IntType::new()))
+                .column("id", DataType::Int(IntType::new()))
+                .partition_keys(["pt"])
+                .primary_key(["pt", "id"])
+                .build()
+                .unwrap(),
+        );
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let table = Table::new(
+            file_io,
+            Identifier::new("default", "t"),
+            "memory:/t".to_string(),
+            schema,
+            None,
+        );
+        let pb = PredicateBuilder::new(table.schema().fields());
+        let pt_only = pb.equal("pt", Datum::Int(1)).unwrap();
+        let id_only = pb.equal("id", Datum::Int(3)).unwrap();
+        let mixed = Predicate::and(vec![pt_only.clone(), id_only.clone()]);
+
+        assert!(!has_data_filter(&table, None));
+        assert!(!has_data_filter(&table, Some(&pt_only)));
+        assert!(has_data_filter(&table, Some(&id_only)));
+        assert!(has_data_filter(&table, Some(&mixed)));
     }
 }
