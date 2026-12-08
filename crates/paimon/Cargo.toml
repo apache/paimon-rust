@@ -149,7 +149,7 @@ async-stream = "0.3.6"
 reqwest = { version = "0.12", features = ["json", "gzip", "deflate", "native-tls"] }
 # Inspect the transport error chain already used by reqwest.
 hyper = "1"
-native-tls = "0.2"
+native-tls = "0.2.16"
 # Already in the tree via `reqwest`; direct dep for the object storage User-Agent transport.
 http = "1"
 # DLF authentication dependencies

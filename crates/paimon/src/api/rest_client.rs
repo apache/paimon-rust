@@ -249,8 +249,7 @@ impl HttpClient {
                 return false;
             }
             let delay = Duration::from_millis(rand::thread_rng().gen_range(100..=200) << *retries);
-            *retries += 1;
-            (delay, Duration::ZERO, *retries, 2)
+            (delay, Duration::ZERO, *retries + 1, 2)
         } else {
             let delay = Duration::from_secs(1 << attempt);
             (delay, Self::retry_jitter(delay), attempt + 1, 5)
@@ -258,6 +257,9 @@ impl HttpClient {
         let Some(delay) = Self::bounded_retry_delay(delay, jitter, remaining_wait) else {
             return false;
         };
+        if error.is_connect() {
+            *retries = retry_count;
+        }
         let reason = if error.is_connect() {
             "connect"
         } else if error.is_decode() {
@@ -539,6 +541,7 @@ impl HttpClient {
         let text = match resp.text().await {
             Ok(text) => text,
             Err(error) if !status.is_success() => {
+                let error = error.without_url();
                 let mut message = format!("failed to read response: {error}");
                 let mut source = std::error::Error::source(&error);
                 while let Some(cause) = source {
@@ -815,6 +818,7 @@ mod tests {
                 RESTAuthFunction::new(HashMap::new(), Box::new(NonceProvider(signatures.clone())));
             let mut client = HttpClient::new(&format!("https://{address}"), Some(auth)).unwrap();
             client.client = reqwest::Client::builder()
+                .use_native_tls()
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(1))
                 .build()
@@ -937,6 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_error_response_keeps_status_when_retries_stop() {
+        let mut cases = tokio::task::JoinSet::new();
         for (retry_after, expected_requests) in [("1", 6), ("3600", 1)] {
             for (action, status) in [
                 ("truncated_429", 429),
@@ -944,25 +949,30 @@ mod tests {
                 ("truncated_503", 503),
                 ("truncated_504", 504),
             ] {
-                let (client, received, server) = flaky_server(vec![action], retry_after).await;
-                let result = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
-                )
-                .await;
-                server.abort();
-                assert!(matches!(
-                    result.unwrap(),
-                    Err(Error::RestApi { source })
-                        if source.to_string().contains("message length")
-                            && match source {
-                                RestError::ServiceUnavailable { .. } => status == 503,
-                                RestError::Unexpected { code, .. } => code == status,
-                                _ => false,
-                            }
-                ));
-                assert_eq!(received.lock().unwrap().len(), expected_requests);
+                cases.spawn(async move {
+                    let (client, received, server) = flaky_server(vec![action], retry_after).await;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+                    )
+                    .await;
+                    server.abort();
+                    assert!(matches!(
+                        result.unwrap(),
+                        Err(Error::RestApi { source })
+                            if source.to_string().contains("message length")
+                                && match source {
+                                    RestError::ServiceUnavailable { .. } => status == 503,
+                                    RestError::Unexpected { code, .. } => code == status,
+                                    _ => false,
+                                }
+                    ));
+                    assert_eq!(received.lock().unwrap().len(), expected_requests);
+                });
             }
+        }
+        while let Some(result) = cases.join_next().await {
+            result.unwrap();
         }
     }
 
@@ -987,31 +997,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_transport_budget_preserves_the_original_error() {
-        let (client, received, server) = flaky_server(vec!["disconnect"], "0").await;
+    async fn exhausted_connection_budget_does_not_count_a_retry() {
+        let (client, resolver) = dns_client(usize::MAX, "127.0.0.1:1".parse().unwrap());
         let error = client
             .client
-            .get(client.request_url("/v1/config"))
+            .get(client.request_url("/"))
             .send()
             .await
             .unwrap_err();
+        assert!(error.is_connect());
         let mut retries = 0;
         let mut remaining = Duration::ZERO;
-        assert!(
-            !HttpClient::retry_get_error(&error, &mut retries, 0, &mut remaining, "/v1/config")
-                .await
-        );
-        let original_message = error.to_string();
-        let error = Error::UnexpectedError {
-            message: "http get failed".to_string(),
-            source: Some(Box::new(error)),
-        };
-        assert!(
-            matches!(error, Error::UnexpectedError { source: Some(source), .. }
-            if source.to_string() == original_message)
-        );
-        assert_eq!(received.lock().unwrap().len(), 1);
-        server.abort();
+        assert!(!HttpClient::retry_get_error(&error, &mut retries, 0, &mut remaining, "/").await);
+        assert_eq!(retries, 0);
+        assert_eq!(remaining, Duration::ZERO);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1150,9 +1150,9 @@ mod tests {
         assert!(matches!(
             error,
             Error::UnexpectedError {
-                source: Some(_),
+                source: Some(source),
                 ..
-            }
+            } if source.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_connect())
         ));
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
     }
