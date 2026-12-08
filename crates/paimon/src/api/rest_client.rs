@@ -141,6 +141,7 @@ impl HttpClient {
 
         // Rebuild and sign each GET; a failed response may have consumed its nonce.
         let mut connect_retries = 0;
+        let mut remaining_wait = Duration::from_secs(64);
         for attempt in 0..=5 {
             let headers = self
                 .build_auth_headers("GET", path, None, params_map.clone())
@@ -154,7 +155,9 @@ impl HttpClient {
             let response = match Self::apply_headers(request, &headers)?.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    if Self::retry_get_error(&e, &mut connect_retries, attempt).await {
+                    if Self::retry_get_error(&e, &mut connect_retries, attempt, &mut remaining_wait)
+                        .await?
+                    {
                         continue;
                     }
                     return Err(Error::UnexpectedError {
@@ -171,7 +174,8 @@ impl HttpClient {
                 let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
                 drop(response);
                 let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=100));
-                tokio::time::sleep(delay + jitter).await;
+                let delay = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)?;
+                tokio::time::sleep(delay).await;
                 continue;
             }
             if !response.status().is_success() {
@@ -180,7 +184,9 @@ impl HttpClient {
             match response.text().await {
                 Ok(text) => return Self::parse_json(&text),
                 Err(e) => {
-                    if Self::retry_get_error(&e, &mut connect_retries, attempt).await {
+                    if Self::retry_get_error(&e, &mut connect_retries, attempt, &mut remaining_wait)
+                        .await?
+                    {
                         continue;
                     }
                     return Err(Error::UnexpectedError {
@@ -193,7 +199,28 @@ impl HttpClient {
         unreachable!("the final attempt returns its response")
     }
 
-    async fn retry_get_error(error: &reqwest::Error, retries: &mut u32, attempt: u32) -> bool {
+    fn bounded_retry_delay(
+        delay: Duration,
+        jitter: Duration,
+        remaining_wait: &mut Duration,
+    ) -> Result<Duration> {
+        if delay > *remaining_wait {
+            return Err(Error::UnexpectedError {
+                message: "REST GET retry wait budget exceeded".to_string(),
+                source: None,
+            });
+        }
+        let delay = delay + jitter.min(*remaining_wait - delay);
+        *remaining_wait -= delay;
+        Ok(delay)
+    }
+
+    async fn retry_get_error(
+        error: &reqwest::Error,
+        retries: &mut u32,
+        attempt: u32,
+        remaining_wait: &mut Duration,
+    ) -> Result<bool> {
         if attempt == 5
             || !(error.is_connect()
                 || error.is_request()
@@ -201,25 +228,28 @@ impl HttpClient {
                 || error.is_timeout()
                 || error.is_decode())
         {
-            return false;
+            return Ok(false);
         }
-        let delay = if error.is_connect() {
+        let (delay, jitter) = if error.is_connect() {
             if *retries == 2 {
-                return false;
+                return Ok(false);
             }
             let delay = Duration::from_millis(rand::thread_rng().gen_range(100..=200) << *retries);
             *retries += 1;
-            delay
+            (delay, Duration::ZERO)
         } else {
-            Duration::from_secs(1 << attempt)
-                + Duration::from_millis(rand::thread_rng().gen_range(0..=100))
+            (
+                Duration::from_secs(1 << attempt),
+                Duration::from_millis(rand::thread_rng().gen_range(0..=100)),
+            )
         };
+        let delay = Self::bounded_retry_delay(delay, jitter, remaining_wait)?;
         log::warn!(
             "Retrying REST GET after a transport failure ({}/5)",
             attempt + 1
         );
         tokio::time::sleep(delay).await;
-        true
+        Ok(true)
     }
 
     fn retry_delay(
@@ -457,6 +487,7 @@ mod tests {
 
     async fn flaky_server(
         actions: Vec<&'static str>,
+        retry_after: &'static str,
     ) -> (
         HttpClient,
         Arc<Mutex<Vec<String>>>,
@@ -504,7 +535,7 @@ mod tests {
                     code => (code.parse().unwrap(), 2, "{}"),
                 };
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\nRetry-After: 1\r\n\r\n{body}"
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n{body}"
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -515,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn get_recovers_from_disconnect_and_resigns_each_attempt() {
         for action in ["disconnect", "truncated", "429", "502", "503", "504"] {
-            let (client, received, server) = flaky_server(vec![action, "ok"]).await;
+            let (client, received, server) = flaky_server(vec![action, "ok"], "1").await;
             let result = client
                 .get::<serde_json::Value>("/v1/config", Some(&[("warehouse", "test")]))
                 .await;
@@ -538,7 +569,7 @@ mod tests {
             (vec!["503"], 6),
             (vec!["503", "disconnect", "truncated", "503"], 6),
         ] {
-            let (client, received, server) = flaky_server(actions).await;
+            let (client, received, server) = flaky_server(actions, "1").await;
             let result = tokio::time::timeout(
                 Duration::from_secs(45),
                 client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
@@ -553,7 +584,7 @@ mod tests {
     #[tokio::test]
     async fn get_does_not_retry_permanent_errors_or_invalid_json() {
         for action in ["400", "401", "403", "404", "invalid"] {
-            let (client, received, server) = flaky_server(vec![action]).await;
+            let (client, received, server) = flaky_server(vec![action], "1").await;
             let result = client
                 .get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>)
                 .await;
@@ -564,9 +595,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_rejects_retry_after_exceeding_wait_budget() {
+        for retry_after in ["3600", "Fri, 01 Jan 2100 00:00:00 GMT"] {
+            for status in ["429", "502", "503", "504"] {
+                let (client, received, server) = flaky_server(vec![status], retry_after).await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+                )
+                .await;
+                server.abort();
+                assert!(matches!(
+                    result.unwrap(),
+                    Err(Error::UnexpectedError { message, source: None })
+                        if message == "REST GET retry wait budget exceeded"
+                ));
+                assert_eq!(received.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_wait_budget_includes_jitter_and_previous_attempts() {
+        let mut remaining = Duration::from_secs(64);
+        let delay = Duration::from_secs(40);
+        assert_eq!(
+            HttpClient::bounded_retry_delay(delay, Duration::ZERO, &mut remaining).unwrap(),
+            delay
+        );
+        assert!(HttpClient::bounded_retry_delay(delay, Duration::ZERO, &mut remaining).is_err());
+        assert_eq!(remaining, Duration::from_secs(24));
+
+        for seconds in [60, 64] {
+            let mut remaining = Duration::from_secs(64);
+            assert_eq!(
+                HttpClient::bounded_retry_delay(
+                    Duration::from_secs(seconds),
+                    Duration::from_secs(6),
+                    &mut remaining,
+                )
+                .unwrap(),
+                Duration::from_secs(64)
+            );
+            assert_eq!(remaining, Duration::ZERO);
+        }
+    }
+
+    #[tokio::test]
     async fn mutations_do_not_retry_disconnect_or_gateway_errors() {
         for action in ["disconnect", "truncated", "502", "503", "504"] {
-            let (client, received, server) = flaky_server(vec![action]).await;
+            let (client, received, server) = flaky_server(vec![action], "1").await;
             assert!(client
                 .post::<serde_json::Value, _>("/v1/commit", &serde_json::json!({}))
                 .await
