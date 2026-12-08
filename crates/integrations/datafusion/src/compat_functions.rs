@@ -16,7 +16,7 @@
 // under the License.
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Int64Array, ListBuilder, StringArray, StringBuilder,
+    Array, ArrayRef, Float64Array, Int64Array, ListBuilder, StringArray, StringBuilder,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
@@ -37,6 +37,9 @@ pub(crate) fn register_compat_functions(ctx: &SessionContext) {
         signature: Signature::variadic(vec![DataType::Utf8], Volatility::Immutable),
     }));
     crate::approx_percentile::register(ctx);
+    ctx.register_udf(ScalarUDF::from(CosineSimilarity {
+        inner: datafusion::functions_nested::cosine_distance::cosine_distance_udf(),
+    }));
     for (name, alias) in [
         ("current_date", "curdate"),
         ("to_date", "date"),
@@ -60,6 +63,55 @@ pub(crate) fn register_compat_functions(ctx: &SessionContext) {
                 Volatility::Immutable,
             ),
         }));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CosineSimilarity {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for CosineSimilarity {
+    fn name(&self) -> &str {
+        "cosine_similarity"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.inner().coerce_types(types)
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(types)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(match self.inner.invoke_with_args(args)? {
+            ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
+                ColumnarValue::Scalar(ScalarValue::Float64(value.map(|distance| 1.0 - distance)))
+            }
+            ColumnarValue::Array(array) => {
+                let distances = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("cosine_distance must return Float64".to_string())
+                    })?;
+                let values: Float64Array = distances
+                    .iter()
+                    .map(|value| value.map(|distance| 1.0 - distance))
+                    .collect();
+                ColumnarValue::Array(Arc::new(values))
+            }
+            _ => {
+                return Err(DataFusionError::Internal(
+                    "cosine_distance must return Float64".to_string(),
+                ))
+            }
+        })
     }
 }
 

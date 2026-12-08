@@ -75,6 +75,61 @@ fn set_args(call: &mut Function, args: Vec<Expr>) {
             .collect();
     }
 }
+
+fn lower_explode_projection(select: &mut Select) -> Result<bool> {
+    let mut changed = false;
+    for item in &mut select.projection {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, Ident::new("col")),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, alias.clone()),
+            _ => continue,
+        };
+        let Expr::Function(call) = expr else { continue };
+        let Some(name) = call.name.0.first().and_then(|part| part.as_ident()) else {
+            continue;
+        };
+        if call.name.0.len() != 1
+            || name.quote_style.is_some()
+            || !name.value.eq_ignore_ascii_case("explode")
+        {
+            continue;
+        }
+        if changed {
+            return Err(error(
+                "SELECT supports one explode generator; use LATERAL VIEW to chain generators",
+            ));
+        }
+        let FunctionArguments::List(args) = &call.args else {
+            return Err(error("explode expects one array"));
+        };
+        if args.args.len() != 1
+            || args.duplicate_treatment.is_some()
+            || !args.clauses.is_empty()
+            || call.filter.is_some()
+            || call.over.is_some()
+            || !call.within_group.is_empty()
+            || call.null_treatment.is_some()
+            || !matches!(call.parameters, FunctionArguments::None)
+        {
+            return Err(error(
+                "explode expects one array without function modifiers",
+            ));
+        }
+        let mut checked = call.clone();
+        checked.name = ObjectName::from(vec![Ident::new(
+            crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
+        )]);
+        let mut unnest = call.clone();
+        unnest.name = ObjectName::from(vec![Ident::new("unnest")]);
+        set_args(&mut unnest, vec![Expr::Function(checked)]);
+        *item = SelectItem::ExprWithAlias {
+            expr: Expr::Function(unnest),
+            alias,
+        };
+        changed = true;
+    }
+    Ok(changed)
+}
 fn lower_aggregate(call: &Function, name: &str, state: &SessionState) -> Result<Expr> {
     if name == "group_concat" {
         return lower_group_concat(call, state);
@@ -364,6 +419,12 @@ impl VisitorMut for Rewriter<'_> {
                         alias: Ident::with_quote('"', original.to_string()),
                     };
                 }
+            }
+        }
+        if !self.state.scalar_functions().contains_key("explode") {
+            match lower_explode_projection(select) {
+                Ok(changed) => self.changed |= changed,
+                Err(error) => return ControlFlow::Break(error),
             }
         }
         ControlFlow::Continue(())

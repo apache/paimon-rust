@@ -48,6 +48,21 @@ async fn assert_error(ctx: &SQLContext, expression: &str, expected: &str) {
 }
 
 #[tokio::test]
+async fn cosine_similarity_agrees_with_cosine_distance() {
+    let ctx = SQLContext::new();
+    assert_true(
+        &ctx,
+        &[
+            "cosine_similarity([1, 0], [1, 0]) = 1.0",
+            "cosine_similarity([1, 0], [-1, 0]) = -1.0",
+            "cosine_similarity([1, 0], [0, 0]) IS NULL",
+        ],
+    )
+    .await;
+    assert_error(&ctx, "cosine_similarity([1, 0], [1])", "same length").await;
+}
+
+#[tokio::test]
 async fn mod_preserves_numeric_remainder_and_null_semantics() {
     let ctx = SQLContext::new();
     assert_true(
