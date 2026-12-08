@@ -1382,6 +1382,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orc_footer_read_preserves_storage_permission_diagnostic() {
+        struct PermissionDeniedFileRead;
+
+        #[async_trait::async_trait]
+        impl FileRead for PermissionDeniedFileRead {
+            async fn read(&self, _: std::ops::Range<u64>) -> crate::Result<Bytes> {
+                Err(opendal::Error::new(opendal::ErrorKind::PermissionDenied, "Test denial").into())
+            }
+        }
+
+        let error = super::read_row_count(Box::new(PermissionDeniedFileRead), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.diagnostic_code(),
+            Some("PAIMON_STORAGE_PERMISSION_DENIED")
+        );
+    }
+
+    #[tokio::test]
     async fn reads_shared_shredding_maps_before_filtering_and_selection() {
         use crate::io::FileIOBuilder;
         use crate::spec::{MapType, VarCharType};

@@ -77,6 +77,7 @@ pub(crate) fn oss_config_parse(mut props: HashMap<String, String>) -> Result<Oss
     cfg.endpoint = Some(
         props
             .remove(OSS_ENDPOINT)
+            .filter(|endpoint| !endpoint.trim().is_empty())
             .ok_or_else(|| Error::ConfigInvalid {
                 message: format!("Missing required OSS config: {OSS_ENDPOINT}"),
             })?,
@@ -250,6 +251,33 @@ mod tests {
 
         let op = oss_config_build(&storage_config(cfg), "oss://my-bucket/some/path").unwrap();
         assert_eq!(op.info().name(), "my-bucket");
+    }
+
+    #[test]
+    fn empty_oss_endpoint_is_a_configuration_error() {
+        let mut props = required_props();
+        props.insert(OSS_ENDPOINT.to_string(), "  ".to_string());
+        let error = oss_config_parse(props).unwrap_err();
+        assert_eq!(
+            error.diagnostic_code(),
+            Some("PAIMON_INVALID_CONFIGURATION")
+        );
+        assert!(error.to_string().contains(OSS_ENDPOINT));
+    }
+
+    #[test]
+    fn unsupported_oss_endpoint_protocol_has_configuration_diagnostic() {
+        let mut props = required_props();
+        props.insert(
+            OSS_ENDPOINT.to_string(),
+            "ftp://oss.example.test".to_string(),
+        );
+        let cfg = oss_config_parse(props).unwrap();
+        let error = oss_config_build(&cfg, "oss://my-bucket/data.orc").unwrap_err();
+        assert_eq!(
+            error.diagnostic_code(),
+            Some("PAIMON_INVALID_CONFIGURATION")
+        );
     }
 
     #[test]

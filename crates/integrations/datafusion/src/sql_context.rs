@@ -1256,7 +1256,12 @@ impl SQLContext {
         let table = table
             .copy_with_time_travel(options)
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| {
+                to_datafusion_error(error).context(format!(
+                    "Resolving time travel for {catalog_name}.{}",
+                    identifier.full_name()
+                ))
+            })?;
         if let Some(system_name) = system_name {
             crate::system_tables::provider_for_table(
                 Arc::clone(catalog),

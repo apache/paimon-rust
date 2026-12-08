@@ -120,6 +120,13 @@ stream.
 not statements Paimon handles itself, such as `DELETE`, `UPDATE`, or `DROP TABLE`
 on a Paimon table.
 
+### SQL Error Codes
+
+SQL errors can carry a `paimon_error_code` attribute. The binding exposes
+`PAIMON_STORAGE_PERMISSION_DENIED`, `PAIMON_INVALID_CONFIGURATION`,
+`PAIMON_SNAPSHOT_NOT_FOUND`, and `PAIMON_VIEW_SCHEMA_MISMATCH` when the
+underlying query error identifies one of those causes.
+
 ### Reading Files
 
 `SQLContext` also provides the Databricks-style `read_files` SQL table function.
