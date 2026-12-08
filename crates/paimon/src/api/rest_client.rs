@@ -170,7 +170,7 @@ impl HttpClient {
                     }
                     return Err(Error::UnexpectedError {
                         message: "http get failed".to_string(),
-                        source: Some(Box::new(e)),
+                        source: Some(Box::new(e.without_url())),
                     });
                 }
             };
@@ -213,7 +213,7 @@ impl HttpClient {
                     }
                     return Err(Error::UnexpectedError {
                         message: "failed to read response".to_string(),
-                        source: Some(Box::new(e)),
+                        source: Some(Box::new(e.without_url())),
                     });
                 }
             }
@@ -278,9 +278,11 @@ impl HttpClient {
         rand::thread_rng().gen_range(Duration::ZERO..=delay / 10)
     }
 
-    fn retryable_transport_error(error: &reqwest::Error) -> bool {
-        let mut retryable = error.is_connect();
-        let mut source = std::error::Error::source(error);
+    fn retryable_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut retryable = error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect());
+        let mut source = Some(error);
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<native_tls::Error>() {
                 #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
@@ -298,6 +300,10 @@ impl HttpClient {
                 {
                     retryable = Self::retryable_windows_tls_error(&error.to_string());
                 }
+            }
+            #[cfg(target_vendor = "apple")]
+            if let Some(error) = error.downcast_ref::<security_framework::base::Error>() {
+                retryable = Self::APPLE_TLS_TRANSPORT_CODES.contains(&error.code());
             }
             // OpenSSL 3 exposes a peer EOF as an SSL reason instead of a syscall error.
             #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
@@ -325,30 +331,39 @@ impl HttpClient {
                         | std::io::ErrorKind::NotConnected
                 );
             }
-            source = error.source();
+            // io::Error::source() may skip the wrapped error itself.
+            source = error
+                .downcast_ref::<std::io::Error>()
+                .and_then(|error| error.get_ref())
+                .map(|error| error as &(dyn std::error::Error + 'static))
+                .or_else(|| error.source());
         }
         retryable
     }
 
     #[cfg(target_vendor = "apple")]
-    fn retryable_apple_tls_error(message: &str) -> bool {
-        use security_framework::base::Error;
+    const APPLE_TLS_TRANSPORT_CODES: [i32; 5] = {
         use security_framework_sys::secure_transport::{
             errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLConnectionRefused,
         };
-
-        // native-tls hides OSStatus and its source on Apple. Generate the same system
-        // messages instead of depending on English text or private Debug formatting.
-        const ERR_SSL_TRANSPORT_RESET: i32 = -9852;
         [
             errSSLClosedGraceful,
             errSSLClosedAbort,
             errSSLClosedNoNotify,
             errSSLConnectionRefused,
-            ERR_SSL_TRANSPORT_RESET,
+            -9852, // errSSLTransportReset
         ]
-        .iter()
-        .any(|&code| message == Error::from_code(code).to_string())
+    };
+
+    #[cfg(target_vendor = "apple")]
+    fn retryable_apple_tls_error(message: &str) -> bool {
+        use security_framework::base::Error;
+
+        // native-tls hides OSStatus and its source on Apple. Generate the same system
+        // messages instead of depending on English text or private Debug formatting.
+        Self::APPLE_TLS_TRANSPORT_CODES
+            .iter()
+            .any(|&code| message == Error::from_code(code).to_string())
     }
 
     #[cfg(any(target_os = "windows", test))]
@@ -431,7 +446,7 @@ impl HttpClient {
         let request = Self::apply_headers(request, &headers)?;
         request.send().await.map_err(|e| Error::UnexpectedError {
             message: "http post failed".to_string(),
-            source: Some(Box::new(e)),
+            source: Some(Box::new(e.without_url())),
         })
     }
 
@@ -487,7 +502,7 @@ impl HttpClient {
         let request = Self::apply_headers(request, &headers)?;
         request.send().await.map_err(|e| Error::UnexpectedError {
             message: "http delete failed".to_string(),
-            source: Some(Box::new(e)),
+            source: Some(Box::new(e.without_url())),
         })
     }
 
@@ -553,7 +568,7 @@ impl HttpClient {
             Err(error) => {
                 return Err(Error::UnexpectedError {
                     message: "failed to read response".to_string(),
-                    source: Some(Box::new(error)),
+                    source: Some(Box::new(error.without_url())),
                 });
             }
         };
@@ -747,13 +762,46 @@ mod tests {
 
         // Include certificate, protocol, fatal peer alerts and network timeouts.
         for code in -9866..=-9800 {
+            let expected = matches!(code, -9805 | -9806 | -9816 | -9844 | -9852);
             assert_eq!(
                 HttpClient::retryable_apple_tls_error(&Error::from_code(code).to_string()),
-                matches!(code, -9805 | -9806 | -9816 | -9844 | -9852),
-                "OSStatus {code}"
+                expected,
+                "handshake OSStatus {code}"
+            );
+            assert_eq!(
+                HttpClient::retryable_transport_error(&Error::from_code(code)),
+                expected,
+                "direct post-handshake OSStatus {code}"
+            );
+            let wrapped = std::io::Error::other(Error::from_code(code));
+            assert_eq!(
+                HttpClient::retryable_transport_error(&wrapped),
+                expected,
+                "wrapped post-handshake OSStatus {code}"
             );
         }
         assert!(!HttpClient::retryable_apple_tls_error("unknown TLS error"));
+    }
+
+    #[test]
+    fn retries_transport_errors_wrapped_by_io_other() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let error = std::io::Error::other(std::io::Error::new(kind, "peer disconnected"));
+            assert!(HttpClient::retryable_transport_error(&error), "{kind:?}");
+        }
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            let error = std::io::Error::other(std::io::Error::new(kind, "permanent failure"));
+            assert!(!HttpClient::retryable_transport_error(&error), "{kind:?}");
+        }
     }
 
     #[test]
@@ -894,7 +942,8 @@ mod tests {
                 .unwrap();
             let result = tokio::time::timeout(
                 Duration::from_secs(1),
-                client.get::<serde_json::Value>("/v1/config", None::<&[(&str, &str)]>),
+                client
+                    .get::<serde_json::Value>("/v1/config", Some(&[("token", "sensitive-value")])),
             )
             .await;
             server.abort();
@@ -903,7 +952,7 @@ mod tests {
                 .unwrap_err();
             assert!(
                 matches!(error, Error::UnexpectedError { source: Some(source), .. }
-                if source.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout()))
+                if source.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout() && error.url().is_none()))
             );
             assert_eq!(received.lock().unwrap().len(), 1, "{action}");
         }
@@ -1170,6 +1219,40 @@ mod tests {
             .await
             .is_err());
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_expose_request_urls() {
+        let (client, resolver) = dns_client(usize::MAX, "127.0.0.1:1".parse().unwrap());
+        let path = "/v1/config?token=sensitive-value";
+        let errors = [
+            client
+                .get::<serde_json::Value>(path, None::<&[(&str, &str)]>)
+                .await
+                .unwrap_err(),
+            client
+                .post::<serde_json::Value, _>(path, &serde_json::json!({}))
+                .await
+                .unwrap_err(),
+            client
+                .delete::<serde_json::Value>(path, None::<&[(&str, &str)]>)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let Error::UnexpectedError {
+                source: Some(source),
+                ..
+            } = error
+            else {
+                panic!("expected the original transport error");
+            };
+            let request = source.downcast_ref::<reqwest::Error>().unwrap();
+            assert!(request.is_connect());
+            assert!(request.url().is_none());
+            assert!(!request.to_string().contains("sensitive-value"));
+        }
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 5);
     }
 
     #[test]
