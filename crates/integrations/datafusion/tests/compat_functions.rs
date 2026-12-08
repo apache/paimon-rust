@@ -431,6 +431,200 @@ async fn spatial_contains_rejects_embedded_srids() {
 }
 
 #[tokio::test]
+async fn spatial_functions_accept_mixed_wkb_member_byte_order() {
+    use wkb::writer::{write_geometry, WriteOptions};
+    use wkb::Endianness;
+
+    let ctx = SQLContext::new();
+    for (kind, part, expected) in [
+        (4u32, "POINT(1 2)", "MULTIPOINT((1 2))"),
+        (5, "LINESTRING(0 2,4 2)", "MULTILINESTRING((0 2,4 2))"),
+        (
+            6,
+            "POLYGON((0 0,4 0,4 4,0 4,0 0))",
+            "MULTIPOLYGON(((0 0,4 0,4 4,0 4,0 0)))",
+        ),
+    ] {
+        let mut bytes = vec![1];
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        write_geometry(
+            &mut bytes,
+            &part.parse::<wkt::Wkt<f64>>().unwrap(),
+            &WriteOptions {
+                endianness: Endianness::BigEndian,
+            },
+        )
+        .unwrap();
+
+        let hex = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_true(
+            &ctx,
+            &[
+                &format!("st_contains(unhex('{hex}'), st_point(1,2))"),
+                &format!(
+                    "st_geomfromtext(st_astext(unhex('{hex}'))) = st_geomfromtext('{expected}')"
+                ),
+            ],
+        )
+        .await;
+
+        let mut collection = vec![1, 7, 0, 0, 0, 2, 0, 0, 0];
+        collection.extend_from_slice(&bytes);
+        write_geometry(
+            &mut collection,
+            &"POINT(8 9)".parse::<wkt::Wkt<f64>>().unwrap(),
+            &WriteOptions::default(),
+        )
+        .unwrap();
+        let hex = collection
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_true(
+            &ctx,
+            &[&format!(
+                "st_geomfromtext(st_astext(unhex('{hex}'))) = \
+                 st_geomfromtext('GEOMETRYCOLLECTION({expected},POINT(8 9))')"
+            )],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn spatial_functions_validate_geometry_types_and_coordinates() {
+    let ctx = SQLContext::new();
+    // CURVEPOLYGON EMPTY from the extended geometry type set.
+    assert_error(
+        &ctx,
+        "st_astext(unhex('010a00000000000000'))",
+        "unsupported geometry type",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "st_geomfromtext('POINT(1e999 2)')",
+        "coordinates must be finite",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "st_contains(st_geomfromtext('POLYGON((0 0,4 0,0 4))'), st_point(1,1))",
+        "rings must be closed",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "st_geomfromtext('POLYGON(EMPTY,(0 0,4 0,0 4,0 0))')",
+        "empty exterior ring",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn spatial_functions_accept_arrow_wkb_storage_types() {
+    let ctx = SQLContext::new();
+    for storage in ["BinaryView", "LargeBinary"] {
+        let wkb = format!("arrow_cast(st_point(1,2), '{storage}')");
+        assert_true(
+            &ctx,
+            &[
+                &format!("st_astext({wkb}) = st_astext(st_point(1,2))"),
+                &format!("st_contains(st_point(1,2), {wkb})"),
+            ],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn spatial_contains_uses_paimon_coordinate_system_rules() {
+    let ctx = SQLContext::new();
+    let shape = |metadata| {
+        format!(
+            "with_metadata(arrow_cast(st_point(1,2), 'LargeBinary'), \
+             'ARROW:extension:name', 'geoarrow.wkb', 'ARROW:extension:metadata', '{metadata}')"
+        )
+    };
+    let crs = shape(r#"{"crs":"ogc:crs84"}"#);
+    assert_true(&ctx, &[&format!("st_contains({crs}, st_point(1,2))")]).await;
+
+    for (metadata, expected) in [
+        (r#"{"crs":"EPSG:3857"}"#, "matching coordinate systems"),
+        (
+            r#"{"crs":"OGC:CRS84","edges":"spherical"}"#,
+            "requires planar geometry",
+        ),
+        (
+            r#"{"crs":123,"edges":"spherical"}"#,
+            "Invalid geoarrow.wkb CRS",
+        ),
+    ] {
+        let geometry = shape(metadata);
+        assert_error(
+            &ctx,
+            &format!("st_contains({geometry}, st_point(1,2))"),
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn spatial_contains_preserves_geometry_metadata_in_filters() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::BinaryArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ctx = SQLContext::new();
+    let mut point = Vec::new();
+    wkb::writer::write_geometry(
+        &mut point,
+        &"POINT(1 2)".parse::<wkt::Wkt<f64>>().unwrap(),
+        &wkb::writer::WriteOptions::default(),
+    )
+    .unwrap();
+    for (table, metadata, expected) in [
+        (
+            "projected",
+            r#"{"crs":"EPSG:3857"}"#,
+            "matching coordinate systems",
+        ),
+        (
+            "spherical",
+            r#"{"crs":"OGC:CRS84","edges":"spherical"}"#,
+            "requires planar geometry",
+        ),
+    ] {
+        let field = Field::new("g", DataType::Binary, false).with_metadata(HashMap::from([
+            ("ARROW:extension:name".into(), "geoarrow.wkb".into()),
+            ("ARROW:extension:metadata".into(), metadata.into()),
+        ]));
+        let schema = Arc::new(Schema::new(vec![field]));
+        let geometries = Arc::new(BinaryArray::from_iter_values([point.as_slice()]));
+        ctx.ctx()
+            .register_batch(
+                table,
+                RecordBatch::try_new(schema, vec![geometries]).unwrap(),
+            )
+            .unwrap();
+        assert_error(
+            &ctx,
+            &format!("(SELECT count(*) FROM {table} WHERE st_contains(g, st_point(1,2)) IS TRUE)"),
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn spatial_contains_reuses_large_scalar_geometry() {
     use std::sync::Arc;
 

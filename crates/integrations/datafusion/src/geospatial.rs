@@ -19,6 +19,7 @@
 
 mod bbox_intersects;
 pub(crate) mod functions;
+mod wkb_input;
 pub(crate) use bbox_intersects::BBoxIntersects;
 
 use crate::error::to_datafusion_error;

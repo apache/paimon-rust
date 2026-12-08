@@ -20,26 +20,28 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, BooleanArray, BooleanBuilder,
+    Array, ArrayRef, AsArray, BinaryBuilder, BinaryViewArray, BooleanArray, BooleanBuilder,
     StringBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
+use datafusion::common::types::logical_binary;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignatureClass, Volatility,
 };
 use datafusion::prelude::SessionContext;
 use geo::{Geometry, GeometryCollection, MultiPoint, Point, PreparedGeometry, Relate, Validation};
 use geo_traits::to_geo::{ToGeoGeometry, ToGeoPoint};
 use geo_traits::{
-    GeometryCollectionTrait, GeometryTrait, GeometryType, MultiLineStringTrait, MultiPointTrait,
-    MultiPolygonTrait,
+    CoordTrait, GeometryCollectionTrait, GeometryTrait, GeometryType, LineStringTrait,
+    MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait,
 };
 use paimon::spec::{DataType as PaimonType, GeometryType as PaimonGeometryType};
-use wkb::reader::{read_wkb, Wkb};
 use wkb::writer::{write_geometry, WriteOptions};
 use wkt::Wkt;
+
+use super::wkb_input::{self, WkbUse, MAX_COLLECTION_DEPTH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -56,26 +58,29 @@ struct GeometryFunction {
 }
 
 pub(crate) fn register(ctx: &SessionContext) {
-    for (kind, inputs, aliases) in [
+    let wkb_signature = |arity| {
+        Signature::coercible(
+            vec![Coercion::new_exact(TypeSignatureClass::Native(logical_binary())); arity],
+            Volatility::Immutable,
+        )
+    };
+    for (kind, signature, aliases) in [
         (
             Kind::FromText,
-            vec![DataType::Utf8],
+            Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
             &["st_geomfromwkt", "st_geometryfromtext"][..],
         ),
         (
             Kind::Point,
-            vec![DataType::Float64; 2],
+            Signature::exact(vec![DataType::Float64; 2], Volatility::Immutable),
             &["st_makepoint"][..],
         ),
-        (Kind::AsText, vec![DataType::Binary], &[][..]),
-        (Kind::Contains, vec![DataType::Binary; 2], &[][..]),
+        (Kind::AsText, wkb_signature(1), &[][..]),
+        (Kind::Contains, wkb_signature(2), &[][..]),
     ] {
         ctx.register_udf(
-            ScalarUDF::from(GeometryFunction {
-                kind,
-                signature: Signature::exact(inputs, Volatility::Immutable),
-            })
-            .with_aliases(aliases.iter().copied()),
+            ScalarUDF::from(GeometryFunction { kind, signature })
+                .with_aliases(aliases.iter().copied()),
         );
     }
 }
@@ -113,16 +118,24 @@ impl ScalarUDFImpl for GeometryFunction {
             let geometries = args
                 .arg_fields
                 .iter()
-                .map(|field| paimon::arrow::arrow_field_to_paimon_type(field))
-                .collect::<Vec<_>>();
+                .map(|field| {
+                    if field.extension_type_name() == Some("geoarrow.wkb") {
+                        paimon::arrow::arrow_field_to_paimon_type(field)
+                            .map(Some)
+                            .map_err(|error| DataFusionError::Plan(error.to_string()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
             match geometries.as_slice() {
-                [Ok(PaimonType::Geography(_)), _] | [_, Ok(PaimonType::Geography(_))] => {
+                [Some(PaimonType::Geography(_)), _] | [_, Some(PaimonType::Geography(_))] => {
                     return Err(DataFusionError::Plan(
                         "st_contains requires planar geometry".into(),
                     ));
                 }
-                [Ok(PaimonType::Geometry(left)), Ok(PaimonType::Geometry(right))]
-                    if left.crs() != right.crs() =>
+                [Some(left @ PaimonType::Geometry(_)), Some(right @ PaimonType::Geometry(_))]
+                    if !left.equals_ignore_nullable(right) =>
                 {
                     return Err(DataFusionError::Plan(
                         "st_contains requires matching coordinate systems".into(),
@@ -143,6 +156,7 @@ impl ScalarUDFImpl for GeometryFunction {
             Kind::FromText | Kind::Point => {
                 let arrays = ColumnarValue::values_to_arrays(&args.args)?;
                 let mut builder = BinaryBuilder::new();
+                let mut normalized = Vec::new();
                 for row in 0..arrays[0].len() {
                     if arrays.iter().any(|array| array.is_null(row)) {
                         builder.append_null();
@@ -153,8 +167,8 @@ impl ScalarUDFImpl for GeometryFunction {
                         let text = arrays[0].as_string::<i32>().value(row);
                         let geometry = parse_wkt(text)?;
                         encode_wkb(&geometry, &mut bytes)?;
-                        // Apply the WKB reader's limits to constructed geometries.
-                        parse_wkb(&bytes)?;
+                        // Apply the same WKB validation to constructed geometries.
+                        wkb_input::read(&bytes, WkbUse::FormatText, &mut normalized)?;
                     } else {
                         let x = arrays[0].as_primitive::<Float64Type>().value(row);
                         let y = arrays[1].as_primitive::<Float64Type>().value(row);
@@ -168,12 +182,17 @@ impl ScalarUDFImpl for GeometryFunction {
                 Arc::new(builder.finish())
             }
             Kind::AsText => {
-                let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-                let input = arrays[0].as_binary::<i32>();
+                let wkb = args.args[0].cast_to(&DataType::BinaryView, None)?;
+                let arrays = ColumnarValue::values_to_arrays(&[wkb])?;
+                let input = arrays[0].as_binary_view();
                 let mut builder = StringBuilder::new();
+                let mut normalized = Vec::new();
                 for bytes in input {
                     if let Some(bytes) = bytes {
-                        let geometry = parse_wkb(bytes)?;
+                        let geometry = wkb_input::read(bytes, WkbUse::FormatText, &mut normalized)?;
+                        if !has_finite_coordinates(&geometry) {
+                            return Err(execution_error("st_astext requires finite coordinates"));
+                        }
                         let mut text = String::new();
                         wkt::to_wkt::write_geometry(&mut text, &geometry)
                             .map_err(execution_error)?;
@@ -184,7 +203,13 @@ impl ScalarUDFImpl for GeometryFunction {
                 }
                 Arc::new(builder.finish())
             }
-            Kind::Contains => return contains(&args.args[0], &args.args[1]),
+            Kind::Contains => {
+                // Keep the GeoArrow tags through SQL planning. Convert the
+                // physical values only after checking the original fields.
+                let left = args.args[0].cast_to(&DataType::BinaryView, None)?;
+                let right = args.args[1].cast_to(&DataType::BinaryView, None)?;
+                return contains(&left, &right);
+            }
         };
         if args
             .args
@@ -203,22 +228,22 @@ impl ScalarUDFImpl for GeometryFunction {
 
 fn contains(left: &ColumnarValue, right: &ColumnarValue) -> Result<ColumnarValue> {
     use ColumnarValue::{Array, Scalar};
-    use ScalarValue::Binary;
+    use ScalarValue::BinaryView;
 
     let output = match (left, right) {
-        (Scalar(Binary(left)), Scalar(Binary(right))) => {
+        (Scalar(BinaryView(left)), Scalar(BinaryView(right))) => {
             let value = contains_pair(left.as_deref(), right.as_deref())?;
             return Ok(Scalar(ScalarValue::Boolean(value)));
         }
-        (Scalar(Binary(left)), Array(right)) => {
-            contains_scalar(left.as_deref(), right.as_binary::<i32>(), true)?
+        (Scalar(BinaryView(left)), Array(right)) => {
+            contains_scalar(left.as_deref(), right.as_binary_view(), true)?
         }
-        (Array(left), Scalar(Binary(right))) => {
-            contains_scalar(right.as_deref(), left.as_binary::<i32>(), false)?
+        (Array(left), Scalar(BinaryView(right))) => {
+            contains_scalar(right.as_deref(), left.as_binary_view(), false)?
         }
         (Array(left), Array(right)) => {
-            let left = left.as_binary::<i32>();
-            let right = right.as_binary::<i32>();
+            let left = left.as_binary_view();
+            let right = right.as_binary_view();
             let mut builder = BooleanBuilder::with_capacity(left.len());
             for (left, right) in left.iter().zip(right.iter()) {
                 builder.append_option(contains_pair(left, right)?);
@@ -243,7 +268,7 @@ fn contains_pair(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<Option<boo
 
 fn contains_scalar(
     scalar: Option<&[u8]>,
-    column: &BinaryArray,
+    column: &BinaryViewArray,
     scalar_is_left: bool,
 ) -> Result<BooleanArray> {
     let Some(scalar) = scalar.filter(|_| column.null_count() < column.len()) else {
@@ -273,7 +298,7 @@ fn contains_scalar(
 fn parse_wkt(text: &str) -> Result<Wkt<f64>> {
     // WKB permits 128 nested collections. A terminal multipolygon uses up to
     // three additional pairs of parentheses in WKT.
-    const MAX_PARENTHESIS_DEPTH: usize = 128 + 3;
+    const MAX_PARENTHESIS_DEPTH: usize = MAX_COLLECTION_DEPTH + 3;
 
     let text = text.trim();
     let (header, body) = text
@@ -308,28 +333,60 @@ fn parse_wkt(text: &str) -> Result<Wkt<f64>> {
             return Err(execution_error("Invalid WKT: unbalanced parentheses"));
         }
     }
-    Wkt::from_str(text).map_err(|error| execution_error(format!("Invalid WKT: {error}")))
+    let geometry =
+        Wkt::from_str(text).map_err(|error| execution_error(format!("Invalid WKT: {error}")))?;
+    if !has_finite_coordinates(&geometry) {
+        return Err(execution_error("Invalid WKT: coordinates must be finite"));
+    }
+    Ok(geometry)
 }
 
 fn encode_wkb(geometry: &impl GeometryTrait<T = f64>, bytes: &mut Vec<u8>) -> Result<()> {
     write_geometry(bytes, geometry, &WriteOptions::default()).map_err(execution_error)
 }
 
-fn parse_wkb(bytes: &[u8]) -> Result<Wkb<'_>> {
-    let geometry = read_wkb(bytes).map_err(execution_error)?;
-    if geometry.buf().len() != bytes.len() {
-        return Err(execution_error("Invalid WKB: trailing input"));
+fn has_finite_coordinates(geometry: &impl GeometryTrait<T = f64>) -> bool {
+    fn coordinate_is_finite(coordinate: impl CoordTrait<T = f64>) -> bool {
+        (0..coordinate.dim().size()).all(|index| coordinate.nth(index).is_some_and(f64::is_finite))
     }
-    Ok(geometry)
+
+    fn point_is_finite(point: &impl PointTrait<T = f64>) -> bool {
+        point.coord().is_none_or(coordinate_is_finite)
+    }
+
+    fn line_is_finite(line: &impl LineStringTrait<T = f64>) -> bool {
+        line.coords().all(coordinate_is_finite)
+    }
+
+    fn polygon_is_finite(polygon: &impl PolygonTrait<T = f64>) -> bool {
+        polygon
+            .exterior()
+            .into_iter()
+            .chain(polygon.interiors())
+            .all(|ring| line_is_finite(&ring))
+    }
+
+    match geometry.as_type() {
+        GeometryType::Point(point) => point_is_finite(point),
+        GeometryType::LineString(line) => line_is_finite(line),
+        GeometryType::Polygon(polygon) => polygon_is_finite(polygon),
+        GeometryType::MultiPoint(points) => points.points().all(|point| point_is_finite(&point)),
+        GeometryType::MultiLineString(lines) => {
+            lines.line_strings().all(|line| line_is_finite(&line))
+        }
+        GeometryType::MultiPolygon(polygons) => polygons
+            .polygons()
+            .all(|polygon| polygon_is_finite(&polygon)),
+        GeometryType::GeometryCollection(collection) => collection
+            .geometries()
+            .all(|geometry| has_finite_coordinates(&geometry)),
+        _ => false,
+    }
 }
 
 fn planar_geometry(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
-    let wkb = parse_wkb(bytes)?;
-    if has_embedded_srid(&wkb) {
-        return Err(execution_error(
-            "st_contains does not accept WKB with an embedded SRID",
-        ));
-    }
+    let mut normalized = Vec::new();
+    let wkb = wkb_input::read(bytes, WkbUse::Containment, &mut normalized)?;
     let geometry = without_empty_points(&wkb);
     if geometry
         .as_ref()
@@ -340,35 +397,6 @@ fn planar_geometry(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
         ));
     }
     Ok(geometry)
-}
-
-fn has_embedded_srid(wkb: &Wkb<'_>) -> bool {
-    if header_has_srid(wkb.buf()) {
-        return true;
-    }
-    match wkb.as_type() {
-        GeometryType::MultiPoint(points) => (0..points.num_points()).any(|index| {
-            let offset = points.point_offset(index as u64) as usize;
-            header_has_srid(&points.buf()[offset..])
-        }),
-        GeometryType::MultiLineString(lines) => {
-            lines.line_strings().any(|line| header_has_srid(line.buf()))
-        }
-        GeometryType::MultiPolygon(polygons) => polygons
-            .polygons()
-            .any(|polygon| header_has_srid(polygon.buf())),
-        GeometryType::GeometryCollection(collection) => {
-            collection.geometries().any(has_embedded_srid)
-        }
-        _ => false,
-    }
-}
-
-fn header_has_srid(wkb: &[u8]) -> bool {
-    const EWKB_SRID_BIT: u8 = 0x20;
-    // The caller has already checked the WKB header. Its type is a 32-bit integer.
-    let high_byte = if wkb[0] == 1 { wkb[4] } else { wkb[1] };
-    high_byte & EWKB_SRID_BIT != 0
 }
 
 fn without_empty_points(geometry: &impl GeometryTrait<T = f64>) -> Option<Geometry<f64>> {
