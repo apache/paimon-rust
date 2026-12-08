@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::common::number::format_java_float;
-use crate::spec::{BinaryRow, DataField, DataType, Datum};
+use crate::spec::{deserialize_binary_array_float, BinaryRow, DataField, DataType, Datum};
 use crate::{Error, Result};
 use chrono::NaiveDate;
 
@@ -75,6 +75,25 @@ fn format_object_field(
     pos: usize,
     data_type: &DataType,
 ) -> Result<Option<String>> {
+    if matches!(data_type, DataType::Array(array) if matches!(array.element_type(), DataType::Float(_)))
+    {
+        if row.is_null_at(pos) {
+            return Ok(None);
+        }
+        let values = deserialize_binary_array_float(row.get_binary(pos)?)?;
+        let mut text = String::from("[");
+        for (index, value) in values.enumerate() {
+            if index != 0 {
+                text.push_str(", ");
+            }
+            match value {
+                Some(value) => text.push_str(&format_java_float(value)),
+                None => text.push_str("null"),
+            }
+        }
+        text.push(']');
+        return Ok(Some(text));
+    }
     let value = match row.get_datum(pos, data_type)? {
         None => return Ok(None),
         Some(Datum::Date(value) | Datum::Time(value)) => value.to_string(),
