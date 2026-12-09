@@ -17,9 +17,21 @@
 
 mod common;
 
-use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array, StringArray};
-use datafusion::physical_plan::displayable;
-use paimon_datafusion::SQLContext;
+use std::sync::Arc;
+
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use datafusion::arrow::array::{
+    Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
+use datafusion::arrow::compute::concat_batches;
+use datafusion::common::ScalarValue;
+use datafusion::common::ScalarValue::{Int32, Int64, Utf8, Utf8View};
+use datafusion::physical_plan::{collect, displayable};
+use paimon_datafusion::{BlobReaderRegistry, PaimonCatalogProvider, SQLContext};
+
+const SHREDDING_SCHEMA: &str = r#"{"type":"ROW","fields":[{"name":"payload","type":{"type":"ROW","fields":[{"name":"age","type":"INT"},{"name":"city","type":"STRING"}]}}]}"#;
+const AGE: &str = "variant_get(payload, '$.age', 'int') AS age";
+const CITY: &str = "variant_get(payload, '$.city', 'string') AS city";
 
 async fn setup_shredded_variant_table() -> (tempfile::TempDir, SQLContext) {
     let (tmp, sql_context) = common::setup_sql_context().await;
@@ -58,33 +70,286 @@ async fn setup_shredded_variant_table_with_rows() -> (tempfile::TempDir, SQLCont
 async fn setup_data_evolution_shredded_variant_table_with_rows() -> (tempfile::TempDir, SQLContext)
 {
     let (tmp, sql_context) = common::setup_sql_context().await;
-    common::exec(
-        &sql_context,
-        r#"
-        CREATE TABLE paimon.test_db.de_t (
-            id INT,
-            payload VARIANT
-        ) WITH (
-            'file.format' = 'parquet',
-            'data-evolution.enabled' = 'true',
-            'row-tracking.enabled' = 'true',
-            'variant.shreddingSchema' =
-                '{"type":"ROW","fields":[{"name":"payload","type":{"type":"ROW","fields":[{"name":"age","type":"INT"},{"name":"city","type":"STRING"}]}}]}'
-        )
-        "#,
-    )
-    .await;
-    common::exec(
-        &sql_context,
-        r#"
-        INSERT INTO paimon.test_db.de_t (id, payload)
-        SELECT 1, parse_json('{"age":27,"city":"Beijing"}')
-        UNION ALL
-        SELECT 2, parse_json('{"age":32,"city":"Hangzhou"}')
-        "#,
-    )
-    .await;
+    create_named_variant_table(&sql_context, "paimon.test_db.de_t", true).await;
     (tmp, sql_context)
+}
+
+async fn create_named_variant_table(ctx: &SQLContext, table: &str, data_evolution: bool) {
+    let evolution_options = if data_evolution {
+        ", 'data-evolution.enabled' = 'true', 'row-tracking.enabled' = 'true'"
+    } else {
+        ""
+    };
+    common::exec(
+        ctx,
+        &format!(
+            "CREATE TABLE {table} (id INT, name STRING, payload VARIANT) WITH (
+                'file.format' = 'parquet',
+                'variant.shreddingSchema' = '{SHREDDING_SCHEMA}'{evolution_options}
+            )"
+        ),
+    )
+    .await;
+    common::exec(
+        ctx,
+        &format!(
+            r#"
+            INSERT INTO {table} (id, name, payload)
+            SELECT 1, 'alice', parse_json('{{"age":27,"city":"Beijing"}}')
+            UNION ALL
+            SELECT 2, 'bob', parse_json('{{"age":32,"city":"Hangzhou"}}')
+            "#
+        ),
+    )
+    .await;
+}
+
+async fn collect_pushed_batches(
+    ctx: &SQLContext,
+    sql: &str,
+    path: &str,
+    expected_scans: usize,
+) -> Vec<RecordBatch> {
+    let df = ctx.sql(sql).await.unwrap();
+    let expected_fields = df.schema().as_arrow().fields().clone();
+    let task_ctx = Arc::new(df.task_ctx());
+    let plan = df.create_physical_plan().await.unwrap();
+    let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+    assert_eq!(
+        plan_text
+            .matches(&format!("PushedVariants=[payload=[{path}]]"))
+            .count(),
+        expected_scans,
+        "{sql}\n{plan_text}"
+    );
+    let batches = collect(plan, task_ctx).await.unwrap();
+    assert!(!batches.is_empty(), "{sql}");
+    for batch in &batches {
+        let schema = batch.schema();
+        assert_eq!(schema.fields().len(), expected_fields.len(), "{sql}");
+        for (field, expected) in schema.fields().iter().zip(&expected_fields) {
+            assert_eq!(field.name(), expected.name(), "{sql}");
+            assert!(
+                !field.metadata().contains_key("PARQUET:field_id"),
+                "{sql}\n{field:?}"
+            );
+        }
+    }
+    batches
+}
+
+async fn assert_pushed_rows<const N: usize>(
+    ctx: &SQLContext,
+    sql: &str,
+    path: &str,
+    expected_scans: usize,
+    expected: &[[ScalarValue; N]],
+) {
+    let batches = collect_pushed_batches(ctx, sql, path, expected_scans).await;
+    let rows = batches
+        .iter()
+        .flat_map(|batch| {
+            assert_eq!(batch.num_columns(), N, "{sql}");
+            for (field, value) in batch.schema().fields().iter().zip(&expected[0]) {
+                assert_eq!(field.data_type(), &value.data_type(), "{sql}\n{field:?}");
+            }
+            (0..batch.num_rows()).map(|row| {
+                std::array::from_fn(|col| {
+                    ScalarValue::try_from_array(batch.column(col), row).unwrap()
+                })
+            })
+        })
+        .collect::<Vec<[ScalarValue; N]>>();
+    assert_eq!(rows, expected, "{sql}");
+}
+
+async fn assert_named_variant_queries(
+    ctx: &SQLContext,
+    table: &str,
+    name_value: fn(Option<String>) -> ScalarValue,
+) {
+    let alice = name_value(Some("alice".into()));
+    let bob = name_value(Some("bob".into()));
+    let ages = format!("SELECT name, {AGE} FROM {table}");
+    assert_pushed_rows(
+        ctx,
+        &format!("{ages} WHERE name = 'alice'"),
+        "$.age",
+        1,
+        &[[alice.clone(), Int32(Some(27))]],
+    )
+    .await;
+    assert_pushed_rows(
+        ctx,
+        &format!("SELECT name, {CITY} FROM {table} ORDER BY name"),
+        "$.city",
+        1,
+        &[
+            [alice.clone(), Utf8(Some("Beijing".into()))],
+            [bob.clone(), Utf8(Some("Hangzhou".into()))],
+        ],
+    )
+    .await;
+    assert_pushed_rows(
+        ctx,
+        &format!("{ages} UNION {ages} ORDER BY name"),
+        "$.age",
+        2,
+        &[
+            [alice.clone(), Int32(Some(27))],
+            [bob.clone(), Int32(Some(32))],
+        ],
+    )
+    .await;
+    assert_pushed_rows(
+        ctx,
+        &format!("{ages} UNION SELECT name, 1 FROM {table} ORDER BY name, age"),
+        "$.age",
+        1,
+        &[
+            [alice.clone(), Int64(Some(1))],
+            [alice, Int64(Some(27))],
+            [bob.clone(), Int64(Some(1))],
+            [bob, Int64(Some(32))],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn variant_get_union_distinct_preserves_int_schema() {
+    let (_tmp, ctx) = setup_shredded_variant_table_with_rows().await;
+    let ages = format!("SELECT id, {AGE} FROM paimon.test_db.t");
+    assert_pushed_rows(
+        &ctx,
+        &format!("{ages} UNION {ages} ORDER BY id"),
+        "$.age",
+        2,
+        &[
+            [Int32(Some(1)), Int32(Some(27))],
+            [Int32(Some(2)), Int32(Some(32))],
+        ],
+    )
+    .await;
+    assert_pushed_rows(
+        &ctx,
+        &format!("{ages} UNION SELECT id, 1 FROM paimon.test_db.t ORDER BY id, age"),
+        "$.age",
+        1,
+        &[
+            [Int32(Some(1)), Int64(Some(1))],
+            [Int32(Some(1)), Int64(Some(27))],
+            [Int32(Some(2)), Int64(Some(1))],
+            [Int32(Some(2)), Int64(Some(32))],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn variant_get_preserves_string_schema_on_parquet() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    let table = "paimon.test_db.t";
+    create_named_variant_table(&ctx, table, false).await;
+    assert_named_variant_queries(&ctx, table, Utf8View).await;
+}
+
+#[tokio::test]
+async fn variant_get_preserves_data_evolution_schema() {
+    let (_tmp, ctx) = setup_data_evolution_shredded_variant_table_with_rows().await;
+    let table = "paimon.test_db.de_t";
+    assert_named_variant_queries(&ctx, table, Utf8View).await;
+    let ages = format!(r#"SELECT id, name, "_ROW_ID", {AGE} FROM {table}"#);
+    assert_pushed_rows(
+        &ctx,
+        &format!("{ages} UNION {ages} ORDER BY id"),
+        "$.age",
+        2,
+        &[
+            [
+                Int32(Some(1)),
+                Utf8View(Some("alice".into())),
+                Int64(Some(0)),
+                Int32(Some(27)),
+            ],
+            [
+                Int32(Some(2)),
+                Utf8View(Some("bob".into())),
+                Int64(Some(1)),
+                Int32(Some(32)),
+            ],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn variant_get_respects_disabled_string_view_types() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(catalog.clone()).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    create_named_variant_table(&ctx, "paimon.test_db.t", false).await;
+    let provider = PaimonCatalogProvider::new(
+        Some("classic".into()),
+        catalog,
+        Default::default(),
+        BlobReaderRegistry::default(),
+        None,
+    )
+    .with_schema_force_view_types(false);
+    ctx.ctx().register_catalog("classic", Arc::new(provider));
+    assert_named_variant_queries(&ctx, "classic.test_db.t", Utf8).await;
+}
+
+#[tokio::test]
+async fn variant_get_union_distinct_preserves_nested_and_extension_fields() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    let table = "paimon.test_db.t";
+    common::exec(
+        &ctx,
+        &format!(
+            "CREATE TABLE {table} (
+                address STRUCT<city STRING, zip INT>, tags ARRAY<STRING>,
+                scores MAP(STRING, INT), shape GEOMETRY('EPSG:4326'), payload VARIANT
+            ) WITH ('file.format' = 'parquet', 'variant.shreddingSchema' = '{SHREDDING_SCHEMA}')"
+        ),
+    )
+    .await;
+    common::exec(
+        &ctx,
+        &format!(
+            r#"INSERT INTO {table} SELECT named_struct('city', 'Beijing', 'zip', 7),
+                ARRAY['alice'], map(['score'], [42]),
+                decode('0101000000000000000000F03F0000000000000040', 'hex'),
+                parse_json('{{"age":27,"city":"Beijing"}}')"#
+        ),
+    )
+    .await;
+
+    let passthrough = "address, tags, scores, shape";
+    let ages = format!("SELECT {passthrough}, {AGE} FROM {table}");
+    let batches = collect_pushed_batches(&ctx, &format!("{ages} UNION {ages}"), "$.age", 2).await;
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let expected = ctx
+        .sql(&format!("SELECT {passthrough} FROM {table}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
+    assert_eq!(actual.project(&[0, 1, 2, 3]).unwrap(), expected);
+    assert_eq!(
+        ScalarValue::try_from_array(actual.column_by_name("age").unwrap(), 0).unwrap(),
+        Int32(Some(27))
+    );
+    let schema = actual.schema();
+    let shape = schema.field_with_name("shape").unwrap();
+    assert_eq!(shape.metadata()[EXTENSION_TYPE_NAME_KEY], "geoarrow.wkb");
+    assert_eq!(
+        shape.metadata()[EXTENSION_TYPE_METADATA_KEY],
+        r#"{"crs":"EPSG:4326"}"#
+    );
 }
 
 #[tokio::test]
