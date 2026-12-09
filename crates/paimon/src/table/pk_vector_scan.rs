@@ -397,6 +397,15 @@ impl PkVectorScan {
     /// Mirrors what Java's `PrimaryKeyVectorRead` does with a
     /// `BucketVectorSearchSplit`: search the payloads the split names, over the rows
     /// the split allows.
+    ///
+    /// Pruned-source ANN subset matching is decided independently per bucket: a
+    /// bucket allows subset matching iff either this scan carries a data
+    /// predicate (`with_filter`) or that bucket's own `row_ranges_by_file` is
+    /// non-empty. Because `BucketVectorSearchSplit` carries raw snapshot payloads
+    /// without a wire-level pruned marker, callers whose Java planner pruned
+    /// whole files and fully resolved the filter (leaving `row_ranges_by_file`
+    /// empty) signal whole-file pruning by retaining the query's data predicate
+    /// on the scan, matching Java `PrimaryKeyVectorRead`.
     pub(crate) fn plan_for_bucket_vector_splits(
         &self,
         splits: Vec<BucketVectorSearchSplit>,
@@ -416,10 +425,6 @@ impl PkVectorScan {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
             })
         });
-        let allow_pruned_sources = has_data_predicates
-            || splits
-                .iter()
-                .any(|split| !split.row_ranges_by_file().is_empty());
         plan_from_bucket_splits(
             self.vector_field_id,
             partition_filter.as_ref(),
@@ -429,7 +434,7 @@ impl PkVectorScan {
                 .core_options()
                 .index_file_in_data_file_dir(),
             splits,
-            allow_pruned_sources,
+            has_data_predicates,
         )
     }
 }
@@ -552,13 +557,14 @@ impl Scan for PkVectorScan {
             .schema()
             .core_options()
             .index_file_in_data_file_dir();
+        let allow_pruned_sources = has_data_filter(&self.table, self.filter.as_ref());
         let splits = plan_from_inputs(
             snapshot_id,
             data_splits,
             entries,
             table_path,
             index_file_in_data_file_dir,
-            has_data_filter(&self.table, self.filter.as_ref()),
+            |_| allow_pruned_sources,
         )?;
         Ok(PkVectorScanPlan {
             snapshot: Some(snapshot),
@@ -579,7 +585,7 @@ fn plan_from_bucket_splits(
     table_path: &str,
     index_file_in_data_file_dir: bool,
     splits: Vec<BucketVectorSearchSplit>,
-    allow_pruned_sources: bool,
+    has_data_predicates: bool,
 ) -> crate::Result<PkVectorScanPlan> {
     // A plan's snapshot id stays authoritative even when nothing is searchable, and
     // empty input pins no snapshot to report. Reject rather than invent one.
@@ -698,7 +704,12 @@ fn plan_from_bucket_splits(
         index_entries,
         table_path,
         index_file_in_data_file_dir,
-        allow_pruned_sources,
+        |key| {
+            has_data_predicates
+                || listed_ranges
+                    .get(key)
+                    .is_some_and(|ranges| !ranges.is_empty())
+        },
     )?;
 
     // Re-key the row ranges against the planned splits, which are grouped by bucket
@@ -910,7 +921,7 @@ pub(super) fn plan_from_search_splits(
         entries,
         table.location(),
         core.index_file_in_data_file_dir(),
-        true,
+        |_| true,
     )?;
     let physical_row_ranges_by_split = splits
         .iter_mut()
@@ -953,7 +964,7 @@ fn plan_from_inputs(
     index_entries: Vec<(BinaryRow, i32, UnresolvedAnnSegment)>,
     table_path: &str,
     index_file_in_data_file_dir: bool,
-    allow_pruned_sources: bool,
+    allow_pruned_sources: impl Fn(&BucketKey) -> bool,
 ) -> crate::Result<Vec<PkVectorSearchSplit>> {
     type Key = (Vec<u8>, i32);
 
@@ -1001,7 +1012,7 @@ fn plan_from_inputs(
         let ann_segments = current_ann_segments(
             data_split.data_files(),
             resolved_segments,
-            allow_pruned_sources,
+            allow_pruned_sources(&key),
         )?;
         let active_files: Vec<BucketActiveFile> = data_split
             .data_files()
@@ -1155,7 +1166,8 @@ mod tests {
             0,
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
-        let splits = plan_from_inputs(1, Vec::new(), entries, "memory:/t", false, false).unwrap();
+        let splits =
+            plan_from_inputs(1, Vec::new(), entries, "memory:/t", false, |_| false).unwrap();
         assert!(splits.is_empty());
     }
 
@@ -1181,7 +1193,8 @@ mod tests {
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
         let data = bucket_split("memory:/t/bucket-0");
-        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", false, false).unwrap();
+        let splits =
+            plan_from_inputs(1, vec![data], entries, "memory:/t", false, |_| false).unwrap();
         assert_eq!(splits.len(), 1);
         assert_eq!(splits[0].ann_segments.len(), 1);
         let seg = &splits[0].ann_segments[0];
@@ -1204,7 +1217,8 @@ mod tests {
             payload("seg0", gim(2, 5, &[("d0", 3)]), None),
         )];
         let data = bucket_split("s3://elsewhere/t/pt=1/bucket-0");
-        let splits = plan_from_inputs(1, vec![data], entries, "memory:/t", true, false).unwrap();
+        let splits =
+            plan_from_inputs(1, vec![data], entries, "memory:/t", true, |_| false).unwrap();
         assert_eq!(
             splits[0].ann_segments[0].path,
             "s3://elsewhere/t/pt=1/bucket-0/seg0"
@@ -1226,7 +1240,7 @@ mod tests {
                 entries,
                 "memory:/t",
                 index_file_in_data_file_dir,
-                false,
+                |_| false,
             )
             .unwrap();
             assert_eq!(splits[0].ann_segments[0].path, "s3://other/ann/seg0");
@@ -1343,7 +1357,9 @@ mod tests {
             .with_data_files(vec![dfm("d0", 3, 5, Some(1))])
             .build()
             .unwrap();
-        assert!(plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, false).is_err());
+        assert!(
+            plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, |_| false).is_err()
+        );
     }
 
     #[test]
@@ -1374,7 +1390,7 @@ mod tests {
             Vec::new(),
             "memory:/t",
             false,
-            false
+            |_| false
         )
         .is_err());
     }
@@ -1396,7 +1412,7 @@ mod tests {
             .build()
             .unwrap();
         let splits =
-            plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, false).unwrap();
+            plan_from_inputs(1, vec![data], Vec::new(), "memory:/t", false, |_| false).unwrap();
         assert_eq!(splits.len(), 1);
         let dvs = splits[0]
             .data_split
@@ -2392,12 +2408,93 @@ mod tests {
             vec![engine_payload(gim(2, 5, &[("d0", 4), ("d1", 3)]))],
             &[("d1", &[(0, 2)])],
         );
-        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], true).unwrap();
+        let plan = plan_from_bucket_splits(2, None, "/tbl", false, vec![split], false).unwrap();
         assert_eq!(plan.splits.len(), 1);
         assert_eq!(plan.splits[0].ann_segments.len(), 1);
         assert_eq!(plan.splits[0].ann_segments[0].path, "/tbl/index/seg0");
         assert_eq!(plan.splits[0].active_files.len(), 1);
         assert_eq!(plan.splits[0].active_files[0].file_name, "d1");
+    }
+
+    #[test]
+    fn plan_for_bucket_vector_splits_keeps_coverage_stable_across_worker_assignments() {
+        use crate::catalog::Identifier;
+        use crate::io::FileIOBuilder;
+        use crate::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema};
+
+        let schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .build()
+                .unwrap(),
+        );
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let table = Table::new(
+            file_io,
+            Identifier::new("default", "t"),
+            "memory:/t".to_string(),
+            schema,
+            None,
+        );
+
+        let bucket_0 = || {
+            engine_split(
+                11,
+                0,
+                BinaryRow::new(0),
+                vec![dfm("d1", 3, 5, Some(1))],
+                vec![engine_payload(gim(2, 5, &[("d0", 4), ("d1", 3)]))],
+                &[],
+            )
+        };
+        let bucket_1_with_ranges = || {
+            engine_split(
+                11,
+                1,
+                BinaryRow::new(0),
+                vec![dfm("e1", 3, 5, Some(1))],
+                vec![engine_payload(gim(2, 5, &[("e0", 4), ("e1", 3)]))],
+                &[("e1", &[(0, 2)])],
+            )
+        };
+
+        // Without a data predicate, bucket 0's coverage must be identical whether
+        // planned alone or alongside a bucket carrying row ranges.
+        let unfiltered = PkVectorScan::new(&table, 2, None);
+        let alone = unfiltered
+            .plan_for_bucket_vector_splits(vec![bucket_0()])
+            .unwrap();
+        let shared = unfiltered
+            .plan_for_bucket_vector_splits(vec![bucket_0(), bucket_1_with_ranges()])
+            .unwrap();
+        assert_eq!(alone.splits.len(), 1);
+        assert_eq!(shared.splits.len(), 2);
+        assert_eq!(alone.splits[0].ann_segments.len(), 0);
+        assert_eq!(
+            shared.splits[0].ann_segments.len(),
+            alone.splits[0].ann_segments.len(),
+            "bucket 0 coverage must not depend on another bucket's row ranges"
+        );
+        assert_eq!(shared.splits[1].ann_segments.len(), 1);
+
+        // With a data predicate (signaling whole-file pruning), bucket 0 keeps its
+        // ANN segment both alone and when sharing a worker with bucket 1.
+        let pb = PredicateBuilder::new(table.schema().fields());
+        let filtered = PkVectorScan::new(&table, 2, Some(pb.equal("id", Datum::Int(3)).unwrap()));
+        let filtered_alone = filtered
+            .plan_for_bucket_vector_splits(vec![bucket_0()])
+            .unwrap();
+        let filtered_shared = filtered
+            .plan_for_bucket_vector_splits(vec![bucket_0(), bucket_1_with_ranges()])
+            .unwrap();
+        assert_eq!(filtered_alone.splits[0].ann_segments.len(), 1);
+        assert_eq!(
+            filtered_shared.splits[0].ann_segments.len(),
+            filtered_alone.splits[0].ann_segments.len()
+        );
+        assert_eq!(filtered_shared.splits[1].ann_segments.len(), 1);
     }
 
     #[test]
