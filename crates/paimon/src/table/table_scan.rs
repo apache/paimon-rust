@@ -377,6 +377,25 @@ async fn read_all_manifest_entries(
                         true
                     },
                 )?;
+                // A bounded read can end at an Avro block boundary and still decode
+                // successfully even when the recorded length omits later blocks.
+                if i64::try_from(content.len()).ok() == Some(meta.file_size()) {
+                    if let Some(expected) = meta
+                        .num_added_files()
+                        .checked_add(meta.num_deleted_files())
+                        .filter(|count| *count >= 0)
+                    {
+                        if counters.entries_read != expected as usize {
+                            return Err(crate::Error::DataInvalid {
+                                message: format!(
+                                    "Manifest '{}' contains {} entries, expected {expected}",
+                                    path, counters.entries_read
+                                ),
+                                source: None,
+                            });
+                        }
+                    }
+                }
                 counters.after_entry_pruning = entries.len();
 
                 // Post-filter: level-0 and data predicates (need DataFileMeta)
