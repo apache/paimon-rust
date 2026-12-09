@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::aggregation::{field_ids, validate_sequence_group_renames, SequenceGroupOption};
 use crate::spec::core_options::{
     first_row_supports_changelog_producer, ChangelogProducer, CoreOptions, MergeEngine,
     BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
@@ -461,10 +462,39 @@ impl TableSchema {
         // Operate on an owned field list, then write it back.
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
+        let mut renamed_ids = HashSet::new();
+        let has_rename = changes
+            .iter()
+            .any(|change| matches!(change, SchemaChange::RenameColumn { .. }));
+        let track_groups = !self.primary_keys.is_empty()
+            && has_rename
+            && (PartialUpdateConfig::new(&self.options).is_enabled()
+                || changes.iter().any(|change| match change {
+                    SchemaChange::SetOption { key, value } => {
+                        key == MERGE_ENGINE_OPTION && value.eq_ignore_ascii_case("partial-update")
+                    }
+                    _ => false,
+                }));
+        let mut groups = HashMap::new();
+        if track_groups {
+            let ids = field_ids(&fields);
+            for (key, value) in &self.options {
+                SequenceGroupOption::set(&mut groups, key, value, None, &ids);
+            }
+        }
 
         for change in changes {
             match change {
                 SchemaChange::SetOption { key, value } => {
+                    if track_groups {
+                        SequenceGroupOption::set(
+                            &mut groups,
+                            &key,
+                            &value,
+                            new_schema.options.get(&key).map(String::as_str),
+                            &field_ids(&fields),
+                        );
+                    }
                     new_schema.options.insert(key, value);
                 }
                 SchemaChange::RemoveOption { key } => {
@@ -562,6 +592,19 @@ impl TableSchema {
                             column: new_name,
                         });
                     }
+                    let sequence_group_fields = (!new_schema.primary_keys.is_empty()
+                        && PartialUpdateConfig::new(&new_schema.options).is_enabled())
+                    .then_some(fields.as_slice());
+                    rename_field_scoped_options(
+                        &mut new_schema.options,
+                        name,
+                        &new_name,
+                        sequence_group_fields,
+                        &mut groups,
+                    )?;
+                    if name != new_name && track_groups {
+                        renamed_ids.insert(fields[idx].id());
+                    }
                     fields[idx] = fields[idx].clone().with_name(new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
                     rename_in_option_list(
@@ -576,12 +619,6 @@ impl TableSchema {
                         name,
                         &new_name,
                     );
-                    // Field-scoped options encode column names in the key
-                    // (`fields.<col>.aggregate-function`, `fields.<cols>.sequence-group`,
-                    // ...) and, for field-list options, in the value too, so they
-                    // must be rewritten as well, mirroring Java
-                    // `SchemaManager.applyRenameColumnsToOptions`.
-                    rename_field_scoped_options(&mut new_schema.options, name, &new_name);
                 }
                 SchemaChange::DropColumn { field_names } => {
                     let name = top_level_field(&field_names)?;
@@ -834,6 +871,7 @@ impl TableSchema {
             &new_schema.primary_keys,
             &new_schema.options,
         )?;
+        validate_sequence_group_renames(self, &new_schema, &groups, &renamed_ids)?;
         Ok(new_schema)
     }
 
@@ -5662,12 +5700,16 @@ mod tests {
                 .primary_key(["id"])
                 .option("merge-engine", "partial-update")
                 .option(
-                    "fields.version,source_order.sequence-group",
-                    "price,quantity",
+                    "fields.version, source_order.sequence-group",
+                    "price, quantity",
                 )
                 .option(
-                    "fields.version,source_order.sequence-group.sort-order",
+                    "fields.version, source_order.sequence-group.sort-order",
                     "descending",
+                )
+                .option(
+                    "partial-update.remove-record-on-sequence-group",
+                    "version, source_order",
                 )
                 .build()
                 .unwrap(),
@@ -5680,7 +5722,10 @@ mod tests {
                     "source_order".to_string(),
                     "order_seq".to_string(),
                 ),
-                crate::spec::SchemaChange::rename_column("price".to_string(), "amount".to_string()),
+                crate::spec::SchemaChange::rename_column(
+                    "quantity".to_string(),
+                    "amount".to_string(),
+                ),
                 // The direction is a literal, even if a column shares its name.
                 crate::spec::SchemaChange::rename_column(
                     "descending".to_string(),
@@ -5694,12 +5739,12 @@ mod tests {
                 .options()
                 .get("fields.version,order_seq.sequence-group")
                 .map(String::as_str),
-            Some("amount,quantity")
+            Some("price,amount")
         );
         assert_eq!(
             new_schema
                 .options()
-                .get("fields.version,source_order.sequence-group"),
+                .get("fields.version, source_order.sequence-group"),
             None
         );
         assert_eq!(
@@ -5709,9 +5754,67 @@ mod tests {
                 .map(String::as_str),
             Some("descending")
         );
+        assert_eq!(
+            new_schema.options()["partial-update.remove-record-on-sequence-group"],
+            "version,order_seq"
+        );
         assert!(!new_schema
             .options()
-            .contains_key("fields.version,source_order.sequence-group.sort-order"));
+            .contains_key("fields.version, source_order.sequence-group.sort-order"));
+    }
+
+    #[test]
+    fn test_rename_sequence_group_field_to_unrepresentable_name() {
+        use crate::spec::SchemaChange;
+
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .column("price", DataType::Int(IntType::new()))
+                .column("aux", DataType::Int(IntType::new()))
+                .column("x", DataType::Int(IntType::new()))
+                .column("y", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("merge-engine", "partial-update")
+                .option("fields.ts.sequence-group", "price")
+                .option("fields.ts.sequence-group.sort-order", "descending")
+                .build()
+                .unwrap(),
+        );
+        for old in ["ts", "price"] {
+            for new in [" aux ", "x,y", ""] {
+                let rename = SchemaChange::rename_column(old.into(), new.into());
+                let err = table.apply_changes(vec![rename.clone()]).unwrap_err();
+                assert!(
+                    err.to_string().contains("sequence-group"),
+                    "{old} -> '{new}': {err}"
+                );
+                let restored = table
+                    .apply_changes(vec![
+                        rename,
+                        SchemaChange::rename_column(new.into(), old.into()),
+                    ])
+                    .unwrap();
+                assert_eq!(restored.options(), table.options());
+            }
+        }
+        let updated = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("price".into(), " tmp ".into()),
+                SchemaChange::set_option("fields.ts.sequence-group".into(), "aux".into()),
+            ])
+            .unwrap();
+        assert_eq!(updated.options()["fields.ts.sequence-group"], "aux");
+        // Here SET deliberately replaces one temporary member with two real fields.
+        let split = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("price".into(), "x,y".into()),
+                SchemaChange::set_option("fields.ts.sequence-group".into(), "x,y".into()),
+            ])
+            .unwrap();
+        assert_eq!(split.options()["fields.ts.sequence-group"], "x,y");
     }
 
     #[test]
