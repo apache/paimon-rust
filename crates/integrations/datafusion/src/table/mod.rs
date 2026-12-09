@@ -1657,13 +1657,6 @@ mod tests {
         assert_eq!(outcome.file_rows, vec![8, 8]);
     }
 
-    // Removed `test_insert_into_without_sink_parallelism_uses_one_writer`:
-    // End-to-end parallel writes are already covered by the `EightBatchInsert`
-    // tests above, and with unset `sink.parallelism` now defaulting to
-    // `target_partitions` (8), writing 8 small files triggers default
-    // auto-compaction (`compaction.min.file-num = 5`). Default writer-count
-    // calculation is instead verified directly in `sink::tests::test_writer_count_defaults_to_target_partitions`.
-
     #[tokio::test]
     async fn test_sink_parallelism_keeps_single_writer_outside_unaware_append_insert() {
         let parallel: &[(&str, &str)] = &[("sink.parallelism", "4")];
@@ -1701,13 +1694,6 @@ mod tests {
             assert_eq!(outcome.file_rows, vec![16], "{}", case.name);
         }
     }
-
-    // Removed `test_sink_parallelism_minus_one_keeps_single_writer`:
-    // `-1` (Flink's `PARALLELISM_DEFAULT`) now behaves like an unset option and
-    // defaults to `target_partitions` for bucket-unaware append-only writes
-    // (triggering default auto-compaction at 8 small files), while keeping a
-    // single writer for fixed-bucket, primary-key, and overwrite writes.
-    // Covered directly by `sink::tests::test_writer_count_defaults_to_target_partitions`.
 
     #[tokio::test]
     async fn test_insert_into_rejects_invalid_sink_parallelism() {
