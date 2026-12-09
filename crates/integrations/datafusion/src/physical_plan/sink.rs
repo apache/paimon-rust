@@ -110,7 +110,8 @@ const SINK_PARALLELISM: &str = "sink.parallelism";
 /// A `TableWrite` keeps one file writer per (partition, bucket) and writes the
 /// groups of a batch in turn; only rolled files are closed in background tasks.
 /// Bucket-unaware append-only `INSERT INTO` may therefore spread input batches
-/// over `min(sink.parallelism, target_partitions)` `TableWrite`s; their
+/// over `min(sink.parallelism, target_partitions)` `TableWrite`s (defaulting to
+/// `target_partitions` when `sink.parallelism` is unset or `-1`); their
 /// messages form one commit.
 #[derive(Debug)]
 pub struct PaimonDataSink {
@@ -133,19 +134,23 @@ impl PaimonDataSink {
     }
 
     /// Number of `TableWrite`s for this statement, capped by the session's
-    /// `target_partitions`. The option is validated for every table. Any
-    /// writer may write any partition only for bucket-unaware append-only
-    /// tables, so other tables and overwrites keep the single writer.
+    /// `target_partitions`. The option is validated for every table. When
+    /// `sink.parallelism` is unset or `-1`, bucket-unaware append-only
+    /// `INSERT INTO` defaults to `target_partitions`. Any writer may write any
+    /// partition only for bucket-unaware append-only tables, so other tables
+    /// and overwrites keep the single writer.
     fn writer_count(&self, target_partitions: usize) -> DFResult<usize> {
         let options = self.table.schema().options();
+        let target_partitions = target_partitions.max(1);
         let parallelism = match options.get(SINK_PARALLELISM) {
-            None => return Ok(1),
+            None => target_partitions,
             // Same accepted forms as Java Integer.parseInt.
             Some(value) => match value.parse::<i32>() {
                 Ok(count) if count > 0 => count as usize,
                 // Flink's PARALLELISM_DEFAULT: Java FlinkSinkBuilder treats -1
-                // like an unset option, so it keeps one writer here as well.
-                Ok(-1) => return Ok(1),
+                // like an unset option, so it defaults to target_partitions
+                // here as well.
+                Ok(-1) => target_partitions,
                 _ => {
                     return Err(DataFusionError::Configuration(format!(
                         "'{SINK_PARALLELISM}' must be a positive integer or -1, got '{value}'"
@@ -161,7 +166,7 @@ impl PaimonDataSink {
         {
             return Ok(1);
         }
-        Ok(parallelism.min(target_partitions.max(1)))
+        Ok(parallelism.min(target_partitions))
     }
 
     /// Deal input batches round-robin to `writers` spawned `TableWrite`s and

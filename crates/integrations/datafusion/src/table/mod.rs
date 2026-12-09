@@ -1658,7 +1658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_insert_into_without_sink_parallelism_uses_one_writer() {
+    async fn test_insert_into_without_sink_parallelism_uses_target_partitions() {
         let outcome = EightBatchInsert::new("test_df_default_insert")
             .run()
             .await
@@ -1667,7 +1667,8 @@ mod tests {
         assert_eq!(outcome.count, 16);
         assert_eq!(outcome.rows, expected_rows());
         assert_eq!(outcome.latest_snapshot_id, Some(1));
-        assert_eq!(outcome.file_rows, vec![16]);
+        // 8 batches dealt round-robin to target_partitions (8) writers.
+        assert_eq!(outcome.file_rows, vec![2; 8]);
     }
 
     #[tokio::test]
@@ -1709,11 +1710,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sink_parallelism_minus_one_keeps_single_writer() {
+    async fn test_sink_parallelism_minus_one_defaults_to_target_partitions_for_append_only() {
         // -1 is Flink's PARALLELISM_DEFAULT, and Java FlinkSinkBuilder treats
-        // null or -1 as an unset sink parallelism. A table configured that
-        // way for Flink stays writable and keeps the single writer, as
-        // without the option.
+        // null or -1 as an unset sink parallelism. Bucket-unaware append-only
+        // INSERT INTO defaults to target_partitions, while other tables and
+        // overwrites keep a single writer.
         let minus_one: &[(&str, &str)] = &[("sink.parallelism", "-1")];
         let fixed_bucket: &[(&str, &str)] = &[
             ("bucket", "1"),
@@ -1721,31 +1722,43 @@ mod tests {
             ("sink.parallelism", "-1"),
         ];
         let cases = [
-            EightBatchInsert {
-                options: minus_one,
-                ..EightBatchInsert::new("test_df_minus_one_append")
-            },
-            EightBatchInsert {
-                options: fixed_bucket,
-                ..EightBatchInsert::new("test_df_minus_one_fixed_bucket")
-            },
-            EightBatchInsert {
-                options: minus_one,
-                primary_keys: &["id"],
-                ..EightBatchInsert::new("test_df_minus_one_primary_key")
-            },
-            EightBatchInsert {
-                options: minus_one,
-                overwrite: true,
-                ..EightBatchInsert::new("test_df_minus_one_overwrite")
-            },
+            (
+                EightBatchInsert {
+                    options: minus_one,
+                    ..EightBatchInsert::new("test_df_minus_one_append")
+                },
+                vec![2; 8],
+            ),
+            (
+                EightBatchInsert {
+                    options: fixed_bucket,
+                    ..EightBatchInsert::new("test_df_minus_one_fixed_bucket")
+                },
+                vec![16],
+            ),
+            (
+                EightBatchInsert {
+                    options: minus_one,
+                    primary_keys: &["id"],
+                    ..EightBatchInsert::new("test_df_minus_one_primary_key")
+                },
+                vec![16],
+            ),
+            (
+                EightBatchInsert {
+                    options: minus_one,
+                    overwrite: true,
+                    ..EightBatchInsert::new("test_df_minus_one_overwrite")
+                },
+                vec![16],
+            ),
         ];
-        for case in cases {
+        for (case, expected_file_rows) in cases {
             let outcome = case.run().await.unwrap();
             assert_eq!(outcome.count, 16, "{}", case.name);
             assert_eq!(outcome.rows, expected_rows(), "{}", case.name);
             assert_eq!(outcome.latest_snapshot_id, Some(1), "{}", case.name);
-            assert_eq!(outcome.file_rows, vec![16], "{}", case.name);
+            assert_eq!(outcome.file_rows, expected_file_rows, "{}", case.name);
         }
     }
 
