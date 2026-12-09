@@ -354,7 +354,8 @@ impl CompactPlanner {
             reader.new_scan()
         }
         .with_scan_all_files();
-        let source = scan.plan_all().await?.map_splits(|splits| {
+        let (source, selected_snapshot) = scan.plan_all_with_snapshot().await?;
+        let source = source.map_splits(|splits| {
             Ok(splits
                 .into_iter()
                 .filter(|split| {
@@ -374,11 +375,15 @@ impl CompactPlanner {
                 tasks: vec![],
             });
         };
-        let snapshot = self
-            .table
-            .snapshot_manager()
-            .get_snapshot(snapshot_id)
-            .await?;
+        let snapshot = match selected_snapshot {
+            Some(snapshot) if snapshot.id() == snapshot_id => snapshot,
+            _ => {
+                self.table
+                    .snapshot_manager()
+                    .get_snapshot(snapshot_id)
+                    .await?
+            }
+        };
         validate_snapshot_indexes(&self.table, &snapshot).await?;
         validate_dv_schemas(
             &self.table,
