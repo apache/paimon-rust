@@ -333,6 +333,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_writer_count_defaults_to_target_partitions() {
+        use paimon::catalog::Identifier;
+        use paimon::io::FileIOBuilder;
+        use paimon::spec::{DataType, IntType, Schema as PaimonSchema, TableSchema};
+
+        let make_sink = |options: &[(&str, &str)], primary_keys: &[&str], overwrite: bool| {
+            let mut builder = PaimonSchema::builder()
+                .column("id", DataType::Int(IntType::with_nullable(false)))
+                .primary_key(primary_keys.iter().copied());
+            for (key, value) in options {
+                builder = builder.option(*key, *value);
+            }
+            let table = Table::new(
+                FileIOBuilder::new("memory").build().unwrap(),
+                Identifier::new("default", "t"),
+                "memory:/test_writer_count".to_string(),
+                TableSchema::new(0, &builder.build().unwrap()),
+                None,
+            );
+            let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                ArrowDataType::Int32,
+                false,
+            )]));
+            PaimonDataSink::new(table, arrow_schema, overwrite)
+        };
+
+        // Unset sink.parallelism defaults to target_partitions (at least 1).
+        let default_sink = make_sink(&[], &[], false);
+        assert_eq!(default_sink.writer_count(8).unwrap(), 8);
+        assert_eq!(default_sink.writer_count(0).unwrap(), 1);
+
+        // Explicit positive sink.parallelism overrides the default and is capped at target_partitions.
+        assert_eq!(
+            make_sink(&[(SINK_PARALLELISM, "1")], &[], false)
+                .writer_count(8)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            make_sink(&[(SINK_PARALLELISM, "4")], &[], false)
+                .writer_count(8)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            make_sink(&[(SINK_PARALLELISM, "4")], &[], false)
+                .writer_count(2)
+                .unwrap(),
+            2
+        );
+
+        // Flink's PARALLELISM_DEFAULT (-1) behaves like an unset option: bucket-unaware
+        // append-only INSERT INTO defaults to target_partitions, while fixed-bucket,
+        // primary-key, and overwrite paths keep a single writer.
+        let minus_one: &[(&str, &str)] = &[(SINK_PARALLELISM, "-1")];
+        assert_eq!(make_sink(minus_one, &[], false).writer_count(8).unwrap(), 8);
+        assert_eq!(
+            make_sink(
+                &[
+                    ("bucket", "1"),
+                    ("bucket-key", "id"),
+                    (SINK_PARALLELISM, "-1"),
+                ],
+                &[],
+                false,
+            )
+            .writer_count(8)
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            make_sink(minus_one, &["id"], false)
+                .writer_count(8)
+                .unwrap(),
+            1
+        );
+        assert_eq!(make_sink(minus_one, &[], true).writer_count(8).unwrap(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_parallel_writer_failure_ends_insert_while_input_pending() {
         use std::time::Duration;
