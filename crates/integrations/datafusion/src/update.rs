@@ -95,6 +95,11 @@ pub(crate) async fn execute_update(
             "OUTPUT is not supported in UPDATE".into(),
         ));
     }
+    if let Some(clause) = update.or {
+        return Err(DataFusionError::NotImplemented(format!(
+            "{clause} is not supported in UPDATE"
+        )));
+    }
 
     let schema = table.schema();
     let core_options = CoreOptions::new(schema.options());
@@ -115,8 +120,7 @@ async fn execute_primary_key_update(
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     primary_key_dml::validate_table(table, "UPDATE")?;
-    if update.or.is_some()
-        || !update.optimizer_hints.is_empty()
+    if !update.optimizer_hints.is_empty()
         || !update.order_by.is_empty()
         || update.limit.is_some()
         || !matches!(&update.table.relation,
