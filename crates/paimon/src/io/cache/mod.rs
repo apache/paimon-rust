@@ -193,7 +193,16 @@ impl LocalCache {
     }
 
     pub(super) fn is_cacheable(&self, path: &str) -> bool {
-        !FileType::is_mutable(path) && self.whitelist.contains(&FileType::classify(path))
+        self.is_cacheable_path(path, false)
+    }
+
+    pub(super) fn is_cacheable_path(&self, path: &str, local_fs: bool) -> bool {
+        let mutable = if local_fs {
+            FileType::is_mutable_case_insensitive(path)
+        } else {
+            FileType::is_mutable(path)
+        };
+        !mutable && self.whitelist.contains(&FileType::classify(path))
     }
 
     async fn get_block(
@@ -833,7 +842,9 @@ mod tests {
         })
         .unwrap();
 
-        assert!(cache.is_cacheable("s3://bucket/table/snapshot/snapshot-1"));
+        assert!(!cache.is_cacheable("s3://bucket/table/snapshot/snapshot-1"));
+        assert!(cache.is_cacheable("s3://bucket/table/schema/schema-1"));
+        assert!(cache.is_cacheable("s3://bucket/table/manifest/manifest-list-1"));
         assert!(!cache.is_cacheable("s3://bucket/table/data/data-1.parquet"));
         assert!(!cache.is_cacheable("s3://bucket/table/snapshot/LATEST"));
         assert!(!cache.is_cacheable("s3://bucket/table/tag/tag-production"));

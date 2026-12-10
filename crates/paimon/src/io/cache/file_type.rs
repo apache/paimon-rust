@@ -97,17 +97,38 @@ impl FileType {
         let name = path.rsplit('/').next().unwrap_or(path);
         // Iceberg-compatible `version-hint.text`, `retire-pending` and `v{N}.metadata.json`
         // (on tag changes) are rewritten in place.
+        // Snapshots can be overwritten at the same path after external rollback or table recreation.
         matches!(
             name,
             "LATEST" | "EARLIEST" | "version-hint.text" | "retire-pending"
         ) || name.ends_with(".metadata.json")
             || name.ends_with("_SUCCESS")
+            || name.starts_with("snapshot-")
             || name.starts_with("tag-")
             || name.starts_with("consumer-")
             || name.starts_with("service-")
             || name.ends_with(".tmp")
             || name.contains(".tmp-")
             || name.contains(".tmp.")
+    }
+
+    /// Case-insensitive variant for local filesystems that may be mounted on
+    /// case-insensitive volumes (e.g. macOS APFS/HFS+, Windows NTFS).
+    pub(super) fn is_mutable_case_insensitive(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "latest" | "earliest" | "version-hint.text" | "retire-pending"
+        ) || lower.ends_with(".metadata.json")
+            || lower.ends_with("_success")
+            || lower.starts_with("snapshot-")
+            || lower.starts_with("tag-")
+            || lower.starts_with("consumer-")
+            || lower.starts_with("service-")
+            || lower.ends_with(".tmp")
+            || lower.contains(".tmp-")
+            || lower.contains(".tmp.")
     }
 
     pub(super) fn parse_whitelist(value: &str) -> HashSet<Self> {
@@ -238,6 +259,7 @@ mod tests {
     #[test]
     fn test_file_type_bypasses_mutable_paths() {
         for path in [
+            "s3://bucket/table/snapshot/snapshot-1",
             "s3://bucket/table/snapshot/LATEST",
             "s3://bucket/table/snapshot/EARLIEST",
             "s3://bucket/table/tag/tag-production",
@@ -254,12 +276,22 @@ mod tests {
             assert!(FileType::is_mutable(path), "{path}");
         }
         for path in [
-            "s3://bucket/table/snapshot/snapshot-1",
+            "s3://bucket/table/schema/schema-1",
+            "s3://bucket/table/manifest/manifest-list-1",
             "s3://bucket/table/changelog/changelog-5",
             "s3://bucket/table/metadata/snap-1-1-123e4567-e89b-12d3-a456-426614174000.avro",
         ] {
             assert!(!FileType::is_mutable(path), "{path}");
         }
+        assert!(FileType::is_mutable_case_insensitive(
+            "table/snapshot/SNAPSHOT-1"
+        ));
+        assert!(FileType::is_mutable_case_insensitive(
+            "table/snapshot/Latest"
+        ));
+        assert!(!FileType::is_mutable(
+            "s3://bucket/table/snapshot/SNAPSHOT-1"
+        ));
     }
 
     #[test]

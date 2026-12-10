@@ -411,16 +411,12 @@ async fn provider_without_namespace_bypasses_caches() {
     let op = memory_operator();
     let (io, _) = provider_io(vec![("s3://bucket/".to_string(), op.clone())]);
     let io = with_memory_cache(io);
-    let path = "s3://bucket/table/snapshot/snapshot-1";
+    let path = "s3://bucket/table/schema/schema-1";
     let input = io.new_input(path).unwrap();
-    op.write("table/snapshot/snapshot-1", "first")
-        .await
-        .unwrap();
+    op.write("table/schema/schema-1", "first").await.unwrap();
     assert_eq!(input.reader().await.unwrap().cache_key(), None);
     assert_eq!(input.read().await.unwrap(), "first");
-    op.write("table/snapshot/snapshot-1", "later")
-        .await
-        .unwrap();
+    op.write("table/schema/schema-1", "later").await.unwrap();
     assert_eq!(input.read().await.unwrap(), "later");
 }
 
@@ -437,7 +433,7 @@ async fn provider_cache_isolates_buckets_and_invalidates_aliases() {
     ]);
     provider.cacheable.store(true, Ordering::SeqCst);
     let io = with_memory_cache(io);
-    let key = "table/snapshot/snapshot-1";
+    let key = "table/schema/schema-1";
     let a = io.new_input(&format!("s3://first/{key}")).unwrap();
     let b = io.new_input(&format!("oss://second/{key}")).unwrap();
     first.write(key, "aaaa").await.unwrap();
@@ -488,10 +484,10 @@ async fn provider_rename_uses_one_service_and_rejects_other_backends() {
         ("oss://second/".to_string(), second.clone()),
     ]);
     let io = with_memory_cache(io);
-    io.mkdirs("s3://first/table/snapshot/").await.unwrap();
-    assert!(io.exists_dir("s3://first/table/snapshot").await.unwrap());
-    let src = "s3://first/table/snapshot/snapshot-1";
-    let dst = "s3://first/table/snapshot/snapshot-2";
+    io.mkdirs("s3://first/table/schema/").await.unwrap();
+    assert!(io.exists_dir("s3://first/table/schema").await.unwrap());
+    let src = "s3://first/table/schema/schema-1";
+    let dst = "s3://first/table/schema/schema-2";
     io.new_output(src)
         .unwrap()
         .write(Bytes::from_static(b"source"))

@@ -470,9 +470,9 @@ are reused after process restarts. Cache keys include a catalog-configuration
 fingerprint and the canonical storage object path, so catalogs can safely use
 the same base directory without reading one another's entries. Runtime cache
 read, write, validation, and eviction failures are fail-open: the original
-storage remains the source of truth. Paimon mutable markers and temporary files
-always bypass the cache; other eligible files rely on Paimon's immutable-file
-convention. Cache managers using the same canonical directory in one process
+storage remains the source of truth. Paimon snapshot files, mutable markers,
+and temporary files always bypass the cache; other eligible files rely on
+Paimon's immutable-file convention. Cache managers using the same canonical directory in one process
 share LRU, size accounting, and invalidation state; if their configured limits
 differ, the smallest `local-cache.max-size` is used. Restart recovery runs on a
 blocking worker, reads only block headers and file metadata, and validates
