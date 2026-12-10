@@ -17,6 +17,7 @@
 
 //! Portable roaring32 union, matching Java `FieldRoaringBitmap32Agg`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BinaryArray};
@@ -108,7 +109,7 @@ impl FieldAggregator for Roaring32Agg {
     fn result(&self) -> crate::Result<ArrayRef> {
         let bytes = match &self.value {
             None => None,
-            Some(Accumulator::Bytes(bytes)) => Some(bytes.clone()),
+            Some(Accumulator::Bytes(bytes)) => Some(Cow::Borrowed(bytes.as_slice())),
             Some(Accumulator::Bitmap(bitmap)) => {
                 let mut bytes = Vec::with_capacity(bitmap.serialized_size());
                 bitmap
@@ -120,7 +121,7 @@ impl FieldAggregator for Roaring32Agg {
                         ),
                         source: Some(Box::new(e)),
                     })?;
-                Some(bytes)
+                Some(Cow::Owned(bytes))
             }
         };
         Ok(Arc::new(BinaryArray::from(vec![bytes.as_deref()])))

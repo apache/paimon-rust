@@ -115,8 +115,8 @@ impl FieldAggregator for Roaring64Agg {
     fn result(&self) -> crate::Result<ArrayRef> {
         let bytes = match &self.value {
             None => None,
-            Some(Accumulator::Bytes(bytes)) => Some(bytes.clone()),
-            Some(Accumulator::Ranges(values)) => Some(encode(values)?),
+            Some(Accumulator::Bytes(bytes)) => Some(Cow::Borrowed(bytes.as_slice())),
+            Some(Accumulator::Ranges(values)) => Some(Cow::Owned(encode(values)?)),
         };
         Ok(Arc::new(BinaryArray::from(vec![bytes.as_deref()])))
     }
