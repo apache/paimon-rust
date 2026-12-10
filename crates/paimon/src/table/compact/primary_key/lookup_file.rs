@@ -76,6 +76,7 @@ pub(in crate::table::compact) struct LookupFileCache {
     payload: Mutex<Option<Payload>>,
     // Recently used deletion vectors, least recent first. A compaction checks
     // hits from files of several levels in turn, so one slot keeps re-reading.
+    // Holds a single vector when the caller's pool may run out.
     vectors: Mutex<VecDeque<CachedVector>>,
 }
 
@@ -233,6 +234,11 @@ impl LookupFileCache {
                 return Ok(cached.back().unwrap().vector.is_deleted(position));
             }
         }
+        // An idle vector stays reserved in the pool that the readers and
+        // writers draw from, so keep several only when that pool cannot run out.
+        if resources.is_some_and(|resources| !resources.is_unbounded()) {
+            self.vectors.lock().unwrap().clear();
+        }
         let length = match usize::try_from(file.length()) {
             Ok(length) if length <= self.limit => length,
             _ => {
@@ -253,11 +259,7 @@ impl LookupFileCache {
         let reservation = resources
             .map(|resources| {
                 let mut reservation = resources.reservation();
-                if reservation.try_grow(size).is_err() {
-                    // Give the cached vectors back before failing.
-                    self.vectors.lock().unwrap().clear();
-                    reservation.try_grow(size)?;
-                }
+                reservation.try_grow(size)?;
                 Ok::<_, Error>(reservation)
             })
             .transpose()?;
@@ -1340,18 +1342,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn deletion_vectors_of_alternating_files_stay_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let io = crate::io::FileIO::from_path(dir.path().to_string_lossy())
+    /// Deletion vectors of positions 3 and 5, back to back in one index file.
+    async fn two_vectors(
+        dir: &std::path::Path,
+    ) -> (
+        crate::io::FileIO,
+        String,
+        crate::DeletionFile,
+        crate::DeletionFile,
+    ) {
+        let io = crate::io::FileIO::from_path(dir.to_string_lossy())
             .unwrap()
             .build()
             .unwrap();
-        let normalized = dir
-            .path()
-            .join("index")
-            .to_string_lossy()
-            .replace('\\', "/");
+        let normalized = dir.join("index").to_string_lossy().replace('\\', "/");
         let path = if normalized.starts_with('/') {
             format!("file:{normalized}")
         } else {
@@ -1381,16 +1385,106 @@ mod tests {
             b.len() as i64 - 8,
             Some(1),
         );
-        let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
-        assert!(cache.is_deleted(&io, &file_a, 3, None).await.unwrap());
-        assert!(cache.is_deleted(&io, &file_b, 5, None).await.unwrap());
+        (io, path, file_a, file_b)
+    }
 
-        // Hits that alternate between the two files read neither vector again.
-        io.delete_file(&path).await.unwrap();
-        for _ in 0..2 {
-            assert!(cache.is_deleted(&io, &file_a, 3, None).await.unwrap());
-            assert!(!cache.is_deleted(&io, &file_a, 5, None).await.unwrap());
-            assert!(cache.is_deleted(&io, &file_b, 5, None).await.unwrap());
+    #[derive(Debug)]
+    struct EnginePool {
+        unbounded: bool,
+    }
+
+    impl crate::resource::MemoryPool for EnginePool {
+        fn try_reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn release(&self, _bytes: usize) {}
+
+        fn is_unbounded(&self) -> bool {
+            self.unbounded
+        }
+    }
+
+    fn engine_resources(unbounded: bool) -> crate::resource::ResourceContext {
+        crate::resource::ResourceContext::builder()
+            .memory_pool(Arc::new(EnginePool { unbounded }))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deletion_vectors_of_alternating_files_stay_cached() {
+        // No shared pool, a context without a limit, and an engine pool that
+        // reports no limit.
+        let unlimited = crate::resource::ResourceContext::builder().build().unwrap();
+        for resources in [None, Some(unlimited), Some(engine_resources(true))] {
+            let dir = tempfile::tempdir().unwrap();
+            let (io, path, file_a, file_b) = two_vectors(dir.path()).await;
+            let resources = resources.as_ref();
+            let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+            assert!(cache.is_deleted(&io, &file_a, 3, resources).await.unwrap());
+            assert!(cache.is_deleted(&io, &file_b, 5, resources).await.unwrap());
+
+            // Hits that alternate between the two files read neither vector again.
+            io.delete_file(&path).await.unwrap();
+            for _ in 0..2 {
+                assert!(cache.is_deleted(&io, &file_a, 3, resources).await.unwrap());
+                assert!(!cache.is_deleted(&io, &file_a, 5, resources).await.unwrap());
+                assert!(cache.is_deleted(&io, &file_b, 5, resources).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_may_run_out_keeps_one_deletion_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let (io, _, file_a, file_b) = two_vectors(dir.path()).await;
+        let reserved = |resources: &crate::resource::ResourceContext| {
+            resources.metrics().reserved_memory_bytes
+        };
+
+        // What the cache reserves for each vector.
+        let unlimited = crate::resource::ResourceContext::builder().build().unwrap();
+        let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+        assert!(cache
+            .is_deleted(&io, &file_a, 3, Some(&unlimited))
+            .await
+            .unwrap());
+        let a = reserved(&unlimited);
+        assert!(cache
+            .is_deleted(&io, &file_b, 5, Some(&unlimited))
+            .await
+            .unwrap());
+        let b = reserved(&unlimited) - a;
+        assert!(a > 0 && b > 0);
+        drop(cache);
+        assert_eq!(reserved(&unlimited), 0);
+
+        // A reader or writer of the same task needs this much next. It fits
+        // beside one cached vector, not beside two.
+        let working = 288;
+        let limited = crate::resource::ResourceContext::builder()
+            .memory_limit(a.max(b) + working)
+            .build()
+            .unwrap();
+        // An engine pool that does not report its limit is treated the same.
+        for resources in [limited, engine_resources(false)] {
+            let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+            // The executor keeps its cache from one task to the next.
+            for _task in 0..2 {
+                assert!(cache
+                    .is_deleted(&io, &file_a, 3, Some(&resources))
+                    .await
+                    .unwrap());
+                assert_eq!(reserved(&resources), a);
+                assert!(cache
+                    .is_deleted(&io, &file_b, 5, Some(&resources))
+                    .await
+                    .unwrap());
+                assert_eq!(reserved(&resources), b);
+                let mut reservation = resources.reservation();
+                reservation.try_grow(working).unwrap();
+            }
         }
     }
 
