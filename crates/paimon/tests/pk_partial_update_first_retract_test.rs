@@ -273,3 +273,18 @@ async fn postpone_writer_keeps_a_retraction_of_the_minimum() {
     let messages = writer.prepare_commit().await.unwrap();
     assert_eq!(messages[0].new_files[0].delete_row_count, Some(1));
 }
+
+/// A NULL sequence leaves the group untouched, so the postpone writer accepts
+/// a retraction of the minimum that no merge would negate.
+#[tokio::test]
+async fn postpone_writer_commits_a_null_sequence_retraction_of_the_minimum() {
+    let table = table_with(
+        true,
+        &[
+            ("bucket", "-2"),
+            ("fields.amount.sum.fail-on-overflow", "true"),
+        ],
+    )
+    .await;
+    write(&table, &[(UpdateBefore, i64::MIN, None)], true).await;
+}

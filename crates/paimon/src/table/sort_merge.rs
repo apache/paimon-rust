@@ -511,8 +511,10 @@ impl PartialUpdateMergeFunction {
     }
 
     /// Seeds a merge that starts with a retraction under sequence groups:
-    /// required fields take the row's values, required aggregates start empty
-    /// when they can, and nullable fields stay NULL.
+    /// required fields take the row's values, aggregates start empty when
+    /// they can (from NULL when nullable), and other nullable fields stay
+    /// NULL. Like Java, an aggregator without an empty accumulator, such as
+    /// `first_value`, keeps the row's value.
     #[allow(clippy::too_many_arguments)]
     fn init_from_retraction(
         &self,
@@ -534,12 +536,15 @@ impl PartialUpdateMergeFunction {
             selected_by_col[index] = if nullable { None } else { source };
             if let Some(aggregator) = aggregator {
                 aggregator.reset();
-                if !nullable && !aggregator.start_empty() {
-                    aggregator.agg(
+                if !aggregator.start_empty() {
+                    selected_by_col[index] = source;
+                    aggregator.replace_with_delete(
                         batch_buffer[row.batch_idx]
                             .column_for_output(index, source_output_col_indices),
                         row.row_idx,
                     )?;
+                } else if nullable {
+                    aggregator.reset();
                 }
             }
         }
@@ -1133,8 +1138,12 @@ impl PartialUpdateMergeFunction {
             }));
         }
 
-        let only_retractions =
-            self.sequence_group_enabled && !saw_add && !current_delete_row && !self.ignore_delete;
+        // Validation only checks support, so it never negates the seed.
+        let only_retractions = !validate_only
+            && self.sequence_group_enabled
+            && !saw_add
+            && !current_delete_row
+            && !self.ignore_delete;
         let output_columns: Vec<ArrayRef> = output_schema
             .fields()
             .iter()
