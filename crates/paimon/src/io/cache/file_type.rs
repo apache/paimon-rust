@@ -95,28 +95,13 @@ impl FileType {
 
     pub(super) fn is_mutable(path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
+        let lower = name.to_ascii_lowercase();
         // Iceberg-compatible `version-hint.text`, `retire-pending` and `v{N}.metadata.json`
         // (on tag changes) are rewritten in place.
         // Snapshots can be overwritten at the same path after external rollback or table recreation.
-        matches!(
-            name,
-            "LATEST" | "EARLIEST" | "version-hint.text" | "retire-pending"
-        ) || name.ends_with(".metadata.json")
-            || name.ends_with("_SUCCESS")
-            || name.starts_with("snapshot-")
-            || name.starts_with("tag-")
-            || name.starts_with("consumer-")
-            || name.starts_with("service-")
-            || name.ends_with(".tmp")
-            || name.contains(".tmp-")
-            || name.contains(".tmp.")
-    }
-
-    /// Case-insensitive variant for local filesystems that may be mounted on
-    /// case-insensitive volumes (e.g. macOS APFS/HFS+, Windows NTFS).
-    pub(super) fn is_mutable_case_insensitive(path: &str) -> bool {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let lower = name.to_ascii_lowercase();
+        // Match case-insensitively so case-insensitive filesystems (e.g. macOS APFS/HFS+,
+        // Windows NTFS) cannot bypass mutability checks through alternate-case aliases
+        // regardless of whether they are accessed via LocalFs, CustomFs, or a FileIOProvider.
         matches!(
             lower.as_str(),
             "latest" | "earliest" | "version-hint.text" | "retire-pending"
@@ -283,13 +268,9 @@ mod tests {
         ] {
             assert!(!FileType::is_mutable(path), "{path}");
         }
-        assert!(FileType::is_mutable_case_insensitive(
-            "table/snapshot/SNAPSHOT-1"
-        ));
-        assert!(FileType::is_mutable_case_insensitive(
-            "table/snapshot/Latest"
-        ));
-        assert!(!FileType::is_mutable(
+        assert!(FileType::is_mutable("table/snapshot/SNAPSHOT-1"));
+        assert!(FileType::is_mutable("table/snapshot/Latest"));
+        assert!(FileType::is_mutable(
             "s3://bucket/table/snapshot/SNAPSHOT-1"
         ));
     }
