@@ -53,8 +53,9 @@ use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, OrderByExpr};
 use futures::TryStreamExt;
 
 use paimon::spec::{datums_to_binary_row, extract_datum_from_arrow, CoreOptions, DataField};
-use paimon::table::{CopyOnWriteMergeWriter, DataEvolutionDeleteWriter, DataSplitBuilder, Table};
+use paimon::table::{CopyOnWriteMergeWriter, DataEvolutionDeleteWriter, Table};
 
+use crate::cow_target::{CowTargetTable, FILE, OFFSET};
 use crate::error::to_datafusion_error;
 use crate::sql_context::SQLContext;
 use crate::table::PaimonTableProvider;
@@ -63,8 +64,6 @@ mod normalize;
 pub(crate) use normalize::qualify_not_matched_exprs;
 
 const PRESENT: &str = "__paimon_merge_present";
-const FILE: &str = "__paimon_file_idx";
-const OFFSET: &str = "__paimon_row_offset";
 
 fn column_name(index: usize, target_len: usize) -> String {
     if index < target_len {
@@ -998,31 +997,18 @@ pub(crate) fn extract_tracking_columns(
     Ok((file_idx_col, row_offset_col))
 }
 
-/// Read all files from a table via the CoW writer's file index, attach `__paimon_file_idx`
-/// and `__paimon_row_offset` tracking columns, and register the result as a MemTable.
-///
-/// Returns `(has_data, cow_table_name)`. The caller is responsible for deregistering
-/// via `TempTableTracker`.
-///
-/// Note: all matching partition files are loaded into memory at once. For partitions
-/// with many large files this may cause significant memory pressure. A future
-/// optimization could stream or batch-process files instead of materializing everything.
-pub(crate) async fn register_cow_target_table(
+/// Register a lazy scan over the writer's captured file index.
+pub(crate) fn register_cow_target_table(
     ctx: &SQLContext,
     table: &Table,
     writer: &CopyOnWriteMergeWriter,
     temp_tracker: &mut TempTableTracker<'_>,
-) -> DFResult<(bool, String)> {
-    let all_batches = read_cow_target_batches(table, writer).await?;
-    let has_data = !all_batches.is_empty();
+) -> DFResult<String> {
+    let provider = CowTargetTable::try_new(table, writer.shared_file_index())?;
     let table_name = next_cow_table_name("__cow_target");
-    if let Some(batch) = all_batches.first() {
-        let mem_table =
-            datafusion::datasource::MemTable::try_new(batch.schema(), vec![all_batches])?;
-        ctx.register_temp_table(&table_name, Arc::new(mem_table))?;
-        temp_tracker.register(&table_name);
-    }
-    Ok((has_data, table_name))
+    ctx.register_temp_table(&table_name, Arc::new(provider))?;
+    temp_tracker.register(&table_name);
+    Ok(table_name)
 }
 
 /// Read a captured CoW file index, retaining physical file/row identity.
@@ -1036,18 +1022,7 @@ async fn read_cow_target_batches(
         .iter()
         .enumerate()
         .map(|(file_idx, file_info)| async move {
-            let single_split = DataSplitBuilder::new()
-                .with_snapshot(file_info.snapshot_id)
-                .with_partition(
-                    paimon::spec::BinaryRow::from_serialized_bytes(&file_info.partition)
-                        .map_err(to_datafusion_error)?,
-                )
-                .with_bucket(file_info.bucket)
-                .with_bucket_path(file_info.bucket_path.clone())
-                .with_total_buckets(file_info.total_buckets)
-                .with_data_files(vec![file_info.file_meta.clone()])
-                .build()
-                .map_err(to_datafusion_error)?;
+            let single_split = file_info.to_split().map_err(to_datafusion_error)?;
 
             let read = table
                 .new_read_builder()
@@ -1193,35 +1168,6 @@ pub(crate) fn build_dml_selection_clause(
         clause.push_str(&format!(" LIMIT {limit}"));
     }
     clause
-}
-
-/// Query a table for distinct partition values matching an optional WHERE clause.
-///
-/// Returns `None` for non-partitioned tables.
-pub(crate) async fn build_partition_set_from_where(
-    ctx: &SQLContext,
-    table: &Table,
-    table_ref: &str,
-    where_clause: Option<&str>,
-) -> DFResult<Option<HashSet<Vec<u8>>>> {
-    let partition_keys = table.schema().partition_keys();
-    if partition_keys.is_empty() {
-        return Ok(None);
-    }
-
-    let cols = partition_keys
-        .iter()
-        .map(|k| quote_identifier(k))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let where_part = match where_clause {
-        Some(w) => format!(" WHERE {w}"),
-        None => String::new(),
-    };
-    let sql = format!("SELECT DISTINCT {cols} FROM {table_ref}{where_part}");
-    let batches = ctx.ctx().sql(&sql).await?.collect().await?;
-
-    build_partition_set_from_batches(table, &batches)
 }
 
 /// Return a DataFrame with a single "count" column.

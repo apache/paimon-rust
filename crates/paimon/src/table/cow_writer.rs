@@ -22,21 +22,24 @@
 //! `deleted_files` (old files) and `new_files` (rewritten files) for atomic commit.
 
 use crate::spec::{
-    BinaryRow, BucketFunctionType, CoreOptions, DataField, DataFileMeta, PartitionComputer,
+    eval_row, BinaryRow, BucketFunctionType, CoreOptions, DataField, DataFileMeta,
+    PartitionComputer, Predicate,
 };
 use crate::table::bucket_function::batch_bucket_ids;
 use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_writer::DataFileWriter;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::Table;
-use crate::table::{DataSplitBuilder, TableScan};
+use crate::table::{DataSplit, DataSplitBuilder, TableScan};
 use crate::Result;
 use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use futures::TryStreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Metadata for a single data file in the target table.
+#[derive(Debug)]
 pub struct FileInfo {
     pub partition: Vec<u8>,
     pub bucket: i32,
@@ -44,6 +47,30 @@ pub struct FileInfo {
     pub snapshot_id: i64,
     pub total_buckets: i32,
     pub file_meta: DataFileMeta,
+}
+
+impl FileInfo {
+    /// Build a read split for this file in the captured snapshot.
+    pub fn to_split(&self) -> Result<DataSplit> {
+        DataSplitBuilder::new()
+            .with_snapshot(self.snapshot_id)
+            .with_partition(BinaryRow::from_serialized_bytes(&self.partition)?)
+            .with_bucket(self.bucket)
+            .with_bucket_path(self.bucket_path.clone())
+            .with_total_buckets(self.total_buckets)
+            .with_data_files(vec![self.file_meta.clone()])
+            .build()
+    }
+
+    /// Check a predicate whose field positions refer to the table's partition keys.
+    /// If the metadata cannot be evaluated, keep the file for row-level evaluation.
+    pub fn partition_may_match(&self, predicate: &Predicate, partition_arity: usize) -> bool {
+        BinaryRow::from_serialized_bytes(&self.partition)
+            .ok()
+            .filter(|row| row.arity() as usize == partition_arity)
+            .and_then(|row| eval_row(predicate, &row).ok())
+            .unwrap_or(true)
+    }
 }
 
 /// A row-level operation to apply during copy-on-write rewrite.
@@ -71,7 +98,7 @@ pub(crate) enum RowOperation {
 pub struct CopyOnWriteMergeWriter {
     table: Table,
     update_columns: Vec<String>,
-    file_index: Vec<FileInfo>,
+    file_index: Arc<[FileInfo]>,
     affected_files: HashMap<usize, Vec<RowOperation>>,
     update_batches: Vec<RecordBatch>,
 }
@@ -175,7 +202,7 @@ impl CopyOnWriteMergeWriter {
         Ok(Self {
             table: table.clone(),
             update_columns,
-            file_index,
+            file_index: file_index.into(),
             affected_files: HashMap::new(),
             update_batches: Vec::new(),
         })
@@ -184,6 +211,11 @@ impl CopyOnWriteMergeWriter {
     /// Get the file index (for the DataFusion layer to read files and attach file_idx).
     pub fn file_index(&self) -> &[FileInfo] {
         &self.file_index
+    }
+
+    /// Share the snapshot's file index with a lazy scan that returns positions to this writer.
+    pub fn shared_file_index(&self) -> Arc<[FileInfo]> {
+        Arc::clone(&self.file_index)
     }
 
     /// Record an UPDATE operation for a matched row.
@@ -285,18 +317,11 @@ impl CopyOnWriteMergeWriter {
                 let file_info = &file_index[file_idx];
 
                 // Read the entire file
-                let single_split = DataSplitBuilder::new()
-                    .with_snapshot(file_info.snapshot_id)
-                    .with_partition(BinaryRow::from_serialized_bytes(&file_info.partition)?)
-                    .with_bucket(file_info.bucket)
-                    .with_bucket_path(file_info.bucket_path.clone())
-                    .with_total_buckets(file_info.total_buckets)
-                    .with_data_files(vec![file_info.file_meta.clone()])
-                    .build()?;
-
                 let read = table.new_read_builder().new_read()?;
-                let original_batches: Vec<RecordBatch> =
-                    read.to_arrow(&[single_split])?.try_collect().await?;
+                let original_batches: Vec<RecordBatch> = read
+                    .to_arrow(&[file_info.to_split()?])?
+                    .try_collect()
+                    .await?;
 
                 if original_batches.is_empty() {
                     return Ok::<_, crate::Error>(None);
