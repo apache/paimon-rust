@@ -349,6 +349,39 @@ async fn test_cow_dml_prunes_unrelated_files_and_keeps_row_positions() {
 }
 
 #[tokio::test]
+async fn test_cow_dml_prunes_files_using_non_partition_column_stats() {
+    let (tmp, ctx) = setup_partitioned().await;
+    let other_partition = tmp.path().join("test_db.db/t/pt=1");
+    let hidden_partition = tmp.path().join("hidden-partition");
+    std::fs::rename(&other_partition, &hidden_partition).unwrap();
+
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET name = 'updated' WHERE id = 4",
+        )
+        .await,
+        1
+    );
+    // The remaining files now have statistics written with an older schema.
+    exec(&ctx, "ALTER TABLE paimon.test_db.t ADD COLUMN extra INT").await;
+    assert_eq!(
+        dml_count(&ctx, "DELETE FROM paimon.test_db.t WHERE id = 3").await,
+        1
+    );
+
+    std::fs::rename(hidden_partition, other_partition).unwrap();
+    assert_eq!(
+        query_pt(&ctx).await,
+        vec![
+            (1, "a".into(), 1),
+            (2, "b".into(), 1),
+            (4, "updated".into(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_delete_partitioned_full_table() {
     let (_tmp, sql_context) = setup_partitioned().await;
 

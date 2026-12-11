@@ -49,7 +49,6 @@ pub(crate) struct CowTargetTable {
     table: Table,
     files: Arc<[FileInfo]>,
     schema: SchemaRef,
-    partition_fields: Vec<DataField>,
 }
 
 impl CowTargetTable {
@@ -60,18 +59,20 @@ impl CowTargetTable {
             Arc::new(Field::new(FILE, DataType::Int32, false)),
             Arc::new(Field::new(OFFSET, DataType::UInt32, false)),
         ]);
-        // Read-time grants may change the partition values visible to SQL.
-        let partition_fields = if table.schema().core_options().query_auth_enabled() {
-            vec![]
-        } else {
-            table.schema().partition_fields()
-        };
         Ok(Self {
             table: table.clone(),
             files,
             schema: Arc::new(Schema::new(fields.collect::<Vec<_>>())),
-            partition_fields,
         })
+    }
+
+    fn pruning_fields(&self) -> &[DataField] {
+        // Read-time grants may change the values visible to SQL.
+        if self.table.schema().core_options().query_auth_enabled() {
+            &[]
+        } else {
+            self.table.schema().fields()
+        }
     }
 }
 
@@ -91,7 +92,7 @@ impl TableProvider for CowTargetTable {
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
         Ok(filters
             .iter()
-            .map(|filter| classify_filter_pushdown(filter, &self.partition_fields, true, |_| false))
+            .map(|filter| classify_filter_pushdown(filter, self.pruning_fields(), true, |_| false))
             .collect())
     }
 
@@ -106,18 +107,13 @@ impl TableProvider for CowTargetTable {
             .cloned()
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let schema = Arc::new(self.schema.project(&projection)?);
-        let predicate = analyze_filters(filters, &self.partition_fields, true).pushed_predicate;
-        let file_indices: Vec<_> = self
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| {
-                predicate.as_ref().is_none_or(|predicate| {
-                    file.partition_may_match(predicate, self.partition_fields.len())
-                })
-            })
-            .map(|(idx, _)| idx)
-            .collect();
+        let predicate = analyze_filters(filters, self.pruning_fields(), true).pushed_predicate;
+        let file_indices = match predicate {
+            Some(predicate) => {
+                FileInfo::matching_indices(&self.table, &self.files, predicate).await
+            }
+            None => (0..self.files.len()).collect(),
+        };
 
         if file_indices.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
@@ -212,7 +208,7 @@ impl CowTargetPartition {
             .new_read()
             .map_err(to_datafusion_error)?;
         // Keep every physical row in the reader. SQL applies WHERE above this scan after
-        // offsets have been attached. Partition pruning can only skip whole files.
+        // offsets have been attached. Pruning can only skip whole files.
         let input = read.to_arrow(&[split]).map_err(to_datafusion_error)?;
         let data_len = self.table.schema().fields().len();
         let schema = Arc::clone(&self.schema);

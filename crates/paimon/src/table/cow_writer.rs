@@ -29,6 +29,8 @@ use crate::table::bucket_function::batch_bucket_ids;
 use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_writer::DataFileWriter;
 use crate::table::partition_filter::PartitionFilter;
+use crate::table::read_builder::split_scan_predicates;
+use crate::table::stats_filter::data_file_matches_predicates_for_table;
 use crate::table::Table;
 use crate::table::{DataSplit, DataSplitBuilder, TableScan};
 use crate::Result;
@@ -50,6 +52,44 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
+    /// Find candidate positions in a captured append-only CoW file index.
+    ///
+    /// The predicate uses the table's field positions. Pruning only excludes
+    /// whole files so callers can still identify rows by their physical offsets.
+    pub async fn matching_indices(
+        table: &Table,
+        files: &[Self],
+        predicate: Predicate,
+    ) -> Vec<usize> {
+        if table.schema().core_options().query_auth_enabled() {
+            return (0..files.len()).collect();
+        }
+        let (partition_predicate, data_predicates) = split_scan_predicates(table, predicate);
+        let partition_arity = table.schema().partition_keys().len();
+        let mut schema_cache = HashMap::new();
+        let mut candidates = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if partition_predicate
+                .as_ref()
+                .is_some_and(|predicate| !file.partition_may_match(predicate, partition_arity))
+            {
+                continue;
+            }
+            if data_file_matches_predicates_for_table(
+                table,
+                &file.file_meta,
+                &data_predicates,
+                &[],
+                &mut schema_cache,
+            )
+            .await
+            {
+                candidates.push(index);
+            }
+        }
+        candidates
+    }
+
     /// Build a read split for this file in the captured snapshot.
     pub fn to_split(&self) -> Result<DataSplit> {
         DataSplitBuilder::new()
