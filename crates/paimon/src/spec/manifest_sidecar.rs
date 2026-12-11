@@ -84,6 +84,7 @@ pub struct ManifestSidecarSelection {
     header: Bytes,
     blocks: Vec<ManifestSidecarBlock>,
     manifest_size: u64,
+    complete: bool,
 }
 
 impl ManifestSidecarSelection {
@@ -111,14 +112,21 @@ impl ManifestSidecarSelection {
         )
     }
 
-    pub(crate) async fn read_bytes(&self, file_io: &FileIO, manifest_path: &str) -> Result<Bytes> {
+    /// Return bytes and whether they contain the complete manifest.
+    pub(crate) async fn read_bytes(
+        &self,
+        file_io: &FileIO,
+        manifest_path: &str,
+    ) -> Result<(Bytes, bool)> {
         if self.should_read_full()? {
-            file_io
+            let bytes = file_io
                 .new_input(manifest_path)?
                 .read_with_size(self.manifest_size)
-                .await
+                .await?;
+            Ok((bytes, true))
         } else {
-            ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await
+            let bytes = ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await?;
+            Ok((bytes, self.complete))
         }
     }
 
@@ -879,10 +887,12 @@ fn select_with_filters(
         selected.push(block);
     }
     require(input.remaining() == 0 && next_offset == manifest_size && first_record == entries)?;
+    let complete = selected.len() == block_count;
     Ok(ManifestSidecarSelection {
         header: Bytes::copy_from_slice(header),
         blocks: selected,
         manifest_size,
+        complete,
     })
 }
 
@@ -1131,6 +1141,7 @@ mod tests {
                 })
                 .collect(),
             manifest_size: 8 * MIB,
+            complete: false,
         };
 
         assert!(!selection(&[]).should_read_full().unwrap());

@@ -137,6 +137,7 @@ impl ManifestSidecarPruning<'_> {
 }
 
 /// Read a complete manifest or a sidecar-selected OCF stream.
+/// The returned flag requests entry-count validation for a complete known-length read.
 ///
 /// Callers decide whether row-range block pruning is safe by supplying or omitting
 /// `row_range_index`; incremental paths must validate DELETE entries before pruning them.
@@ -146,12 +147,12 @@ async fn read_manifest_bytes_with_sidecar(
     manifest: &ManifestFileMeta,
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
-) -> crate::Result<bytes::Bytes> {
+) -> crate::Result<(bytes::Bytes, bool)> {
     let read_full = || async {
         let input = file_io.new_input(path)?;
         match u64::try_from(manifest.file_size()) {
-            Ok(size) if size > 0 => input.read_with_size(size).await,
-            _ => input.read().await,
+            Ok(size) if size > 0 => input.read_with_size(size).await.map(|bytes| (bytes, true)),
+            _ => input.read().await.map(|bytes| (bytes, false)),
         }
     };
     if !enabled || !pruning.has_filter() {
@@ -328,7 +329,7 @@ async fn read_all_manifest_entries(
                 // Incremental delta validation must observe every ADD/DELETE before
                 // row-range pruning; keep its existing post-validation row filter.
                 let sidecar_row_index = (!incremental).then_some(row_range_index).flatten();
-                let content = read_manifest_bytes_with_sidecar(
+                let (content, validate_entry_count) = read_manifest_bytes_with_sidecar(
                     file_io,
                     &path,
                     &meta,
@@ -379,7 +380,7 @@ async fn read_all_manifest_entries(
                 )?;
                 // A bounded read can end at an Avro block boundary and still decode
                 // successfully even when the recorded length omits later blocks.
-                if i64::try_from(content.len()).ok() == Some(meta.file_size()) {
+                if validate_entry_count {
                     // Two nonnegative i64 counts sum without overflowing u64.
                     let expected = u64::try_from(meta.num_added_files())
                         .and_then(|added| {
@@ -5175,7 +5176,7 @@ mod tests {
                 let file_io = builder.build().unwrap();
                 for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))]
                 {
-                    let bytes = read_manifest_bytes_with_sidecar(
+                    let (bytes, validate_entry_count) = read_manifest_bytes_with_sidecar(
                         &file_io,
                         "file:///manifest-test",
                         &manifest,
@@ -5192,6 +5193,7 @@ mod tests {
                     .await
                     .unwrap();
                     assert_eq!(bytes.as_ref(), b"manifest");
+                    assert!(validate_entry_count);
                 }
                 if cached {
                     let bytes = file_io
@@ -5231,7 +5233,7 @@ mod tests {
                 BinaryTableStats::empty(),
                 0,
             );
-            let bytes = read_manifest_bytes_with_sidecar(
+            let (bytes, validate_entry_count) = read_manifest_bytes_with_sidecar(
                 &file_io,
                 path,
                 &manifest,
@@ -5248,6 +5250,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(bytes.as_ref(), b"manifest");
+            assert!(!validate_entry_count);
         }
     }
 
@@ -5294,7 +5297,7 @@ mod tests {
             .unwrap();
 
         let dense = RowRangeIndex::create(vec![RowRange::new(0, 0), RowRange::new(200, 200)]);
-        let dense_bytes = read_manifest_bytes_with_sidecar(
+        let (dense_bytes, dense_complete) = read_manifest_bytes_with_sidecar(
             &file_io,
             manifest_path,
             &manifest,
@@ -5311,9 +5314,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dense_bytes.as_ref(), avro);
+        assert!(dense_complete);
+
+        let all = RowRangeIndex::create(vec![RowRange::new(0, 200)]);
+        let (all_bytes, all_complete) = read_manifest_bytes_with_sidecar(
+            &file_io,
+            manifest_path,
+            &manifest,
+            true,
+            ManifestSidecarPruning {
+                row_range_index: Some(&all),
+                partition_filter: None,
+                partition_arity: 0,
+                bucket_predicate: None,
+                bucket_key_fields: &[],
+                bucket_function_type: BucketFunctionType::Default,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_bytes.as_ref(), avro);
+        assert!(all_complete);
 
         let sparse = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
-        let sparse_bytes = read_manifest_bytes_with_sidecar(
+        let (sparse_bytes, sparse_complete) = read_manifest_bytes_with_sidecar(
             &file_io,
             manifest_path,
             &manifest,
@@ -5333,6 +5357,7 @@ mod tests {
         let start = expected.len();
         expected.extend_from_slice(&avro[start..start + 200]);
         assert_eq!(sparse_bytes.as_ref(), expected);
+        assert!(!sparse_complete);
     }
 
     #[tokio::test]
