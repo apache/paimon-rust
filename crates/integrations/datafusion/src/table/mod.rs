@@ -128,6 +128,7 @@ fn query_auth_output_schema(table: &Table, schema: ArrowSchemaRef) -> ArrowSchem
 pub struct PaimonTableProvider {
     table: Table,
     schema: ArrowSchemaRef,
+    schema_force_view_types: bool,
     table_definition: Option<String>,
 }
 
@@ -147,10 +148,15 @@ impl PaimonTableProvider {
         let identifier = table.identifier().clone();
         crate::table_loader::ensure_paimon_served(&table, &identifier)?;
         let fields = datafusion_read_fields(&table);
-        let schema = query_auth_output_schema(&table, datafusion_arrow_schema(&fields, true)?);
+        let schema_force_view_types = true;
+        let schema = query_auth_output_schema(
+            &table,
+            datafusion_arrow_schema(&fields, schema_force_view_types)?,
+        );
         Ok(Self {
             table,
             schema,
+            schema_force_view_types,
             table_definition,
         })
     }
@@ -180,7 +186,7 @@ impl PaimonTableProvider {
         mut self,
         schema_force_view_types: bool,
     ) -> DFResult<Self> {
-        if schema_force_view_types {
+        if self.schema_force_view_types == schema_force_view_types {
             return Ok(self);
         }
         let fields = datafusion_read_fields(&self.table);
@@ -188,7 +194,12 @@ impl PaimonTableProvider {
             &self.table,
             datafusion_arrow_schema(&fields, schema_force_view_types)?,
         );
+        self.schema_force_view_types = schema_force_view_types;
         Ok(self)
+    }
+
+    pub(crate) fn schema_force_view_types(&self) -> bool {
+        self.schema_force_view_types
     }
 
     pub fn table(&self) -> &Table {
