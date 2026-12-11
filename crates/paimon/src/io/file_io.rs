@@ -1466,6 +1466,33 @@ impl FileRead for opendal::Reader {
     }
 }
 
+struct SizeCheckedReader {
+    reader: opendal::Reader,
+    path: String,
+    size: u64,
+}
+
+#[async_trait::async_trait]
+impl FileRead for SizeCheckedReader {
+    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+        let bytes = FileRead::read(&self.reader, range).await?;
+        if let Some(metadata) = self.reader.metadata().filter(|metadata| metadata.is_file()) {
+            if metadata.content_length() != self.size {
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "File '{}' has length {}, expected {}",
+                        self.path,
+                        metadata.content_length(),
+                        self.size
+                    ),
+                    source: None,
+                });
+            }
+        }
+        Ok(bytes)
+    }
+}
+
 enum InputFileReader {
     Direct {
         reader: opendal::Reader,
@@ -1979,6 +2006,46 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
+    /// Read an immutable file using its recorded length, without a status request.
+    ///
+    /// `size` must be the exact object length, not an upper or lower bound. Storage
+    /// metadata is checked when the read reports it; otherwise the length is trusted
+    /// for cache framing, and an understated length can cache a prefix as a full file.
+    pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
+        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
+        let reader = SizeCheckedReader {
+            reader: op.reader(&relative_path).await?,
+            path: self.path.clone(),
+            size,
+        };
+        let bytes = match (&self.cache, cache_path) {
+            (Some(cache), Some(path)) => {
+                let read_token = cache.read_token(&path);
+                CachedFileReader::new_with_token(
+                    Arc::new(reader),
+                    path,
+                    size,
+                    cache.clone(),
+                    read_token,
+                )
+                .read_full()
+                .await?
+            }
+            _ => reader.read(0..size).await?,
+        };
+        if bytes.len() as u64 != size {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "File '{}' has length {}, expected {size}",
+                    self.path,
+                    bytes.len()
+                ),
+                source: None,
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await
@@ -2384,6 +2451,71 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_read_with_size_rejects_truncated_files() {
+        for cached in [false, true] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, cached.to_string())
+                .build()
+                .unwrap();
+            let path = "memory:/known-size/manifest-test";
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"manifest"))
+                .await
+                .unwrap();
+            let input = io.new_input(path).unwrap();
+            assert_eq!(input.read_with_size(8).await.unwrap().as_ref(), b"manifest");
+            assert!(input.read_with_size(9).await.is_err());
+            assert_eq!(input.read().await.unwrap().as_ref(), b"manifest");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reported_size_mismatch_does_not_poison_full_read_cache() {
+        for mode in ["disabled", "memory", "disk", "shared"] {
+            for block_size in [4, 16] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("memory")
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_ENABLED,
+                        (mode != "disabled").to_string(),
+                    )
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_BLOCK_SIZE,
+                        block_size.to_string(),
+                    );
+                if matches!(mode, "disk" | "shared") {
+                    builder = builder.with_prop(
+                        CatalogOptions::LOCAL_CACHE_DIR,
+                        directory.path().to_str().unwrap(),
+                    );
+                }
+                if mode == "shared" {
+                    builder = builder
+                        .with_prop(CatalogOptions::LOCAL_CACHE_SHARED, "true")
+                        .with_prop(CatalogOptions::LOCAL_CACHE_MAX_SIZE, "16 mb");
+                }
+                let io = builder.build().unwrap();
+                let path = "memory:/wrong-size/manifest-test";
+                let input = io.new_input(path).unwrap();
+                for size in [3, 4] {
+                    io.new_output(path)
+                        .unwrap()
+                        .write(Bytes::from_static(b"manifest"))
+                        .await
+                        .unwrap();
+                    let error = input.read_with_size(size).await.unwrap_err();
+                    assert!(
+                        matches!(error, Error::DataInvalid { .. }),
+                        "{mode}: {error}"
+                    );
+                    assert_eq!(input.read().await.unwrap().as_ref(), b"manifest", "{mode}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

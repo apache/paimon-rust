@@ -84,6 +84,7 @@ pub struct ManifestSidecarSelection {
     header: Bytes,
     blocks: Vec<ManifestSidecarBlock>,
     manifest_size: u64,
+    complete: bool,
 }
 
 impl ManifestSidecarSelection {
@@ -111,11 +112,21 @@ impl ManifestSidecarSelection {
         )
     }
 
-    pub(crate) async fn read_bytes(&self, file_io: &FileIO, manifest_path: &str) -> Result<Bytes> {
+    /// Return bytes and whether they contain the complete manifest.
+    pub(crate) async fn read_bytes(
+        &self,
+        file_io: &FileIO,
+        manifest_path: &str,
+    ) -> Result<(Bytes, bool)> {
         if self.should_read_full()? {
-            file_io.new_input(manifest_path)?.read().await
+            let bytes = file_io
+                .new_input(manifest_path)?
+                .read_with_size(self.manifest_size)
+                .await?;
+            Ok((bytes, true))
         } else {
-            ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await
+            let bytes = ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await?;
+            Ok((bytes, self.complete))
         }
     }
 
@@ -613,7 +624,10 @@ impl ManifestSidecar {
         if selection.blocks.is_empty() {
             return Ok(selection.header.clone());
         }
-        let reader = file_io.new_input(manifest_path)?.reader().await?;
+        let reader = file_io
+            .new_input(manifest_path)?
+            .reader_with_size(selection.manifest_size)
+            .await?;
         let total_block_bytes = selection.blocks.iter().try_fold(0usize, |total, block| {
             let length = usize::try_from(block.length).map_err(|_| invalid_sidecar())?;
             total.checked_add(length).ok_or_else(invalid_sidecar)
@@ -873,10 +887,12 @@ fn select_with_filters(
         selected.push(block);
     }
     require(input.remaining() == 0 && next_offset == manifest_size && first_record == entries)?;
+    let complete = selected.len() == block_count;
     Ok(ManifestSidecarSelection {
         header: Bytes::copy_from_slice(header),
         blocks: selected,
         manifest_size,
+        complete,
     })
 }
 
@@ -1125,6 +1141,7 @@ mod tests {
                 })
                 .collect(),
             manifest_size: 8 * MIB,
+            complete: false,
         };
 
         assert!(!selection(&[]).should_read_full().unwrap());

@@ -137,6 +137,7 @@ impl ManifestSidecarPruning<'_> {
 }
 
 /// Read a complete manifest or a sidecar-selected OCF stream.
+/// The returned flag requests entry-count validation for a complete known-length read.
 ///
 /// Callers decide whether row-range block pruning is safe by supplying or omitting
 /// `row_range_index`; incremental paths must validate DELETE entries before pruning them.
@@ -146,9 +147,16 @@ async fn read_manifest_bytes_with_sidecar(
     manifest: &ManifestFileMeta,
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
-) -> crate::Result<bytes::Bytes> {
+) -> crate::Result<(bytes::Bytes, bool)> {
+    let read_full = || async {
+        let input = file_io.new_input(path)?;
+        match u64::try_from(manifest.file_size()) {
+            Ok(size) if size > 0 => input.read_with_size(size).await.map(|bytes| (bytes, true)),
+            _ => input.read().await.map(|bytes| (bytes, false)),
+        }
+    };
     if !enabled || !pruning.has_filter() {
-        return file_io.new_input(path)?.read().await;
+        return read_full().await;
     }
 
     let ManifestSidecarPruning {
@@ -201,7 +209,7 @@ async fn read_manifest_bytes_with_sidecar(
 
     match selection.as_ref() {
         Some(selection) => selection.read_bytes(file_io, path).await,
-        None => file_io.new_input(path)?.read().await,
+        None => read_full().await,
     }
 }
 
@@ -332,7 +340,7 @@ async fn read_all_manifest_entries(
                 // Incremental delta validation must observe every ADD/DELETE before
                 // row-range pruning; keep its existing post-validation row filter.
                 let sidecar_row_index = (!incremental).then_some(row_range_index).flatten();
-                let content = read_manifest_bytes_with_sidecar(
+                let (content, validate_entry_count) = read_manifest_bytes_with_sidecar(
                     file_io,
                     &path,
                     &meta,
@@ -381,6 +389,28 @@ async fn read_all_manifest_entries(
                         true
                     },
                 )?;
+                // A bounded read can end at an Avro block boundary and still decode
+                // successfully even when the recorded length omits later blocks.
+                if validate_entry_count {
+                    // Two nonnegative i64 counts sum without overflowing u64.
+                    let expected = u64::try_from(meta.num_added_files())
+                        .and_then(|added| {
+                            u64::try_from(meta.num_deleted_files()).map(|deleted| added + deleted)
+                        })
+                        .map_err(|_| crate::Error::DataInvalid {
+                            message: format!("Manifest '{path}' has negative entry counts"),
+                            source: None,
+                        })?;
+                    if counters.entries_read as u64 != expected {
+                        return Err(crate::Error::DataInvalid {
+                            message: format!(
+                                "Manifest '{}' contains {} entries, expected {expected}",
+                                path, counters.entries_read
+                            ),
+                            source: None,
+                        });
+                    }
+                }
                 counters.after_entry_pruning = entries.len();
 
                 // Post-filter: level-0 and data predicates (need DataFileMeta)
@@ -5114,6 +5144,158 @@ mod tests {
         assert_eq!(delta_files, vec!["a-new", "a-old"]);
     }
 
+    #[cfg(all(feature = "storage-oss", feature = "storage-fs"))]
+    #[tokio::test]
+    async fn test_full_manifest_reads_use_recorded_size_without_head() {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, Method, Response};
+        use axum::Router;
+        use opendal::Configurator;
+        use std::sync::{Arc, Mutex};
+
+        type Requests = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+        async fn read_manifest(
+            State(requests): State<Requests>,
+            method: Method,
+            headers: HeaderMap,
+        ) -> Response<Body> {
+            let range = headers
+                .get(header::RANGE)
+                .map(|value| value.to_str().unwrap().to_string());
+            requests.lock().unwrap().push((method.clone(), range));
+            Response::builder()
+                .header(header::CONTENT_LENGTH, "8")
+                .header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT")
+                .body(if method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from("manifest")
+                })
+                .unwrap()
+        }
+
+        let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(read_manifest)
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = opendal_service_oss::OssConfig::default();
+        config.endpoint = Some(format!("http://{address}"));
+        config.bucket = "bucket".to_string();
+        config.addressing_style = Some("path".to_string());
+        config.skip_signature = true;
+        let operator = opendal::Operator::new(config.into_builder())
+            .unwrap()
+            .with_context(opendal::OperationContext::new().with_http_transport(
+                opendal::HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                ),
+            ));
+        let manifest = ManifestFileMeta::new(
+            "manifest-test".to_string(),
+            8,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        );
+        let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
+        for (cached, disk_cache) in [(false, false), (true, false), (true, true)] {
+            for block_size in [4, 16] {
+                requests.lock().unwrap().clear();
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("file")
+                    .with_fs_operator(operator.clone())
+                    .with_prop("local-cache.enabled", cached.to_string())
+                    .with_prop("local-cache.block-size", block_size.to_string());
+                if disk_cache {
+                    builder =
+                        builder.with_prop("local-cache.dir", directory.path().to_str().unwrap());
+                }
+                let file_io = builder.build().unwrap();
+                for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))]
+                {
+                    let (bytes, validate_entry_count) = read_manifest_bytes_with_sidecar(
+                        &file_io,
+                        "file:///manifest-test",
+                        &manifest,
+                        enabled,
+                        ManifestSidecarPruning {
+                            row_range_index,
+                            partition_filter: None,
+                            partition_arity: 0,
+                            bucket_predicate: None,
+                            bucket_key_fields: &[],
+                            bucket_function_type: BucketFunctionType::Default,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                    assert!(validate_entry_count);
+                }
+                if cached {
+                    let bytes = file_io
+                        .new_input("file:///manifest-test")
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), if cached { 1 } else { 3 });
+                assert!(requests.iter().all(|(method, range)| {
+                    *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                }));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_full_manifest_reads_fall_back_when_recorded_size_is_unknown() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/unknown_manifest_size/manifest-test";
+        file_io
+            .new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        for size in [-1, 0] {
+            let manifest = ManifestFileMeta::new(
+                "manifest-test".to_string(),
+                size,
+                1,
+                0,
+                BinaryTableStats::empty(),
+                0,
+            );
+            let (bytes, validate_entry_count) = read_manifest_bytes_with_sidecar(
+                &file_io,
+                path,
+                &manifest,
+                false,
+                ManifestSidecarPruning {
+                    row_range_index: None,
+                    partition_filter: None,
+                    partition_arity: 0,
+                    bucket_predicate: None,
+                    bucket_key_fields: &[],
+                    bucket_function_type: BucketFunctionType::Default,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes.as_ref(), b"manifest");
+            assert!(!validate_entry_count);
+        }
+    }
+
     #[tokio::test]
     async fn test_manifest_sidecar_read_uses_full_file_only_for_dense_selection() {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
@@ -5157,7 +5339,7 @@ mod tests {
             .unwrap();
 
         let dense = RowRangeIndex::create(vec![RowRange::new(0, 0), RowRange::new(200, 200)]);
-        let dense_bytes = read_manifest_bytes_with_sidecar(
+        let (dense_bytes, dense_complete) = read_manifest_bytes_with_sidecar(
             &file_io,
             manifest_path,
             &manifest,
@@ -5174,9 +5356,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dense_bytes.as_ref(), avro);
+        assert!(dense_complete);
+
+        let all = RowRangeIndex::create(vec![RowRange::new(0, 200)]);
+        let (all_bytes, all_complete) = read_manifest_bytes_with_sidecar(
+            &file_io,
+            manifest_path,
+            &manifest,
+            true,
+            ManifestSidecarPruning {
+                row_range_index: Some(&all),
+                partition_filter: None,
+                partition_arity: 0,
+                bucket_predicate: None,
+                bucket_key_fields: &[],
+                bucket_function_type: BucketFunctionType::Default,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_bytes.as_ref(), avro);
+        assert!(all_complete);
 
         let sparse = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
-        let sparse_bytes = read_manifest_bytes_with_sidecar(
+        let (sparse_bytes, sparse_complete) = read_manifest_bytes_with_sidecar(
             &file_io,
             manifest_path,
             &manifest,
@@ -5196,6 +5399,7 @@ mod tests {
         let start = expected.len();
         expected.extend_from_slice(&avro[start..start + 200]);
         assert_eq!(sparse_bytes.as_ref(), expected);
+        assert!(!sparse_complete);
     }
 
     #[tokio::test]
