@@ -637,16 +637,18 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L76>
     pub fn new_input(&self, path: &str) -> crate::Result<InputFile> {
+        let source = self.file_source(path)?;
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| source.is_cacheable(cache, path))
+            .cloned();
         Ok(InputFile {
-            source: self.file_source(path)?,
+            source,
             path: path.to_string(),
             file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
             blob_index_cache: Arc::clone(&self.blob_index_cache),
-            cache: self
-                .cache
-                .as_ref()
-                .filter(|cache| cache.is_cacheable(path))
-                .cloned(),
+            cache,
         })
     }
 
@@ -655,16 +657,18 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L87>
     pub fn new_output(&self, path: &str) -> Result<OutputFile> {
+        let source = self.file_source(path)?;
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| source.is_cacheable(cache, path))
+            .cloned();
         Ok(OutputFile {
-            source: self.file_source(path)?,
+            source,
             path: path.to_string(),
             file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
             blob_index_cache: Arc::clone(&self.blob_index_cache),
-            cache: self
-                .cache
-                .as_ref()
-                .filter(|cache| cache.is_cacheable(path))
-                .cloned(),
+            cache,
         })
     }
 
@@ -895,8 +899,14 @@ impl FileIO {
             self.file_format_metadata_cache
                 .invalidate_row_sidecar_size(cache_path);
         }
+        let is_cacheable = |cache: &LocalCache| match &self.backend {
+            FileIOBackend::Storage(_) => cache.is_cacheable(relative_path.as_str()),
+            FileIOBackend::Provider(_) => {
+                cache.is_cacheable(path) && cache.is_cacheable(relative_path.as_str())
+            }
+        };
         if let (Some(cache), Some(cache_path)) = (
-            self.cache.as_ref().filter(|cache| cache.is_cacheable(path)),
+            self.cache.as_ref().filter(|cache| is_cacheable(cache)),
             cache_path,
         ) {
             cache.invalidate_path(&cache_path).await?;
@@ -1901,6 +1911,20 @@ enum FileSource {
 }
 
 impl FileSource {
+    fn is_cacheable(&self, cache: &LocalCache, raw_path: &str) -> bool {
+        match self {
+            Self::Static { relative_path, .. } => cache.is_cacheable(relative_path),
+            Self::Provider(_) => cache.is_cacheable(raw_path),
+        }
+    }
+
+    fn is_resolved_cacheable(&self, cache: &LocalCache, relative_path: &str) -> bool {
+        match self {
+            Self::Static { .. } => true,
+            Self::Provider(_) => cache.is_cacheable(relative_path),
+        }
+    }
+
     async fn resolve(&self, path: &str) -> crate::Result<(Operator, String, Option<String>)> {
         match self {
             Self::Provider(provider) => {
@@ -1955,7 +1979,11 @@ impl InputFile {
 
     pub async fn read(&self) -> crate::Result<Bytes> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return Ok(op.read(&relative_path).await?.to_bytes());
         };
         let read_token = cache.read_token(&cache_path);
@@ -2036,7 +2064,11 @@ impl InputFile {
             }
         });
         let reader = op.reader(&relative_path).await?;
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path.as_ref()) else {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let (Some(cache), Some(cache_path)) = (cache, cache_path.as_ref()) else {
             return Ok(InputFileReader::Direct {
                 reader,
                 cache_key,
@@ -2090,7 +2122,9 @@ impl OutputFile {
     }
 
     pub fn to_input_file(self) -> InputFile {
-        let cache = self.cache.filter(|cache| cache.is_cacheable(&self.path));
+        let cache = self
+            .cache
+            .filter(|cache| self.source.is_cacheable(cache, &self.path));
         InputFile {
             source: self.source,
             path: self.path,
@@ -2113,7 +2147,7 @@ impl OutputFile {
                 .chunk(FILE_WRITE_CHUNK_SIZE)
                 .await?,
         );
-        Ok(self.with_cache_invalidation(writer, cache_path))
+        Ok(self.with_cache_invalidation(writer, &relative_path, cache_path))
     }
 
     /// Built-in local files can consume borrowed BLOB slices directly. A BLOB
@@ -2148,15 +2182,20 @@ impl OutputFile {
                 pending_bytes: 0,
             })
         };
-        Ok(self.with_cache_invalidation(writer, cache_path))
+        Ok(self.with_cache_invalidation(writer, &relative_path, cache_path))
     }
 
     fn with_cache_invalidation(
         &self,
         writer: Box<dyn FileWrite>,
+        relative_path: &str,
         cache_path: Option<String>,
     ) -> Box<dyn FileWrite> {
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| self.source.is_resolved_cacheable(cache, relative_path));
+        let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return writer;
         };
         Box::new(CacheInvalidatingWriter {
@@ -2178,7 +2217,11 @@ impl OutputFile {
                 .into_futures_async_write()
                 .compat_write(),
         );
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return Ok(writer);
         };
         Ok(Box::new(CacheInvalidatingAsyncWriter {
@@ -2393,7 +2436,7 @@ mod file_action_test {
             .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
             .build()
             .unwrap();
-        let path = "memory:/range-object-size/snapshot-1";
+        let path = "memory:/range-object-size/schema-1";
         let bytes = Bytes::from_static(b"abcdefgh");
         io.new_output(path)
             .unwrap()
@@ -2422,7 +2465,7 @@ mod file_action_test {
             .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
             .build()
             .unwrap();
-        let path = "memory:/cached-prefix/snapshot-1";
+        let path = "memory:/cached-prefix/schema-1";
         let input = io.new_input(path).unwrap();
         for bytes in [b"abcdefgh", b"12345678"] {
             io.new_output(path)
@@ -2460,7 +2503,7 @@ mod file_action_test {
             .with_local_cache(cache)
             .build()
             .unwrap();
-        let source_path = dir.path().join("snapshot-1");
+        let source_path = dir.path().join("schema-1");
         let path = local_file_path(&source_path);
         std::fs::write(&source_path, b"abcd").unwrap();
         let input = io.new_input(&path).unwrap();
@@ -3520,8 +3563,9 @@ mod input_output_test {
                     "data.PARQUET",
                     "data.unknown",
                     "data.parquet.index",
+                    "schema-1",
+                    "schema-1.blob",
                     "snapshot-1",
-                    "snapshot-1.blob",
                 ] {
                     let path = format!("memory:/{name}");
                     file_io
@@ -3539,14 +3583,18 @@ mod input_output_test {
                     let data_file = name.starts_with("data.") && !name.ends_with(".index");
                     let dedicated =
                         matches!(name, "data.blob" | "data.video" | "data.vector.vortex");
-                    let cached = match whitelist {
-                        "*" => true,
-                        "data" => data_file,
-                        "structured-data" => data_file && !dedicated,
-                        "meta,global-index,structured-data" => {
-                            name.starts_with("snapshot-") || (data_file && !dedicated)
+                    let cached = if name.starts_with("snapshot-") {
+                        false
+                    } else {
+                        match whitelist {
+                            "*" => true,
+                            "data" => data_file,
+                            "structured-data" => data_file && !dedicated,
+                            "meta,global-index,structured-data" => {
+                                name.starts_with("schema-") || (data_file && !dedicated)
+                            }
+                            _ => name.starts_with("schema-"),
                         }
-                        _ => name.starts_with("snapshot-"),
                     };
                     let result = input.read().await;
                     if cached {
@@ -4068,7 +4116,7 @@ mod input_output_test {
     async fn test_file_io_local_cache_serves_full_read_after_source_disappears() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"cached metadata").unwrap();
         let location = format!("file:{}", source_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4089,7 +4137,7 @@ mod input_output_test {
     async fn test_file_io_local_cache_serves_range_after_source_disappears() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"cached metadata").unwrap();
         let location = format!("file:{}", source_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4122,7 +4170,7 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_after_successful_write() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"old metadata").unwrap();
         let location = format!("file:{}", source_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4148,7 +4196,7 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_equivalent_local_path_alias() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"old metadata").unwrap();
         let file_location = format!("file:{}", source_path.display());
         let absolute_location = source_path.to_string_lossy();
@@ -4220,7 +4268,7 @@ mod input_output_test {
         for reader_scheme in ["", "file", "fs", "FILE", "FS"] {
             for writer_scheme in ["", "file", "fs", "FILE", "FS"] {
                 let source_directory = tempfile::tempdir().unwrap();
-                let source_path = source_directory.path().join("snapshot-1");
+                let source_path = source_directory.path().join("schema-1");
                 std::fs::write(&source_path, b"old metadata").unwrap();
                 let location = format!("file:{}", source_path.display());
                 let cache = Arc::new(TestBlockCache::default());
@@ -4278,7 +4326,7 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_after_delete() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"old metadata").unwrap();
         let location = format!("file:{}", source_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4301,7 +4349,7 @@ mod input_output_test {
         use tokio::io::AsyncWriteExt;
         let source = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let path = source.path().join("snapshot-1");
+        let path = source.path().join("schema-1");
         std::fs::write(&path, b"old metadata").unwrap();
         let location = format!("file:{}", path.display());
         let mut options = Options::new();
@@ -4398,7 +4446,7 @@ mod input_output_test {
     async fn test_shared_cache_regular_close_retries_invalidation() {
         let source = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let path = source.path().join("snapshot-1");
+        let path = source.path().join("schema-1");
         std::fs::write(&path, b"old").unwrap();
         let location = format!("file:{}", path.display());
         let mut options = Options::new();
@@ -4452,8 +4500,8 @@ mod input_output_test {
     async fn test_shared_cache_rename_waits_for_invalidation_fence() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
-        let target_path = source_directory.path().join("snapshot-2");
+        let source_path = source_directory.path().join("schema-1");
+        let target_path = source_directory.path().join("schema-2");
         std::fs::write(&source_path, b"source value").unwrap();
         std::fs::write(&target_path, b"target value").unwrap();
         let source_location = format!("file:{}", source_path.display());
@@ -4540,7 +4588,7 @@ mod input_output_test {
                 .unwrap(),
             "newer value"
         );
-        let next_path = source_directory.path().join("snapshot-3");
+        let next_path = source_directory.path().join("schema-3");
         let next_location = format!("file:{}", next_path.display());
         file_io
             .rename(&target_location, &next_location)
@@ -4566,12 +4614,12 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_after_delete_directory() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let snapshot_directory = source_directory.path().join("snapshot");
-        std::fs::create_dir(&snapshot_directory).unwrap();
-        let source_path = snapshot_directory.join("snapshot-1");
+        let schema_directory = source_directory.path().join("schema");
+        std::fs::create_dir(&schema_directory).unwrap();
+        let source_path = schema_directory.join("schema-1");
         std::fs::write(&source_path, b"old metadata").unwrap();
         let location = format!("file:{}", source_path.display());
-        let directory_location = format!("file:{}", snapshot_directory.display());
+        let directory_location = format!("file:{}", schema_directory.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
 
         assert_eq!(
@@ -4579,7 +4627,7 @@ mod input_output_test {
             Bytes::from_static(b"old metadata")
         );
         file_io.delete_dir(&directory_location).await.unwrap();
-        std::fs::create_dir(&snapshot_directory).unwrap();
+        std::fs::create_dir(&schema_directory).unwrap();
         std::fs::write(&source_path, b"new metadata").unwrap();
         assert_eq!(
             file_io.new_input(&location).unwrap().read().await.unwrap(),
@@ -4592,8 +4640,8 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_copy_target() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
-        let target_path = source_directory.path().join("snapshot-2");
+        let source_path = source_directory.path().join("schema-1");
+        let target_path = source_directory.path().join("schema-2");
         std::fs::write(&source_path, b"source value").unwrap();
         std::fs::write(&target_path, b"stale target").unwrap();
         let source_location = format!("file:{}", source_path.display());
@@ -4655,8 +4703,8 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_source_and_target_after_rename() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
-        let target_path = source_directory.path().join("snapshot-2");
+        let source_path = source_directory.path().join("schema-1");
+        let target_path = source_directory.path().join("schema-2");
         std::fs::write(&source_path, b"source value").unwrap();
         std::fs::write(&target_path, b"target value").unwrap();
         let source_location = format!("file:{}", source_path.display());
@@ -4716,19 +4764,19 @@ mod input_output_test {
         let new_directory = source_directory.path().join("new");
         std::fs::create_dir(&old_directory).unwrap();
         std::fs::create_dir(&new_directory).unwrap();
-        let old_snapshot = old_directory.join("snapshot-1");
-        let new_snapshot = new_directory.join("snapshot-1");
-        std::fs::write(&old_snapshot, b"old directory").unwrap();
-        std::fs::write(&new_snapshot, b"new directory").unwrap();
+        let old_schema = old_directory.join("schema-1");
+        let new_schema = new_directory.join("schema-1");
+        std::fs::write(&old_schema, b"old directory").unwrap();
+        std::fs::write(&new_schema, b"new directory").unwrap();
         let old_directory_location = format!("file:{}", old_directory.display());
         let new_directory_location = format!("file:{}", new_directory.display());
-        let old_snapshot_location = format!("file:{}", old_snapshot.display());
-        let new_snapshot_location = format!("file:{}", new_snapshot.display());
+        let old_schema_location = format!("file:{}", old_schema.display());
+        let new_schema_location = format!("file:{}", new_schema.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
 
         assert_eq!(
             file_io
-                .new_input(&old_snapshot_location)
+                .new_input(&old_schema_location)
                 .unwrap()
                 .read()
                 .await
@@ -4737,7 +4785,7 @@ mod input_output_test {
         );
         assert_eq!(
             file_io
-                .new_input(&new_snapshot_location)
+                .new_input(&new_schema_location)
                 .unwrap()
                 .read()
                 .await
@@ -4750,11 +4798,11 @@ mod input_output_test {
             .await
             .unwrap();
         std::fs::create_dir(&old_directory).unwrap();
-        std::fs::write(&old_snapshot, b"replacement!!").unwrap();
+        std::fs::write(&old_schema, b"replacement!!").unwrap();
 
         assert_eq!(
             file_io
-                .new_input(&new_snapshot_location)
+                .new_input(&new_schema_location)
                 .unwrap()
                 .read()
                 .await
@@ -4763,7 +4811,7 @@ mod input_output_test {
         );
         assert_eq!(
             file_io
-                .new_input(&old_snapshot_location)
+                .new_input(&old_schema_location)
                 .unwrap()
                 .read()
                 .await
@@ -4779,7 +4827,7 @@ mod input_output_test {
 
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
+        let source_path = source_directory.path().join("schema-1");
         std::fs::write(&source_path, b"old metadata").unwrap();
         let location = format!("file:{}", source_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4801,6 +4849,98 @@ mod input_output_test {
             file_io.new_input(&location).unwrap().read().await.unwrap(),
             Bytes::from_static(b"new metadata")
         );
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn test_local_fs_snapshot_aliases_bypass_wildcard_cache() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let cache_directory = tempfile::tempdir().unwrap();
+        let mut options = Options::new();
+        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        options.set(CatalogOptions::LOCAL_CACHE_WHITELIST, "*");
+        options.set(
+            CatalogOptions::LOCAL_CACHE_DIR,
+            cache_directory.path().to_string_lossy(),
+        );
+        let cache = Arc::new(
+            LocalCache::new(LocalCacheConfig::from_options(&options).unwrap().unwrap()).unwrap(),
+        );
+        let file_io = FileIOBuilder::new("file")
+            .with_local_cache(cache)
+            .build()
+            .unwrap();
+
+        // Windows drive-letter paths with backslashes must resolve before checking mutability.
+        assert!(file_io
+            .new_input(r"C:\warehouse\t\snapshot\snapshot-1")
+            .unwrap()
+            .cache
+            .is_none());
+        assert!(file_io
+            .new_input(r"C:\warehouse\t\snapshot\SNAPSHOT-1")
+            .unwrap()
+            .cache
+            .is_none());
+
+        // Case-insensitive local volume aliases (e.g. macOS APFS / Windows NTFS) must bypass cache.
+        let snapshot_dir = source_directory.path().join("snapshot");
+        std::fs::create_dir(&snapshot_dir).unwrap();
+        let snapshot_path = snapshot_dir.join("snapshot-1");
+        let uppercase_path = snapshot_dir.join("SNAPSHOT-1");
+        std::fs::write(&snapshot_path, b"version-a").unwrap();
+
+        let uppercase_location = uppercase_path.to_string_lossy().into_owned();
+        assert!(file_io
+            .new_input(&uppercase_location)
+            .unwrap()
+            .cache
+            .is_none());
+
+        // On case-insensitive volumes, reading via SNAPSHOT-1 must observe external overwrite and delete.
+        if uppercase_path.exists() {
+            assert_eq!(
+                file_io
+                    .new_input(&uppercase_location)
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap(),
+                Bytes::from_static(b"version-a")
+            );
+            std::fs::write(&snapshot_path, b"version-b").unwrap();
+            assert_eq!(
+                file_io
+                    .new_input(&uppercase_location)
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap(),
+                Bytes::from_static(b"version-b")
+            );
+            std::fs::remove_file(&snapshot_path).unwrap();
+            assert!(matches!(
+                file_io
+                    .new_input(&uppercase_location)
+                    .unwrap()
+                    .read()
+                    .await,
+                Err(crate::Error::IoUnexpected { ref source, .. })
+                    if source.kind() == opendal::ErrorKind::NotFound
+            ));
+        }
+
+        // Object/memory stores retain literal backslash key semantics.
+        let memory_io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_WHITELIST, "*")
+            .build()
+            .unwrap();
+        assert!(memory_io
+            .new_input(r"memory:/warehouse/dir\snapshot-1")
+            .unwrap()
+            .cache
+            .is_some());
     }
 
     #[cfg(feature = "storage-oss")]

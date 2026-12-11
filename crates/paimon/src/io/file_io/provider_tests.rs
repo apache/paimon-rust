@@ -411,16 +411,12 @@ async fn provider_without_namespace_bypasses_caches() {
     let op = memory_operator();
     let (io, _) = provider_io(vec![("s3://bucket/".to_string(), op.clone())]);
     let io = with_memory_cache(io);
-    let path = "s3://bucket/table/snapshot/snapshot-1";
+    let path = "s3://bucket/table/schema/schema-1";
     let input = io.new_input(path).unwrap();
-    op.write("table/snapshot/snapshot-1", "first")
-        .await
-        .unwrap();
+    op.write("table/schema/schema-1", "first").await.unwrap();
     assert_eq!(input.reader().await.unwrap().cache_key(), None);
     assert_eq!(input.read().await.unwrap(), "first");
-    op.write("table/snapshot/snapshot-1", "later")
-        .await
-        .unwrap();
+    op.write("table/schema/schema-1", "later").await.unwrap();
     assert_eq!(input.read().await.unwrap(), "later");
 }
 
@@ -437,7 +433,7 @@ async fn provider_cache_isolates_buckets_and_invalidates_aliases() {
     ]);
     provider.cacheable.store(true, Ordering::SeqCst);
     let io = with_memory_cache(io);
-    let key = "table/snapshot/snapshot-1";
+    let key = "table/schema/schema-1";
     let a = io.new_input(&format!("s3://first/{key}")).unwrap();
     let b = io.new_input(&format!("oss://second/{key}")).unwrap();
     first.write(key, "aaaa").await.unwrap();
@@ -488,10 +484,10 @@ async fn provider_rename_uses_one_service_and_rejects_other_backends() {
         ("oss://second/".to_string(), second.clone()),
     ]);
     let io = with_memory_cache(io);
-    io.mkdirs("s3://first/table/snapshot/").await.unwrap();
-    assert!(io.exists_dir("s3://first/table/snapshot").await.unwrap());
-    let src = "s3://first/table/snapshot/snapshot-1";
-    let dst = "s3://first/table/snapshot/snapshot-2";
+    io.mkdirs("s3://first/table/schema/").await.unwrap();
+    assert!(io.exists_dir("s3://first/table/schema").await.unwrap());
+    let src = "s3://first/table/schema/schema-1";
+    let dst = "s3://first/table/schema/schema-2";
     io.new_output(src)
         .unwrap()
         .write(Bytes::from_static(b"source"))
@@ -519,4 +515,135 @@ async fn provider_rename_uses_one_service_and_rejects_other_backends() {
     assert_eq!(first.read("protected").await.unwrap().to_bytes(), "local");
     assert_eq!(second.read("protected").await.unwrap().to_bytes(), "remote");
     assert!(io.exists(dst).await.unwrap());
+}
+
+#[cfg(feature = "storage-fs")]
+#[tokio::test]
+async fn fs_operator_and_fs_provider_bypass_wildcard_cache_for_snapshot_aliases() {
+    use crate::io::cache::LocalCacheConfig;
+    use crate::{CatalogOptions, Options};
+
+    fn fs_operator(root: &std::path::Path) -> Operator {
+        let mut config = opendal_service_fs::FsConfig::default();
+        config.root = Some(root.to_string_lossy().to_string());
+        Operator::from_config(config).unwrap()
+    }
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mut options = Options::new();
+    options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+    options.set(CatalogOptions::LOCAL_CACHE_WHITELIST, "*");
+    options.set(
+        CatalogOptions::LOCAL_CACHE_DIR,
+        cache_dir.path().to_string_lossy(),
+    );
+    let cache = Arc::new(
+        LocalCache::new(LocalCacheConfig::from_options(&options).unwrap().unwrap()).unwrap(),
+    );
+
+    let snapshot_dir = source_dir.path().join("snapshot");
+    std::fs::create_dir(&snapshot_dir).unwrap();
+    let snapshot_path = snapshot_dir.join("snapshot-1");
+    let uppercase_path = snapshot_dir.join("SNAPSHOT-1");
+
+    // 1. Custom filesystem operator (`with_fs_operator`)
+    let fs_op = fs_operator(source_dir.path());
+    let custom_fs_io = FileIOBuilder::new("file")
+        .with_fs_operator(fs_op.clone())
+        .with_local_cache(cache.clone())
+        .build()
+        .unwrap();
+    assert!(custom_fs_io
+        .new_input("/snapshot/SNAPSHOT-1")
+        .unwrap()
+        .cache
+        .is_none());
+    assert!(custom_fs_io
+        .new_input(r"C:\warehouse\t\snapshot\SNAPSHOT-1")
+        .unwrap()
+        .cache
+        .is_none());
+
+    // 2. Filesystem-backed `FileIOProvider`
+    let (provider_io, provider) = provider_io(vec![("fs://root/".to_string(), fs_op)]);
+    provider.cacheable.store(true, Ordering::SeqCst);
+    let mut provider_io = provider_io;
+    provider_io.cache = Some(cache.clone());
+    assert!(provider_io
+        .new_input("fs://root/snapshot/SNAPSHOT-1")
+        .unwrap()
+        .cache
+        .is_none());
+
+    // On case-insensitive volumes (e.g. macOS APFS / Windows NTFS), reading `SNAPSHOT-1`
+    // after overwriting `snapshot-1` outside `FileIO` must observe the new bytes.
+    std::fs::write(&snapshot_path, b"version-a").unwrap();
+    if uppercase_path.exists() {
+        for (io, path) in [
+            (&custom_fs_io, "/snapshot/SNAPSHOT-1"),
+            (&provider_io, "fs://root/snapshot/SNAPSHOT-1"),
+        ] {
+            std::fs::write(&snapshot_path, b"version-a").unwrap();
+            assert_eq!(
+                io.new_input(path).unwrap().read().await.unwrap(),
+                Bytes::from_static(b"version-a")
+            );
+            std::fs::write(&snapshot_path, b"version-b").unwrap();
+            assert_eq!(
+                io.new_input(path).unwrap().read().await.unwrap(),
+                Bytes::from_static(b"version-b")
+            );
+        }
+    }
+
+    // 3. A provider that maps a non-mutable-looking raw path to a mutable relative path
+    // must still bypass `LocalCache` once resolved.
+    #[derive(Debug)]
+    struct AliasingProvider {
+        op: Operator,
+    }
+
+    #[async_trait::async_trait]
+    impl FileIOProvider for AliasingProvider {
+        async fn create(&self, _path: &str) -> Result<(Operator, String)> {
+            Ok((self.op.clone(), "snapshot/snapshot-1".to_string()))
+        }
+
+        async fn create_with_cache_namespace(
+            &self,
+            path: &str,
+        ) -> Result<(Operator, String, Option<String>)> {
+            let (op, relative) = self.create(path).await?;
+            Ok((op, relative, Some("aliasing-provider".to_string())))
+        }
+    }
+
+    let aliasing_io = FileIOBuilder::new("application-storage")
+        .with_provider(Arc::new(AliasingProvider {
+            op: fs_operator(source_dir.path()),
+        }))
+        .with_local_cache(cache)
+        .build()
+        .unwrap();
+    std::fs::write(&snapshot_path, b"alias-v1").unwrap();
+    assert_eq!(
+        aliasing_io
+            .new_input("custom://table/current")
+            .unwrap()
+            .read()
+            .await
+            .unwrap(),
+        Bytes::from_static(b"alias-v1")
+    );
+    std::fs::write(&snapshot_path, b"alias-v2").unwrap();
+    assert_eq!(
+        aliasing_io
+            .new_input("custom://table/current")
+            .unwrap()
+            .read()
+            .await
+            .unwrap(),
+        Bytes::from_static(b"alias-v2")
+    );
 }

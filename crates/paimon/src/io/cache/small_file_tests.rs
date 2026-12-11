@@ -53,7 +53,7 @@ fn file_path(path: &Path) -> String {
 async fn short_first_block_is_a_complete_file() {
     let root = tempfile::tempdir().unwrap();
     let io = shared_io(root.path());
-    let path = root.path().join("snapshot-1");
+    let path = root.path().join("schema-1");
     std::fs::write(&path, b"abc").unwrap();
     let input = io.new_input(&file_path(&path)).unwrap();
     assert_eq!(input.read().await.unwrap().as_ref(), b"abc");
@@ -67,7 +67,7 @@ async fn full_first_block_does_not_imply_eof() {
     let root = tempfile::tempdir().unwrap();
     let io = shared_io(root.path());
     for data in [&b"abcd"[..], &b"abcdef"[..]] {
-        let path = root.path().join(format!("snapshot-{}", data.len()));
+        let path = root.path().join(format!("schema-{}", data.len()));
         std::fs::write(&path, data).unwrap();
         let input = io.new_input(&file_path(&path)).unwrap();
         assert_eq!(input.read().await.unwrap().as_ref(), data);
@@ -83,7 +83,7 @@ async fn replacement_child() {
     };
     let root = Path::new(&root);
     shared_io(root)
-        .new_output(&file_path(&root.join("snapshot-1")))
+        .new_output(&file_path(&root.join("schema-1")))
         .unwrap()
         .write(Bytes::from_static(b"replacement"))
         .await
@@ -94,7 +94,7 @@ async fn replacement_child() {
 async fn another_process_invalidates_the_small_file() {
     let root = tempfile::tempdir().unwrap();
     let io = shared_io(root.path());
-    let path = root.path().join("snapshot-1");
+    let path = root.path().join("schema-1");
     std::fs::write(&path, b"abc").unwrap();
     let input = io.new_input(&file_path(&path)).unwrap();
     assert_eq!(input.read().await.unwrap().as_ref(), b"abc");

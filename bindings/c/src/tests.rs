@@ -447,13 +447,17 @@ unsafe extern "C" fn test_file_cache_get(
 }
 
 unsafe extern "C" fn test_file_cache_short_get(
-    _context: *mut c_void,
+    context: *mut c_void,
     _path_data: *const u8,
     _path_length: usize,
     _offset: u64,
     length: usize,
     output: *mut u8,
 ) -> i64 {
+    if !context.is_null() {
+        let calls = &*(context as *const AtomicUsize);
+        calls.fetch_add(1, Ordering::SeqCst);
+    }
     if length > 0 {
         output.write(0);
     }
@@ -552,7 +556,7 @@ fn test_file_io_external_cache_miss_populates_and_hit_reuses_blocks() {
         );
         assert!(result.error.is_null());
         let file_io = file_io_ref(result.file_io);
-        let path = "memory:/ffi_external_cache/snapshot/snapshot-1";
+        let path = "memory:/ffi_external_cache/schema/schema-1";
         crate::runtime()
             .block_on(
                 file_io
@@ -570,10 +574,36 @@ fn test_file_io_external_cache_miss_populates_and_hit_reuses_blocks() {
             .unwrap();
         assert_eq!(first.as_ref(), b"abcdefgh");
         assert_eq!(second.as_ref(), b"abcdefgh");
-        assert_eq!(state.puts.load(Ordering::SeqCst), 2);
-        assert!(state.misses.load(Ordering::SeqCst) >= 1);
-        assert_eq!(state.hits.load(Ordering::SeqCst), 2);
-        assert_eq!(state.invalidations.load(Ordering::SeqCst), 1);
+        let puts_after_schema = state.puts.load(Ordering::SeqCst);
+        let misses_after_schema = state.misses.load(Ordering::SeqCst);
+        let hits_after_schema = state.hits.load(Ordering::SeqCst);
+        let invalidations_after_schema = state.invalidations.load(Ordering::SeqCst);
+        assert_eq!(puts_after_schema, 2);
+        assert!(misses_after_schema >= 1);
+        assert_eq!(hits_after_schema, 2);
+        assert_eq!(invalidations_after_schema, 1);
+
+        // Mutable snapshot files must bypass external cache callbacks completely.
+        let snapshot_path = "memory:/ffi_external_cache/snapshot/snapshot-1";
+        crate::runtime()
+            .block_on(
+                file_io
+                    .new_output(snapshot_path)
+                    .unwrap()
+                    .write(bytes::Bytes::from_static(b"snapshot")),
+            )
+            .unwrap();
+        let snapshot = crate::runtime()
+            .block_on(file_io.new_input(snapshot_path).unwrap().read())
+            .unwrap();
+        assert_eq!(snapshot.as_ref(), b"snapshot");
+        assert_eq!(state.puts.load(Ordering::SeqCst), puts_after_schema);
+        assert_eq!(state.misses.load(Ordering::SeqCst), misses_after_schema);
+        assert_eq!(state.hits.load(Ordering::SeqCst), hits_after_schema);
+        assert_eq!(
+            state.invalidations.load(Ordering::SeqCst),
+            invalidations_after_schema
+        );
 
         paimon_file_io_free(result.file_io);
         assert_eq!(state.destroys.load(Ordering::SeqCst), 1);
@@ -667,8 +697,9 @@ fn test_file_io_external_cache_rejects_invalid_callback_contract() {
 
 #[test]
 fn test_file_io_external_cache_short_hit_fails_open_to_storage() {
+    let short_get_calls = AtomicUsize::new(0);
     let callbacks = paimon_file_cache_callbacks_v1 {
-        context: ptr::null_mut(),
+        context: (&short_get_calls as *const AtomicUsize) as *mut c_void,
         get: Some(test_file_cache_short_get),
         put: None,
         invalidate_path: None,
@@ -688,7 +719,7 @@ fn test_file_io_external_cache_short_hit_fails_open_to_storage() {
         );
         assert!(result.error.is_null());
         let file_io = file_io_ref(result.file_io);
-        let path = "memory:/ffi_short_cache_hit/snapshot/snapshot-1";
+        let path = "memory:/ffi_short_cache_hit/schema/schema-1";
         crate::runtime()
             .block_on(
                 file_io
@@ -702,6 +733,7 @@ fn test_file_io_external_cache_short_hit_fails_open_to_storage() {
             .block_on(file_io.new_input(path).unwrap().read())
             .unwrap();
         assert_eq!(actual.as_ref(), b"source");
+        assert!(short_get_calls.load(Ordering::SeqCst) >= 1);
         paimon_file_io_free(result.file_io);
     }
 }
