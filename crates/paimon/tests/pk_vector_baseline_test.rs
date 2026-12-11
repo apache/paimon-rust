@@ -1565,3 +1565,199 @@ async fn pk_vector_invalid_refine_factor_fails_loud_on_empty_table() {
         );
     }
 }
+
+/// Multi-file compacted level sharing one ANN segment: a data predicate that
+/// prunes one file at manifest scan time must retain the shared ANN segment in
+/// `PkVectorScan::plan()` and mask out the pruned file's ordinals during search
+/// in both `fast` and `detail` modes.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn pk_vector_filtered_search_reuses_shared_ann_when_multi_file_level_is_pruned() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let location = format!("file://{}", tmp.path().display());
+    let file_io = FileIOBuilder::new("file").build().unwrap();
+
+    for dir in ["schema", "snapshot", "manifest", "index"] {
+        file_io.mkdirs(&format!("{location}/{dir}")).await.unwrap();
+    }
+    let schema = pk_vector_schema();
+    file_io
+        .new_output(&format!("{location}/schema/schema-{}", schema.id()))
+        .unwrap()
+        .write(Bytes::from(serde_json::to_vec(&schema).unwrap()))
+        .await
+        .unwrap();
+    let table = open_table(&file_io, &location).await;
+
+    let make_batch = |ids: &[i32], vectors: &[[f32; DIM]]| {
+        let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
+        let mut vector_builder = FixedSizeListBuilder::new(Float32Builder::new(), DIM as i32)
+            .with_field(element_field.clone());
+        for vector in vectors {
+            for &value in vector {
+                vector_builder.values().append_value(value);
+            }
+            vector_builder.append(true);
+        }
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new(
+                VECTOR_COLUMN,
+                ArrowDataType::FixedSizeList(element_field, DIM as i32),
+                true,
+            ),
+        ]));
+        RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef,
+                Arc::new(vector_builder.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    };
+
+    let low_vectors = vec![
+        [10.0, 0.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0, 0.0],
+        [8.0, 0.0, 0.0, 0.0],
+    ];
+    let high_vectors = vec![
+        [5.0, 0.0, 0.0, 0.0],
+        [7.0, 0.0, 0.0, 0.0],
+        [6.0, 0.0, 0.0, 0.0],
+    ];
+
+    let write_file = |ids: &[i32], vectors: &[[f32; DIM]]| {
+        let table = table.clone();
+        let batch = make_batch(ids, vectors);
+        async move {
+            let write_builder = table.new_write_builder();
+            let mut writer = write_builder.new_write().unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            let messages = writer.prepare_commit().await.unwrap();
+            assert_eq!(messages.len(), 1);
+            let msg = &messages[0];
+            assert_eq!(msg.new_files.len(), 1);
+            (
+                msg.partition.clone(),
+                msg.bucket,
+                DataFileMeta {
+                    level: 1,
+                    file_source: Some(1),
+                    first_row_id: None,
+                    ..msg.new_files[0].clone()
+                },
+            )
+        }
+    };
+
+    let (partition, bucket, low_meta) = write_file(&[0, 1, 2], &low_vectors).await;
+    let (_, _, high_meta) = write_file(&[10, 11, 12], &high_vectors).await;
+
+    let mut files_with_vectors = vec![(low_meta, low_vectors), (high_meta, high_vectors)];
+    files_with_vectors.sort_by(|(a, _), (b, _)| a.file_name.cmp(&b.file_name));
+
+    let combined_vectors: Vec<[f32; DIM]> = files_with_vectors
+        .iter()
+        .flat_map(|(_, vecs)| vecs.iter().copied())
+        .collect();
+    let source_refs: Vec<(&str, i64)> = files_with_vectors
+        .iter()
+        .map(|(meta, _)| (meta.file_name.as_str(), meta.row_count))
+        .collect();
+    let total_rows: i64 = source_refs.iter().map(|(_, rows)| *rows).sum();
+
+    let index_file_name = "vector-ivf-flat-multi-file-level.index".to_string();
+    let index_file_size =
+        write_ann_segment(&file_io, &location, &index_file_name, &combined_vectors).await;
+    let vector_field_id = schema
+        .fields()
+        .iter()
+        .find(|f| f.name() == VECTOR_COLUMN)
+        .expect("vector field present")
+        .id();
+    let index_file = IndexFileMeta {
+        index_type: INDEX_TYPE.to_string(),
+        file_name: index_file_name,
+        file_size: i64::try_from(index_file_size).unwrap(),
+        row_count: total_rows,
+        deletion_vectors_ranges: None,
+        external_path: None,
+        global_index_meta: Some(GlobalIndexMeta {
+            row_range_start: 0,
+            row_range_end: total_rows - 1,
+            index_field_id: vector_field_id,
+            extra_field_ids: None,
+            source_meta: Some(source_meta_bytes(1, &source_refs)),
+            index_meta: None,
+        }),
+    };
+
+    let data_files: Vec<DataFileMeta> = files_with_vectors
+        .into_iter()
+        .map(|(meta, _)| meta)
+        .collect();
+    let mut message = CommitMessage::new(partition, bucket, data_files);
+    message.new_index_files = vec![index_file];
+    TableCommit::new(table.clone(), "pkvector-pruned-level".to_string())
+        .commit(vec![message])
+        .await
+        .unwrap();
+
+    let query = vec![10.0, 0.0, 0.0, 0.0];
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let filter = pb.greater_or_equal("id", Datum::Int(10)).unwrap();
+
+    // Verify manifest planning actually pruned one of the two level-1 files yet
+    // preserved the shared ANN payload without marking the surviving file uncovered.
+    let mut scan_builder = table.new_vector_search_builder();
+    scan_builder
+        .with_vector_column(VECTOR_COLUMN)
+        .with_filter(filter.clone());
+    let plan = scan_builder.new_scan().unwrap().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    let paimon::table::SearchScanSplit::PrimaryKey {
+        data_split,
+        payloads,
+        uncovered_data_files,
+        ..
+    } = &plan.splits()[0]
+    else {
+        panic!("expected primary-key vector search split");
+    };
+    assert_eq!(
+        data_split.data_files().len(),
+        1,
+        "id >= 10 must prune the [0..2] data file at manifest scan time"
+    );
+    assert_eq!(
+        payloads.len(),
+        1,
+        "shared multi-file ANN segment must be retained for pruned level"
+    );
+    assert!(
+        uncovered_data_files.is_empty(),
+        "surviving file must remain covered by the shared ANN segment"
+    );
+
+    // Filtered search must return only surviving file rows in best-first order
+    // ([11, 12, 10]) in both `fast` (ANN-only) and `detail` modes.
+    for mode in ["fast", "detail"] {
+        let mode_table = table.copy_with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            mode.into(),
+        )]));
+        let (ids, _, _) =
+            read_id_and_scores_filtered(&mode_table, query.clone(), 3, filter.clone()).await;
+        assert_eq!(
+            ids,
+            vec![11, 12, 10],
+            "filtered multi-file pruned search diverged in {mode} mode"
+        );
+    }
+
+    // Unfiltered search still sees both files and returns the global top-3 [0, 1, 2].
+    let (unfiltered_ids, _, _) = read_id_and_scores(&table, query, 3, None).await;
+    assert_eq!(unfiltered_ids, vec![0, 1, 2]);
+}
