@@ -18,6 +18,85 @@
 use super::*;
 
 #[tokio::test]
+async fn compaction_plans_pinned_and_tagged_snapshots_without_the_snapshot_file() {
+    let table = table(schema(&[])).await;
+    append_files(&table, 2).await;
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let tag_name = "compact-source";
+    table
+        .tag_manager()
+        .create(tag_name, &snapshot)
+        .await
+        .unwrap();
+    let pinned = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let tagged =
+        table.copy_with_options(HashMap::from([("scan.tag-name".into(), tag_name.into())]));
+    assert!(tagged.travel_snapshot().is_none());
+
+    manager.delete_snapshot(snapshot.id()).await.unwrap();
+
+    for (view_name, view) in [("pinned", pinned), ("tagged", tagged)] {
+        let plan = view
+            .new_compact_builder()
+            .new_planner()
+            .unwrap()
+            .plan()
+            .await
+            .unwrap_or_else(|error| panic!("{view_name}: {error}"));
+        assert_eq!(plan.snapshot_id(), Some(snapshot.id()), "{view_name}");
+        assert_eq!(plan.tasks().len(), 1, "{view_name}");
+        assert_eq!(plan.tasks()[0].files().len(), 2, "{view_name}");
+    }
+}
+
+#[tokio::test]
+async fn compaction_preserves_pinned_snapshot_metadata_after_id_reuse() {
+    let table = table(schema(&[])).await;
+    append_files(&table, 2).await;
+    let manager = table.snapshot_manager();
+    let original = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let pinned = table.copy_with_pinned_snapshot(Some(&original));
+    let planner = pinned.new_compact_builder().new_planner().unwrap();
+    let original_plan = planner.plan().await.unwrap();
+    assert_eq!(original_plan.tasks().len(), 1);
+    assert_eq!(original_plan.tasks()[0].files().len(), 2);
+
+    manager.delete_snapshot(original.id()).await.unwrap();
+    manager.write_latest_hint(original.id() - 1).await.unwrap();
+    write_batch(&table, &make_batch(vec![42], vec![420])).await;
+
+    let replacement = manager.get_latest_snapshot().await.unwrap().unwrap();
+    assert_eq!(replacement.id(), original.id());
+    assert_ne!(
+        replacement.delta_manifest_list(),
+        original.delta_manifest_list()
+    );
+    let replacement_plan = table
+        .new_compact_builder()
+        .new_planner()
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(replacement_plan.tasks().len(), 1);
+    assert_ne!(
+        replacement_plan.tasks()[0].files(),
+        original_plan.tasks()[0].files()
+    );
+
+    let pinned_plan = planner.plan().await.unwrap();
+    assert_eq!(pinned_plan.snapshot_id(), Some(original.id()));
+    assert_eq!(pinned_plan.tasks().len(), 1);
+    let task = &pinned_plan.tasks()[0];
+    assert_eq!(task.files(), original_plan.tasks()[0].files());
+    assert_eq!(
+        serde_json::to_value(task).unwrap()["context"]["snapshot"],
+        serde_json::to_value(&original).unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn compaction_recovery_does_not_read_snapshots_older_than_its_plan() {
     let table = table(schema(&[])).await;
     append_files(&table, 3).await;

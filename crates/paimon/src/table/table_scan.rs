@@ -1266,7 +1266,7 @@ impl<'a> TableScan<'a> {
         let plan = match mode {
             SnapshotScanMode::All => {
                 let fields = scan.projected_read_field_ids()?;
-                scan.plan_snapshot(snapshot, fields.as_ref(), &mut stats)
+                scan.plan_snapshot(&snapshot, fields.as_ref(), &mut stats)
                     .await
             }
             SnapshotScanMode::Delta => scan.plan_snapshot_delta(&snapshot, &mut stats).await,
@@ -1582,16 +1582,19 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
+        self.plan_all_with_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    pub(super) async fn plan_all_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut source = self.clone();
         if let TableScanKind::Paimon(scan) = &mut source.0 {
             scan.projected_read_field_ids = None;
         }
-        source
-            .authorize_all_files()
-            .await?
-            .with_scan_all_files()
-            .plan()
-            .await
+        let source = source.authorize_all_files().await?.with_scan_all_files();
+        match &source.0 {
+            TableScanKind::Paimon(scan) => Box::pin(scan.plan_with_snapshot()).await,
+            TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
+        }
     }
 
     /// Mutation predicates can refer to canonical row-tracking metadata only
@@ -2003,10 +2006,14 @@ impl<'a> PaimonTableScan<'a> {
     /// for `scan.version`; the strict selectors mirror Java's typed
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     pub async fn plan(&self) -> crate::Result<Plan> {
+        self.plan_with_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    async fn plan_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut stats = ScanStats::default();
-        let plan = self.plan_selection(&mut stats).await?;
+        let (plan, snapshot) = self.plan_selection_with_snapshot(&mut stats).await?;
         let plan = self.attach_index_scores(plan)?;
-        Ok(plan.with_scan_stats(stats))
+        Ok((plan.with_scan_stats(stats), snapshot))
     }
 
     fn attach_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -2018,12 +2025,15 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    async fn plan_selection(&self, stats: &mut ScanStats) -> crate::Result<Plan> {
+    async fn plan_selection_with_snapshot(
+        &self,
+        stats: &mut ScanStats,
+    ) -> crate::Result<(Plan, Option<Snapshot>)> {
         let scan = self.authorized_scan().await?;
         stats.limit = scan.limit;
         if let Some(plan) = scan.supplied_split_plan() {
             stats.record_split_planning(plan.splits().len(), false);
-            return Ok(plan);
+            return Ok((plan, None));
         }
         if let Some((start, end)) = scan
             .table
@@ -2031,17 +2041,18 @@ impl<'a> PaimonTableScan<'a> {
             .core_options()
             .incremental_timestamp_window()?
         {
-            return scan.plan_timestamp_window(start, end, stats).await;
+            return Ok((scan.plan_timestamp_window(start, end, stats).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
-        let plan = match super::time_travel::resolve_snapshot(&scan.table).await? {
+        let snapshot = super::time_travel::resolve_snapshot(&scan.table).await?;
+        let plan = match &snapshot {
             Some(snapshot) => {
                 scan.plan_snapshot(snapshot, data_evolution_read_field_ids.as_ref(), stats)
                     .await?
             }
             None => Plan::new(Vec::new()),
         };
-        scan.finish_plan(plan).await
+        Ok((scan.finish_plan(plan).await?, snapshot))
     }
 
     /// Keep pruning off masked columns and apply limits after row filtering.
@@ -2969,13 +2980,13 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn plan_snapshot(
         &self,
-        snapshot: Snapshot,
+        snapshot: &Snapshot,
         data_evolution_read_field_ids: Option<&HashSet<i32>>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
-            &snapshot,
-            ManifestListSource::Snapshot(&snapshot),
+            snapshot,
+            ManifestListSource::Snapshot(snapshot),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -7628,7 +7639,7 @@ mod tests {
             let scan =
                 PaimonTableScan::new(&configured, None, vec![predicate.clone()], None, None, None);
             let plan = scan
-                .plan_snapshot(snapshot.clone(), None, &mut ScanStats::default())
+                .plan_snapshot(&snapshot, None, &mut ScanStats::default())
                 .await;
             if uses_index {
                 assert!(plan
