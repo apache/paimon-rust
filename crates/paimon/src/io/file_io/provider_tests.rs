@@ -560,6 +560,11 @@ async fn fs_operator_and_fs_provider_bypass_wildcard_cache_for_snapshot_aliases(
         .cache
         .is_none());
     assert!(custom_fs_io
+        .new_input("/ snapshot/snapshot-1")
+        .unwrap()
+        .cache
+        .is_none());
+    assert!(custom_fs_io
         .new_input(r"C:\warehouse\t\snapshot\SNAPSHOT-1")
         .unwrap()
         .cache
@@ -570,11 +575,6 @@ async fn fs_operator_and_fs_provider_bypass_wildcard_cache_for_snapshot_aliases(
     provider.cacheable.store(true, Ordering::SeqCst);
     let mut provider_io = provider_io;
     provider_io.cache = Some(cache.clone());
-    assert!(provider_io
-        .new_input("fs://root/snapshot/SNAPSHOT-1")
-        .unwrap()
-        .cache
-        .is_none());
 
     // On case-insensitive volumes (e.g. macOS APFS / Windows NTFS), reading `SNAPSHOT-1`
     // after overwriting `snapshot-1` outside `FileIO` must observe the new bytes.
@@ -595,19 +595,43 @@ async fn fs_operator_and_fs_provider_bypass_wildcard_cache_for_snapshot_aliases(
                 Bytes::from_static(b"version-b")
             );
         }
+    } else {
+        // On case-sensitive volumes, verify the fs provider still bypasses cache for `SNAPSHOT-1`.
+        std::fs::write(&uppercase_path, b"upper-a").unwrap();
+        assert_eq!(
+            provider_io
+                .new_input("fs://root/snapshot/SNAPSHOT-1")
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            Bytes::from_static(b"upper-a")
+        );
+        std::fs::write(&uppercase_path, b"upper-b").unwrap();
+        assert_eq!(
+            provider_io
+                .new_input("fs://root/snapshot/SNAPSHOT-1")
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            Bytes::from_static(b"upper-b")
+        );
     }
 
-    // 3. A provider that maps a non-mutable-looking raw path to a mutable relative path
+    // 3. A local provider returning a path with leading/trailing whitespace that OpenDAL
+    // trims (`" snapshot-1"` -> `"snapshot-1"`) or mapping an alias to a mutable path
     // must still bypass `LocalCache` once resolved.
     #[derive(Debug)]
     struct AliasingProvider {
         op: Operator,
+        target: String,
     }
 
     #[async_trait::async_trait]
     impl FileIOProvider for AliasingProvider {
         async fn create(&self, _path: &str) -> Result<(Operator, String)> {
-            Ok((self.op.clone(), "snapshot/snapshot-1".to_string()))
+            Ok((self.op.clone(), self.target.clone()))
         }
 
         async fn create_with_cache_namespace(
@@ -619,31 +643,120 @@ async fn fs_operator_and_fs_provider_bypass_wildcard_cache_for_snapshot_aliases(
         }
     }
 
-    let aliasing_io = FileIOBuilder::new("application-storage")
-        .with_provider(Arc::new(AliasingProvider {
-            op: fs_operator(source_dir.path()),
-        }))
-        .with_local_cache(cache)
-        .build()
-        .unwrap();
-    std::fs::write(&snapshot_path, b"alias-v1").unwrap();
+    for (root, target, raw_path) in [
+        (
+            snapshot_dir.as_path(),
+            " snapshot-1",
+            "local/snapshot-leading-space",
+        ),
+        (
+            snapshot_dir.as_path(),
+            "snapshot-1 ",
+            "local/snapshot-trailing-space",
+        ),
+        (
+            source_dir.path(),
+            "snapshot/snapshot-1",
+            "custom://table/current",
+        ),
+    ] {
+        let aliasing_io = FileIOBuilder::new("application-storage")
+            .with_provider(Arc::new(AliasingProvider {
+                op: fs_operator(root),
+                target: target.to_string(),
+            }))
+            .with_local_cache(cache.clone())
+            .build()
+            .unwrap();
+        std::fs::write(&snapshot_path, b"alias-v1").unwrap();
+        assert_eq!(
+            aliasing_io
+                .new_input(raw_path)
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            Bytes::from_static(b"alias-v1"),
+            "target={target:?}"
+        );
+        std::fs::write(&snapshot_path, b"alias-v2").unwrap();
+        assert_eq!(
+            aliasing_io
+                .new_input(raw_path)
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            Bytes::from_static(b"alias-v2"),
+            "target={target:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_rooted_at_changelog_keeps_default_cache_and_case_sensitive_tag_prefix_caches() {
+    use crate::io::cache::LocalCacheConfig;
+    use crate::{CatalogOptions, Options};
+
+    // 1. Default whitelist: a provider rooted at `changelog/` strips the directory segment
+    // from `relative_path`, so `changelog/changelog-1` must remain cacheable via `raw_path`.
+    let changelog_op = memory_operator();
+    let (io, provider) = provider_io(vec![(
+        "s3://bucket/table/changelog/".to_string(),
+        changelog_op.clone(),
+    )]);
+    provider.cacheable.store(true, Ordering::SeqCst);
+    let io = with_memory_cache(io);
+    let path = "s3://bucket/table/changelog/changelog-1";
+    changelog_op.write("changelog-1", "cl-v1").await.unwrap();
     assert_eq!(
-        aliasing_io
-            .new_input("custom://table/current")
-            .unwrap()
-            .read()
-            .await
-            .unwrap(),
-        Bytes::from_static(b"alias-v1")
+        io.new_input(path).unwrap().read().await.unwrap(),
+        Bytes::from_static(b"cl-v1")
     );
-    std::fs::write(&snapshot_path, b"alias-v2").unwrap();
+    changelog_op.delete("changelog-1").await.unwrap();
     assert_eq!(
-        aliasing_io
-            .new_input("custom://table/current")
+        io.new_input(path).unwrap().read().await.unwrap(),
+        Bytes::from_static(b"cl-v1")
+    );
+
+    // 2. Case-sensitive backend with `structured-data` whitelist: a data file generated
+    // from `data-file.prefix=TAG-` (e.g. `TAG-1.parquet`) must still be cached.
+    let data_op = memory_operator();
+    let (mut data_io, data_provider) =
+        provider_io(vec![("s3://bucket/".to_string(), data_op.clone())]);
+    data_provider.cacheable.store(true, Ordering::SeqCst);
+    let mut options = Options::new();
+    options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+    options.set(CatalogOptions::LOCAL_CACHE_WHITELIST, "structured-data");
+    options.set(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4");
+    let config = LocalCacheConfig::from_options(&options).unwrap().unwrap();
+    data_io.cache = Some(Arc::new(LocalCache::new(config).unwrap()));
+
+    let tag_data_path = "s3://bucket/table/bucket-0/TAG-1.parquet";
+    data_op
+        .write("table/bucket-0/TAG-1.parquet", "parquet-v1")
+        .await
+        .unwrap();
+    assert_eq!(
+        data_io
+            .new_input(tag_data_path)
             .unwrap()
             .read()
             .await
             .unwrap(),
-        Bytes::from_static(b"alias-v2")
+        Bytes::from_static(b"parquet-v1")
+    );
+    data_op
+        .delete("table/bucket-0/TAG-1.parquet")
+        .await
+        .unwrap();
+    assert_eq!(
+        data_io
+            .new_input(tag_data_path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap(),
+        Bytes::from_static(b"parquet-v1")
     );
 }

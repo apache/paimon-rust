@@ -899,10 +899,13 @@ impl FileIO {
             self.file_format_metadata_cache
                 .invalidate_row_sidecar_size(cache_path);
         }
+        let normalized = normalized_operator_path(&op, &relative_path);
+        let case_insensitive = operator_may_be_case_insensitive(&op);
         let is_cacheable = |cache: &LocalCache| match &self.backend {
-            FileIOBackend::Storage(_) => cache.is_cacheable(relative_path.as_str()),
+            FileIOBackend::Storage(_) => cache.is_cacheable_path(&normalized, case_insensitive),
             FileIOBackend::Provider(_) => {
-                cache.is_cacheable(path) && cache.is_cacheable(relative_path.as_str())
+                cache.is_cacheable_path(path, case_insensitive)
+                    && !LocalCache::is_mutable_path(&normalized, case_insensitive)
             }
         };
         if let (Some(cache), Some(cache_path)) = (
@@ -1910,18 +1913,41 @@ enum FileSource {
     Provider(Arc<dyn FileIOProvider>),
 }
 
+fn operator_may_be_case_insensitive(op: &Operator) -> bool {
+    op.info().scheme() == "fs"
+}
+
+fn normalized_operator_path(op: &Operator, relative_path: &str) -> String {
+    let normalized = normalize_path(relative_path);
+    if cfg!(windows) && op.info().scheme() == "fs" && normalized.contains('\\') {
+        normalized.replace('\\', "/")
+    } else {
+        normalized
+    }
+}
+
 impl FileSource {
     fn is_cacheable(&self, cache: &LocalCache, raw_path: &str) -> bool {
         match self {
-            Self::Static { relative_path, .. } => cache.is_cacheable(relative_path),
+            Self::Static {
+                op, relative_path, ..
+            } => {
+                let normalized = normalized_operator_path(op, relative_path);
+                cache.is_cacheable_path(&normalized, operator_may_be_case_insensitive(op))
+            }
             Self::Provider(_) => cache.is_cacheable(raw_path),
         }
     }
 
-    fn is_resolved_cacheable(&self, cache: &LocalCache, relative_path: &str) -> bool {
+    fn is_resolved_cacheable(&self, op: &Operator, raw_path: &str, relative_path: &str) -> bool {
         match self {
             Self::Static { .. } => true,
-            Self::Provider(_) => cache.is_cacheable(relative_path),
+            Self::Provider(_) => {
+                let case_insensitive = operator_may_be_case_insensitive(op);
+                let normalized = normalized_operator_path(op, relative_path);
+                !LocalCache::is_mutable_path(raw_path, case_insensitive)
+                    && !LocalCache::is_mutable_path(&normalized, case_insensitive)
+            }
         }
     }
 
@@ -1979,10 +2005,10 @@ impl InputFile {
 
     pub async fn read(&self) -> crate::Result<Bytes> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let cache = self.cache.as_ref().filter(|_| {
+            self.source
+                .is_resolved_cacheable(&op, &self.path, &relative_path)
+        });
         let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return Ok(op.read(&relative_path).await?.to_bytes());
         };
@@ -2064,10 +2090,10 @@ impl InputFile {
             }
         });
         let reader = op.reader(&relative_path).await?;
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let cache = self.cache.as_ref().filter(|_| {
+            self.source
+                .is_resolved_cacheable(&op, &self.path, &relative_path)
+        });
         let (Some(cache), Some(cache_path)) = (cache, cache_path.as_ref()) else {
             return Ok(InputFileReader::Direct {
                 reader,
@@ -2147,7 +2173,7 @@ impl OutputFile {
                 .chunk(FILE_WRITE_CHUNK_SIZE)
                 .await?,
         );
-        Ok(self.with_cache_invalidation(writer, &relative_path, cache_path))
+        Ok(self.with_cache_invalidation(writer, &op, &relative_path, cache_path))
     }
 
     /// Built-in local files can consume borrowed BLOB slices directly. A BLOB
@@ -2182,19 +2208,20 @@ impl OutputFile {
                 pending_bytes: 0,
             })
         };
-        Ok(self.with_cache_invalidation(writer, &relative_path, cache_path))
+        Ok(self.with_cache_invalidation(writer, &op, &relative_path, cache_path))
     }
 
     fn with_cache_invalidation(
         &self,
         writer: Box<dyn FileWrite>,
+        op: &Operator,
         relative_path: &str,
         cache_path: Option<String>,
     ) -> Box<dyn FileWrite> {
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|cache| self.source.is_resolved_cacheable(cache, relative_path));
+        let cache = self.cache.as_ref().filter(|_| {
+            self.source
+                .is_resolved_cacheable(op, &self.path, relative_path)
+        });
         let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return writer;
         };
@@ -2217,10 +2244,10 @@ impl OutputFile {
                 .into_futures_async_write()
                 .compat_write(),
         );
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|cache| self.source.is_resolved_cacheable(cache, &relative_path));
+        let cache = self.cache.as_ref().filter(|_| {
+            self.source
+                .is_resolved_cacheable(&op, &self.path, &relative_path)
+        });
         let (Some(cache), Some(cache_path)) = (cache, cache_path) else {
             return Ok(writer);
         };
@@ -4930,14 +4957,20 @@ mod input_output_test {
             ));
         }
 
-        // Object/memory stores retain literal backslash key semantics.
+        // Object/memory stores retain literal backslash and case-sensitive key semantics
+        // (e.g. `data-file.prefix=TAG-` producing `TAG-1.parquet` remains cacheable).
         let memory_io = FileIOBuilder::new("memory")
             .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
-            .with_prop(CatalogOptions::LOCAL_CACHE_WHITELIST, "*")
+            .with_prop(CatalogOptions::LOCAL_CACHE_WHITELIST, "structured-data")
             .build()
             .unwrap();
         assert!(memory_io
             .new_input(r"memory:/warehouse/dir\snapshot-1")
+            .unwrap()
+            .cache
+            .is_some());
+        assert!(memory_io
+            .new_input("memory:/warehouse/bucket-0/TAG-1.parquet")
             .unwrap()
             .cache
             .is_some());

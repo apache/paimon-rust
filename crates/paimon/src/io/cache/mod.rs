@@ -193,7 +193,20 @@ impl LocalCache {
     }
 
     pub(super) fn is_cacheable(&self, path: &str) -> bool {
-        !FileType::is_mutable(path) && self.whitelist.contains(&FileType::classify(path))
+        self.is_cacheable_path(path, false)
+    }
+
+    pub(super) fn is_cacheable_path(&self, path: &str, case_insensitive: bool) -> bool {
+        !Self::is_mutable_path(path, case_insensitive)
+            && self.whitelist.contains(&FileType::classify(path))
+    }
+
+    pub(super) fn is_mutable_path(path: &str, case_insensitive: bool) -> bool {
+        if case_insensitive {
+            FileType::is_mutable_case_insensitive(path)
+        } else {
+            FileType::is_mutable(path)
+        }
     }
 
     async fn get_block(
