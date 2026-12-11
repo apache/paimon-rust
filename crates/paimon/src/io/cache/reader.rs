@@ -283,6 +283,9 @@ impl CachedFileReader {
             return Ok(Bytes::new());
         }
         if let Some(payload) = self.read_cached_range(0..self.file_size).await {
+            self.cache
+                .put_file_size(&self.path, self.file_size, &self.read_token)
+                .await;
             return Ok(payload);
         }
 
@@ -330,6 +333,11 @@ impl CachedFileReader {
         self.cache
             .release_block_load_lock(&first_key, &load_lock)
             .await;
+        if result.is_ok() {
+            self.cache
+                .put_file_size(&self.path, self.file_size, &self.read_token)
+                .await;
+        }
         result
     }
 

@@ -2421,6 +2421,7 @@ mod file_action_test {
             let input = io.new_input(path).unwrap();
             assert_eq!(input.read_with_size(8).await.unwrap().as_ref(), b"manifest");
             assert!(input.read_with_size(9).await.is_err());
+            assert_eq!(input.read().await.unwrap().as_ref(), b"manifest");
         }
     }
 

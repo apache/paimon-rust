@@ -380,20 +380,23 @@ async fn read_all_manifest_entries(
                 // A bounded read can end at an Avro block boundary and still decode
                 // successfully even when the recorded length omits later blocks.
                 if i64::try_from(content.len()).ok() == Some(meta.file_size()) {
-                    if let Some(expected) = meta
-                        .num_added_files()
-                        .checked_add(meta.num_deleted_files())
-                        .filter(|count| *count >= 0)
-                    {
-                        if counters.entries_read != expected as usize {
-                            return Err(crate::Error::DataInvalid {
-                                message: format!(
-                                    "Manifest '{}' contains {} entries, expected {expected}",
-                                    path, counters.entries_read
-                                ),
-                                source: None,
-                            });
-                        }
+                    // Two nonnegative i64 counts sum without overflowing u64.
+                    let expected = u64::try_from(meta.num_added_files())
+                        .and_then(|added| {
+                            u64::try_from(meta.num_deleted_files()).map(|deleted| added + deleted)
+                        })
+                        .map_err(|_| crate::Error::DataInvalid {
+                            message: format!("Manifest '{path}' has negative entry counts"),
+                            source: None,
+                        })?;
+                    if counters.entries_read as u64 != expected {
+                        return Err(crate::Error::DataInvalid {
+                            message: format!(
+                                "Manifest '{}' contains {} entries, expected {expected}",
+                                path, counters.entries_read
+                            ),
+                            source: None,
+                        });
                     }
                 }
                 counters.after_entry_pruning = entries.len();
@@ -5157,37 +5160,54 @@ mod tests {
             0,
         );
         let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
-        for cached in [false, true] {
-            requests.lock().unwrap().clear();
-            let file_io = FileIOBuilder::new("file")
-                .with_fs_operator(operator.clone())
-                .with_prop("local-cache.enabled", cached.to_string())
-                .build()
-                .unwrap();
-            for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))] {
-                let bytes = read_manifest_bytes_with_sidecar(
-                    &file_io,
-                    "file:///manifest-test",
-                    &manifest,
-                    enabled,
-                    ManifestSidecarPruning {
-                        row_range_index,
-                        partition_filter: None,
-                        partition_arity: 0,
-                        bucket_predicate: None,
-                        bucket_key_fields: &[],
-                        bucket_function_type: BucketFunctionType::Default,
-                    },
-                )
-                .await
-                .unwrap();
-                assert_eq!(bytes.as_ref(), b"manifest");
+        for (cached, disk_cache) in [(false, false), (true, false), (true, true)] {
+            for block_size in [4, 16] {
+                requests.lock().unwrap().clear();
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("file")
+                    .with_fs_operator(operator.clone())
+                    .with_prop("local-cache.enabled", cached.to_string())
+                    .with_prop("local-cache.block-size", block_size.to_string());
+                if disk_cache {
+                    builder =
+                        builder.with_prop("local-cache.dir", directory.path().to_str().unwrap());
+                }
+                let file_io = builder.build().unwrap();
+                for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))]
+                {
+                    let bytes = read_manifest_bytes_with_sidecar(
+                        &file_io,
+                        "file:///manifest-test",
+                        &manifest,
+                        enabled,
+                        ManifestSidecarPruning {
+                            row_range_index,
+                            partition_filter: None,
+                            partition_arity: 0,
+                            bucket_predicate: None,
+                            bucket_key_fields: &[],
+                            bucket_function_type: BucketFunctionType::Default,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                if cached {
+                    let bytes = file_io
+                        .new_input("file:///manifest-test")
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), if cached { 1 } else { 3 });
+                assert!(requests.iter().all(|(method, range)| {
+                    *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                }));
             }
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), if cached { 1 } else { 3 });
-            assert!(requests.iter().all(|(method, range)| {
-                *method == Method::GET && range.as_deref() == Some("bytes=0-7")
-            }));
         }
         server.abort();
     }

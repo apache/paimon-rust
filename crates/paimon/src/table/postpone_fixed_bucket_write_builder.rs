@@ -309,16 +309,25 @@ mod tests {
         let manifest_path = manager.manifest_path(metas[0].file_name());
         let mut entries = Manifest::read(&io, &manifest_path).await.unwrap();
         let mut meta = serde_json::to_value(&metas[0]).unwrap();
-        meta["_NUM_ADDED_FILES"] = serde_json::json!(entries.len() + 1);
-        metas[0] = serde_json::from_value(meta.clone()).unwrap();
-        ManifestList::write(&io, &list_path, &metas).await.unwrap();
-        let error = table
-            .new_postpone_fixed_bucket_write_builder()
-            .unwrap()
-            .resolve_bucket_plan()
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("contains 1 entries, expected 2"));
+        for (added, deleted, expected_error) in [
+            (2, 0, "contains 1 entries, expected 2"),
+            (2, -1, "negative entry counts"),
+            (-1, 2, "negative entry counts"),
+            (4_294_967_297, 0, "expected 4294967297"),
+            (i64::MAX, i64::MAX, "expected 18446744073709551614"),
+        ] {
+            meta["_NUM_ADDED_FILES"] = serde_json::json!(added);
+            meta["_NUM_DELETED_FILES"] = serde_json::json!(deleted);
+            metas[0] = serde_json::from_value(meta.clone()).unwrap();
+            ManifestList::write(&io, &list_path, &metas).await.unwrap();
+            let error = table
+                .new_postpone_fixed_bucket_write_builder()
+                .unwrap()
+                .resolve_bucket_plan()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+        }
 
         let original = &entries[0];
         let mut file = original.file().clone();
@@ -335,6 +344,7 @@ mod tests {
             .await
             .unwrap();
         meta["_NUM_ADDED_FILES"] = serde_json::json!(entries.len());
+        meta["_NUM_DELETED_FILES"] = serde_json::json!(0);
         meta["_TOTAL_BUCKETS"] = serde_json::Value::Null;
         let size = io
             .new_input(&manifest_path)
