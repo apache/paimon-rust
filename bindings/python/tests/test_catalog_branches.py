@@ -18,6 +18,12 @@
 """Branch operations use core REST APIs and release the GIL during requests."""
 
 import json
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote_plus
@@ -40,6 +46,8 @@ def rest_server(monkeypatch):
             body = json.loads(self.rfile.read(size)) if size else None
             requests.append((self.command, self.path, body))
             parts = [unquote_plus(part) for part in self.path.split("/")]
+            truncated = False
+            retry_after = "1"
             if self.path.startswith("/v1/config?"):
                 payload, status = {"defaults": {"prefix": "test"}}, 200
             elif "missing" in parts:
@@ -50,8 +58,11 @@ def rest_server(monkeypatch):
                 payload, status = {"message": "exists", "code": 409}, 409
             elif "nocode" in parts:
                 payload, status = {"message": "denied"}, 403
-            elif any(part.startswith("status_") for part in parts):
-                status = int(next(part for part in parts if part.startswith("status_")).split("_")[1])
+            elif any(part.startswith(("status_", "truncated_")) for part in parts):
+                target = next(part for part in parts if part.startswith(("status_", "truncated_")))
+                status = int(target.rsplit("_", 1)[1])
+                truncated = target.startswith("truncated_")
+                retry_after = "3600" if target.startswith("truncated_budget_") else "1"
                 payload = {"message": "unmapped status"}
             elif "invalidjson" in parts:
                 payload, status = "not a branches response", 200
@@ -64,7 +75,9 @@ def rest_server(monkeypatch):
             output = json.dumps(payload).encode() if status != 204 else b""
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(output)))
+            self.send_header("Content-Length", str(len(output) + (100 if truncated else 0)))
+            if status in (429, 502, 503, 504):
+                self.send_header("Retry-After", retry_after)
             self.end_headers()
             self.wfile.write(output)
 
@@ -139,6 +152,88 @@ def test_branch_paths_do_not_mutate_parent_resources(catalog, operation, name):
     assert requests == []
 
 
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires openssl")
+@pytest.mark.skipif(sys.platform != "linux", reason="SSL_CERT_FILE requires the OpenSSL backend")
+@pytest.mark.parametrize("fault", ["none", "reset", "eof", "protocol"])
+def test_tls_handshake_transport_failures_are_retried(tmp_path, monkeypatch, fault):
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=IP:127.0.0.1",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    handshakes = []
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            body = b'{"branches":["dev"]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class TLSServer(HTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            handshakes.append(address)
+            connection.settimeout(5)
+            try:
+                if len(handshakes) == 1 and fault != "none":
+                    # Read one complete ClientHello record before injecting the failure.
+                    record = connection.makefile('rb')
+                    header = record.read(5)
+                    assert len(header) == 5
+                    remaining = int.from_bytes(header[3:5], 'big')
+                    while remaining:
+                        chunk = record.read(remaining)
+                        assert chunk
+                        remaining -= len(chunk)
+                    record.close()
+                    if fault == "reset":
+                        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    elif fault == "protocol":
+                        connection.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+                    else:
+                        connection.shutdown(socket.SHUT_WR)
+                    raise ConnectionAbortedError("injected TLS handshake failure")
+                return context.wrap_socket(connection, server_side=True), address
+            except OSError:
+                connection.close()
+                raise
+
+    server = TLSServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        native = PaimonCatalog({
+            "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
+            "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
+        }, config_required=False)
+        if fault == "protocol":
+            with pytest.raises(CatalogError):
+                native.list_branches("db.t")
+            assert len(handshakes) == 1
+            assert not requests
+        else:
+            assert native.list_branches("db.t") == ["dev"]
+            assert len(handshakes) == (1 if fault == "none" else 2)
+            assert len(requests) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 @pytest.mark.parametrize("operation", ["create_branch", "drop_branch", "fast_forward", "list_branches"])
 @pytest.mark.parametrize("identifier", ["db", ".table", "db.", ("", "t"), ("db", ""), "db.table$snapshots"])
 def test_invalid_identifiers_fail_before_sending_requests(catalog, operation, identifier):
@@ -178,7 +273,9 @@ def test_duplicate_branch_is_reported(catalog):
     ("list_branches", "db.forbidden", (), 403, None, None, "denied"),
     ("list_branches", "db.nocode", (), 403, None, None, "denied"),
     ("create_branch", "db.status_429", ("dev",), 429, None, None, "unmapped status"),
+    ("list_branches", "db.status_429", (), 429, None, None, "unmapped status"),
     ("list_branches", "db.status_502", (), 502, None, None, "unmapped status"),
+    ("list_branches", "db.status_503", (), 503, None, None, "unmapped status"),
     ("list_branches", "db.status_504", (), 504, None, None, "unmapped status"),
     ("list_branches", "db.invalidjson", (), 0, None, None, "failed to parse json"),
 ])
@@ -193,7 +290,7 @@ def test_catalog_errors_preserve_structured_details(
     assert error.resource_name == resource_name
     assert message in error.message
     assert isinstance(error, ValueError)
-    assert len(requests) == 1
+    assert len(requests) == (6 if operation == "list_branches" and code in (429, 502, 503, 504) else 1)
 
 
 def test_transport_failure_has_structured_catalog_error():
@@ -211,6 +308,73 @@ def test_transport_failure_has_structured_catalog_error():
     assert raised.value.resource_type is None
     assert raised.value.resource_name is None
     assert "http delete failed" in raised.value.message
+
+
+@pytest.mark.parametrize("code", [429, 502, 503, 504])
+@pytest.mark.parametrize("budget_exceeded", [False, True])
+def test_truncated_http_errors_keep_status(catalog, code, budget_exceeded):
+    native, requests = catalog
+    table = "db.truncated_%s%d" % ("budget_" if budget_exceeded else "", code)
+    with pytest.raises(CatalogError) as raised:
+        native.list_branches(table)
+    assert raised.value.code == code
+    assert "message length" in raised.value.message
+    assert len(requests) == (1 if budget_exceeded else 6)
+
+
+@pytest.mark.parametrize("operation,code,args", [
+    ("list_branches", 403, ()),
+    ("create_branch", 503, ("dev",)),
+    ("drop_branch", 503, ("dev",)),
+])
+def test_truncated_error_does_not_retry_permanent_status_or_mutations(catalog, operation, code, args):
+    native, requests = catalog
+    with pytest.raises(CatalogError) as raised:
+        getattr(native, operation)("db.truncated_%d" % code, *args)
+    assert raised.value.code == code
+    assert "message length" in raised.value.message
+    assert len(requests) == 1
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires openssl")
+def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    handshakes = []
+
+    class TLSServer(HTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            handshakes.append(address)
+            connection.settimeout(5)
+            try:
+                return context.wrap_socket(connection, server_side=True), address
+            except OSError:
+                connection.close()
+                raise
+
+    server = TLSServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        native = PaimonCatalog({
+            "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
+            "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
+        }, config_required=False)
+        with pytest.raises(CatalogError):
+            native.list_branches("db.t")
+        assert len(handshakes) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @pytest.mark.parametrize("operation", ["create_branch", "drop_branch", "fast_forward", "list_branches"])

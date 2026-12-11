@@ -611,7 +611,9 @@ async fn branch_mutations_ignore_success_response_bodies() {
 async fn branch_listing_retries_only_retryable_statuses() {
     for status in [
         StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_GATEWAY,
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
     ] {
         let ctx = TestCatalog::new(vec![
             (
@@ -631,14 +633,14 @@ async fn branch_listing_retries_only_retryable_statuses() {
         assert_eq!(ctx.requests().len(), 2);
     }
     let ctx = TestCatalog::new(vec![(
-        StatusCode::BAD_GATEWAY,
-        json!({"code": 502, "message": "gateway failed"}),
+        StatusCode::BAD_REQUEST,
+        json!({"code": 400, "message": "invalid request"}),
     )])
     .await;
     assert!(matches!(
         ctx.catalog.list_branches(&Identifier::new("db", "t")).await,
         Err(Error::RestApi {
-            source: RestError::Unexpected { code: 502, .. }
+            source: RestError::BadRequest { .. }
         })
     ));
     assert_eq!(ctx.requests().len(), 1);
@@ -649,7 +651,9 @@ async fn branch_mutations_do_not_retry_temporary_failures() {
     let id = Identifier::new("db", "t");
     for status in [
         StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_GATEWAY,
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
     ] {
         let ctx = TestCatalog::new(vec![
             (
