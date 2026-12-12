@@ -73,6 +73,8 @@ impl<'a> BatchVectorSearchBuilder<'a> {
     /// Search a single-vector column by inclusive distance bounds. Without
     /// `with_limit`, materialize every match. With a limit, rank only matches
     /// inside the range and retain the best K per query.
+    /// For DE tables set the range before `new_scan` so planning includes
+    /// eligible raw sources. Endpoints can change between range reads.
     pub fn with_distance_range(&mut self, range: VectorDistanceRange) -> &mut Self {
         self.distance_range = Some(range);
         self

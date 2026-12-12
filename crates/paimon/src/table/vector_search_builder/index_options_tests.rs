@@ -144,6 +144,30 @@ impl SearchTaskExecutor for Worker {
             let task = SearchTask::deserialize_with_context(&frame, &context)?;
             let wire: serde_json::Value = serde_json::from_slice(&task.serialize()?).unwrap();
             for query in wire["payload"]["queries"]["queries"].as_array().unwrap() {
+                if query.get("distance_range").is_some() {
+                    // Old workers reject these kinds before decoding queries.
+                    let expected = if wire["payload"].get("splits").is_some() {
+                        "vector-range-rows"
+                    } else if wire["payload"].get("bitmap").is_some() {
+                        "vector-range-index-centroid-bitmap"
+                    } else {
+                        "vector-range-index"
+                    };
+                    assert_eq!(wire["kind"], expected);
+                    let mut stripped = wire.clone();
+                    stripped["payload"]["queries"]["queries"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("distance_range");
+                    let invalid: SearchTask = serde_json::from_value(stripped).unwrap();
+                    assert!(invalid
+                        .execute(&self.table)
+                        .await
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("distance bounds disagree"));
+                }
                 assert!(query.get("index_type").is_none());
                 assert_eq!(
                     query["options"],

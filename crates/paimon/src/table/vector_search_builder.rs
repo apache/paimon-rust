@@ -105,6 +105,8 @@ impl<'a> VectorSearchBuilder<'a> {
     /// Search a single-vector column by inclusive distance bounds. Without
     /// `with_limit`, materialize every match. With a limit, rank only matches
     /// inside the range and retain the best K per query.
+    /// For DE tables set the range before `new_scan` so planning includes
+    /// eligible raw sources. Endpoints can change between range reads.
     pub fn with_distance_range(&mut self, range: VectorDistanceRange) -> &mut Self {
         self.config.write().unwrap().distance_range = Some(range);
         self
@@ -160,7 +162,8 @@ impl<'a> VectorSearchBuilder<'a> {
         Ok(self.with_filter(filter))
     }
 
-    /// Create a query-independent scan. Only the vector column must be configured.
+    /// Create a scan without a query vector or limit. Configure the column,
+    /// range search (if applicable), filters and source options before scanning.
     pub fn new_scan(&self) -> crate::Result<VectorScan> {
         let config = self.config.read().unwrap().clone();
         self.scan_with_config(&config)

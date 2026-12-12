@@ -198,6 +198,14 @@ impl BatchVectorRead {
         let table = self.table_for_plan(&plan)?;
         match &self.reader {
             VectorReadKind::DataEvolution(reader) => {
+                if plan
+                    .planned_for_range
+                    .is_some_and(|range| range != reader.is_range_search())
+                {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: "Cannot reuse a DE vector scan plan across Top-K and range searches. Configure with_distance_range before new_scan and replan".into(),
+                    });
+                }
                 for source in plan.splits() {
                     if let crate::table::SearchScanSplit::Index { index_files, .. } = source {
                         let field_id = crate::table::find_field_id_by_name(

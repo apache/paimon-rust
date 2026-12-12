@@ -262,7 +262,8 @@ fn scheduled_vector_transport_restores_one_shared_raw_filter_per_bitmap() {
         1,
         "encode a shared bitmap once per query batch"
     );
-    let restored = wire.restore().unwrap();
+    let restored = wire.restore(false).unwrap();
+    assert!(wire.restore(true).is_err());
     assert!(restored.iter().all(
         |search| search.options["global-index.diskann.index-columns"] == "embedding"
             && search.options["opaque.parameter"] == "unchanged"
