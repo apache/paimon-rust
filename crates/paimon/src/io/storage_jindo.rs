@@ -418,13 +418,18 @@ impl Service for JindoService {
         path: &str,
         args: OpPresign,
     ) -> OpendalResult<RpPresign> {
-        super::storage_oss::presign_with_properties(
-            self.client.config.properties.clone(),
-            &self.client.bucket,
-            path,
-            args,
-        )
-        .await
+        let mut props = self.client.config.properties.clone();
+        // Jindo stores the scheme separately. The OSS signer defaults to HTTPS
+        // for a bare endpoint, so restore HTTP when Jindo has it configured.
+        if props
+            .get(OSS_HTTPS_ENABLE)
+            .is_some_and(|enabled| enabled.eq_ignore_ascii_case("false"))
+        {
+            if let Some(endpoint) = props.get_mut(OSS_ENDPOINT) {
+                endpoint.insert_str(0, "http://");
+            }
+        }
+        super::storage_oss::presign_with_properties(props, &self.client.bucket, path, args).await
     }
 }
 
@@ -1708,6 +1713,35 @@ mod tests {
                 config.properties.get(OSS_HTTPS_ENABLE).map(String::as_str),
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn presign_preserves_endpoint_protocol_and_port() {
+        for (endpoint, configured, expected) in [
+            ("http://localhost:9000", None, "http"),
+            ("https://localhost:9000", None, "https"),
+            ("https://localhost:9000", Some("false"), "http"),
+            ("http://localhost:9000", Some("true"), "https"),
+            ("localhost:9000", Some("false"), "http"),
+            ("localhost:9000", None, "https"),
+        ] {
+            let mut props = HashMap::from([
+                (OSS_ENDPOINT.to_string(), endpoint.to_string()),
+                ("fs.oss.accessKeyId".into(), "test-key".into()),
+                ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+            ]);
+            if let Some(configured) = configured {
+                props.insert(OSS_HTTPS_ENABLE.to_string(), configured.to_string());
+            }
+            let config = jindo_config_parse(props).unwrap();
+            let op = jindo_config_build(&config, "test-bucket").unwrap();
+            let request = op
+                .presign_read("shared.blob", std::time::Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(request.uri().scheme_str(), Some(expected));
+            assert_eq!(request.uri().port_u16(), Some(9000));
         }
     }
 

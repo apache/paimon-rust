@@ -39,11 +39,14 @@ Send the returned Range header when fetching bytes. The response Content-Range
 uses physical object offsets; a custom player must map them back to the video.
 This URL cannot be used directly as `<video src>` for a shared Blob subrange.
 
-The endpoint must be reachable by the browser. Configure OSS CORS for the
-application origin, GET and Range, and expose Content-Range. Browser-managed
-headers such as Host must be left to the browser. Validate 206 and the returned
-range before feeding bytes to a player. Container and codec support remain the
-player's responsibility.
+Use an HTTPS endpoint reachable by the browser. For Jindo, an explicit
+`fs.oss.https.enable` setting overrides the endpoint scheme. If neither is
+specified, presigning defaults to HTTPS.
+
+Configure OSS CORS for the application origin, GET and Range, and expose
+Content-Range. Browser-managed headers such as Host must be left to the
+browser. Validate 206 and the returned range before feeding bytes to a player.
+Container and codec support remain the player's responsibility.
 
 URLs are bearer credentials. Range is not an authorization boundary: access may
 extend to the entire shared object. Only issue them to callers authorized for
@@ -51,6 +54,9 @@ that object; otherwise keep the backend range proxy. Expiry cannot outlive STS
 credentials. Never return access keys or secret keys to the browser.
 
 Signing uses the reader's FileIO credentials. OSS, Jindo and OSS C++ readers use
-the existing OSS signer; the latter two do not load native libraries to sign.
+the existing OSS signer. Jindo and OSS C++ do not load native libraries to sign.
+All three backends currently require a bucket that accepts OSS Signature V1.
+Setting `fs.oss.region` does not switch `PresignBlob` to Signature V4.
+
 Unsupported storage backends return an error. Descriptors without a known
 length require an object stat before signing.
