@@ -4397,33 +4397,32 @@ async fn test_btree_reader_cache_respects_byte_limit() {
     assert!(cache.state.lock().unwrap().readers.is_empty());
 }
 
+const EPOCH_PATH: &str = "memory:/epoch";
+async fn epoch_storage(first_row: i64) -> (FileIO, IndexManifestEntry) {
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let buf = VecFileWrite::new();
+    let mut writer = BTreeIndexWriter::new(Box::new(buf.clone()), 4096, BlockCompressionType::None);
+    writer.write(Some(&le_int_key(7)), first_row).await.unwrap();
+    writer
+        .write(Some(&le_int_key(9)), 1 - first_row)
+        .await
+        .unwrap();
+    let result = writer.finish().await.unwrap();
+    let bytes = buf.to_vec();
+    let mut entry = make_global_index_entry("same.index", 1, 0, 1, &result.meta);
+    entry.index_file.file_size = bytes.len() as i64;
+    io.new_output(&format!("{EPOCH_PATH}/index/same.index"))
+        .unwrap()
+        .write(bytes::Bytes::from(bytes))
+        .await
+        .unwrap();
+    (io, entry)
+}
+
 #[tokio::test]
 async fn test_btree_data_blocks_isolated_across_storage_epochs() {
-    const PATH: &str = "memory:/epoch";
-    async fn storage(first_row: i64) -> (FileIO, IndexManifestEntry) {
-        let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
-        let buf = VecFileWrite::new();
-        let mut writer =
-            BTreeIndexWriter::new(Box::new(buf.clone()), 4096, BlockCompressionType::None);
-        writer.write(Some(&le_int_key(7)), first_row).await.unwrap();
-        writer
-            .write(Some(&le_int_key(9)), 1 - first_row)
-            .await
-            .unwrap();
-        let result = writer.finish().await.unwrap();
-        let bytes = buf.to_vec();
-        let mut entry = make_global_index_entry("same.index", 1, 0, 1, &result.meta);
-        entry.index_file.file_size = bytes.len() as i64;
-        io.new_output(&format!("{PATH}/index/same.index"))
-            .unwrap()
-            .write(bytes::Bytes::from(bytes))
-            .await
-            .unwrap();
-        (io, entry)
-    }
-
-    let (old, old_entry) = storage(0).await;
-    let (new, new_entry) = storage(1).await;
+    let (old, old_entry) = epoch_storage(0).await;
+    let (new, new_entry) = epoch_storage(1).await;
     assert_eq!(
         old_entry.index_file.file_size,
         new_entry.index_file.file_size
@@ -4432,7 +4431,7 @@ async fn test_btree_data_blocks_isolated_across_storage_epochs() {
     let scan = |io: &FileIO, entry: &IndexManifestEntry, epoch| {
         GlobalIndexScanner::create(
             io,
-            PATH,
+            EPOCH_PATH,
             1,
             i64::MAX,
             i64::MAX,
@@ -4459,4 +4458,75 @@ async fn test_btree_data_blocks_isolated_across_storage_epochs() {
     check(&in_flight, 0).await;
     check(&scan(&old, &old_entry, 0), 0).await;
     check(&current, 1).await;
+}
+
+#[tokio::test]
+async fn test_btree_provider_refresh_between_scan_and_open() {
+    #[derive(Debug)]
+    struct SwitchingProvider {
+        stores: [FileIO; 2],
+        epoch: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::FileIOProvider for SwitchingProvider {
+        async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
+            self.stores[self.epoch.load(AtomicOrdering::SeqCst)].create_static(path)
+        }
+
+        async fn reader_cache_snapshot(&self) -> Result<Option<(FileIO, u64)>> {
+            let epoch = self.epoch.load(AtomicOrdering::SeqCst);
+            Ok(Some((self.stores[epoch].clone(), epoch as u64)))
+        }
+    }
+
+    let (old, entry) = epoch_storage(0).await;
+    let (new, _) = epoch_storage(1).await;
+    let provider = Arc::new(SwitchingProvider {
+        stores: [old, new],
+        epoch: AtomicUsize::new(0),
+    });
+    let io = provider.stores[0].clone().with_provider(provider.clone());
+    let cache = Arc::new(SharedBTreeReaderCache::new(1024 * 1024));
+    let scan = |epoch| {
+        GlobalIndexScanner::create(
+            &io,
+            EPOCH_PATH,
+            1,
+            i64::MAX,
+            i64::MAX,
+            std::slice::from_ref(&entry),
+            &int_schema_fields(),
+        )
+        .unwrap()
+        .unwrap()
+        .with_reader_cache(Arc::clone(&cache), epoch)
+    };
+    let epoch = io.reader_cache_epoch().await.unwrap().unwrap();
+    let scanner = scan(epoch);
+    let predicate = int_eq("id", 0, 7);
+    let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(0, 0)]);
+    // Force a fresh open with the old blocks still warm.
+    let key = cache
+        .state
+        .lock()
+        .unwrap()
+        .readers
+        .peek_lru()
+        .unwrap()
+        .0
+        .clone();
+    let parked = cache.take(&key, epoch).unwrap();
+    provider.epoch.store(1, AtomicOrdering::SeqCst);
+    let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
+    assert!(cache.state.lock().unwrap().readers.is_empty());
+    // A parked old reader must also be bypassed on a cache hit.
+    cache.put(key, parked, epoch);
+    let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
+    let current = scan(io.reader_cache_epoch().await.unwrap().unwrap());
+    let result = current.evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
 }

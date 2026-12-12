@@ -34,7 +34,10 @@ use roaring::RoaringTreemap;
 use std::sync::Arc;
 
 pub(super) enum OpenedGlobalIndexReader {
-    BTree(BTreeIndexReader<BoxedCmp>),
+    BTree {
+        reader: BTreeIndexReader<BoxedCmp>,
+        cacheable: bool,
+    },
     Bitmap(BitmapGlobalIndexReader),
     FM(FMGlobalIndexReader),
     RTree(crate::rtree::RTreeIndexReader),
@@ -48,7 +51,7 @@ impl OpenedGlobalIndexReader {
         data_type: &DataType,
     ) -> std::io::Result<Option<RoaringTreemap>> {
         match self {
-            Self::BTree(reader) => reader.query(op, literals, data_type).await.map(Some),
+            Self::BTree { reader, .. } => reader.query(op, literals, data_type).await.map(Some),
             Self::Bitmap(reader) => reader.query(op, literals, data_type).await.map(Some),
             Self::RTree(reader) => match op {
                 PredicateOperator::BBoxIntersects => reader
@@ -87,7 +90,7 @@ impl OpenedGlobalIndexReader {
         to_inclusive: bool,
     ) -> std::io::Result<RoaringTreemap> {
         match self {
-            Self::BTree(reader) => {
+            Self::BTree { reader, .. } => {
                 reader
                     .range_query(from, to, from_inclusive, to_inclusive)
                     .await
@@ -219,7 +222,11 @@ impl GlobalIndexScanner {
 
         // Each concurrent task owns its reader. Only return it to the shared
         // cache after all predicates for this shard have completed.
-        if let Some(OpenedGlobalIndexReader::BTree(reader)) = reader.take() {
+        if let Some(OpenedGlobalIndexReader::BTree {
+            reader,
+            cacheable: true,
+        }) = reader.take()
+        {
             self.return_reader(
                 entry.resolved_path(&self.table_path),
                 data_type.clone(),
@@ -253,16 +260,26 @@ impl GlobalIndexScanner {
         data_type: &DataType,
     ) -> Result<OpenedGlobalIndexReader> {
         let resolved_path = entry.resolved_path(&self.table_path);
-        if let Some(mut reader) = self.reader_cache.take(
-            &(resolved_path.clone(), data_type.clone()),
-            self.reader_cache_epoch,
-        ) {
-            reader.set_data_block_cache(Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.btree_data_block_cache, |s| &s.btree_cache),
-            ));
-            return Ok(OpenedGlobalIndexReader::BTree(reader));
-        }
+        let (io, cacheable) = self
+            .file_io
+            .reader_for_epoch(self.reader_cache_epoch)
+            .await?;
+        let blocks = if cacheable {
+            let blocks = self
+                .field_options(entry)
+                .map_or(&self.btree_data_block_cache, |s| &s.btree_cache);
+            if let Some(mut reader) = self.reader_cache.take(
+                &(resolved_path.clone(), data_type.clone()),
+                self.reader_cache_epoch.unwrap_or_default(),
+            ) {
+                reader.set_data_block_cache(Arc::clone(blocks));
+                return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
+            }
+            Arc::clone(blocks)
+        } else {
+            // A different generation must neither consume nor populate this scan's cache.
+            Arc::new(super::BTreeDataBlockCache::new(0))
+        };
 
         #[cfg(test)]
         if let Some(probe) = &self.query_io_probe {
@@ -270,7 +287,7 @@ impl GlobalIndexScanner {
         }
 
         // Open new reader
-        let input = self.file_io.new_input(&resolved_path)?;
+        let input = io.new_input(&resolved_path)?;
         let file_size = if entry.file_size > 0 {
             entry.file_size as u64
         } else {
@@ -284,14 +301,11 @@ impl GlobalIndexScanner {
             file_size,
             meta,
             cmp,
-            Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.btree_data_block_cache, |s| &s.btree_cache),
-            ),
+            blocks,
             Arc::from(resolved_path.as_str()),
         )
         .await
-        .map(OpenedGlobalIndexReader::BTree)
+        .map(|reader| OpenedGlobalIndexReader::BTree { reader, cacheable })
         .map_err(|e| crate::Error::DataInvalid {
             message: format!("Failed to open BTree index file: {resolved_path}"),
             source: Some(Box::new(e)),
@@ -499,7 +513,10 @@ impl GlobalIndexScanner {
         data_type: DataType,
         reader: BTreeIndexReader<BoxedCmp>,
     ) {
-        self.reader_cache
-            .put((resolved_path, data_type), reader, self.reader_cache_epoch);
+        self.reader_cache.put(
+            (resolved_path, data_type),
+            reader,
+            self.reader_cache_epoch.unwrap_or_default(),
+        );
     }
 }

@@ -104,12 +104,16 @@ impl RESTTokenFileIO {
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
-        if let Some(file_io) = self.valid_file_io().await {
+        Ok(self.current_snapshot().await?.0)
+    }
+
+    async fn current_snapshot(&self) -> Result<(FileIO, u64)> {
+        if let Some(file_io) = self.valid_snapshot().await {
             return Ok(file_io);
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(file_io) = self.valid_file_io().await {
+        if let Some(file_io) = self.valid_snapshot().await {
             return Ok(file_io);
         }
 
@@ -133,16 +137,16 @@ impl RESTTokenFileIO {
             file_io: file_io.clone(),
             generation,
         });
-        Ok(file_io)
+        Ok((file_io, generation))
     }
 
-    async fn valid_file_io(&self) -> Option<FileIO> {
+    async fn valid_snapshot(&self) -> Option<(FileIO, u64)> {
         self.state
             .read()
             .await
             .as_ref()
             .filter(|state| !Self::is_token_expired(&state.token))
-            .map(|state| state.file_io.clone())
+            .map(|state| (state.file_io.clone(), state.generation))
     }
 
     fn build_static_file_io(&self, token: &RESTToken) -> Result<FileIO> {
@@ -194,14 +198,8 @@ impl RESTTokenFileIO {
 
 #[async_trait::async_trait]
 impl FileIOProvider for RESTTokenFileIO {
-    async fn reader_cache_epoch(&self) -> Result<Option<u64>> {
-        self.current_file_io().await?;
-        Ok(self
-            .state
-            .read()
-            .await
-            .as_ref()
-            .map(|state| state.generation))
+    async fn reader_cache_snapshot(&self) -> Result<Option<(FileIO, u64)>> {
+        self.current_snapshot().await.map(Some)
     }
 
     async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {

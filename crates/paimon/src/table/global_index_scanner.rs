@@ -243,7 +243,7 @@ pub(crate) struct GlobalIndexScanner {
     schema_fields: Vec<DataField>,
     /// Cache of opened BTree readers, keyed by resolved path and key type.
     reader_cache: Arc<SharedBTreeReaderCache>,
-    reader_cache_epoch: u64,
+    reader_cache_epoch: Option<u64>,
     /// Serialize use of each BTree reader across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
@@ -465,7 +465,7 @@ impl GlobalIndexScanner {
             coverage_by_field,
             schema_fields: schema_fields.to_vec(),
             reader_cache: Arc::new(SharedBTreeReaderCache::new(usize::MAX)),
-            reader_cache_epoch: 0,
+            reader_cache_epoch: None,
             btree_file_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             query_io_probe: None,
@@ -479,7 +479,7 @@ impl GlobalIndexScanner {
             &mut self.btree_data_block_cache,
         );
         self.reader_cache = cache;
-        self.reader_cache_epoch = epoch;
+        self.reader_cache_epoch = Some(epoch);
         self
     }
 

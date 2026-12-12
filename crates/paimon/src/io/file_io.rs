@@ -87,11 +87,10 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     /// Rename requires both paths to resolve to the same shared service instance.
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)>;
 
-    /// Return the current generation of reader credentials, refreshing them
-    /// first if needed. The generation must increase when existing handles
-    /// become stale. `None` disables cross-scan reader reuse for providers
-    /// that cannot identify when their existing file handles become stale.
-    async fn reader_cache_epoch(&self) -> crate::Result<Option<u64>> {
+    /// Atomically snapshot a static storage handle and its monotonically
+    /// increasing generation. Advance the generation when handles become
+    /// stale or paths change targets. Return None to disable cross-scan reuse.
+    async fn reader_cache_snapshot(&self) -> crate::Result<Option<(FileIO, u64)>> {
         Ok(None)
     }
 
@@ -449,8 +448,26 @@ impl FileIO {
     pub(crate) async fn reader_cache_epoch(&self) -> crate::Result<Option<u64>> {
         match &self.backend {
             FileIOBackend::Storage(_) => Ok(Some(0)),
-            FileIOBackend::Provider(provider) => provider.reader_cache_epoch().await,
+            FileIOBackend::Provider(provider) => Ok(provider
+                .reader_cache_snapshot()
+                .await?
+                .map(|(_, epoch)| epoch)),
         }
+    }
+
+    /// Pin the backend before checking out a reader. A refresh after this
+    /// point cannot redirect metadata or data reads to a different target.
+    pub(crate) async fn reader_for_epoch(&self, epoch: Option<u64>) -> crate::Result<(Self, bool)> {
+        let (FileIOBackend::Provider(provider), Some(expected)) = (&self.backend, epoch) else {
+            return Ok((self.clone(), true));
+        };
+        if let Some((mut snapshot, actual)) = provider.reader_cache_snapshot().await? {
+            if matches!(snapshot.backend, FileIOBackend::Storage(_)) {
+                snapshot.cache = self.cache.clone();
+                return Ok((snapshot, actual == expected));
+            }
+        }
+        Ok((self.clone(), false))
     }
 
     /// Attach an externally managed block cache.
