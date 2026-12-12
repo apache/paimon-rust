@@ -28,15 +28,17 @@ use super::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::var_len::{decode_var_int, decode_var_long};
 use crate::btree::{compute_crc32, decompress_block, BlockCompressionType};
+#[cfg(test)]
+use crate::io::index_cache::IndexCacheBudget;
+use crate::io::index_cache::{IndexCache, IndexReadContext};
 use crate::io::FileRead;
 use crate::spec::{like_match, DataType, Datum, PredicateOperator};
 #[cfg(test)]
 use bytes::Bytes;
 use roaring::RoaringTreemap;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct DictionaryBlockMeta {
@@ -45,7 +47,7 @@ struct DictionaryBlockMeta {
 }
 
 #[derive(Clone)]
-struct DictionaryEntry {
+pub(crate) struct DictionaryEntry {
     key: Vec<u8>,
     bitmap_block: BlockInfo,
 }
@@ -56,11 +58,31 @@ struct Footer {
     index_block: BlockInfo,
 }
 
-pub(crate) struct BitmapGlobalIndexReader {
-    reader: Box<dyn FileRead>,
+pub(crate) struct BitmapFileIndex {
     footer: Footer,
     dictionary_blocks: Vec<DictionaryBlockMeta>,
-    dictionary_block_cache: Mutex<HashMap<BlockInfo, Arc<Vec<DictionaryEntry>>>>,
+}
+
+impl BitmapFileIndex {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.dictionary_blocks.capacity() * std::mem::size_of::<DictionaryBlockMeta>()
+            + self
+                .dictionary_blocks
+                .iter()
+                .map(|b| b.first_key.capacity())
+                .sum::<usize>()
+    }
+}
+
+pub(crate) type BitmapCache = IndexCache<BitmapFileIndex, Vec<DictionaryEntry>>;
+pub(crate) type BitmapReadContext = IndexReadContext<BitmapFileIndex, Vec<DictionaryEntry>>;
+
+pub(crate) struct BitmapGlobalIndexReader {
+    reader: Box<dyn FileRead>,
+    index: Arc<BitmapFileIndex>,
+    cache: Arc<BitmapCache>,
+    cache_key: Arc<str>,
 }
 
 /// A key comparator for this reader's `io::Result` signatures.
@@ -79,15 +101,44 @@ fn io_key_comparator(
 }
 
 impl BitmapGlobalIndexReader {
+    #[cfg(test)]
     pub(crate) async fn open(reader: Box<dyn FileRead>, file_size: u64) -> io::Result<Self> {
-        let footer = read_footer(reader.as_ref(), file_size).await?;
-        let index_block = read_compressible_block(reader.as_ref(), footer.index_block).await?;
-        let dictionary_blocks = read_index_block(&index_block)?;
+        let context = Arc::new(BitmapCache::new(IndexCacheBudget {
+            metadata: 0,
+            blocks: usize::MAX,
+        }))
+        .context();
+        Self::open_with_context(reader, file_size, &context).await
+    }
+
+    pub(crate) async fn open_with_context(
+        reader: Box<dyn FileRead>,
+        file_size: u64,
+        context: &BitmapReadContext,
+    ) -> io::Result<Self> {
+        let (cache, cache_key) = context.for_file(reader.as_ref(), file_size);
+        let index = cache
+            .metadata
+            .get_or_try_insert_with(
+                Some(Arc::clone(&cache_key)),
+                cache_key.len(),
+                || async {
+                    let footer = read_footer(reader.as_ref(), file_size).await?;
+                    let bytes =
+                        read_compressible_block(reader.as_ref(), footer.index_block).await?;
+                    Ok::<_, io::Error>(Arc::new(BitmapFileIndex {
+                        footer,
+                        dictionary_blocks: read_index_block(&bytes)?,
+                    }))
+                },
+                BitmapFileIndex::retained_bytes,
+            )
+            .await?;
         Ok(Self {
             reader,
-            footer,
-            dictionary_blocks,
-            dictionary_block_cache: Mutex::new(HashMap::new()),
+            index,
+            cache,
+            cache_key,
         })
     }
 
@@ -294,11 +345,12 @@ impl BitmapGlobalIndexReader {
     }
 
     async fn is_null(&self) -> io::Result<RoaringTreemap> {
-        self.read_bitmap(self.footer.null_rows_block).await
+        self.read_bitmap(self.index.footer.null_rows_block).await
     }
 
     async fn is_not_null(&self) -> io::Result<RoaringTreemap> {
-        self.read_bitmap(self.footer.non_null_rows_block).await
+        self.read_bitmap(self.index.footer.non_null_rows_block)
+            .await
     }
 
     async fn equal(&self, key: &[u8], data_type: &DataType) -> io::Result<RoaringTreemap> {
@@ -345,7 +397,7 @@ impl BitmapGlobalIndexReader {
         predicate: impl Fn(&[u8]) -> io::Result<bool>,
     ) -> io::Result<RoaringTreemap> {
         let mut result = RoaringTreemap::new();
-        for block_meta in &self.dictionary_blocks {
+        for block_meta in &self.index.dictionary_blocks {
             for entry in self.read_dictionary_block(block_meta.block).await?.iter() {
                 if predicate(&entry.key)? {
                     result |= self.read_bitmap(entry.bitmap_block).await?;
@@ -378,14 +430,14 @@ impl BitmapGlobalIndexReader {
         key: &[u8],
         compare: impl Fn(&[u8], &[u8]) -> io::Result<Ordering>,
     ) -> io::Result<Option<&DictionaryBlockMeta>> {
-        if self.dictionary_blocks.is_empty() {
+        if self.index.dictionary_blocks.is_empty() {
             return Ok(None);
         }
         let mut low = 0usize;
-        let mut high = self.dictionary_blocks.len();
+        let mut high = self.index.dictionary_blocks.len();
         while low < high {
             let mid = (low + high) / 2;
-            if compare(&self.dictionary_blocks[mid].first_key, key)? != Ordering::Greater {
+            if compare(&self.index.dictionary_blocks[mid].first_key, key)? != Ordering::Greater {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -393,23 +445,35 @@ impl BitmapGlobalIndexReader {
         }
         Ok(low
             .checked_sub(1)
-            .and_then(|index| self.dictionary_blocks.get(index)))
+            .and_then(|index| self.index.dictionary_blocks.get(index)))
     }
 
     async fn read_dictionary_block(
         &self,
         block: BlockInfo,
     ) -> io::Result<Arc<Vec<DictionaryEntry>>> {
-        if let Some(entries) = self
-            .dictionary_block_cache
-            .lock()
-            .map_err(|_| io::Error::other("Bitmap dictionary block cache lock was poisoned"))?
-            .get(&block)
-            .cloned()
-        {
-            return Ok(entries);
-        }
+        self.cache
+            .blocks
+            .get_or_try_insert_with(
+                Some((Arc::clone(&self.cache_key), block.offset, block.length)),
+                self.cache_key.len(),
+                || self.load_dictionary_block(block),
+                |entries| {
+                    std::mem::size_of_val(entries)
+                        + entries.capacity() * std::mem::size_of::<DictionaryEntry>()
+                        + entries
+                            .iter()
+                            .map(|entry| entry.key.capacity())
+                            .sum::<usize>()
+                },
+            )
+            .await
+    }
 
+    async fn load_dictionary_block(
+        &self,
+        block: BlockInfo,
+    ) -> io::Result<Arc<Vec<DictionaryEntry>>> {
         let bytes = read_compressible_block(self.reader.as_ref(), block).await?;
         let mut cursor = Cursor::new(bytes.as_slice());
         let entry_count = decode_var_int(&mut cursor)?;
@@ -429,12 +493,7 @@ impl BitmapGlobalIndexReader {
                 bitmap_block: block_info(offset, length)?,
             });
         }
-        let entries = Arc::new(entries);
-        let mut cache = self
-            .dictionary_block_cache
-            .lock()
-            .map_err(|_| io::Error::other("Bitmap dictionary block cache lock was poisoned"))?;
-        Ok(Arc::clone(cache.entry(block).or_insert(entries)))
+        Ok(Arc::new(entries))
     }
 
     async fn read_bitmap(&self, block: BlockInfo) -> io::Result<RoaringTreemap> {
@@ -526,6 +585,12 @@ async fn read_compressible_block(reader: &dyn FileRead, block: BlockInfo) -> io:
         .read(block.offset..block.offset + (block.length + BLOCK_TRAILER_LENGTH) as u64)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
+    if bytes.len() != block.length + BLOCK_TRAILER_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid bitmap block length",
+        ));
+    }
     let block_bytes = &bytes[..block.length];
     let trailer = &bytes[block.length..block.length + BLOCK_TRAILER_LENGTH];
     let compression_type = BlockCompressionType::from_persistent_id(trailer[0])?;
@@ -657,7 +722,7 @@ mod tests {
         .await
         .unwrap();
         let mut entries = Vec::new();
-        for block in &reader.dictionary_blocks {
+        for block in &reader.index.dictionary_blocks {
             entries.extend(
                 reader
                     .read_dictionary_block(block.block)
@@ -773,8 +838,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(reader.dictionary_blocks.len(), 1);
-        let dictionary = reader.dictionary_blocks[0].block;
+        assert_eq!(reader.index.dictionary_blocks.len(), 1);
+        let dictionary = reader.index.dictionary_blocks[0].block;
         let dictionary_range = dictionary.offset
             ..dictionary.offset + (dictionary.length + BLOCK_TRAILER_LENGTH) as u64;
 
@@ -910,9 +975,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(reader.dictionary_blocks.len(), 1);
+        assert_eq!(reader.index.dictionary_blocks.len(), 1);
         let keys = reader
-            .read_dictionary_block(reader.dictionary_blocks[0].block)
+            .read_dictionary_block(reader.index.dictionary_blocks[0].block)
             .await
             .unwrap()
             .iter()
@@ -1023,7 +1088,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(reader.dictionary_blocks.len() > 1);
+        assert!(reader.index.dictionary_blocks.len() > 1);
 
         let cases = [
             (PredicateOperator::Eq, vec![negative_nan], vec![0, 1, 2]),
@@ -1034,6 +1099,7 @@ mod tests {
             ),
             (PredicateOperator::Eq, vec![negative_one], vec![3]),
         ];
+        let mut seen = std::collections::HashSet::new();
         for (op, literals, expected) in cases {
             let key = serialize_bitmap_datum(&literals[0], &data_type);
             let cmp = io_key_comparator(&data_type);
@@ -1042,11 +1108,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .block;
-            let was_cached = reader
-                .dictionary_block_cache
-                .lock()
-                .unwrap()
-                .contains_key(&expected_block);
+            let was_cached = !seen.insert(expected_block);
             ranges.lock().unwrap().clear();
 
             let actual = reader

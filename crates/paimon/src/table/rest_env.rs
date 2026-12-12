@@ -986,8 +986,8 @@ mod tests {
             &second.file_format_metadata_cache()
         ));
         assert!(Arc::ptr_eq(
-            &first.blob_index_cache(),
-            &second.blob_index_cache()
+            &first.global_index_cache,
+            &second.global_index_cache
         ));
     }
 }

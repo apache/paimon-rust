@@ -40,7 +40,6 @@ mod block;
 mod bloom_filter;
 mod composite_key;
 mod composite_predicate;
-mod data_block_cache;
 mod footer;
 pub(crate) mod key_serde;
 mod meta;
@@ -59,12 +58,12 @@ pub(crate) use block::{
 pub use composite_key::serialize_composite_key;
 pub(crate) use composite_key::CompositeKeyCodec;
 pub(crate) use composite_predicate::{CompositePlan, MAX_INTERVALS};
-pub(crate) use data_block_cache::BTreeDataBlockCache;
 pub use footer::BTreeFileFooter;
 pub use key_serde::{make_key_comparator, serialize_datum};
 pub use meta::BTreeIndexMeta;
 pub use query::IndexQuery;
 pub use reader::BTreeIndexReader;
+pub(crate) use reader::{BTreeCache, BTreeReadContext};
 pub(crate) use sst_file::{read_block_from_bytes, SstFileWriter};
 pub use writer::BTreeIndexWriter;
 

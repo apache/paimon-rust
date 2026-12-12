@@ -79,7 +79,7 @@ mod tests {
                 self.bytes.len() as u64,
                 meta,
                 options,
-                Arc::new(FMReadContext::new(options.cache_size, Arc::clone(cache))),
+                Arc::new(FMReadContext::new(Arc::clone(cache))),
             )
             .await
         }
@@ -300,15 +300,14 @@ mod tests {
             assert!(file.take_reads() > 0);
         }
         file.key = Some("store/index");
-        for cache_size in [0, 1, 1, options.cache_size] {
-            let opts = FMReadOptions {
-                cache_size,
-                ..options
-            };
-            file.open(&cache, &meta, opts).await.unwrap();
-            assert!(file.take_reads() > 0);
+        for budget in [0, 1] {
+            let tiny = Arc::new(FMIndexCache::new(budget));
+            for _ in 0..2 {
+                file.open(&tiny, &meta, options).await.unwrap();
+                assert!(file.take_reads() > 0);
+            }
         }
-        // A budget switch must not evict an in-flight reader's working set.
+        file.open(&cache, &meta, options).await.unwrap();
         first.is_null().await.unwrap();
         assert_eq!(file.take_reads(), 0);
     }
@@ -504,7 +503,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let options = FMReadOptions::default();
-        let context = Arc::new(FMReadContext::new(options.cache_size, Arc::default()));
+        let context = Arc::new(FMReadContext::new(Arc::default()));
 
         futures::future::try_join_all((0..16).map(|_| {
             FMGlobalIndexReader::open_with_context(

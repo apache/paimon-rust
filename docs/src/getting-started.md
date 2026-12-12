@@ -486,20 +486,28 @@ unsupported. After failed invalidation or rename, verify storage state and use
 a fresh cache directory before resuming sharing. Allow disk headroom for up to
 eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
-### Parsed Parquet Metadata Cache
+### In-memory metadata and global index caches
+
+Set these options when creating a catalog. All tables in the catalog share
+the same budgets. Set either size to `0` to disable the corresponding cache.
+These limits are independent of the local cache for raw file bytes.
+
+| Catalog option | Default | Memory allocation |
+| --- | --- | --- |
+| `cache.global-index.max-size` | `256 MiB` | Half for BTree, one quarter for Bitmap and multivalue together, and one quarter for FM. |
+| `file-format.metadata-cache.max-size` | `128 MiB` | Half for decoded BLOB indexes. ROW gets one quarter of the remaining budget, capped at `32 MiB`. Parquet gets the rest. |
+
+BTree and Bitmap each reserve 10% of their budget for footers and block
+directories. The rest holds decoded data or dictionary blocks. Bitmap
+postings and BLOB payloads are read on demand. Only readers with a stable
+storage identity can reuse decoded global indexes across scans.
 
 Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only equal budgets share
-a pool; this is not a process-wide memory limit. Shared hits perform an uncached
-one-byte storage-access check; readers without that check reload metadata.
-ROW metadata and BLOB indexes remain context-local. This is independent of
-`local-cache.shared`, which shares disk blocks across processes.
-
-### BLOB Index Cache
-
-Decoded `.blob` indexes are cached per catalog. Set
-`cache.blob-index.max-size` to control the budget (default `64 MiB`; `0`
-disables caching). BLOB payloads are not cached.
+across catalogs in one process (default `false`). Only equal budgets share
+a pool. Shared hits perform an uncached one-byte storage-access check.
+Readers without that check reload metadata. ROW metadata, BLOB indexes and
+decoded global indexes stay local to the catalog. The separate
+`local-cache.shared` option controls disk block sharing across processes.
 
 ### Manage Databases
 

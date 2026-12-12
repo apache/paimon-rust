@@ -20,12 +20,12 @@
 //! Layout reference:
 //! `org.apache.paimon.format.row.RowFormatWriter` in paimon-java.
 
-use super::metadata_cache::FileMetadataCache;
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
 use crate::arrow::{
     build_target_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_type_to_arrow,
     paimon_type_to_arrow_field, variant_arrow_type,
 };
+use crate::io::metadata_cache::FileMetadataCache;
 use crate::io::{FileFormatMetadataCacheContext, FileRead, FileWrite, OutputFile};
 use crate::spec::{CoreOptions, DataField, DataType, IntType, VarBinaryType, VariantType};
 use crate::table::{ArrowRecordBatchStream, RowRange};

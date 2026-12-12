@@ -38,13 +38,14 @@ use std::sync::Arc;
 #[test]
 fn multivalue_field_options_override_bitmap_reader_defaults() {
     let options = HashMap::from([
+        ("bitmap-index.cache-size".into(), "invalid default".into()),
         (
             "bitmap-index.fallback-scan-max-size".into(),
             "invalid default".into(),
         ),
         (
             "fields.tags.index-options".into(),
-            r#"{"fallback-scan-max-size":"1 mb"}"#.into(),
+            r#"{"fallback-scan-max-size":"1 mb","cache-size":"ignored"}"#.into(),
         ),
     ]);
     let fields = vec![DataField::new(
@@ -121,7 +122,6 @@ async fn shared_field_options_control_range_read_fallback() {
             1,
             0,
             0,
-            0,
             &entries,
             &fields,
             FMReadOptions::default(),
@@ -137,7 +137,7 @@ async fn shared_field_options_control_range_read_fallback() {
         ),
         (
             "fields.id.index-options".into(),
-            r#"{"fallback-scan-max-size":"1 mb"}"#.into(),
+            r#"{"fallback-scan-max-size":"1 mb","cache-size":"ignored"}"#.into(),
         ),
         (
             "fields.unrelated.index-options".into(),
@@ -145,7 +145,7 @@ async fn shared_field_options_control_range_read_fallback() {
         ),
         (
             "fields.other.index-options".into(),
-            r#"{"fallback-scan-max-size":0}"#.into(),
+            r#"{"fallback-scan-max-size":0,"cache-size":0}"#.into(),
         ),
     ]);
     let defaults = GlobalIndexScanner::read_defaults(&options, &entries, &fields).unwrap();
@@ -155,7 +155,6 @@ async fn shared_field_options_control_range_read_fallback() {
         &path,
         1,
         core.btree_index_fallback_scan_max_size().unwrap(),
-        core.btree_index_data_block_cache_size().unwrap(),
         0,
         &entries,
         &fields,
@@ -165,6 +164,14 @@ async fn shared_field_options_control_range_read_fallback() {
     .unwrap()
     .with_field_options(&options, &entries)
     .unwrap();
+    assert_eq!(
+        scanner.field_read_options[&format!("{path}/index/{name}")].btree_fallback,
+        1024 * 1024
+    );
+    assert_eq!(
+        scanner.field_read_options[&format!("{path}/index/other.index")].btree_fallback,
+        0
+    );
     assert_eq!(
         scanner
             .evaluate(&predicate)
@@ -844,7 +851,6 @@ async fn evaluate_global_index_fast_with_fallback_size(
         search_mode: GlobalIndexSearchMode::Fast,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size,
         fm_read_options: FMReadOptions::default(),
         next_row_id: None,
@@ -1306,7 +1312,6 @@ async fn test_btree_all_match_coverage_nulls_and_boolean_siblings() {
             search_mode: mode,
             global_index_thread_num: 2,
             btree_fallback_scan_max_size: 0,
-            btree_data_block_cache_size: 128 * 1024 * 1024,
             bitmap_fallback_scan_max_size: 0,
             fm_read_options: FMReadOptions::default(),
             next_row_id: Some(220),
@@ -1596,7 +1601,6 @@ async fn test_btree_equality_skips_redundant_not_null() {
             search_mode: GlobalIndexSearchMode::Full,
             global_index_thread_num: 2,
             btree_fallback_scan_max_size: i64::MAX,
-            btree_data_block_cache_size: 0,
             bitmap_fallback_scan_max_size: i64::MAX,
             fm_read_options: FMReadOptions::default(),
             next_row_id: Some(count + 10),
@@ -1837,7 +1841,6 @@ async fn test_scalar_optimization_empty_range_never_opens_index() {
                 search_mode: mode,
                 global_index_thread_num: 2,
                 btree_fallback_scan_max_size: 0,
-                btree_data_block_cache_size: 128 * 1024 * 1024,
                 bitmap_fallback_scan_max_size: 0,
                 fm_read_options: FMReadOptions::default(),
                 next_row_id: Some(220),
@@ -3350,7 +3353,6 @@ async fn test_evaluate_global_index_full_mode_includes_unindexed_tail() {
         search_mode: GlobalIndexSearchMode::Full,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: FMReadOptions::default(),
         next_row_id: Some(150),
@@ -3409,7 +3411,6 @@ async fn test_evaluate_global_index_and_uses_evaluated_field_coverage_for_raw_fa
         search_mode: GlobalIndexSearchMode::Full,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: FMReadOptions::default(),
         next_row_id: Some(100),
@@ -3445,7 +3446,6 @@ async fn test_evaluate_global_index_detail_mode_uses_data_ranges() {
         search_mode: GlobalIndexSearchMode::Detail,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: FMReadOptions::default(),
         next_row_id: Some(150),

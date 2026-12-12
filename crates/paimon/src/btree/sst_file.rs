@@ -232,6 +232,12 @@ impl SstFileWriter {
 /// The bytes must contain exactly: block_data (handle.size) + trailer (5 bytes).
 pub fn read_block_from_bytes(bytes: &[u8], size: u32) -> io::Result<BlockReader> {
     let size = size as usize;
+    if bytes.len().checked_sub(BLOCK_TRAILER_LENGTH) != Some(size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid BTree block length",
+        ));
+    }
     let trailer = BlockTrailer::read_from(&bytes[size..size + BLOCK_TRAILER_LENGTH])?;
     let block_data = &bytes[..size];
 

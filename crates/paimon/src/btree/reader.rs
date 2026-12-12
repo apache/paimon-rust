@@ -23,14 +23,14 @@
 //! - On-demand null bitmap reading
 //! - IN / NOT IN queries
 
-use crate::btree::block::{BlockHandle, BlockReader};
+use crate::btree::block::{BlockHandle, BlockReader, BLOCK_TRAILER_LENGTH};
 use crate::btree::bloom_filter::BloomFilter;
-use crate::btree::data_block_cache::{BTreeDataBlockCache, DataBlockCacheKey};
 use crate::btree::footer::{BTreeFileFooter, BloomFilterHandle, BTREE_FOOTER_ENCODED_LENGTH};
 use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::meta::BTreeIndexMeta;
 use crate::btree::posting_list;
 use crate::btree::sst_file::{read_block_from_bytes, SstFileReader};
+use crate::io::index_cache::{IndexCache, IndexReadContext};
 use crate::io::FileRead;
 use crate::spec::murmur_hash::hash_bytes;
 use roaring::RoaringTreemap;
@@ -43,6 +43,14 @@ struct LazyBloomFilter {
     handle: BloomFilterHandle,
     filter: OnceCell<BloomFilter>,
 }
+
+pub(crate) struct BTreeFileIndex {
+    footer: BTreeFileFooter,
+    sst_reader: SstFileReader,
+}
+
+pub(crate) type BTreeReadContext = IndexReadContext<BTreeFileIndex, BlockReader>;
+pub(crate) type BTreeCache = IndexCache<BTreeFileIndex, BlockReader>;
 
 /// `slice::sort_by` with a fallible comparator. The first failure is reported and the
 /// resulting order is unspecified, so the caller must not use the slice afterwards.
@@ -67,17 +75,15 @@ fn try_sort_by<T>(
 /// BTree index reader with on-demand async block loading.
 pub struct BTreeIndexReader<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
     reader: Box<dyn FileRead>,
-    sst_reader: SstFileReader,
-    null_bitmap_handle: Option<BlockHandle>,
+    index: Arc<BTreeFileIndex>,
     // Keep lazy synchronization state from inflating enums that embed this reader.
     null_bitmap: Box<OnceCell<RoaringTreemap>>,
     min_key: Option<Vec<u8>>,
     max_key: Option<Vec<u8>>,
     key_comparator: F,
     bloom_filter: Option<LazyBloomFilter>,
-    file_version: u32,
-    data_block_cache: Arc<BTreeDataBlockCache>,
-    data_block_cache_file: Arc<str>,
+    cache: Arc<BTreeCache>,
+    cache_key: Arc<str>,
 }
 
 impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
@@ -90,25 +96,60 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         meta: &BTreeIndexMeta,
         key_comparator: F,
     ) -> io::Result<Self> {
-        Self::open_with_data_block_cache(
+        Self::open_with_cache(
             reader,
             file_size,
             meta,
             key_comparator,
-            Arc::new(BTreeDataBlockCache::new(0)),
+            Arc::new(BTreeCache::new(Default::default())),
             Arc::from(""),
         )
         .await
     }
 
-    pub(crate) async fn open_with_data_block_cache(
+    pub(crate) async fn open_with_cache(
         reader: Box<dyn FileRead>,
         file_size: u64,
         meta: &BTreeIndexMeta,
         key_comparator: F,
-        data_block_cache: Arc<BTreeDataBlockCache>,
-        data_block_cache_file: Arc<str>,
+        cache: Arc<BTreeCache>,
+        cache_key: Arc<str>,
     ) -> io::Result<Self> {
+        let index = cache
+            .metadata
+            .get_or_try_insert_with(
+                Some(Arc::clone(&cache_key)),
+                cache_key.len(),
+                || Self::read_file_index(reader.as_ref(), file_size),
+                |index| {
+                    std::mem::size_of_val(index) + index.sst_reader.index_block().retained_bytes()
+                },
+            )
+            .await?;
+        let bloom_filter = index
+            .footer
+            .bloom_filter_handle
+            .map(|handle| LazyBloomFilter {
+                handle,
+                filter: OnceCell::new(),
+            });
+        Ok(Self {
+            reader,
+            index,
+            null_bitmap: Box::new(OnceCell::new()),
+            min_key: meta.first_key.clone(),
+            max_key: meta.last_key.clone(),
+            key_comparator,
+            bloom_filter,
+            cache,
+            cache_key,
+        })
+    }
+
+    async fn read_file_index(
+        reader: &dyn FileRead,
+        file_size: u64,
+    ) -> io::Result<Arc<BTreeFileIndex>> {
         if file_size < BTREE_FOOTER_ENCODED_LENGTH as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -123,34 +164,28 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
         let footer = BTreeFileFooter::read_footer(&footer_bytes)?;
-        let bloom_filter = footer.bloom_filter_handle.map(|handle| LazyBloomFilter {
-            handle,
-            filter: OnceCell::new(),
-        });
 
         // 2. Read index block
         let idx = &footer.index_block_handle;
-        let idx_end = idx.offset + idx.full_block_size() as u64;
+        let idx_end = idx
+            .offset
+            .checked_add(u64::from(idx.size) + BLOCK_TRAILER_LENGTH as u64)
+            .filter(|end| *end <= footer_start)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid BTree index block range",
+                )
+            })?;
         let index_bytes = reader
             .read(idx.offset..idx_end)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
         let index_block = read_block_from_bytes(&index_bytes, idx.size)?;
-        let sst_reader = SstFileReader::from_index_block(index_block);
-
-        Ok(Self {
-            reader,
-            sst_reader,
-            null_bitmap_handle: footer.null_bitmap_handle,
-            null_bitmap: Box::new(OnceCell::new()),
-            min_key: meta.first_key.clone(),
-            max_key: meta.last_key.clone(),
-            key_comparator,
-            bloom_filter,
-            file_version: footer.version,
-            data_block_cache,
-            data_block_cache_file,
-        })
+        Ok(Arc::new(BTreeFileIndex {
+            footer,
+            sst_reader: SstFileReader::from_index_block(index_block),
+        }))
     }
 
     /// Load the null bitmap (row ids of null keys) on first access.
@@ -161,7 +196,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
     pub async fn null_bitmap(&self) -> io::Result<&RoaringTreemap> {
         self.null_bitmap
             .get_or_try_init(|| async {
-                match &self.null_bitmap_handle {
+                match &self.index.footer.null_bitmap_handle {
                     Some(handle) => read_null_bitmap(self.reader.as_ref(), handle).await,
                     None => Ok(RoaringTreemap::new()),
                 }
@@ -200,7 +235,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         };
 
         let cmp = |left: &[u8], right: &[u8]| self.compare(left, right);
-        let index_block = self.sst_reader.index_block();
+        let index_block = self.index.sst_reader.index_block();
         let (_, mut index_iter) = index_block.seek_and_iter(min_key, &cmp)?;
         let mut result = RoaringTreemap::new();
 
@@ -212,7 +247,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 let (key, value, next_offset) = block.read_entry_at(offset);
                 offset = next_offset;
                 if predicate(key) {
-                    posting_list::add_to(value, self.file_version, &mut result)?;
+                    posting_list::add_to(value, self.index.footer.version, &mut result)?;
                 }
             }
         }
@@ -255,7 +290,11 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                     .compare_key(key, &plan.codec)
                     .map_err(key_comparison_io_error)
             };
-            let (_, mut index_iter) = self.sst_reader.index_block().seek_and_iter(&[], &cmp)?;
+            let (_, mut index_iter) = self
+                .index
+                .sst_reader
+                .index_block()
+                .seek_and_iter(&[], &cmp)?;
             let mut first = true;
             while let Some((_, handle_bytes)) = index_iter.next() {
                 let handle = BlockHandle::decode(handle_bytes)?;
@@ -290,7 +329,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                         done = true;
                         break;
                     }
-                    posting_list::add_to(value, self.file_version, &mut result)?;
+                    posting_list::add_to(value, self.index.footer.version, &mut result)?;
                 }
                 if done {
                     break;
@@ -319,7 +358,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         }
 
         // Seek in index block to find the first data block that may contain `from`
-        let index_block = self.sst_reader.index_block();
+        let index_block = self.index.sst_reader.index_block();
         let (_, mut index_iter) = index_block.seek_and_iter(from, &cmp)?;
 
         // First data block: seek within it
@@ -394,29 +433,42 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 return Ok(true);
             }
 
-            posting_list::add_to(value, self.file_version, result)?;
+            posting_list::add_to(value, self.index.footer.version, result)?;
         }
         Ok(false)
     }
 
     /// Read a data block from the file on demand.
     async fn read_data_block(&self, handle: &BlockHandle) -> io::Result<Arc<BlockReader>> {
-        let key = DataBlockCacheKey {
-            file: Arc::clone(&self.data_block_cache_file),
-            offset: handle.offset,
-            size: handle.size,
-        };
-        if let Some(block) = self.data_block_cache.get(&key) {
-            return Ok(block);
-        }
-        let end = handle.offset + handle.full_block_size() as u64;
-        let bytes = self
-            .reader
-            .read(handle.offset..end)
+        self.cache
+            .blocks
+            .get_or_try_insert_with(
+                Some((
+                    Arc::clone(&self.cache_key),
+                    handle.offset,
+                    handle.size as usize,
+                )),
+                self.cache_key.len(),
+                || async {
+                    let end = handle
+                        .offset
+                        .checked_add(u64::from(handle.size) + BLOCK_TRAILER_LENGTH as u64)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid BTree data block range",
+                            )
+                        })?;
+                    let bytes = self
+                        .reader
+                        .read(handle.offset..end)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    Ok(Arc::new(read_block_from_bytes(&bytes, handle.size)?))
+                },
+                |block| std::mem::size_of_val(block) + block.retained_bytes(),
+            )
             .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let block = Arc::new(read_block_from_bytes(&bytes, handle.size)?);
-        Ok(self.data_block_cache.put(key, block))
     }
 
     async fn bloom_might_contain(&self, key: &[u8]) -> io::Result<bool> {
@@ -481,7 +533,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             return Ok(RoaringTreemap::new());
         }
 
-        let index_block = self.sst_reader.index_block();
+        let index_block = self.index.sst_reader.index_block();
         let (_, mut index_iter) = index_block.seek_and_iter(key, &cmp)?;
         let Some((_last_key, handle_bytes)) = index_iter.next() else {
             return Ok(RoaringTreemap::new());
@@ -491,7 +543,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         let (found, mut entry_iter) = block.seek_and_iter(key, &cmp)?;
         let mut result = RoaringTreemap::new();
         if let (true, Some((_entry_key, value))) = (found, entry_iter.next()) {
-            posting_list::add_to(value, self.file_version, &mut result)?;
+            posting_list::add_to(value, self.index.footer.version, &mut result)?;
         }
         Ok(result)
     }
@@ -603,7 +655,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
 
         // The index block is already resident in memory. Resolve every target key to its first
         // possible data block and coalesce adjacent targets that share the same block handle.
-        let index_block = self.sst_reader.index_block();
+        let index_block = self.index.sst_reader.index_block();
         let mut target_blocks: Vec<(BlockHandle, Vec<&[u8]>)> = Vec::new();
         for key in bloom_matches {
             let (_, mut index_iter) = index_block.seek_and_iter(key, &cmp)?;
@@ -628,7 +680,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             for key in block_keys {
                 let (found, mut entry_iter) = block.seek_and_iter(key, &cmp)?;
                 if let (true, Some((_entry_key, value))) = (found, entry_iter.next()) {
-                    posting_list::add_to(value, self.file_version, &mut result)?;
+                    posting_list::add_to(value, self.index.footer.version, &mut result)?;
                 }
             }
         }

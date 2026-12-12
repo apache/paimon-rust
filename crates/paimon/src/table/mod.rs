@@ -25,6 +25,7 @@ mod batch_vector_search_builder;
 pub(crate) mod bin_pack;
 mod bitmap_global_index_format;
 mod bitmap_global_index_reader;
+pub(crate) use bitmap_global_index_reader::BitmapCache;
 mod bitmap_global_index_writer;
 #[cfg(test)]
 mod blob_consumer_tests;

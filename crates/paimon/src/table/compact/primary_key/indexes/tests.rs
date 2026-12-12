@@ -117,7 +117,6 @@ async fn scalar_payloads_address_nulls_and_tombstones_by_physical_ordinal() {
             &location,
             1,
             i64::MAX,
-            128 * 1024 * 1024,
             i64::MAX,
             entries,
             table.schema().fields(),
