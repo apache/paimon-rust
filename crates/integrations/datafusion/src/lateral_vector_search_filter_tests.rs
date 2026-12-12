@@ -201,7 +201,10 @@ fn filtered_exec(table: Table, filter: Predicate) -> (LateralVectorSearchExec, R
         target_schema,
         "embedding".into(),
         Arc::new(Column::new("query_vector", 0)),
-        1,
+        VectorSearchParams {
+            limit: Some(1),
+            ..Default::default()
+        },
         output_schema,
     )
     .with_filter(filter);
