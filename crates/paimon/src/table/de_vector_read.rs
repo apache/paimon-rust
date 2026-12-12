@@ -46,7 +46,8 @@ use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
 };
 use crate::vector_search::{
-    GlobalIndexIOMeta, GlobalIndexResult, ScoredRowIds, VectorSearch, VectorSearchTarget,
+    GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRowIds, VectorSearch,
+    VectorSearchTarget,
 };
 use crate::vindex::executor::{
     acquire_process_global_search_permit, drain_indexed_jobs,
@@ -3102,6 +3103,10 @@ fn collect_raw_batch_vector_batch(
         source: None,
     })?;
 
+    let mut range_cosine = (metric == RawVectorMetric::Cosine
+        && vector_searches[0].distance_range.is_some())
+    .then(|| RangeCosine::new(vector_searches.iter().map(|s| s.vector.as_slice())))
+    .transpose()?;
     // The dense kernel produces scores only. Applying the bounds to a
     // reconstructed distance would lose precision near zero.
     let use_dense_matrix = scoring_plan.all_query_indices.len() >= RAW_SCORE_MATRIX_MIN_QUERY_COUNT
@@ -3157,7 +3162,11 @@ fn collect_raw_batch_vector_batch(
         };
         ensure_raw_vector_values_not_null(values, start, end)?;
 
+        if let Some(cosine) = &mut range_cosine {
+            cosine.set_row(&values.values()[start..end])?;
+        }
         let raw_row = RawVectorRow {
+            range_cosine: range_cosine.as_ref(),
             row_id,
             values,
             start,
@@ -3654,6 +3663,7 @@ fn ensure_raw_vector_values_not_null(
 
 #[derive(Clone, Copy)]
 struct RawVectorRow<'a> {
+    range_cosine: Option<&'a RangeCosine>,
     row_id: u64,
     values: &'a Float32Array,
     start: usize,
@@ -3679,12 +3689,11 @@ fn offer_raw_vector_score(
                 (distance, 1.0 / (1.0 + distance))
             }
             RawVectorMetric::Cosine => {
-                let score = cosine_similarity(
-                    &vector_search.vector,
-                    scoring_plan.query_norms.cosine[query_index],
-                    stored,
-                );
-                (1.0 - score.clamp(-1.0, 1.0), score)
+                let distance = row
+                    .range_cosine
+                    .expect("prepared cosine range")
+                    .distance(query_index);
+                (distance, 1.0 - distance)
             }
             RawVectorMetric::InnerProduct => {
                 let score = vector_search
