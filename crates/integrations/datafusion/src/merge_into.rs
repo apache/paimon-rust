@@ -38,13 +38,13 @@ use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::datasource::sink::{DataSink, DataSinkExec};
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{provider_as_source, source_as_provider, MemTable};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::dml::{MergeIntoAction, MergeIntoClause, MergeIntoClauseKind};
 use datafusion::logical_expr::execution_props::ExecutionProps;
-use datafusion::logical_expr::{col, expr::Case, lit, Expr, JoinType, Operator};
+use datafusion::logical_expr::{col, expr::Case, lit, Expr, JoinType, LogicalPlan, Operator};
 use datafusion::physical_expr::{expressions::Column as PhysicalColumn, PhysicalExpr};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan};
@@ -1193,6 +1193,41 @@ pub(crate) fn build_dml_selection_clause(
         clause.push_str(&format!(" LIMIT {limit}"));
     }
     clause
+}
+
+/// Data Evolution UPDATE and DELETE must include matches outside index coverage.
+pub(crate) async fn collect_data_evolution_rows(
+    ctx: &SessionContext,
+    target: &Table,
+    sql: &str,
+) -> DFResult<Vec<RecordBatch>> {
+    let (state, plan) = ctx.sql(sql).await?.into_parts();
+    // The generated SELECT has one FROM target. Rewrite it before optimization,
+    // leaving expression subqueries and the session's read options untouched.
+    let plan = plan.transform_up(|plan| {
+        let LogicalPlan::TableScan(mut scan) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let source = source_as_provider(&scan.source)?;
+        let provider = source
+            .downcast_ref::<PaimonTableProvider>()
+            .filter(|provider| {
+                let table = provider.table();
+                table.identifier() == target.identifier()
+                    && table.location() == target.location()
+                    && table.branch() == target.branch()
+            })
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Expected a scan of Data Evolution target '{}'",
+                    target.identifier()
+                ))
+            })?;
+        scan.source =
+            provider_as_source(Arc::new(provider.clone().with_full_scalar_index_search()));
+        Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+    })?;
+    DataFrame::new(state, plan.data).collect().await
 }
 
 /// Query a table for distinct partition values matching an optional WHERE clause.

@@ -39,8 +39,8 @@ use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
 use crate::merge_into::{
-    build_dml_selection_clause, build_partition_set_from_where, dml_table_alias,
-    extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
+    build_dml_selection_clause, build_partition_set_from_where, collect_data_evolution_rows,
+    dml_table_alias, extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
     project_update_columns, quote_identifier, register_cow_target_table, retry_on_conflict,
     validate_update_columns, TempTableTracker,
 };
@@ -242,7 +242,7 @@ async fn execute_update_once(
     let query_sql = format!(
         "SELECT {select_clause} FROM (SELECT * FROM {table_ref}{selection_clause}) AS {alias}"
     );
-    let batches = ctx.ctx().sql(&query_sql).await?.collect().await?;
+    let batches = collect_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
 
     // 4. Project update columns (rename __upd_X → X)
     let total_count: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
