@@ -29,6 +29,12 @@ use crate::{Error, Result};
 pub trait MemoryPool: std::fmt::Debug + Send + Sync + 'static {
     fn try_reserve(&self, bytes: usize) -> Result<()>;
     fn release(&self, bytes: usize);
+
+    /// Whether the pool is known to have no limit. A pool with a limit, or
+    /// one that cannot tell, returns false.
+    fn is_unbounded(&self) -> bool {
+        false
+    }
 }
 
 /// Exact reservation counters, not measurements of the process's allocations.
@@ -58,6 +64,14 @@ impl MemoryAccount {
             reserved: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         }
+    }
+
+    pub(super) fn is_unbounded(&self) -> bool {
+        self.limit == usize::MAX
+            && self
+                .external
+                .as_ref()
+                .is_none_or(|pool| pool.is_unbounded())
     }
 
     fn try_reserve(&self, bytes: usize) -> Result<()> {

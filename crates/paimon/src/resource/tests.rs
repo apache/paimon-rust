@@ -128,6 +128,52 @@ fn external_pool_failure_rolls_back_local_admission() {
     assert_eq!(pool.released.load(Ordering::Relaxed), 18);
 }
 
+#[derive(Debug)]
+struct UnboundedPool;
+
+impl MemoryPool for UnboundedPool {
+    fn try_reserve(&self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn release(&self, _bytes: usize) {}
+
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn only_a_context_without_any_limit_is_unbounded() {
+    assert!(ResourceContext::builder().build().unwrap().is_unbounded());
+    assert!(ResourceContext::builder()
+        .memory_pool(Arc::new(UnboundedPool))
+        .build()
+        .unwrap()
+        .is_unbounded());
+    assert!(!ResourceContext::builder()
+        .memory_limit(1024)
+        .build()
+        .unwrap()
+        .is_unbounded());
+    assert!(!ResourceContext::builder()
+        .memory_limit(1024)
+        .memory_pool(Arc::new(UnboundedPool))
+        .build()
+        .unwrap()
+        .is_unbounded());
+    // A pool that does not say is not assumed to be unbounded.
+    assert!(!ResourceContext::builder()
+        .memory_pool(Arc::new(EnginePool {
+            limit: usize::MAX,
+            reserved: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        }))
+        .build()
+        .unwrap()
+        .is_unbounded());
+}
+
 #[test]
 fn concurrent_reservations_cannot_overcommit() {
     const THREADS: usize = 16;
