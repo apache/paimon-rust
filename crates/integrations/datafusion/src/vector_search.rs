@@ -293,12 +293,15 @@ impl TableFunctionImpl for VectorSearchFunction {
 
         let inner = PaimonTableProvider::try_new(table)?;
         let mut schema = inner.schema();
+        // PK position reads also append the generated score for ordinary Top-K.
+        if (params.range.is_some() || !inner.table().schema().primary_keys().is_empty())
+            && schema.column_with_name(SEARCH_SCORE_COLUMN).is_some()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "{name}: table already contains reserved column {SEARCH_SCORE_COLUMN}"
+            )));
+        }
         if params.range.is_some() {
-            if schema.column_with_name(SEARCH_SCORE_COLUMN).is_some() {
-                return Err(DataFusionError::Plan(format!(
-                    "{name}: table already contains reserved column {SEARCH_SCORE_COLUMN}"
-                )));
-            }
             let mut fields = schema.fields().to_vec();
             fields.push(Arc::new(Field::new(
                 SEARCH_SCORE_COLUMN,

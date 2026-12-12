@@ -2087,8 +2087,7 @@ mod vector_search_tests {
         assert_eq!(scores(&limited)[1], 0.5);
     }
 
-    #[tokio::test]
-    async fn test_vector_range_search_pk_java_index() {
+    async fn create_pk_vector_search_context() -> (SQLContext, tempfile::TempDir) {
         let (ctx, _, tmp) = create_empty_vector_search_context().await;
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../paimon/testdata/pkvector/pk_vector_ivf_flat");
@@ -2099,7 +2098,55 @@ mod vector_search_tests {
         tar::Archive::new(bytes.as_slice())
             .unpack(tmp.path().join("default.db"))
             .unwrap();
+        (ctx, tmp)
+    }
 
+    #[tokio::test]
+    async fn test_vector_range_search_preserves_real_map_bounds() {
+        let (ctx, _tmp) = create_pk_vector_search_context().await;
+        // The first vector's squared L2 distance is the f32 just above 1.21.
+        // An exact REAL endpoint must survive widening to DOUBLE.
+        for bound in ["CAST(1.21 AS REAL)", "CAST(CAST(1.21 AS REAL) AS DOUBLE)"] {
+            let bounds = format!("map(['min_distance','max_distance'], [{bound},{bound}])");
+            let table = "'pk_items', 'embedding', [1.1,0.0]";
+            for call in [
+                format!("vector_range_search({table}, {bounds})"),
+                format!("vector_search({table}, 1, {bounds})"),
+            ] {
+                let rows = range_rows(&ctx, &format!("SELECT id FROM {call}")).await;
+                assert_eq!(extract_ids_in_order(&rows), [0], "{call}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vector_search_pk_rejects_score_column_collision() {
+        let (ctx, _tmp) = create_pk_vector_search_context().await;
+        range_rows(
+            &ctx,
+            "ALTER TABLE paimon.default.pk_items ADD COLUMN __paimon_search_score REAL",
+        )
+        .await;
+        for call in [
+            "vector_search('pk_items','embedding',[0,0],1)",
+            "vector_range_search('pk_items','embedding',[0,0],'max_distance=1')",
+        ] {
+            let sql = format!("SELECT __paimon_search_score FROM {call}");
+            let err = ctx
+                .sql(&sql)
+                .await
+                .expect_err("a generated score would shadow user data");
+            assert!(
+                err.to_string()
+                    .contains("reserved column __paimon_search_score"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vector_range_search_pk_java_index() {
+        let (ctx, _tmp) = create_pk_vector_search_context().await;
         let table = "'pk_items', 'embedding', [0,0]";
         let range =
             format!("vector_range_search({table}, map(['min_distance', 'max_distance'], [1,9]))");

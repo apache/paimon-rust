@@ -3073,7 +3073,7 @@ score. If no matching index is found, an empty result is returned.
 
 On primary-key (PK) and Data Evolution (DE) tables, use `vector_range_search`
 to collect all matches or pass distance bounds as the fifth argument of
-`vector_search` to keep the nearest K matches **inside** the interval.
+`vector_search` to keep the top K matches **inside** the interval.
 The bounds apply before ranking. Both forms return the projected table
 columns and expose `__paimon_search_score`. The original four-argument
 `vector_search` keeps its existing output schema.
@@ -3104,6 +3104,9 @@ conversion to scores. Range queries accept a single vector per query row.
 For all three metrics, range queries compute distances on unindexed rows
 using the same float32 calculations as IVF-Flat. They compare these
 distances with the supplied float64 bounds, even when a limit is set.
+DE selects the highest float32 scores and breaks ties by smaller row ID.
+PK selects the smallest distances, so it can distinguish distances that
+round to the same score.
 
 A fifth argument to `vector_range_search` sets execution options. A lateral
 join searches once per input vector and keeps each query's scores separate.
@@ -3447,7 +3450,7 @@ Vector and full-text routes are built in and can be combined without enabling ad
 
 When you use a `SQLContext`, `hybrid_search` is registered automatically for every catalog you register — no extra setup is needed.
 
-With a raw DataFusion `SessionContext`, register both with the same call:
+With a raw DataFusion `SessionContext`, register it explicitly:
 
 ```rust
 use paimon_datafusion::register_hybrid_search;
@@ -3565,7 +3568,7 @@ paimon-datafusion = "0.6.0"
 
 When you use a `SQLContext`, `full_text_search` is registered automatically for every catalog you register — no extra setup is needed.
 
-With a raw DataFusion `SessionContext`, register both with the same call:
+With a raw DataFusion `SessionContext`, register it explicitly:
 
 ```rust
 use paimon_datafusion::register_full_text_search;

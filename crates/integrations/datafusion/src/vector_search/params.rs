@@ -160,11 +160,19 @@ fn parse_options(expr: &Expr) -> Result<BTreeMap<String, String>> {
         let values = entries.column(1);
         for i in 0..entries.len() {
             let key = ScalarValue::try_from_array(keys, i)?;
-            let value = ScalarValue::try_from_array(values, i)?.cast_to(&DataType::Utf8)?;
-            insert(
-                key.try_as_str().flatten().ok_or_else(invalid)?,
-                value.try_as_str().flatten().ok_or_else(invalid)?,
-            )?;
+            let key = key.try_as_str().flatten().ok_or_else(invalid)?.trim();
+            let value = ScalarValue::try_from_array(values, i)?;
+            // Preserve the numeric bound when widening REAL to DOUBLE. Formatting a
+            // REAL first may round the endpoint across a stored f32 distance.
+            let value = match (key, &value) {
+                (
+                    "min_distance" | "max_distance",
+                    ScalarValue::Float16(_) | ScalarValue::Float32(_),
+                ) => value.cast_to(&DataType::Float64)?,
+                _ => value,
+            };
+            let text = value.cast_to(&DataType::Utf8)?;
+            insert(key, text.try_as_str().flatten().ok_or_else(invalid)?)?;
         }
     } else {
         return Err(invalid());

@@ -1019,20 +1019,18 @@ def test_register_batch_invalid_catalog():
 
 
 def test_table_functions_registered_with_catalog():
-    """register_catalog auto-registers vector_search / full_text_search as
-    UDTFs. Calling one with the wrong argument count surfaces the function's
-    own validation error, which proves it is registered — an unregistered
-    name would instead fail with 'table function not found'."""
+    """The registered functions should reject a single argument during planning."""
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = SQLContext()
         ctx.register_catalog("paimon", {"warehouse": warehouse})
 
-        for fn in ("vector_search", "full_text_search"):
-            try:
+        for fn, arity in (
+            ("vector_search", "4 or 5"),
+            ("vector_range_search", "4 or 5"),
+            ("full_text_search", "4"),
+        ):
+            with pytest.raises(ValueError, match=rf"{fn} requires {arity} arguments"):
                 ctx.sql(f"SELECT * FROM {fn}('only_one_arg')")
-                pytest.fail(f"expected {fn} to reject a single argument")
-            except Exception as e:
-                assert "requires 4 arguments" in str(e), str(e)
 
 
 def test_register_catalog_discovers_pyjindo(monkeypatch, tmp_path):
