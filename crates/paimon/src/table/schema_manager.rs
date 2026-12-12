@@ -25,7 +25,7 @@ use futures::future::try_join_all;
 use opendal::raw::get_basename;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::OnceCell;
 
 const SCHEMA_DIR: &str = "schema";
 const SCHEMA_PREFIX: &str = "schema-";
@@ -36,27 +36,79 @@ struct SchemaCache {
     loading: HashMap<i64, PendingLoad>,
 }
 
+type LoadResult = Result<Arc<TableSchema>, Arc<crate::Error>>;
+
 #[derive(Debug, Default)]
 struct PendingLoad {
-    gate: Arc<AsyncMutex<()>>,
+    result: Arc<OnceCell<LoadResult>>,
     callers: usize,
 }
 
 struct SchemaLoad<'a> {
     schema_id: i64,
-    gate: Arc<AsyncMutex<()>>,
+    result: Arc<OnceCell<LoadResult>>,
     cache: &'a Mutex<SchemaCache>,
 }
 
 impl Drop for SchemaLoad<'_> {
     fn drop(&mut self) {
+        if self.result.initialized() {
+            return;
+        }
+        // Only cancellations need cleanup. Completion may have detached this
+        // batch and a new caller may already be retrying the same schema.
         let mut cache = self.cache.lock().unwrap();
-        // Register and release callers under the same lock, including on cancellation.
-        let pending = cache.loading.get_mut(&self.schema_id).unwrap();
+        let Some(pending) = cache.loading.get_mut(&self.schema_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&pending.result, &self.result) {
+            return;
+        }
         pending.callers -= 1;
         if pending.callers == 0 {
             cache.loading.remove(&self.schema_id);
         }
+    }
+}
+
+// Error is not Clone. Keep the original cause and storage retry classification
+// when multiple callers need owned errors from the same read.
+fn shared_schema_error(error: Arc<crate::Error>) -> crate::Error {
+    use crate::Error;
+    let error = match Arc::try_unwrap(error) {
+        Ok(original) => return original,
+        Err(shared) => shared,
+    };
+    match error.as_ref() {
+        Error::IoUnexpected { message, source } => Error::IoUnexpected {
+            message: message.clone(),
+            source: Box::new(
+                opendal::Error::new(source.kind(), source.message())
+                    .with_temporary(source.is_temporary())
+                    .with_persistent(source.is_persistent())
+                    .set_source(error),
+            ),
+        },
+        Error::DataInvalid { message, .. } => Error::DataInvalid {
+            message: message.clone(),
+            source: Some(Box::new(error)),
+        },
+        Error::ProcessForkUnsupported { message } => Error::ProcessForkUnsupported {
+            message: message.clone(),
+        },
+        Error::IoUnsupported { message } => Error::IoUnsupported {
+            message: message.clone(),
+        },
+        Error::ConfigInvalid { message } => Error::ConfigInvalid {
+            message: message.clone(),
+        },
+        Error::Unsupported { message } => Error::Unsupported {
+            message: message.clone(),
+        },
+        _ => Error::UnexpectedError {
+            message: error.to_string(),
+            source: Some(Box::new(error)),
+        },
     }
 }
 
@@ -203,23 +255,33 @@ impl SchemaManager {
             pending.callers += 1;
             SchemaLoad {
                 schema_id,
-                gate: pending.gate.clone(),
+                result: pending.result.clone(),
                 cache: &self.cache,
             }
         };
-        let _guard = load.gate.lock().await;
-        if let Some(schema) = self.cached_schema(schema_id) {
-            return Ok(schema);
-        }
+        let result = load
+            .result
+            .get_or_init(|| self.load_schema(schema_id))
+            .await
+            .clone();
+        drop(load);
+        result.map_err(shared_schema_error)
+    }
 
-        let result = self.read_schema(schema_id).await;
-        // A catalog may have supplied the schema while the file read was in flight,
-        // even when the schema file itself does not exist.
+    async fn load_schema(&self, schema_id: i64) -> LoadResult {
+        let result = match self.cached_schema(schema_id) {
+            Some(schema) => Ok(schema),
+            None => self.read_schema(schema_id).await.map(Arc::new),
+        };
         let mut cache = self.cache.lock().unwrap();
+        // Existing callers retain the cell. A later caller can retry a failure
+        // immediately, even before all waiters have observed it.
+        cache.loading.remove(&schema_id);
+        // Prefer a catalog result supplied while the file read was in flight.
         if let Some(schema) = cache.resolved.get(&schema_id) {
             return Ok(schema.clone());
         }
-        let schema = Arc::new(result?);
+        let schema = result.map_err(Arc::new)?;
         cache.resolved.insert(schema_id, schema.clone());
         Ok(schema)
     }
@@ -366,6 +428,67 @@ mod tests {
         });
         assert!(manager.cache.lock().unwrap().loading.is_empty());
         assert_eq!(provider.loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_missing_schema_reads_share_one_failure_then_retry() {
+        let (manager, provider) = counting_schema_manager();
+        let mut reads = Vec::new();
+        for _ in 0..32 {
+            let mut read = Box::pin(manager.schema(0));
+            assert!(futures::poll!(&mut read).is_pending());
+            reads.push(read);
+        }
+        // Allow even the uncoalesced case to finish so the count catches retries.
+        provider.gate.add_permits(32);
+        for read in reads {
+            let crate::Error::IoUnexpected { source, .. } = read.await.unwrap_err() else {
+                panic!("expected a storage error");
+            };
+            assert_eq!(source.kind(), opendal::ErrorKind::NotFound);
+        }
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 1);
+        assert!(manager.cache.lock().unwrap().loading.is_empty());
+
+        let schema = TableSchema::new(0, &Schema::builder().build().unwrap());
+        provider
+            .operator
+            .write(
+                "table/schema/schema-0",
+                serde_json::to_vec(&schema).unwrap(),
+            )
+            .await
+            .unwrap();
+        provider.gate.add_permits(1);
+        assert_eq!(manager.schema(0).await.unwrap().id(), 0);
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_replace_a_pending_waiters_failure() {
+        let (manager, provider) = counting_schema_manager();
+        provider
+            .operator
+            .write("table/schema/schema-0", "invalid JSON")
+            .await
+            .unwrap();
+        let mut first = Box::pin(manager.schema(0));
+        let mut waiter = Box::pin(manager.schema(0));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        provider.gate.add_permits(1);
+        assert!(matches!(first.await, Err(crate::Error::DataInvalid { .. })));
+
+        let mut retry = Box::pin(manager.schema(0));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            futures::poll!(&mut waiter),
+            std::task::Poll::Ready(Err(crate::Error::DataInvalid { .. }))
+        ));
+        assert!(manager.cache.lock().unwrap().loading.contains_key(&0));
+        drop(retry);
+        assert!(manager.cache.lock().unwrap().loading.is_empty());
     }
 
     #[tokio::test]
