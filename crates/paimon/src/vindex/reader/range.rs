@@ -23,9 +23,9 @@ const CHUNK_SIZE: usize = 4096;
 
 fn range_params(
     metadata: &VectorIndexMetadata,
-    band: DistanceBand,
+    band: Option<DistanceBand>,
     params: VectorSearchParams,
-) -> crate::Result<RangeSearchParams> {
+) -> crate::Result<Option<RangeSearchParams>> {
     let error = |message: &str| crate::Error::ConfigInvalid {
         message: message.into(),
     };
@@ -34,10 +34,10 @@ fn range_params(
             Err(error("ivf.nprobe cannot be used for DiskANN range search"))
         }
         (IndexType::DiskAnn, SearchWidth::DiskAnnLSearch) => {
-            Ok(RangeSearchParams::diskann(band, params.width))
+            Ok(band.map(|band| RangeSearchParams::diskann(band, params.width)))
         }
         (IndexType::DiskAnn, SearchWidth::Auto) => {
-            Ok(RangeSearchParams::diskann(band, 1).with_exhaustive(true))
+            Ok(band.map(|band| RangeSearchParams::diskann(band, 1).with_exhaustive(true)))
         }
         (_, SearchWidth::DiskAnnLSearch) => Err(error(
             "diskann.l_search cannot be used for IVF range search",
@@ -45,8 +45,10 @@ fn range_params(
         (_, SearchWidth::IvfNProbe) if params.width == 0 => {
             Err(error("ivf.nprobe must be positive for range search"))
         }
-        (_, SearchWidth::IvfNProbe) => Ok(RangeSearchParams::ivf(band, params.width)),
-        (_, SearchWidth::Auto) => Ok(RangeSearchParams::ivf(band, metadata.nlist)),
+        (_, SearchWidth::IvfNProbe) => {
+            Ok(band.map(|band| RangeSearchParams::ivf(band, params.width)))
+        }
+        (_, SearchWidth::Auto) => Ok(band.map(|band| RangeSearchParams::ivf(band, metadata.nlist))),
     }
 }
 
@@ -68,9 +70,7 @@ impl VindexVectorGlobalIndexReader {
             })?;
         let prepared = prepare_batch_searches(metadata, &self.options, searches, false, None)?;
         let mut results = vec![None; searches.len()];
-        let Some(band) = range.native_band(metadata.metric)? else {
-            return Ok(results);
-        };
+        let band = range.native_band(metadata.metric)?;
         let reader = self
             .reader
             .as_mut()
@@ -79,7 +79,10 @@ impl VindexVectorGlobalIndexReader {
                 source: None,
             })?;
         for (mut group, indices) in group_searches(prepared) {
-            let mut params = range_params(metadata, band, group.params)?;
+            // An empty band still needs the index-specific option checks.
+            let Some(mut params) = range_params(metadata, band, group.params)? else {
+                continue;
+            };
             let limit = group.params.top_k;
             let reduce = |rows: &mut Vec<(u64, f32)>| {
                 if rows.len() > limit {
@@ -93,7 +96,10 @@ impl VindexVectorGlobalIndexReader {
             let parallelism = self.batch_index_parallelism;
             let chunk_size = native_batch_chunk_size(metadata, &group, parallelism);
             let budget = native_batch_memory_reservation(parallelism).max(1);
-            params = params.with_max_working_bytes(budget);
+            // IVF shares the outer admission budget but rejects DiskANN tuning.
+            if metadata.index_type == IndexType::DiskAnn {
+                params = params.with_max_working_bytes(budget);
+            }
             for indices in indices.chunks(chunk_size) {
                 let _permit = acquire_native_batch_memory(budget);
                 let queries: Vec<_> = indices
