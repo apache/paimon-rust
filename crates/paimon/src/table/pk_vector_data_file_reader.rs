@@ -32,6 +32,7 @@ use std::collections::BinaryHeap;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array, ListArray};
 use futures::TryStreamExt;
+use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr};
 
 use crate::spec::{DataField, DataType};
 use crate::table::data_file_reader::DataFileReader;
@@ -216,15 +217,25 @@ impl DataFilePkVectorReaderFactory {
                 for (index, (query, heap)) in
                     prepared_queries.iter().zip(heaps.iter_mut()).enumerate()
                 {
-                    let distance = match &range_cosine {
-                        Some(cosine) => cosine.distance(index),
-                        None => query.compute_distance(vector),
-                    };
-                    if let Some(range) = target.range {
+                    let distance = if let Some(range) = target.range {
+                        // Inclusive endpoints must use the index's accumulation order.
+                        let distance = match metric {
+                            VectorSearchMetric::L2 => fvec_l2sqr(queries[index], vector),
+                            VectorSearchMetric::InnerProduct => {
+                                -fvec_inner_product(queries[index], vector)
+                            }
+                            VectorSearchMetric::Cosine => range_cosine
+                                .as_ref()
+                                .expect("prepared cosine range")
+                                .distance(index),
+                        };
                         if !range.matches_exact(distance, metric == VectorSearchMetric::L2)? {
                             continue;
                         }
-                    }
+                        distance
+                    } else {
+                        query.compute_distance(vector)
+                    };
                     let candidate = PkVectorSearchResult {
                         data_file_name: file.file_name.clone(),
                         row_position: pos,
