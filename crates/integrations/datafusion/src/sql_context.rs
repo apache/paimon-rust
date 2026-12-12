@@ -492,6 +492,11 @@ impl SQLContext {
         }
     }
 
+    /// Current session table overrides, detached from later SET/RESET changes.
+    pub fn table_options(&self) -> HashMap<String, String> {
+        self.dynamic_options.read().unwrap().clone()
+    }
+
     pub(crate) fn dynamic_options(&self) -> &DynamicOptions {
         &self.dynamic_options
     }
