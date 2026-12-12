@@ -4474,9 +4474,15 @@ async fn test_btree_provider_refresh_between_scan_and_open() {
             self.stores[self.epoch.load(AtomicOrdering::SeqCst)].create_static(path)
         }
 
-        async fn reader_cache_snapshot(&self) -> Result<Option<(FileIO, u64)>> {
+        async fn reader_cache_snapshot(
+            &self,
+        ) -> Result<Option<(Arc<dyn crate::io::FileIOProvider>, u64)>> {
             let epoch = self.epoch.load(AtomicOrdering::SeqCst);
-            Ok(Some((self.stores[epoch].clone(), epoch as u64)))
+            let pinned = Self {
+                stores: self.stores.clone(),
+                epoch: AtomicUsize::new(epoch),
+            };
+            Ok(Some((Arc::new(pinned), epoch as u64)))
         }
     }
 

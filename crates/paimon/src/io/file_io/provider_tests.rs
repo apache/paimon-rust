@@ -520,3 +520,55 @@ async fn provider_rename_uses_one_service_and_rejects_other_backends() {
     assert_eq!(second.read("protected").await.unwrap().to_bytes(), "remote");
     assert!(io.exists(dst).await.unwrap());
 }
+
+#[tokio::test]
+async fn pinned_reader_preserves_provider_cache_policy() {
+    #[derive(Clone, Debug)]
+    struct PinnedProvider(FileIO, Option<String>);
+
+    #[async_trait::async_trait]
+    impl FileIOProvider for PinnedProvider {
+        async fn create(&self, path: &str) -> Result<(Operator, String)> {
+            self.0.create_static(path)
+        }
+
+        async fn reader_cache_snapshot(&self) -> Result<Option<(Arc<dyn FileIOProvider>, u64)>> {
+            Ok(Some((Arc::new(self.clone()), 7)))
+        }
+
+        async fn create_with_cache_namespace(
+            &self,
+            path: &str,
+        ) -> Result<(Operator, String, Option<String>)> {
+            let (op, relative) = self.create(path).await?;
+            Ok((op, relative, self.1.clone()))
+        }
+    }
+
+    let storage = FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/table/snapshot/snapshot-1";
+    for namespace in [None, Some("custom".to_string())] {
+        let io = with_memory_cache(
+            storage
+                .clone()
+                .with_provider(Arc::new(PinnedProvider(storage.clone(), namespace.clone()))),
+        );
+        let input = io.new_input(path).unwrap();
+        let reference = input.reader_with_size(5).await.unwrap();
+        assert_eq!(reference.cache_key().is_some(), namespace.is_some());
+        for expected in [7, 6] {
+            let (pinned, reusable) = io.reader_for_epoch(Some(expected)).await.unwrap();
+            assert_eq!(reusable, expected == 7);
+            let pinned_input = pinned.new_input(path).unwrap();
+            let reader = pinned_input.reader_with_size(5).await.unwrap();
+            assert_eq!(reader.cache_key(), reference.cache_key());
+            if namespace.is_none() {
+                let (op, key) = storage.create_static(path).unwrap();
+                op.write(&key, "first").await.unwrap();
+                assert_eq!(pinned_input.read().await.unwrap(), "first");
+                op.write(&key, "later").await.unwrap();
+                assert_eq!(pinned_input.read().await.unwrap(), "later");
+            }
+        }
+    }
+}

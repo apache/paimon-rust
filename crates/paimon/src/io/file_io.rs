@@ -87,10 +87,12 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     /// Rename requires both paths to resolve to the same shared service instance.
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)>;
 
-    /// Atomically snapshot a static storage handle and its monotonically
-    /// increasing generation. Advance the generation when handles become
-    /// stale or paths change targets. Return None to disable cross-scan reuse.
-    async fn reader_cache_snapshot(&self) -> crate::Result<Option<(FileIO, u64)>> {
+    /// Pin a provider and its monotonically increasing generation together.
+    /// The pinned provider must keep routing and cache namespace policy fixed
+    /// for this generation, including paths where caching is disabled. Advance
+    /// the generation when handles, targets or cache policy change.
+    /// Return None to disable cross-scan reader reuse.
+    async fn reader_cache_snapshot(&self) -> crate::Result<Option<(Arc<dyn FileIOProvider>, u64)>> {
         Ok(None)
     }
 
@@ -461,11 +463,9 @@ impl FileIO {
         let (FileIOBackend::Provider(provider), Some(expected)) = (&self.backend, epoch) else {
             return Ok((self.clone(), true));
         };
-        if let Some((mut snapshot, actual)) = provider.reader_cache_snapshot().await? {
-            if matches!(snapshot.backend, FileIOBackend::Storage(_)) {
-                snapshot.cache = self.cache.clone();
-                return Ok((snapshot, actual == expected));
-            }
+        if let Some((pinned, actual)) = provider.reader_cache_snapshot().await? {
+            // Keep path resolution and cache opt-in on the same pinned provider.
+            return Ok((self.clone().with_provider(pinned), actual == expected));
         }
         Ok((self.clone(), false))
     }

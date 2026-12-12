@@ -196,10 +196,30 @@ impl RESTTokenFileIO {
     }
 }
 
+#[derive(Debug)]
+struct PinnedTokenFileIO(FileIO);
+
+#[async_trait::async_trait]
+impl FileIOProvider for PinnedTokenFileIO {
+    async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
+        self.0.create_static(path)
+    }
+
+    async fn create_with_cache_namespace(
+        &self,
+        path: &str,
+    ) -> Result<(opendal::Operator, String, Option<String>)> {
+        let namespace = self.0.cache_namespace_for_path(path)?;
+        let (op, relative_path) = self.0.create_static(path)?;
+        Ok((op, relative_path, Some(namespace)))
+    }
+}
+
 #[async_trait::async_trait]
 impl FileIOProvider for RESTTokenFileIO {
-    async fn reader_cache_snapshot(&self) -> Result<Option<(FileIO, u64)>> {
-        self.current_snapshot().await.map(Some)
+    async fn reader_cache_snapshot(&self) -> Result<Option<(Arc<dyn FileIOProvider>, u64)>> {
+        let (io, generation) = self.current_snapshot().await?;
+        Ok(Some((Arc::new(PinnedTokenFileIO(io)), generation)))
     }
 
     async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
@@ -210,10 +230,9 @@ impl FileIOProvider for RESTTokenFileIO {
         &self,
         path: &str,
     ) -> Result<(opendal::Operator, String, Option<String>)> {
-        let file_io = self.current_file_io().await?;
-        let cache_namespace = file_io.cache_namespace_for_path(path)?;
-        let (op, relative_path) = file_io.create_static(path)?;
-        Ok((op, relative_path, Some(cache_namespace)))
+        PinnedTokenFileIO(self.current_file_io().await?)
+            .create_with_cache_namespace(path)
+            .await
     }
 }
 
@@ -296,6 +315,20 @@ mod tests {
         let file_io = token_file_io.build_file_io().await.unwrap();
 
         assert!(file_io.has_local_cache());
+        let epoch = file_io.reader_cache_epoch().await.unwrap();
+        let (pinned, reusable) = file_io.reader_for_epoch(epoch).await.unwrap();
+        assert!(reusable && pinned.has_local_cache());
+        let path = table_directory.path().join("index/test.index");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"index").unwrap();
+        let path = path.to_str().unwrap();
+        use crate::io::FileRead;
+        let input = file_io.new_input(path).unwrap();
+        let pinned_input = pinned.new_input(path).unwrap();
+        let reader = input.reader_with_size(5).await.unwrap();
+        let pinned_reader = pinned_input.reader_with_size(5).await.unwrap();
+        assert!(reader.cache_key().is_some());
+        assert_eq!(reader.cache_key(), pinned_reader.cache_key());
         server.abort();
     }
 
