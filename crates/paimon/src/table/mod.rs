@@ -363,9 +363,7 @@ impl Table {
         let branch = DEFAULT_MAIN_BRANCH.to_string();
         Self {
             file_io,
-            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new(
-                global_index_scanner::DEFAULT_BTREE_READER_CACHE_BYTES,
-            )),
+            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new()),
             identifier,
             location,
             schema,
@@ -409,9 +407,7 @@ impl Table {
 
         Ok(Self {
             file_io,
-            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new(
-                global_index_scanner::DEFAULT_BTREE_READER_CACHE_BYTES,
-            )),
+            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new()),
             identifier,
             location,
             schema,

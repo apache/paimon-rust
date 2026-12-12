@@ -2604,6 +2604,7 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().fields(),
         )?;
         let core_options = CoreOptions::new(&resolved);
+        let budget = core_options.btree_index_cache_budget()?;
         let evaluation = super::global_index_scanner::GlobalIndexEvaluation {
             file_io: self.table.file_io(),
             table_path: self.table.location().trim_end_matches('/'),
@@ -2613,7 +2614,7 @@ impl<'a> PaimonTableScan<'a> {
             search_mode: settings.search_mode,
             global_index_thread_num: settings.thread_num,
             btree_fallback_scan_max_size: core_options.btree_index_fallback_scan_max_size()?,
-            btree_data_block_cache_size: core_options.btree_index_data_block_cache_size()?,
+            btree_data_block_cache_size: budget.data_bytes,
             bitmap_fallback_scan_max_size: core_options.bitmap_index_fallback_scan_max_size()?,
             fm_read_options: if index_entries
                 .iter()
@@ -2637,7 +2638,7 @@ impl<'a> PaimonTableScan<'a> {
                 evaluation,
                 self.table.schema().options(),
                 Arc::clone(&self.table.btree_reader_cache),
-                epoch,
+                super::global_index_scanner::ReaderCacheVersion { epoch, budget },
             )
             .await
         } else {
@@ -6360,6 +6361,89 @@ mod tests {
             TableSchema::new(0, &schema.build().unwrap()),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn btree_table_scan_respects_cache_budget() {
+        let table =
+            data_evolution_test_table("memory:/budget", two_column_schema(0, "id", "value"));
+        let bytes = include_bytes!("../../testdata/btree/btree_int_100_no_compress.bin");
+        table
+            .file_io()
+            .new_output("memory:/budget/index/test.index")
+            .unwrap()
+            .write(Bytes::from_static(bytes))
+            .await
+            .unwrap();
+        let meta = crate::btree::BTreeIndexMeta::new(
+            Some(0_i32.to_le_bytes().to_vec()),
+            Some(198_i32.to_le_bytes().to_vec()),
+            false,
+        );
+        let entries = [IndexManifestEntry {
+            version: 1,
+            kind: FileKind::Add,
+            partition: vec![],
+            bucket: 0,
+            index_file: IndexFileMeta {
+                index_type: "btree".into(),
+                file_name: "test.index".into(),
+                file_size: bytes.len() as i64,
+                row_count: 100,
+                deletion_vectors_ranges: None,
+                external_path: None,
+                global_index_meta: Some(GlobalIndexMeta {
+                    row_range_start: 0,
+                    row_range_end: 99,
+                    index_field_id: table.schema().fields()[0].id(),
+                    extra_field_ids: None,
+                    source_meta: None,
+                    index_meta: Some(meta.serialize()),
+                }),
+            },
+        }];
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("id", Datum::Int(20))
+            .unwrap();
+        let settings = super::GlobalIndexScanSettings {
+            search_mode: super::GlobalIndexSearchMode::Fast,
+            thread_num: 1,
+        };
+        for (size, ratio, expect_reader) in [
+            ("0", "0.1", false),
+            ("1 mb", "0.25", true),
+            ("1 kb", "0.01", false),
+            ("1 mb", "0", true),
+            ("1 kb", "0", true),
+            ("0", "0", false),
+        ] {
+            let view = table.copy_with_options(HashMap::from([
+                ("btree-index.cache-size".into(), size.into()),
+                ("btree-index.high-priority-pool-ratio".into(), ratio.into()),
+            ]));
+            for _ in 0..2 {
+                let scan =
+                    PaimonTableScan::new(&view, None, vec![predicate.clone()], None, None, None);
+                let ranges = scan
+                    .evaluate_global_index_row_ranges(&diff_snapshot(1), &entries, settings, &[])
+                    .await
+                    .unwrap();
+                assert_eq!(ranges, Some(vec![RowRange::new(10, 10)]));
+                let (readers, blocks) = view.btree_reader_cache.retained_bytes();
+                assert_eq!(
+                    readers > 0,
+                    expect_reader,
+                    "size={size} ratio={ratio} readers={readers}"
+                );
+                let options = view.schema().core_options();
+                assert!(readers + blocks <= options.btree_index_cache_size().unwrap());
+                let budget = options.btree_index_cache_budget().unwrap();
+                assert!(blocks <= budget.data_bytes);
+                if let Some(limit) = budget.reader_bytes {
+                    assert!(readers <= limit);
+                }
+            }
+        }
     }
 
     fn diff_snapshot(snapshot_id: i64) -> Snapshot {

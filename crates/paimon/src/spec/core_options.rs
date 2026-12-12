@@ -348,6 +348,13 @@ pub fn bucket_dir_name(bucket: i32) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BTreeCacheBudget {
+    pub(crate) data_bytes: usize,
+    // None means the two caches share one pool (ratio 0).
+    pub(crate) reader_bytes: Option<usize>,
+}
+
 /// Typed accessors for common table options.
 ///
 /// This mirrors pypaimon's `CoreOptions` pattern while staying lightweight.
@@ -1321,9 +1328,19 @@ impl<'a> CoreOptions<'a> {
     }
 
     pub fn btree_index_data_block_cache_size(&self) -> crate::Result<usize> {
+        Ok(self.btree_index_cache_budget()?.data_bytes)
+    }
+
+    pub(crate) fn btree_index_cache_budget(&self) -> crate::Result<BTreeCacheBudget> {
         let total = self.btree_index_cache_size()?;
-        let high_priority_ratio = self.btree_index_high_priority_pool_ratio()?;
-        Ok((total as f64 * (1.0 - high_priority_ratio)) as usize)
+        let ratio = self.btree_index_high_priority_pool_ratio()?;
+        let data_bytes = ((total as f64 * (1.0 - ratio)) as usize).min(total);
+        let reader_bytes =
+            (ratio > 0.0).then(|| ((total as f64 * ratio) as usize).min(total - data_bytes));
+        Ok(BTreeCacheBudget {
+            data_bytes,
+            reader_bytes,
+        })
     }
 
     pub fn bitmap_index_fallback_scan_max_size(&self) -> crate::Result<i64> {
@@ -3047,6 +3064,12 @@ mod tests {
     fn test_btree_index_data_block_cache_size_matches_java_pool_split() {
         let empty = HashMap::new();
         let defaults = CoreOptions::new(&empty);
+        let budget = defaults.btree_index_cache_budget().unwrap();
+        assert_eq!(
+            budget.reader_bytes,
+            Some((128.0 * 1024.0 * 1024.0 * 0.1) as usize)
+        );
+        assert!(budget.data_bytes + budget.reader_bytes.unwrap() <= 128 * 1024 * 1024);
         assert_eq!(
             defaults.btree_index_data_block_cache_size().unwrap(),
             (128.0 * 1024.0 * 1024.0 * 0.9) as usize
