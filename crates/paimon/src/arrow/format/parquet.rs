@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::metadata_cache::FileMetadataCache;
 use super::shredding::PhysicalFormatWriterFactory;
 use super::{
     timestamp_millis_schema, FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult,
@@ -26,6 +25,7 @@ use crate::arrow::read_budget::ReadPermit;
 use crate::arrow::shredding::map::MapShreddingReadPlan;
 use crate::arrow::shredding::ShreddingReadPlan;
 use crate::arrow::{ReadBudget, RowFilter, RowFilterContext};
+use crate::io::metadata_cache::FileMetadataCache;
 use crate::io::{FileRead, OutputFile};
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{

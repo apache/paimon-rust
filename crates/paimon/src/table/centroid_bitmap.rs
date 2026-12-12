@@ -232,11 +232,20 @@ impl BitmapPredicate {
                                 table_path: table.location().trim_end_matches('/'),
                             }
                             .resolve(&file.file_name, file.external_path.as_deref());
-                            let input = table.file_io().new_input(&path)?.reader().await?;
+                            let size = u64::try_from(file.file_size).map_err(|_| {
+                                centroid_index::invalid("Invalid centroid bitmap file size")
+                            })?;
+                            let input = table
+                                .file_io()
+                                .new_input(&path)?
+                                .reader_with_size(size)
+                                .await?;
+                            let context = table.file_io().global_index_cache.bitmap.context();
                             entry.insert(
-                                BitmapGlobalIndexReader::open(
+                                BitmapGlobalIndexReader::open_with_context(
                                     Box::new(input),
-                                    file.file_size as u64,
+                                    size,
+                                    &context,
                                 )
                                 .await
                                 .map_err(bitmap_error)?,

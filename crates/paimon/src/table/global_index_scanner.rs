@@ -38,11 +38,12 @@ pub(crate) use row_ranges::{
     unindexed_ranges_for_indexed_coverage, RowRangeIndex,
 };
 
+use super::bitmap_global_index_reader::BitmapReadContext;
 use super::global_index_types::{
     normalize_queryable_global_index_type, BITMAP_GLOBAL_INDEX_TYPE, BTREE_GLOBAL_INDEX_TYPE,
     FM_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
 };
-use crate::btree::{BTreeDataBlockCache, BTreeIndexMeta, BTreeIndexReader};
+use crate::btree::{BTreeIndexMeta, BTreeIndexReader, BTreeReadContext};
 use crate::fm_index::{manifest_row_range, FMReadContext, FMReadOptions};
 use crate::io::FileIO;
 use crate::spec::{DataField, FileKind, GlobalIndexSearchMode, IndexManifestEntry, Predicate};
@@ -120,8 +121,8 @@ pub(crate) struct GlobalIndexScanner {
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
-    btree_data_block_cache: Arc<BTreeDataBlockCache>,
-    btree_data_block_cache_size: usize,
+    btree_context: BTreeReadContext,
+    bitmap_context: BitmapReadContext,
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
     fm_read_context: Arc<FMReadContext>,
@@ -149,9 +150,14 @@ struct FieldReadOptions {
     rtree: Option<Arc<crate::rtree::RTreeReadContext>>,
     btree_fallback: i64,
     bitmap_fallback: i64,
-    btree_cache: Arc<BTreeDataBlockCache>,
     fm_options: FMReadOptions,
-    fm_context: Arc<FMReadContext>,
+}
+
+/// Multivalue files use the Bitmap reader but have their own fallback threshold.
+fn apply_multivalue_options(map: &mut HashMap<String, String>) {
+    if let Some(value) = map.get("multivalue-index.fallback-scan-max-size").cloned() {
+        map.insert("bitmap-index.fallback-scan-max-size".into(), value);
+    }
 }
 
 impl GlobalIndexScanner {
@@ -172,7 +178,6 @@ impl GlobalIndexScanner {
             table_path,
             global_index_thread_num,
             btree_fallback_scan_max_size,
-            128 * 1024 * 1024,
             bitmap_fallback_scan_max_size,
             index_entries,
             schema_fields,
@@ -186,7 +191,6 @@ impl GlobalIndexScanner {
         table_path: &str,
         global_index_thread_num: usize,
         btree_fallback_scan_max_size: i64,
-        btree_data_block_cache_size: usize,
         bitmap_fallback_scan_max_size: i64,
         index_entries: &[IndexManifestEntry],
         schema_fields: &[DataField],
@@ -347,14 +351,13 @@ impl GlobalIndexScanner {
             global_index_thread_num,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
-            btree_data_block_cache: Arc::new(BTreeDataBlockCache::new(btree_data_block_cache_size)),
-            btree_data_block_cache_size,
+            btree_context: file_io.global_index_cache.btree.context(),
+            bitmap_context: file_io.global_index_cache.bitmap.context(),
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            fm_read_context: Arc::new(FMReadContext::new(
-                fm_read_options.cache_size,
-                Arc::clone(&file_io.fm_index_cache),
-            )),
+            fm_read_context: Arc::new(FMReadContext::new(Arc::clone(
+                &file_io.global_index_cache.fm,
+            ))),
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
@@ -397,36 +400,26 @@ impl GlobalIndexScanner {
             }
             let resolved =
                 crate::spec::CoreOptions::new(options).global_index_options(kind, field.name())?;
-            if kind == "multivalue" {
-                if let Some(value) = resolved.get("multivalue-index.fallback-scan-max-size") {
-                    defaults.insert("bitmap-index.fallback-scan-max-size".into(), value.clone());
-                }
-            }
             let prefix = format!("{kind}-index.");
             defaults.extend(
                 resolved
                     .into_iter()
                     .filter(|(key, _)| key.starts_with(&prefix)),
             );
+            if kind == "multivalue" {
+                apply_multivalue_options(&mut defaults);
+            }
         }
         Ok(defaults)
     }
 
-    /// Resolve each column/profile once, sharing equal-budget caches across columns and shards.
+    /// Resolve column-specific read settings once per profile.
     pub(super) fn with_field_options(
         mut self,
         options: &HashMap<String, String>,
         entries: &[IndexManifestEntry],
     ) -> Result<Self> {
         let mut resolved = HashMap::new();
-        let mut btree_caches = HashMap::from([(
-            self.btree_data_block_cache_size,
-            Arc::clone(&self.btree_data_block_cache),
-        )]);
-        let mut fm_contexts = HashMap::from([(
-            self.fm_read_options.cache_size,
-            Arc::clone(&self.fm_read_context),
-        )]);
         for entry in entries.iter().filter(|entry| entry.kind == FileKind::Add) {
             let Some(kind) = normalize_queryable_global_index_type(&entry.index_file.index_type)
             else {
@@ -459,11 +452,7 @@ impl GlobalIndexScanner {
                     let mut map = crate::spec::CoreOptions::new(options)
                         .global_index_options(kind, field.name())?;
                     if kind == "multivalue" {
-                        if let Some(value) =
-                            map.get("multivalue-index.fallback-scan-max-size").cloned()
-                        {
-                            map.insert("bitmap-index.fallback-scan-max-size".into(), value);
-                        }
+                        apply_multivalue_options(&mut map);
                     }
                     let core = crate::spec::CoreOptions::new(&map);
                     let fm = if kind == "fm" {
@@ -487,25 +476,7 @@ impl GlobalIndexScanner {
                         } else {
                             self.bitmap_fallback_scan_max_size
                         },
-                        btree_cache: if kind == "btree" {
-                            let size = core.btree_index_data_block_cache_size()?;
-                            Arc::clone(
-                                btree_caches
-                                    .entry(size)
-                                    .or_insert_with(|| Arc::new(BTreeDataBlockCache::new(size))),
-                            )
-                        } else {
-                            Arc::clone(&self.btree_data_block_cache)
-                        },
                         fm_options: fm,
-                        fm_context: Arc::clone(fm_contexts.entry(fm.cache_size).or_insert_with(
-                            || {
-                                Arc::new(FMReadContext::new(
-                                    fm.cache_size,
-                                    Arc::clone(&self.file_io.fm_index_cache),
-                                ))
-                            },
-                        )),
                     });
                     resolved.insert(key, Arc::clone(&settings));
                     settings
@@ -646,7 +617,6 @@ pub(crate) struct GlobalIndexEvaluation<'a> {
     pub(crate) search_mode: GlobalIndexSearchMode,
     pub(crate) global_index_thread_num: usize,
     pub(crate) btree_fallback_scan_max_size: i64,
-    pub(crate) btree_data_block_cache_size: usize,
     pub(crate) bitmap_fallback_scan_max_size: i64,
     pub(crate) fm_read_options: FMReadOptions,
     pub(crate) next_row_id: Option<i64>,
@@ -676,7 +646,6 @@ async fn evaluate_global_index_impl(
         evaluation.table_path,
         evaluation.global_index_thread_num,
         evaluation.btree_fallback_scan_max_size,
-        evaluation.btree_data_block_cache_size,
         evaluation.bitmap_fallback_scan_max_size,
         evaluation.index_entries,
         evaluation.schema_fields,
@@ -707,5 +676,7 @@ async fn evaluate_global_index_impl(
     Ok(Some(super::merge_row_ranges(row_ranges)))
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;

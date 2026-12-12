@@ -34,7 +34,9 @@ struct State<K, V> {
     weight: usize,
 }
 
-pub(super) struct FileMetadataCache<K, V> {
+/// Byte-bounded LRU for immutable file metadata and decoded blocks. Concurrent
+/// callers share a successful load. Failed or cancelled loads remain retryable.
+pub(crate) struct FileMetadataCache<K, V> {
     max_bytes: usize,
     max_entries: usize,
     state: Mutex<State<K, V>>,
@@ -71,7 +73,7 @@ impl<K, V> FileMetadataCache<K, V>
 where
     K: Clone + Eq + Hash,
 {
-    pub(super) fn new(max_bytes: usize, max_entries: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             max_bytes,
             max_entries,
@@ -82,14 +84,19 @@ where
         }
     }
 
-    pub(super) fn entry_weight(key_heap_bytes: usize, value_weight: usize) -> usize {
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.state.lock().unwrap().weight
+    }
+
+    pub(crate) fn entry_weight(key_heap_bytes: usize, value_weight: usize) -> usize {
         std::mem::size_of::<K>()
             .saturating_add(std::mem::size_of::<Entry<V>>())
             .saturating_add(key_heap_bytes)
             .saturating_add(value_weight)
     }
 
-    pub(super) async fn get_or_try_insert_with<E, F, Fut, W>(
+    pub(crate) async fn get_or_try_insert_with<E, F, Fut, W>(
         &self,
         key: Option<K>,
         key_heap_bytes: usize,
@@ -107,7 +114,7 @@ where
         .await
     }
 
-    pub(super) async fn get_or_try_insert_with_admission<E, F, Fut, W>(
+    pub(crate) async fn get_or_try_insert_with_admission<E, F, Fut, W>(
         &self,
         key: Option<K>,
         key_heap_bytes: usize,

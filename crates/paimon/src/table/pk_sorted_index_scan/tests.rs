@@ -460,7 +460,7 @@ async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
 fn per_column_read_options_follow_java_resolution_and_conflicts() {
     let table = table(&[(
         "fields.a.pk-btree.index.options",
-        r#"{"fallback-scan-max-size":"17 kb","cache-size":"0"}"#,
+        r#"{"fallback-scan-max-size":"17 kb"}"#,
     )]);
     let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
     let opts = CoreOptions::new(&defs[0].options);
@@ -468,7 +468,6 @@ fn per_column_read_options_follow_java_resolution_and_conflicts() {
         opts.btree_index_fallback_scan_max_size().unwrap(),
         17 * 1024
     );
-    assert_eq!(opts.btree_index_data_block_cache_size().unwrap(), 0);
     for json in [
         "[]",
         "null",

@@ -22,6 +22,7 @@ use super::format::{
     SharedFileRead, BLOCK_BITS, BLOCK_WORDS, MAX_DATA_BLOCK_UNCOMPRESSED_LENGTH, QUAD_BLOCK_VALUES,
     VALUE_BLOCK_INTS,
 };
+use crate::io::index_cache::index_file_key;
 use crate::io::FileRead;
 use lru::LruCache;
 use roaring::RoaringTreemap;
@@ -36,7 +37,6 @@ const MAX_CONCURRENT_FILE_READS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FMReadOptions {
-    pub(crate) cache_size: usize,
     pub(crate) demand_page_size: usize,
     pub(crate) locate_cost_ratio: f64,
 }
@@ -66,7 +66,6 @@ impl FMReadOptions {
 impl Default for FMReadOptions {
     fn default() -> Self {
         Self {
-            cache_size: 64 * 1024 * 1024,
             demand_page_size: 512 * 1024,
             locate_cost_ratio: 0.001,
         }
@@ -80,57 +79,40 @@ struct PartitionReader {
 
 type SharedCache = Arc<Mutex<DecodedCache>>;
 
-/// Retain a single byte budget per catalog. Scans pin their chosen cache, so
-/// a field with another budget cannot resize an in-flight scan's LRU.
 pub(crate) struct FMIndexCache {
     process_id: u32,
-    active: Mutex<Option<(usize, SharedCache)>>,
-}
-
-impl Default for FMIndexCache {
-    fn default() -> Self {
-        Self {
-            process_id: std::process::id(),
-            active: Mutex::new(None),
-        }
-    }
-}
-
-impl std::fmt::Debug for FMIndexCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FMIndexCache").finish_non_exhaustive()
-    }
+    pub(crate) budget: usize,
+    shared: SharedCache,
 }
 
 impl FMIndexCache {
-    fn acquire(&self, budget: usize) -> SharedCache {
-        let mut slot = self.active.lock().unwrap();
-        if let Some((size, cache)) = slot.as_ref() {
-            if *size == budget {
-                return Arc::clone(cache);
-            }
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            process_id: std::process::id(),
+            budget,
+            shared: Arc::new(Mutex::new(DecodedCache::new(budget))),
         }
-        let cache = Arc::new(Mutex::new(DecodedCache::new(budget)));
-        let previous = slot.replace((budget, Arc::clone(&cache)));
-        drop(slot);
-        drop(previous);
-        cache
+    }
+}
+
+#[cfg(test)]
+impl Default for FMIndexCache {
+    fn default() -> Self {
+        Self::new(64 * 1024 * 1024)
     }
 }
 
 pub(crate) struct FMReadContext {
     catalog: Arc<FMIndexCache>,
-    local: SharedCache,
-    shared: OnceLock<SharedCache>,
+    local: OnceLock<SharedCache>,
     file_reads: Semaphore,
 }
 
 impl FMReadContext {
-    pub(crate) fn new(cache_size: usize, catalog: Arc<FMIndexCache>) -> Self {
+    pub(crate) fn new(catalog: Arc<FMIndexCache>) -> Self {
         Self {
             catalog,
-            local: Arc::new(Mutex::new(DecodedCache::new(cache_size))),
-            shared: OnceLock::new(),
+            local: OnceLock::new(),
             file_reads: Semaphore::new(MAX_CONCURRENT_FILE_READS),
         }
     }
@@ -154,7 +136,7 @@ impl FMGlobalIndexReader {
         manifest_meta: &[u8],
         options: FMReadOptions,
     ) -> io::Result<Self> {
-        let context = Arc::new(FMReadContext::new(options.cache_size, Arc::default()));
+        let context = Arc::new(FMReadContext::new(Arc::default()));
         Self::open_with_context(reader, file_size, manifest_meta, options, context).await
     }
 
@@ -169,20 +151,18 @@ impl FMGlobalIndexReader {
         let reader: SharedFileRead = Arc::from(reader);
         // An immutable storage identity includes the resolved endpoint and
         // object path. A manifest change must always revalidate the container.
-        let identity = reader.cache_key().filter(|key| {
-            !key.is_empty()
-                && options.cache_size > 0
-                && context.catalog.process_id == std::process::id()
-        });
-        let (cache, cache_namespace) = match identity {
+        let identity =
+            if context.catalog.budget > 0 && context.catalog.process_id == std::process::id() {
+                index_file_key(reader.as_ref(), file_size)
+            } else {
+                None
+            };
+        let (cache, cache_namespace) = match identity.as_ref() {
             Some(key) => {
-                let cache = context
-                    .shared
-                    .get_or_init(|| context.catalog.acquire(options.cache_size));
+                let cache = &context.catalog.shared;
                 let namespace = Sha256::new()
                     .chain_update((key.len() as u64).to_le_bytes())
                     .chain_update(key.as_bytes())
-                    .chain_update(file_size.to_le_bytes())
                     .chain_update(manifest_meta)
                     .finalize()
                     .into();
@@ -192,7 +172,10 @@ impl FMGlobalIndexReader {
                 // Unkeyed providers can resolve the same path to different files.
                 let mut namespace = [0; 32];
                 namespace[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-                (Arc::clone(&context.local), namespace)
+                let cache = context.local.get_or_init(|| {
+                    Arc::new(Mutex::new(DecodedCache::new(context.catalog.budget)))
+                });
+                (Arc::clone(cache), namespace)
             }
         };
         let key = CacheKey::Partitions(cache_namespace);
@@ -331,7 +314,7 @@ impl FMGlobalIndexReader {
     }
 
     fn supports_locate(&self) -> bool {
-        self.options.cache_size >= MIN_LOCATE_CACHE_BYTES
+        self.context.catalog.budget >= MIN_LOCATE_CACHE_BYTES
     }
 
     async fn locate(
@@ -593,7 +576,10 @@ impl FMGlobalIndexReader {
         if let Some(hit) = self.cache.lock().unwrap().get(&key(requested)) {
             return Ok(hit);
         }
-        let target = self.options.demand_page_size.min(self.options.cache_size);
+        let target = self
+            .options
+            .demand_page_size
+            .min(self.context.catalog.budget);
         let page = demand_page(blocks, requested, target, |v| info(v).uncompressed_length)?;
         // Coordinate on the untrimmed page so misses for adjacent blocks also share I/O.
         let pending = PendingRead::new(&self.cache, key(page.start));
