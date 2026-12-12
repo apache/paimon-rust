@@ -441,11 +441,20 @@ impl std::fmt::Debug for FileIO {
 
 // Signers add the expiry to the current timestamp. Bound it before any
 // storage access so even an arbitrary C duration cannot overflow that sum.
-pub(crate) fn validate_presign_expiry(expires: std::time::Duration) -> crate::Result<()> {
+pub(crate) fn validate_presign_read(
+    range: &std::ops::Range<u64>,
+    expires: std::time::Duration,
+) -> crate::Result<()> {
     use std::time::Duration;
     if !(Duration::from_secs(1)..=Duration::from_secs(7 * 24 * 60 * 60)).contains(&expires) {
         return Err(Error::DataInvalid {
             message: "Presigned read expiry must be between 1 second and 7 days".into(),
+            source: None,
+        });
+    }
+    if range.is_empty() {
+        return Err(Error::DataInvalid {
+            message: "Presigned reads require a nonempty range".into(),
             source: None,
         });
     }
@@ -517,13 +526,7 @@ impl FileIO {
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
     ) -> crate::Result<opendal::raw::PresignedRequest> {
-        validate_presign_expiry(expires)?;
-        if range.start >= range.end {
-            return Err(Error::DataInvalid {
-                message: "Presigned reads require a nonempty range".into(),
-                source: None,
-            });
-        }
+        validate_presign_read(&range, expires)?;
         let (op, path) = self.create(path).await?;
         Ok(op
             .presign_read_options(

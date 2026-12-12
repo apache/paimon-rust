@@ -114,7 +114,7 @@ impl BlobReader {
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
     ) -> Result<PresignedBlob> {
-        crate::io::validate_presign_expiry(expires)?;
+        crate::io::validate_presign_read(&range, expires)?;
         let stream = self.open_blob(bytes)?;
         let length = match stream.length {
             Some(length) => length,
@@ -129,7 +129,7 @@ impl BlobReader {
                     source: None,
                 })?,
         };
-        if range.start >= range.end || range.end > length {
+        if range.end > length {
             return Err(Error::DataInvalid {
                 message: "Requested range is outside the blob".into(),
                 source: None,

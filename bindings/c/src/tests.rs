@@ -5251,6 +5251,33 @@ fn vector_search_projection_unknown_column_errors_at_execute_read() {
 }
 
 #[test]
+fn blob_reader_presign_rejects_empty_and_reversed_ranges_before_stat() {
+    unsafe {
+        let created = paimon_blob_reader_new(ptr::null(), 0);
+        assert!(created.error.is_null());
+        for length in [100, -1] {
+            // A stat on this missing object would mask the range error.
+            let descriptor = BlobDescriptor::new("memory:/missing".into(), 0, length).serialize();
+            for (start, end) in [(2, 2), (3, 2)] {
+                let result = paimon_blob_reader_presign(
+                    created.reader,
+                    descriptor.as_ptr(),
+                    descriptor.len(),
+                    start,
+                    end,
+                    60,
+                );
+                assert!(!result.error.is_null());
+                assert_eq!((*result.error).code, PaimonErrorCode::InvalidInput as i32);
+                assert!(result.request.data.is_null());
+                paimon_error_free(result.error);
+            }
+        }
+        paimon_blob_reader_free(created.reader);
+    }
+}
+
+#[test]
 fn blob_reader_presign_checks_expiry_before_signing() {
     let options = [
         (c"fs.oss.endpoint", c"https://oss-cn-shanghai.aliyuncs.com"),

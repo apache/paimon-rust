@@ -67,10 +67,35 @@ that object; otherwise keep the backend range proxy. Set the expiry between one 
 seven days, inclusive. STS credentials may expire sooner. Never return access
 keys or secret keys to the browser.
 
-Signing uses the reader's FileIO credentials. OSS, Jindo and OSS C++ readers use
-the existing OSS signer. Jindo and OSS C++ do not load native libraries to sign.
-All three backends currently require a bucket that accepts OSS Signature V1.
-Setting `fs.oss.region` does not switch `PresignBlob` to Signature V4.
+## OSS backend support
 
-Unsupported storage backends return an error. Descriptors without a known
-length require an object stat before signing.
+The published Go package and `make build` include the OpenDAL OSS backend
+(`fs.oss.impl` unset or `legacy`). Selecting `jindo` or `cpp` without the
+corresponding Cargo feature fails when FileIO initializes.
+
+| `fs.oss.impl` | Required feature when building `paimon-c` |
+| --- | --- |
+| `legacy` (default) | Included by default |
+| `jindo` | `paimon/storage-jindo` |
+| `cpp` | `paimon/storage-oss-cpp` |
+
+The following commands enable both optional backends on Linux amd64.
+Run them from the repository root with the default Cargo target directory.
+
+```sh
+cargo build --locked --release -p paimon-c --features paimon/storage-jindo,paimon/storage-oss-cpp
+zstd -19 -f target/release/libpaimon_c.so -o bindings/go/libpaimon_c.linux.amd64.so.zst
+```
+
+Use this local `bindings/go` module in your application, for example through a
+Go `replace` directive. Running `make build` again replaces the custom library
+with the default build.
+
+All three backends use the reader's FileIO credentials and require a bucket
+that accepts OSS Signature V1. Setting `fs.oss.region` does not switch
+`PresignBlob` to Signature V4. Unsupported storage backends return an error.
+
+The `cpp` backend also requires `fs.oss.region` and `fs.oss.cpp.library.path`
+in its configuration. Signing itself does not load the Jindo or OSS C++
+native libraries. Descriptors without a known length require an object stat,
+which can require the native SDK.
