@@ -72,9 +72,15 @@ pub(super) const DEFAULT_BTREE_READER_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Readers are exclusive while in use. A storage credential generation change
 /// drops idle readers, and in-flight scans cannot return older readers.
 pub(super) struct SharedBTreeReaderCache {
-    readers: Mutex<(LruCache<ReaderKey, CachedReader>, usize, u64)>,
+    state: Mutex<ReaderCacheState>,
     max_bytes: usize,
-    data_blocks: Mutex<Option<(usize, Arc<BTreeDataBlockCache>)>>,
+}
+
+struct ReaderCacheState {
+    readers: LruCache<ReaderKey, CachedReader>,
+    bytes: usize,
+    epoch: u64,
+    data_blocks: Option<(usize, Arc<BTreeDataBlockCache>)>,
 }
 
 impl std::fmt::Debug for SharedBTreeReaderCache {
@@ -88,73 +94,72 @@ impl std::fmt::Debug for SharedBTreeReaderCache {
 impl SharedBTreeReaderCache {
     pub(super) fn new(max_bytes: usize) -> Self {
         Self {
-            readers: Mutex::new((LruCache::unbounded(), 0, 0)),
+            state: Mutex::new(ReaderCacheState {
+                readers: LruCache::unbounded(),
+                bytes: 0,
+                epoch: 0,
+                data_blocks: None,
+            }),
             max_bytes,
-            data_blocks: Mutex::new(None),
         }
     }
 
-    fn data_block_cache(&self, max_bytes: usize) -> Arc<BTreeDataBlockCache> {
-        let mut slot = self.data_blocks.lock().unwrap();
-        if let Some((size, cache)) = slot.as_ref() {
-            if *size == max_bytes {
-                return Arc::clone(cache);
+    // Select readers and blocks atomically: the same path can resolve to
+    // different index contents after the storage credentials change.
+    fn attach(&self, epoch: u64, size: usize, blocks: &mut Arc<BTreeDataBlockCache>) {
+        let mut state = self.state.lock().unwrap();
+        if epoch < state.epoch {
+            // A delayed scan keeps its private cache.
+            return;
+        }
+        if epoch == state.epoch {
+            if let Some((budget, cache)) = &state.data_blocks {
+                if *budget == size {
+                    *blocks = Arc::clone(cache);
+                    return;
+                }
             }
-            // Parked readers retain the previous data cache. Drop them before
-            // switching budgets so old caches cannot accumulate on a table.
-            let mut readers = self.readers.lock().unwrap();
-            readers.0.clear();
-            readers.1 = 0;
         }
-        let cache = Arc::new(BTreeDataBlockCache::new(max_bytes));
-        *slot = Some((max_bytes, Arc::clone(&cache)));
-        cache
-    }
-
-    fn set_epoch(&self, epoch: u64) {
-        let mut state = self.readers.lock().unwrap();
-        // A scan can arrive late with a generation older than the one already in use.
-        if epoch > state.2 {
-            state.0.clear();
-            state.1 = 0;
-            state.2 = epoch;
-        }
+        // In-flight scans retain their old blocks until they finish.
+        state.readers.clear();
+        state.bytes = 0;
+        state.epoch = epoch;
+        state.data_blocks = Some((size, Arc::clone(blocks)));
     }
 
     fn take(&self, key: &ReaderKey, epoch: u64) -> Option<BTreeIndexReader<BoxedCmp>> {
-        let mut state = self.readers.lock().unwrap();
-        if state.2 != epoch {
+        let mut state = self.state.lock().unwrap();
+        if state.epoch != epoch {
             return None;
         }
-        let (reader, weight) = state.0.pop(key)?;
-        state.1 = state.1.saturating_sub(weight);
+        let (reader, weight) = state.readers.pop(key)?;
+        state.bytes = state.bytes.saturating_sub(weight);
         Some(reader)
     }
 
     fn put(&self, key: ReaderKey, mut reader: BTreeIndexReader<BoxedCmp>, epoch: u64) {
-        let data_blocks = self.data_blocks.lock().unwrap();
-        if let Some((_, cache)) = data_blocks.as_ref() {
-            // Never retain one scan-scoped block cache per parked reader.
-            reader.set_data_block_cache(Arc::clone(cache));
-        }
         let weight = reader.cache_weight().saturating_add(key.0.capacity());
         if weight > self.max_bytes {
             return;
         }
-        let mut state = self.readers.lock().unwrap();
-        if state.2 != epoch {
+        let mut state = self.state.lock().unwrap();
+        if state.epoch != epoch {
             return;
         }
-        if let Some((_, old_weight)) = state.0.pop(&key) {
-            state.1 = state.1.saturating_sub(old_weight);
+        if let Some((_, cache)) = &state.data_blocks {
+            // Never retain one scan-scoped block cache per parked reader.
+            reader.set_data_block_cache(Arc::clone(cache));
         }
-        state.1 = state.1.saturating_add(weight);
-        state.0.put(key, (reader, weight));
-        while state.1 > self.max_bytes {
-            let Some((_, (_, old_weight))) = state.0.pop_lru() else {
+        if let Some((_, old_weight)) = state.readers.pop(&key) {
+            state.bytes = state.bytes.saturating_sub(old_weight);
+        }
+        state.bytes = state.bytes.saturating_add(weight);
+        state.readers.put(key, (reader, weight));
+        while state.bytes > self.max_bytes {
+            let Some((_, (_, old_weight))) = state.readers.pop_lru() else {
                 break;
             };
-            state.1 = state.1.saturating_sub(old_weight);
+            state.bytes = state.bytes.saturating_sub(old_weight);
         }
     }
 }
@@ -468,8 +473,11 @@ impl GlobalIndexScanner {
     }
 
     fn with_reader_cache(mut self, cache: Arc<SharedBTreeReaderCache>, epoch: u64) -> Self {
-        cache.set_epoch(epoch);
-        self.btree_data_block_cache = cache.data_block_cache(self.btree_data_block_cache_size);
+        cache.attach(
+            epoch,
+            self.btree_data_block_cache_size,
+            &mut self.btree_data_block_cache,
+        );
         self.reader_cache = cache;
         self.reader_cache_epoch = epoch;
         self
