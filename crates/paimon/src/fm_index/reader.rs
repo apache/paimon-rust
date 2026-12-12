@@ -18,17 +18,18 @@
 use super::format::{
     decode_bit_block, decode_int_block, decode_quad_block, read_blocks, read_directory,
     read_footer, read_index_meta, validate_container, BitBlock, BitBlockMeta, BitVectorMeta,
-    BlockInfo, Directory, Footer, IntBlockMeta, IntVectorMeta, QuadBlock, QuadBlockMeta,
-    QuadVectorMeta, SharedFileRead, BLOCK_BITS, BLOCK_WORDS, MAX_DATA_BLOCK_UNCOMPRESSED_LENGTH,
-    QUAD_BLOCK_VALUES, VALUE_BLOCK_INTS,
+    BlockInfo, Directory, Footer, IntVectorMeta, QuadBlock, QuadBlockMeta, QuadVectorMeta,
+    SharedFileRead, BLOCK_BITS, BLOCK_WORDS, MAX_DATA_BLOCK_UNCOMPRESSED_LENGTH, QUAD_BLOCK_VALUES,
+    VALUE_BLOCK_INTS,
 };
 use crate::io::FileRead;
 use lru::LruCache;
 use roaring::RoaringTreemap;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::Semaphore;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const MIN_LOCATE_CACHE_BYTES: usize = BLOCK_WORDS * 8 + (BLOCK_WORDS.div_ceil(64) + 1) * 4 * 4;
 const MAX_CONCURRENT_FILE_READS: usize = 8;
@@ -198,22 +199,24 @@ impl FMGlobalIndexReader {
         let cached = cache.lock().unwrap().get(&key);
         let partitions = match cached {
             Some(CacheValue::Partitions(partitions)) => partitions,
+            _ if identity.is_none() => {
+                Self::load_partitions(&reader, file_size, manifest_meta, &context).await?
+            }
             _ => {
-                let partitions =
-                    Self::load_partitions(&reader, file_size, manifest_meta, &context).await?;
-                if identity.is_some() {
-                    let bytes = std::mem::size_of_val(partitions.as_ref())
-                        + partitions
-                            .iter()
-                            .map(|p| p.directory.heap_bytes())
-                            .sum::<usize>();
-                    cache.lock().unwrap().put(
-                        key,
-                        CacheValue::Partitions(Arc::clone(&partitions)),
-                        bytes,
-                    );
+                let pending = PendingRead::new(&cache, key.clone());
+                let _guard = pending.gate.lock().await;
+                let cached = cache.lock().unwrap().get(&key);
+                if let Some(CacheValue::Partitions(partitions)) = cached {
+                    partitions
+                } else {
+                    let partitions =
+                        Self::load_partitions(&reader, file_size, manifest_meta, &context).await?;
+                    cache
+                        .lock()
+                        .unwrap()
+                        .put(key, CacheValue::Partitions(Arc::clone(&partitions)));
+                    partitions
                 }
-                partitions
             }
         };
         Ok(Self {
@@ -266,8 +269,11 @@ impl FMGlobalIndexReader {
             if !self.should_locate(&partition.directory, interval) {
                 return Ok(None);
             }
+            let mut hits = LocateBlocks::new(&partition.directory);
             for bwt_row in interval.0..interval.1 {
-                let text_position = self.locate(&partition.directory, bwt_row).await?;
+                let text_position = self
+                    .locate(&partition.directory, bwt_row, &mut hits)
+                    .await?;
                 if text_position >= partition.directory.text_length - 1 {
                     return Err(invalid("FM locate returned an invalid text position"));
                 }
@@ -328,17 +334,34 @@ impl FMGlobalIndexReader {
         self.options.cache_size >= MIN_LOCATE_CACHE_BYTES
     }
 
-    async fn locate(&self, directory: &Directory, bwt_row: usize) -> io::Result<usize> {
+    async fn locate(
+        &self,
+        directory: &Directory,
+        bwt_row: usize,
+        hits: &mut LocateBlocks,
+    ) -> io::Result<usize> {
         let mut current = bwt_row;
         let mut steps = 0usize;
-        while !self.bit(&directory.sampled_rows, current).await? {
-            current = self.lf(directory, current).await?;
+        let sample_ordinal = loop {
+            let meta = directory.sampled_rows.block(current)?;
+            let slot = &mut hits.sampled[current / BLOCK_BITS];
+            let block = if let Some(block) = slot.upgrade() {
+                block
+            } else {
+                let block = self.bit_block(&directory.sampled_rows, meta).await?;
+                *slot = Arc::downgrade(&block);
+                block
+            };
+            let local = current - meta.first_bit;
+            if block.get(local)? {
+                break meta.prefix_ones + block.rank_ones(local)?;
+            }
+            current = self.lf(directory, current, hits).await?;
             steps += 1;
             if steps >= directory.sample_rate {
                 return Err(invalid("FM SA locate exceeded its value-sampling bound"));
             }
-        }
-        let sample_ordinal = self.rank_ones(&directory.sampled_rows, current).await?;
+        };
         let sample = self
             .sample_value(&directory.sample_values, sample_ordinal)
             .await?;
@@ -348,13 +371,25 @@ impl FMGlobalIndexReader {
         Ok((sample + steps) % directory.text_length)
     }
 
-    async fn lf(&self, directory: &Directory, position: usize) -> io::Result<usize> {
+    async fn lf(
+        &self,
+        directory: &Directory,
+        position: usize,
+        hits: &mut LocateBlocks,
+    ) -> io::Result<usize> {
         let mut current = position;
         let mut symbol = 0usize;
         for level in 0..directory.level_count {
             let vector = &directory.wavelets[level];
             let meta = vector.block(current)?;
-            let block = self.quad_block(vector, meta).await?;
+            let slot = &mut hits.wavelets[level][current / QUAD_BLOCK_VALUES];
+            let block = if let Some(block) = slot.upgrade() {
+                block
+            } else {
+                let block = self.quad_block(vector, meta).await?;
+                *slot = Arc::downgrade(&block);
+                block
+            };
             let local = current - meta.first_value;
             let digit = block.get(local)?;
             symbol = (symbol << 2) | digit;
@@ -455,42 +490,19 @@ impl FMGlobalIndexReader {
         vector: &QuadVectorMeta,
         meta: &QuadBlockMeta,
     ) -> io::Result<Arc<QuadBlock>> {
-        let key = CacheKey::Block(self.cache_namespace, meta.block, CacheKind::Quad);
-        if let Some(CacheValue::Quad(block)) = self.cache.lock().unwrap().get(&key) {
-            return Ok(block);
-        }
-        let block_index = meta.first_value / QUAD_BLOCK_VALUES;
-        let page = self.missing_page(&vector.blocks, block_index, CacheKind::Quad, |v| v.block)?;
-        let infos = page.iter().map(|value| value.block).collect::<Vec<_>>();
-        let bytes = self.read_blocks(&infos).await?;
-        let mut requested = None;
-        for (page_meta, bytes) in page.iter().zip(bytes) {
-            let page_key = CacheKey::Block(self.cache_namespace, page_meta.block, CacheKind::Quad);
-            let cached = { self.cache.lock().unwrap().get(&page_key) };
-            let block = match cached {
-                Some(CacheValue::Quad(block)) => block,
-                _ => {
-                    let block = Arc::new(decode_quad_block(&bytes, page_meta)?);
-                    self.cache.lock().unwrap().put(
-                        page_key,
-                        CacheValue::Quad(Arc::clone(&block)),
-                        block.retained_size(),
-                    );
-                    block
-                }
-            };
-            if page_meta.first_value == meta.first_value {
-                requested = Some(block);
-            }
-        }
-        requested.ok_or_else(|| invalid("FM demand page missed its requested quad block"))
-    }
-
-    async fn bit(&self, vector: &BitVectorMeta, position: usize) -> io::Result<bool> {
-        let meta = vector.block(position)?;
-        self.bit_block(vector, meta)
+        match self
+            .block(
+                &vector.blocks,
+                meta.first_value / QUAD_BLOCK_VALUES,
+                CacheKind::Quad,
+                |m| m.block,
+                |bytes, m| Ok(CacheValue::Quad(Arc::new(decode_quad_block(bytes, m)?))),
+            )
             .await?
-            .get(position - meta.first_bit)
+        {
+            CacheValue::Quad(block) => Ok(block),
+            _ => unreachable!("quad block cache key"),
+        }
     }
 
     async fn rank_ones(&self, vector: &BitVectorMeta, end: usize) -> io::Result<usize> {
@@ -516,81 +528,39 @@ impl FMGlobalIndexReader {
         vector: &BitVectorMeta,
         meta: &BitBlockMeta,
     ) -> io::Result<Arc<BitBlock>> {
-        let key = CacheKey::Block(self.cache_namespace, meta.block, CacheKind::Bit);
-        if let Some(CacheValue::Bit(block)) = self.cache.lock().unwrap().get(&key) {
-            return Ok(block);
+        match self
+            .block(
+                &vector.blocks,
+                meta.first_bit / BLOCK_BITS,
+                CacheKind::Bit,
+                |m| m.block,
+                |bytes, m| Ok(CacheValue::Bit(Arc::new(decode_bit_block(bytes, m)?))),
+            )
+            .await?
+        {
+            CacheValue::Bit(block) => Ok(block),
+            _ => unreachable!("bit block cache key"),
         }
-        let block_index = meta.first_bit / BLOCK_BITS;
-        let page = self.missing_page(&vector.blocks, block_index, CacheKind::Bit, |v| v.block)?;
-        let infos = page.iter().map(|value| value.block).collect::<Vec<_>>();
-        let bytes = self.read_blocks(&infos).await?;
-        let mut requested = None;
-        for (page_meta, bytes) in page.iter().zip(bytes) {
-            let page_key = CacheKey::Block(self.cache_namespace, page_meta.block, CacheKind::Bit);
-            let cached = { self.cache.lock().unwrap().get(&page_key) };
-            let block = match cached {
-                Some(CacheValue::Bit(block)) => block,
-                _ => {
-                    let block = Arc::new(decode_bit_block(&bytes, page_meta)?);
-                    self.cache.lock().unwrap().put(
-                        page_key,
-                        CacheValue::Bit(Arc::clone(&block)),
-                        block.retained_size(),
-                    );
-                    block
-                }
-            };
-            if page_meta.first_bit == meta.first_bit {
-                requested = Some(block);
-            }
-        }
-        requested.ok_or_else(|| invalid("FM demand page missed its requested bit block"))
     }
 
     async fn sample_value(&self, vector: &IntVectorMeta, position: usize) -> io::Result<usize> {
         let meta = vector.block(position)?;
-        let key = CacheKey::Block(self.cache_namespace, meta.block, CacheKind::Int);
-        let cached = { self.cache.lock().unwrap().get(&key) };
-        let values = match cached {
-            Some(CacheValue::Int(values)) => values,
-            _ => self.load_int_block(vector, meta).await?,
+        let CacheValue::Int(values) = self
+            .block(
+                &vector.blocks,
+                meta.first_value / VALUE_BLOCK_INTS,
+                CacheKind::Int,
+                |m| m.block,
+                |bytes, m| Ok(CacheValue::Int(Arc::new(decode_int_block(bytes, m)?))),
+            )
+            .await?
+        else {
+            unreachable!("sample block cache key")
         };
         values
             .get(position - meta.first_value)
-            .map(|&value| value as usize)
+            .map(|&v| v as usize)
             .ok_or_else(|| invalid("FM sample offset is outside its block"))
-    }
-
-    async fn load_int_block(
-        &self,
-        vector: &IntVectorMeta,
-        meta: &IntBlockMeta,
-    ) -> io::Result<Arc<Vec<u32>>> {
-        let block_index = meta.first_value / VALUE_BLOCK_INTS;
-        let page = self.missing_page(&vector.blocks, block_index, CacheKind::Int, |v| v.block)?;
-        let infos = page.iter().map(|value| value.block).collect::<Vec<_>>();
-        let bytes = self.read_blocks(&infos).await?;
-        let mut requested = None;
-        for (page_meta, bytes) in page.iter().zip(bytes) {
-            let page_key = CacheKey::Block(self.cache_namespace, page_meta.block, CacheKind::Int);
-            let cached = { self.cache.lock().unwrap().get(&page_key) };
-            let values = match cached {
-                Some(CacheValue::Int(values)) => values,
-                _ => {
-                    let values = Arc::new(decode_int_block(&bytes, page_meta)?);
-                    self.cache.lock().unwrap().put(
-                        page_key,
-                        CacheValue::Int(Arc::clone(&values)),
-                        std::mem::size_of_val(values.as_slice()),
-                    );
-                    values
-                }
-            };
-            if page_meta.first_value == meta.first_value {
-                requested = Some(values);
-            }
-        }
-        requested.ok_or_else(|| invalid("FM demand page missed its requested sample block"))
     }
 
     async fn null_rows(&self, select_nulls: bool) -> io::Result<RoaringTreemap> {
@@ -611,25 +581,47 @@ impl FMGlobalIndexReader {
         Ok(result)
     }
 
-    // Avoid reading and decompressing neighboring blocks that survived LRU eviction.
-    fn missing_page<'a, T>(
+    async fn block<T>(
         &self,
-        blocks: &'a [T],
+        blocks: &[T],
         requested: usize,
         kind: CacheKind,
-        block: impl Fn(&T) -> BlockInfo,
-    ) -> io::Result<&'a [T]> {
+        info: fn(&T) -> BlockInfo,
+        decode: fn(&[u8], &T) -> io::Result<CacheValue>,
+    ) -> io::Result<CacheValue> {
+        let key = |i: usize| CacheKey::Block(self.cache_namespace, info(&blocks[i]), kind);
+        if let Some(hit) = self.cache.lock().unwrap().get(&key(requested)) {
+            return Ok(hit);
+        }
         let target = self.options.demand_page_size.min(self.options.cache_size);
-        let page = demand_page(blocks, requested, target, |v| block(v).uncompressed_length)?;
-        let cache = self.cache.lock().unwrap();
-        let cached = |i: usize| {
-            cache.entries.contains(&CacheKey::Block(
-                self.cache_namespace,
-                block(&blocks[i]),
-                kind,
-            ))
+        let page = demand_page(blocks, requested, target, |v| info(v).uncompressed_length)?;
+        // Coordinate on the untrimmed page so misses for adjacent blocks also share I/O.
+        let pending = PendingRead::new(&self.cache, key(page.start));
+        let _guard = pending.gate.lock().await;
+        let page = {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(hit) = cache.get(&key(requested)) {
+                return Ok(hit);
+            }
+            trim_cached_edges(page, requested, |i| cache.entries.contains(&key(i)))
         };
-        Ok(&blocks[trim_cached_edges(page, requested, cached)])
+        let infos = blocks[page.clone()].iter().map(info).collect::<Vec<_>>();
+        let bytes = self.read_blocks(&infos).await?;
+        let mut result = None;
+        for (i, bytes) in page.zip(bytes) {
+            let cached = self.cache.lock().unwrap().get(&key(i));
+            let value = if let Some(value) = cached {
+                value
+            } else {
+                let value = decode(&bytes, &blocks[i])?;
+                self.cache.lock().unwrap().put(key(i), value.clone());
+                value
+            };
+            if i == requested {
+                result = Some(value);
+            }
+        }
+        result.ok_or_else(|| invalid("FM demand page missed its requested block"))
     }
 
     async fn read_blocks(&self, blocks: &[BlockInfo]) -> io::Result<Vec<Vec<u8>>> {
@@ -640,6 +632,30 @@ impl FMGlobalIndexReader {
             .await
             .map_err(|_| io::Error::other("FM file-read concurrency guard was closed"))?;
         read_blocks(self.reader.as_ref(), blocks, self.file_size).await
+    }
+}
+
+// LF walks revisit the same rank blocks many times. A partition-local weak
+// lookup avoids contending on the shared LRU without pinning its payloads.
+struct LocateBlocks {
+    wavelets: Vec<Vec<Weak<QuadBlock>>>,
+    sampled: Vec<Weak<BitBlock>>,
+}
+
+impl LocateBlocks {
+    fn new(directory: &Directory) -> Self {
+        fn slots<T>(len: usize) -> Vec<Weak<T>> {
+            (0..len).map(|_| Weak::new()).collect()
+        }
+
+        Self {
+            wavelets: directory
+                .wavelets
+                .iter()
+                .map(|v| slots(v.blocks.len()))
+                .collect(),
+            sampled: slots(directory.sampled_rows.blocks.len()),
+        }
     }
 }
 
@@ -676,24 +692,21 @@ fn demand_page<T>(
     if requested >= blocks.len() {
         return Err(invalid("FM requested block is outside its vector"));
     }
-    let mut start = 0usize;
-    while start < blocks.len() {
-        let mut end = start;
-        let mut bytes = 0usize;
-        while end < blocks.len() {
-            let block_bytes = size(&blocks[end]);
-            if end > start && bytes.saturating_add(block_bytes) > target_bytes {
-                break;
-            }
-            bytes = bytes.saturating_add(block_bytes);
+    // Directory validation guarantees equal uncompressed lengths except for
+    // the tail. Preserve the greedy grouping when a short tail fits as well.
+    let full = size(&blocks[0]);
+    let width = (target_bytes / full).max(1);
+    let last = blocks.len() - 1;
+    let mut start = requested / width * width;
+    let mut end = (start + width).min(blocks.len());
+    if width * full + size(&blocks[last]) <= target_bytes {
+        if end == last {
             end += 1;
+        } else if start == last && last > 0 {
+            start -= width;
         }
-        if requested < end {
-            return Ok(start..end);
-        }
-        start = end;
     }
-    Err(invalid("FM requested block is outside its demand pages"))
+    Ok(start..end)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -721,6 +734,51 @@ enum CacheValue {
     Int(Arc<Vec<u32>>),
 }
 
+impl CacheValue {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Partitions(p) => {
+                std::mem::size_of_val(p.as_ref())
+                    + p.iter().map(|p| p.directory.heap_bytes()).sum::<usize>()
+            }
+            Self::Quad(b) => b.retained_size(),
+            Self::Bit(b) => b.retained_size(),
+            Self::Int(v) => std::mem::size_of_val(v.as_slice()),
+        }
+    }
+}
+
+// Only misses register a gate. The last participant removes it even on I/O failure
+// or cancellation. Never wait for a file read or a gate while holding the LRU lock.
+struct PendingRead<'a> {
+    cache: &'a Mutex<DecodedCache>,
+    key: CacheKey,
+    gate: Arc<AsyncMutex<()>>,
+}
+
+impl<'a> PendingRead<'a> {
+    fn new(cache: &'a Mutex<DecodedCache>, key: CacheKey) -> Self {
+        let gate = {
+            let mut state = cache.lock().unwrap();
+            let (gate, users) = state.pending.entry(key.clone()).or_default();
+            *users += 1;
+            Arc::clone(gate)
+        };
+        Self { cache, key, gate }
+    }
+}
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap();
+        let (_, users) = cache.pending.get_mut(&self.key).unwrap();
+        *users -= 1;
+        if *users == 0 {
+            cache.pending.remove(&self.key);
+        }
+    }
+}
+
 struct CacheEntry {
     value: CacheValue,
     retained_bytes: usize,
@@ -730,6 +788,7 @@ struct DecodedCache {
     budget: usize,
     retained_bytes: usize,
     entries: LruCache<CacheKey, CacheEntry>,
+    pending: HashMap<CacheKey, (Arc<AsyncMutex<()>>, usize)>,
 }
 
 impl DecodedCache {
@@ -738,6 +797,7 @@ impl DecodedCache {
             budget,
             retained_bytes: 0,
             entries: LruCache::unbounded(),
+            pending: HashMap::new(),
         }
     }
 
@@ -745,7 +805,8 @@ impl DecodedCache {
         self.entries.get(key).map(|entry| entry.value.clone())
     }
 
-    fn put(&mut self, key: CacheKey, value: CacheValue, retained_bytes: usize) {
+    fn put(&mut self, key: CacheKey, value: CacheValue) {
+        let retained_bytes = value.retained_bytes();
         if retained_bytes > self.budget {
             return;
         }
@@ -771,6 +832,31 @@ impl DecodedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_boundaries_match_greedy_reads_including_short_tails() {
+        for count in 1..20 {
+            for tail in 1..=8 {
+                let mut sizes = vec![8usize; count];
+                sizes[count - 1] = tail;
+                for budget in 0..=36 {
+                    let mut start = 0;
+                    while start < count {
+                        let mut end = start + 1;
+                        let mut bytes = sizes[start];
+                        while end < count && bytes + sizes[end] <= budget {
+                            bytes += sizes[end];
+                            end += 1;
+                        }
+                        for i in start..end {
+                            assert_eq!(demand_page(&sizes, i, budget, |&n| n).unwrap(), start..end);
+                        }
+                        start = end;
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn partial_hits_trim_page_edges_without_splitting_the_read() {

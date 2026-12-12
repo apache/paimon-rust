@@ -58,6 +58,7 @@ mod tests {
     impl crate::io::FileRead for CountingFileRead {
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
             Ok(self.bytes.slice(range.start as usize..range.end as usize))
         }
 
@@ -203,6 +204,77 @@ mod tests {
             ..file.clone()
         };
         assert!(short.open(&cache, &meta, options).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_scans_share_cold_metadata_and_demand_reads() {
+        let (bytes, meta) = build(
+            &[Some(b"banana".to_vec()), None, Some(b"cabana".to_vec())],
+            FMWriteOptions {
+                sample_rate: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/concurrent"),
+        };
+        let options = FMReadOptions {
+            locate_cost_ratio: 1.0,
+            ..Default::default()
+        };
+        let mut counts = Vec::new();
+        for scans in [1, 8] {
+            let cache = Arc::<FMIndexCache>::default();
+            let readers = futures::future::try_join_all(
+                (0..scans).map(|_| file.open(&cache, &meta, options)),
+            )
+            .await
+            .unwrap();
+            let metadata_reads = file.take_reads();
+            futures::future::join_all(readers.iter().map(|reader| async move {
+                let rows = reader.contains(b"ana").await.unwrap().unwrap();
+                assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 2]);
+                assert_eq!(
+                    reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                    vec![1]
+                );
+            }))
+            .await;
+            counts.push((metadata_reads, file.take_reads()));
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_cold_load_allows_waiters_to_retry() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/cancel"),
+        };
+        let cache = Arc::<FMIndexCache>::default();
+        let open = || file.open(&cache, &meta, FMReadOptions::default());
+        let mut leader = Box::pin(open());
+        let mut waiter = Box::pin(open());
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(file.take_reads(), 1);
+        drop(leader);
+        let reader = waiter.await.unwrap();
+        let second = open().await.unwrap();
+        file.take_reads();
+        let mut leader = Box::pin(reader.is_null());
+        let mut waiter = Box::pin(second.is_null());
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(file.take_reads(), 1);
+        drop(leader);
+        assert_eq!(waiter.await.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(file.take_reads(), 1);
     }
 
     #[tokio::test]
