@@ -29,8 +29,8 @@ use paimon::table::{CopyOnWriteMergeWriter, Table};
 use crate::error::to_datafusion_error;
 use crate::merge_into::TempTableTracker;
 use crate::merge_into::{
-    build_dml_selection_clause, build_partition_set_from_where, dml_table_alias,
-    extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
+    build_dml_selection_clause, build_partition_set_from_where, collect_data_evolution_rows,
+    dml_table_alias, extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
     register_cow_target_table, retry_on_conflict,
 };
 use crate::primary_key_dml;
@@ -178,7 +178,7 @@ async fn execute_data_evolution_delete_once(
         delete.limit.as_ref(),
     );
     let query_sql = format!("SELECT \"_ROW_ID\" FROM {table_ref}{selection_clause}");
-    let batches = ctx.ctx().sql(&query_sql).await?.collect().await?;
+    let batches = collect_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
 
     let total_count: u64 = batches.iter().map(|batch| batch.num_rows() as u64).sum();
     if total_count == 0 {

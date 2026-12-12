@@ -211,6 +211,14 @@ impl PaimonTableProvider {
         self
     }
 
+    pub(crate) fn with_full_scalar_index_search(mut self) -> Self {
+        self.table = self.table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            "FULL".into(),
+        )]));
+        self
+    }
+
     pub(crate) fn with_primary_key_mutation_snapshot(
         mut self,
         snapshot: Option<&Snapshot>,
