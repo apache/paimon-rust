@@ -20,14 +20,19 @@
 
 use std::sync::Arc;
 
+use arrow_schema::DataType::{Utf8, Utf8View};
+use common::create_sql_context;
 use paimon::{CatalogOptions, FileSystemCatalog, Options};
-use paimon_datafusion::SQLContext;
+use paimon_datafusion::{PaimonCatalogProvider, SQLContext};
 use tempfile::TempDir;
 
-async fn create_sql_context(catalog: Arc<FileSystemCatalog>) -> SQLContext {
-    let mut ctx = SQLContext::new();
-    ctx.register_catalog("paimon", catalog).await.unwrap();
-    ctx
+mod common;
+
+async fn setup_evolved_table() -> (TempDir, SQLContext) {
+    let (tmp, catalog) = common::create_test_env();
+    let ctx = create_sql_context(catalog).await;
+    create_evolved_table(&tmp, &ctx).await;
+    (tmp, ctx)
 }
 
 /// Build a table with two schema versions and one snapshot per version:
@@ -36,14 +41,7 @@ async fn create_sql_context(catalog: Arc<FileSystemCatalog>) -> SQLContext {
 /// The second schema version is written directly as a `schema-1` file (column
 /// DDL beyond options is not needed for this test and keeps it independent of
 /// ALTER TABLE support).
-async fn setup_evolved_table() -> (TempDir, SQLContext) {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let warehouse = format!("file://{}", temp_dir.path().display());
-    let mut options = Options::new();
-    options.set(CatalogOptions::WAREHOUSE, warehouse);
-    let catalog = Arc::new(FileSystemCatalog::new(options).unwrap());
-    let sql_context = create_sql_context(catalog).await;
-
+async fn create_evolved_table(temp_dir: &TempDir, sql_context: &SQLContext) {
     sql_context
         .sql("CREATE TABLE paimon.default.t (id INT, name STRING)")
         .await
@@ -84,8 +82,6 @@ async fn setup_evolved_table() -> (TempDir, SQLContext) {
         .collect()
         .await
         .unwrap();
-
-    (temp_dir, sql_context)
 }
 
 fn column_names(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Vec<String> {
@@ -488,10 +484,7 @@ async fn test_relation_planner_version_as_of_uses_snapshot_schema() {
     assert_eq!(total_rows(&batches), 3);
 }
 
-#[tokio::test]
-async fn test_timestamp_as_of_uses_snapshot_schema() {
-    let (tmp, sql_context) = setup_evolved_table().await;
-
+fn backdate_first_snapshot(tmp: &TempDir) {
     // Both snapshots commit within milliseconds while `TIMESTAMP AS OF` has
     // second precision; rewrite snapshot 1's commit time to a fixed old value
     // so a timestamp between the two snapshots exists.
@@ -505,6 +498,66 @@ async fn test_timestamp_as_of_uses_snapshot_schema() {
         serde_json::from_str(&std::fs::read_to_string(&snapshot1_path).unwrap()).unwrap();
     snapshot1["timeMillis"] = serde_json::json!(86_400_000u64); // 1970-01-02
     std::fs::write(&snapshot1_path, serde_json::to_string(&snapshot1).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn test_time_travel_preserves_string_view_setting() {
+    let (tmp, catalog) = common::create_test_env();
+    let mut ctx = create_sql_context(catalog.clone()).await;
+    create_evolved_table(&tmp, &ctx).await;
+    backdate_first_snapshot(&tmp);
+
+    // SQLContext resolves the catalog by name, while DataFusion holds its Arrow settings.
+    ctx.register_catalog("classic", catalog.clone())
+        .await
+        .unwrap();
+    let provider = PaimonCatalogProvider::new(
+        Some("classic".into()),
+        catalog,
+        Default::default(),
+        ctx.blob_reader_registry(),
+        None,
+    )
+    .with_schema_force_view_types(false);
+    ctx.ctx().register_catalog("classic", Arc::new(provider));
+    common::exec(&ctx, "SET datafusion.sql_parser.dialect = 'databricks'").await;
+
+    for (catalog, expected) in [("paimon", Utf8View), ("classic", Utf8)] {
+        for clause in [
+            "",
+            "VERSION AS OF 1",
+            "TIMESTAMP AS OF '1970-01-03 00:00:00'",
+        ] {
+            let sql = format!(r#"SELECT * FROM {catalog}."default".t {clause}"#);
+            for (route, df) in [
+                ("SQLContext", ctx.sql(&sql).await.unwrap()),
+                ("RelationPlanner", ctx.ctx().sql(&sql).await.unwrap()),
+            ] {
+                assert_eq!(
+                    df.schema().field(1).data_type(),
+                    &expected,
+                    "{route}: {sql}"
+                );
+                let batches = df.collect().await.unwrap();
+                if clause.is_empty() {
+                    assert_eq!(column_names(&batches), ["id", "name", "age"]);
+                    assert_eq!(total_rows(&batches), 5);
+                } else {
+                    assert_eq!(column_names(&batches), ["id", "name"]);
+                    assert_eq!(total_rows(&batches), 3);
+                }
+                for batch in batches {
+                    assert_eq!(batch.column(1).data_type(), &expected, "{route}: {sql}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_timestamp_as_of_uses_snapshot_schema() {
+    let (tmp, sql_context) = setup_evolved_table().await;
+    backdate_first_snapshot(&tmp);
 
     let batches = sql_context
         .sql("SELECT * FROM paimon.default.t TIMESTAMP AS OF '1970-01-03 00:00:00'")
