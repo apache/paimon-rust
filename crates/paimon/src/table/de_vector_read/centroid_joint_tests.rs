@@ -136,6 +136,15 @@ async fn run(
         .copied()
         .map(|value| VectorSearch::new(vec![value], 10, "embedding".into()).unwrap())
         .collect();
+    run_queries(io, entries, queries, options).await
+}
+
+async fn run_queries(
+    io: &FileIO,
+    entries: &[IndexManifestEntry],
+    queries: Vec<VectorSearch>,
+    options: HashMap<String, String>,
+) -> Vec<ScoredRowIds> {
     let options = VectorIndexOptions {
         index_type: Some("ivf-flat".into()),
         metric: "l2".into(),
@@ -196,6 +205,21 @@ async fn joint_routes_use_four_shards_only_with_matching_local_nlists() {
         store(&io, &shard, bytes).await;
         entries.push(shard);
     }
+    // The closest centers have no exact match. A range query must visit
+    // every shard by default, even with a small final limit.
+    let mut query = VectorSearch::new(vec![0.0], 2, "embedding".into()).unwrap();
+    query.distance_range = Some(crate::table::VectorDistanceRange::closed(0.0, 0.0).unwrap());
+    let hits = run_queries(&io, &entries, vec![query.clone()], HashMap::new()).await;
+    assert_eq!(hits[0].row_ids, [(4 * ROWS) as u64, (4 * ROWS + 1) as u64]);
+    let restricted = run_queries(
+        &io,
+        &entries,
+        vec![query],
+        HashMap::from([("centroid.nprobe".into(), "1".into())]),
+    )
+    .await;
+    assert!(restricted[0].row_ids.is_empty());
+
     let explicit = run(
         &io,
         &entries,

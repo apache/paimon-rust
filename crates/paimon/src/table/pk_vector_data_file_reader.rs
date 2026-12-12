@@ -32,6 +32,7 @@ use std::collections::BinaryHeap;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array, ListArray};
 use futures::TryStreamExt;
+use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr};
 
 use crate::spec::{DataField, DataType};
 use crate::table::data_file_reader::DataFileReader;
@@ -111,10 +112,12 @@ impl DataFilePkVectorReaderFactory {
         file: &BucketActiveFile,
         queries: &[&[f32]],
         metric: VectorSearchMetric,
-        exact_limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
         is_excluded: &(dyn Fn(i64) -> bool + Sync),
         allowed_rows: Option<&[RowRange]>,
     ) -> crate::Result<Vec<Vec<PkVectorSearchResult>>> {
+        let target = target.into();
+        let exact_limit = target.limit;
         if exact_limit == 0 {
             return Err(data_invalid("vector search limit must be positive"));
         }
@@ -123,6 +126,9 @@ impl DataFilePkVectorReaderFactory {
         for query in queries {
             validate_query(query, self.dimension)?;
         }
+        let mut range_cosine = (target.range.is_some() && metric == VectorSearchMetric::Cosine)
+            .then(|| crate::vector_search::RangeCosine::new(queries.iter().copied()))
+            .transpose()?;
         let prepared_queries: Vec<_> = queries
             .iter()
             .map(|query| metric.prepare_query(query))
@@ -180,7 +186,7 @@ impl DataFilePkVectorReaderFactory {
         };
 
         let mut heaps: Vec<BinaryHeap<WorstFirst>> = (0..queries.len())
-            .map(|_| BinaryHeap::with_capacity(exact_limit + 1))
+            .map(|_| BinaryHeap::with_capacity(exact_limit.min(1024)))
             .collect();
         // One reused buffer per batch; a NULL row leaves it untouched (and is not
         // scored) but still consumes its physical position.
@@ -205,11 +211,35 @@ impl DataFilePkVectorReaderFactory {
                 if is_excluded(pos) {
                     continue;
                 }
-                for (query, heap) in prepared_queries.iter().zip(heaps.iter_mut()) {
+                if let Some(cosine) = &mut range_cosine {
+                    cosine.set_row(vector)?;
+                }
+                for (index, (query, heap)) in
+                    prepared_queries.iter().zip(heaps.iter_mut()).enumerate()
+                {
+                    let distance = if let Some(range) = target.range {
+                        // Inclusive endpoints must use the index's accumulation order.
+                        let distance = match metric {
+                            VectorSearchMetric::L2 => fvec_l2sqr(queries[index], vector),
+                            VectorSearchMetric::InnerProduct => {
+                                -fvec_inner_product(queries[index], vector)
+                            }
+                            VectorSearchMetric::Cosine => range_cosine
+                                .as_ref()
+                                .expect("prepared cosine range")
+                                .distance(index),
+                        };
+                        if !range.matches_exact(distance, metric == VectorSearchMetric::L2)? {
+                            continue;
+                        }
+                        distance
+                    } else {
+                        query.compute_distance(vector)
+                    };
                     let candidate = PkVectorSearchResult {
                         data_file_name: file.file_name.clone(),
                         row_position: pos,
-                        distance: query.compute_distance(vector),
+                        distance,
                     };
                     push_bounded(heap, candidate, exact_limit);
                 }

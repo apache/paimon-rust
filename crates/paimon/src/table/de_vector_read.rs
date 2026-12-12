@@ -45,7 +45,10 @@ use crate::table::vector_search_common::{
 use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
 };
-use crate::vector_search::{GlobalIndexIOMeta, GlobalIndexResult, ScoredRowIds, VectorSearch};
+use crate::vector_search::{
+    GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRowIds, VectorSearch,
+    VectorSearchTarget,
+};
 use crate::vindex::executor::{
     acquire_process_global_search_permit, drain_indexed_jobs,
     ensure_global_index_executor_capacity, execute_global_index_with_guard,
@@ -58,7 +61,7 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray
 use arrow_select::interleave::interleave_record_batch;
 use futures::{future::try_join_all, stream, TryStreamExt};
 use paimon_vindex_core::blas::sgemm_a_bt;
-use paimon_vindex_core::distance::MetricType;
+use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr, MetricType};
 use paimon_vindex_core::io::SeekRead;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
@@ -83,12 +86,16 @@ pub(super) struct DeVectorRead {
 }
 
 impl DeVectorRead {
+    pub(super) fn is_range_search(&self) -> bool {
+        self.vector_searches[0].distance_range.is_some()
+    }
+
     /// Validate query parameters before planning, including for empty tables and
     /// filters. Snapshot-dependent row-ID filters are supplied by the plan.
     pub(super) fn new(
         vector_column: &str,
         queries: &[&[f32]],
-        limit: usize,
+        target: impl Into<VectorSearchTarget>,
         options: &HashMap<String, String>,
     ) -> crate::Result<Self> {
         if vector_column.is_empty() {
@@ -101,10 +108,11 @@ impl DeVectorRead {
                 message: "Query vectors must be set via with_query_vectors()".to_string(),
             });
         }
+        let target = target.into();
         let vector_searches = queries
             .iter()
             .map(|query| {
-                VectorSearch::new(query.to_vec(), limit, vector_column.to_string())
+                VectorSearch::with_target(query.to_vec(), target, vector_column.to_string())
                     .map(|search| search.with_options(options.clone()))
             })
             .collect::<crate::Result<_>>()?;
@@ -1013,6 +1021,7 @@ async fn evaluate_batch_vector_search_with_executor(
             source: None,
         });
     }
+    let range_search = vector_searches[0].distance_range.is_some();
     let search_options = vector_searches[0].options.clone();
     if vector_searches
         .iter()
@@ -1150,7 +1159,9 @@ async fn evaluate_batch_vector_search_with_executor(
             }
         }
     }
-    post_filter::candidates_factor(&effective_options)?;
+    if !range_search {
+        post_filter::candidates_factor(&effective_options)?;
+    }
     let mut post_filter_predicate = None;
     // Partition predicates have already pruned manifest entries. They do not
     // make an otherwise exact scalar lookup candidate-only.
@@ -1202,7 +1213,19 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .filter(|_| !regular_ranges.is_empty())
     {
-        match scalar_matched_row_ids(evaluation, index_entries, &regular_ranges, filter).await? {
+        // A Top-K post-filter can miss valid range hits. Resolve the full
+        // predicate at the pinned snapshot before searching these shards.
+        let matches = if range_search {
+            let table = evaluation
+                .table
+                .ok_or_else(|| crate::Error::ConfigInvalid {
+                    message: "Vector range filtering requires table context".into(),
+                })?;
+            Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges.clone())).await?)
+        } else {
+            scalar_matched_row_ids(evaluation, index_entries, &regular_ranges, filter).await?
+        };
+        match matches {
             Some(row_ids) => {
                 let row_ids = Arc::new(row_ids);
                 for search in indexed_searches.to_mut() {
@@ -1240,7 +1263,7 @@ async fn evaluate_batch_vector_search_with_executor(
         .map(|vector_search| vector_search.limit)
         .max()
         .unwrap_or(0);
-    let mut refine_factor = match vector_search_entries.first() {
+    let mut refine_factor = match vector_search_entries.first().filter(|_| !range_search) {
         Some(entry) => super::vector_search_common::resolved_refine_factor(
             &configuration.query_options,
             &configuration.resolved.options,
@@ -1312,7 +1335,8 @@ async fn evaluate_batch_vector_search_with_executor(
                     .map(|group| group.files.into_iter().cloned().collect())
                     .unwrap_or_default();
                 let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-                let prefilter_deleted = !centroid_files.is_empty() || list_scoring.is_some();
+                let prefilter_deleted =
+                    range_search || !centroid_files.is_empty() || list_scoring.is_some();
                 let deleted = deleted_row_index.as_ref();
                 let bitmap = bitmap_filters
                     .remove(name)
@@ -1353,7 +1377,11 @@ async fn evaluate_batch_vector_search_with_executor(
                         limit,
                     )
                 };
-                let index_limit = index_limit.min(i32::MAX as usize);
+                let index_limit = if range_search {
+                    index_limit
+                } else {
+                    index_limit.min(i32::MAX as usize)
+                };
                 let mut searches = searches.to_vec();
                 let restrict_to_live = |rows| {
                     Arc::new(match &live_rows {
@@ -1442,9 +1470,12 @@ async fn evaluate_batch_vector_search_with_executor(
                     };
                     tasks.push(SearchTask::new(
                         table,
-                        // Older workers must reject this work instead of
-                        // ignoring an unfamiliar predicate payload.
-                        if work.bitmap.is_some() {
+                        // A legacy worker would silently ignore unknown query fields.
+                        if range_search && work.bitmap.is_some() {
+                            "vector-range-index-centroid-bitmap"
+                        } else if range_search {
+                            "vector-range-index"
+                        } else if work.bitmap.is_some() {
                             "vector-index-centroid-bitmap"
                         } else if !work.centroid_files.is_empty() {
                             "vector-index-centroid"
@@ -2534,6 +2565,9 @@ async fn execute_raw_vector_tasks(
     list_scoring: Option<ListScoring>,
 ) -> crate::Result<Vec<ScoredRowIds>> {
     let queries = TaskVectorQueries::capture(vector_searches)?;
+    let range_search = vector_searches
+        .first()
+        .is_some_and(|q| q.distance_range.is_some());
     let result_count = list_scoring.map_or(vector_searches.len(), |mode| {
         mode.result_count(vector_searches.len())
     });
@@ -2550,7 +2584,9 @@ async fn execute_raw_vector_tasks(
                 };
                 SearchTask::new(
                     table,
-                    if list_scoring.is_some() {
+                    if range_search {
+                        "vector-range-rows"
+                    } else if list_scoring.is_some() {
                         "vector-list-rows"
                     } else {
                         "vector-rows"
@@ -3067,7 +3103,14 @@ fn collect_raw_batch_vector_batch(
         source: None,
     })?;
 
-    let use_dense_matrix = scoring_plan.all_query_indices.len() >= RAW_SCORE_MATRIX_MIN_QUERY_COUNT;
+    let mut range_cosine = (metric == RawVectorMetric::Cosine
+        && vector_searches[0].distance_range.is_some())
+    .then(|| RangeCosine::new(vector_searches.iter().map(|s| s.vector.as_slice())))
+    .transpose()?;
+    // The dense kernel produces scores only. Applying the bounds to a
+    // reconstructed distance would lose precision near zero.
+    let use_dense_matrix = scoring_plan.all_query_indices.len() >= RAW_SCORE_MATRIX_MIN_QUERY_COUNT
+        && vector_searches[0].distance_range.is_none();
     let dense_dimension = use_dense_matrix
         .then_some(scoring_plan.dense_query_dimension)
         .flatten();
@@ -3119,7 +3162,11 @@ fn collect_raw_batch_vector_batch(
         };
         ensure_raw_vector_values_not_null(values, start, end)?;
 
+        if let Some(cosine) = &mut range_cosine {
+            cosine.set_row(&values.values()[start..end])?;
+        }
         let raw_row = RawVectorRow {
+            range_cosine: range_cosine.as_ref(),
             row_id,
             values,
             start,
@@ -3616,6 +3663,7 @@ fn ensure_raw_vector_values_not_null(
 
 #[derive(Clone, Copy)]
 struct RawVectorRow<'a> {
+    range_cosine: Option<&'a RangeCosine>,
     row_id: u64,
     values: &'a Float32Array,
     start: usize,
@@ -3633,6 +3681,31 @@ fn offer_raw_vector_score(
     let vector_search = &vector_searches[query_index];
     let stored_len = row.end - row.start;
     ensure_raw_vector_dimension(stored_len, vector_search.vector.len())?;
+    if let Some(range) = vector_search.distance_range {
+        let stored = &row.values.values()[row.start..row.end];
+        // Match IVF-Flat's accumulation order at inclusive distance bounds.
+        let (distance, score) = match metric {
+            RawVectorMetric::L2 => {
+                let distance = fvec_l2sqr(&vector_search.vector, stored);
+                (distance, 1.0 / (1.0 + distance))
+            }
+            RawVectorMetric::Cosine => {
+                let distance = row
+                    .range_cosine
+                    .expect("prepared cosine range")
+                    .distance(query_index);
+                (distance, 1.0 - distance)
+            }
+            RawVectorMetric::InnerProduct => {
+                let score = fvec_inner_product(&vector_search.vector, stored);
+                (-score, score)
+            }
+        };
+        if range.matches_exact(distance, metric == RawVectorMetric::L2)? {
+            top_k_out[query_index].offer(row.row_id, score);
+        }
+        return Ok(());
+    }
     let score = compute_raw_vector_score_from_values(
         &vector_search.vector,
         scoring_plan.query_norms.cosine.get(query_index).copied(),
@@ -3670,15 +3743,18 @@ fn compute_raw_vector_score_from_values(
 }
 
 fn compute_raw_vector_l2_score(query: &[f32], stored: &[f32]) -> f32 {
-    let squared_distance = query
+    1.0 / (1.0 + squared_l2(query, stored))
+}
+
+fn squared_l2(query: &[f32], stored: &[f32]) -> f32 {
+    query
         .iter()
         .zip(stored)
         .map(|(query_value, stored_value)| {
             let difference = query_value - stored_value;
             difference * difference
         })
-        .sum::<f32>();
-    1.0 / (1.0 + squared_distance)
+        .sum::<f32>()
 }
 
 fn row_id_to_u64(row_id: i64) -> crate::Result<u64> {
@@ -3702,6 +3778,8 @@ mod tests;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct TaskVectorSearch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    distance_range: Option<(Option<u64>, Option<u64>)>,
     vector: Vec<u32>,
     limit: usize,
     field: String,
@@ -3740,6 +3818,12 @@ impl TaskVectorQueries {
                     })
                     .transpose()?;
                 Ok(TaskVectorSearch {
+                    distance_range: search.distance_range.map(|range| {
+                        (
+                            range.min_distance().map(f64::to_bits),
+                            range.max_distance().map(f64::to_bits),
+                        )
+                    }),
                     vector: search.vector.iter().map(|value| value.to_bits()).collect(),
                     limit: search.limit,
                     field: search.field_name.clone(),
@@ -3752,7 +3836,7 @@ impl TaskVectorQueries {
         Ok(Self { queries, filters })
     }
     #[cfg(any(feature = "internal-api", test))]
-    fn restore(&self) -> crate::Result<Vec<VectorSearch>> {
+    fn restore(&self, range_search: bool) -> crate::Result<Vec<VectorSearch>> {
         let filters = self
             .filters
             .iter()
@@ -3765,13 +3849,30 @@ impl TaskVectorQueries {
         self.queries
             .iter()
             .map(|query| {
-                let mut search = VectorSearch::new(
+                if query.distance_range.is_some() != range_search {
+                    return Err(crate::table::search_task::invalid(
+                        "Vector task kind and distance bounds disagree",
+                    ));
+                }
+                let range = query
+                    .distance_range
+                    .map(|(min, max)| {
+                        crate::vector_search::VectorDistanceRange::new(
+                            min.map(f64::from_bits),
+                            max.map(f64::from_bits),
+                        )
+                    })
+                    .transpose()?;
+                let mut search = VectorSearch::with_target(
                     query
                         .vector
                         .iter()
                         .map(|bits| f32::from_bits(*bits))
                         .collect(),
-                    query.limit,
+                    VectorSearchTarget {
+                        limit: query.limit,
+                        range,
+                    },
                     query.field.clone(),
                 )?
                 .with_options(query.options.clone());
@@ -3894,13 +3995,16 @@ pub(super) async fn execute_search_task(
 ) -> crate::Result<serde_json::Value> {
     let scores = match kind {
         "vector-index"
+        | "vector-range-index"
+        | "vector-range-index-centroid-bitmap"
         | "vector-index-filtered"
         | "vector-index-centroid"
         | "vector-index-centroid-bitmap"
         | "vector-index-multivector" => {
             let work: VectorIndexTask = serde_json::from_value(payload.clone())
                 .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
-            if (kind == "vector-index-centroid-bitmap") != work.bitmap.is_some() {
+            let range_search = kind.starts_with("vector-range-");
+            if kind.ends_with("-centroid-bitmap") != work.bitmap.is_some() {
                 return Err(crate::table::search_task::invalid(
                     "Invalid centroid Bitmap work",
                 ));
@@ -3938,7 +4042,7 @@ pub(super) async fn execute_search_task(
                     entry: work.entry,
                     centroid_files: work.centroid_files,
                     bitmap: work.bitmap,
-                    queries: work.queries.restore()?,
+                    queries: work.queries.restore(range_search)?,
                     resolved: work.resolved,
                     filter: work.filter,
                     top_ks: work.top_ks,
@@ -3951,10 +4055,10 @@ pub(super) async fn execute_search_task(
             let metric = metric_check.lock_state()?.persisted;
             VectorTaskScores::capture(results, metric)
         }
-        "vector-rows" | "vector-list-rows" => {
+        "vector-rows" | "vector-range-rows" | "vector-list-rows" => {
             let work: VectorRowsTask = serde_json::from_value(payload.clone())
                 .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
-            let searches = work.queries.restore()?;
+            let searches = work.queries.restore(kind == "vector-range-rows")?;
             if searches.is_empty() {
                 return Err(crate::table::search_task::invalid(
                     "Vector task has no queries",

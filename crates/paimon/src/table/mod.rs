@@ -212,6 +212,7 @@ mod write_batch_normalize;
 pub use write_batch_normalize::normalize_write_array;
 mod write_builder;
 
+pub use crate::vector_search::VectorDistanceRange;
 use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
