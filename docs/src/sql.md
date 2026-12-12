@@ -2148,6 +2148,12 @@ Build options are
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
 
+Scans in one catalog can reuse validated partition directories and decoded FM
+blocks for immutable files with a stable storage identity. They share the
+`fm-index.read-cache-size` budget. The catalog retains only the most recently
+used nonzero budget. A change of budget leaves running scans on their original
+cache. Readers without a stable identity keep their blocks local to the scan.
+
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
 the column's coordinate system. Touching envelopes match. Empty geometries have
@@ -4320,7 +4326,7 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |
 | `fm-index.compression` | `lz4` | FM block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `fm-index.compression-level` | `1` | FM compression level (used by codecs that support levels). |
-| `fm-index.read-cache-size` | `64mb` | Scan-scoped decoded FM block cache size. |
+| `fm-index.read-cache-size` | `64mb` | Cache budget for FM partition metadata and decoded blocks. Zero disables caching and suffix location. |
 | `fm-index.demand-page-size` | `512kb` | Target compressed-block read-ahead size for FM demand paging. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated locate work as a fraction of indexed text; denser matches fall back to the source scan. |
 | `btree-index.fallback-scan-max-size` | `256mb` | Maximum total size of BTree global-index files requiring fallback scans for range/between and suffix/contains/complex LIKE predicates; files proven to match completely by metadata need no scan and are excluded. `0` disables BTree fallback index scans. |

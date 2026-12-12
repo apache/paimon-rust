@@ -385,7 +385,7 @@ impl GlobalIndexScanner {
                 .size
         };
         let file_reader = input
-            .reader()
+            .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         FMGlobalIndexReader::open_with_context(
@@ -398,7 +398,6 @@ impl GlobalIndexScanner {
                 self.field_options(entry)
                     .map_or(&self.fm_read_context, |s| &s.fm_context),
             ),
-            entry.file_name.clone(),
         )
         .await
     }
