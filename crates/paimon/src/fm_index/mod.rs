@@ -24,7 +24,7 @@ mod suffix_array;
 mod writer;
 
 pub(crate) use options::FMOptions;
-pub(crate) use reader::{FMGlobalIndexReader, FMReadContext, FMReadOptions};
+pub(crate) use reader::{FMGlobalIndexReader, FMIndexCache, FMReadContext, FMReadOptions};
 pub(crate) use writer::{FMGlobalIndexWriter, FMWriteOptions};
 
 pub(crate) fn manifest_row_range(bytes: &[u8]) -> std::io::Result<(u64, u64)> {
@@ -46,6 +46,47 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct CountingFileRead {
+        bytes: Bytes,
+        reads: Arc<AtomicUsize>,
+        key: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::FileRead for CountingFileRead {
+        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.bytes.slice(range.start as usize..range.end as usize))
+        }
+
+        fn cache_key(&self) -> Option<&str> {
+            self.key
+        }
+    }
+
+    impl CountingFileRead {
+        async fn open(
+            &self,
+            cache: &Arc<FMIndexCache>,
+            meta: &[u8],
+            options: FMReadOptions,
+        ) -> std::io::Result<FMGlobalIndexReader> {
+            FMGlobalIndexReader::open_with_context(
+                Box::new(self.clone()),
+                self.bytes.len() as u64,
+                meta,
+                options,
+                Arc::new(FMReadContext::new(options.cache_size, Arc::clone(cache))),
+            )
+            .await
+        }
+
+        fn take_reads(&self) -> usize {
+            self.reads.swap(0, Ordering::Relaxed)
+        }
+    }
 
     struct ConcurrentTrackingFileRead {
         bytes: Bytes,
@@ -108,6 +149,96 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_scans_reuse_validated_partitions_and_blocks_but_not_query_options() {
+        let (bytes, meta) = build(
+            &[Some(b"banana".to_vec()), None, Some(b"cabana".to_vec())],
+            FMWriteOptions {
+                partition_row_count: 2,
+                sample_rate: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/index"),
+        };
+        let cache = Arc::<FMIndexCache>::default();
+        let options = FMReadOptions {
+            locate_cost_ratio: 1.0,
+            ..Default::default()
+        };
+        // Failed validation must not populate the shared cache.
+        let mut corrupt = file.bytes.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let bad = CountingFileRead {
+            bytes: corrupt.into(),
+            ..file.clone()
+        };
+        assert!(bad.open(&cache, &meta, options).await.is_err());
+        assert!(file.take_reads() > 0);
+        for cold in [true, false] {
+            let reader = file.open(&cache, &meta, options).await.unwrap();
+            let rows = reader.contains(b"ana").await.unwrap().unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 2]);
+            assert_eq!(
+                reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                vec![1]
+            );
+            assert_eq!(file.take_reads() > 0, cold);
+        }
+        let strict = file
+            .open(&cache, &meta, FMReadOptions::default())
+            .await
+            .unwrap();
+        assert!(strict.contains(b"ana").await.unwrap().is_none());
+        assert_eq!(file.take_reads(), 0);
+        assert!(file.open(&cache, &meta[1..], options).await.is_err());
+        let short = CountingFileRead {
+            bytes: file.bytes.slice(..file.bytes.len() - 1),
+            ..file.clone()
+        };
+        assert!(short.open(&cache, &meta, options).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn decoded_cache_requires_matching_storage_context_key_and_budget() {
+        let (bytes, meta) = build(&[Some(b"hello".to_vec())], Default::default()).await;
+        let mut file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/index"),
+        };
+        let cache = Arc::<FMIndexCache>::default();
+        let options = FMReadOptions::default();
+        let first = file.open(&cache, &meta, options).await.unwrap();
+        first.is_null().await.unwrap();
+        assert!(file.take_reads() > 0);
+        file.open(&Arc::<FMIndexCache>::default(), &meta, options)
+            .await
+            .unwrap();
+        assert!(file.take_reads() > 0);
+        for key in [Some("other/index"), None, None, Some("")] {
+            file.key = key;
+            file.open(&cache, &meta, options).await.unwrap();
+            assert!(file.take_reads() > 0);
+        }
+        file.key = Some("store/index");
+        for cache_size in [0, 1, 1, options.cache_size] {
+            let opts = FMReadOptions {
+                cache_size,
+                ..options
+            };
+            file.open(&cache, &meta, opts).await.unwrap();
+            assert!(file.take_reads() > 0);
+        }
+        // A budget switch must not evict an in-flight reader's working set.
+        first.is_null().await.unwrap();
+        assert_eq!(file.take_reads(), 0);
     }
 
     #[tokio::test]
@@ -301,9 +432,9 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let options = FMReadOptions::default();
-        let context = Arc::new(FMReadContext::new(options.cache_size));
+        let context = Arc::new(FMReadContext::new(options.cache_size, Arc::default()));
 
-        futures::future::try_join_all((0..16).map(|index| {
+        futures::future::try_join_all((0..16).map(|_| {
             FMGlobalIndexReader::open_with_context(
                 Box::new(ConcurrentTrackingFileRead {
                     bytes: bytes.clone(),
@@ -314,7 +445,6 @@ mod tests {
                 &meta,
                 options,
                 Arc::clone(&context),
-                format!("index-{index}"),
             )
         }))
         .await

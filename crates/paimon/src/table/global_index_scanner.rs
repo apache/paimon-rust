@@ -351,7 +351,10 @@ impl GlobalIndexScanner {
             btree_data_block_cache_size,
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            fm_read_context: Arc::new(FMReadContext::new(fm_read_options.cache_size)),
+            fm_read_context: Arc::new(FMReadContext::new(
+                fm_read_options.cache_size,
+                Arc::clone(&file_io.fm_index_cache),
+            )),
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
@@ -495,11 +498,14 @@ impl GlobalIndexScanner {
                             Arc::clone(&self.btree_data_block_cache)
                         },
                         fm_options: fm,
-                        fm_context: Arc::clone(
-                            fm_contexts
-                                .entry(fm.cache_size)
-                                .or_insert_with(|| Arc::new(FMReadContext::new(fm.cache_size))),
-                        ),
+                        fm_context: Arc::clone(fm_contexts.entry(fm.cache_size).or_insert_with(
+                            || {
+                                Arc::new(FMReadContext::new(
+                                    fm.cache_size,
+                                    Arc::clone(&self.file_io.fm_index_cache),
+                                ))
+                            },
+                        )),
                     });
                     resolved.insert(key, Arc::clone(&settings));
                     settings

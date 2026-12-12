@@ -17,6 +17,7 @@
 
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
+use crate::fm_index::FMIndexCache;
 use lru::LruCache;
 use std::any::Any;
 use std::collections::HashMap;
@@ -127,6 +128,7 @@ pub struct FileIO {
     cache: Option<Arc<LocalCache>>,
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
     blob_index_cache: Arc<BlobIndexCacheContext>,
+    pub(crate) fm_index_cache: Arc<FMIndexCache>,
 }
 
 pub(crate) const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 50 * 1024 * 1024;
@@ -411,6 +413,7 @@ impl BlobIndexCacheContext {
 pub(crate) struct FileIOCacheContext {
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
     blob_index_cache: Arc<BlobIndexCacheContext>,
+    fm_index_cache: Arc<FMIndexCache>,
 }
 
 impl FileIOCacheContext {
@@ -418,6 +421,7 @@ impl FileIOCacheContext {
         Ok(Self {
             file_format_metadata_cache: FileFormatMetadataCacheContext::from_props(props)?,
             blob_index_cache: BlobIndexCacheContext::from_props(props)?,
+            fm_index_cache: Arc::default(),
         })
     }
 }
@@ -493,6 +497,7 @@ impl FileIO {
         FileIOCacheContext {
             file_format_metadata_cache: self.file_format_metadata_cache(),
             blob_index_cache: self.blob_index_cache(),
+            fm_index_cache: Arc::clone(&self.fm_index_cache),
         }
     }
 
@@ -1297,6 +1302,7 @@ pub struct FileIOBuilder {
     cache: Option<Option<Arc<LocalCache>>>,
     file_format_metadata_cache: Option<Arc<FileFormatMetadataCacheContext>>,
     blob_index_cache: Option<Arc<BlobIndexCacheContext>>,
+    fm_index_cache: Option<Arc<FMIndexCache>>,
     operator: Option<Operator>,
     provider: Option<Arc<dyn FileIOProvider>>,
 }
@@ -1309,6 +1315,7 @@ impl FileIOBuilder {
             cache: None,
             file_format_metadata_cache: None,
             blob_index_cache: None,
+            fm_index_cache: None,
             operator: None,
             provider: None,
         }
@@ -1379,6 +1386,7 @@ impl FileIOBuilder {
     pub(crate) fn with_cache_context(mut self, cache: FileIOCacheContext) -> Self {
         self.file_format_metadata_cache = Some(cache.file_format_metadata_cache);
         self.blob_index_cache = Some(cache.blob_index_cache);
+        self.fm_index_cache = Some(cache.fm_index_cache);
         self
     }
 
@@ -1400,6 +1408,7 @@ impl FileIOBuilder {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| BlobIndexCacheContext::from_props(&self.props))?;
+        let fm_index_cache = self.fm_index_cache.take().unwrap_or_default();
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
@@ -1416,6 +1425,7 @@ impl FileIOBuilder {
             cache,
             file_format_metadata_cache,
             blob_index_cache,
+            fm_index_cache,
         })
     }
 }
@@ -3638,6 +3648,20 @@ mod input_output_test {
     async fn test_input_file_partial_read_memory() {
         let file_io = setup_memory_file_io();
         common_test_input_file_partial_read(&file_io, "memory:/test_file_part_read_mem").await;
+    }
+
+    #[test]
+    fn test_fm_index_cache_is_scoped_to_file_io_context() {
+        let first = setup_memory_file_io();
+        let sibling = FileIOBuilder::new("memory")
+            .with_cache_context(first.cache_context())
+            .build()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.fm_index_cache, &sibling.fm_index_cache));
+        assert!(!Arc::ptr_eq(
+            &first.fm_index_cache,
+            &setup_memory_file_io().fm_index_cache
+        ));
     }
 
     #[tokio::test]
