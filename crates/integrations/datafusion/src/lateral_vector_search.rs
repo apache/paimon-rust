@@ -765,22 +765,24 @@ impl LateralVectorSearchExec {
             return empty_batch(self.output_schema.clone());
         }
 
-        let prepared_filter = match &self.filter {
-            Some(filter) => {
-                let prepared_filter = prepared_filter.ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "filtered lateral vector search is missing execution state".to_string(),
-                    )
-                })?;
+        // Reuse one target snapshot across all input batches and partitions, even
+        // when a range search needs no scalar pre-filter.
+        let prepared_filter = match prepared_filter {
+            Some(prepared_filter) => {
                 let prepared = prepared_filter
                     .get_or_try_init(|| async {
                         let snapshot = self.target_table.resolve_read_snapshot().await?;
                         let table = self
                             .target_table
                             .copy_with_pinned_snapshot(snapshot.as_ref());
-                        let prepared = table
-                            .try_prepare_indexed_vector_search_filter(filter.clone())
-                            .await?;
+                        let prepared = match &self.filter {
+                            Some(filter) => {
+                                table
+                                    .try_prepare_indexed_vector_search_filter(filter.clone())
+                                    .await?
+                            }
+                            None => None,
+                        };
                         Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
                     })
                     .await
@@ -961,7 +963,7 @@ impl ExecutionPlan for LateralVectorSearchExec {
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let input = self.input.execute(partition, Arc::clone(&context))?;
-        let prepared_filter = self.filter.as_ref().map(|_| {
+        let prepared_filter = (self.filter.is_some() || self.params.range.is_some()).then(|| {
             self.prepared_filter_cache.for_execution(
                 &context,
                 partition,

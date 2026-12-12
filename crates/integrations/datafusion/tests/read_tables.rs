@@ -2931,6 +2931,31 @@ mod vector_search_tests {
 
     #[tokio::test]
     async fn test_lateral_vector_search_sequential_partitions_share_scalar_prefilter_snapshot() {
+        check_lateral_snapshot(
+            "SELECT r.id \
+             FROM paimon.default.refresh_queries q \
+             CROSS JOIN LATERAL vector_search('paimon.default.test_java_vindex_vector', \
+                 'embedding', q.embedding, 1) AS r WHERE r.id = 6",
+            &[],
+            &[6],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_lateral_range_search_pins_snapshot_without_filter() {
+        check_lateral_snapshot(
+            "SELECT r.id \
+             FROM paimon.default.refresh_queries q \
+             CROSS JOIN LATERAL vector_range_search('paimon.default.test_java_vindex_vector', \
+                 'embedding', q.embedding, 'max_distance=0') AS r",
+            &[0],
+            &[0, 6],
+        )
+        .await;
+    }
+
+    async fn check_lateral_snapshot(sql: &str, before: &[i32], after: &[i32]) {
         let (ctx, catalog, _tmp) = create_java_vindex_vector_search_context().await;
         ctx.sql(
             "CALL sys.create_global_index( \
@@ -2954,15 +2979,7 @@ mod vector_search_tests {
         ctx.register_temp_table("paimon.default.refresh_queries", Arc::new(query_table))
             .expect("Failed to register query vector table");
 
-        let dataframe = ctx
-            .sql(
-                "SELECT r.id \
-                 FROM paimon.default.refresh_queries q \
-                 CROSS JOIN LATERAL vector_search('paimon.default.test_java_vindex_vector', 'embedding', q.embedding, 1) AS r \
-                 WHERE r.id = 6",
-            )
-            .await
-            .expect("filtered lateral vector_search SQL should parse");
+        let dataframe = ctx.sql(sql).await.expect("lateral SQL should parse");
         let physical_plan = dataframe
             .create_physical_plan()
             .await
@@ -2981,7 +2998,7 @@ mod vector_search_tests {
         )
         .await
         .expect("first partition should finish");
-        assert!(extract_ids_in_order(&first).is_empty());
+        assert_eq!(extract_ids_in_order(&first), before);
 
         let identifier = Identifier::new("default", "test_java_vindex_vector");
         let table = catalog
@@ -3038,9 +3055,10 @@ mod vector_search_tests {
         )
         .await
         .expect("second partition should finish");
-        assert!(
-            extract_ids_in_order(&second).is_empty(),
-            "sequential partitions in one execution must use the same scalar-filter snapshot"
+        assert_eq!(
+            extract_ids_in_order(&second),
+            before,
+            "sequential partitions in one execution must use the same snapshot"
         );
 
         drop(task_context);
@@ -3053,8 +3071,8 @@ mod vector_search_tests {
         .expect("refreshed execution should finish");
         assert_eq!(
             extract_ids_in_order(&refreshed),
-            vec![6],
-            "a reused physical plan must refresh the scalar filter for a new execution"
+            after,
+            "a reused physical plan must refresh the snapshot for a new execution"
         );
     }
 
