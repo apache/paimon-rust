@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod range;
+
 use crate::vector_search::{GlobalIndexIOMeta, VectorSearch};
 use crate::vindex::vector_search_timing_enabled;
 use paimon_vindex_core::distance::MetricType;
@@ -313,6 +315,24 @@ impl VindexVectorGlobalIndexReader {
         vector_searches: &[impl Borrow<VectorSearch>],
         nprobe_override: Option<usize>,
     ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+        if let Some(range) = vector_searches
+            .first()
+            .and_then(|s| s.borrow().distance_range)
+        {
+            let metric = self.metadata()?.metric;
+            let mut results =
+                self.search_loaded_range_distances(vector_searches, range, |a, b| {
+                    convert_distance_to_score(b.1, metric)
+                        .total_cmp(&convert_distance_to_score(a.1, metric))
+                        .then_with(|| a.0.cmp(&b.0))
+                })?;
+            for scores in results.iter_mut().flatten() {
+                for value in scores.values_mut() {
+                    *value = convert_distance_to_score(*value, metric);
+                }
+            }
+            return Ok(results);
+        }
         let reader = self
             .reader
             .as_mut()
@@ -791,29 +811,9 @@ fn search_distinct_rows(
     Ok((!top.row_ids.is_empty()).then(|| top.row_ids.into_iter().zip(top.scores).collect()))
 }
 
-fn search_batch_vindex(
-    reader: &mut VIndexReader<impl SeekRead>,
-    metadata: &VectorIndexMetadata,
-    options: &HashMap<String, String>,
-    vector_searches: &[impl Borrow<VectorSearch>],
-    nprobe_override: Option<usize>,
-    index_parallelism: usize,
-    timing_enabled: bool,
-) -> crate::Result<VindexBatchSearchResult> {
-    let mut results: Vec<Option<HashMap<u64, f32>>> =
-        (0..vector_searches.len()).map(|_| None).collect();
+fn group_searches(prepared: Vec<Option<PreparedSearch>>) -> Vec<(PreparedSearch, Vec<usize>)> {
     let mut groups: Vec<(PreparedSearch, Vec<usize>)> = Vec::new();
-    let mut batch_stats = timing_enabled.then(|| VindexBatchStats {
-        memory_budget_bytes: native_batch_memory_reservation(index_parallelism),
-        batch_index_parallelism: index_parallelism,
-        ..VindexBatchStats::default()
-    });
-
-    for (index, prepared) in
-        prepare_batch_searches(metadata, options, vector_searches, false, nprobe_override)?
-            .into_iter()
-            .enumerate()
-    {
+    for (index, prepared) in prepared.into_iter().enumerate() {
         let Some(prepared) = prepared else {
             continue;
         };
@@ -827,7 +827,29 @@ fn search_batch_vindex(
         }
     }
 
-    for (prepared, indices) in groups {
+    groups
+}
+
+fn search_batch_vindex(
+    reader: &mut VIndexReader<impl SeekRead>,
+    metadata: &VectorIndexMetadata,
+    options: &HashMap<String, String>,
+    vector_searches: &[impl Borrow<VectorSearch>],
+    nprobe_override: Option<usize>,
+    index_parallelism: usize,
+    timing_enabled: bool,
+) -> crate::Result<VindexBatchSearchResult> {
+    let mut results: Vec<Option<HashMap<u64, f32>>> =
+        (0..vector_searches.len()).map(|_| None).collect();
+    let mut batch_stats = timing_enabled.then(|| VindexBatchStats {
+        memory_budget_bytes: native_batch_memory_reservation(index_parallelism),
+        batch_index_parallelism: index_parallelism,
+        ..VindexBatchStats::default()
+    });
+
+    let prepared =
+        prepare_batch_searches(metadata, options, vector_searches, false, nprobe_override)?;
+    for (prepared, indices) in group_searches(prepared) {
         let chunk_size = native_batch_chunk_size(metadata, &prepared, index_parallelism);
         if let Some(stats) = &mut batch_stats {
             stats.max_chunk_size = stats.max_chunk_size.max(chunk_size);
@@ -1212,6 +1234,79 @@ mod tests {
         let mut output = Vec::new();
         writer.write(&mut PosWriter::new(&mut output)).unwrap();
         Bytes::from(output)
+    }
+
+    #[test]
+    fn distance_range_consumes_multiple_native_chunks_and_honors_nprobe() {
+        use crate::vector_search::{VectorDistanceRange, VectorSearchTarget};
+        let index = build_ivf_flat_index();
+        let meta = GlobalIndexIOMeta::new("range.index".into(), index.len() as u64, vec![]);
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        let range = VectorDistanceRange::at_least(0.0).unwrap();
+        let all = VectorSearch::with_target(
+            query().vector,
+            VectorSearchTarget::new(None, Some(range)).unwrap(),
+            "embedding".into(),
+        )
+        .unwrap();
+        let mut limited = all.clone();
+        limited.limit = 3;
+        let narrow = all
+            .clone()
+            .with_options(HashMap::from([("ivf.nprobe".into(), "1".into())]));
+        let searches = [all, limited, narrow];
+        let hits = reader
+            .visit_batch_vector_search(&searches, |_| Ok(Cursor::new(index)))
+            .unwrap();
+        let full = hits[0].as_ref().unwrap();
+        assert_eq!(full.len(), 8192);
+        let best = crate::vector_search::ScoredRowIds::from_scored_map(full.clone()).top_k(3);
+        assert_eq!(
+            hits[1].as_ref().unwrap(),
+            &best.row_ids.into_iter().zip(best.scores).collect()
+        );
+        let probed = hits[2].as_ref().unwrap().len();
+        assert!(probed > 0 && probed < full.len());
+    }
+
+    #[test]
+    fn distance_range_diskann_is_exhaustive_by_default() {
+        let dimension = 8;
+        let vectors = (0..64)
+            .flat_map(|id| [id as f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .collect::<Vec<_>>();
+        let labels = (0..64).collect::<Vec<i64>>();
+        let config = VectorIndexConfig::DiskAnn {
+            dimension,
+            metric: MetricType::L2,
+            pq_m: 2,
+            pq_bits: 4,
+            build: DiskAnnBuildParams {
+                max_degree: 8,
+                build_search_list_size: 32,
+                ..DiskAnnBuildParams::default()
+            },
+            pq_train_max_points_per_centroid: 256,
+        };
+        let training = VectorIndexTrainer::train(config, &vectors, labels.len()).unwrap();
+        let mut writer = VectorIndexWriter::new(training);
+        writer.add_vectors(&labels, &vectors, labels.len()).unwrap();
+        let mut index = Vec::new();
+        writer.write(&mut PosWriter::new(&mut index)).unwrap();
+        let meta = GlobalIndexIOMeta::new("graph.index".into(), index.len() as u64, vec![]);
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        let mut search =
+            VectorSearch::new(vectors[..dimension].to_vec(), 64, "embedding".into()).unwrap();
+        search.distance_range =
+            Some(crate::vector_search::VectorDistanceRange::closed(100.0, 900.0).unwrap());
+        let result = reader
+            .visit_vector_search(&search, |_| Ok(Cursor::new(index)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), 21);
+        assert!((10..=30).all(|id| result.contains_key(&id)));
+        search.options.insert("ivf.nprobe".into(), "1".into());
+        assert!(reader.search_loaded_batch(&[search], None).is_err());
     }
 
     fn query_for_cluster(cluster: usize, limit: usize) -> VectorSearch {
