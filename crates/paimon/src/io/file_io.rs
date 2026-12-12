@@ -528,16 +528,24 @@ impl FileIO {
     ) -> crate::Result<opendal::raw::PresignedRequest> {
         validate_presign_read(&range, expires)?;
         let (op, path) = self.create(path).await?;
-        Ok(op
-            .presign_read_options(
-                &path,
-                expires,
-                opendal::options::ReadOptions {
-                    range: range.into(),
-                    ..Default::default()
-                },
-            )
-            .await?)
+        op.presign_read_options(
+            &path,
+            expires,
+            opendal::options::ReadOptions {
+                range: range.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| match err.kind() {
+            opendal::ErrorKind::Unsupported => Error::IoUnsupported {
+                message: err.message().to_owned(),
+            },
+            opendal::ErrorKind::ConfigInvalid => Error::ConfigInvalid {
+                message: err.message().to_owned(),
+            },
+            _ => err.into(),
+        })
     }
 
     pub(crate) fn create_static(&self, path: &str) -> crate::Result<(Operator, String)> {

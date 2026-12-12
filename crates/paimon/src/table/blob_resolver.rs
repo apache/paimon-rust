@@ -115,63 +115,19 @@ impl BlobReader {
         expires: std::time::Duration,
     ) -> Result<PresignedBlob> {
         crate::io::validate_presign_read(&range, expires)?;
-        let stream = self.open_blob(bytes)?;
-        let length = match stream.length {
-            Some(length) => length,
-            None => stream
-                .file_io
-                .get_status(&stream.uri)
-                .await?
-                .size
-                .checked_sub(stream.offset)
-                .ok_or_else(|| Error::DataInvalid {
-                    message: "Blob offset exceeds object length".into(),
-                    source: None,
-                })?,
-        };
-        if range.end > length {
-            return Err(Error::DataInvalid {
-                message: "Requested range is outside the blob".into(),
-                source: None,
-            });
-        }
-        let start = stream
-            .offset
-            .checked_add(range.start)
-            .ok_or_else(|| Error::DataInvalid {
-                message: "Blob range overflow".into(),
-                source: None,
-            })?;
-        let end = stream
-            .offset
-            .checked_add(range.end)
-            .ok_or_else(|| Error::DataInvalid {
-                message: "Blob range overflow".into(),
-                source: None,
-            })?;
-        let request = stream
-            .file_io
-            .presign_read(&stream.uri, start..end, expires)
-            .await?;
-        let mut headers = HashMap::new();
-        for (name, value) in request.header() {
-            headers.insert(
-                name.to_string(),
-                value
-                    .to_str()
-                    .map_err(|_| Error::DataInvalid {
-                        message: "Non-text presigned request header".into(),
-                        source: None,
-                    })?
-                    .to_string(),
-            );
-        }
-        Ok(PresignedBlob {
-            url: request.uri().to_string(),
-            method: request.method().to_string(),
-            headers,
-            offset: stream.offset,
-            length,
+        let mut stream = self.open_blob(bytes)?;
+        stream.presign(range, expires).await.map_err(|err| {
+            // Keep the I/O error code for bindings, without OpenDAL's request context.
+            if let Error::IoUnexpected { source, .. } = err {
+                return Error::IoUnexpected {
+                    message: format!(
+                        "BlobDescriptor input indices [0], URI '{}'",
+                        sanitize_blob_uri(&stream.uri)
+                    ),
+                    source: Box::new(opendal::Error::new(source.kind(), "storage I/O failed")),
+                };
+            }
+            blob_error_with_context(err, &[0], Some(&stream.uri))
         })
     }
 
@@ -248,6 +204,45 @@ pub struct BlobStream {
 }
 
 impl BlobStream {
+    async fn presign(
+        &mut self,
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> Result<PresignedBlob> {
+        let length = self.length().await?;
+        if range.end > length {
+            return Err(Error::DataInvalid {
+                message: "Requested range is outside the blob".into(),
+                source: None,
+            });
+        }
+        let start = self
+            .offset
+            .checked_add(range.start)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let end = self
+            .offset
+            .checked_add(range.end)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let request = self
+            .file_io
+            .presign_read(&self.uri, start..end, expires)
+            .await?;
+        Ok(PresignedBlob {
+            url: request.uri().to_string(),
+            method: request.method().to_string(),
+            headers: presigned_headers(request.header())?,
+            offset: self.offset,
+            length,
+        })
+    }
+
     /// Read at most `max_bytes`, returning an empty buffer at end of stream.
     pub async fn read(&mut self, max_bytes: usize) -> Result<Vec<u8>> {
         self.read_inner(max_bytes)
@@ -326,6 +321,23 @@ impl BlobStream {
         self.position += length;
         Ok(bytes.to_vec())
     }
+}
+
+fn presigned_headers(headers: &http::HeaderMap) -> Result<HashMap<String, String>> {
+    let mut result = HashMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let value = value.to_str().map_err(|_| Error::DataInvalid {
+            message: "Non-text presigned request header".into(),
+            source: None,
+        })?;
+        if result.insert(name.to_string(), value.to_owned()).is_some() {
+            return Err(Error::DataInvalid {
+                message: "Duplicate presigned request header".into(),
+                source: None,
+            });
+        }
+    }
+    Ok(result)
 }
 
 fn blob_error_with_context(
@@ -769,6 +781,73 @@ fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presign_rejects_duplicate_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("x-test", http::HeaderValue::from_static("one"));
+        headers.append("x-test", http::HeaderValue::from_static("two"));
+        assert!(matches!(
+            presigned_headers(&headers),
+            Err(Error::DataInvalid { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn presign_unknown_length_uses_metadata_permit_and_checks_offset() {
+        let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+        let uri = "memory:/payload";
+        io.new_output(uri)
+            .unwrap()
+            .write(Bytes::from_static(b"abc"))
+            .await
+            .unwrap();
+        let mut reader = BlobReader::from_file_io(io);
+        reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);
+        let permit = reader
+            .limiter
+            .acquire_request(uri, "metadata")
+            .await
+            .unwrap();
+        let expires = std::time::Duration::from_secs(60);
+        let descriptor = BlobDescriptor::new(uri.into(), 1, -1).serialize();
+        let mut request = Box::pin(reader.presign_blob(&descriptor, 0..2, expires));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(permit);
+        assert!(matches!(request.await, Err(Error::IoUnsupported { .. })));
+        let past_end = BlobDescriptor::new(uri.into(), 4, -1).serialize();
+        assert!(matches!(
+            reader.presign_blob(&past_end, 0..1, expires).await,
+            Err(Error::DataInvalid { .. })
+        ));
+    }
+
+    #[cfg(feature = "storage-jindo")]
+    #[tokio::test]
+    async fn presign_preserves_invalid_config_without_exposing_endpoint() {
+        let reader = BlobReader::new(HashMap::from([
+            ("fs.oss.impl".into(), "jindo".into()),
+            (
+                "fs.oss.endpoint".into(),
+                "https://invalid host/private-value".into(),
+            ),
+            ("fs.oss.accessKeyId".into(), "test-key".into()),
+            ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+        ]));
+        let descriptor =
+            BlobDescriptor::new("oss://bucket/path?token=private-query".into(), 0, 1).serialize();
+        let Err(err) = reader
+            .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(60))
+            .await
+        else {
+            panic!("invalid endpoint accepted");
+        };
+        assert!(matches!(err, Error::ConfigInvalid { .. }));
+        let debug = format!("{err:?}");
+        assert!(debug.contains("oss://bucket/path"));
+        assert!(!debug.contains("private-"));
+        assert!(!debug.contains("test-secret"));
+    }
 
     #[cfg(feature = "storage-oss")]
     #[tokio::test]

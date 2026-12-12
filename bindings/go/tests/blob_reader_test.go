@@ -351,6 +351,32 @@ func TestBlobStreamToEndEmptyAndLazyErrors(t *testing.T) {
 	}
 }
 
+func TestBlobReaderPresignErrorCodes(t *testing.T) {
+	reader, err := paimon.NewBlobReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, tc := range []struct {
+		uri    string
+		length int64
+		code   paimon.ErrorCode
+	}{
+		{"memory:/object?token=private-value", 1, paimon.CodeUnsupported},
+		{"memory:/missing?token=private-value", -1, paimon.CodeIoError},
+		{"oss://bucket/object?token=private-value", 1, paimon.CodeInvalidInput},
+	} {
+		_, err := reader.PresignBlob(blobDescriptorV2(tc.uri, 0, tc.length), 0, 1, time.Minute)
+		var pe *paimon.Error
+		if !errors.As(err, &pe) || pe.Code() != tc.code {
+			t.Fatalf("expected error code %d, got %v", tc.code, err)
+		}
+		if strings.Contains(pe.Message(), "private-value") {
+			t.Fatal("presign error included query parameters")
+		}
+	}
+}
+
 func TestBlobReaderPresign(t *testing.T) {
 	reader, err := paimon.NewBlobReader(map[string]string{
 		"fs.oss.endpoint":    "https://oss-cn-shanghai.aliyuncs.com",
