@@ -317,6 +317,7 @@ pub unsafe extern "C" fn paimon_blob_reader_free(reader: *mut paimon_blob_reader
 }
 
 /// Sign a blob-relative, end-exclusive GET range. No payload is read.
+/// `expires_seconds` must be in 1..=604800.
 /// The returned URL may authorize the entire object; Range is not access control.
 ///
 /// # Safety

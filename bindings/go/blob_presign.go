@@ -43,6 +43,8 @@ type PresignedBlob struct {
 }
 
 // PresignBlob signs [start,end) relative to the video/blob, not the OSS object.
+// Expiry must be between one second and seven days, inclusive. Fractional
+// seconds are truncated after validation.
 // It does not read the payload. Credentials are resolved through the reader's
 // FileIO, including the table's credential provider when created from a Table.
 // Actual validity is also bounded by the underlying credential lifetime.
@@ -52,8 +54,8 @@ func (r *BlobReader) PresignBlob(descriptor []byte, start, end uint64, expires t
 	if r.inner == nil {
 		return PresignedBlob{}, ErrClosed
 	}
-	if len(descriptor) == 0 || start >= end || expires < time.Second {
-		return PresignedBlob{}, fmt.Errorf("paimon: require a descriptor, nonempty range and expiry of at least one second")
+	if len(descriptor) == 0 || start >= end || expires < time.Second || expires > 7*24*time.Hour {
+		return PresignedBlob{}, fmt.Errorf("paimon: require a descriptor, nonempty range and expiry between one second and seven days")
 	}
 	return ffiBlobReaderPresign.symbol(r.ctx)(r.inner, descriptor, start, end, uint64(expires/time.Second))
 }

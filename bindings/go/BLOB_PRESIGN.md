@@ -50,8 +50,9 @@ Container and codec support remain the player's responsibility.
 
 URLs are bearer credentials. Range is not an authorization boundary: access may
 extend to the entire shared object. Only issue them to callers authorized for
-that object; otherwise keep the backend range proxy. Expiry cannot outlive STS
-credentials. Never return access keys or secret keys to the browser.
+that object; otherwise keep the backend range proxy. Set the expiry between one second and
+seven days, inclusive. STS credentials may expire sooner. Never return access
+keys or secret keys to the browser.
 
 Signing uses the reader's FileIO credentials. OSS, Jindo and OSS C++ readers use
 the existing OSS signer. Jindo and OSS C++ do not load native libraries to sign.

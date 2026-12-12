@@ -106,6 +106,7 @@ impl BlobReader {
     }
 
     /// Sign a nonempty, end-exclusive range relative to a blob, without reading its payload.
+    /// The expiry must be between 1 second and 7 days, inclusive.
     /// Consumers must send the returned headers unchanged. This is not a standalone video URL.
     pub async fn presign_blob(
         &self,
@@ -113,6 +114,7 @@ impl BlobReader {
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
     ) -> Result<PresignedBlob> {
+        crate::io::validate_presign_expiry(expires)?;
         let stream = self.open_blob(bytes)?;
         let length = match stream.length {
             Some(length) => length,

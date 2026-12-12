@@ -373,6 +373,17 @@ func TestBlobReaderPresign(t *testing.T) {
 	if err != nil || u.Host != "test-bucket.oss-cn-shanghai.aliyuncs.com" || u.RawQuery == "" {
 		t.Fatal("invalid signed URL")
 	}
+	const maxExpiry = 7 * 24 * time.Hour
+	for _, expiry := range []time.Duration{time.Second - 1, maxExpiry + 1, time.Duration(1<<63 - 1)} {
+		if _, err := reader.PresignBlob(descriptor, 0, 1, expiry); err == nil {
+			t.Fatalf("accepted invalid expiry %v", expiry)
+		}
+	}
+	for _, expiry := range []time.Duration{time.Second, maxExpiry} {
+		if _, err := reader.PresignBlob(descriptor, 0, 1, expiry); err != nil {
+			t.Fatalf("rejected valid expiry %v: %v", expiry, err)
+		}
+	}
 	for _, bounds := range [][2]uint64{{0, 101}, {30, 10}, {0, 0}} {
 		if _, err := reader.PresignBlob(descriptor, bounds[0], bounds[1], time.Minute); err == nil {
 			t.Fatal("accepted invalid range")

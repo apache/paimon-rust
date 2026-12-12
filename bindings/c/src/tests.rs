@@ -5251,6 +5251,49 @@ fn vector_search_projection_unknown_column_errors_at_execute_read() {
 }
 
 #[test]
+fn blob_reader_presign_checks_expiry_before_signing() {
+    let options = [
+        (c"fs.oss.endpoint", c"https://oss-cn-shanghai.aliyuncs.com"),
+        (c"fs.oss.accessKeyId", c"test-key"),
+        (c"fs.oss.accessKeySecret", c"test-secret"),
+    ]
+    .map(|(key, value)| paimon_option {
+        key: key.as_ptr(),
+        value: value.as_ptr(),
+    });
+    let descriptor =
+        BlobDescriptor::new("oss://test-bucket/shared.blob".into(), 4, 100).serialize();
+    unsafe {
+        let created = paimon_blob_reader_new(options.as_ptr(), options.len());
+        assert!(created.error.is_null());
+        let sign = |seconds| {
+            paimon_blob_reader_presign(
+                created.reader,
+                descriptor.as_ptr(),
+                descriptor.len(),
+                0,
+                1,
+                seconds,
+            )
+        };
+        for seconds in [0, 604_801, u64::MAX] {
+            let result = sign(seconds);
+            assert!(!result.error.is_null());
+            assert_eq!((*result.error).code, PaimonErrorCode::InvalidInput as i32);
+            assert!(result.request.data.is_null());
+            paimon_error_free(result.error);
+        }
+        for seconds in [1, 604_800] {
+            let result = sign(seconds);
+            assert!(result.error.is_null());
+            assert!(!result.request.data.is_null());
+            paimon_bytes_free(result.request);
+        }
+        paimon_blob_reader_free(created.reader);
+    }
+}
+
+#[test]
 fn blob_reader_reads_batch_and_owns_output_buffers() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), b"abcdefghij").unwrap();
