@@ -191,8 +191,8 @@ pub(crate) fn build_live_row_ids(
     Ok(Some(live))
 }
 
-/// Map ANN `(ordinal, score)` pairs to physical `(data file, position)` results,
-/// validating ordinals against source metadata, rejecting hits that resolve to an
+/// Map ANN scores (or native distances when `score_metric` is absent) to
+/// physical `(data file, position)` results, validating ordinals against source metadata, rejecting hits that resolve to an
 /// inactive source file, and rejecting hits on snapshot-deleted rows. Mirrors the
 /// post-processing loop of Java `PkVectorAnnSegmentSearcher.search`. Results are
 /// sorted BEST_FIRST.
@@ -202,7 +202,7 @@ pub(crate) fn map_ann_results(
     active_source_files: &HashSet<String>,
     deletion_vectors: &HashMap<String, Arc<DeletionVector>>,
     row_ranges_by_file: Option<&RowRangesByFile>,
-    metric: VectorSearchMetric,
+    score_metric: Option<VectorSearchMetric>,
 ) -> crate::Result<Vec<PkVectorSearchResult>> {
     let mut results = Vec::with_capacity(scored.len());
     for &(ordinal, score) in scored {
@@ -236,7 +236,7 @@ pub(crate) fn map_ann_results(
         results.push(PkVectorSearchResult {
             data_file_name,
             row_position,
-            distance: metric.score_to_distance(score),
+            distance: score_metric.map_or(score, |metric| metric.score_to_distance(score)),
         });
     }
     results.sort_by(|a, b| {
@@ -394,7 +394,8 @@ pub(crate) trait PkVectorAnnSearcher: Send + Sync {
 /// Batch scorer seam: drives the underlying vindex ANN reader for a batch of
 /// searches over ONE segment, opening the reader once and issuing one backend batch
 /// search (mirroring Java's shared-reader `visitBatchVectorSearch`). Returns
-/// one `ordinal -> score` map (higher-is-better) per input search, aligned to the
+/// one ordinal map per input search (scores for nearest neighbors and
+/// distances for range queries), aligned to the
 /// `searches` slice. Any negative labels are skipped by the existing `vindex`
 /// reader (`collect_results` drops `row_id < 0`), so this seam only ever yields
 /// non-negative `u64` ordinals — no signed-label handling is needed downstream.
@@ -449,6 +450,7 @@ pub(crate) struct VindexAnnSearcher {
     field_name: String,
     scorer: SourceBatchScorer,
     loader: SourceSegmentLoader,
+    distance_range: Option<crate::vector_search::VectorDistanceRange>,
 }
 
 impl VindexAnnSearcher {
@@ -477,7 +479,16 @@ impl VindexAnnSearcher {
             field_name,
             scorer,
             loader,
+            distance_range: None,
         }
+    }
+
+    pub(crate) fn with_distance_range(
+        mut self,
+        range: Option<crate::vector_search::VectorDistanceRange>,
+    ) -> Self {
+        self.distance_range = range;
+        self
     }
 }
 
@@ -551,12 +562,20 @@ impl PkVectorAnnSearcher for VindexAnnSearcher {
             deletion_vectors,
             row_ranges_by_file,
         )?;
+        let live = live.map(Arc::new);
         let mut searches = Vec::with_capacity(queries.len());
         for query in queries {
-            let mut search = VectorSearch::new(query.to_vec(), limit, self.field_name.clone())?
-                .with_options(search_options.clone());
+            let mut search = VectorSearch::with_target(
+                query.to_vec(),
+                crate::vector_search::VectorSearchTarget {
+                    limit,
+                    range: self.distance_range,
+                },
+                self.field_name.clone(),
+            )?
+            .with_options(search_options.clone());
             if let Some(live) = &live {
-                search = search.with_include_row_ids(live.clone());
+                search.set_shared_include_row_ids(live.clone());
             }
             searches.push(search);
         }
@@ -579,7 +598,7 @@ impl PkVectorAnnSearcher for VindexAnnSearcher {
                         active_source_files,
                         deletion_vectors,
                         row_ranges_by_file,
-                        metric,
+                        self.distance_range.is_none().then_some(metric),
                     )?
                 }
                 None => Vec::new(),
@@ -745,7 +764,7 @@ mod tests {
             &active_set(&["f0", "f1"]),
             &HashMap::new(),
             None,
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .unwrap();
         assert_eq!(
@@ -774,7 +793,7 @@ mod tests {
             &active_set(&["f0"]),
             &HashMap::new(),
             None,
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .unwrap_err();
         assert!(err.to_string().contains("out of range") || err.to_string().contains("ordinal"));
@@ -790,7 +809,7 @@ mod tests {
             &active_set(&["f0"]),
             &HashMap::new(),
             None,
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .unwrap_err();
         assert!(err.to_string().contains("inactive"));
@@ -807,7 +826,7 @@ mod tests {
             &active_set(&["f0"]),
             &dvs,
             None,
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .unwrap_err();
         assert!(err.to_string().contains("deleted"));
@@ -1109,7 +1128,7 @@ mod tests {
             &active_set(&["f0", "f1"]),
             &HashMap::new(),
             Some(&selections),
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .expect("a hit in an unrestricted file is allowed");
         assert_eq!(results.len(), 1);
@@ -1130,7 +1149,7 @@ mod tests {
             &active_set(&["f0"]),
             &HashMap::new(),
             Some(&residual),
-            VectorSearchMetric::L2,
+            Some(VectorSearchMetric::L2),
         )
         .unwrap_err();
         assert!(err.to_string().contains("outside the row selection"));

@@ -111,10 +111,12 @@ impl DataFilePkVectorReaderFactory {
         file: &BucketActiveFile,
         queries: &[&[f32]],
         metric: VectorSearchMetric,
-        exact_limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
         is_excluded: &(dyn Fn(i64) -> bool + Sync),
         allowed_rows: Option<&[RowRange]>,
     ) -> crate::Result<Vec<Vec<PkVectorSearchResult>>> {
+        let target = target.into();
+        let exact_limit = target.limit;
         if exact_limit == 0 {
             return Err(data_invalid("vector search limit must be positive"));
         }
@@ -180,7 +182,7 @@ impl DataFilePkVectorReaderFactory {
         };
 
         let mut heaps: Vec<BinaryHeap<WorstFirst>> = (0..queries.len())
-            .map(|_| BinaryHeap::with_capacity(exact_limit + 1))
+            .map(|_| BinaryHeap::with_capacity(exact_limit.min(1024)))
             .collect();
         // One reused buffer per batch; a NULL row leaves it untouched (and is not
         // scored) but still consumes its physical position.
@@ -206,10 +208,16 @@ impl DataFilePkVectorReaderFactory {
                     continue;
                 }
                 for (query, heap) in prepared_queries.iter().zip(heaps.iter_mut()) {
+                    let distance = query.compute_distance(vector);
+                    if let Some(range) = target.range {
+                        if !range.matches_exact(distance, metric == VectorSearchMetric::L2)? {
+                            continue;
+                        }
+                    }
                     let candidate = PkVectorSearchResult {
                         data_file_name: file.file_name.clone(),
                         row_position: pos,
-                        distance: query.compute_distance(vector),
+                        distance,
                     };
                     push_bounded(heap, candidate, exact_limit);
                 }

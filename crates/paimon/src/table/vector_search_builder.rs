@@ -22,7 +22,7 @@ use crate::table::vector_read::{BatchVectorRead, VectorRead};
 use crate::table::vector_scan::{PlanContext, VectorScan};
 use crate::table::vector_search_common::{add_filter, validate_partition_filter};
 use crate::table::{RowRange, Table};
-use crate::vector_search::GlobalIndexResult;
+use crate::vector_search::{GlobalIndexResult, VectorDistanceRange, VectorSearchTarget};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -43,6 +43,7 @@ struct VectorSearchConfig {
     query_vectors: Option<Vec<Vec<f32>>>,
     max_sim: bool,
     limit: Option<usize>,
+    distance_range: Option<VectorDistanceRange>,
     options: HashMap<String, String>,
     filter: Option<Predicate>,
     include_row_ids: Option<Arc<roaring::RoaringTreemap>>,
@@ -101,12 +102,21 @@ impl<'a> VectorSearchBuilder<'a> {
         self
     }
 
+    /// Search a single-vector column by inclusive distance bounds. Without
+    /// `with_limit`, materialize every match. With a limit, rank only matches
+    /// inside the range and retain the best K per query.
+    pub fn with_distance_range(&mut self, range: VectorDistanceRange) -> &mut Self {
+        self.config.write().unwrap().distance_range = Some(range);
+        self
+    }
+
     pub fn with_options(&mut self, options: HashMap<String, String>) -> &mut Self {
         self.config.write().unwrap().options.extend(options);
         self
     }
 
-    /// Attach a scalar predicate applied before vector Top-K.
+    /// Attach a scalar predicate applied before vector Top-K. Range searches
+    /// restrict the eligible rows before evaluating the distance interval.
     ///
     /// On the primary-key vector path this remains a residual allow-list over
     /// physical positions, mirroring Java `PrimaryKeyVectorRead`. On the
@@ -173,7 +183,7 @@ impl<'a> VectorSearchBuilder<'a> {
             config.row_range.as_ref(),
             None,
         )
-        .map(|scan| scan.with_options(&config.options))
+        .map(|scan| scan.with_options(&config.options, config.distance_range.is_some()))
     }
 
     /// Create an owned reader; query errors are reported before planning.
@@ -183,7 +193,12 @@ impl<'a> VectorSearchBuilder<'a> {
     }
 
     fn read_with_config(&self, config: &VectorSearchConfig) -> crate::Result<VectorRead> {
-        let (column, queries, limit) = self.query(config)?;
+        let (column, queries, target) = self.query(config)?;
+        if config.max_sim && target.range.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Vector distance ranges require a single-vector column".into(),
+            });
+        }
         let context = PlanContext::new(
             &self.table,
             column,
@@ -198,7 +213,7 @@ impl<'a> VectorSearchBuilder<'a> {
                 &self.table,
                 column,
                 &queries,
-                limit,
+                target.limit,
                 &config.options,
                 config.expected_distance_metric.as_deref(),
                 context,
@@ -207,7 +222,7 @@ impl<'a> VectorSearchBuilder<'a> {
             BatchVectorRead::new(
                 &self.table,
                 &queries,
-                limit,
+                target,
                 &config.options,
                 config.filter.as_ref(),
                 config.expected_distance_metric.as_deref(),
@@ -233,7 +248,7 @@ impl<'a> VectorSearchBuilder<'a> {
     fn query<'c>(
         &self,
         config: &'c VectorSearchConfig,
-    ) -> crate::Result<(&'c str, &'c [Vec<f32>], usize)> {
+    ) -> crate::Result<(&'c str, &'c [Vec<f32>], VectorSearchTarget)> {
         CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
         let column =
             config
@@ -249,10 +264,8 @@ impl<'a> VectorSearchBuilder<'a> {
                 .ok_or_else(|| crate::Error::ConfigInvalid {
                     message: "Query vector must be set via with_query_vector()".to_string(),
                 })?;
-        let limit = config.limit.ok_or_else(|| crate::Error::ConfigInvalid {
-            message: "Limit must be set via with_limit()".to_string(),
-        })?;
-        Ok((column, queries, limit))
+        let target = VectorSearchTarget::new(config.limit, config.distance_range)?;
+        Ok((column, queries, target))
     }
 }
 
