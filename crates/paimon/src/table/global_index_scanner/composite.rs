@@ -145,14 +145,20 @@ impl GlobalIndexScanner {
                             source: Some(Box::new(error)),
                         }
                     })?;
-                    let OpenedGlobalIndexReader::BTree(reader) = self
+                    let OpenedGlobalIndexReader::BTree { reader, cacheable } = self
                         .get_or_open_reader(entry, sorted_entry_meta(entry), key_type)
                         .await?
                     else {
                         unreachable!()
                     };
                     let queried = reader.query_composite(plan).await;
-                    self.return_reader(entry.resolved_path(&self.table_path), reader);
+                    if cacheable {
+                        self.return_reader(
+                            entry.resolved_path(&self.table_path),
+                            key_type.clone(),
+                            reader,
+                        );
+                    }
                     match queried {
                         Ok(bitmap) => Ok(Some(
                             bitmap_to_ranges(&bitmap)

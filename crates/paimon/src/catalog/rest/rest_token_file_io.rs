@@ -45,6 +45,7 @@ const OSS_ENDPOINT: &str = "fs.oss.endpoint";
 struct TokenState {
     token: RESTToken,
     file_io: FileIO,
+    generation: u64,
 }
 
 pub struct RESTTokenFileIO {
@@ -103,12 +104,16 @@ impl RESTTokenFileIO {
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
-        if let Some(file_io) = self.valid_file_io().await {
+        Ok(self.current_snapshot().await?.0)
+    }
+
+    async fn current_snapshot(&self) -> Result<(FileIO, u64)> {
+        if let Some(file_io) = self.valid_snapshot().await {
             return Ok(file_io);
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(file_io) = self.valid_file_io().await {
+        if let Some(file_io) = self.valid_snapshot().await {
             return Ok(file_io);
         }
 
@@ -121,20 +126,27 @@ impl RESTTokenFileIO {
             _ => self.refresh_token().await?,
         };
         let file_io = self.build_static_file_io(&token)?;
+        let generation = self
+            .state
+            .read()
+            .await
+            .as_ref()
+            .map_or(1, |state| state.generation.saturating_add(1));
         *self.state.write().await = Some(TokenState {
             token,
             file_io: file_io.clone(),
+            generation,
         });
-        Ok(file_io)
+        Ok((file_io, generation))
     }
 
-    async fn valid_file_io(&self) -> Option<FileIO> {
+    async fn valid_snapshot(&self) -> Option<(FileIO, u64)> {
         self.state
             .read()
             .await
             .as_ref()
             .filter(|state| !Self::is_token_expired(&state.token))
-            .map(|state| state.file_io.clone())
+            .map(|state| (state.file_io.clone(), state.generation))
     }
 
     fn build_static_file_io(&self, token: &RESTToken) -> Result<FileIO> {
@@ -184,8 +196,32 @@ impl RESTTokenFileIO {
     }
 }
 
+#[derive(Debug)]
+struct PinnedTokenFileIO(FileIO);
+
+#[async_trait::async_trait]
+impl FileIOProvider for PinnedTokenFileIO {
+    async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
+        self.0.create_static(path)
+    }
+
+    async fn create_with_cache_namespace(
+        &self,
+        path: &str,
+    ) -> Result<(opendal::Operator, String, Option<String>)> {
+        let namespace = self.0.cache_namespace_for_path(path)?;
+        let (op, relative_path) = self.0.create_static(path)?;
+        Ok((op, relative_path, Some(namespace)))
+    }
+}
+
 #[async_trait::async_trait]
 impl FileIOProvider for RESTTokenFileIO {
+    async fn reader_cache_snapshot(&self) -> Result<Option<(Arc<dyn FileIOProvider>, u64)>> {
+        let (io, generation) = self.current_snapshot().await?;
+        Ok(Some((Arc::new(PinnedTokenFileIO(io)), generation)))
+    }
+
     async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
         self.current_file_io().await?.create_static(path)
     }
@@ -194,10 +230,9 @@ impl FileIOProvider for RESTTokenFileIO {
         &self,
         path: &str,
     ) -> Result<(opendal::Operator, String, Option<String>)> {
-        let file_io = self.current_file_io().await?;
-        let cache_namespace = file_io.cache_namespace_for_path(path)?;
-        let (op, relative_path) = file_io.create_static(path)?;
-        Ok((op, relative_path, Some(cache_namespace)))
+        PinnedTokenFileIO(self.current_file_io().await?)
+            .create_with_cache_namespace(path)
+            .await
     }
 }
 
@@ -280,6 +315,20 @@ mod tests {
         let file_io = token_file_io.build_file_io().await.unwrap();
 
         assert!(file_io.has_local_cache());
+        let epoch = file_io.reader_cache_epoch().await.unwrap();
+        let (pinned, reusable) = file_io.reader_for_epoch(epoch).await.unwrap();
+        assert!(reusable && pinned.has_local_cache());
+        let path = table_directory.path().join("index/test.index");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"index").unwrap();
+        let path = path.to_str().unwrap();
+        use crate::io::FileRead;
+        let input = file_io.new_input(path).unwrap();
+        let pinned_input = pinned.new_input(path).unwrap();
+        let reader = input.reader_with_size(5).await.unwrap();
+        let pinned_reader = pinned_input.reader_with_size(5).await.unwrap();
+        assert!(reader.cache_key().is_some());
+        assert_eq!(reader.cache_key(), pinned_reader.cache_key());
         server.abort();
     }
 
@@ -358,6 +407,7 @@ mod tests {
 
         let file_io = token_file_io.build_file_io().await.unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(file_io.reader_cache_epoch().await.unwrap(), Some(1));
         assert!(!file_io
             .exists(file_path.to_string_lossy().as_ref())
             .await
@@ -377,6 +427,10 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+        // The first refreshed test token is deliberately shorter than the
+        // safety margin, so checking the epoch refreshes it once more.
+        assert_eq!(file_io.reader_cache_epoch().await.unwrap(), Some(3));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
         server.abort();
     }
 

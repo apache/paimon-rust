@@ -33,6 +33,7 @@ struct Entry {
 
 struct State {
     entries: LruCache<DataBlockCacheKey, Entry>,
+    available_bytes: usize,
     retained_bytes: usize,
 }
 
@@ -47,6 +48,7 @@ impl BTreeDataBlockCache {
             max_bytes,
             state: Mutex::new(State {
                 entries: LruCache::unbounded(),
+                available_bytes: max_bytes,
                 retained_bytes: 0,
             }),
         }
@@ -77,6 +79,9 @@ impl BTreeDataBlockCache {
         if let Some(entry) = state.entries.get(&key) {
             return Arc::clone(&entry.block);
         }
+        if retained_bytes > state.available_bytes {
+            return block;
+        }
         state.retained_bytes = state.retained_bytes.saturating_add(retained_bytes);
         state.entries.put(
             key,
@@ -85,13 +90,24 @@ impl BTreeDataBlockCache {
                 retained_bytes,
             },
         );
-        while state.retained_bytes > self.max_bytes {
+        Self::trim(&mut state);
+        block
+    }
+
+    // A zero high-priority ratio gives readers and blocks a single byte budget.
+    pub(crate) fn reserve_reader_bytes(&self, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.available_bytes = self.max_bytes.saturating_sub(bytes);
+        Self::trim(&mut state);
+    }
+
+    fn trim(state: &mut State) {
+        while state.retained_bytes > state.available_bytes {
             let Some((_, entry)) = state.entries.pop_lru() else {
                 break;
             };
             state.retained_bytes = state.retained_bytes.saturating_sub(entry.retained_bytes);
         }
-        block
     }
 
     #[cfg(test)]

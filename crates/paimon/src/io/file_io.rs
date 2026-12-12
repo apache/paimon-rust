@@ -90,6 +90,15 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     /// Rename requires both paths to resolve to the same shared service instance.
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)>;
 
+    /// Pin a provider and its monotonically increasing generation together.
+    /// The pinned provider must keep routing and cache namespace policy fixed
+    /// for this generation, including paths where caching is disabled. Advance
+    /// the generation when handles, targets or cache policy change.
+    /// Return None to disable cross-scan reader reuse.
+    async fn reader_cache_snapshot(&self) -> crate::Result<Option<(Arc<dyn FileIOProvider>, u64)>> {
+        Ok(None)
+    }
+
     /// Optionally publish a complete immutable file without replacing an existing file.
     ///
     /// Return `Some(true)` on success or `Some(false)` for a definite conflict.
@@ -444,6 +453,29 @@ impl std::fmt::Debug for FileIO {
 }
 
 impl FileIO {
+    pub(crate) async fn reader_cache_epoch(&self) -> crate::Result<Option<u64>> {
+        match &self.backend {
+            FileIOBackend::Storage(_) => Ok(Some(0)),
+            FileIOBackend::Provider(provider) => Ok(provider
+                .reader_cache_snapshot()
+                .await?
+                .map(|(_, epoch)| epoch)),
+        }
+    }
+
+    /// Pin the backend before checking out a reader. A refresh after this
+    /// point cannot redirect metadata or data reads to a different target.
+    pub(crate) async fn reader_for_epoch(&self, epoch: Option<u64>) -> crate::Result<(Self, bool)> {
+        let (FileIOBackend::Provider(provider), Some(expected)) = (&self.backend, epoch) else {
+            return Ok((self.clone(), true));
+        };
+        if let Some((pinned, actual)) = provider.reader_cache_snapshot().await? {
+            // Keep path resolution and cache opt-in on the same pinned provider.
+            return Ok((self.clone().with_provider(pinned), actual == expected));
+        }
+        Ok((self.clone(), false))
+    }
+
     /// Attach an externally managed block cache.
     ///
     /// `block_size` controls the aligned ranges presented to the cache.
