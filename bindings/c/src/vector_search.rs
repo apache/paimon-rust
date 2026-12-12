@@ -19,7 +19,7 @@
 //!
 //! Wraps the Rust vector-search builder over the C ABI: a
 //! `paimon_vector_search_builder` is created from a table, then configured with
-//! the query vector, target column, result limit, options, and an optional
+//! the query vector, target column, distance range, limit, options, and an optional
 //! scalar filter. The builder is storage-agnostic — it targets both
 //! primary-key and append / data-evolution tables.
 //!
@@ -37,8 +37,8 @@ use futures::stream;
 use paimon::vector_search::ScoredRowIds;
 
 use paimon::spec::Predicate;
-use paimon::table::GlobalIndexResult;
 use paimon::table::{ArrowRecordBatchStream, Table, VectorSearchBuilder};
+use paimon::table::{GlobalIndexResult, VectorDistanceRange};
 
 use crate::error::{check_non_null, paimon_error, validate_cstr, PaimonErrorCode};
 use crate::result::{
@@ -72,6 +72,7 @@ pub unsafe extern "C" fn paimon_table_new_vector_search_builder(
         options: HashMap::new(),
         filter: None,
         row_range: None,
+        distance_range: None,
         distance_metric: None,
         projection: None,
     };
@@ -154,6 +155,43 @@ pub unsafe extern "C" fn paimon_vector_search_builder_with_limit(
     let state = &mut *((*b).inner as *mut VectorSearchState);
     state.limit = Some(limit);
     std::ptr::null_mut()
+}
+
+/// Restrict PK or DE hits to an inclusive distance interval before any limit.
+/// Pass NULL for an open end. At least one finite bound is required.
+/// Without a limit the search collects every match.
+///
+/// # Safety
+/// A non-null builder must be a live vector-search handle. Each non-null bound
+/// must point to a readable double for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_vector_search_builder_with_distance_range(
+    b: *mut paimon_vector_search_builder,
+    min_distance: *const f64,
+    max_distance: *const f64,
+) -> *mut paimon_error {
+    if let Err(e) = vector_search_state(b) {
+        return e;
+    }
+    let range = match (min_distance.as_ref(), max_distance.as_ref()) {
+        (Some(&min), Some(&max)) => VectorDistanceRange::closed(min, max),
+        (Some(&min), None) => VectorDistanceRange::at_least(min),
+        (None, Some(&max)) => VectorDistanceRange::at_most(max),
+        (None, None) => {
+            return paimon_error::new(
+                PaimonErrorCode::InvalidInput,
+                "At least one distance bound is required".to_string(),
+            )
+        }
+    };
+    match range {
+        Ok(range) => {
+            let state = &mut *((*b).inner as *mut VectorSearchState);
+            state.distance_range = Some(range);
+            std::ptr::null_mut()
+        }
+        Err(e) => paimon_error::new(PaimonErrorCode::InvalidInput, e.to_string()),
+    }
 }
 
 /// Restrict candidates to the inclusive global row-ID interval before Top-K.
@@ -490,6 +528,9 @@ fn configured_builder(state: &VectorSearchState) -> VectorSearchBuilder<'_> {
     if let Some(limit) = state.limit {
         builder.with_limit(limit);
     }
+    if let Some(range) = state.distance_range {
+        builder.with_distance_range(range);
+    }
     builder.with_options(state.options.clone());
     if let Some(filter) = &state.filter {
         builder.with_filter(filter.clone());
@@ -586,6 +627,11 @@ const _: unsafe extern "C" fn(
 ) -> *mut paimon_error = paimon_vector_search_builder_with_query_vector;
 const _: unsafe extern "C" fn(*mut paimon_vector_search_builder, usize) -> *mut paimon_error =
     paimon_vector_search_builder_with_limit;
+const _: unsafe extern "C" fn(
+    *mut paimon_vector_search_builder,
+    *const f64,
+    *const f64,
+) -> *mut paimon_error = paimon_vector_search_builder_with_distance_range;
 const _: unsafe extern "C" fn(
     *mut paimon_vector_search_builder,
     *const paimon_option,
