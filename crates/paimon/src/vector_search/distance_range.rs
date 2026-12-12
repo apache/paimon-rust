@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use paimon_vindex_core::distance::MetricType;
+use paimon_vindex_core::distance::{fvec_distance, fvec_normalize, MetricType};
 use paimon_vindex_core::range::{Bound, DistanceBand};
 
 /// Inclusive bounds on squared L2, cosine distance (1 - cosine similarity),
@@ -126,6 +126,51 @@ pub(crate) fn canonical_distance(raw: f32, metric: MetricType) -> f32 {
         MetricType::L2 => raw.max(0.0),
         MetricType::Cosine => raw.clamp(0.0, 2.0),
         MetricType::InnerProduct => raw,
+    }
+}
+
+/// Match IVF-Flat's f32 cosine preprocessing and distance kernel on raw rows.
+/// Normalizing only after a higher precision dot product can change membership
+/// at an inclusive endpoint. Reuse one stored-vector buffer across rows.
+pub(crate) struct RangeCosine {
+    queries: Vec<Vec<f32>>,
+    stored: Vec<f32>,
+}
+
+impl RangeCosine {
+    pub(crate) fn new<'a>(queries: impl Iterator<Item = &'a [f32]>) -> crate::Result<Self> {
+        let queries = queries
+            .map(|query| {
+                let mut query = query.to_vec();
+                Self::normalize(&mut query)?;
+                Ok(query)
+            })
+            .collect::<crate::Result<_>>()?;
+        Ok(Self {
+            queries,
+            stored: Vec::new(),
+        })
+    }
+
+    fn normalize(vector: &mut [f32]) -> crate::Result<()> {
+        if !fvec_normalize(vector).is_finite() || vector.iter().any(|v| !v.is_finite()) {
+            return Err(crate::Error::DataInvalid {
+                message: "Non-finite cosine vector or norm in range search".into(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_row(&mut self, stored: &[f32]) -> crate::Result<()> {
+        self.stored.clear();
+        self.stored.extend_from_slice(stored);
+        Self::normalize(&mut self.stored)
+    }
+
+    pub(crate) fn distance(&self, query: usize) -> f32 {
+        let raw = fvec_distance(&self.queries[query], &self.stored, MetricType::Cosine);
+        canonical_distance(raw, MetricType::Cosine)
     }
 }
 

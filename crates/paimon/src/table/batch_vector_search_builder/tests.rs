@@ -473,3 +473,37 @@ async fn distance_range_de_rejects_top_k_plans_and_reuses_range_plans() {
         [3]
     );
 }
+
+#[tokio::test]
+async fn distance_range_de_cosine_preserves_membership_after_indexing() {
+    use crate::table::vector_search_test_utils::{append_de_vectors, de_vector_table_with_metric};
+    let table = de_vector_table_with_metric(Some("cosine")).await;
+    append_de_vectors(&table, vec![4, 5], &[[1., 0.0001], [4., 3.]]).await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1., 0.]);
+    for indexed in [false, true] {
+        if indexed {
+            let built = table
+                .new_global_index_build_builder()
+                .with_index_type("ivf-flat")
+                .with_index_column("embedding")
+                .execute()
+                .await
+                .unwrap();
+            assert!(built > 0);
+        }
+        for (range, expected) in [
+            (VectorDistanceRange::closed(0., 0.).unwrap(), [0, 3]),
+            (VectorDistanceRange::at_least(0.2).unwrap(), [2, 1]),
+        ] {
+            let hits = search.with_distance_range(range).execute().await.unwrap();
+            assert_eq!(
+                hits.row_ids().unwrap().row_ids,
+                expected,
+                "indexed={indexed}, {range:?}"
+            );
+        }
+    }
+}

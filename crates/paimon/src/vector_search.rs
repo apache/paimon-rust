@@ -19,7 +19,7 @@ pub use crate::table::{GlobalIndexResult, GlobalIndexResultReadBuilder, PrimaryK
 
 mod distance_range;
 pub use distance_range::VectorDistanceRange;
-pub(crate) use distance_range::{canonical_distance, VectorSearchTarget};
+pub(crate) use distance_range::{canonical_distance, RangeCosine, VectorSearchTarget};
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};

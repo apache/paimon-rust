@@ -312,6 +312,10 @@ fn pk_vector_batch(first: i32, vectors: &[[f32; 2]]) -> RecordBatch {
 /// bucket, `nlist = 1`, so the ANN search is exact. Returns the opened table,
 /// ready for vector search.
 async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
+    build_committed_pk_vector_table_with_metric(vectors, "l2").await
+}
+
+async fn build_committed_pk_vector_table_with_metric(vectors: &[[f32; 2]], metric: &str) -> Table {
     use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
     use crate::table::CommitMessage;
     use bytes::Bytes;
@@ -334,7 +338,7 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
         .option("deletion-vectors.enabled", "true")
         .option("pk-vector.index.columns", "embedding")
         .option("fields.embedding.pk-vector.index.type", IVF_FLAT_IDENTIFIER)
-        .option("fields.embedding.pk-vector.distance.metric", "l2")
+        .option("fields.embedding.pk-vector.distance.metric", metric)
         .build()
         .unwrap();
     let file_io = FileIOBuilder::new("memory").build().unwrap();
@@ -382,7 +386,7 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
         ("index.type".to_string(), "ivf_flat".to_string()),
         ("dimension".to_string(), DIM.to_string()),
         ("nlist".to_string(), "1".to_string()),
-        ("metric".to_string(), "l2".to_string()),
+        ("metric".to_string(), metric.to_string()),
     ]);
     let config = VectorIndexConfig::from_options(&native).unwrap();
     let training = VectorIndexTrainer::train(config, &flat, n).unwrap();
@@ -1310,26 +1314,7 @@ async fn distance_range_pk_filters_before_top_k_and_preserves_positions() {
 async fn distance_range_pk_merges_raw_files_and_ann_per_query() {
     use crate::table::VectorDistanceRange;
     let table = build_committed_pk_vector_table(&[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]).await;
-    let mut writer = TableWrite::new(&table, "range-test".into()).unwrap();
-    writer
-        .write_arrow_batch(&pk_vector_batch(3, &[[0.0, 0.0], [1.0, 0.0], [5.0, 0.0]]))
-        .await
-        .unwrap();
-    // Like Top-K, PK fallback reads compacted sources only. Use a second
-    // level so the original segment still covers all of level 1.
-    let mut messages = writer.prepare_commit().await.unwrap();
-    for file in messages
-        .iter_mut()
-        .flat_map(|message| &mut message.new_files)
-    {
-        file.level = 2;
-        file.file_source = Some(1);
-    }
-    TableCommit::new(table.clone(), "range-test".into())
-        .commit(messages)
-        .await
-        .unwrap();
-
+    append_compacted_pk_vectors(&table, &[[0.0, 0.0], [1.0, 0.0], [5.0, 0.0]]).await;
     let mut batch = table.new_batch_vector_search_builder();
     batch
         .with_vector_column("embedding")
@@ -1354,4 +1339,56 @@ async fn distance_range_pk_merges_raw_files_and_ann_per_query() {
         .await
         .unwrap();
     assert_eq!(fast[0].positions().unwrap()[0].score, 0.2);
+}
+
+async fn append_compacted_pk_vectors(table: &Table, vectors: &[[f32; 2]]) {
+    let mut writer = TableWrite::new(table, "range-test".into()).unwrap();
+    writer
+        .write_arrow_batch(&pk_vector_batch(3, vectors))
+        .await
+        .unwrap();
+    // Like Top-K, PK fallback reads compacted sources only. Use a second
+    // level so the original segment still covers all of level 1.
+    let mut messages = writer.prepare_commit().await.unwrap();
+    for file in messages
+        .iter_mut()
+        .flat_map(|message| &mut message.new_files)
+    {
+        file.level = 2;
+        file.file_source = Some(1);
+    }
+    TableCommit::new(table.clone(), "range-test".into())
+        .commit(messages)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn distance_range_pk_cosine_matches_ivf_flat_at_rounding_boundaries() {
+    use crate::table::VectorDistanceRange;
+    let vectors = [[1.0, 0.0001], [4.0, 3.0], [1.0, 0.0]];
+    let table = build_committed_pk_vector_table_with_metric(&vectors, "cosine").await;
+    append_compacted_pk_vectors(&table, &vectors).await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0]);
+    for (range, expected) in [
+        (
+            VectorDistanceRange::closed(0., 0.).unwrap(),
+            vec![0, 0, 2, 2],
+        ),
+        (VectorDistanceRange::at_least(0.2).unwrap(), vec![]),
+        (VectorDistanceRange::at_least(0.19).unwrap(), vec![1, 1]),
+    ] {
+        let result = search.with_distance_range(range).execute().await.unwrap();
+        let mut rows = result
+            .positions()
+            .unwrap()
+            .iter()
+            .map(|p| p.row_position)
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{range:?}");
+    }
 }
