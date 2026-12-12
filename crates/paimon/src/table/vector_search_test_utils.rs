@@ -194,37 +194,7 @@ pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
         .await
         .unwrap();
 
-    let ids = vec![1, 2, 3];
-    let vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]];
-    let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
-    let mut vector_builder =
-        ListBuilder::new(Float32Builder::new()).with_field(element_field.clone());
-    for vector in vectors {
-        for value in vector {
-            vector_builder.values().append_value(value);
-        }
-        vector_builder.append(true);
-    }
-    let arrow_schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", ArrowDataType::Int32, false),
-        ArrowField::new("embedding", ArrowDataType::List(element_field), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        arrow_schema,
-        vec![
-            Arc::new(Int32Array::from(ids)) as ArrayRef,
-            Arc::new(vector_builder.finish()) as ArrayRef,
-        ],
-    )
-    .unwrap();
-
-    let mut table_write = TableWrite::new(&table, "test-user".to_string()).unwrap();
-    table_write.write_arrow_batch(&batch).await.unwrap();
-    let messages = table_write.prepare_commit().await.unwrap();
-    TableCommit::new(table.clone(), "test-user".to_string())
-        .commit(messages)
-        .await
-        .unwrap();
+    append_de_vectors(&table, vec![1, 2, 3], &[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]).await;
 
     let built = table
         .new_global_index_build_builder()
@@ -243,6 +213,38 @@ pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
         .unwrap();
     assert!(built > 0, "DE fixture must build a scalar BTree index");
     table
+}
+
+pub(super) async fn append_de_vectors(table: &Table, ids: Vec<i32>, vectors: &[[f32; 2]]) {
+    let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
+    let mut vector_builder =
+        ListBuilder::new(Float32Builder::new()).with_field(element_field.clone());
+    for vector in vectors {
+        for &value in vector {
+            vector_builder.values().append_value(value);
+        }
+        vector_builder.append(true);
+    }
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", ArrowDataType::Int32, false),
+        ArrowField::new("embedding", ArrowDataType::List(element_field), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        arrow_schema,
+        vec![
+            Arc::new(Int32Array::from(ids)) as ArrayRef,
+            Arc::new(vector_builder.finish()) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let mut table_write = TableWrite::new(table, "test-user".to_string()).unwrap();
+    table_write.write_arrow_batch(&batch).await.unwrap();
+    let messages = table_write.prepare_commit().await.unwrap();
+    TableCommit::new(table.clone(), "test-user".to_string())
+        .commit(messages)
+        .await
+        .unwrap();
 }
 
 /// `id > threshold` built against the table's user fields (leaf index resolves
