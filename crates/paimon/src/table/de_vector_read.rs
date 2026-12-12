@@ -61,7 +61,7 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray
 use arrow_select::interleave::interleave_record_batch;
 use futures::{future::try_join_all, stream, TryStreamExt};
 use paimon_vindex_core::blas::sgemm_a_bt;
-use paimon_vindex_core::distance::MetricType;
+use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr, MetricType};
 use paimon_vindex_core::io::SeekRead;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
@@ -3683,9 +3683,10 @@ fn offer_raw_vector_score(
     ensure_raw_vector_dimension(stored_len, vector_search.vector.len())?;
     if let Some(range) = vector_search.distance_range {
         let stored = &row.values.values()[row.start..row.end];
+        // Match IVF-Flat's accumulation order at inclusive distance bounds.
         let (distance, score) = match metric {
             RawVectorMetric::L2 => {
-                let distance = squared_l2(&vector_search.vector, stored);
+                let distance = fvec_l2sqr(&vector_search.vector, stored);
                 (distance, 1.0 / (1.0 + distance))
             }
             RawVectorMetric::Cosine => {
@@ -3696,12 +3697,7 @@ fn offer_raw_vector_score(
                 (distance, 1.0 - distance)
             }
             RawVectorMetric::InnerProduct => {
-                let score = vector_search
-                    .vector
-                    .iter()
-                    .zip(stored)
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>();
+                let score = fvec_inner_product(&vector_search.vector, stored);
                 (-score, score)
             }
         };
