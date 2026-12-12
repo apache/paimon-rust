@@ -507,3 +507,45 @@ async fn distance_range_de_cosine_preserves_membership_after_indexing() {
         }
     }
 }
+
+#[tokio::test]
+async fn distance_range_de_raw_and_ivf_flat_agree_at_simd_boundaries() {
+    use crate::table::vector_search_test_utils::{
+        append_de_vectors, empty_de_vector_table, RANGE_ROUNDING_CASES,
+    };
+    use paimon_vindex_core::distance::fvec_distance;
+
+    for (metric, query, stored, scalar) in RANGE_ROUNDING_CASES {
+        let native = f64::from(fvec_distance(&query, &stored, metric));
+        let table = empty_de_vector_table(Some(metric.as_str()), stored.len(), 1).await;
+        append_de_vectors(&table, vec![1, 2, 3], &[stored; 3]).await;
+        for indexed in [false, true] {
+            if indexed {
+                let built = table
+                    .new_global_index_build_builder()
+                    .with_index_type("ivf-flat")
+                    .with_index_column("embedding")
+                    .execute()
+                    .await
+                    .unwrap();
+                assert!(built > 0);
+            }
+            for bound in [scalar, native] {
+                let hits = table
+                    .new_vector_search_builder()
+                    .with_vector_column("embedding")
+                    .with_query_vector(query.to_vec())
+                    .with_distance_range(VectorDistanceRange::closed(bound, bound).unwrap())
+                    .execute()
+                    .await
+                    .unwrap();
+                let expected: &[u64] = if bound == native { &[0, 1, 2] } else { &[] };
+                assert_eq!(
+                    hits.row_ids().unwrap().row_ids,
+                    expected,
+                    "indexed={indexed}, {metric:?} at {bound}"
+                );
+            }
+        }
+    }
+}

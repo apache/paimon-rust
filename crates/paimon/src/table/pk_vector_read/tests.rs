@@ -275,8 +275,7 @@ fn pk_source_meta_bytes(data_level: i32, files: &[(&str, i64)]) -> Vec<u8> {
     out
 }
 
-fn pk_vector_batch(first: i32, vectors: &[[f32; 2]]) -> RecordBatch {
-    const DIM: usize = 2;
+fn pk_vector_batch<const DIM: usize>(first: i32, vectors: &[[f32; DIM]]) -> RecordBatch {
     let ids: Vec<i32> = (first..first + vectors.len() as i32).collect();
     let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
     let mut vec_builder = FixedSizeListBuilder::new(Float32Builder::new(), DIM as i32)
@@ -315,14 +314,16 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
     build_committed_pk_vector_table_with_metric(vectors, "l2").await
 }
 
-async fn build_committed_pk_vector_table_with_metric(vectors: &[[f32; 2]], metric: &str) -> Table {
+async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
+    vectors: &[[f32; DIM]],
+    metric: &str,
+) -> Table {
     use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
     use crate::table::CommitMessage;
     use bytes::Bytes;
     use paimon_vindex_core::index::{VectorIndexConfig, VectorIndexTrainer, VectorIndexWriter};
     use paimon_vindex_core::io::PosWriter;
 
-    const DIM: usize = 2;
     let table_path = "memory:/pk_vector_route_test";
     let schema = Schema::builder()
         .option("write-only", "true")
@@ -1341,7 +1342,7 @@ async fn distance_range_pk_merges_raw_files_and_ann_per_query() {
     assert_eq!(fast[0].positions().unwrap()[0].score, 0.2);
 }
 
-async fn append_compacted_pk_vectors(table: &Table, vectors: &[[f32; 2]]) {
+async fn append_compacted_pk_vectors<const DIM: usize>(table: &Table, vectors: &[[f32; DIM]]) {
     let mut writer = TableWrite::new(table, "range-test".into()).unwrap();
     writer
         .write_arrow_batch(&pk_vector_batch(3, vectors))
@@ -1390,5 +1391,36 @@ async fn distance_range_pk_cosine_matches_ivf_flat_at_rounding_boundaries() {
             .collect::<Vec<_>>();
         rows.sort_unstable();
         assert_eq!(rows, expected, "{range:?}");
+    }
+}
+
+#[tokio::test]
+async fn distance_range_pk_raw_and_ivf_flat_agree_at_simd_boundaries() {
+    use crate::table::vector_search_test_utils::RANGE_ROUNDING_CASES;
+    use crate::table::VectorDistanceRange;
+    use paimon_vindex_core::distance::fvec_distance;
+
+    for (metric, query, stored, scalar) in RANGE_ROUNDING_CASES {
+        let native = f64::from(fvec_distance(&query, &stored, metric));
+        let table =
+            build_committed_pk_vector_table_with_metric(&[stored; 3], metric.as_str()).await;
+        append_compacted_pk_vectors(&table, &[stored; 3]).await;
+        for bound in [scalar, native] {
+            let hits = table
+                .new_vector_search_builder()
+                .with_vector_column("embedding")
+                .with_query_vector(query.to_vec())
+                .with_distance_range(VectorDistanceRange::closed(bound, bound).unwrap())
+                .execute()
+                .await
+                .unwrap();
+            // Each of the two files has three identical copies.
+            let positions = hits.positions().unwrap();
+            assert_eq!(
+                positions.len(),
+                if bound == native { 6 } else { 0 },
+                "{metric:?} at {bound}"
+            );
+        }
     }
 }
