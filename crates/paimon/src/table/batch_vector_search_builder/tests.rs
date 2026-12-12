@@ -352,3 +352,78 @@ async fn distance_range_de_intersects_ids_and_rejects_invalid_queries() {
         .new_read()
         .is_err());
 }
+
+#[tokio::test]
+async fn distance_range_parallel_ivf_matches_serial_across_shards() {
+    use crate::table::vector_search_test_utils::{append_de_vectors, de_vector_table_with_metric};
+    use crate::table::SearchScanSplit;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    let data: Vec<_> = (4..=33).map(|v| [v as f32, 0.0]).collect();
+    append_de_vectors(&table, (4..=33).collect(), &data).await;
+    table
+        .new_global_index_build_builder()
+        .with_index_type("ivf-flat")
+        .with_index_column("embedding")
+        .execute()
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for threads in ["1", "4"] {
+        let table = table.copy_with_options(HashMap::from([(
+            "global-index.thread-num".into(),
+            threads.into(),
+        )]));
+        let mut search = table.new_vector_search_builder();
+        search
+            .with_vector_column("embedding")
+            .with_query_vector(vec![0., 0.])
+            .with_distance_range(VectorDistanceRange::at_least(0.).unwrap());
+        let plan = search.new_scan().unwrap().plan().await.unwrap();
+        let files: usize = plan
+            .splits()
+            .iter()
+            .map(|s| match s {
+                SearchScanSplit::Index { index_files, .. } => index_files.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(files > 1);
+        let hits = search
+            .new_read()
+            .unwrap()
+            .read(plan)
+            .await
+            .unwrap()
+            .into_row_ids()
+            .unwrap();
+        assert_eq!(hits.row_ids.len(), 33);
+        if threads == "1" {
+            expected = hits.row_ids;
+        } else {
+            assert_eq!(hits.row_ids, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn distance_range_empty_band_still_checks_index_options() {
+    use crate::table::vector_search_test_utils::de_vector_table_with_metric;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    for max in [1.0, -1.0] {
+        let error = table
+            .new_vector_search_builder()
+            .with_vector_column("embedding")
+            .with_query_vector(vec![0., 0.])
+            .with_options(HashMap::from([("diskann.l_search".into(), "2".into())]))
+            .with_distance_range(VectorDistanceRange::at_most(max).unwrap())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("diskann.l_search cannot be used for IVF"),
+            "{error}"
+        );
+    }
+}
