@@ -156,7 +156,7 @@ the catalog-independent `path_to_descriptor` and `descriptor_to_string` scalar
 functions pre-registered. Use `register_catalog(...).await` to add one or more
 Paimon catalogs; registering a catalog also registers the built-in scalar
 function `blob_view` (alias `sys.blob_view`) and the built-in table-valued
-functions (`vector_search`, `hybrid_search`, and `full_text_search`) against it.
+functions (`vector_search`, `vector_range_search`, `hybrid_search`, and `full_text_search`) against it.
 It also manages session-scoped dynamic options internally for `SET`/`RESET` support.
 
 ### Reading files with `read_files`
@@ -3030,14 +3030,14 @@ CROSS JOIN LATERAL vector_search(
 Paimon supports approximate nearest neighbor (ANN) vector search through global
 vector indexes. DataFusion can search vindex indexes created by
 `CALL sys.create_global_index`. We recommend vindex DiskANN
-(`index_type => 'diskann'`). The `vector_search` table-valued function is registered
-as a UDTF on the DataFusion session context.
+(`index_type => 'diskann'`). The session exposes `vector_search` and
+`vector_range_search` as table-valued functions.
 
 ### Registration
 
-When you use a `SQLContext`, `vector_search` is registered automatically for every catalog you register — no extra setup is needed.
+A `SQLContext` registers both vector functions with each catalog.
 
-With a raw DataFusion `SessionContext`, register it explicitly:
+With a raw DataFusion `SessionContext`, register both with the same call:
 
 ```rust
 use paimon_datafusion::register_vector_search;
@@ -3068,6 +3068,55 @@ SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 
 The function performs ANN search across all matching vector index files for the
 target column, merges results, and returns the top-k rows ordered by relevance
 score. If no matching index is found, an empty result is returned.
+
+### Distance range search
+
+On primary-key (PK) and Data Evolution (DE) tables, use `vector_range_search`
+to collect all matches or pass distance bounds as the fifth argument of
+`vector_search` to keep the nearest K matches **inside** the interval.
+The bounds apply before ranking. Both forms return the projected table
+columns and expose `__paimon_search_score`. The original four-argument
+`vector_search` keeps its existing output schema.
+
+For a squared L2 index with distances 0, 1, 4 and 9, the first query returns
+distances 1, 4 and 9. The second returns 1 and 4.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_range_search(
+    'items', 'embedding', [0, 0],
+    map(['min_distance', 'max_distance'], [1, 9])
+);
+
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', [0, 0], 2,
+    'min_distance=1;max_distance=9'
+);
+```
+
+Pass a constant DataFusion map or a semicolon-separated `key=value` string.
+Supply at least one finite bound. Both endpoints are inclusive. Distances
+use squared L2, cosine distance (1 minus cosine similarity), or negative
+inner product, according to the metric. Bounds apply to distances before
+conversion to scores. Range queries accept a single vector per query row.
+
+A fifth argument to `vector_range_search` sets execution options. A lateral
+join searches once per input vector and keeps each query's scores separate.
+
+```sql
+SELECT q.id, r.id, r.__paimon_search_score
+FROM queries q
+CROSS JOIN LATERAL vector_range_search(
+    'items', 'embedding', q.embedding,
+    'max_distance=9', 'vector-index.search-mode=detail'
+) AS r;
+```
+
+The unbounded form retains all hits in memory. Use a bounded Top-K for
+large result sets. Range search uses detail mode by default, including
+eligible unindexed rows. PK searches use compacted files. Explicit search
+widths can reduce recall, and quantized indexes use estimated distances.
 
 ### Centroid Sharding
 
@@ -3391,7 +3440,7 @@ Vector and full-text routes are built in and can be combined without enabling ad
 
 When you use a `SQLContext`, `hybrid_search` is registered automatically for every catalog you register — no extra setup is needed.
 
-With a raw DataFusion `SessionContext`, register it explicitly:
+With a raw DataFusion `SessionContext`, register both with the same call:
 
 ```rust
 use paimon_datafusion::register_hybrid_search;
@@ -3509,7 +3558,7 @@ paimon-datafusion = "0.6.0"
 
 When you use a `SQLContext`, `full_text_search` is registered automatically for every catalog you register — no extra setup is needed.
 
-With a raw DataFusion `SessionContext`, register it explicitly:
+With a raw DataFusion `SessionContext`, register both with the same call:
 
 ```rust
 use paimon_datafusion::register_full_text_search;
