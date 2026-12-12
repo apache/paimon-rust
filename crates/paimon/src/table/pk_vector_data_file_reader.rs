@@ -125,6 +125,9 @@ impl DataFilePkVectorReaderFactory {
         for query in queries {
             validate_query(query, self.dimension)?;
         }
+        let mut range_cosine = (target.range.is_some() && metric == VectorSearchMetric::Cosine)
+            .then(|| crate::vector_search::RangeCosine::new(queries.iter().copied()))
+            .transpose()?;
         let prepared_queries: Vec<_> = queries
             .iter()
             .map(|query| metric.prepare_query(query))
@@ -207,8 +210,16 @@ impl DataFilePkVectorReaderFactory {
                 if is_excluded(pos) {
                     continue;
                 }
-                for (query, heap) in prepared_queries.iter().zip(heaps.iter_mut()) {
-                    let distance = query.compute_distance(vector);
+                if let Some(cosine) = &mut range_cosine {
+                    cosine.set_row(vector)?;
+                }
+                for (index, (query, heap)) in
+                    prepared_queries.iter().zip(heaps.iter_mut()).enumerate()
+                {
+                    let distance = match &range_cosine {
+                        Some(cosine) => cosine.distance(index),
+                        None => query.compute_distance(vector),
+                    };
                     if let Some(range) = target.range {
                         if !range.matches_exact(distance, metric == VectorSearchMetric::L2)? {
                             continue;
