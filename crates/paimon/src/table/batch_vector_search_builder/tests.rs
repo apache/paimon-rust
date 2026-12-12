@@ -20,6 +20,7 @@ use crate::table::vector_search_common::resolve_materialize_read_type;
 use crate::table::vector_search_test_utils::{
     de_vector_table, pk_vector_table_with_extra_column, vector_test_table,
 };
+use crate::table::VectorDistanceRange;
 use std::collections::HashMap;
 
 #[tokio::test]
@@ -236,5 +237,118 @@ fn explicit_partition_filters_reject_data_fields() {
     assert!(table
         .new_batch_vector_search_builder()
         .with_partition_filter(filter)
+        .is_err());
+}
+
+#[tokio::test]
+async fn distance_range_de_filters_before_top_k_and_pins_both_sources() {
+    use crate::table::vector_search_test_utils::{
+        append_de_vectors, de_vector_table_with_metric, id_gt_filter,
+    };
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0])
+        .with_distance_range(VectorDistanceRange::closed(1.0, 2.0).unwrap());
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let read = search.new_read().unwrap();
+    append_de_vectors(&table, vec![4, 5, 6], &[[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]).await;
+    let pinned = read.read(plan).await.unwrap();
+    assert_eq!(pinned.row_ids().unwrap().row_ids, [2, 1]);
+    let all = search.execute().await.unwrap();
+    assert_eq!(all.row_ids().unwrap().row_ids, [2, 4, 1]);
+    assert_eq!(all.row_ids().unwrap().scores, [0.5, 0.5, 1.0 / 3.0]);
+    let top = search.with_limit(1).execute().await.unwrap();
+    assert_eq!(top.row_ids().unwrap().row_ids, [2]);
+    let filtered = search
+        .with_filter(id_gt_filter(&table, 3))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(filtered.row_ids().unwrap().row_ids, [4]);
+    let fast = search
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]))
+        .execute()
+        .await
+        .unwrap();
+    assert!(fast.is_empty());
+}
+
+#[tokio::test]
+async fn distance_range_de_metrics_batch_order_and_empty_queries() {
+    use crate::table::vector_search_test_utils::{append_de_vectors, de_vector_table_with_metric};
+    for (metric, distance, expected) in [
+        ("l2", 1.0, vec![2, 3]),
+        ("cosine", 0.0, vec![0, 3]),
+        ("inner_product", -1.0, vec![0, 2, 3]),
+    ] {
+        let table = de_vector_table_with_metric(Some(metric)).await;
+        let raw = if metric == "l2" {
+            [1.0, 1.0]
+        } else {
+            [1.0, 0.0]
+        };
+        append_de_vectors(&table, vec![4], &[raw]).await;
+        let mut queries = vec![vec![1.0, 0.0]; 16];
+        queries[1] = vec![-10.0, -10.0];
+        let results = table
+            .new_batch_vector_search_builder()
+            .with_vector_column("embedding")
+            .with_query_vectors(queries)
+            .with_distance_range(VectorDistanceRange::closed(distance, distance).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 16);
+        assert!(results[1].is_empty());
+        for result in [&results[0], &results[15]] {
+            assert_eq!(result.row_ids().unwrap().row_ids, expected, "{metric}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn distance_range_de_intersects_ids_and_rejects_invalid_queries() {
+    use crate::table::vector_search_test_utils::de_vector_table_with_metric;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0])
+        .with_distance_range(VectorDistanceRange::at_least(1.0).unwrap())
+        .with_include_row_ids([0, 1].into_iter().collect());
+    assert_eq!(
+        search.execute().await.unwrap().row_ids().unwrap().row_ids,
+        [1]
+    );
+    assert!(search
+        .with_distance_range(VectorDistanceRange::at_most(-0.1).unwrap())
+        .execute()
+        .await
+        .unwrap()
+        .is_empty());
+    let mut invalid = table.new_batch_vector_search_builder();
+    invalid
+        .with_vector_column("embedding")
+        .with_distance_range(VectorDistanceRange::at_most(1.0).unwrap())
+        .with_query_vectors(vec![vec![1.0], vec![0.0, 1.0]]);
+    assert!(invalid.new_read().is_err());
+    invalid
+        .with_query_vectors(vec![vec![1.0, 0.0]])
+        .with_vector_column("id");
+    assert!(invalid.new_read().is_err());
+    assert!(search.with_limit(0).new_read().is_err());
+    assert!(search
+        .with_limit(1)
+        .with_query_vector(vec![f32::NAN, 0.0])
+        .new_read()
+        .is_err());
+    assert!(search
+        .with_multi_vector(vec![vec![1.0, 0.0]])
+        .new_read()
         .is_err());
 }

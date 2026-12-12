@@ -681,3 +681,28 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
     assert_eq!(plan.snapshot_id(), None);
     assert!(plan.shards().is_empty());
 }
+
+#[tokio::test]
+async fn distance_range_survives_index_and_raw_worker_transport() {
+    use crate::table::vector_search_test_utils::append_de_vectors;
+    use crate::table::VectorDistanceRange;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    append_de_vectors(&table, vec![4, 5], &[[1.0, 0.0], [2.0, 0.0]]).await;
+    let worker = Worker {
+        table: table.clone(),
+        options: HashMap::new(),
+    };
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0])
+        .with_distance_range(VectorDistanceRange::closed(1.0, 2.0_f64.next_down()).unwrap());
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let hits = search
+        .new_read()
+        .unwrap()
+        .read_with_executor(plan, &worker)
+        .await
+        .unwrap();
+    assert_eq!(hits.row_ids().unwrap().row_ids, [2, 4]);
+}
