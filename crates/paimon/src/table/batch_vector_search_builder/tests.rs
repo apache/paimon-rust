@@ -427,3 +427,49 @@ async fn distance_range_empty_band_still_checks_index_options() {
         );
     }
 }
+
+#[tokio::test]
+async fn distance_range_de_rejects_top_k_plans_and_reuses_range_plans() {
+    use crate::table::vector_search_test_utils::{append_de_vectors, de_vector_table_with_metric};
+    use crate::table::VectorScanPlan;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    append_de_vectors(&table, vec![4], &[[4., 0.]]).await;
+    let mut builder = table.new_vector_search_builder();
+    builder.with_vector_column("embedding");
+    let top_k_plan = builder.new_scan().unwrap().plan().await.unwrap();
+    let restored = serde_json::from_slice(&serde_json::to_vec(&top_k_plan).unwrap()).unwrap();
+    builder
+        .with_query_vector(vec![0., 0.])
+        .with_distance_range(VectorDistanceRange::closed(16., 16.).unwrap());
+    let read = builder.new_read().unwrap();
+    let error = read.read(restored).await.unwrap_err().to_string();
+    assert!(
+        error.contains("with_distance_range before new_scan"),
+        "{error}"
+    );
+    let plan = builder.new_scan().unwrap().plan().await.unwrap();
+    let plan: VectorScanPlan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    assert_eq!(
+        read.read(plan.clone())
+            .await
+            .unwrap()
+            .row_ids()
+            .unwrap()
+            .row_ids,
+        [3]
+    );
+    let mut batch = table.new_batch_vector_search_builder();
+    batch
+        .with_vector_column("embedding")
+        .with_query_vectors(vec![vec![0., 0.]])
+        .with_limit(1);
+    assert!(batch.new_read().unwrap().read(plan.clone()).await.is_err());
+    batch.with_distance_range(VectorDistanceRange::at_least(10.).unwrap());
+    assert_eq!(
+        batch.new_read().unwrap().read(plan).await.unwrap()[0]
+            .row_ids()
+            .unwrap()
+            .row_ids,
+        [3]
+    );
+}

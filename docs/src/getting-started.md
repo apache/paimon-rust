@@ -659,6 +659,13 @@ uses one minus cosine similarity, and inner product uses the negative dot
 product. Results carry the usual higher-is-better scores. Use `row_ids()?` for
 DE results or `positions()?` for PK results. Batch results follow query order.
 
+When planning DE reads separately, call `with_distance_range` before
+`new_scan()`. Range searches can need additional unindexed data. A range
+plan can be reused with other vectors, endpoints and limits. Switching
+between ordinary Top-K and range search requires a new DE plan. Distributed
+DE range queries require workers that support range tasks. Older workers
+reject these tasks.
+
 Without a limit, the Rust builder materializes all matches in memory. A positive
 limit keeps the best K within the range. The default search covers every
 centroid shard and IVF list, uses exhaustive DiskANN search and checks eligible
