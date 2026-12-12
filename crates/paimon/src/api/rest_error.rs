@@ -23,7 +23,7 @@
 use snafu::Snafu;
 
 /// REST API error type.
-#[derive(Debug, Snafu)]
+#[derive(Debug, Clone, Snafu)]
 pub enum RestError {
     /// Bad request error (HTTP 400)
     #[snafu(display("Bad request: {}", message))]

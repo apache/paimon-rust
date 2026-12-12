@@ -80,6 +80,9 @@ fn shared_schema_error(error: Arc<crate::Error>) -> crate::Error {
         Err(shared) => shared,
     };
     match error.as_ref() {
+        Error::RestApi { source } => Error::RestApi {
+            source: source.clone(),
+        },
         Error::IoUnexpected { message, source } => Error::IoUnexpected {
             message: message.clone(),
             source: Box::new(
@@ -462,6 +465,70 @@ mod tests {
         provider.gate.add_permits(1);
         assert_eq!(manager.schema(0).await.unwrap().id(), 0);
         assert_eq!(provider.loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_schema_reads_preserve_rest_token_refresh_errors() {
+        use crate::api::rest_api::RESTApi;
+        use crate::api::rest_error::RestError;
+        use crate::api::GetTableTokenResponse;
+        use crate::catalog::{Identifier, RESTTokenFileIO};
+        use crate::common::{CatalogOptions, Options};
+        use crate::io::FileIOCacheContext;
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        async fn token(
+            State(requests): State<Arc<AtomicUsize>>,
+        ) -> Result<Json<GetTableTokenResponse>, (StatusCode, &'static str)> {
+            if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Build the table FileIO with a token that requires immediate refresh.
+                return Ok(Json(GetTableTokenResponse {
+                    token: HashMap::new(),
+                    expires_at_millis: Some(0),
+                }));
+            }
+            Err((StatusCode::FORBIDDEN, "schema token refresh denied"))
+        }
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/v1/databases/db/tables/t/token", get(token))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut options = Options::new();
+        options.set(CatalogOptions::URI, format!("http://{address}"));
+        options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+        options.set(CatalogOptions::TOKEN, "test-token");
+        let api = Arc::new(RESTApi::new(options.clone(), false).await.unwrap());
+        let cache = FileIOCacheContext::from_props(options.to_map()).unwrap();
+        let provider = Arc::new(RESTTokenFileIO::new(
+            Identifier::new("db", "t"),
+            "memory:/table".into(),
+            options,
+            api,
+            None,
+            cache,
+        ));
+        let manager = SchemaManager::new(
+            provider.build_file_io().await.unwrap(),
+            "memory:/table".into(),
+        );
+
+        let (first, waiter) = tokio::join!(manager.schema(0), manager.schema(0));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let retry = manager.schema(0).await;
+        server.abort();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        for result in [first, waiter, retry] {
+            assert!(matches!(result.unwrap_err(), crate::Error::RestApi {
+                source: RestError::Forbidden { message },
+            } if message == "schema token refresh denied"));
+        }
     }
 
     #[tokio::test]
