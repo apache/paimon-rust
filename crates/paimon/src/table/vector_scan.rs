@@ -273,6 +273,7 @@ pub struct VectorScan {
     context: PlanContext,
     scan: VectorScanKind,
     options: HashMap<String, String>,
+    range_search: bool,
 }
 
 enum VectorScanKind {
@@ -319,11 +320,24 @@ impl VectorScan {
             context,
             scan,
             options: HashMap::new(),
+            range_search: false,
         })
     }
 
-    pub(super) fn with_options(mut self, options: &HashMap<String, String>) -> Self {
-        self.options = options.clone();
+    pub(super) fn with_options(
+        mut self,
+        options: &HashMap<String, String>,
+        range_search: bool,
+    ) -> Self {
+        self.range_search = range_search;
+        self.options = if range_search {
+            super::vector_search_common::range_search_options(
+                self.table.schema().options(),
+                options,
+            )
+        } else {
+            options.clone()
+        };
         self
     }
 
@@ -348,7 +362,9 @@ impl VectorScan {
                         &plan.table,
                         &plan.index_entries,
                         &self.context.column,
-                        self.context.filter.as_ref(),
+                        // Range reads resolve scalar predicates directly against
+                        // each vector source and need no scalar coverage fallback.
+                        self.context.filter.as_ref().filter(|_| !self.range_search),
                         &self.options,
                         false,
                     )
