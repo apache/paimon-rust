@@ -35,17 +35,30 @@ if err != nil { return err }
 
 `PresignBlob` accepts an end-exclusive range relative to the Blob. It returns
 `url`, `method`, `headers`, the Blob's physical `offset`, and total `length`.
-Send the returned Range header when fetching bytes. The response Content-Range
-uses physical object offsets; a custom player must map them back to the video.
+Send all returned request headers unchanged, including `Range` and
+`x-oss-range-behavior: standard`. Leave browser-managed headers such as
+`Host` to the browser. The response `Content-Range` uses physical object
+offsets, which a custom player must map back to the video.
 This URL cannot be used directly as `<video src>` for a shared Blob subrange.
 
 Use an HTTPS endpoint reachable by the browser. For Jindo, an explicit
 `fs.oss.https.enable` setting overrides the endpoint scheme. If neither is
 specified, presigning defaults to HTTPS.
 
-Configure OSS CORS for the application origin, GET and Range, and expose
-Content-Range. Browser-managed headers such as Host must be left to the
-browser. Validate 206 and the returned range before feeding bytes to a player.
+For cross-origin requests, configure the bucket's
+[OSS CORS rule](https://www.alibabacloud.com/help/en/oss/user-guide/configure-cross-origin-resource-sharing/)
+for the browser's preflight request.
+
+| Setting | Value |
+| --- | --- |
+| Allowed Origins | Your application's origin, e.g. `https://app.example.com` |
+| Allowed Methods | `GET` |
+| Allowed Headers | `Range`, `x-oss-range-behavior` |
+| Exposed Headers | `Content-Range` |
+
+Allowing only `Range` causes the preflight to fail when the browser requests
+permission to send `x-oss-range-behavior`. Validate the `206 Partial Content`
+status and the returned range before feeding bytes to a player.
 Container and codec support remain the player's responsibility.
 
 URLs are bearer credentials. Range is not an authorization boundary: access may
