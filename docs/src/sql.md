@@ -3101,6 +3101,10 @@ use squared L2, cosine distance (1 minus cosine similarity), or negative
 inner product, according to the metric. Bounds apply to distances before
 conversion to scores. Range queries accept a single vector per query row.
 
+For all three metrics, range queries compute distances on unindexed rows
+using the same float32 calculations as IVF-Flat. They compare these
+distances with the supplied float64 bounds, even when a limit is set.
+
 A fifth argument to `vector_range_search` sets execution options. A lateral
 join searches once per input vector and keeps each query's scores separate.
 
@@ -3321,6 +3325,9 @@ increase index result merging, raw-vector reads, and exact scoring work. Use the
 smallest factor that provides the desired recall.
 
 ### Exact Cosine Scoring in Rust and Java
+
+This comparison covers Top-K queries without distance bounds. For queries
+with bounds, see [Distance range search](#distance-range-search).
 
 For the cosine metric on Data Evolution tables, exact raw scans and reranking
 rank by similarity. Rust accumulates the dot product in wider precision. Java
