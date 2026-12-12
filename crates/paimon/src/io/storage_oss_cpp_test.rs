@@ -99,6 +99,19 @@ async fn selection_is_explicit_and_missing_library_fails() {
     );
 }
 
+#[tokio::test]
+async fn presign_rejects_path_style_without_loading_native_library() {
+    let mut options = props();
+    options.insert("fs.oss.cpp.path-style".into(), "true".into());
+    let config = oss_cpp_config_parse(options).unwrap();
+    let op = oss_cpp_config_build(&config, "bucket").unwrap();
+    let Err(err) = op.presign_read("object", Duration::from_secs(60)).await else {
+        panic!("expected path-style presigning to fail");
+    };
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    assert!(err.message().contains("path-style"));
+}
+
 #[test]
 fn malformed_metadata_and_error_mapping() {
     assert!(metadata(-1, "", false).is_err());

@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	paimon "github.com/apache/paimon-rust/bindings/go"
@@ -347,5 +348,78 @@ func TestBlobStreamToEndEmptyAndLazyErrors(t *testing.T) {
 
 	if _, err := reader.OpenBlob(nil); err == nil {
 		t.Fatal("expected invalid descriptor error")
+	}
+}
+
+func TestBlobReaderPresignErrorCodes(t *testing.T) {
+	reader, err := paimon.NewBlobReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, tc := range []struct {
+		uri    string
+		length int64
+		code   paimon.ErrorCode
+	}{
+		{"memory:/object?token=private-value", 1, paimon.CodeUnsupported},
+		{"memory:/missing?token=private-value", -1, paimon.CodeIoError},
+		{"oss://bucket/object?token=private-value", 1, paimon.CodeInvalidInput},
+	} {
+		_, err := reader.PresignBlob(blobDescriptorV2(tc.uri, 0, tc.length), 0, 1, time.Minute)
+		var pe *paimon.Error
+		if !errors.As(err, &pe) || pe.Code() != tc.code {
+			t.Fatalf("expected error code %d, got %v", tc.code, err)
+		}
+		if strings.Contains(pe.Message(), "private-value") {
+			t.Fatal("presign error included query parameters")
+		}
+	}
+}
+
+func TestBlobReaderPresign(t *testing.T) {
+	reader, err := paimon.NewBlobReader(map[string]string{
+		"fs.oss.endpoint":    "https://oss-cn-shanghai.aliyuncs.com",
+		"fs.oss.accessKeyId": "test-key", "fs.oss.accessKeySecret": "test-secret",
+		"fs.oss.securityToken": "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	descriptor := blobDescriptorV2("oss://test-bucket/shared.blob", 4, 100)
+	request, err := reader.PresignBlob(descriptor, 10, 30, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.Method != "GET" || request.Headers["range"] != "bytes=14-33" || request.Offset != 4 || request.Length != 100 {
+		t.Fatal("incorrect signed range metadata")
+	}
+	u, err := url.Parse(request.URL)
+	if err != nil || u.Host != "test-bucket.oss-cn-shanghai.aliyuncs.com" || u.RawQuery == "" {
+		t.Fatal("invalid signed URL")
+	}
+	const maxExpiry = 7 * 24 * time.Hour
+	for _, expiry := range []time.Duration{time.Second - 1, maxExpiry + 1, time.Duration(1<<63 - 1)} {
+		if _, err := reader.PresignBlob(descriptor, 0, 1, expiry); err == nil {
+			t.Fatalf("accepted invalid expiry %v", expiry)
+		}
+	}
+	for _, expiry := range []time.Duration{time.Second, maxExpiry} {
+		if _, err := reader.PresignBlob(descriptor, 0, 1, expiry); err != nil {
+			t.Fatalf("rejected valid expiry %v: %v", expiry, err)
+		}
+	}
+	for _, bounds := range [][2]uint64{{0, 101}, {30, 10}, {0, 0}} {
+		if _, err := reader.PresignBlob(descriptor, bounds[0], bounds[1], time.Minute); err == nil {
+			t.Fatal("accepted invalid range")
+		}
+	}
+	if _, err := reader.PresignBlob([]byte{1}, 0, 1, time.Minute); err == nil {
+		t.Fatal("accepted invalid descriptor")
+	}
+	reader.Close()
+	if _, err := reader.PresignBlob(descriptor, 0, 1, time.Minute); !errors.Is(err, paimon.ErrClosed) {
+		t.Fatal("expected closed reader error")
 	}
 }

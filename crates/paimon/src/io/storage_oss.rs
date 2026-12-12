@@ -71,8 +71,24 @@ pub struct OssStorageConfig {
 ///
 /// Returns an error if any required configuration key is missing.
 pub(crate) fn oss_config_parse(mut props: HashMap<String, String>) -> Result<OssStorageConfig> {
-    let mut cfg = OssConfig::default();
     let user_agent = super::user_agent::oss_user_agent(&props);
+    let service = oss_service_config(&mut props)?;
+    let retry_count = parse_retry_option(&mut props, OSS_RETRY_COUNT, DEFAULT_OSS_RETRY_COUNT)?;
+    let retry_interval_millis = parse_retry_option(
+        &mut props,
+        OSS_RETRY_INTERVAL_MILLIS,
+        DEFAULT_OSS_RETRY_INTERVAL_MILLIS,
+    )?;
+    Ok(OssStorageConfig {
+        service,
+        retry_count,
+        retry_interval: Duration::from_millis(retry_interval_millis),
+        user_agent,
+    })
+}
+
+fn oss_service_config(props: &mut HashMap<String, String>) -> Result<OssConfig> {
+    let mut cfg = OssConfig::default();
 
     cfg.endpoint = Some(
         props
@@ -100,18 +116,7 @@ pub(crate) fn oss_config_parse(mut props: HashMap<String, String>) -> Result<Oss
         );
 
     cfg.security_token = props.remove(OSS_SECURITY_TOKEN);
-    let retry_count = parse_retry_option(&mut props, OSS_RETRY_COUNT, DEFAULT_OSS_RETRY_COUNT)?;
-    let retry_interval_millis = parse_retry_option(
-        &mut props,
-        OSS_RETRY_INTERVAL_MILLIS,
-        DEFAULT_OSS_RETRY_INTERVAL_MILLIS,
-    )?;
-    Ok(OssStorageConfig {
-        service: cfg,
-        retry_count,
-        retry_interval: Duration::from_millis(retry_interval_millis),
-        user_agent,
-    })
+    Ok(cfg)
 }
 
 fn parse_retry_option<T>(props: &mut HashMap<String, String>, key: &str, default: T) -> Result<T>
@@ -120,7 +125,7 @@ where
 {
     match props.remove(key) {
         Some(value) => value.parse().map_err(|_| Error::ConfigInvalid {
-            message: format!("Invalid OSS config {key}: {value}"),
+            message: format!("Invalid OSS config {key}: expected a nonnegative integer"),
         }),
         None => Ok(default),
     }
@@ -145,6 +150,30 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
         .with_max_times(cfg.retry_count)
         .with_jitter();
     Ok(super::with_http_transport(Operator::new(builder)?, &cfg.user_agent).layer(retry))
+}
+
+#[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+pub(super) async fn presign_with_properties(
+    mut props: HashMap<String, String>,
+    bucket: &str,
+    path: &str,
+    args: opendal::raw::OpPresign,
+) -> opendal::Result<opendal::raw::RpPresign> {
+    use opendal::raw::Service;
+    if !matches!(args.operation(), opendal::raw::PresignOperation::Read(..)) {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::Unsupported,
+            "Only read presigning is supported",
+        ));
+    }
+    let service = oss_service_config(&mut props)
+        .map_err(|err| opendal::Error::new(opendal::ErrorKind::ConfigInvalid, err.to_string()))?;
+    // Signing is local. Skip the custom HTTP transport and retry layer.
+    let op = Operator::new(service.into_builder().bucket(bucket)).map_err(|err| {
+        // OpenDAL's error context may include the full endpoint.
+        opendal::Error::new(err.kind(), err.message().to_owned())
+    })?;
+    op.service().presign(op.context(), path, args).await
 }
 
 #[cfg(test)]
@@ -242,6 +271,49 @@ mod tests {
         let mut props = required_props();
         props.insert(OSS_RETRY_COUNT.to_string(), "invalid".to_string());
         assert!(oss_config_parse(props).is_err());
+    }
+
+    #[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+    #[tokio::test]
+    async fn presign_reports_configuration_errors_without_values() {
+        for (key, value, expected) in [
+            (OSS_ACCESS_KEY_SECRET, None, OSS_ACCESS_KEY_SECRET),
+            (
+                OSS_ENDPOINT,
+                Some("https://invalid host/private-value"),
+                "endpoint",
+            ),
+        ] {
+            let mut props = required_props();
+            props.remove(key);
+            if let Some(value) = value {
+                props.insert(key.into(), value.into());
+            }
+            let args =
+                opendal::raw::OpPresign::new(opendal::raw::OpRead::new(), Duration::from_secs(60));
+            let Err(err) = presign_with_properties(props, "bucket", "object", args).await else {
+                panic!("expected invalid configuration for {key}");
+            };
+            assert_eq!(err.kind(), opendal::ErrorKind::ConfigInvalid);
+            assert!(err.message().contains(expected));
+            let debug = format!("{err:?}");
+            assert!(!debug.contains("private-value"));
+            assert!(!debug.contains("test-sk"));
+        }
+    }
+
+    #[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+    #[tokio::test]
+    async fn presign_ignores_unused_transport_options() {
+        let mut props = required_props();
+        for key in [OSS_RETRY_COUNT, OSS_RETRY_INTERVAL_MILLIS] {
+            props.insert(key.into(), "unused".into());
+        }
+        let args =
+            opendal::raw::OpPresign::new(opendal::raw::OpRead::new(), Duration::from_secs(60));
+        presign_with_properties(props, "bucket", "object", args)
+            .await
+            .unwrap();
     }
 
     #[test]

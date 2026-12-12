@@ -439,6 +439,28 @@ impl std::fmt::Debug for FileIO {
     }
 }
 
+// Signers add the expiry to the current timestamp. Bound it before any
+// storage access so even an arbitrary C duration cannot overflow that sum.
+pub(crate) fn validate_presign_read(
+    range: &std::ops::Range<u64>,
+    expires: std::time::Duration,
+) -> crate::Result<()> {
+    use std::time::Duration;
+    if !(Duration::from_secs(1)..=Duration::from_secs(7 * 24 * 60 * 60)).contains(&expires) {
+        return Err(Error::DataInvalid {
+            message: "Presigned read expiry must be between 1 second and 7 days".into(),
+            source: None,
+        });
+    }
+    if range.is_empty() {
+        return Err(Error::DataInvalid {
+            message: "Presigned reads require a nonempty range".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
 impl FileIO {
     /// Attach an externally managed block cache.
     ///
@@ -494,6 +516,36 @@ impl FileIO {
             file_format_metadata_cache: self.file_format_metadata_cache(),
             blob_index_cache: self.blob_index_cache(),
         }
+    }
+
+    /// Sign a GET request using the current FileIO credentials for 1 second to 7 days.
+    /// The URL is a bearer credential and may grant access to the whole object.
+    pub async fn presign_read(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> crate::Result<opendal::raw::PresignedRequest> {
+        validate_presign_read(&range, expires)?;
+        let (op, path) = self.create(path).await?;
+        op.presign_read_options(
+            &path,
+            expires,
+            opendal::options::ReadOptions {
+                range: range.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| match err.kind() {
+            opendal::ErrorKind::Unsupported => Error::IoUnsupported {
+                message: err.message().to_owned(),
+            },
+            opendal::ErrorKind::ConfigInvalid => Error::ConfigInvalid {
+                message: err.message().to_owned(),
+            },
+            _ => err.into(),
+        })
     }
 
     pub(crate) fn create_static(&self, path: &str) -> crate::Result<(Operator, String)> {
@@ -2384,6 +2436,22 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn presign_read_rejects_invalid_expiry_before_storage_access() {
+        use std::time::Duration;
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        for expires in [
+            Duration::from_millis(999),
+            Duration::from_secs(604_800) + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            assert!(matches!(
+                io.presign_read("memory:/missing", 0..1, expires).await,
+                Err(crate::Error::DataInvalid { .. })
+            ));
+        }
     }
 
     #[tokio::test]
