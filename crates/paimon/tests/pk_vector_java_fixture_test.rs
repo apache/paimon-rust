@@ -406,3 +406,39 @@ async fn transported_plan_preserves_pruned_source_ann_in_fast_and_detail_modes()
         );
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn distance_range_on_java_index_reads_only_in_band_positions() {
+    use paimon::table::VectorDistanceRange;
+    let (_tmp, table) = open_java_fixture().await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vector(vec![0.0, 0.0])
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]))
+        .with_distance_range(VectorDistanceRange::closed(1.0, 9.0).unwrap());
+    let all = search.execute().await.unwrap();
+    let rows = all
+        .new_read_builder()
+        .with_projection(&["id"])
+        .read()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batch_i32(&rows, "id"), [1, 2, 3]);
+    assert_eq!(
+        batch_f32(&rows, "__paimon_search_score"),
+        [l2_score(1.0), l2_score(4.0), l2_score(9.0)]
+    );
+
+    let top = search.with_limit(2).execute().await.unwrap();
+    let hits = top.positions().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!((hits[0].row_position, hits[1].row_position), (1, 2));
+}

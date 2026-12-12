@@ -66,7 +66,9 @@ use tokio::sync::OnceCell;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
-use crate::vector_search::LateralVectorSearchTableProvider;
+use crate::vector_search::{
+    read_position_hits, LateralVectorSearchTableProvider, VectorSearchParams,
+};
 
 #[derive(Debug)]
 pub(crate) struct PaimonQueryPlanner;
@@ -224,7 +226,7 @@ impl OptimizerRule for RewriteLateralVectorSearch {
             spec.target_schema,
             spec.target_column,
             spec.query_vector_expr,
-            spec.limit,
+            spec.params,
             Arc::clone(&join.schema),
         );
         Ok(Transformed::yes(LogicalPlan::Extension(Extension {
@@ -244,10 +246,10 @@ fn find_lateral_vector_search_provider(
             };
             Ok(Some(LateralVectorSearchSpec {
                 target_table: provider.inner().table().clone(),
-                target_schema: provider.inner().schema(),
+                target_schema: provider.schema(),
                 target_column: provider.column_name().to_string(),
                 query_vector_expr: provider.query_vector_expr().clone(),
-                limit: provider.limit(),
+                params: provider.params().clone(),
             }))
         }
         LogicalPlan::Subquery(subquery) => find_lateral_vector_search_provider(&subquery.subquery),
@@ -261,7 +263,7 @@ struct LateralVectorSearchSpec {
     target_schema: ArrowSchemaRef,
     target_column: String,
     query_vector_expr: Expr,
-    limit: usize,
+    params: VectorSearchParams,
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +273,7 @@ pub(crate) struct LateralVectorSearchNode {
     target_schema: ArrowSchemaRef,
     target_column: String,
     query_vector_expr: Expr,
-    limit: usize,
+    params: VectorSearchParams,
     schema: DFSchemaRef,
     filter: Option<Predicate>,
 }
@@ -283,7 +285,7 @@ impl LateralVectorSearchNode {
         target_schema: ArrowSchemaRef,
         target_column: String,
         query_vector_expr: Expr,
-        limit: usize,
+        params: VectorSearchParams,
         schema: DFSchemaRef,
     ) -> Self {
         Self {
@@ -292,7 +294,7 @@ impl LateralVectorSearchNode {
             target_schema,
             target_column,
             query_vector_expr,
-            limit,
+            params,
             schema,
             filter: None,
         }
@@ -318,10 +320,6 @@ impl LateralVectorSearchNode {
 
     fn query_vector_expr(&self) -> &Expr {
         &self.query_vector_expr
-    }
-
-    fn limit(&self) -> usize {
-        self.limit
     }
 }
 
@@ -354,7 +352,7 @@ impl UserDefinedLogicalNode for LateralVectorSearchNode {
         write!(
             f,
             "LateralVectorSearch: column={}, limit={}, filter={:?}",
-            self.target_column, self.limit, self.filter
+            self.target_column, self.params, self.filter
         )
     }
 
@@ -372,7 +370,7 @@ impl UserDefinedLogicalNode for LateralVectorSearchNode {
             target_schema: Arc::clone(&self.target_schema),
             target_column: self.target_column.clone(),
             query_vector_expr: exprs.into_iter().next().unwrap(),
-            limit: self.limit,
+            params: self.params.clone(),
             schema: Arc::clone(&self.schema),
             filter: self.filter.clone(),
         }))
@@ -384,7 +382,7 @@ impl UserDefinedLogicalNode for LateralVectorSearchNode {
         self.target_table.location().hash(&mut state);
         self.target_column.hash(&mut state);
         self.query_vector_expr.hash(&mut state);
-        self.limit.hash(&mut state);
+        self.params.hash(&mut state);
         format!("{:?}", self.filter).hash(&mut state);
     }
 
@@ -394,7 +392,7 @@ impl UserDefinedLogicalNode for LateralVectorSearchNode {
                 && self.target_table.location() == other.target_table.location()
                 && self.target_column == other.target_column
                 && self.query_vector_expr == other.query_vector_expr
-                && self.limit == other.limit
+                && self.params == other.params
                 && self.filter == other.filter
         })
     }
@@ -442,7 +440,7 @@ impl ExtensionPlanner for LateralVectorSearchExtensionPlanner {
             Arc::clone(node.target_schema()),
             node.target_column().to_string(),
             query_vector_expr,
-            node.limit(),
+            node.params.clone(),
             Arc::new(node.schema().as_arrow().clone()),
         );
         if let Some(filter) = &node.filter {
@@ -459,7 +457,7 @@ struct LateralVectorSearchExec {
     target_schema: ArrowSchemaRef,
     target_column: String,
     query_vector_expr: Arc<dyn PhysicalExpr>,
-    limit: usize,
+    params: VectorSearchParams,
     output_schema: ArrowSchemaRef,
     filter: Option<Predicate>,
     prepared_filter_cache: Arc<ExecutionPreparedFilterCache>,
@@ -720,7 +718,7 @@ impl LateralVectorSearchExec {
         target_schema: ArrowSchemaRef,
         target_column: String,
         query_vector_expr: Arc<dyn PhysicalExpr>,
-        limit: usize,
+        params: VectorSearchParams,
         output_schema: ArrowSchemaRef,
     ) -> Self {
         let partition_count = input.output_partitioning().partition_count();
@@ -736,7 +734,7 @@ impl LateralVectorSearchExec {
             target_schema,
             target_column,
             query_vector_expr,
-            limit,
+            params,
             output_schema,
             filter: None,
             prepared_filter_cache: Arc::new(ExecutionPreparedFilterCache::default()),
@@ -767,22 +765,24 @@ impl LateralVectorSearchExec {
             return empty_batch(self.output_schema.clone());
         }
 
-        let prepared_filter = match &self.filter {
-            Some(filter) => {
-                let prepared_filter = prepared_filter.ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "filtered lateral vector search is missing execution state".to_string(),
-                    )
-                })?;
+        // Reuse one target snapshot across all input batches and partitions, even
+        // when a range search needs no scalar pre-filter.
+        let prepared_filter = match prepared_filter {
+            Some(prepared_filter) => {
                 let prepared = prepared_filter
                     .get_or_try_init(|| async {
                         let snapshot = self.target_table.resolve_read_snapshot().await?;
                         let table = self
                             .target_table
                             .copy_with_pinned_snapshot(snapshot.as_ref());
-                        let prepared = table
-                            .try_prepare_indexed_vector_search_filter(filter.clone())
-                            .await?;
+                        let prepared = match &self.filter {
+                            Some(filter) => {
+                                table
+                                    .try_prepare_indexed_vector_search_filter(filter.clone())
+                                    .await?
+                            }
+                            None => None,
+                        };
                         Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
                     })
                     .await
@@ -800,7 +800,13 @@ impl LateralVectorSearchExec {
         builder
             .with_vector_column(&self.target_column)
             .with_query_vectors(query_vectors)
-            .with_limit(self.limit);
+            .with_options(self.params.options.clone().into_iter().collect());
+        if let Some(limit) = self.params.limit {
+            builder.with_limit(limit);
+        }
+        if let Some(range) = self.params.range {
+            builder.with_distance_range(range);
+        }
         if let Some(prepared) = prepared_filter.and_then(|pinned| pinned.prepared.as_ref()) {
             builder.with_prepared_filter(prepared.clone());
         } else if let Some(filter) = &self.filter {
@@ -809,48 +815,80 @@ impl LateralVectorSearchExec {
         let results = builder
             .execute()
             .await
-            .map_err(|error| to_datafusion_table_error(error, target_table.identifier()))?
+            .map_err(|error| to_datafusion_table_error(error, target_table.identifier()))?;
+
+        if results.first().is_some_and(|r| r.positions().is_ok()) {
+            let mut indices = Vec::new();
+            let mut targets = Vec::new();
+            for (result, &left) in results.iter().zip(&left_query_rows) {
+                if result.is_empty() {
+                    continue;
+                }
+                let target = read_position_hits(result, &self.target_schema).await?;
+                indices.extend(std::iter::repeat_n(left as u32, target.num_rows()));
+                targets.push(target);
+            }
+            let target = arrow_select::concat::concat_batches(&self.target_schema, &targets)?;
+            return self.join_rows(&batch, indices, target.columns().to_vec());
+        }
+
+        let results = results
             .into_iter()
             .map(|result| result.into_row_ids().map_err(to_datafusion_error))
             .collect::<DFResult<Vec<_>>>()?;
 
+        // Read DE rows once for the entire batch. The same row can have a
+        // different score for each query, so attach scores after the gather.
+        let mut scores = self.params.range.map(|_| Vec::new());
+        let read_schema = if scores.is_some() {
+            let mut schema = self.target_schema.as_ref().clone();
+            schema.fields = schema.fields[..schema.fields.len() - 1].to_vec().into();
+            Arc::new(schema)
+        } else {
+            self.target_schema.clone()
+        };
         let (target_batch, target_row_id_to_index) =
-            read_target_rows(target_table, &self.target_schema, &results).await?;
+            read_target_rows(target_table, &read_schema, &results).await?;
 
         let mut left_indices = Vec::new();
         let mut right_indices = Vec::new();
         for (query_index, result) in results.iter().enumerate() {
             let left_row = left_query_rows[query_index] as u32;
-            for row_id in &result.row_ids {
+            for (row_id, score) in result.row_ids.iter().zip(&result.scores) {
                 if let Some(&right_row) = target_row_id_to_index.get(row_id) {
                     left_indices.push(left_row);
                     right_indices.push(right_row);
+                    if let Some(scores) = &mut scores {
+                        scores.push(*score);
+                    }
                 }
             }
         }
 
-        if left_indices.is_empty() {
-            return empty_batch(self.output_schema.clone());
-        }
-
-        let left_indices = UInt32Array::from(left_indices);
         let right_indices = UInt32Array::from(right_indices);
-        let mut columns = Vec::with_capacity(batch.num_columns() + target_batch.num_columns());
-        for column in batch.columns() {
-            columns.push(arrow_select::take::take(
-                column.as_ref(),
-                &left_indices,
-                None,
-            )?);
+        let mut columns = target_batch
+            .columns()
+            .iter()
+            .map(|column| arrow_select::take::take(column.as_ref(), &right_indices, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(scores) = scores {
+            columns.push(Arc::new(Float32Array::from(scores)));
         }
-        for column in target_batch.columns() {
-            columns.push(arrow_select::take::take(
-                column.as_ref(),
-                &right_indices,
-                None,
-            )?);
-        }
+        self.join_rows(&batch, left_indices, columns)
+    }
 
+    fn join_rows(
+        &self,
+        batch: &RecordBatch,
+        indices: Vec<u32>,
+        target: Vec<ArrayRef>,
+    ) -> DFResult<RecordBatch> {
+        let indices = UInt32Array::from(indices);
+        let mut columns = Vec::with_capacity(batch.num_columns() + target.len());
+        for column in batch.columns() {
+            columns.push(arrow_select::take::take(column.as_ref(), &indices, None)?);
+        }
+        columns.extend(target);
         RecordBatch::try_new(self.output_schema.clone(), columns).map_err(DataFusionError::from)
     }
 }
@@ -860,7 +898,7 @@ impl DisplayAs for LateralVectorSearchExec {
         write!(
             f,
             "LateralVectorSearchExec: column={}, limit={}, filter={:?}",
-            self.target_column, self.limit, self.filter
+            self.target_column, self.params, self.filter
         )
     }
 }
@@ -909,7 +947,7 @@ impl ExecutionPlan for LateralVectorSearchExec {
             Arc::clone(&self.target_schema),
             self.target_column.clone(),
             Arc::clone(&self.query_vector_expr),
-            self.limit,
+            self.params.clone(),
             Arc::clone(&self.output_schema),
         );
         if let Some(filter) = &self.filter {
@@ -925,7 +963,7 @@ impl ExecutionPlan for LateralVectorSearchExec {
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let input = self.input.execute(partition, Arc::clone(&context))?;
-        let prepared_filter = self.filter.as_ref().map(|_| {
+        let prepared_filter = (self.filter.is_some() || self.params.range.is_some()).then(|| {
             self.prepared_filter_cache.for_execution(
                 &context,
                 partition,
