@@ -4481,6 +4481,11 @@ fn vector_search_de_distance_range_scored_and_planned_reads() {
     unsafe {
         let handle = wrap_table(table);
         let builder = c_vector_query(handle, "embedding", &[1.0, 0.0]);
+        let top_k_scan = paimon_vector_search_builder_new_scan(builder);
+        assert!(top_k_scan.error.is_null());
+        let top_k_plan = paimon_vector_scan_plan(top_k_scan.scan);
+        assert!(top_k_plan.error.is_null());
+        paimon_vector_scan_free(top_k_scan.scan);
         // Negative inner product. Row 0 is outside the row-ID interval.
         assert!(
             paimon_vector_search_builder_with_distance_range(builder, ptr::null(), &-0.75)
@@ -4507,6 +4512,11 @@ fn vector_search_de_distance_range_scored_and_planned_reads() {
         assert!(scan.error.is_null() && read.error.is_null());
         paimon_vector_search_builder_free(builder);
         unwrap_table(handle);
+        let mismatch = paimon_vector_read_read(read.read, top_k_plan.plan);
+        assert!(mismatch.reader.is_null() && !mismatch.error.is_null());
+        assert!(error_message(mismatch.error).contains("with_distance_range before new_scan"));
+        paimon_error_free(mismatch.error);
+        paimon_vector_plan_free(top_k_plan.plan);
         let plan = paimon_vector_scan_plan(scan.scan);
         assert!(plan.error.is_null());
         let hits = vector_plan_pairs(paimon_vector_read_read(read.read, plan.plan));

@@ -159,7 +159,8 @@ pub unsafe extern "C" fn paimon_vector_search_builder_with_limit(
 
 /// Restrict PK or DE hits to an inclusive distance interval before any limit.
 /// Pass NULL for an open end. At least one finite bound is required.
-/// Without a limit the search collects every match.
+/// Without a limit the search collects every match. For DE queries, set the
+/// range before creating the scan so it plans the required sources.
 ///
 /// # Safety
 /// A non-null builder must be a live vector-search handle. Each non-null bound
