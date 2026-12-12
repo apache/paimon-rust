@@ -545,21 +545,49 @@ exist in the interval. Use
 specific metric. Scored execution requires global row IDs and returns an error
 for primary-key vector results, which use file-local positions.
 
+### Distance ranges
+
+For both primary-key (PK) and Data Evolution (DE) tables, call
+`paimon_vector_search_builder_with_distance_range` before executing a search
+or creating the scan and reader. The builder copies each supplied `double`. Pass `NULL`
+for either missing endpoint. Bounds must be finite, ordered and inclusive.
+They apply to squared L2, cosine distance (1 minus cosine similarity), or
+negative inner product, before conversion to `__paimon_search_score`.
+
+```c
+double min_distance = 1.0, max_distance = 9.0;
+paimon_error *err = paimon_vector_search_builder_with_distance_range(
+    builder, &min_distance, &max_distance);
+if (err != NULL) {
+    return err;
+}
+```
+
+Omit `with_limit` to collect all matching hits in memory or set a limit to
+keep the nearest K **within** the interval. Use `execute_read` for projected
+rows and scores on either table type. DE also supports combining distance
+bounds with `with_row_range` and reading row IDs via `execute_scored`.
+
+### Planning and reading
+
 DE and primary-key vector searches use the same execution API:
 
-1. Configure a `paimon_vector_search_builder` with the column, query, limit,
+1. Configure a `paimon_vector_search_builder` with the column, query, limit or distance range,
    options, predicate, and output projection.
 2. Call `paimon_vector_search_builder_new_scan` and
    `paimon_vector_search_builder_new_read` to create independent owned handles.
-   Creating a scan only requires the column; query validation happens when
-   creating the reader.
+   A scan can be created without a query vector or limit. For DE range
+   queries, set the range before creating the scan so planning considers
+   eligible unindexed files.
 3. Call `paimon_vector_scan_plan` to resolve the source snapshot and search work.
 4. Pass the reader and plan to `paimon_vector_read_read`. It returns the usual
    Arrow record-batch reader with projected columns and `__paimon_search_score`.
 
 `paimon_vector_search_builder_execute_read` remains the convenience operation
 for local planning and reading. A plan can also be reused with different query
-vectors or limits. Its table, column, and pre-filter must match the reader.
+vectors, limits or distance endpoints. Its table, column, and pre-filter
+must match the reader. Switching between ordinary Top-K and range search
+on DE tables requires a new plan.
 
 For Java-planned PK bucket work, decode each standalone
 `BucketVectorSearchSplit.serialize` buffer using

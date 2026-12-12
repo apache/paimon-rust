@@ -378,6 +378,7 @@ pub(crate) struct VectorSearchState {
     pub options: std::collections::HashMap<String, String>,
     pub filter: Option<Predicate>,
     pub row_range: Option<(i64, i64)>,
+    pub distance_range: Option<paimon::table::VectorDistanceRange>,
     pub distance_metric: Option<String>,
     // Optional column projection applied by `execute_read` (plus the always-appended
     // `__paimon_search_score`). `None` materializes every user column.

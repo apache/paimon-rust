@@ -50,6 +50,10 @@ pub(super) trait Scan: Sync {
 pub struct VectorScanPlan {
     snapshot: Option<Snapshot>,
     splits: Vec<SearchScanSplit>,
+    /// DE range scans select different sources from ordinary Top-K scans.
+    /// Explicit split lists supplied via `new` are authoritative for either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) planned_for_range: Option<bool>,
     /// Raw work added solely to cover gaps in the scalar indexes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     scalar_prefilter_ranges: Vec<RowRange>,
@@ -97,6 +101,7 @@ impl VectorScanPlan {
         Ok(Self {
             snapshot,
             splits,
+            planned_for_range: None,
             scalar_prefilter_ranges: vec![],
         })
     }
@@ -130,14 +135,18 @@ impl<'de> serde::Deserialize<'de> for VectorScanPlan {
             snapshot: Option<Snapshot>,
             splits: Vec<SearchScanSplit>,
             #[serde(default)]
+            planned_for_range: Option<bool>,
+            #[serde(default)]
             scalar_prefilter_ranges: Vec<RowRange>,
         }
         let Sources {
             snapshot,
             splits,
+            planned_for_range,
             scalar_prefilter_ranges,
         } = <Sources as serde::Deserialize>::deserialize(deserializer)?;
         let mut plan = Self::new(snapshot, splits).map_err(serde::de::Error::custom)?;
+        plan.planned_for_range = planned_for_range;
         plan.scalar_prefilter_ranges = super::merge_row_ranges(scalar_prefilter_ranges);
         Ok(plan)
     }
@@ -273,6 +282,7 @@ pub struct VectorScan {
     context: PlanContext,
     scan: VectorScanKind,
     options: HashMap<String, String>,
+    range_search: bool,
 }
 
 enum VectorScanKind {
@@ -319,11 +329,24 @@ impl VectorScan {
             context,
             scan,
             options: HashMap::new(),
+            range_search: false,
         })
     }
 
-    pub(super) fn with_options(mut self, options: &HashMap<String, String>) -> Self {
-        self.options = options.clone();
+    pub(super) fn with_options(
+        mut self,
+        options: &HashMap<String, String>,
+        range_search: bool,
+    ) -> Self {
+        self.range_search = range_search;
+        self.options = if range_search {
+            super::vector_search_common::range_search_options(
+                self.table.schema().options(),
+                options,
+            )
+        } else {
+            options.clone()
+        };
         self
     }
 
@@ -348,13 +371,16 @@ impl VectorScan {
                         &plan.table,
                         &plan.index_entries,
                         &self.context.column,
-                        self.context.filter.as_ref(),
+                        // Range reads resolve scalar predicates directly against
+                        // each vector source and need no scalar coverage fallback.
+                        self.context.filter.as_ref().filter(|_| !self.range_search),
                         &self.options,
                         false,
                     )
                     .await?
                 };
                 let mut sources = VectorScanPlan::new(snapshot, splits)?;
+                sources.planned_for_range = Some(self.range_search);
                 sources.scalar_prefilter_ranges = scalar_prefilter_ranges;
                 Ok(sources)
             }

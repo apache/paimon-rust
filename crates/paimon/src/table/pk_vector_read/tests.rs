@@ -275,55 +275,8 @@ fn pk_source_meta_bytes(data_level: i32, files: &[(&str, i64)]) -> Vec<u8> {
     out
 }
 
-/// Build a committed primary-key vector table (memory FS) over `vectors`
-/// (dimension 2): write a real data file via the write path, promote its meta
-/// to a compacted, non-level-0 file (the PK index-source precondition), then
-/// build + commit a real vindex IVF-flat ANN segment naming that file. Single
-/// bucket, `nlist = 1`, so the ANN search is exact. Returns the opened table,
-/// ready for vector search.
-async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
-    use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
-    use crate::table::CommitMessage;
-    use bytes::Bytes;
-    use paimon_vindex_core::index::{VectorIndexConfig, VectorIndexTrainer, VectorIndexWriter};
-    use paimon_vindex_core::io::PosWriter;
-
-    const DIM: usize = 2;
-    let table_path = "memory:/pk_vector_route_test";
-    let schema = Schema::builder()
-        .option("write-only", "true")
-        .column("id", DataType::Int(IntType::new()))
-        .column(
-            "embedding",
-            DataType::Vector(
-                VectorType::try_new(true, DIM as u32, DataType::Float(FloatType::new())).unwrap(),
-            ),
-        )
-        .primary_key(["id"])
-        .option("bucket", "1")
-        .option("deletion-vectors.enabled", "true")
-        .option("pk-vector.index.columns", "embedding")
-        .option("fields.embedding.pk-vector.index.type", IVF_FLAT_IDENTIFIER)
-        .option("fields.embedding.pk-vector.distance.metric", "l2")
-        .build()
-        .unwrap();
-    let file_io = FileIOBuilder::new("memory").build().unwrap();
-    let table = Table::new(
-        file_io.clone(),
-        Identifier::new("default", "pk_vector_route_test"),
-        table_path.to_string(),
-        TableSchema::new(0, &schema),
-        None,
-    );
-    for dir in ["snapshot", "manifest", "index"] {
-        file_io
-            .mkdirs(&format!("{table_path}/{dir}"))
-            .await
-            .unwrap();
-    }
-
-    // id + FixedSizeList<Float32> batch matching the table's target schema.
-    let ids: Vec<i32> = (0..vectors.len() as i32).collect();
+fn pk_vector_batch<const DIM: usize>(first: i32, vectors: &[[f32; DIM]]) -> RecordBatch {
+    let ids: Vec<i32> = (first..first + vectors.len() as i32).collect();
     let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
     let mut vec_builder = FixedSizeListBuilder::new(Float32Builder::new(), DIM as i32)
         .with_field(element_field.clone());
@@ -341,14 +294,70 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
             true,
         ),
     ]));
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         arrow_schema,
         vec![
             Arc::new(Int32Array::from(ids)) as ArrayRef,
             Arc::new(vec_builder.finish()) as ArrayRef,
         ],
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Build a committed primary-key vector table (memory FS) over `vectors`
+/// (dimension 2): write a real data file via the write path, promote its meta
+/// to a compacted, non-level-0 file (the PK index-source precondition), then
+/// build + commit a real vindex IVF-flat ANN segment naming that file. Single
+/// bucket, `nlist = 1`, so the ANN search is exact. Returns the opened table,
+/// ready for vector search.
+async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
+    build_committed_pk_vector_table_with_metric(vectors, "l2").await
+}
+
+async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
+    vectors: &[[f32; DIM]],
+    metric: &str,
+) -> Table {
+    use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
+    use crate::table::CommitMessage;
+    use bytes::Bytes;
+    use paimon_vindex_core::index::{VectorIndexConfig, VectorIndexTrainer, VectorIndexWriter};
+    use paimon_vindex_core::io::PosWriter;
+
+    let table_path = "memory:/pk_vector_route_test";
+    let schema = Schema::builder()
+        .option("write-only", "true")
+        .column("id", DataType::Int(IntType::new()))
+        .column(
+            "embedding",
+            DataType::Vector(
+                VectorType::try_new(true, DIM as u32, DataType::Float(FloatType::new())).unwrap(),
+            ),
+        )
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-vector.index.columns", "embedding")
+        .option("fields.embedding.pk-vector.index.type", IVF_FLAT_IDENTIFIER)
+        .option("fields.embedding.pk-vector.distance.metric", metric)
+        .build()
+        .unwrap();
+    let file_io = FileIOBuilder::new("memory").build().unwrap();
+    let table = Table::new(
+        file_io.clone(),
+        Identifier::new("default", "pk_vector_route_test"),
+        table_path.to_string(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    for dir in ["snapshot", "manifest", "index"] {
+        file_io
+            .mkdirs(&format!("{table_path}/{dir}"))
+            .await
+            .unwrap();
+    }
+
+    let batch = pk_vector_batch(0, vectors);
 
     // Real data-file meta via the write path (these messages are not committed
     // as-is; the meta is promoted below and committed with the index).
@@ -378,7 +387,7 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
         ("index.type".to_string(), "ivf_flat".to_string()),
         ("dimension".to_string(), DIM.to_string()),
         ("nlist".to_string(), "1".to_string()),
-        ("metric".to_string(), "l2".to_string()),
+        ("metric".to_string(), metric.to_string()),
     ]);
     let config = VectorIndexConfig::from_options(&native).unwrap();
     let training = VectorIndexTrainer::train(config, &flat, n).unwrap();
@@ -1258,5 +1267,160 @@ async fn reader_rejects_mixed_valid_payload_types_including_empty_markers() {
         );
         let err = reader.read(plan).await.unwrap_err();
         assert!(err.to_string().contains("multiple index types"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn distance_range_pk_filters_before_top_k_and_preserves_positions() {
+    use crate::table::VectorDistanceRange;
+    // Both tiny distances round to a score of 1.0. Ranking and range
+    // membership must still use the original distances.
+    let table =
+        build_committed_pk_vector_table(&[[0.0002, 0.0], [0.0001, 0.0], [0.0, 0.0], [2.0, 0.0]])
+            .await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0.0, 0.0])
+        .with_distance_range(VectorDistanceRange::closed(1e-10, 4.0).unwrap());
+    let all = search.execute().await.unwrap();
+    let positions = all.positions().unwrap();
+    assert_eq!(
+        positions.iter().map(|p| p.row_position).collect::<Vec<_>>(),
+        [1, 0, 3]
+    );
+    assert_eq!(positions[2].score, 0.2);
+    assert_eq!(all.snapshot_id(), Some(1));
+    use futures::TryStreamExt;
+    let rows: Vec<RecordBatch> = all
+        .new_read_builder()
+        .with_projection(&["id"])
+        .read()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    let top = search.with_limit(1).execute().await.unwrap();
+    assert_eq!(top.positions().unwrap()[0].row_position, 1);
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .greater_than("id", Datum::Int(1))
+        .unwrap();
+    let filtered = search.with_filter(predicate).execute().await.unwrap();
+    assert_eq!(filtered.positions().unwrap()[0].row_position, 3);
+}
+
+#[tokio::test]
+async fn distance_range_pk_merges_raw_files_and_ann_per_query() {
+    use crate::table::VectorDistanceRange;
+    let table = build_committed_pk_vector_table(&[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]).await;
+    append_compacted_pk_vectors(&table, &[[0.0, 0.0], [1.0, 0.0], [5.0, 0.0]]).await;
+    let mut batch = table.new_batch_vector_search_builder();
+    batch
+        .with_vector_column("embedding")
+        .with_query_vectors(vec![vec![0.0, 0.0], vec![4.0, 0.0], vec![20.0, 0.0]])
+        .with_distance_range(VectorDistanceRange::closed(1.0, 4.0).unwrap());
+    let all = batch.execute().await.unwrap();
+    assert_eq!(all.len(), 3);
+    for result in &all[..2] {
+        let hits = result.positions().unwrap();
+        assert_eq!(hits.iter().map(|p| p.score).collect::<Vec<_>>(), [0.5, 0.2]);
+        assert_ne!(hits[0].data_file_name, hits[1].data_file_name);
+    }
+    assert!(all[2].is_empty());
+    let top = batch.with_limit(1).execute().await.unwrap();
+    assert_eq!(top[0].positions().unwrap()[0].score, 0.5);
+    let fast = batch
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(fast[0].positions().unwrap()[0].score, 0.2);
+}
+
+async fn append_compacted_pk_vectors<const DIM: usize>(table: &Table, vectors: &[[f32; DIM]]) {
+    let mut writer = TableWrite::new(table, "range-test".into()).unwrap();
+    writer
+        .write_arrow_batch(&pk_vector_batch(3, vectors))
+        .await
+        .unwrap();
+    // Like Top-K, PK fallback reads compacted sources only. Use a second
+    // level so the original segment still covers all of level 1.
+    let mut messages = writer.prepare_commit().await.unwrap();
+    for file in messages
+        .iter_mut()
+        .flat_map(|message| &mut message.new_files)
+    {
+        file.level = 2;
+        file.file_source = Some(1);
+    }
+    TableCommit::new(table.clone(), "range-test".into())
+        .commit(messages)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn distance_range_pk_cosine_matches_ivf_flat_at_rounding_boundaries() {
+    use crate::table::VectorDistanceRange;
+    let vectors = [[1.0, 0.0001], [4.0, 3.0], [1.0, 0.0]];
+    let table = build_committed_pk_vector_table_with_metric(&vectors, "cosine").await;
+    append_compacted_pk_vectors(&table, &vectors).await;
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0]);
+    for (range, expected) in [
+        (
+            VectorDistanceRange::closed(0., 0.).unwrap(),
+            vec![0, 0, 2, 2],
+        ),
+        (VectorDistanceRange::at_least(0.2).unwrap(), vec![]),
+        (VectorDistanceRange::at_least(0.19).unwrap(), vec![1, 1]),
+    ] {
+        let result = search.with_distance_range(range).execute().await.unwrap();
+        let mut rows = result
+            .positions()
+            .unwrap()
+            .iter()
+            .map(|p| p.row_position)
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{range:?}");
+    }
+}
+
+#[tokio::test]
+async fn distance_range_pk_raw_and_ivf_flat_agree_at_simd_boundaries() {
+    use crate::table::vector_search_test_utils::RANGE_ROUNDING_CASES;
+    use crate::table::VectorDistanceRange;
+    use paimon_vindex_core::distance::fvec_distance;
+
+    for (metric, query, stored, scalar) in RANGE_ROUNDING_CASES {
+        let native = f64::from(fvec_distance(&query, &stored, metric));
+        let table =
+            build_committed_pk_vector_table_with_metric(&[stored; 3], metric.as_str()).await;
+        append_compacted_pk_vectors(&table, &[stored; 3]).await;
+        for bound in [scalar, native] {
+            let hits = table
+                .new_vector_search_builder()
+                .with_vector_column("embedding")
+                .with_query_vector(query.to_vec())
+                .with_distance_range(VectorDistanceRange::closed(bound, bound).unwrap())
+                .execute()
+                .await
+                .unwrap();
+            // Each of the two files has three identical copies.
+            let positions = hits.positions().unwrap();
+            assert_eq!(
+                positions.len(),
+                if bound == native { 6 } else { 0 },
+                "{metric:?} at {bound}"
+            );
+        }
     }
 }

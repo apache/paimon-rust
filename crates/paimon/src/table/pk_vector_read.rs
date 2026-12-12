@@ -67,7 +67,7 @@ pub(super) struct PkVectorRead {
     filter: Option<Predicate>,
     vector_column: String,
     queries: Vec<Vec<f32>>,
-    limit: usize,
+    target: crate::vector_search::VectorSearchTarget,
     expected_distance_metric: Option<String>,
 }
 
@@ -84,7 +84,7 @@ impl PkVectorRead {
         filter: Option<&Predicate>,
         vector_column: &str,
         queries: &[&[f32]],
-        limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
     ) -> Self {
         Self {
             table: table.clone(),
@@ -92,7 +92,7 @@ impl PkVectorRead {
             filter: filter.cloned(),
             vector_column: vector_column.to_string(),
             queries: queries.iter().map(|query| query.to_vec()).collect(),
-            limit,
+            target: target.into(),
             expected_distance_metric: None,
         }
     }
@@ -125,7 +125,7 @@ impl PkVectorRead {
             self.filter.as_ref(),
             &self.vector_column,
             &queries,
-            self.limit,
+            self.target,
             metadata_type,
         )?;
         // The payload's training metric governs ANN scores, raw fallback and
@@ -165,7 +165,7 @@ impl PkVectorRead {
             &core,
             &self.vector_column,
             &queries,
-            self.limit,
+            self.target.limit,
             &plan,
             &params,
         )
@@ -345,6 +345,7 @@ async fn search_pk_raw_candidates_batch_with_plan(
     let vector_field = params.vector_field.clone();
     let skip_exact_fallback = params.skip_exact_fallback;
     let indexed_limit = params.indexed_limit;
+    let distance_range = params.distance_range;
 
     // All valid segments use the format selected from the captured plan. An empty plan returns
     // above before opening readers or resolving concurrency limits.
@@ -424,8 +425,7 @@ async fn search_pk_raw_candidates_batch_with_plan(
                     let range_io_stats = source.range_io_stats();
                     let mut reader = VindexVectorGlobalIndexReader::new(io_meta, options.clone())
                         .with_batch_index_parallelism(batch_index_parallelism);
-                    let results = reader.visit_batch_vector_search_validated(
-                        searches,
+                    reader.load_validated(
                         |_| Ok(source),
                         |metadata| {
                             verify_segment_metric(
@@ -434,6 +434,33 @@ async fn search_pk_raw_candidates_batch_with_plan(
                             )
                         },
                     )?;
+                    let results = match distance_range {
+                        Some(range) => {
+                            // Ordinals concatenate source files. Keep the same
+                            // file-name/position tie break as the bucket heap.
+                            let mut end = 0u64;
+                            let files = segment
+                                .source_meta
+                                .source_files()
+                                .iter()
+                                .map(|file| {
+                                    end += file.row_count() as u64;
+                                    (end, file.file_name())
+                                })
+                                .collect::<Vec<_>>();
+                            let file_name = |id| {
+                                files
+                                    .get(files.partition_point(|&(end, _)| end <= id))
+                                    .map(|(_, name)| *name)
+                            };
+                            reader.search_loaded_range_distances(searches, range, |a, b| {
+                                a.1.total_cmp(&b.1)
+                                    .then_with(|| file_name(a.0).cmp(&file_name(b.0)))
+                                    .then_with(|| a.0.cmp(&b.0))
+                            })?
+                        }
+                        None => reader.search_loaded_batch(searches, None)?,
+                    };
                     if let Some(stats) = range_io_stats {
                         log_vindex_range_io_stats(&segment.path, searches.len(), &stats);
                     }
@@ -449,9 +476,10 @@ async fn search_pk_raw_candidates_batch_with_plan(
             }
         },
     );
-    let ann_searcher: Arc<dyn PkVectorAnnSearcher> = Arc::new(VindexAnnSearcher::new_with_source(
-        field_name, scorer, loader,
-    ));
+    let ann_searcher: Arc<dyn PkVectorAnnSearcher> = Arc::new(
+        VindexAnnSearcher::new_with_source(field_name, scorer, loader)
+            .with_distance_range(distance_range),
+    );
 
     // Resolve data predicates before recall so both ANN and exact Top-K honor
     // them. Partition-only predicates were already applied by the scan. The
@@ -502,7 +530,10 @@ async fn search_pk_raw_candidates_batch_with_plan(
                         &active,
                         &query_refs,
                         metric,
-                        exact_limit,
+                        crate::vector_search::VectorSearchTarget {
+                            limit: exact_limit,
+                            range: distance_range,
+                        },
                         is_excluded,
                         allowed_rows.as_deref(),
                     )
