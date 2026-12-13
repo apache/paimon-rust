@@ -38,13 +38,13 @@ pub(crate) use row_ranges::{
     unindexed_ranges_for_indexed_coverage, RowRangeIndex,
 };
 
-use super::bitmap_global_index_reader::BitmapReadContext;
 use super::global_index_types::{
     normalize_queryable_global_index_type, BITMAP_GLOBAL_INDEX_TYPE, BTREE_GLOBAL_INDEX_TYPE,
     FM_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
 };
-use crate::btree::{BTreeIndexMeta, BTreeIndexReader, BTreeReadContext};
-use crate::fm_index::{manifest_row_range, FMReadContext, FMReadOptions};
+use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
+use crate::fm_index::{manifest_row_range, FMReadOptions};
+use crate::io::index_cache::IndexReadContext;
 use crate::io::FileIO;
 use crate::spec::{DataField, FileKind, GlobalIndexSearchMode, IndexManifestEntry, Predicate};
 use crate::table::RowRange;
@@ -121,11 +121,9 @@ pub(crate) struct GlobalIndexScanner {
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
-    btree_context: BTreeReadContext,
-    bitmap_context: BitmapReadContext,
+    index_context: Arc<IndexReadContext>,
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
-    fm_read_context: Arc<FMReadContext>,
     rtree: Arc<crate::rtree::RTreeReadContext>,
     field_read_options: HashMap<String, Arc<FieldReadOptions>>,
     /// Global index entries grouped by field_id.
@@ -351,13 +349,9 @@ impl GlobalIndexScanner {
             global_index_thread_num,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
-            btree_context: file_io.global_index_cache.btree.context(),
-            bitmap_context: file_io.global_index_cache.bitmap.context(),
+            index_context: Arc::new(file_io.global_index_cache.context()),
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            fm_read_context: Arc::new(FMReadContext::new(Arc::clone(
-                &file_io.global_index_cache.fm,
-            ))),
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),

@@ -240,7 +240,7 @@ impl BitmapPredicate {
                                 .new_input(&path)?
                                 .reader_with_size(size)
                                 .await?;
-                            let context = table.file_io().global_index_cache.bitmap.context();
+                            let context = table.file_io().global_index_cache.context();
                             entry.insert(
                                 BitmapGlobalIndexReader::open_with_context(
                                     Box::new(input),

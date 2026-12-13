@@ -16,72 +16,129 @@
 // under the License.
 
 use lru::LruCache;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OnceCell;
 
-struct Entry<V> {
-    value: OnceCell<Arc<V>>,
-    base_weight: usize,
-    weight: AtomicUsize,
-    users: AtomicUsize,
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum FormatKey {
+    Parquet {
+        file: String,
+        size: u64,
+        column_index: u8,
+        offset_index: u8,
+    },
+    Row {
+        file: String,
+        size: u64,
+    },
+    Blob {
+        file: String,
+        size: u64,
+    },
 }
 
-struct State<K, V> {
-    entries: LruCache<K, Arc<Entry<V>>>,
+// The result type is part of the key. Different decoders can safely address
+// the same file and byte range in a heterogeneous pool.
+type Key<K> = (TypeId, K);
+type Value = Arc<dyn Any + Send + Sync>;
+type Load = OnceCell<Value>;
+
+/// A weak lookup for opt-in Parquet sharing. Each catalog retains and charges
+/// the metadata in its own LRU. The lookup itself cannot keep a load alive.
+#[derive(Default)]
+pub(crate) struct SharedParquetLoads {
+    loads: Mutex<HashMap<Key<FormatKey>, Weak<Load>>>,
+}
+
+impl SharedParquetLoads {
+    fn acquire(&self, key: &Key<FormatKey>) -> Arc<Load> {
+        let mut loads = self.loads.lock().unwrap();
+        if let Some(load) = loads.get(key).and_then(Weak::upgrade) {
+            return load;
+        }
+        if loads.len() == loads.capacity() {
+            loads.retain(|_, load| load.strong_count() > 0);
+            // Leave room between sweeps even when almost every entry is live.
+            let spare = loads.len() / 2;
+            loads.reserve(spare);
+        }
+        let load = Arc::new(OnceCell::new());
+        loads.insert(key.clone(), Arc::downgrade(&load));
+        load
+    }
+}
+
+struct Entry {
+    load: Arc<Load>,
     weight: usize,
 }
 
-/// Byte-bounded LRU for immutable file metadata and decoded blocks. Concurrent
-/// callers share a successful load. Failed or cancelled loads remain retryable.
-pub(crate) struct FileMetadataCache<K, V> {
+struct Pending {
+    load: Arc<Load>,
+    users: usize,
+}
+
+struct State<K> {
+    entries: LruCache<Key<K>, Entry>,
+    pending: HashMap<Key<K>, Pending>,
+    weight: usize,
+}
+
+/// One byte-bounded LRU for all decoded types in a pool. Only completed
+/// loads occupy capacity. No lock is held while reading or decoding a file.
+pub(crate) struct FileMetadataCache<K> {
     max_bytes: usize,
-    max_entries: usize,
-    state: Mutex<State<K, V>>,
+    state: Mutex<State<K>>,
 }
 
-struct EntryGuard<'a, K, V>
-where
-    K: Clone + Eq + Hash,
-{
-    cache: &'a FileMetadataCache<K, V>,
-    key: K,
-    entry: Arc<Entry<V>>,
+struct EntryGuard<'a, K: Eq + Hash> {
+    cache: &'a FileMetadataCache<K>,
+    key: Key<K>,
+    load: Arc<Load>,
+    finished: bool,
 }
 
-impl<'a, K, V> EntryGuard<'a, K, V>
-where
-    K: Clone + Eq + Hash,
-{
-    fn new(cache: &'a FileMetadataCache<K, V>, key: K, entry: Arc<Entry<V>>) -> Self {
-        Self { cache, key, entry }
-    }
-}
-
-impl<K, V> Drop for EntryGuard<'_, K, V>
-where
-    K: Clone + Eq + Hash,
-{
+impl<K: Eq + Hash> Drop for EntryGuard<'_, K> {
     fn drop(&mut self) {
-        self.cache.release(&self.key, &self.entry);
+        if self.finished {
+            return;
+        }
+        let mut state = self.cache.state.lock().unwrap();
+        if let Some(pending) = state.pending.get_mut(&self.key) {
+            if Arc::ptr_eq(&pending.load, &self.load) {
+                pending.users -= 1;
+                if pending.users == 0 {
+                    state.pending.remove(&self.key);
+                }
+            }
+        }
     }
 }
 
-impl<K, V> FileMetadataCache<K, V>
-where
-    K: Clone + Eq + Hash,
-{
-    pub(crate) fn new(max_bytes: usize, max_entries: usize) -> Self {
+fn typed<V: Send + Sync + 'static>(value: &Value) -> Arc<V> {
+    Arc::clone(value)
+        .downcast()
+        .expect("cache key includes the value type")
+}
+
+impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            max_entries,
             state: Mutex::new(State {
                 entries: LruCache::unbounded(),
+                pending: HashMap::new(),
                 weight: 0,
             }),
         }
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     #[cfg(test)]
@@ -90,23 +147,64 @@ where
     }
 
     pub(crate) fn entry_weight(key_heap_bytes: usize, value_weight: usize) -> usize {
-        std::mem::size_of::<K>()
-            .saturating_add(std::mem::size_of::<Entry<V>>())
+        std::mem::size_of::<Key<K>>()
+            .saturating_add(std::mem::size_of::<Entry>())
+            .saturating_add(std::mem::size_of::<Load>())
             .saturating_add(key_heap_bytes)
             .saturating_add(value_weight)
     }
 
-    pub(crate) async fn get_or_try_insert_with<E, F, Fut, W>(
+    fn admit(&self, state: &mut State<K>, key: Key<K>, load: Arc<Load>, weight: usize) {
+        if weight > self.max_bytes {
+            return;
+        }
+        if let Some(old) = state.entries.pop(&key) {
+            state.weight -= old.weight;
+        }
+        while state.weight > self.max_bytes - weight {
+            let Some((_, old)) = state.entries.pop_lru() else {
+                break;
+            };
+            state.weight -= old.weight;
+        }
+        state.weight += weight;
+        state.entries.put(key, Entry { load, weight });
+    }
+
+    // FM demand paging can decode several adjacent blocks on a single miss.
+    pub(crate) fn get<V: Send + Sync + 'static>(&self, key: K) -> Option<Arc<V>> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entries.get(&(TypeId::of::<V>(), key))?;
+        entry.load.get().map(typed)
+    }
+
+    pub(crate) fn contains<V: Send + Sync + 'static>(&self, key: K) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .contains(&(TypeId::of::<V>(), key))
+    }
+
+    pub(crate) fn insert<V: Send + Sync + 'static>(&self, key: K, value: Arc<V>, bytes: usize) {
+        let weight = Self::entry_weight(0, bytes);
+        if weight <= self.max_bytes {
+            let load = Arc::new(OnceCell::new_with(Some(value as Value)));
+            let mut state = self.state.lock().unwrap();
+            self.admit(&mut state, (TypeId::of::<V>(), key), load, weight);
+        }
+    }
+
+    pub(crate) async fn get_or_try_insert_with<V, E, Fut>(
         &self,
         key: Option<K>,
         key_heap_bytes: usize,
-        load: F,
-        value_weight: W,
+        load: impl FnOnce() -> Fut,
+        value_weight: impl FnOnce(&V) -> usize,
     ) -> Result<Arc<V>, E>
     where
-        F: FnOnce() -> Fut,
+        V: Send + Sync + 'static,
         Fut: Future<Output = Result<Arc<V>, E>>,
-        W: FnOnce(&V) -> usize,
     {
         self.get_or_try_insert_with_admission(key, key_heap_bytes, load, |value| {
             Some(value_weight(value))
@@ -114,124 +212,110 @@ where
         .await
     }
 
-    pub(crate) async fn get_or_try_insert_with_admission<E, F, Fut, W>(
+    pub(crate) async fn get_or_try_insert_with_admission<V, E, Fut>(
         &self,
         key: Option<K>,
         key_heap_bytes: usize,
-        load: F,
-        admitted_weight: W,
+        load: impl FnOnce() -> Fut,
+        admitted_weight: impl FnOnce(&V) -> Option<usize>,
     ) -> Result<Arc<V>, E>
     where
-        F: FnOnce() -> Fut,
+        V: Send + Sync + 'static,
         Fut: Future<Output = Result<Arc<V>, E>>,
-        W: FnOnce(&V) -> Option<usize>,
+    {
+        self.load(key, key_heap_bytes, load, admitted_weight, |_| {
+            Arc::new(OnceCell::new())
+        })
+        .await
+    }
+
+    async fn load<V, E, Fut>(
+        &self,
+        key: Option<K>,
+        key_heap_bytes: usize,
+        load: impl FnOnce() -> Fut,
+        admitted_weight: impl FnOnce(&V) -> Option<usize>,
+        acquire: impl FnOnce(&Key<K>) -> Arc<Load>,
+    ) -> Result<Arc<V>, E>
+    where
+        V: Send + Sync + 'static,
+        Fut: Future<Output = Result<Arc<V>, E>>,
     {
         let Some(key) = key else {
             return load().await;
         };
         let base_weight = Self::entry_weight(key_heap_bytes, 0);
-        if self.max_bytes == 0 || base_weight > self.max_bytes {
+        if base_weight > self.max_bytes {
             return load().await;
         }
-
-        let entry = {
+        let key = (TypeId::of::<V>(), key);
+        let mut guard = {
             let mut state = self.state.lock().unwrap();
-            let entry = if let Some(entry) = state.entries.get(&key) {
-                Arc::clone(entry)
-            } else {
-                let entry = Arc::new(Entry {
-                    value: OnceCell::new(),
-                    base_weight,
-                    weight: AtomicUsize::new(base_weight),
-                    users: AtomicUsize::new(0),
-                });
-                state.weight = state.weight.saturating_add(base_weight);
-                state.entries.put(key.clone(), Arc::clone(&entry));
-                entry
-            };
-            entry.users.fetch_add(1, Ordering::Relaxed);
-            entry
-        };
-        let _guard = EntryGuard::new(self, key.clone(), Arc::clone(&entry));
-
-        let value = entry.value.get_or_try_init(load).await.map(Arc::clone)?;
-        if entry.weight.load(Ordering::Relaxed) != entry.base_weight {
-            return Ok(value);
-        }
-        let Some(value_weight) = admitted_weight(value.as_ref()) else {
-            let mut state = self.state.lock().unwrap();
-            if state
-                .entries
-                .peek(&key)
-                .is_some_and(|cached| Arc::ptr_eq(cached, &entry))
-            {
-                state.entries.pop(&key);
-                state.weight = state.weight.saturating_sub(entry.base_weight);
+            if let Some(hit) = state.entries.get(&key) {
+                return Ok(typed(
+                    hit.load.get().expect("only completed loads are admitted"),
+                ));
             }
-            return Ok(value);
+            let pending = state.pending.entry(key.clone()).or_insert_with(|| Pending {
+                load: acquire(&key),
+                users: 0,
+            });
+            pending.users += 1;
+            EntryGuard {
+                cache: self,
+                key,
+                load: Arc::clone(&pending.load),
+                finished: false,
+            }
         };
-        let loaded_weight = entry.base_weight.saturating_add(value_weight.max(1));
+        let value = guard
+            .load
+            .get_or_try_init(|| async { load().await.map(|v| v as Value) })
+            .await?;
+        let value = typed(value);
+        let weight = admitted_weight(&value);
         let mut state = self.state.lock().unwrap();
         if state
-            .entries
-            .peek(&key)
-            .is_some_and(|cached| Arc::ptr_eq(cached, &entry))
-            && entry.weight.load(Ordering::Relaxed) == entry.base_weight
+            .pending
+            .get(&guard.key)
+            .is_some_and(|p| Arc::ptr_eq(&p.load, &guard.load))
         {
-            if loaded_weight > self.max_bytes {
-                state.entries.pop(&key);
-                state.weight = state.weight.saturating_sub(entry.base_weight);
-                return Ok(value);
+            state.pending.remove(&guard.key);
+            if let Some(bytes) = weight {
+                self.admit(
+                    &mut state,
+                    guard.key.clone(),
+                    Arc::clone(&guard.load),
+                    base_weight.saturating_add(bytes),
+                );
             }
-            entry.weight.store(loaded_weight, Ordering::Relaxed);
-            state.weight = state
-                .weight
-                .saturating_sub(entry.base_weight)
-                .saturating_add(loaded_weight);
-            state.entries.promote(&key);
-            self.evict(&mut state);
         }
+        guard.finished = true;
         Ok(value)
     }
+}
 
-    fn release(&self, key: &K, entry: &Arc<Entry<V>>) {
-        let mut state = self.state.lock().unwrap();
-        let users = entry.users.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(users > 0);
-        if users == 1
-            && entry.value.get().is_none()
-            && state
-                .entries
-                .peek(key)
-                .is_some_and(|cached| Arc::ptr_eq(cached, entry))
-        {
-            state.entries.pop(key);
-            state.weight = state
-                .weight
-                .saturating_sub(entry.weight.load(Ordering::Relaxed));
-        }
-    }
-
-    fn evict(&self, state: &mut State<K, V>) {
-        while state.weight > self.max_bytes || state.entries.len() > self.max_entries {
-            let Some(key) = state
-                .entries
-                .iter()
-                .rev()
-                .find(|(_, entry)| entry.weight.load(Ordering::Relaxed) != entry.base_weight)
-                .map(|(key, _)| key.clone())
-            else {
-                // In-flight loads remain addressable so callers still coalesce.
-                break;
-            };
-            let Some(entry) = state.entries.pop(&key) else {
-                state.weight = 0;
-                break;
-            };
-            state.weight = state
-                .weight
-                .saturating_sub(entry.weight.load(Ordering::Relaxed));
-        }
+impl FileMetadataCache<FormatKey> {
+    pub(crate) async fn load_parquet<V, E, Fut>(
+        &self,
+        key: Option<FormatKey>,
+        key_heap_bytes: usize,
+        shared: Option<&SharedParquetLoads>,
+        load: impl FnOnce() -> Fut,
+        weight: impl FnOnce(&V) -> usize,
+    ) -> Result<Arc<V>, E>
+    where
+        V: Send + Sync + 'static,
+        Fut: Future<Output = Result<Arc<V>, E>>,
+    {
+        self.load(
+            key,
+            key_heap_bytes,
+            load,
+            |v| Some(weight(v)),
+            |key| shared.map_or_else(|| Arc::new(OnceCell::new()), |loads| loads.acquire(key)),
+        )
+        .await
     }
 }
 
@@ -240,11 +324,76 @@ mod tests {
     use super::*;
     use std::convert::Infallible;
     use std::future::pending;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
-    async fn evicts_least_recently_used_entry_by_count() {
-        let cache = FileMetadataCache::<String, usize>::new(usize::MAX, 2);
+    async fn formats_evict_in_access_order_and_only_parquet_reuses_a_shared_load() {
+        let shared = SharedParquetLoads::default();
+        let weight = FileMetadataCache::<FormatKey>::entry_weight(1, 1024);
+        let first = FileMetadataCache::new(2 * weight);
+        let second = FileMetadataCache::new(2 * weight);
+        let parquet = FormatKey::Parquet {
+            file: "f".into(),
+            size: 1,
+            column_index: 0,
+            offset_index: 0,
+        };
+        let row = FormatKey::Row {
+            file: "f".into(),
+            size: 1,
+        };
+        let blob = FormatKey::Blob {
+            file: "f".into(),
+            size: 1,
+        };
+        let load = || async { Ok::<_, Infallible>(Arc::new(42u64)) };
+        let a = first
+            .load_parquet(Some(parquet.clone()), 1, Some(&shared), load, |_| 1024)
+            .await
+            .unwrap();
+        let b = second
+            .load_parquet(Some(parquet.clone()), 1, Some(&shared), load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let r = first
+            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        let other = second
+            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&r, &other));
+        assert_eq!(first.retained_bytes(), 2 * weight);
+        assert_eq!(second.retained_bytes(), 2 * weight);
+        // Touch Parquet before admitting BLOB. Only the first catalog's cold ROW is evicted.
+        assert!(first.get::<u64>(parquet.clone()).is_some());
+        first
+            .get_or_try_insert_with(Some(blob.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(!first.contains::<u64>(row.clone()));
+        assert!(second.contains::<u64>(row));
+        assert!(first.contains::<u64>(parquet.clone()));
+        assert!(first.contains::<u64>(blob.clone()));
+        assert!(!second.contains::<u64>(blob));
+        // Once both LRUs release the entry the weak index cannot serve it.
+        drop(first);
+        drop(second);
+        let third = FileMetadataCache::new(2 * weight);
+        let c = third
+            .load_parquet(Some(parquet), 1, Some(&shared), load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[tokio::test]
+    async fn evicts_least_recently_used_entry_by_bytes() {
+        let cache =
+            FileMetadataCache::<String>::new(2 * FileMetadataCache::<String>::entry_weight(6, 1));
         let loads = AtomicUsize::new(0);
 
         for key in ["first", "second", "third", "first"] {
@@ -254,7 +403,7 @@ mod tests {
                     key.len(),
                     || async {
                         loads.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, Infallible>(Arc::new(1))
+                        Ok::<_, Infallible>(Arc::new(1usize))
                     },
                     |_| 1,
                 )
@@ -267,7 +416,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_hit_does_not_recalculate_weight() {
-        let cache = FileMetadataCache::<String, usize>::new(1024, 2);
+        let cache = FileMetadataCache::<String>::new(1024);
         let loads = AtomicUsize::new(0);
         let weights = AtomicUsize::new(0);
 
@@ -278,7 +427,7 @@ mod tests {
                     6,
                     || async {
                         loads.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, Infallible>(Arc::new(7))
+                        Ok::<_, Infallible>(Arc::new(7usize))
                     },
                     |_| {
                         weights.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn removes_cancelled_load() {
-        let cache = Arc::new(FileMetadataCache::<String, usize>::new(1024, 2));
+        let cache = Arc::new(FileMetadataCache::<String>::new(1024));
         let task_cache = Arc::clone(&cache);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
@@ -318,12 +467,13 @@ mod tests {
 
         let state = cache.state.lock().unwrap();
         assert!(state.entries.is_empty());
+        assert!(state.pending.is_empty());
         assert_eq!(state.weight, 0);
     }
 
     #[tokio::test]
     async fn waiter_caches_value_after_initializer_is_cancelled() {
-        let cache = Arc::new(FileMetadataCache::<String, usize>::new(1024, 2));
+        let cache = Arc::new(FileMetadataCache::<String>::new(1024));
         let loads = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
@@ -356,7 +506,7 @@ mod tests {
                     6,
                     || async move {
                         second_loads.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, Infallible>(Arc::new(7))
+                        Ok::<_, Infallible>(Arc::new(7usize))
                     },
                     |_| 1,
                 )
@@ -369,13 +519,12 @@ mod tests {
                     .state
                     .lock()
                     .unwrap()
-                    .entries
+                    .pending
                     .iter()
                     .next()
                     .unwrap()
                     .1
-                    .users
-                    .load(Ordering::Relaxed);
+                    .users;
                 if users == 2 {
                     break;
                 }
@@ -396,7 +545,7 @@ mod tests {
                 6,
                 || async move {
                     third_loads.fetch_add(1, Ordering::Relaxed);
-                    Ok::<_, Infallible>(Arc::new(8))
+                    Ok::<_, Infallible>(Arc::new(8usize))
                 },
                 |_| 1,
             )
@@ -409,7 +558,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_load_does_not_evict_cached_entries() {
-        let cache = FileMetadataCache::<String, usize>::new(512, 2);
+        let cache = FileMetadataCache::<String>::new(512);
         let small_loads = AtomicUsize::new(0);
         let oversized_loads = AtomicUsize::new(0);
 

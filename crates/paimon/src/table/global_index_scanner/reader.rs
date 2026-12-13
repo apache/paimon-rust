@@ -273,7 +273,7 @@ impl GlobalIndexScanner {
         let file_reader = input.reader_with_size(file_size).await?;
 
         let cmp = make_key_comparator(data_type);
-        let context = &self.btree_context;
+        let context = &self.index_context;
         let (cache, key) = context.for_file(&file_reader, file_size);
         BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache, key)
             .await
@@ -386,7 +386,7 @@ impl GlobalIndexScanner {
             manifest_meta,
             self.field_options(entry)
                 .map_or(self.fm_read_options, |s| s.fm_options),
-            Arc::clone(&self.fm_read_context),
+            Arc::clone(&self.index_context),
         )
         .await
     }
@@ -413,7 +413,7 @@ impl GlobalIndexScanner {
             .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let context = &self.bitmap_context;
+        let context = &self.index_context;
         BitmapGlobalIndexReader::open_with_context(Box::new(file_reader), file_size, context).await
     }
 

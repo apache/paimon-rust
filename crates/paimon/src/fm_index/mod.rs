@@ -24,7 +24,7 @@ mod suffix_array;
 mod writer;
 
 pub(crate) use options::FMOptions;
-pub(crate) use reader::{FMGlobalIndexReader, FMIndexCache, FMReadContext, FMReadOptions};
+pub(crate) use reader::{CacheKey as FMCacheKey, FMGlobalIndexReader, FMPageLoads, FMReadOptions};
 pub(crate) use writer::{FMGlobalIndexWriter, FMWriteOptions};
 
 pub(crate) fn manifest_row_range(bytes: &[u8]) -> std::io::Result<(u64, u64)> {
@@ -41,6 +41,7 @@ mod tests {
     use super::*;
     use crate::btree::test_util::{BytesFileRead, VecFileWrite};
     use crate::btree::BlockCompressionType;
+    use crate::io::index_cache::GlobalIndexCacheContext;
     use bytes::Bytes;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::ops::Range;
@@ -70,7 +71,7 @@ mod tests {
     impl CountingFileRead {
         async fn open(
             &self,
-            cache: &Arc<FMIndexCache>,
+            cache: &Arc<GlobalIndexCacheContext>,
             meta: &[u8],
             options: FMReadOptions,
         ) -> std::io::Result<FMGlobalIndexReader> {
@@ -79,7 +80,7 @@ mod tests {
                 self.bytes.len() as u64,
                 meta,
                 options,
-                Arc::new(FMReadContext::new(Arc::clone(cache))),
+                Arc::new(cache.context()),
             )
             .await
         }
@@ -168,7 +169,7 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/index"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let options = FMReadOptions {
             locate_cost_ratio: 1.0,
             ..Default::default()
@@ -227,7 +228,7 @@ mod tests {
         };
         let mut counts = Vec::new();
         for scans in [1, 8] {
-            let cache = Arc::<FMIndexCache>::default();
+            let cache = Arc::<GlobalIndexCacheContext>::default();
             let readers = futures::future::try_join_all(
                 (0..scans).map(|_| file.open(&cache, &meta, options)),
             )
@@ -256,7 +257,7 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/cancel"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let open = || file.open(&cache, &meta, FMReadOptions::default());
         let mut leader = Box::pin(open());
         let mut waiter = Box::pin(open());
@@ -285,12 +286,12 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/index"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let options = FMReadOptions::default();
         let first = file.open(&cache, &meta, options).await.unwrap();
         first.is_null().await.unwrap();
         assert!(file.take_reads() > 0);
-        file.open(&Arc::<FMIndexCache>::default(), &meta, options)
+        file.open(&Arc::<GlobalIndexCacheContext>::default(), &meta, options)
             .await
             .unwrap();
         assert!(file.take_reads() > 0);
@@ -301,7 +302,7 @@ mod tests {
         }
         file.key = Some("store/index");
         for budget in [0, 1] {
-            let tiny = Arc::new(FMIndexCache::new(budget));
+            let tiny = Arc::new(GlobalIndexCacheContext::new(budget));
             for _ in 0..2 {
                 file.open(&tiny, &meta, options).await.unwrap();
                 assert!(file.take_reads() > 0);
@@ -503,7 +504,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let options = FMReadOptions::default();
-        let context = Arc::new(FMReadContext::new(Arc::default()));
+        let context = Arc::new(Arc::<GlobalIndexCacheContext>::default().context());
 
         futures::future::try_join_all((0..16).map(|_| {
             FMGlobalIndexReader::open_with_context(

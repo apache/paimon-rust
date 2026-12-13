@@ -30,7 +30,7 @@ use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::meta::BTreeIndexMeta;
 use crate::btree::posting_list;
 use crate::btree::sst_file::{read_block_from_bytes, SstFileReader};
-use crate::io::index_cache::{IndexCache, IndexReadContext};
+use crate::io::index_cache::{GlobalIndexCacheContext, IndexKey};
 use crate::io::FileRead;
 use crate::spec::murmur_hash::hash_bytes;
 use roaring::RoaringTreemap;
@@ -44,13 +44,10 @@ struct LazyBloomFilter {
     filter: OnceCell<BloomFilter>,
 }
 
-pub(crate) struct BTreeFileIndex {
+struct BTreeFileIndex {
     footer: BTreeFileFooter,
     sst_reader: SstFileReader,
 }
-
-pub(crate) type BTreeReadContext = IndexReadContext<BTreeFileIndex, BlockReader>;
-pub(crate) type BTreeCache = IndexCache<BTreeFileIndex, BlockReader>;
 
 /// `slice::sort_by` with a fallible comparator. The first failure is reported and the
 /// resulting order is unspecified, so the caller must not use the slice afterwards.
@@ -82,7 +79,7 @@ pub struct BTreeIndexReader<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
     max_key: Option<Vec<u8>>,
     key_comparator: F,
     bloom_filter: Option<LazyBloomFilter>,
-    cache: Arc<BTreeCache>,
+    cache: Arc<GlobalIndexCacheContext>,
     cache_key: Arc<str>,
 }
 
@@ -101,7 +98,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             file_size,
             meta,
             key_comparator,
-            Arc::new(BTreeCache::new(Default::default())),
+            Arc::new(GlobalIndexCacheContext::new(0)),
             Arc::from(""),
         )
         .await
@@ -112,13 +109,13 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         file_size: u64,
         meta: &BTreeIndexMeta,
         key_comparator: F,
-        cache: Arc<BTreeCache>,
+        cache: Arc<GlobalIndexCacheContext>,
         cache_key: Arc<str>,
     ) -> io::Result<Self> {
         let index = cache
-            .metadata
+            .entries
             .get_or_try_insert_with(
-                Some(Arc::clone(&cache_key)),
+                Some(IndexKey::File(Arc::clone(&cache_key))),
                 cache_key.len(),
                 || Self::read_file_index(reader.as_ref(), file_size),
                 |index| {
@@ -441,9 +438,9 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
     /// Read a data block from the file on demand.
     async fn read_data_block(&self, handle: &BlockHandle) -> io::Result<Arc<BlockReader>> {
         self.cache
-            .blocks
+            .entries
             .get_or_try_insert_with(
-                Some((
+                Some(IndexKey::Block(
                     Arc::clone(&self.cache_key),
                     handle.offset,
                     handle.size as usize,

@@ -25,7 +25,7 @@ use crate::arrow::{
     build_target_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_type_to_arrow,
     paimon_type_to_arrow_field, variant_arrow_type,
 };
-use crate::io::metadata_cache::FileMetadataCache;
+use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileFormatMetadataCacheContext, FileRead, FileWrite, OutputFile};
 use crate::spec::{CoreOptions, DataField, DataType, IntType, VarBinaryType, VariantType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
@@ -170,56 +170,34 @@ const ROW_METADATA_MIN_TAIL_SIZE: u64 = 4 * 1024;
 const ROW_METADATA_MAX_TAIL_SIZE: u64 = 64 * 1024;
 const ROW_MAGIC: i32 = 0x524F5753;
 const ROW_VERSION: u8 = 1;
-const ROW_METADATA_CACHE_MAX_ENTRIES: usize = 4096;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct RowMetadataCacheKey {
-    file: String,
-    size: u64,
-}
 
 struct RowFileMetadata {
     index: RowBlockIndex,
     total_rows: usize,
 }
 
-struct RowMetadataCache {
-    inner: FileMetadataCache<RowMetadataCacheKey, RowFileMetadata>,
-}
-
-impl RowMetadataCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: FileMetadataCache::new(max_bytes, ROW_METADATA_CACHE_MAX_ENTRIES),
-        }
-    }
-
-    async fn load(
-        &self,
-        reader: &dyn FileRead,
-        file_size: u64,
-    ) -> crate::Result<Arc<RowFileMetadata>> {
-        let key = reader
-            .cache_key()
-            .filter(|key| !key.is_empty())
-            .map(|file| RowMetadataCacheKey {
-                file: file.to_string(),
-                // ROW sidecars are immutable; size separates supported replacements.
-                size: file_size,
-            });
-        let key_heap_bytes = key.as_ref().map_or(0, |key| key.file.capacity());
-        self.inner
-            .get_or_try_insert_with(
-                key,
-                key_heap_bytes,
-                || load_row_file_metadata(reader, file_size),
-                |metadata| {
-                    std::mem::size_of::<RowFileMetadata>()
-                        .saturating_add(metadata.index.heap_bytes())
-                },
-            )
-            .await
-    }
+async fn load_cached_row_file_metadata(
+    cache: &FileMetadataCache<FormatKey>,
+    reader: &dyn FileRead,
+    file_size: u64,
+) -> crate::Result<Arc<RowFileMetadata>> {
+    let file = reader.cache_key().filter(|key| !key.is_empty());
+    let key = file.map(|file| FormatKey::Row {
+        file: file.to_string(),
+        // ROW sidecars are immutable; size separates supported replacements.
+        size: file_size,
+    });
+    let key_heap_bytes = file.map_or(0, str::len);
+    cache
+        .get_or_try_insert_with(
+            key,
+            key_heap_bytes,
+            || load_row_file_metadata(reader, file_size),
+            |metadata| {
+                std::mem::size_of::<RowFileMetadata>().saturating_add(metadata.index.heap_bytes())
+            },
+        )
+        .await
 }
 
 impl RowFormatWriter {
@@ -400,12 +378,14 @@ impl FormatFileReader for RowFormatReader {
             reader
                 .file_format_metadata_cache()
                 .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
-                .and_then(|context| context.row_metadata_get_or_init(RowMetadataCache::new))
+                .and_then(FileFormatMetadataCacheContext::metadata_cache)
         } else {
             None
         };
         let metadata = match cache {
-            Some(cache) => cache.load(reader.as_ref(), file_size).await?,
+            Some(cache) => {
+                load_cached_row_file_metadata(&cache, reader.as_ref(), file_size).await?
+            }
             None => load_row_file_metadata(reader.as_ref(), file_size).await?,
         };
         let total_rows = metadata.total_rows;

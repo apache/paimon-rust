@@ -16,6 +16,7 @@
 // under the License.
 
 use super::index_cache::GlobalIndexCacheContext;
+use super::metadata_cache::{FileMetadataCache, FormatKey, SharedParquetLoads};
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
 use lru::LruCache;
@@ -131,19 +132,16 @@ pub struct FileIO {
 
 const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
-const ROW_METADATA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const ROW_METADATA_CACHE_BUDGET_DIVISOR: usize = 4;
 const ROW_SIDECAR_SIZE_CACHE_MAX_ENTRIES: usize = 4096;
 const IMMUTABLE_FILE_ID_LIMIT: usize = 16_384;
 
-type MetadataCacheSlot = OnceLock<Arc<dyn Any + Send + Sync>>;
-type ParquetMetadataRegistry = HashMap<(u32, usize), std::sync::Weak<MetadataCacheSlot>>;
-static PARQUET_METADATA_SLOTS: Mutex<Option<ParquetMetadataRegistry>> = Mutex::new(None);
+type ParquetMetadataRegistry = HashMap<(u32, usize), std::sync::Weak<SharedParquetLoads>>;
+static SHARED_PARQUET_LOADS: Mutex<Option<ParquetMetadataRegistry>> = Mutex::new(None);
 
-fn shared_parquet_metadata_slot(max_bytes: usize) -> Arc<MetadataCacheSlot> {
+fn shared_parquet_loads(max_bytes: usize) -> Arc<SharedParquetLoads> {
     // Sharing is best-effort; never wait on a registry lock inherited by fork.
-    let Ok(mut registry) = PARQUET_METADATA_SLOTS.try_lock() else {
-        return Arc::new(OnceLock::new());
+    let Ok(mut registry) = SHARED_PARQUET_LOADS.try_lock() else {
+        return Arc::default();
     };
     let slots = registry.get_or_insert_with(HashMap::new);
     slots.retain(|_, slot| slot.strong_count() > 0);
@@ -151,7 +149,7 @@ fn shared_parquet_metadata_slot(max_bytes: usize) -> Arc<MetadataCacheSlot> {
     if let Some(slot) = slots.get(&key).and_then(std::sync::Weak::upgrade) {
         return slot;
     }
-    let slot = Arc::new(OnceLock::new());
+    let slot = Arc::<SharedParquetLoads>::default();
     slots.insert(key, Arc::downgrade(&slot));
     slot
 }
@@ -178,10 +176,8 @@ pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
 
 pub(crate) struct FileFormatMetadataCacheContext {
     max_bytes: usize,
-    shared: bool,
-    cache: Arc<MetadataCacheSlot>,
-    row_metadata_cache: MetadataCacheSlot,
-    blob_index_cache: MetadataCacheSlot,
+    cache: Arc<FileMetadataCache<FormatKey>>,
+    shared_parquet: Option<Arc<SharedParquetLoads>>,
     process_id: u32,
     memory_prefix: String,
     file_ids: OnceLock<Mutex<LruCache<String, uuid::Uuid>>>,
@@ -242,17 +238,10 @@ impl FileFormatMetadataCacheContext {
             })
             .transpose()?
             .unwrap_or(false);
-        let cache = if shared && max_bytes > 0 {
-            shared_parquet_metadata_slot(max_bytes)
-        } else {
-            Arc::new(OnceLock::new())
-        };
         Ok(Arc::new(Self {
             max_bytes,
-            shared,
-            cache,
-            row_metadata_cache: OnceLock::new(),
-            blob_index_cache: OnceLock::new(),
+            cache: Arc::new(FileMetadataCache::new(max_bytes)),
+            shared_parquet: (shared && max_bytes > 0).then(|| shared_parquet_loads(max_bytes)),
             process_id: std::process::id(),
             memory_prefix: format!("{}:", uuid::Uuid::new_v4()),
             file_ids: OnceLock::new(),
@@ -314,19 +303,6 @@ impl FileFormatMetadataCacheContext {
         }
     }
 
-    fn blob_index_max_bytes(&self) -> usize {
-        self.max_bytes / 2
-    }
-
-    fn row_metadata_max_bytes(&self) -> usize {
-        ((self.max_bytes - self.blob_index_max_bytes()) / ROW_METADATA_CACHE_BUDGET_DIVISOR)
-            .min(ROW_METADATA_CACHE_MAX_BYTES)
-    }
-
-    fn parquet_metadata_max_bytes(&self) -> usize {
-        self.max_bytes - self.blob_index_max_bytes() - self.row_metadata_max_bytes()
-    }
-
     fn row_sidecar_size(&self, key: &str) -> Option<u64> {
         if self.max_bytes == 0 || self.process_id != std::process::id() {
             return None;
@@ -380,60 +356,16 @@ impl FileFormatMetadataCacheContext {
         }
     }
 
-    pub(crate) fn get_or_init<T>(&self, init: impl FnOnce(usize) -> T) -> Arc<T>
-    where
-        T: Send + Sync + 'static,
-    {
+    pub(crate) fn metadata_cache(&self) -> Option<Arc<FileMetadataCache<FormatKey>>> {
+        (self.max_bytes > 0 && self.process_id == std::process::id())
+            .then(|| Arc::clone(&self.cache))
+    }
+
+    pub(crate) fn shared_parquet(&self) -> Option<Arc<SharedParquetLoads>> {
         if self.process_id != std::process::id() {
-            return Arc::new(init(self.parquet_metadata_max_bytes()));
-        }
-        let cache = Arc::clone(self.cache.get_or_init(|| {
-            Arc::new(init(self.parquet_metadata_max_bytes())) as Arc<dyn Any + Send + Sync>
-        }));
-        match cache.downcast::<T>() {
-            Ok(cache) => cache,
-            Err(_) => panic!("file-format metadata cache type mismatch"),
-        }
-    }
-
-    pub(crate) fn parquet_metadata_is_shared(&self) -> bool {
-        self.shared && self.process_id == std::process::id()
-    }
-
-    pub(crate) fn row_metadata_get_or_init<T: Send + Sync + 'static>(
-        &self,
-        init: impl FnOnce(usize) -> T,
-    ) -> Option<Arc<T>> {
-        self.local_get_or_init(
-            &self.row_metadata_cache,
-            self.row_metadata_max_bytes(),
-            init,
-        )
-    }
-
-    pub(crate) fn blob_index_get_or_init<T: Send + Sync + 'static>(
-        &self,
-        init: impl FnOnce(usize) -> T,
-    ) -> Option<Arc<T>> {
-        self.local_get_or_init(&self.blob_index_cache, self.blob_index_max_bytes(), init)
-    }
-
-    // ROW and BLOB always stay local, even when the Parquet slot is shared.
-    fn local_get_or_init<T: Send + Sync + 'static>(
-        &self,
-        slot: &MetadataCacheSlot,
-        budget: usize,
-        init: impl FnOnce(usize) -> T,
-    ) -> Option<Arc<T>> {
-        if budget == 0 || self.process_id != std::process::id() {
             return None;
         }
-        let cache = Arc::clone(slot.get_or_init(|| Arc::new(init(budget))));
-        Some(
-            cache
-                .downcast::<T>()
-                .expect("file-format metadata cache type mismatch"),
-        )
+        self.shared_parquet.clone()
     }
 }
 
@@ -3668,7 +3600,7 @@ mod input_output_test {
     }
 
     #[test]
-    fn global_index_budgets_are_fixed_and_bounded() {
+    fn global_index_cache_uses_the_configured_catalog_budget() {
         for total in [0, 1, 3, 4, 200, 1027, DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES] {
             let io = FileIOBuilder::new("memory")
                 .with_prop(
@@ -3677,16 +3609,10 @@ mod input_output_test {
                 )
                 .build()
                 .unwrap();
-            let caches = &io.global_index_cache;
-            let btree = caches.btree.budget;
-            let bitmap = caches.bitmap.budget;
-            assert_eq!(caches.fm.budget, total / 4);
-            assert_eq!(bitmap.metadata + bitmap.blocks, total / 4);
-            assert_eq!(btree.metadata + btree.blocks, total - 2 * (total / 4));
-            assert_eq!(btree.metadata, (total - 2 * (total / 4)).div_ceil(10));
+            assert_eq!(io.global_index_cache.entries.max_bytes(), total);
         }
         let io = setup_memory_file_io();
-        assert_eq!(io.global_index_cache.fm.budget, 64 * 1024 * 1024);
+        assert_eq!(io.global_index_cache.entries.max_bytes(), 256 * 1024 * 1024);
     }
 
     #[test]
@@ -3756,44 +3682,6 @@ mod input_output_test {
         assert_ne!(first_key, second_key);
         assert!(std::ptr::eq(first_cache, clone_cache));
         assert!(!std::ptr::eq(first_cache, second_cache));
-    }
-
-    #[test]
-    fn row_metadata_cache_has_separate_type_and_bypasses_inherited_fork_state() {
-        let mut context = FileFormatMetadataCacheContext::from_props(&HashMap::new()).unwrap();
-        assert_eq!(*context.get_or_init(|_| 7u8), 7);
-        assert_eq!(*context.row_metadata_get_or_init(|_| 11u16).unwrap(), 11);
-        assert_eq!(*context.blob_index_get_or_init(|_| 17u32).unwrap(), 17);
-        Arc::get_mut(&mut context).unwrap().process_id = 0;
-        assert!(context.row_metadata_get_or_init(|_| 13u16).is_none());
-        assert!(context.blob_index_get_or_init(|_| 19u32).is_none());
-    }
-
-    #[test]
-    fn file_format_caches_share_configured_budget() {
-        let context = FileFormatMetadataCacheContext::from_props(&HashMap::from([(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
-            "64 kb".to_string(),
-        )]))
-        .unwrap();
-        let parquet_budget = *context.get_or_init(|bytes| bytes);
-        let row_budget = *context.row_metadata_get_or_init(|bytes| bytes).unwrap();
-        let blob_budget = *context.blob_index_get_or_init(|bytes| bytes).unwrap();
-        assert_eq!(parquet_budget, 24 * 1024);
-        assert_eq!(row_budget, 8 * 1024);
-        assert_eq!(blob_budget, 32 * 1024);
-        assert_eq!(
-            parquet_budget + row_budget + blob_budget,
-            context.max_bytes()
-        );
-
-        let default = FileFormatMetadataCacheContext::from_props(&HashMap::new()).unwrap();
-        assert_eq!(
-            default.parquet_metadata_max_bytes()
-                + default.row_metadata_max_bytes()
-                + default.blob_index_max_bytes(),
-            DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES
-        );
     }
 
     #[tokio::test]
@@ -3899,7 +3787,7 @@ mod input_output_test {
                 .downcast_ref::<FileFormatMetadataCacheContext>()
                 .unwrap();
             assert_eq!(metadata.max_bytes(), total);
-            assert_eq!(metadata.blob_index_max_bytes(), total / 2);
+            assert_eq!(metadata.metadata_cache().unwrap().max_bytes(), total);
         }
     }
 
@@ -3936,22 +3824,19 @@ mod input_output_test {
         ]);
         let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(Arc::ptr_eq(&first.cache, &second.cache));
-        let row_first = first.row_metadata_get_or_init(|_| 1usize).unwrap();
-        let row_second = second.row_metadata_get_or_init(|_| 2usize).unwrap();
-        assert!(!Arc::ptr_eq(&row_first, &row_second));
-        let blob_first = first.blob_index_get_or_init(|_| 1usize).unwrap();
-        let blob_second = second.blob_index_get_or_init(|_| 2usize).unwrap();
-        assert!(!Arc::ptr_eq(&blob_first, &blob_second));
+        assert!(!Arc::ptr_eq(&first.cache, &second.cache));
+        assert!(Arc::ptr_eq(
+            first.shared_parquet.as_ref().unwrap(),
+            second.shared_parquet.as_ref().unwrap()
+        ));
         props.insert(
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
             "0".to_string(),
         );
         let zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(!Arc::ptr_eq(&first.cache, &zero.cache));
-        assert!(zero.row_metadata_get_or_init(|_| 1usize).is_none());
-        assert!(zero.blob_index_get_or_init(|_| 1usize).is_none());
-        let weak = Arc::downgrade(&first.cache);
+        assert!(zero.metadata_cache().is_none());
+        assert!(zero.shared_parquet().is_none());
+        let weak = Arc::downgrade(first.shared_parquet.as_ref().unwrap());
         drop(first);
         drop(second);
         assert!(weak.upgrade().is_none());
@@ -3969,7 +3854,7 @@ mod input_output_test {
             "true".to_string(),
         )]);
         let shared = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let guard = PARQUET_METADATA_SLOTS.lock().unwrap();
+        let guard = SHARED_PARQUET_LOADS.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let concurrent_props = props.clone();
         let constructor = std::thread::spawn(move || {
@@ -3985,9 +3870,15 @@ mod input_output_test {
         let fallback = fallback
             .expect("cache construction must not wait for the registry lock")
             .unwrap();
-        assert!(!Arc::ptr_eq(&shared.cache, &fallback.cache));
+        assert!(!Arc::ptr_eq(
+            shared.shared_parquet.as_ref().unwrap(),
+            fallback.shared_parquet.as_ref().unwrap()
+        ));
         let available = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(Arc::ptr_eq(&shared.cache, &available.cache));
+        assert!(Arc::ptr_eq(
+            shared.shared_parquet.as_ref().unwrap(),
+            available.shared_parquet.as_ref().unwrap()
+        ));
     }
 
     #[test]
@@ -4008,14 +3899,14 @@ mod input_output_test {
             return;
         }
         // The child must not wait for a lock whose owning thread stayed in the parent.
-        let guard = PARQUET_METADATA_SLOTS.lock().unwrap();
+        let guard = SHARED_PARQUET_LOADS.lock().unwrap();
         unsafe {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
                 libc::alarm(3);
-                let slot = shared_parquet_metadata_slot(123456);
-                libc::_exit(if slot.get().is_none() { 0 } else { 1 });
+                let _slot = shared_parquet_loads(123456);
+                libc::_exit(0);
             }
             let mut status = 0;
             assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
@@ -4028,11 +3919,10 @@ mod input_output_test {
     #[test]
     fn test_metadata_cache_bypasses_inherited_context() {
         let mut context = FileFormatMetadataCacheContext::from_props(&HashMap::new()).unwrap();
-        let before = context.get_or_init(|_| 1usize);
+        assert!(context.metadata_cache().is_some());
         Arc::get_mut(&mut context).unwrap().process_id = 0;
-        let after = context.get_or_init(|_| 2usize);
-        assert_eq!(*after, 2);
-        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(context.metadata_cache().is_none());
+        assert!(context.shared_parquet().is_none());
     }
 
     #[test]

@@ -28,9 +28,7 @@ use super::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::var_len::{decode_var_int, decode_var_long};
 use crate::btree::{compute_crc32, decompress_block, BlockCompressionType};
-#[cfg(test)]
-use crate::io::index_cache::IndexCacheBudget;
-use crate::io::index_cache::{IndexCache, IndexReadContext};
+use crate::io::index_cache::{GlobalIndexCacheContext, IndexKey, IndexReadContext};
 use crate::io::FileRead;
 use crate::spec::{like_match, DataType, Datum, PredicateOperator};
 #[cfg(test)]
@@ -47,7 +45,7 @@ struct DictionaryBlockMeta {
 }
 
 #[derive(Clone)]
-pub(crate) struct DictionaryEntry {
+struct DictionaryEntry {
     key: Vec<u8>,
     bitmap_block: BlockInfo,
 }
@@ -58,7 +56,7 @@ struct Footer {
     index_block: BlockInfo,
 }
 
-pub(crate) struct BitmapFileIndex {
+struct BitmapFileIndex {
     footer: Footer,
     dictionary_blocks: Vec<DictionaryBlockMeta>,
 }
@@ -75,13 +73,10 @@ impl BitmapFileIndex {
     }
 }
 
-pub(crate) type BitmapCache = IndexCache<BitmapFileIndex, Vec<DictionaryEntry>>;
-pub(crate) type BitmapReadContext = IndexReadContext<BitmapFileIndex, Vec<DictionaryEntry>>;
-
 pub(crate) struct BitmapGlobalIndexReader {
     reader: Box<dyn FileRead>,
     index: Arc<BitmapFileIndex>,
-    cache: Arc<BitmapCache>,
+    cache: Arc<GlobalIndexCacheContext>,
     cache_key: Arc<str>,
 }
 
@@ -103,24 +98,20 @@ fn io_key_comparator(
 impl BitmapGlobalIndexReader {
     #[cfg(test)]
     pub(crate) async fn open(reader: Box<dyn FileRead>, file_size: u64) -> io::Result<Self> {
-        let context = Arc::new(BitmapCache::new(IndexCacheBudget {
-            metadata: 0,
-            blocks: usize::MAX,
-        }))
-        .context();
+        let context = Arc::new(GlobalIndexCacheContext::new(usize::MAX)).context();
         Self::open_with_context(reader, file_size, &context).await
     }
 
     pub(crate) async fn open_with_context(
         reader: Box<dyn FileRead>,
         file_size: u64,
-        context: &BitmapReadContext,
+        context: &IndexReadContext,
     ) -> io::Result<Self> {
         let (cache, cache_key) = context.for_file(reader.as_ref(), file_size);
         let index = cache
-            .metadata
+            .entries
             .get_or_try_insert_with(
-                Some(Arc::clone(&cache_key)),
+                Some(IndexKey::File(Arc::clone(&cache_key))),
                 cache_key.len(),
                 || async {
                     let footer = read_footer(reader.as_ref(), file_size).await?;
@@ -453,9 +444,13 @@ impl BitmapGlobalIndexReader {
         block: BlockInfo,
     ) -> io::Result<Arc<Vec<DictionaryEntry>>> {
         self.cache
-            .blocks
+            .entries
             .get_or_try_insert_with(
-                Some((Arc::clone(&self.cache_key), block.offset, block.length)),
+                Some(IndexKey::Block(
+                    Arc::clone(&self.cache_key),
+                    block.offset,
+                    block.length,
+                )),
                 self.cache_key.len(),
                 || self.load_dictionary_block(block),
                 |entries| {

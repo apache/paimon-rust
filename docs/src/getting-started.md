@@ -492,22 +492,25 @@ Set these options when creating a catalog. All tables in the catalog share
 the same budgets. Set either size to `0` to disable the corresponding cache.
 These limits are independent of the local cache for raw file bytes.
 
-| Catalog option | Default | Memory allocation |
+| Catalog option | Default | Cached contents |
 | --- | --- | --- |
-| `cache.global-index.max-size` | `256 MiB` | Half for BTree, one quarter for Bitmap and multivalue together, and one quarter for FM. |
-| `file-format.metadata-cache.max-size` | `128 MiB` | Half for decoded BLOB indexes. ROW gets one quarter of the remaining budget, capped at `32 MiB`. Parquet gets the rest. |
+| `cache.global-index.max-size` | `256 MiB` | Decoded BTree, Bitmap, multivalue and FM index directories and blocks. |
+| `cache.file-format-metadata.max-size` | `128 MiB` | Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.file-format-metadata.shared` | `false` | Allow catalogs with the same metadata budget to reuse parsed Parquet metadata in one process. |
 
-BTree and Bitmap each reserve 10% of their budget for footers and block
-directories. The rest holds decoded data or dictionary blocks. Bitmap
-postings and BLOB payloads are read on demand. Only readers with a stable
-storage identity can reuse decoded global indexes across scans.
+Each cache has one byte budget and evicts its least recently used entries
+across all types. A Parquet-only workload can use the full metadata budget.
+BTree directories and data blocks compete for the full global index budget
+alongside other index types. Bitmap postings and BLOB payloads are read on
+demand. Only readers with a stable storage identity can reuse decoded global
+indexes across scans.
 
-Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across catalogs in one process (default `false`). Only equal budgets share
-a pool. Shared hits perform an uncached one-byte storage-access check.
-Readers without that check reload metadata. ROW metadata, BLOB indexes and
-decoded global indexes stay local to the catalog. The separate
-`local-cache.shared` option controls disk block sharing across processes.
+When Parquet sharing is enabled, a process-local registry holds weak references
+to loads. Each catalog counts the metadata it retains against its own budget.
+Shared hits perform an uncached one-byte storage-access check. Readers without
+that check reload metadata. ROW metadata, BLOB indexes and decoded global
+indexes stay local to the catalog. The separate `local-cache.shared` option
+controls disk block sharing across processes.
 
 ### Manage Databases
 

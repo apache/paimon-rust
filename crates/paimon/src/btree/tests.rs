@@ -20,10 +20,10 @@ use crate::btree::bloom_filter::BloomFilter;
 use crate::btree::footer::{BTreeFileFooter, BTREE_FOOTER_ENCODED_LENGTH};
 use crate::btree::meta::BTreeIndexMeta;
 use crate::btree::query::IndexQuery;
-use crate::btree::reader::{BTreeCache, BTreeIndexReader};
+use crate::btree::reader::BTreeIndexReader;
 use crate::btree::test_util::{BytesFileRead, VecFileWrite};
 use crate::btree::writer::BTreeIndexWriter;
-use crate::io::index_cache::IndexCacheBudget;
+use crate::io::index_cache::GlobalIndexCacheContext;
 use crate::io::FileRead;
 use crate::spec::murmur_hash::hash_bytes;
 use crate::spec::{DataType, Datum, PredicateOperator, VarCharType};
@@ -46,11 +46,8 @@ impl FileRead for RecordingFileRead {
     }
 }
 
-fn data_block_cache(blocks: usize) -> Arc<BTreeCache> {
-    Arc::new(BTreeCache::new(IndexCacheBudget {
-        metadata: 0,
-        blocks,
-    }))
+fn data_block_cache(bytes: usize) -> Arc<GlobalIndexCacheContext> {
+    Arc::new(GlobalIndexCacheContext::new(bytes))
 }
 
 fn int_key(v: i32) -> Vec<u8> {
@@ -1254,6 +1251,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
     )
     .await
     .unwrap();
+    let metadata_bytes = cache.entries.retained_bytes();
     first_ranges.lock().unwrap().clear();
     second_ranges.lock().unwrap().clear();
 
@@ -1278,7 +1276,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
     assert_eq!(first_ranges.lock().unwrap().len(), 1);
     assert_eq!(second_ranges.lock().unwrap().len(), 1);
 
-    let two_file_bytes = cache.blocks.retained_bytes();
+    let two_file_bytes = cache.entries.retained_bytes() - metadata_bytes;
     assert!(two_file_bytes > 1);
     let bounded_cache = data_block_cache(two_file_bytes - 1);
     let bounded_first_ranges = Arc::new(Mutex::new(Vec::new()));
@@ -1317,7 +1315,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
     bounded_first.query_equal(&int_key(1)).await.unwrap();
     assert_eq!(bounded_first_ranges.lock().unwrap().len(), 2);
     assert_eq!(bounded_second_ranges.lock().unwrap().len(), 1);
-    assert!(bounded_cache.blocks.retained_bytes() < two_file_bytes);
+    assert!(bounded_cache.entries.retained_bytes() < two_file_bytes);
 
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let uncached = BTreeIndexReader::open(
@@ -1359,9 +1357,10 @@ async fn test_data_block_cache_evicts_by_decoded_bytes() {
     )
     .await
     .unwrap();
+    let metadata_bytes = measuring_cache.entries.retained_bytes();
     measuring_reader.query_equal(&int_key(0)).await.unwrap();
     measuring_reader.query_equal(&int_key(99)).await.unwrap();
-    let two_block_bytes = measuring_cache.blocks.retained_bytes();
+    let two_block_bytes = measuring_cache.entries.retained_bytes() - metadata_bytes;
     assert!(two_block_bytes > 2);
 
     let ranges = Arc::new(Mutex::new(Vec::new()));

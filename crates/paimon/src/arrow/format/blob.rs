@@ -22,7 +22,9 @@ use super::delta_varint::{
 use super::delta_varint::{decode_varint, encode_varint};
 use super::{FilePredicates, FormatFileReader};
 use crate::arrow::build_target_arrow_schema;
+#[cfg(test)]
 use crate::io::metadata_cache::FileMetadataCache;
+use crate::io::metadata_cache::FormatKey;
 use crate::io::{FileFormatMetadataCacheContext, FileRead};
 use crate::spec::{BlobDescriptor, DataField, DataType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
@@ -1759,33 +1761,22 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
     Ok(bytes)
 }
 
-type BlobIndexLoadResult = Result<Arc<BlobFileIndex>, Arc<Error>>;
-
-struct BlobIndexCache {
-    entries: FileMetadataCache<String, BlobIndexLoadResult>,
-}
-
-impl BlobIndexCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            entries: FileMetadataCache::new(max_bytes, usize::MAX),
-        }
-    }
-}
-
 impl BlobFileIndex {
     async fn load_cached(reader: &dyn FileRead, file_size: u64) -> crate::Result<Arc<Self>> {
         let Some(cache) = reader
             .file_format_metadata_cache()
             .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
-            .and_then(|context| context.blob_index_get_or_init(BlobIndexCache::new))
+            .and_then(FileFormatMetadataCacheContext::metadata_cache)
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        let cache_key = reader.cache_key().map(ToOwned::to_owned);
-        let key_heap_bytes = cache_key.as_ref().map_or(0, String::capacity);
+        let file = reader.cache_key().filter(|key| !key.is_empty());
+        let key_heap_bytes = file.map_or(0, str::len);
+        let cache_key = file.map(|file| FormatKey::Blob {
+            file: file.to_owned(),
+            size: file_size,
+        });
         let load = cache
-            .entries
             .get_or_try_insert_with_admission(
                 cache_key,
                 key_heap_bytes,
@@ -4877,7 +4868,7 @@ mod tests {
     fn blob_index_cache(max_size: &str) -> Arc<FileFormatMetadataCacheContext> {
         FileFormatMetadataCacheContext::from_props(&std::collections::HashMap::from([(
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
-            (2 * crate::common::options::parse_memory_size(max_size).unwrap()).to_string(),
+            max_size.to_string(),
         )]))
         .unwrap()
     }
@@ -4886,10 +4877,7 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<String, BlobFileIndex>::entry_weight(
-            key.len(),
-            index.estimated_cache_bytes(),
-        )
+        FileMetadataCache::<FormatKey>::entry_weight(key.len(), index.estimated_cache_bytes())
     }
 
     #[cfg(feature = "storage-oss")]

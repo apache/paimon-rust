@@ -108,7 +108,7 @@ impl CountingFile {
             Kind::BTree => {
                 let key = 42i32.to_le_bytes();
                 let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
-                let context = io.global_index_cache.btree.context();
+                let context = io.global_index_cache.context();
                 let (cache, identity) = context.for_file(self, size);
                 let reader = BTreeIndexReader::open_with_cache(
                     Box::new(self.clone()),
@@ -122,7 +122,7 @@ impl CountingFile {
                 reader.query_equal(&key).await?
             }
             Kind::Bitmap => {
-                let context = io.global_index_cache.bitmap.context();
+                let context = io.global_index_cache.context();
                 let reader = BitmapGlobalIndexReader::open_with_context(
                     Box::new(self.clone()),
                     size,
@@ -217,15 +217,11 @@ async fn identity_includes_size_and_budgets_belong_to_the_catalog() {
         .build()
         .unwrap();
     let file = CountingFile::new(Kind::BTree).await;
-    let scan = io.global_index_cache.btree.context();
+    let scan = io.global_index_cache.context();
     let (cache, key) = scan.for_file(&file, 10);
     assert_ne!(key, scan.for_file(&file, 11).1);
-    assert_eq!(cache.budget.metadata + cache.budget.blocks, 4096);
-    let (other, other_key) = sibling
-        .global_index_cache
-        .btree
-        .context()
-        .for_file(&file, 10);
+    assert_eq!(cache.entries.max_bytes(), 8192);
+    let (other, other_key) = sibling.global_index_cache.context().for_file(&file, 10);
     assert!(Arc::ptr_eq(&cache, &other));
     assert_eq!(key, other_key);
 }
@@ -239,7 +235,7 @@ async fn replacing_a_file_of_the_same_size_invalidates_its_decoded_identity() {
     let path = "memory:/table/index/test.index";
     let key = || async {
         let reader = io.new_input(path).unwrap().reader().await.unwrap();
-        let context = io.global_index_cache.btree.context();
+        let context = io.global_index_cache.context();
         context.for_file(&reader, 3).1
     };
     let output = io.new_output(path).unwrap();
