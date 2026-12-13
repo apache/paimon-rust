@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::partial_update::SEQUENCE_GROUP_SORT_ORDER_SUFFIX;
+use super::partial_update::{
+    PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP_OPTION, SEQUENCE_GROUP_SORT_ORDER_SUFFIX,
+};
 use crate::spec::core_options::IGNORE_DELETE_FALLBACK_KEYS;
-use crate::spec::{CoreOptions, DataField, DataType, VarCharType};
+use crate::spec::{CoreOptions, DataField, DataType, TableSchema, VarCharType};
 
 const MERGE_ENGINE_OPTION: &str = "merge-engine";
 const AGGREGATION_ENGINE: &str = "aggregation";
@@ -317,14 +319,19 @@ const FIELD_SCOPED_FIELD_LIST_SUFFIXES: [&str; 2] = [SEQUENCE_GROUP_SUFFIX, NEST
 /// options, values), mirroring Java `SchemaManager.applyRenameColumnsToOptions`:
 ///
 /// - case 2: `fields.<old>.<suffix>` -> `fields.<new>.<suffix>`, value kept
-/// - case 3 (`sequence-group`, `nested-key`): every comma-separated entry
-///   equal to `old` is renamed in BOTH the key's field list and the value
+/// - case 3 (`sequence-group`, `nested-key`): rename column references in the key and value;
+///   active sequence groups also recognize spacing around list entries
 /// - `sequence-group.sort-order`: rename the key's field list only
 pub(crate) fn rename_field_scoped_options(
     options: &mut HashMap<String, String>,
     old: &str,
     new: &str,
-) {
+    sequence_group_fields: Option<&[DataField]>,
+    groups: &mut HashMap<String, SequenceGroupOption>,
+) -> crate::Result<()> {
+    if old == new {
+        return Ok(());
+    }
     for suffix in FIELD_SCOPED_RENAMEABLE_SUFFIXES {
         let old_key = format!("{FIELDS_PREFIX}{old}{suffix}");
         if let Some(value) = options.remove(&old_key) {
@@ -336,32 +343,285 @@ pub(crate) fn rename_field_scoped_options(
     // options that don't reference `old` must stay untouched.
     let mut rewritten = Vec::new();
     for (key, value) in options.iter() {
-        let Some(suffix) = FIELD_SCOPED_FIELD_LIST_SUFFIXES
-            .iter()
-            .chain(std::iter::once(&SEQUENCE_GROUP_SORT_ORDER_SUFFIX))
-            .find(|suffix| key.starts_with(FIELDS_PREFIX) && key.ends_with(**suffix))
-        else {
-            continue;
-        };
-        let key_fields = &key[FIELDS_PREFIX.len()..key.len() - suffix.len()];
-        let new_key_fields = rename_in_field_list(key_fields, old, new);
-        let new_value = if *suffix == SEQUENCE_GROUP_SORT_ORDER_SUFFIX {
-            value.clone()
+        let (new_key, new_value) = if let Some(group) = groups.get_mut(key) {
+            group.rename(key, value, old, new, sequence_group_fields)?
         } else {
-            rename_in_field_list(value, old, new)
+            let Some(suffix) = FIELD_SCOPED_FIELD_LIST_SUFFIXES
+                .iter()
+                .chain(std::iter::once(&SEQUENCE_GROUP_SORT_ORDER_SUFFIX))
+                .find(|suffix| key.starts_with(FIELDS_PREFIX) && key.ends_with(**suffix))
+            else {
+                continue;
+            };
+            let key_fields = &key[FIELDS_PREFIX.len()..key.len() - suffix.len()];
+            let key_fields = rename_in_field_list(key_fields, old, new);
+            let new_value = if *suffix == SEQUENCE_GROUP_SORT_ORDER_SUFFIX {
+                value.clone()
+            } else {
+                rename_in_field_list(value, old, new)
+            };
+            (format!("{FIELDS_PREFIX}{key_fields}{suffix}"), new_value)
         };
-        if new_key_fields != key_fields || new_value != *value {
-            rewritten.push((
-                key.clone(),
-                format!("{FIELDS_PREFIX}{new_key_fields}{suffix}"),
-                new_value,
-            ));
+        if new_key != *key || new_value != *value {
+            rewritten.push((key.clone(), new_key, new_value));
         }
     }
     for (old_key, new_key, new_value) in rewritten {
         options.remove(&old_key);
+        if sequence_group_fields.is_some()
+            && groups.contains_key(&old_key)
+            && options.contains_key(&new_key)
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "Cannot rename '{old}' to '{new}': option '{new_key}' already exists"
+                ),
+            });
+        }
+        if let Some(group) = groups.remove(&old_key) {
+            groups.insert(new_key.clone(), group);
+        }
         options.insert(new_key, new_value);
     }
+    Ok(())
+}
+
+fn sequence_group_key_fields(key: &str) -> Option<&str> {
+    key.strip_prefix(FIELDS_PREFIX)?
+        .strip_suffix(SEQUENCE_GROUP_SUFFIX)
+}
+
+/// Keep members separate until publication: a temporary column name in an
+/// atomic ALTER may itself contain whitespace or a comma.
+struct GroupMember {
+    name: String,
+    field_id: Option<i32>,
+    renamed: bool,
+}
+
+impl GroupMember {
+    fn needs_final_name(&self) -> bool {
+        self.renamed
+            && (self.name.is_empty() || self.name.trim() != self.name || self.name.contains(','))
+    }
+}
+
+pub(super) fn field_ids(fields: &[DataField]) -> HashMap<&str, i32> {
+    fields.iter().map(|f| (f.name(), f.id())).collect()
+}
+
+fn resolve_member(name: &str, fields: &HashMap<&str, i32>) -> Option<i32> {
+    // Rust trims list entries. Java-written metadata may only have the literal field.
+    fields
+        .get(name.trim())
+        .or_else(|| fields.get(name))
+        .copied()
+}
+
+fn bind_members(list: &str, fields: &HashMap<&str, i32>) -> Vec<GroupMember> {
+    list.split(',')
+        .map(|name| GroupMember {
+            name: name.to_owned(),
+            field_id: resolve_member(name, fields),
+            renamed: false,
+        })
+        .collect()
+}
+
+pub(crate) struct SequenceGroupOption {
+    original_key: String,
+    // A fixed option key (the delete selector) has no ordering fields in its key.
+    suffix: Option<&'static str>,
+    ordering: Vec<GroupMember>,
+    value_fields: Vec<GroupMember>,
+}
+
+impl SequenceGroupOption {
+    pub(super) fn set(
+        groups: &mut HashMap<String, Self>,
+        key: &str,
+        value: &str,
+        previous: Option<&str>,
+        fields: &HashMap<&str, i32>,
+    ) {
+        let scope = key.strip_prefix(FIELDS_PREFIX).and_then(|inner| {
+            [SEQUENCE_GROUP_SUFFIX, SEQUENCE_GROUP_SORT_ORDER_SUFFIX]
+                .into_iter()
+                .find_map(|suffix| inner.strip_suffix(suffix).map(|list| (list, suffix)))
+        });
+        if scope.is_none() && key != PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP_OPTION {
+            return;
+        }
+
+        let group = groups.entry(key.to_owned()).or_insert_with(|| Self {
+            original_key: key.to_owned(),
+            suffix: scope.map(|(_, suffix)| suffix),
+            ordering: Vec::new(),
+            value_fields: Vec::new(),
+        });
+        // A restored option takes its bindings from this SET, while its old
+        // published key still determines the original retraction order.
+        if previous.is_none() {
+            if let Some((list, _)) = scope {
+                group.ordering = bind_members(list, fields);
+            }
+        }
+        // SET parses its own CSV list, even if a temporary name such as "x,y"
+        // serializes exactly like the two newly configured members.
+        if group.suffix != Some(SEQUENCE_GROUP_SORT_ORDER_SUFFIX)
+            && (previous != Some(value)
+                || group.value_fields.iter().any(GroupMember::needs_final_name))
+        {
+            group.value_fields = bind_members(value, fields);
+        }
+    }
+
+    fn rename(
+        &mut self,
+        key: &str,
+        value: &str,
+        old: &str,
+        new: &str,
+        fields: Option<&[DataField]>,
+    ) -> crate::Result<(String, String)> {
+        if self.suffix.is_none() && fields.is_none() {
+            return Ok((key.to_owned(), value.to_owned()));
+        }
+        for member in self.ordering.iter_mut().chain(&mut self.value_fields) {
+            let raw = member.name.as_str();
+            let trimmed = raw.trim();
+            let match_trimmed = fields.is_some() && !member.renamed;
+            if raw != old && (!match_trimmed || trimmed != old) {
+                continue;
+            }
+            let other = if old == raw { trimmed } else { raw };
+            if !member.renamed
+                && other != old
+                && fields.is_some_and(|fs| fs.iter().any(|f| f.name() == other))
+            {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("Cannot rename '{old}': ambiguous entry '{raw}' in '{key}' matches both '{raw}' and '{trimmed}'"),
+                });
+            }
+            // A SET can refer to a column added later in this batch.
+            if member.field_id.is_none() {
+                member.field_id = fields
+                    .and_then(|fs| fs.iter().find(|f| f.name() == old))
+                    .map(DataField::id);
+            }
+            member.name = new.to_owned();
+            member.renamed = true;
+        }
+        let join = |members: &[GroupMember]| {
+            members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let new_key = match self.suffix {
+            Some(suffix) => format!("{FIELDS_PREFIX}{}{suffix}", join(&self.ordering)),
+            None => key.to_owned(),
+        };
+        let new_value = if self.value_fields.is_empty() {
+            value.to_owned()
+        } else {
+            join(&self.value_fields)
+        };
+        Ok((new_key, new_value))
+    }
+}
+
+/// Compare the two published schemas. An intermediate rename in a batch need
+/// not preserve the order of groups if the final rename restores it.
+pub(super) fn validate_sequence_group_renames(
+    before: &TableSchema,
+    after: &TableSchema,
+    groups: &HashMap<String, SequenceGroupOption>,
+    renamed_ids: &HashSet<i32>,
+) -> crate::Result<()> {
+    if renamed_ids.is_empty()
+        || groups.is_empty()
+        || !super::PartialUpdateConfig::new(after.options()).is_enabled()
+    {
+        return Ok(());
+    }
+    let before_ids = field_ids(before.fields());
+    let after_ids = field_ids(after.fields());
+    let check_retracts = super::PartialUpdateConfig::new(before.options()).is_enabled()
+        && !after.core_options().ignore_delete();
+    let mut ordering = Vec::new();
+    let mut protected = HashMap::new();
+    for (key, group) in groups {
+        if !after.options().contains_key(key) {
+            continue;
+        }
+        for member in group.ordering.iter().chain(&group.value_fields) {
+            let name = member.name.as_str();
+            if member.needs_final_name() {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Cannot represent column '{name}' in sequence-group option '{key}'"
+                    ),
+                });
+            }
+            if let (Some(expected), Some(actual)) =
+                (member.field_id, resolve_member(name, &after_ids))
+            {
+                if expected != actual
+                    && (renamed_ids.contains(&expected) || renamed_ids.contains(&actual))
+                {
+                    return Err(crate::Error::ConfigInvalid { message: format!(
+                        "Cannot rename: a member of sequence-group option '{key}' would change field ID from {expected} to {actual}"
+                    )});
+                }
+            }
+        }
+        if !check_retracts {
+            continue;
+        }
+        let old_key = group.original_key.as_str();
+        let Some(old_ordering) = sequence_group_key_fields(old_key) else {
+            continue;
+        };
+        let Some(old_value) = before.options().get(old_key) else {
+            continue;
+        };
+        let key_pair = (old_key, key.as_str());
+        for (is_ordering, old_list, members) in [
+            (true, old_ordering, &group.ordering),
+            (false, old_value.as_str(), &group.value_fields),
+        ] {
+            let existing: HashSet<_> = old_list
+                .split(',')
+                .filter_map(|s| resolve_member(s, &before_ids))
+                .collect();
+            for id in members
+                .iter()
+                .filter_map(|m| resolve_member(&m.name, &after_ids))
+                .filter(|id| existing.contains(id))
+            {
+                if is_ordering {
+                    ordering.push((id, key_pair));
+                } else {
+                    protected.insert(id, key_pair);
+                }
+            }
+        }
+    }
+    // On a retract, the ordering group sets the shared field and its protecting
+    // group clears it. The reader visits groups in raw option-key order.
+    for (id, (old_order, new_order)) in ordering {
+        let Some(&(old_protect, new_protect)) = protected.get(&id) else {
+            continue;
+        };
+        if old_order.cmp(old_protect) != new_order.cmp(new_protect) {
+            return Err(crate::Error::ConfigInvalid { message: format!(
+                "Cannot rename: sequence-group retraction order would change for '{new_order}' and '{new_protect}'"
+            )});
+        }
+    }
+    Ok(())
 }
 
 /// Rename exact matches of `old` inside a comma-separated field list,
@@ -1028,7 +1288,7 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
 
-        rename_field_scoped_options(&mut options, "a", "b");
+        rename_field_scoped_options(&mut options, "a", "b", None, &mut HashMap::new()).unwrap();
 
         for (suffix, value) in [
             ("aggregate-function", "sum"),
@@ -1073,7 +1333,7 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
 
-        rename_field_scoped_options(&mut options, "g2", "g3");
+        rename_field_scoped_options(&mut options, "g2", "g3", None, &mut HashMap::new()).unwrap();
 
         assert_eq!(
             options
