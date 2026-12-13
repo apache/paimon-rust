@@ -30,7 +30,9 @@ use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::meta::BTreeIndexMeta;
 use crate::btree::posting_list;
 use crate::btree::sst_file::{read_block_from_bytes, SstFileReader};
-use crate::io::index_cache::{GlobalIndexCacheContext, IndexKey};
+use crate::io::index_cache::{
+    GlobalIndexCacheContext, IndexContentCache, IndexFileCache, IndexKey,
+};
 use crate::io::FileRead;
 use crate::spec::murmur_hash::hash_bytes;
 use roaring::RoaringTreemap;
@@ -79,7 +81,7 @@ pub struct BTreeIndexReader<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
     max_key: Option<Vec<u8>>,
     key_comparator: F,
     bloom_filter: Option<LazyBloomFilter>,
-    cache: Arc<GlobalIndexCacheContext>,
+    cache: Arc<IndexContentCache>,
     cache_key: Arc<str>,
 }
 
@@ -98,8 +100,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             file_size,
             meta,
             key_comparator,
-            Arc::new(GlobalIndexCacheContext::new(0)),
-            Arc::from(""),
+            GlobalIndexCacheContext::new(0, 0).for_key(""),
         )
         .await
     }
@@ -109,14 +110,13 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         file_size: u64,
         meta: &BTreeIndexMeta,
         key_comparator: F,
-        cache: Arc<GlobalIndexCacheContext>,
-        cache_key: Arc<str>,
+        cache: IndexFileCache,
     ) -> io::Result<Self> {
         let index = cache
-            .entries
+            .metadata
             .get_or_try_insert_with(
-                Some(IndexKey::File(Arc::clone(&cache_key))),
-                cache_key.len(),
+                Some(IndexKey::File(Arc::clone(&cache.metadata_key))),
+                cache.metadata_key.len(),
                 || Self::read_file_index(reader.as_ref(), file_size),
                 |index| {
                     std::mem::size_of_val(index) + index.sst_reader.index_block().retained_bytes()
@@ -138,8 +138,8 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             max_key: meta.last_key.clone(),
             key_comparator,
             bloom_filter,
-            cache,
-            cache_key,
+            cache: cache.content,
+            cache_key: cache.content_key,
         })
     }
 

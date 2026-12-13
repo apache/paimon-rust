@@ -94,7 +94,8 @@ async fn a_provider_namespace_does_not_grant_cross_catalog_reuse() {
     provider.cacheable.store(true, Ordering::SeqCst);
     let build = || {
         FileIOBuilder::new("memory")
-            .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, true)
+            .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, true)
+            .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, true)
             .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
     };
     let first = build().with_provider(provider.clone()).build().unwrap();

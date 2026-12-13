@@ -123,14 +123,13 @@ impl CountingFile {
                 let key = 42i32.to_le_bytes();
                 let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
                 let context = io.global_index_cache.context();
-                let (cache, identity) = context.for_file(self, size);
+                let cache = context.for_file(self, size);
                 let reader = BTreeIndexReader::open_with_cache(
                     Box::new(self.clone()),
                     size,
                     &meta,
                     make_key_comparator(&data_type),
                     cache,
-                    identity,
                 )
                 .await?;
                 reader.query_equal(&key).await?
@@ -165,7 +164,8 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
         .build()
         .unwrap();
     let disabled = FileIOBuilder::new("memory")
-        .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE, "0")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE, "0")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "0")
         .build()
         .unwrap();
     let independent = FileIOBuilder::new("memory").build().unwrap();
@@ -208,7 +208,8 @@ async fn shared_indexes_reuse_blocks_only_within_the_same_scope() {
     }
     let build = || {
         FileIOBuilder::new("memory")
-            .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true")
+            .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, "true")
+            .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, "true")
             .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, "0")
             .build()
             .unwrap()
@@ -243,6 +244,53 @@ async fn shared_indexes_reuse_blocks_only_within_the_same_scope() {
 }
 
 #[tokio::test]
+async fn metadata_and_content_reuse_are_independent() {
+    if !crate::io::run_isolated_metadata_cache_test(
+        "table::global_index_scanner::cache_tests::metadata_and_content_reuse_are_independent",
+    ) {
+        return;
+    }
+    for (metadata, content) in [(true, false), (false, true)] {
+        let build = || {
+            FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, metadata)
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, content)
+                .build()
+                .unwrap()
+        };
+        let first = build();
+        let second = build();
+        let private = FileIOBuilder::new("memory")
+            .with_prop(
+                CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
+                if metadata { "1 MiB" } else { "0" },
+            )
+            .with_prop(
+                CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+                if content { "1 MiB" } else { "0" },
+            )
+            .build()
+            .unwrap();
+        for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
+            let file = CountingFile::new(kind).await;
+            // The directory takes two reads, the decoded block takes one.
+            let missing = if metadata { 1 } else { 2 };
+            file.lookup(&first).await.unwrap();
+            assert_eq!(file.take_reads(), 3 + postings);
+            file.lookup(&second).await.unwrap();
+            assert_eq!(file.take_reads(), missing + postings);
+            file.lookup(&second).await.unwrap();
+            assert_eq!(file.take_reads(), postings);
+
+            file.lookup(&private).await.unwrap();
+            assert_eq!(file.take_reads(), 3 + postings);
+            file.lookup(&private).await.unwrap();
+            assert_eq!(file.take_reads(), missing + postings);
+        }
+    }
+}
+
+#[tokio::test]
 async fn failed_directory_and_block_loads_can_be_retried() {
     for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
         for attempt in [2, 3] {
@@ -265,22 +313,29 @@ async fn failed_directory_and_block_loads_can_be_retried() {
 #[tokio::test]
 async fn identity_includes_size_and_budgets_belong_to_the_catalog() {
     let io = FileIOBuilder::new("memory")
-        .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE, "8 kb")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE, "8 kb")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "16 kb")
         .build()
         .unwrap();
     let sibling = FileIOBuilder::new("memory")
-        .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE, "0")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE, "0")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "0")
         .with_cache_context(io.cache_context())
         .build()
         .unwrap();
     let file = CountingFile::new(Kind::BTree).await;
     let scan = io.global_index_cache.context();
-    let (cache, key) = scan.for_file(&file, 10);
-    assert_ne!(key, scan.for_file(&file, 11).1);
-    assert_eq!(cache.entries.max_bytes(), 8192);
-    let (other, other_key) = sibling.global_index_cache.context().for_file(&file, 10);
-    assert!(Arc::ptr_eq(&cache, &other));
-    assert_eq!(key, other_key);
+    let cache = scan.for_file(&file, 10);
+    let resized = scan.for_file(&file, 11);
+    assert_ne!(cache.metadata_key, resized.metadata_key);
+    assert_ne!(cache.content_key, resized.content_key);
+    assert_eq!(cache.metadata.max_bytes(), 8192);
+    assert_eq!(cache.content.entries.max_bytes(), 16384);
+    let other = sibling.global_index_cache.context().for_file(&file, 10);
+    assert!(Arc::ptr_eq(&cache.metadata, &other.metadata));
+    assert!(Arc::ptr_eq(&cache.content, &other.content));
+    assert_eq!(cache.metadata_key, other.metadata_key);
+    assert_eq!(cache.content_key, other.content_key);
 }
 
 #[tokio::test]
@@ -293,7 +348,8 @@ async fn replacing_a_file_of_the_same_size_invalidates_its_decoded_identity() {
     let key = || async {
         let reader = io.new_input(path).unwrap().reader().await.unwrap();
         let context = io.global_index_cache.context();
-        context.for_file(&reader, 3).1
+        let cache = context.for_file(&reader, 3);
+        (cache.metadata_key, cache.content_key)
     };
     let output = io.new_output(path).unwrap();
     output.write(Bytes::from_static(b"abc")).await.unwrap();
@@ -301,7 +357,8 @@ async fn replacing_a_file_of_the_same_size_invalidates_its_decoded_identity() {
     assert_eq!(before, key().await);
     output.write(Bytes::from_static(b"def")).await.unwrap();
     let after = key().await;
-    assert_ne!(before, after);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
     assert_eq!(after, key().await);
     io.delete_file(path).await.unwrap();
     output.write(Bytes::from_static(b"abc")).await.unwrap();

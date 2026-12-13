@@ -22,7 +22,9 @@ use super::format::{
     SharedFileRead, BLOCK_BITS, BLOCK_WORDS, MAX_DATA_BLOCK_UNCOMPRESSED_LENGTH, QUAD_BLOCK_VALUES,
     VALUE_BLOCK_INTS,
 };
-use crate::io::index_cache::{GlobalIndexCacheContext, IndexKey, IndexReadContext};
+#[cfg(test)]
+use crate::io::index_cache::GlobalIndexCacheContext;
+use crate::io::index_cache::{IndexContentCache, IndexKey, IndexReadContext};
 use crate::io::FileRead;
 use roaring::RoaringTreemap;
 use sha2::{Digest, Sha256};
@@ -81,7 +83,7 @@ pub(crate) struct FMGlobalIndexReader {
     partitions: Arc<Vec<PartitionReader>>,
     options: FMReadOptions,
     context: Arc<IndexReadContext>,
-    cache: Arc<GlobalIndexCacheContext>,
+    cache: Arc<IndexContentCache>,
     cache_namespace: [u8; 32],
 }
 
@@ -108,17 +110,21 @@ impl FMGlobalIndexReader {
         let reader: SharedFileRead = Arc::from(reader);
         // An immutable storage identity includes the resolved endpoint and
         // object path. A manifest change must always revalidate the container.
-        let (cache, identity) = context.for_file(reader.as_ref(), file_size);
-        let cache_namespace = Sha256::new()
-            .chain_update((identity.len() as u64).to_le_bytes())
-            .chain_update(identity.as_bytes())
-            .chain_update(manifest_meta)
-            .finalize()
-            .into();
+        let cache = context.for_file(reader.as_ref(), file_size);
+        let namespace = |identity: &str| -> [u8; 32] {
+            Sha256::new()
+                .chain_update((identity.len() as u64).to_le_bytes())
+                .chain_update(identity.as_bytes())
+                .chain_update(manifest_meta)
+                .finalize()
+                .into()
+        };
         let partitions = cache
-            .entries
+            .metadata
             .get_or_try_insert_with(
-                Some(IndexKey::Fm(CacheKey::Partitions(cache_namespace))),
+                Some(IndexKey::Fm(CacheKey::Partitions(namespace(
+                    &cache.metadata_key,
+                )))),
                 0,
                 || Self::load_partitions(&reader, file_size, manifest_meta, &context),
                 |partitions| {
@@ -137,8 +143,8 @@ impl FMGlobalIndexReader {
             partitions,
             options,
             context,
-            cache,
-            cache_namespace,
+            cache: cache.content,
+            cache_namespace: namespace(&cache.content_key),
         })
     }
 
@@ -664,8 +670,7 @@ impl CacheValue {
 
 type PageReadGate = (Arc<AsyncMutex<()>>, usize);
 
-/// Coalesce reads for adjacent FM blocks. The decoded values themselves
-/// participate in the same LRU as partitions and the other index families.
+/// Coalesce reads for adjacent FM blocks within the content pool.
 #[derive(Default)]
 pub(crate) struct FMPageLoads {
     pending: Mutex<HashMap<IndexKey, PageReadGate>>,

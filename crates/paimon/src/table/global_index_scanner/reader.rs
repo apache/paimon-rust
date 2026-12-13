@@ -273,9 +273,8 @@ impl GlobalIndexScanner {
         let file_reader = input.reader_with_size(file_size).await?;
 
         let cmp = make_key_comparator(data_type);
-        let context = &self.index_context;
-        let (cache, key) = context.for_file(&file_reader, file_size);
-        BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache, key)
+        let cache = self.index_context.for_file(&file_reader, file_size);
+        BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache)
             .await
             .map(OpenedGlobalIndexReader::BTree)
             .map_err(|e| crate::Error::DataInvalid {

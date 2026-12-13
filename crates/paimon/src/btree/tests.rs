@@ -46,8 +46,8 @@ impl FileRead for RecordingFileRead {
     }
 }
 
-fn data_block_cache(bytes: usize) -> Arc<GlobalIndexCacheContext> {
-    Arc::new(GlobalIndexCacheContext::new(bytes))
+fn data_block_cache(bytes: usize) -> GlobalIndexCacheContext {
+    GlobalIndexCacheContext::new(usize::MAX, bytes)
 }
 
 fn int_key(v: i32) -> Vec<u8> {
@@ -1194,8 +1194,7 @@ async fn test_repeated_equal_queries_reuse_data_block() {
         file_size,
         &write_result.meta,
         int_cmp,
-        data_block_cache(1024 * 1024),
-        Arc::from("memory:/first.btree"),
+        data_block_cache(1024 * 1024).for_key("memory:/first.btree"),
     )
     .await
     .unwrap();
@@ -1230,8 +1229,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
         first_data.len() as u64,
         &first_result.meta,
         int_cmp,
-        Arc::clone(&cache),
-        Arc::from("memory:/first.btree"),
+        cache.for_key("memory:/first.btree"),
     )
     .await
     .unwrap();
@@ -1246,12 +1244,10 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
         second_data.len() as u64,
         &second_result.meta,
         int_cmp,
-        Arc::clone(&cache),
-        Arc::from("memory:/second.btree"),
+        cache.for_key("memory:/second.btree"),
     )
     .await
     .unwrap();
-    let metadata_bytes = cache.entries.retained_bytes();
     first_ranges.lock().unwrap().clear();
     second_ranges.lock().unwrap().clear();
 
@@ -1276,7 +1272,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
     assert_eq!(first_ranges.lock().unwrap().len(), 1);
     assert_eq!(second_ranges.lock().unwrap().len(), 1);
 
-    let two_file_bytes = cache.entries.retained_bytes() - metadata_bytes;
+    let two_file_bytes = cache.content.entries.retained_bytes();
     assert!(two_file_bytes > 1);
     let bounded_cache = data_block_cache(two_file_bytes - 1);
     let bounded_first_ranges = Arc::new(Mutex::new(Vec::new()));
@@ -1288,8 +1284,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
         first_data.len() as u64,
         &first_result.meta,
         int_cmp,
-        Arc::clone(&bounded_cache),
-        Arc::from("memory:/first.btree"),
+        bounded_cache.for_key("memory:/first.btree"),
     )
     .await
     .unwrap();
@@ -1302,8 +1297,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
         second_data.len() as u64,
         &second_result.meta,
         int_cmp,
-        Arc::clone(&bounded_cache),
-        Arc::from("memory:/second.btree"),
+        bounded_cache.for_key("memory:/second.btree"),
     )
     .await
     .unwrap();
@@ -1315,7 +1309,7 @@ async fn test_data_block_cache_is_bounded_and_file_scoped() {
     bounded_first.query_equal(&int_key(1)).await.unwrap();
     assert_eq!(bounded_first_ranges.lock().unwrap().len(), 2);
     assert_eq!(bounded_second_ranges.lock().unwrap().len(), 1);
-    assert!(bounded_cache.entries.retained_bytes() < two_file_bytes);
+    assert!(bounded_cache.content.entries.retained_bytes() < two_file_bytes);
 
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let uncached = BTreeIndexReader::open(
@@ -1352,15 +1346,13 @@ async fn test_data_block_cache_evicts_by_decoded_bytes() {
         file_size,
         &write_result.meta,
         int_cmp,
-        Arc::clone(&measuring_cache),
-        Arc::from("memory:/bounded.btree"),
+        measuring_cache.for_key("memory:/bounded.btree"),
     )
     .await
     .unwrap();
-    let metadata_bytes = measuring_cache.entries.retained_bytes();
     measuring_reader.query_equal(&int_key(0)).await.unwrap();
     measuring_reader.query_equal(&int_key(99)).await.unwrap();
-    let two_block_bytes = measuring_cache.entries.retained_bytes() - metadata_bytes;
+    let two_block_bytes = measuring_cache.content.entries.retained_bytes();
     assert!(two_block_bytes > 2);
 
     let ranges = Arc::new(Mutex::new(Vec::new()));
@@ -1372,8 +1364,7 @@ async fn test_data_block_cache_evicts_by_decoded_bytes() {
         file_size,
         &write_result.meta,
         int_cmp,
-        data_block_cache(two_block_bytes - 1),
-        Arc::from("memory:/bounded.btree"),
+        data_block_cache(two_block_bytes - 1).for_key("memory:/bounded.btree"),
     )
     .await
     .unwrap();

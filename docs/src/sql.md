@@ -2140,19 +2140,27 @@ bytes. BTree caches the footer, index block and data blocks. Bitmap and
 multivalue cache footers, dictionary indexes and dictionary
 blocks. Each query still reads its matching Roaring bitmaps on demand.
 Readers without a stable file identity skip reuse across scans. Catalogs
-have separate caches by default. Set `cache.global-index.shared` to
-`true` on catalogs in the same process to share one LRU when their index
-budgets match. Only readers with matching storage access scopes reuse
-entries. A cache hit adds no storage request. See the
+have separate caches by default.
+
+The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
+control two independent byte-bounded LRUs for global indexes.
+
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits footers,
+  index directories and FM partition metadata.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded
+  BTree data blocks, Bitmap and multivalue dictionary blocks and FM blocks.
+
+Each cache serves all index types. Setting a size to `0` disables only
+that cache. Disabling the content cache also disables FM suffix location.
+Table and column options still control scan fallback thresholds.
+
+Enable `cache.global-index-metadata.shared` or
+`cache.global-index-content.shared` to share the corresponding cache
+across catalogs in the same process. Both default to `false`. Sharing
+requires matching byte limits for that cache and matching storage access
+scopes. A hit adds no storage request. See the
 [sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches)
 for credential changes and provider isolation.
-
-Set the [catalog option](getting-started.md#in-memory-metadata-and-global-index-caches)
-`cache.global-index.max-size` to control the combined decoded index cache
-(default `64 MiB`). BTree, Bitmap, multivalue and FM share a single
-byte-bounded LRU for directories and blocks. Any one type can use the
-full budget. Setting the size to `0` disables this cache and FM suffix
-location. Table and column options still control scan fallback thresholds.
 
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the

@@ -289,30 +289,40 @@ mod tests {
         ) {
             return;
         }
-        let io = || {
-            crate::io::FileIOBuilder::new("memory")
-                .with_prop(crate::CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true")
-                .build()
-                .unwrap()
-        };
-        let first = io();
-        let second = io();
         let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
         let file = CountingFileRead {
             bytes: bytes.into(),
             reads: Arc::default(),
             key: Some("storage/index.fm"),
         };
-        for (io, cold) in [(first, true), (second, false)] {
-            let reader = file
-                .open(&io.global_index_cache, &meta, FMReadOptions::default())
-                .await
-                .unwrap();
-            assert_eq!(
-                reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
-                vec![0]
-            );
-            assert_eq!(file.take_reads() > 0, cold);
+        for (metadata, content) in [(true, true), (true, false), (false, true), (false, false)] {
+            let io = || {
+                crate::io::FileIOBuilder::new("memory")
+                    .with_prop(
+                        crate::CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
+                        metadata,
+                    )
+                    .with_prop(
+                        crate::CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
+                        content,
+                    )
+                    .build()
+                    .unwrap()
+            };
+            let first = io();
+            let second = io();
+            for (io, cold) in [(&first, true), (&second, false)] {
+                let reader = file
+                    .open(&io.global_index_cache, &meta, FMReadOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(file.take_reads() > 0, cold || !metadata);
+                assert_eq!(
+                    reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                    vec![0]
+                );
+                assert_eq!(file.take_reads() > 0, cold || !content);
+            }
         }
     }
 
@@ -340,7 +350,7 @@ mod tests {
         }
         file.key = Some("store/index");
         for budget in [0, 1] {
-            let tiny = Arc::new(GlobalIndexCacheContext::new(budget));
+            let tiny = Arc::new(GlobalIndexCacheContext::new(budget, budget));
             for _ in 0..2 {
                 file.open(&tiny, &meta, options).await.unwrap();
                 assert!(file.take_reads() > 0);

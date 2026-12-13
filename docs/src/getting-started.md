@@ -489,25 +489,27 @@ eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 ### In-memory metadata and global index caches
 
 Set these options when creating a catalog. All tables in the catalog share
-the same two in-memory caches. Each cache has a byte limit and one LRU
-eviction order. Set either size to `0` to disable that cache.
+three in-memory caches. Each has its own byte limit and LRU eviction order.
+Set a size to `0` to disable just that cache.
 
 | Catalog option | Default | Behavior |
 | --- | --- | --- |
-| `cache.global-index.max-size` | `64 MiB` | Limit decoded BTree, Bitmap, multivalue and FM directories and blocks. |
-| `cache.global-index.shared` | `false` | Share the global index cache across catalogs in this process. |
+| `cache.global-index-metadata.max-size` | `32 MiB` | Limit BTree and Bitmap/multivalue footers and directories and FM partition metadata. |
+| `cache.global-index-metadata.shared` | `false` | Share global index metadata across catalogs in this process. |
+| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree data blocks, Bitmap/multivalue dictionary blocks and FM blocks. |
+| `cache.global-index-content.shared` | `false` | Share global index blocks across catalogs in this process. |
 | `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
 | `cache.file-format-metadata.shared` | `false` | Share the file format metadata cache across catalogs in this process. |
 
-A Parquet-only workload can use the entire format metadata budget.
-BTree data blocks and Bitmap dictionary blocks compete for space with
-index directories and FM blocks. Queries read matching Roaring bitmaps
-and BLOB payloads on demand.
+The caches grow on demand. The default budgets add up to 224 MiB per
+catalog. Any index family can use the full capacity of either index cache.
+Reading many distinct data blocks cannot evict the index directories.
+Queries read matching Roaring bitmaps and BLOB payloads on demand.
 
 Enable sharing separately for each cache. Catalogs that opt in with the
 same byte limit for that cache use one LRU and one combined budget.
-For example, two catalogs sharing a 64 MiB global index cache can keep
-their format metadata caches private. The process registry holds weak
+For example, catalogs can share index metadata even if they have different
+content limits or keep their blocks private. The process registry holds weak
 references, so dropping the last owner releases the pool. Construction
 falls back to a separate pool if the registry lock is busy.
 
@@ -515,7 +517,7 @@ Sharing requires both a stable immutable file identity and the same
 storage access scope. For built-in storage with a known identity, Paimon
 fingerprints the effective FileIO options, including credentials, when
 building the handle. The fingerprint excludes `cache.*` and `local-cache.*`
-so the two pools can be configured independently. A REST table token
+so each pool can be configured independently. A REST table token
 refresh uses the new grant's options and expiry when resolving the file.
 Custom providers, caller-supplied operators and backends that depend on
 ambient credentials keep decoded entries local to their FileIO instance.

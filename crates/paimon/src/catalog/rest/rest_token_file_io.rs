@@ -292,7 +292,8 @@ mod tests {
         let file = dir.path().join("data");
         std::fs::write(&file, b"old").unwrap();
         let (mut options, api, requests, server) = token_api().await;
-        options.set(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true");
+        options.set(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, "true");
+        options.set(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, "true");
         options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
         options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
         options.set(CatalogOptions::LOCAL_CACHE_WHITELIST, "*");
@@ -311,7 +312,8 @@ mod tests {
         let input = io.new_input(file.to_str().unwrap()).unwrap();
         let key = || async {
             let reader = input.reader_with_size(3).await.unwrap();
-            io.global_index_cache.context().for_file(&reader, 3).1
+            let cache = io.global_index_cache.context().for_file(&reader, 3);
+            (cache.metadata_key, cache.content_key)
         };
         let old = key().await;
         assert_eq!(key().await, old);
@@ -330,7 +332,9 @@ mod tests {
             .token
             .expire_at_millis = 0;
         let reader = input.reader_with_size(3).await.unwrap();
-        assert_ne!(io.global_index_cache.context().for_file(&reader, 3).1, old);
+        let refreshed = io.global_index_cache.context().for_file(&reader, 3);
+        assert_ne!(refreshed.metadata_key, old.0);
+        assert_ne!(refreshed.content_key, old.1);
         assert_eq!(reader.read(0..3).await.unwrap(), Bytes::from_static(b"new"));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         server.abort();

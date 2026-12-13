@@ -28,7 +28,9 @@ use super::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::var_len::{decode_var_int, decode_var_long};
 use crate::btree::{compute_crc32, decompress_block, BlockCompressionType};
-use crate::io::index_cache::{GlobalIndexCacheContext, IndexKey, IndexReadContext};
+#[cfg(test)]
+use crate::io::index_cache::GlobalIndexCacheContext;
+use crate::io::index_cache::{IndexContentCache, IndexKey, IndexReadContext};
 use crate::io::FileRead;
 use crate::spec::{like_match, DataType, Datum, PredicateOperator};
 #[cfg(test)]
@@ -76,7 +78,7 @@ impl BitmapFileIndex {
 pub(crate) struct BitmapGlobalIndexReader {
     reader: Box<dyn FileRead>,
     index: Arc<BitmapFileIndex>,
-    cache: Arc<GlobalIndexCacheContext>,
+    cache: Arc<IndexContentCache>,
     cache_key: Arc<str>,
 }
 
@@ -98,7 +100,7 @@ fn io_key_comparator(
 impl BitmapGlobalIndexReader {
     #[cfg(test)]
     pub(crate) async fn open(reader: Box<dyn FileRead>, file_size: u64) -> io::Result<Self> {
-        let context = Arc::new(GlobalIndexCacheContext::new(usize::MAX)).context();
+        let context = Arc::new(GlobalIndexCacheContext::new(usize::MAX, usize::MAX)).context();
         Self::open_with_context(reader, file_size, &context).await
     }
 
@@ -107,12 +109,12 @@ impl BitmapGlobalIndexReader {
         file_size: u64,
         context: &IndexReadContext,
     ) -> io::Result<Self> {
-        let (cache, cache_key) = context.for_file(reader.as_ref(), file_size);
+        let cache = context.for_file(reader.as_ref(), file_size);
         let index = cache
-            .entries
+            .metadata
             .get_or_try_insert_with(
-                Some(IndexKey::File(Arc::clone(&cache_key))),
-                cache_key.len(),
+                Some(IndexKey::File(Arc::clone(&cache.metadata_key))),
+                cache.metadata_key.len(),
                 || async {
                     let footer = read_footer(reader.as_ref(), file_size).await?;
                     let bytes =
@@ -128,8 +130,8 @@ impl BitmapGlobalIndexReader {
         Ok(Self {
             reader,
             index,
-            cache,
-            cache_key,
+            cache: cache.content,
+            cache_key: cache.content_key,
         })
     }
 
