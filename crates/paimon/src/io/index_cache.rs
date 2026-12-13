@@ -66,7 +66,7 @@ impl std::fmt::Debug for GlobalIndexCacheContext {
 #[cfg(test)]
 impl Default for GlobalIndexCacheContext {
     fn default() -> Self {
-        Self::new(256 * 1024 * 1024)
+        Self::new(super::file_io::DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES)
     }
 }
 

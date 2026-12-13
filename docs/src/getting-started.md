@@ -494,8 +494,8 @@ These limits are independent of the local cache for raw file bytes.
 
 | Catalog option | Default | Cached contents |
 | --- | --- | --- |
-| `cache.global-index.max-size` | `256 MiB` | Decoded BTree, Bitmap, multivalue and FM index directories and blocks. |
-| `cache.file-format-metadata.max-size` | `128 MiB` | Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.global-index.max-size` | `64 MiB` | Decoded BTree, Bitmap, multivalue and FM index directories and blocks. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Parquet and ROW metadata and decoded BLOB indexes. |
 | `cache.file-format-metadata.shared` | `false` | Allow catalogs with the same metadata budget to reuse parsed Parquet metadata in one process. |
 
 Each cache has one byte budget and evicts its least recently used entries

@@ -97,14 +97,14 @@ impl CatalogOptions {
     /// Comma-separated file types eligible for local caching.
     pub const LOCAL_CACHE_WHITELIST: &'static str = "local-cache.whitelist";
 
-    /// Budget for parsed Parquet and ROW metadata and decoded BLOB indexes (default 128 MiB).
+    /// Budget for parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.file-format-metadata.max-size";
 
     /// Share parsed Parquet metadata across contexts in the same process (default: false).
     pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "cache.file-format-metadata.shared";
 
-    /// Catalog-local budget for decoded BTree, Bitmap/Multivalue and FM indexes (default 256 MiB).
+    /// Catalog-local budget for decoded BTree, Bitmap/Multivalue and FM indexes (default 64 MiB).
     pub const GLOBAL_INDEX_CACHE_MAX_SIZE: &'static str = "cache.global-index.max-size";
 }
 

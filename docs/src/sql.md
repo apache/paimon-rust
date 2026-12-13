@@ -2144,7 +2144,7 @@ catalogs have separate caches.
 
 Set the [catalog option](getting-started.md#in-memory-metadata-and-global-index-caches)
 `cache.global-index.max-size` to control the combined decoded index cache
-(default `256 MiB`). BTree, Bitmap, multivalue and FM share a single
+(default `64 MiB`). BTree, Bitmap, multivalue and FM share a single
 byte-bounded LRU for directories and blocks. Any one type can use the
 full budget. Setting the size to `0` disables this cache and FM suffix
 location. Table and column options still control scan fallback thresholds.

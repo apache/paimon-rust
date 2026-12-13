@@ -130,8 +130,8 @@ pub struct FileIO {
     pub(crate) global_index_cache: Arc<GlobalIndexCacheContext>,
 }
 
-const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const ROW_SIDECAR_SIZE_CACHE_MAX_ENTRIES: usize = 4096;
 const IMMUTABLE_FILE_ID_LIMIT: usize = 16_384;
 
@@ -3612,7 +3612,7 @@ mod input_output_test {
             assert_eq!(io.global_index_cache.entries.max_bytes(), total);
         }
         let io = setup_memory_file_io();
-        assert_eq!(io.global_index_cache.entries.max_bytes(), 256 * 1024 * 1024);
+        assert_eq!(io.global_index_cache.entries.max_bytes(), 64 * 1024 * 1024);
     }
 
     #[test]
@@ -3765,7 +3765,7 @@ mod input_output_test {
     #[tokio::test]
     async fn test_file_format_metadata_cache_size_reaches_file_reader() {
         for (io, total) in [
-            (setup_memory_file_io(), 128 * 1024 * 1024),
+            (setup_memory_file_io(), 64 * 1024 * 1024),
             (
                 FileIOBuilder::new("memory")
                     .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, "1 mb")
