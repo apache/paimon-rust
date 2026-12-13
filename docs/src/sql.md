@@ -2142,7 +2142,10 @@ blocks. Each query still reads its matching Roaring bitmaps on demand.
 Readers without a stable file identity skip reuse across scans. Catalogs
 have separate caches by default. Set `cache.global-index.shared` to
 `true` on catalogs in the same process to share one LRU when their index
-budgets match. Each shared index file open checks storage access once.
+budgets match. Only readers with matching storage access scopes reuse
+entries. A cache hit adds no storage request. See the
+[sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches)
+for credential changes and provider isolation.
 
 Set the [catalog option](getting-started.md#in-memory-metadata-and-global-index-caches)
 `cache.global-index.max-size` to control the combined decoded index cache

@@ -43,14 +43,20 @@ struct CountingFile {
     key: Option<&'static str>,
     reads: Arc<AtomicUsize>,
     corrupt_read: Option<usize>,
-    checks: Arc<AtomicUsize>,
-    access: Option<bool>,
+    scope: Option<&'static str>,
+    denied: bool,
 }
 
 #[async_trait::async_trait]
 impl FileRead for CountingFile {
     async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
         let attempt = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.denied {
+            return Err(crate::Error::from(opendal::Error::new(
+                opendal::ErrorKind::PermissionDenied,
+                "denied",
+            )));
+        }
         tokio::task::yield_now().await;
         let data = self.data.slice(range.start as usize..range.end as usize);
         if self.corrupt_read == Some(attempt) {
@@ -61,14 +67,8 @@ impl FileRead for CountingFile {
         Ok(data)
     }
 
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        self.checks.fetch_add(1, Ordering::Relaxed);
-        self.access.ok_or_else(|| {
-            crate::Error::from(opendal::Error::new(
-                opendal::ErrorKind::PermissionDenied,
-                "denied",
-            ))
-        })
+    fn shared_cache_scope(&self) -> Option<&str> {
+        self.scope
     }
 
     fn cache_key(&self) -> Option<&str> {
@@ -109,8 +109,8 @@ impl CountingFile {
             key: Some("immutable.index"),
             reads: Arc::default(),
             corrupt_read: None,
-            checks: Arc::default(),
-            access: Some(true),
+            scope: Some("first"),
+            denied: false,
         }
     }
 
@@ -123,10 +123,7 @@ impl CountingFile {
                 let key = 42i32.to_le_bytes();
                 let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
                 let context = io.global_index_cache.context();
-                let (cache, identity) = context
-                    .for_file(self, size)
-                    .await
-                    .map_err(std::io::Error::other)?;
+                let (cache, identity) = context.for_file(self, size);
                 let reader = BTreeIndexReader::open_with_cache(
                     Box::new(self.clone()),
                     size,
@@ -203,9 +200,9 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
 }
 
 #[tokio::test]
-async fn shared_indexes_reuse_blocks_after_one_access_check_per_open() {
+async fn shared_indexes_reuse_blocks_only_within_the_same_scope() {
     if !crate::io::run_isolated_metadata_cache_test(
-        "table::global_index_scanner::cache_tests::shared_indexes_reuse_blocks_after_one_access_check_per_open",
+        "table::global_index_scanner::cache_tests::shared_indexes_reuse_blocks_only_within_the_same_scope",
     ) {
         return;
     }
@@ -224,17 +221,24 @@ async fn shared_indexes_reuse_blocks_after_one_access_check_per_open() {
         assert_eq!(file.take_reads(), 3 + postings);
         file.lookup(&second).await.unwrap();
         assert_eq!(file.take_reads(), postings);
-        assert_eq!(file.checks.load(Ordering::Relaxed), 2);
-        file.access = None;
+        // A new scope must read its own directory and blocks, including
+        // after a failed read. An unknown scope never joins the shared pool.
+        file.scope = Some("second");
+        file.denied = true;
         assert!(file.lookup(&second).await.is_err());
-        assert_eq!(file.take_reads(), 0);
-        file.access = Some(false);
+        assert!(file.take_reads() > 0);
+        file.denied = false;
         file.lookup(&second).await.unwrap();
         assert_eq!(file.take_reads(), 3 + postings);
-        file.key = None;
-        file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), 3 + postings);
-        assert_eq!(file.checks.load(Ordering::Relaxed), 4);
+        file.lookup(&first).await.unwrap();
+        assert_eq!(file.take_reads(), postings);
+        for scope in [None, Some("")] {
+            file.scope = scope;
+            for _ in 0..2 {
+                file.lookup(&second).await.unwrap();
+                assert_eq!(file.take_reads(), 3 + postings);
+            }
+        }
     }
 }
 
@@ -271,15 +275,10 @@ async fn identity_includes_size_and_budgets_belong_to_the_catalog() {
         .unwrap();
     let file = CountingFile::new(Kind::BTree).await;
     let scan = io.global_index_cache.context();
-    let (cache, key) = scan.for_file(&file, 10).await.unwrap();
-    assert_ne!(key, scan.for_file(&file, 11).await.unwrap().1);
+    let (cache, key) = scan.for_file(&file, 10);
+    assert_ne!(key, scan.for_file(&file, 11).1);
     assert_eq!(cache.entries.max_bytes(), 8192);
-    let (other, other_key) = sibling
-        .global_index_cache
-        .context()
-        .for_file(&file, 10)
-        .await
-        .unwrap();
+    let (other, other_key) = sibling.global_index_cache.context().for_file(&file, 10);
     assert!(Arc::ptr_eq(&cache, &other));
     assert_eq!(key, other_key);
 }
@@ -294,7 +293,7 @@ async fn replacing_a_file_of_the_same_size_invalidates_its_decoded_identity() {
     let key = || async {
         let reader = io.new_input(path).unwrap().reader().await.unwrap();
         let context = io.global_index_cache.context();
-        context.for_file(&reader, 3).await.unwrap().1
+        context.for_file(&reader, 3).1
     };
     let output = io.new_output(path).unwrap();
     output.write(Bytes::from_static(b"abc")).await.unwrap();

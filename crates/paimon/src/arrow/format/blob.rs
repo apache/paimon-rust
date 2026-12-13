@@ -1772,7 +1772,6 @@ impl BlobFileIndex {
         };
         let file = cache.format_file_key(reader);
         let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
-        let mut loaded = false;
         let cache_key = file.map(|file| FormatKey::Blob {
             file,
             size: file_size,
@@ -1782,7 +1781,6 @@ impl BlobFileIndex {
                 cache_key,
                 key_heap_bytes,
                 || async {
-                    loaded = true;
                     Ok::<_, std::convert::Infallible>(Arc::new(
                         Self::load(reader, file_size)
                             .await
@@ -1798,9 +1796,6 @@ impl BlobFileIndex {
             )
             .await
             .unwrap();
-        if !cache.can_reuse(reader, loaded).await? {
-            return Ok(Arc::new(Self::load(reader, file_size).await?));
-        }
         match load.as_ref() {
             Ok(index) => Ok(Arc::clone(index)),
             Err(error) => Err(clone_blob_index_error(error)),
@@ -2682,9 +2677,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_blob_index_checks_access_and_reuses_the_decoded_index() {
+    async fn shared_blob_index_reuses_the_decoded_index_without_io() {
         if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::blob::tests::shared_blob_index_checks_access_and_reuses_the_decoded_index",
+            "arrow::format::blob::tests::shared_blob_index_reuses_the_decoded_index_without_io",
         ) {
             return;
         }
@@ -2705,9 +2700,11 @@ mod tests {
         let a = BlobFileIndex::load_cached(&first, size).await.unwrap();
         let b = BlobFileIndex::load_cached(&second, size).await.unwrap();
         assert!(Arc::ptr_eq(&a, &b));
-        assert_eq!(second.ranges(), vec![0..1]);
-        let denied = reader().with_io_failure();
-        assert!(BlobFileIndex::load_cached(&denied, size).await.is_err());
+        assert!(second.ranges().is_empty());
+        let offline = reader().with_io_failure();
+        let hit = BlobFileIndex::load_cached(&offline, size).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &hit));
+        assert!(offline.ranges().is_empty());
     }
 
     #[tokio::test]
@@ -5032,9 +5029,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileRead for TrackingFileRead {
-        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-            self.read(0..1).await?;
-            Ok(true)
+        fn shared_cache_scope(&self) -> Option<&str> {
+            Some("test-scope")
         }
 
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {

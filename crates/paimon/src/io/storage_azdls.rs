@@ -57,6 +57,20 @@ pub struct AzdlsStorageConfig {
     normalized: HashMap<String, String>,
 }
 
+impl AzdlsStorageConfig {
+    pub(super) fn has_static_identity(&self) -> bool {
+        self.config
+            .sas_token
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+            || self
+                .config
+                .account_key
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+    }
+}
+
 pub(crate) fn azdls_config_parse(props: HashMap<String, String>) -> Result<AzdlsStorageConfig> {
     let normalized = normalize_storage_config(props, CONFIG_PREFIXES, "azure.", KEY_ALIASES);
     let config = config_from_normalized(&normalized);

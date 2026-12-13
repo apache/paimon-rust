@@ -83,22 +83,15 @@ pub(crate) struct IndexReadContext {
 impl IndexReadContext {
     /// Only decoded file contents are shared. Manifest bounds, comparators,
     /// row offsets and storage handles belong to the current read.
-    pub(crate) async fn for_file(
+    pub(crate) fn for_file(
         &self,
         reader: &dyn FileRead,
         size: u64,
-    ) -> crate::Result<(Arc<GlobalIndexCacheContext>, Arc<str>)> {
+    ) -> (Arc<GlobalIndexCacheContext>, Arc<str>) {
         let max_bytes = self.catalog.entries.max_bytes();
         if max_bytes > 0 && self.catalog.process_id == std::process::id() {
-            if let Some(key) = reader.cache_key().filter(|key| !key.is_empty()) {
-                // Authorize once per open, before using any directory or block.
-                // A block can outlive its directory in the same LRU.
-                if !self.catalog.entries.is_shared()
-                    || reader.check_shared_metadata_access().await?
-                {
-                    let id = self.catalog.entries.file_id(reader, key);
-                    return Ok((Arc::clone(&self.catalog), Arc::from(format!("{size}:{id}"))));
-                }
+            if let Some(id) = self.catalog.entries.file_id(reader) {
+                return (Arc::clone(&self.catalog), Arc::from(format!("{size}:{id}")));
             }
         }
         // Unkeyed providers may resolve the same path differently on every open.
@@ -111,7 +104,7 @@ impl IndexReadContext {
         } else {
             Arc::from(uuid::Uuid::new_v4().to_string())
         };
-        Ok((Arc::clone(cache), key))
+        (Arc::clone(cache), key)
     }
 }
 

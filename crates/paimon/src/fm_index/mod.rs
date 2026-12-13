@@ -63,8 +63,8 @@ mod tests {
             Ok(self.bytes.slice(range.start as usize..range.end as usize))
         }
 
-        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-            Ok(true)
+        fn shared_cache_scope(&self) -> Option<&str> {
+            Some("test-scope")
         }
 
         fn cache_key(&self) -> Option<&str> {

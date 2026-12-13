@@ -126,6 +126,15 @@ pub struct JindoStorageConfig {
     properties: HashMap<String, String>,
 }
 
+impl JindoStorageConfig {
+    pub(super) fn has_static_identity(&self) -> bool {
+        use super::storage_oss::{OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET};
+        [OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET]
+            .iter()
+            .all(|key| self.properties.get(*key).is_some_and(|v| !v.is_empty()))
+    }
+}
+
 impl Debug for JindoStorageConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JindoStorageConfig")

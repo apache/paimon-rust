@@ -188,24 +188,16 @@ async fn load_cached_row_file_metadata(
         // ROW sidecars are immutable; size separates supported replacements.
         size: file_size,
     });
-    let mut loaded = false;
-    let metadata = cache
+    cache
         .get_or_try_insert_with(
             key,
             key_heap_bytes,
-            || {
-                loaded = true;
-                load_row_file_metadata(reader, file_size)
-            },
+            || load_row_file_metadata(reader, file_size),
             |metadata| {
                 std::mem::size_of::<RowFileMetadata>().saturating_add(metadata.index.heap_bytes())
             },
         )
-        .await?;
-    if !cache.can_reuse(reader, loaded).await? {
-        return load_row_file_metadata(reader, file_size).await;
-    }
-    Ok(metadata)
+        .await
 }
 
 impl RowFormatWriter {
@@ -4087,8 +4079,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileRead for CountingFileRead {
-        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-            Ok(true)
+        fn shared_cache_scope(&self) -> Option<&str> {
+            Some("test-scope")
         }
 
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {

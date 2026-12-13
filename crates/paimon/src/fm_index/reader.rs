@@ -108,10 +108,7 @@ impl FMGlobalIndexReader {
         let reader: SharedFileRead = Arc::from(reader);
         // An immutable storage identity includes the resolved endpoint and
         // object path. A manifest change must always revalidate the container.
-        let (cache, identity) = context
-            .for_file(reader.as_ref(), file_size)
-            .await
-            .map_err(std::io::Error::other)?;
+        let (cache, identity) = context.for_file(reader.as_ref(), file_size);
         let cache_namespace = Sha256::new()
             .chain_update((identity.len() as u64).to_le_bytes())
             .chain_update(identity.as_bytes())

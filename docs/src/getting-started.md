@@ -511,13 +511,24 @@ their format metadata caches private. The process registry holds weak
 references, so dropping the last owner releases the pool. Construction
 falls back to a separate pool if the registry lock is busy.
 
-Reuse requires a stable storage identity for an immutable file. Shared
-index readers check access once when opening the file. Shared format
-metadata hits also check access. The built-in reader reads one byte
-directly from storage for each check, which can add latency on remote
-storage. Readers without an access check fall back to scan-local index
-reuse or reload the format metadata. The separate `local-cache.shared`
-option controls sharing raw disk blocks across processes.
+Sharing requires both a stable immutable file identity and the same
+storage access scope. For built-in storage with a known identity, Paimon
+fingerprints the effective FileIO options, including credentials, when
+building the handle. The fingerprint excludes `cache.*` and `local-cache.*`
+so the two pools can be configured independently. A REST table token
+refresh uses the new grant's options and expiry when resolving the file.
+Custom providers, caller-supplied operators and backends that depend on
+ambient credentials keep decoded entries local to their FileIO instance.
+Readers without a stable file key skip reuse across scans.
+
+A hit adds no storage request. Normal reads, such as fetching matching
+Bitmap postings, and required REST token refreshes still take place.
+Enable sharing only within a trusted access scope. Storage-side permission
+changes that leave the effective options and token grant unchanged cannot
+be detected from cache hits. If access is revoked, rotate the credentials
+or release all owners of the affected pools before reusing the same
+configuration. The separate `local-cache.shared` option controls raw
+disk block sharing across processes.
 
 ### Manage Databases
 

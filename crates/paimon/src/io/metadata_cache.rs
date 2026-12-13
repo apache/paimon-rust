@@ -166,7 +166,15 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 
     /// A generation belongs to the pool, so a replacement by any participant
     /// also invalidates other catalogs' hits and loads still in flight.
-    pub(super) fn file_id(&self, reader: &dyn super::FileRead, key: &str) -> String {
+    pub(super) fn file_id(&self, reader: &dyn super::FileRead) -> Option<String> {
+        let key = reader.cache_key().filter(|key| !key.is_empty())?;
+        // Isolate completed and in-flight entries before any lookup. File
+        // generations remain common to all scopes for write invalidation.
+        let scope = if self.shared {
+            reader.shared_cache_scope().filter(|s| !s.is_empty())?
+        } else {
+            ""
+        };
         let (prefix, path) = reader
             .file_format_metadata_cache()
             .and_then(|ctx| ctx.downcast_ref::<super::FileFormatMetadataCacheContext>())
@@ -189,7 +197,7 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
             }
         };
         drop(ids);
-        format!("{prefix}{id}")
+        Some(format!("{prefix}{id}{scope}"))
     }
 
     pub(super) fn invalidate_file(&self, path: &str) {
@@ -350,23 +358,13 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 
 impl FileMetadataCache<FormatKey> {
     pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<String> {
-        let file = reader.cache_key().filter(|key| !key.is_empty())?;
-        Some(if self.shared {
-            self.file_id(reader, file)
+        if self.shared {
+            self.file_id(reader)
         } else {
-            file.to_owned()
-        })
-    }
-
-    pub(crate) async fn can_reuse(
-        &self,
-        reader: &dyn super::FileRead,
-        loaded: bool,
-    ) -> crate::Result<bool> {
-        if self.shared && !loaded {
-            reader.check_shared_metadata_access().await
-        } else {
-            Ok(true)
+            reader
+                .cache_key()
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
         }
     }
 }

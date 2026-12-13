@@ -107,10 +107,7 @@ impl BitmapGlobalIndexReader {
         file_size: u64,
         context: &IndexReadContext,
     ) -> io::Result<Self> {
-        let (cache, cache_key) = context
-            .for_file(reader.as_ref(), file_size)
-            .await
-            .map_err(std::io::Error::other)?;
+        let (cache, cache_key) = context.for_file(reader.as_ref(), file_size);
         let index = cache
             .entries
             .get_or_try_insert_with(

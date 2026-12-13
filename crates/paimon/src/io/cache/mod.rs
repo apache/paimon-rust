@@ -542,11 +542,18 @@ impl LocalCacheConfig {
 }
 
 fn catalog_namespace(options: &Options) -> String {
-    let mut entries = options
-        .to_map()
-        .iter()
-        .filter(|(key, _)| !key.starts_with("local-cache."))
-        .collect::<Vec<_>>();
+    options_fingerprint(
+        options
+            .to_map()
+            .iter()
+            .filter(|(key, _)| !key.starts_with("local-cache.")),
+    )
+}
+
+pub(super) fn options_fingerprint<'a>(
+    options: impl Iterator<Item = (&'a String, &'a String)>,
+) -> String {
+    let mut entries = options.collect::<Vec<_>>();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
     let mut digest = Sha256::new();
     for (key, value) in entries {
