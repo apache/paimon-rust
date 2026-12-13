@@ -23,3 +23,15 @@ pub(crate) mod number;
 pub mod options;
 
 pub use options::{CatalogOptions, FuseOptions, Options};
+
+/// Estimate a decoded bitmap's cache weight, including its container allocations.
+pub(crate) fn roaring_bitmap_retained_bytes(bitmap: &roaring::RoaringBitmap) -> usize {
+    let stats = bitmap.statistics();
+    let bytes = stats
+        .n_bytes_array_containers
+        .saturating_add(stats.n_bytes_bitset_containers)
+        .saturating_add(stats.n_bytes_run_containers)
+        .saturating_add(u64::from(stats.n_containers).saturating_mul(64))
+        .saturating_add(64);
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}

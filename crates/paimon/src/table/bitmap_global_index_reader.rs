@@ -149,11 +149,11 @@ impl BitmapGlobalIndexReader {
                 std::io::ErrorKind::Unsupported,
                 "Bitmap index does not support bounding-box intersection",
             )),
-            PredicateOperator::ArrayContains => {
+            PredicateOperator::ArrayContains | PredicateOperator::Eq => {
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.equal(&key, data_type).await
+                self.equal(&key, data_type).await.map(Arc::unwrap_or_clone)
             }
-            PredicateOperator::ArraysOverlap => {
+            PredicateOperator::ArraysOverlap | PredicateOperator::In => {
                 let keys = literals
                     .iter()
                     .map(|literal| serialize_bitmap_datum(literal, data_type))
@@ -171,31 +171,20 @@ impl BitmapGlobalIndexReader {
                 for key in keys {
                     let current = self.equal(&key, data_type).await?;
                     result = Some(match result {
-                        None => current,
+                        None => Arc::unwrap_or_clone(current),
                         Some(mut existing) => {
-                            existing &= current;
+                            existing &= current.as_ref();
                             existing
                         }
                     });
                 }
                 Ok(result.unwrap_or_default())
             }
-            PredicateOperator::Eq => {
-                let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.equal(&key, data_type).await
-            }
             PredicateOperator::NotEq => {
                 let mut result = self.is_not_null().await?;
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                result -= self.equal(&key, data_type).await?;
+                result -= self.equal(&key, data_type).await?.as_ref();
                 Ok(result)
-            }
-            PredicateOperator::In => {
-                let keys = literals
-                    .iter()
-                    .map(|literal| serialize_bitmap_datum(literal, data_type))
-                    .collect::<Vec<_>>();
-                self.in_keys(&keys, data_type).await
             }
             PredicateOperator::NotIn => {
                 let mut result = self.is_not_null().await?;
@@ -338,15 +327,18 @@ impl BitmapGlobalIndexReader {
     }
 
     async fn is_null(&self) -> io::Result<RoaringTreemap> {
-        self.read_bitmap(self.index.footer.null_rows_block).await
+        self.read_bitmap(self.index.footer.null_rows_block)
+            .await
+            .map(Arc::unwrap_or_clone)
     }
 
     async fn is_not_null(&self) -> io::Result<RoaringTreemap> {
         self.read_bitmap(self.index.footer.non_null_rows_block)
             .await
+            .map(Arc::unwrap_or_clone)
     }
 
-    async fn equal(&self, key: &[u8], data_type: &DataType) -> io::Result<RoaringTreemap> {
+    async fn equal(&self, key: &[u8], data_type: &DataType) -> io::Result<Arc<RoaringTreemap>> {
         let logical_cmp = io_key_comparator(data_type);
         self.equal_with_comparator(key, &logical_cmp).await
     }
@@ -355,10 +347,10 @@ impl BitmapGlobalIndexReader {
         &self,
         key: &[u8],
         logical_cmp: &IoKeyComparator<'_>,
-    ) -> io::Result<RoaringTreemap> {
+    ) -> io::Result<Arc<RoaringTreemap>> {
         match self.find_bitmap_block(key, logical_cmp).await? {
             Some(block) => self.read_bitmap(block).await,
-            None => Ok(RoaringTreemap::new()),
+            None => Ok(Arc::default()),
         }
     }
 
@@ -370,7 +362,10 @@ impl BitmapGlobalIndexReader {
         let logical_cmp = io_key_comparator(data_type);
         let mut result = RoaringTreemap::new();
         for key in sorted_keys {
-            result |= self.equal_with_comparator(&key, &logical_cmp).await?;
+            result |= self
+                .equal_with_comparator(&key, &logical_cmp)
+                .await?
+                .as_ref();
         }
         Ok(result)
     }
@@ -393,7 +388,7 @@ impl BitmapGlobalIndexReader {
         for block_meta in &self.index.dictionary_blocks {
             for entry in self.read_dictionary_block(block_meta.block).await?.iter() {
                 if predicate(&entry.key)? {
-                    result |= self.read_bitmap(entry.bitmap_block).await?;
+                    result |= self.read_bitmap(entry.bitmap_block).await?.as_ref();
                 }
             }
         }
@@ -441,6 +436,10 @@ impl BitmapGlobalIndexReader {
             .and_then(|index| self.index.dictionary_blocks.get(index)))
     }
 
+    fn block_key(&self, block: BlockInfo) -> IndexKey {
+        IndexKey::Block(Arc::clone(&self.cache_key), block.offset, block.length)
+    }
+
     async fn read_dictionary_block(
         &self,
         block: BlockInfo,
@@ -448,11 +447,7 @@ impl BitmapGlobalIndexReader {
         self.cache
             .entries
             .get_or_try_insert_with(
-                Some(IndexKey::Block(
-                    Arc::clone(&self.cache_key),
-                    block.offset,
-                    block.length,
-                )),
+                Some(self.block_key(block)),
                 self.cache_key.len(),
                 || self.load_dictionary_block(block),
                 |entries| {
@@ -493,14 +488,33 @@ impl BitmapGlobalIndexReader {
         Ok(Arc::new(entries))
     }
 
-    async fn read_bitmap(&self, block: BlockInfo) -> io::Result<RoaringTreemap> {
-        let bytes = self
-            .reader
-            .read(block.offset..block.offset + block.length as u64)
+    // Borrow cached postings for set operations and copy only for owned results.
+    async fn read_bitmap(&self, block: BlockInfo) -> io::Result<Arc<RoaringTreemap>> {
+        self.cache
+            .entries
+            .get_or_try_insert_with(
+                Some(self.block_key(block)),
+                self.cache_key.len(),
+                || async {
+                    let bytes = self
+                        .reader
+                        .read(block.offset..block.offset + block.length as u64)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    RoaringTreemap::deserialize_from(bytes.as_ref())
+                        .map(Arc::new)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                },
+                |rows| {
+                    rows.bitmaps()
+                        .fold(std::mem::size_of_val(rows), |total, (_, bitmap)| {
+                            total.saturating_add(crate::common::roaring_bitmap_retained_bytes(
+                                bitmap,
+                            ))
+                        })
+                },
+            )
             .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        RoaringTreemap::deserialize_from(bytes.as_ref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -821,7 +835,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multivalue_queries_reuse_dictionary_block_reads() {
+    async fn test_multivalue_queries_reuse_dictionary_and_immutable_postings() {
         let data_type = DataType::Int(IntType::new());
         let values = [(Datum::Int(1), 0), (Datum::Int(2), 1), (Datum::Int(3), 2)];
         let bytes = write_bitmap_bytes(&data_type, &values, 1 << 20).await;
@@ -871,15 +885,15 @@ mod tests {
             .await
             .unwrap();
         assert!(contains_all.is_empty());
-        assert_eq!(
-            ranges
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|range| **range == dictionary_range)
-                .count(),
-            0,
-            "the reader should retain parsed dictionary blocks across predicates"
+        // The intersection must leave the cached first posting intact.
+        let again = reader
+            .query(PredicateOperator::Eq, &[Datum::Int(1)], &data_type)
+            .await
+            .unwrap();
+        assert_eq!(again.iter().collect::<Vec<_>>(), vec![0]);
+        assert!(
+            ranges.lock().unwrap().is_empty(),
+            "both predicates should reuse the dictionary and all postings"
         );
     }
 
@@ -1119,7 +1133,7 @@ mod tests {
             let actual_ranges = ranges.lock().unwrap().clone();
             assert_eq!(
                 actual_ranges.len(),
-                if was_cached { 1 } else { 2 },
+                if was_cached { 0 } else { 2 },
                 "{data_type:?}: {op}"
             );
             if !was_cached {
