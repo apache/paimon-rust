@@ -157,20 +157,36 @@ impl SnapshotManager {
                 .await?
                 .map(|snapshot| snapshot.id()));
         }
-        self.latest_snapshot_id_from_filesystem().await
+        self.latest_snapshot_id_from_filesystem(false).await
     }
 
-    async fn latest_snapshot_id_from_filesystem(&self) -> crate::Result<Option<i64>> {
-        let hint_path = self.latest_hint_path();
-        if let Some(hint_id) = self.read_hint(&hint_path).await {
-            if hint_id > 0 {
-                let next_path = self.snapshot_path(hint_id + 1);
-                if !self.file_io.exists_file(&next_path).await? {
-                    return Ok(Some(hint_id));
+    async fn latest_snapshot_id_from_filesystem(
+        &self,
+        verify_cached_snapshot: bool,
+    ) -> crate::Result<Option<i64>> {
+        let hint = self.read_hint(&self.latest_hint_path()).await;
+        if let Some(id) = hint.filter(|&id| id > 0) {
+            let next_path = self.snapshot_path(id + 1);
+            let next = self.file_io.exists_file(&next_path);
+            if verify_cached_snapshot {
+                // A stale hint can point to an expired snapshot. Only require
+                // the hinted file to exist if there is no successor.
+                let (has_next, current) = futures::join!(next, self.ensure_snapshot_exists(id));
+                if !has_next? {
+                    current?;
+                    return Ok(Some(id));
                 }
+            } else if !next.await? {
+                return Ok(Some(id));
             }
         }
-        self.find_by_list_files(i64::max).await
+        let latest = self.find_by_list_files(i64::max).await?;
+        if let Some(id) = latest {
+            if verify_cached_snapshot {
+                self.ensure_snapshot_exists(id).await?;
+            }
+        }
+        Ok(latest)
     }
 
     /// Get the earliest snapshot id.
@@ -223,14 +239,24 @@ impl SnapshotManager {
 
     /// Get a snapshot by id.
     pub async fn get_snapshot(&self, snapshot_id: i64) -> crate::Result<Snapshot> {
-        let snapshot_path = self.snapshot_path(snapshot_id);
-        let snap_input = self.file_io.new_input(&snapshot_path)?;
-        // A block-cache hit can survive external snapshot expiration. Keep its
-        // existence check, but let uncached reads detect absence in one request.
-        if self.file_io.local_cache().is_some() && !self.file_io.exists_file(&snapshot_path).await?
-        {
+        if self.file_io.local_cache().is_some() {
+            self.ensure_snapshot_exists(snapshot_id).await?;
+        }
+        self.read_snapshot(snapshot_id).await
+    }
+
+    // A block-cache hit can survive external snapshot expiration. Uncached
+    // reads detect absence directly without a preliminary stat.
+    async fn ensure_snapshot_exists(&self, snapshot_id: i64) -> crate::Result<()> {
+        let path = self.snapshot_path(snapshot_id);
+        if !self.file_io.exists_file(&path).await? {
             return Err(crate::Error::SnapshotNotExist { snapshot_id });
         }
+        Ok(())
+    }
+
+    async fn read_snapshot(&self, snapshot_id: i64) -> crate::Result<Snapshot> {
+        let snap_input = self.file_io.new_input(&self.snapshot_path(snapshot_id))?;
         let snap_bytes = snap_input.read().await.map_err(|error| match error {
             crate::Error::IoUnexpected { ref source, .. }
                 if source.kind() == opendal::ErrorKind::NotFound =>
@@ -263,12 +289,15 @@ impl SnapshotManager {
             // not SnapshotLoader's UnsupportedOperationException fallback.
             return env.load_snapshot(&self.branch).await;
         }
-        let snapshot_id = match self.latest_snapshot_id_from_filesystem().await? {
+        let verify_cached_snapshot = self.file_io.local_cache().is_some();
+        let snapshot_id = match self
+            .latest_snapshot_id_from_filesystem(verify_cached_snapshot)
+            .await?
+        {
             Some(id) => id,
             None => return Ok(None),
         };
-        let snapshot = self.get_snapshot(snapshot_id).await?;
-        Ok(Some(snapshot))
+        self.read_snapshot(snapshot_id).await.map(Some)
     }
 
     /// Atomically commit a snapshot.
@@ -956,6 +985,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_latest_snapshot_checks_hint_and_successor_concurrently() {
+        use crate::common::{CatalogOptions, Options};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct Provider {
+            op: opendal::Operator,
+            checks: tokio::sync::Barrier,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if matches!(
+                    relative,
+                    "table/snapshot/snapshot-1" | "table/snapshot/snapshot-2"
+                ) {
+                    self.checks.wait().await;
+                }
+                Ok((self.op.clone(), relative.to_string()))
+            }
+        }
+
+        // Leave both snapshot files absent so the only accesses to them are
+        // the two stats. Neither can complete before the other has started.
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        let mut options = Options::new();
+        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        let cache = crate::io::cache::create_local_cache(&options)
+            .unwrap()
+            .unwrap();
+        let io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(Provider {
+                op,
+                checks: tokio::sync::Barrier::new(2),
+            }))
+            .with_local_cache(cache)
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "memory:/table".into());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.get_latest_snapshot(),
+        )
+        .await
+        .expect("both snapshot checks must run concurrently");
+        assert!(matches!(
+            result,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
+    }
+
     #[cfg(feature = "storage-fs")]
     #[tokio::test]
     async fn test_get_snapshot_does_not_revive_deleted_cached_snapshot() {
@@ -1000,6 +1085,22 @@ mod tests {
             manager.get_snapshot(1).await,
             Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
         ));
+
+        manager.write_latest_hint(1).await.unwrap();
+        assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), Some(1));
+        assert!(matches!(
+            manager.get_latest_snapshot().await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
+
+        // A successor makes the hint stale. Skip the expired hint and list
+        // snapshots even when the current snapshot check reports absence.
+        assert!(manager.commit_snapshot(&test_snapshot(2)).await.unwrap());
+        manager.write_latest_hint(1).await.unwrap();
+        assert_eq!(
+            manager.get_latest_snapshot().await.unwrap(),
+            Some(test_snapshot(2))
+        );
     }
 
     #[tokio::test]
