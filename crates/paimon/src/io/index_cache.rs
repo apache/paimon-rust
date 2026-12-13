@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Catalog-scoped caches for decoded global index metadata and blocks.
+//! Decoded global index metadata and blocks, optionally shared across catalogs.
 
 use super::metadata_cache::FileMetadataCache;
-use super::{FileFormatMetadataCacheContext, FileRead};
+use super::FileRead;
 use std::sync::{Arc, OnceLock};
 
 const MAX_CONCURRENT_FM_FILE_READS: usize = 8;
@@ -39,9 +39,13 @@ pub(crate) struct GlobalIndexCacheContext {
 
 impl GlobalIndexCacheContext {
     pub(crate) fn new(max_bytes: usize) -> Self {
+        Self::with_sharing(max_bytes, false)
+    }
+
+    pub(super) fn with_sharing(max_bytes: usize, shared: bool) -> Self {
         Self {
             process_id: std::process::id(),
-            entries: FileMetadataCache::new(max_bytes),
+            entries: FileMetadataCache::with_sharing(max_bytes, shared),
             fm_page_loads: Default::default(),
         }
     }
@@ -70,20 +74,6 @@ impl Default for GlobalIndexCacheContext {
     }
 }
 
-/// A keyed provider promises immutable objects. FileIO also tracks replacements
-/// through its writers so a new object at the same path cannot hit an old block.
-fn index_file_key(reader: &dyn FileRead, size: u64) -> Option<Arc<str>> {
-    let key = reader.cache_key().filter(|key| !key.is_empty())?;
-    let identity = match reader
-        .file_format_metadata_cache()
-        .and_then(|context| context.downcast_ref::<FileFormatMetadataCacheContext>())
-    {
-        Some(context) => format!("{size}:id:{}", context.immutable_file_id(key)?),
-        None => format!("{size}:key:{key}"),
-    };
-    Some(Arc::from(identity))
-}
-
 pub(crate) struct IndexReadContext {
     catalog: Arc<GlobalIndexCacheContext>,
     local: OnceLock<Arc<GlobalIndexCacheContext>>,
@@ -93,15 +83,22 @@ pub(crate) struct IndexReadContext {
 impl IndexReadContext {
     /// Only decoded file contents are shared. Manifest bounds, comparators,
     /// row offsets and storage handles belong to the current read.
-    pub(crate) fn for_file(
+    pub(crate) async fn for_file(
         &self,
         reader: &dyn FileRead,
         size: u64,
-    ) -> (Arc<GlobalIndexCacheContext>, Arc<str>) {
+    ) -> crate::Result<(Arc<GlobalIndexCacheContext>, Arc<str>)> {
         let max_bytes = self.catalog.entries.max_bytes();
         if max_bytes > 0 && self.catalog.process_id == std::process::id() {
-            if let Some(key) = index_file_key(reader, size) {
-                return (Arc::clone(&self.catalog), key);
+            if let Some(key) = reader.cache_key().filter(|key| !key.is_empty()) {
+                // Authorize once per open, before using any directory or block.
+                // A block can outlive its directory in the same LRU.
+                if !self.catalog.entries.is_shared()
+                    || reader.check_shared_metadata_access().await?
+                {
+                    let id = self.catalog.entries.file_id(reader, key);
+                    return Ok((Arc::clone(&self.catalog), Arc::from(format!("{size}:{id}"))));
+                }
             }
         }
         // Unkeyed providers may resolve the same path differently on every open.
@@ -114,7 +111,7 @@ impl IndexReadContext {
         } else {
             Arc::from(uuid::Uuid::new_v4().to_string())
         };
-        (Arc::clone(cache), key)
+        Ok((Arc::clone(cache), key))
     }
 }
 

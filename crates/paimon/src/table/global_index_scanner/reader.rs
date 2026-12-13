@@ -274,7 +274,7 @@ impl GlobalIndexScanner {
 
         let cmp = make_key_comparator(data_type);
         let context = &self.index_context;
-        let (cache, key) = context.for_file(&file_reader, file_size);
+        let (cache, key) = context.for_file(&file_reader, file_size).await?;
         BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache, key)
             .await
             .map(OpenedGlobalIndexReader::BTree)

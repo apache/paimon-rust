@@ -43,6 +43,8 @@ struct CountingFile {
     key: Option<&'static str>,
     reads: Arc<AtomicUsize>,
     corrupt_read: Option<usize>,
+    checks: Arc<AtomicUsize>,
+    access: Option<bool>,
 }
 
 #[async_trait::async_trait]
@@ -57,6 +59,16 @@ impl FileRead for CountingFile {
             return Ok(bytes.into());
         }
         Ok(data)
+    }
+
+    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        self.access.ok_or_else(|| {
+            crate::Error::from(opendal::Error::new(
+                opendal::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        })
     }
 
     fn cache_key(&self) -> Option<&str> {
@@ -97,6 +109,8 @@ impl CountingFile {
             key: Some("immutable.index"),
             reads: Arc::default(),
             corrupt_read: None,
+            checks: Arc::default(),
+            access: Some(true),
         }
     }
 
@@ -109,7 +123,10 @@ impl CountingFile {
                 let key = 42i32.to_le_bytes();
                 let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
                 let context = io.global_index_cache.context();
-                let (cache, identity) = context.for_file(self, size);
+                let (cache, identity) = context
+                    .for_file(self, size)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 let reader = BTreeIndexReader::open_with_cache(
                     Box::new(self.clone()),
                     size,
@@ -186,6 +203,42 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
 }
 
 #[tokio::test]
+async fn shared_indexes_reuse_blocks_after_one_access_check_per_open() {
+    if !crate::io::run_isolated_metadata_cache_test(
+        "table::global_index_scanner::cache_tests::shared_indexes_reuse_blocks_after_one_access_check_per_open",
+    ) {
+        return;
+    }
+    let build = || {
+        FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true")
+            .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, "0")
+            .build()
+            .unwrap()
+    };
+    let first = build();
+    let second = build();
+    for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
+        let mut file = CountingFile::new(kind).await;
+        file.lookup(&first).await.unwrap();
+        assert_eq!(file.take_reads(), 3 + postings);
+        file.lookup(&second).await.unwrap();
+        assert_eq!(file.take_reads(), postings);
+        assert_eq!(file.checks.load(Ordering::Relaxed), 2);
+        file.access = None;
+        assert!(file.lookup(&second).await.is_err());
+        assert_eq!(file.take_reads(), 0);
+        file.access = Some(false);
+        file.lookup(&second).await.unwrap();
+        assert_eq!(file.take_reads(), 3 + postings);
+        file.key = None;
+        file.lookup(&second).await.unwrap();
+        assert_eq!(file.take_reads(), 3 + postings);
+        assert_eq!(file.checks.load(Ordering::Relaxed), 4);
+    }
+}
+
+#[tokio::test]
 async fn failed_directory_and_block_loads_can_be_retried() {
     for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
         for attempt in [2, 3] {
@@ -218,10 +271,15 @@ async fn identity_includes_size_and_budgets_belong_to_the_catalog() {
         .unwrap();
     let file = CountingFile::new(Kind::BTree).await;
     let scan = io.global_index_cache.context();
-    let (cache, key) = scan.for_file(&file, 10);
-    assert_ne!(key, scan.for_file(&file, 11).1);
+    let (cache, key) = scan.for_file(&file, 10).await.unwrap();
+    assert_ne!(key, scan.for_file(&file, 11).await.unwrap().1);
     assert_eq!(cache.entries.max_bytes(), 8192);
-    let (other, other_key) = sibling.global_index_cache.context().for_file(&file, 10);
+    let (other, other_key) = sibling
+        .global_index_cache
+        .context()
+        .for_file(&file, 10)
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(&cache, &other));
     assert_eq!(key, other_key);
 }
@@ -236,7 +294,7 @@ async fn replacing_a_file_of_the_same_size_invalidates_its_decoded_identity() {
     let key = || async {
         let reader = io.new_input(path).unwrap().reader().await.unwrap();
         let context = io.global_index_cache.context();
-        context.for_file(&reader, 3).1
+        context.for_file(&reader, 3).await.unwrap().1
     };
     let output = io.new_output(path).unwrap();
     output.write(Bytes::from_static(b"abc")).await.unwrap();

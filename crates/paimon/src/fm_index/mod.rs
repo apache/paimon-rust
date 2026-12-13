@@ -63,6 +63,10 @@ mod tests {
             Ok(self.bytes.slice(range.start as usize..range.end as usize))
         }
 
+        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
+            Ok(true)
+        }
+
         fn cache_key(&self) -> Option<&str> {
             self.key
         }
@@ -276,6 +280,40 @@ mod tests {
         drop(leader);
         assert_eq!(waiter.await.unwrap().iter().collect::<Vec<_>>(), vec![0]);
         assert_eq!(file.take_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_fm_cache_reuses_partitions_and_blocks_across_catalogs() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "fm_index::tests::shared_fm_cache_reuses_partitions_and_blocks_across_catalogs",
+        ) {
+            return;
+        }
+        let io = || {
+            crate::io::FileIOBuilder::new("memory")
+                .with_prop(crate::CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true")
+                .build()
+                .unwrap()
+        };
+        let first = io();
+        let second = io();
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("storage/index.fm"),
+        };
+        for (io, cold) in [(first, true), (second, false)] {
+            let reader = file
+                .open(&io.global_index_cache, &meta, FMReadOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                vec![0]
+            );
+            assert_eq!(file.take_reads() > 0, cold);
+        }
     }
 
     #[tokio::test]

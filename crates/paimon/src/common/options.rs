@@ -101,11 +101,14 @@ impl CatalogOptions {
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.file-format-metadata.max-size";
 
-    /// Share parsed Parquet metadata across contexts in the same process (default: false).
+    /// Share the file format metadata LRU across catalogs with the same budget (default false).
     pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "cache.file-format-metadata.shared";
 
-    /// Catalog-local budget for decoded BTree, Bitmap/Multivalue and FM indexes (default 64 MiB).
+    /// Budget for decoded BTree, Bitmap/Multivalue and FM indexes (default 64 MiB).
     pub const GLOBAL_INDEX_CACHE_MAX_SIZE: &'static str = "cache.global-index.max-size";
+
+    /// Share the global index LRU across catalogs with the same budget (default false).
+    pub const GLOBAL_INDEX_CACHE_SHARED: &'static str = "cache.global-index.shared";
 }
 
 /// FUSE mount options shared with PyPaimon's REST catalog.
@@ -325,6 +328,10 @@ mod tests {
         assert_eq!(
             CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE,
             "cache.global-index.max-size"
+        );
+        assert_eq!(
+            CatalogOptions::GLOBAL_INDEX_CACHE_SHARED,
+            "cache.global-index.shared"
         );
     }
 

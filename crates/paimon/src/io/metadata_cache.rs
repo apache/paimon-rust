@@ -20,7 +20,8 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, Weak};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::OnceCell;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -47,30 +48,40 @@ type Key<K> = (TypeId, K);
 type Value = Arc<dyn Any + Send + Sync>;
 type Load = OnceCell<Value>;
 
-/// A weak lookup for opt-in Parquet sharing. Each catalog retains and charges
-/// the metadata in its own LRU. The lookup itself cannot keep a load alive.
-#[derive(Default)]
-pub(crate) struct SharedParquetLoads {
-    loads: Mutex<HashMap<Key<FormatKey>, Weak<Load>>>,
-}
+type CachePools<T> = HashMap<(u32, usize), Weak<T>>;
 
-impl SharedParquetLoads {
-    fn acquire(&self, key: &Key<FormatKey>) -> Arc<Load> {
-        let mut loads = self.loads.lock().unwrap();
-        if let Some(load) = loads.get(key).and_then(Weak::upgrade) {
-            return load;
+/// Pool lifetimes follow their readers. The registry neither owns entries nor
+/// participates in cache hits, loads, or eviction.
+pub(super) struct SharedCacheRegistry<T>(Mutex<Option<CachePools<T>>>);
+
+impl<T> SharedCacheRegistry<T> {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_for_test(&self) -> impl Drop + '_ {
+        self.0.lock().unwrap()
+    }
+
+    pub(super) fn acquire(&self, max_bytes: usize, create: impl FnOnce() -> T) -> Arc<T> {
+        // A child must never block on a registry lock inherited across fork.
+        let Ok(mut registry) = self.0.try_lock() else {
+            return Arc::new(create());
+        };
+        let pools = registry.get_or_insert_with(HashMap::new);
+        pools.retain(|_, pool| pool.strong_count() > 0);
+        let key = (std::process::id(), max_bytes);
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            return pool;
         }
-        if loads.len() == loads.capacity() {
-            loads.retain(|_, load| load.strong_count() > 0);
-            // Leave room between sweeps even when almost every entry is live.
-            let spare = loads.len() / 2;
-            loads.reserve(spare);
-        }
-        let load = Arc::new(OnceCell::new());
-        loads.insert(key.clone(), Arc::downgrade(&load));
-        load
+        let pool = Arc::new(create());
+        pools.insert(key, Arc::downgrade(&pool));
+        pool
     }
 }
+
+const IMMUTABLE_FILE_ID_LIMIT: usize = 16_384;
 
 struct Entry {
     load: Arc<Load>,
@@ -93,6 +104,8 @@ struct State<K> {
 pub(crate) struct FileMetadataCache<K> {
     max_bytes: usize,
     state: Mutex<State<K>>,
+    shared: bool,
+    file_ids: OnceLock<Mutex<LruCache<String, uuid::Uuid>>>,
 }
 
 struct EntryGuard<'a, K: Eq + Hash> {
@@ -127,8 +140,14 @@ fn typed<V: Send + Sync + 'static>(value: &Value) -> Arc<V> {
 
 impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
     pub(crate) fn new(max_bytes: usize) -> Self {
+        Self::with_sharing(max_bytes, false)
+    }
+
+    pub(super) fn with_sharing(max_bytes: usize, shared: bool) -> Self {
         Self {
             max_bytes,
+            shared,
+            file_ids: OnceLock::new(),
             state: Mutex::new(State {
                 entries: LruCache::unbounded(),
                 pending: HashMap::new(),
@@ -139,6 +158,58 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 
     pub(crate) fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// A generation belongs to the pool, so a replacement by any participant
+    /// also invalidates other catalogs' hits and loads still in flight.
+    pub(super) fn file_id(&self, reader: &dyn super::FileRead, key: &str) -> String {
+        let (prefix, path) = reader
+            .file_format_metadata_cache()
+            .and_then(|ctx| ctx.downcast_ref::<super::FileFormatMetadataCacheContext>())
+            .map_or(("", key), |ctx| ctx.split_memory_key(key));
+        let mut ids = self
+            .file_ids
+            .get_or_init(|| {
+                Mutex::new(LruCache::new(
+                    NonZeroUsize::new(IMMUTABLE_FILE_ID_LIMIT).unwrap(),
+                ))
+            })
+            .lock()
+            .unwrap();
+        let id = match ids.get(path) {
+            Some(id) => *id,
+            None => {
+                let id = uuid::Uuid::new_v4();
+                ids.put(path.to_owned(), id);
+                id
+            }
+        };
+        drop(ids);
+        format!("{prefix}{id}")
+    }
+
+    pub(super) fn invalidate_file(&self, path: &str) {
+        if let Some(ids) = self.file_ids.get() {
+            ids.lock().unwrap().pop(path);
+        }
+    }
+
+    pub(super) fn invalidate_prefix(&self, prefix: &str) {
+        if let Some(ids) = self.file_ids.get() {
+            let mut ids = ids.lock().unwrap();
+            let paths: Vec<_> = ids
+                .iter()
+                .filter(|(path, _)| path.starts_with(prefix))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in paths {
+                ids.pop(&path);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -223,24 +294,6 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         V: Send + Sync + 'static,
         Fut: Future<Output = Result<Arc<V>, E>>,
     {
-        self.load(key, key_heap_bytes, load, admitted_weight, |_| {
-            Arc::new(OnceCell::new())
-        })
-        .await
-    }
-
-    async fn load<V, E, Fut>(
-        &self,
-        key: Option<K>,
-        key_heap_bytes: usize,
-        load: impl FnOnce() -> Fut,
-        admitted_weight: impl FnOnce(&V) -> Option<usize>,
-        acquire: impl FnOnce(&Key<K>) -> Arc<Load>,
-    ) -> Result<Arc<V>, E>
-    where
-        V: Send + Sync + 'static,
-        Fut: Future<Output = Result<Arc<V>, E>>,
-    {
         let Some(key) = key else {
             return load().await;
         };
@@ -257,7 +310,7 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
                 ));
             }
             let pending = state.pending.entry(key.clone()).or_insert_with(|| Pending {
-                load: acquire(&key),
+                load: Arc::new(OnceCell::new()),
                 users: 0,
             });
             pending.users += 1;
@@ -296,26 +349,25 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 }
 
 impl FileMetadataCache<FormatKey> {
-    pub(crate) async fn load_parquet<V, E, Fut>(
+    pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<String> {
+        let file = reader.cache_key().filter(|key| !key.is_empty())?;
+        Some(if self.shared {
+            self.file_id(reader, file)
+        } else {
+            file.to_owned()
+        })
+    }
+
+    pub(crate) async fn can_reuse(
         &self,
-        key: Option<FormatKey>,
-        key_heap_bytes: usize,
-        shared: Option<&SharedParquetLoads>,
-        load: impl FnOnce() -> Fut,
-        weight: impl FnOnce(&V) -> usize,
-    ) -> Result<Arc<V>, E>
-    where
-        V: Send + Sync + 'static,
-        Fut: Future<Output = Result<Arc<V>, E>>,
-    {
-        self.load(
-            key,
-            key_heap_bytes,
-            load,
-            |v| Some(weight(v)),
-            |key| shared.map_or_else(|| Arc::new(OnceCell::new()), |loads| loads.acquire(key)),
-        )
-        .await
+        reader: &dyn super::FileRead,
+        loaded: bool,
+    ) -> crate::Result<bool> {
+        if self.shared && !loaded {
+            reader.check_shared_metadata_access().await
+        } else {
+            Ok(true)
+        }
     }
 }
 
@@ -328,11 +380,16 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn formats_evict_in_access_order_and_only_parquet_reuses_a_shared_load() {
-        let shared = SharedParquetLoads::default();
+    async fn shared_formats_use_one_budget_and_eviction_order() {
+        let shared = SharedCacheRegistry::new();
         let weight = FileMetadataCache::<FormatKey>::entry_weight(1, 1024);
-        let first = FileMetadataCache::new(2 * weight);
-        let second = FileMetadataCache::new(2 * weight);
+        let acquire = || {
+            shared.acquire(2 * weight, || {
+                FileMetadataCache::with_sharing(2 * weight, true)
+            })
+        };
+        let first = acquire();
+        let second = acquire();
         let parquet = FormatKey::Parquet {
             file: "f".into(),
             size: 1,
@@ -349,11 +406,11 @@ mod tests {
         };
         let load = || async { Ok::<_, Infallible>(Arc::new(42u64)) };
         let a = first
-            .load_parquet(Some(parquet.clone()), 1, Some(&shared), load, |_| 1024)
+            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
             .await
             .unwrap();
         let b = second
-            .load_parquet(Some(parquet.clone()), 1, Some(&shared), load, |_| 1024)
+            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&a, &b));
@@ -365,26 +422,26 @@ mod tests {
             .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
             .await
             .unwrap();
-        assert!(!Arc::ptr_eq(&r, &other));
+        assert!(Arc::ptr_eq(&r, &other));
         assert_eq!(first.retained_bytes(), 2 * weight);
         assert_eq!(second.retained_bytes(), 2 * weight);
-        // Touch Parquet before admitting BLOB. Only the first catalog's cold ROW is evicted.
+        // Touch Parquet before admitting BLOB. Both catalogs see the same eviction.
         assert!(first.get::<u64>(parquet.clone()).is_some());
         first
             .get_or_try_insert_with(Some(blob.clone()), 1, load, |_| 1024)
             .await
             .unwrap();
         assert!(!first.contains::<u64>(row.clone()));
-        assert!(second.contains::<u64>(row));
+        assert!(!second.contains::<u64>(row));
         assert!(first.contains::<u64>(parquet.clone()));
         assert!(first.contains::<u64>(blob.clone()));
-        assert!(!second.contains::<u64>(blob));
-        // Once both LRUs release the entry the weak index cannot serve it.
+        assert!(second.contains::<u64>(blob));
+        // The weak registry releases the pool with its last owner.
         drop(first);
         drop(second);
-        let third = FileMetadataCache::new(2 * weight);
+        let third = acquire();
         let c = third
-            .load_parquet(Some(parquet), 1, Some(&shared), load, |_| 1024)
+            .get_or_try_insert_with(Some(parquet), 1, load, |_| 1024)
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(&a, &c));

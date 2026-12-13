@@ -181,23 +181,31 @@ async fn load_cached_row_file_metadata(
     reader: &dyn FileRead,
     file_size: u64,
 ) -> crate::Result<Arc<RowFileMetadata>> {
-    let file = reader.cache_key().filter(|key| !key.is_empty());
+    let file = cache.format_file_key(reader);
+    let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
     let key = file.map(|file| FormatKey::Row {
-        file: file.to_string(),
+        file,
         // ROW sidecars are immutable; size separates supported replacements.
         size: file_size,
     });
-    let key_heap_bytes = file.map_or(0, str::len);
-    cache
+    let mut loaded = false;
+    let metadata = cache
         .get_or_try_insert_with(
             key,
             key_heap_bytes,
-            || load_row_file_metadata(reader, file_size),
+            || {
+                loaded = true;
+                load_row_file_metadata(reader, file_size)
+            },
             |metadata| {
                 std::mem::size_of::<RowFileMetadata>().saturating_add(metadata.index.heap_bytes())
             },
         )
-        .await
+        .await?;
+    if !cache.can_reuse(reader, loaded).await? {
+        return load_row_file_metadata(reader, file_size).await;
+    }
+    Ok(metadata)
 }
 
 impl RowFormatWriter {
@@ -4079,6 +4087,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileRead for CountingFileRead {
+        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
+            Ok(true)
+        }
+
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.bytes.slice(range.start as usize..range.end as usize))
@@ -4119,6 +4131,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    }
+
+    #[tokio::test]
+    async fn row_metadata_is_shared_across_opted_in_catalogs() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "arrow::format::row::tests::row_metadata_is_shared_across_opted_in_catalogs",
+        ) {
+            return;
+        }
+        let props = HashMap::from([(
+            crate::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
+            "true".to_string(),
+        )]);
+        let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
+        let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let key = Some("storage/shared.row");
+        read_counted_fixture(first, key, reads.clone()).await;
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
+        read_counted_fixture(second, key, reads.clone()).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

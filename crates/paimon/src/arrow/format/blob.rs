@@ -1770,10 +1770,11 @@ impl BlobFileIndex {
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        let file = reader.cache_key().filter(|key| !key.is_empty());
-        let key_heap_bytes = file.map_or(0, str::len);
+        let file = cache.format_file_key(reader);
+        let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+        let mut loaded = false;
         let cache_key = file.map(|file| FormatKey::Blob {
-            file: file.to_owned(),
+            file,
             size: file_size,
         });
         let load = cache
@@ -1781,6 +1782,7 @@ impl BlobFileIndex {
                 cache_key,
                 key_heap_bytes,
                 || async {
+                    loaded = true;
                     Ok::<_, std::convert::Infallible>(Arc::new(
                         Self::load(reader, file_size)
                             .await
@@ -1796,6 +1798,9 @@ impl BlobFileIndex {
             )
             .await
             .unwrap();
+        if !cache.can_reuse(reader, loaded).await? {
+            return Ok(Arc::new(Self::load(reader, file_size).await?));
+        }
         match load.as_ref() {
             Ok(index) => Ok(Arc::clone(index)),
             Err(error) => Err(clone_blob_index_error(error)),
@@ -2674,6 +2679,35 @@ mod tests {
         assert_eq!(first_reader.num_rows(), second_reader.num_rows());
         assert_eq!(first.ranges().len(), 1);
         assert!(second.ranges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_blob_index_checks_access_and_reuses_the_decoded_index() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "arrow::format::blob::tests::shared_blob_index_checks_access_and_reuses_the_decoded_index",
+        ) {
+            return;
+        }
+        let props = std::collections::HashMap::from([(
+            crate::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
+            "true".to_string(),
+        )]);
+        let data = Bytes::from(load_blob_fixture("blob-basic.blob"));
+        let reader = || {
+            TrackingFileRead::new(data.clone()).with_blob_index_cache(
+                "storage/shared.blob",
+                FileFormatMetadataCacheContext::from_props(&props).unwrap(),
+            )
+        };
+        let first = reader();
+        let second = reader();
+        let size = data.len() as u64;
+        let a = BlobFileIndex::load_cached(&first, size).await.unwrap();
+        let b = BlobFileIndex::load_cached(&second, size).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(second.ranges(), vec![0..1]);
+        let denied = reader().with_io_failure();
+        assert!(BlobFileIndex::load_cached(&denied, size).await.is_err());
     }
 
     #[tokio::test]
@@ -4998,6 +5032,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileRead for TrackingFileRead {
+        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
+            self.read(0..1).await?;
+            Ok(true)
+        }
+
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
             self.ranges.lock().unwrap().push(range.clone());
             let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;

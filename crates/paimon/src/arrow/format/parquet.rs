@@ -25,7 +25,7 @@ use crate::arrow::read_budget::ReadPermit;
 use crate::arrow::shredding::map::MapShreddingReadPlan;
 use crate::arrow::shredding::ShreddingReadPlan;
 use crate::arrow::{ReadBudget, RowFilter, RowFilterContext};
-use crate::io::metadata_cache::{FileMetadataCache, FormatKey, SharedParquetLoads};
+use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileRead, OutputFile};
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
@@ -3132,25 +3132,23 @@ async fn load_cached_parquet_metadata(
     cache: &FileMetadataCache<FormatKey>,
     reader: &mut ArrowFileReader,
     options: Option<&ArrowReaderOptions>,
-    shared: Option<&SharedParquetLoads>,
 ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
     let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
     let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
-    let file = reader.r.cache_key().filter(|key| !key.is_empty());
+    let file = cache.format_file_key(reader.r.as_ref());
+    let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
     let key = file.map(|file| FormatKey::Parquet {
-        file: file.to_string(),
+        file,
         // Paimon data files are immutable; size separates supported replacements.
         size: reader.file_size,
         column_index: page_index_policy_tag(column_index),
         offset_index: page_index_policy_tag(offset_index),
     });
-    let key_heap_bytes = file.map_or(0, str::len);
     let mut loaded = false;
     let metadata = cache
-        .load_parquet(
+        .get_or_try_insert_with(
             key,
             key_heap_bytes,
-            shared,
             || {
                 loaded = true;
                 reader.load_metadata(options)
@@ -3162,13 +3160,10 @@ async fn load_cached_parquet_metadata(
             },
         )
         .await?;
-    if shared.is_some()
-        && !loaded
-        && !reader
-            .r
-            .check_shared_metadata_access()
-            .await
-            .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))?
+    if !cache
+        .can_reuse(reader.r.as_ref(), loaded)
+        .await
+        .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))?
     {
         return reader.load_metadata(options).await;
     }
@@ -3408,8 +3403,7 @@ impl AsyncFileReader for ArrowFileReader {
             let Some(cache) = context.metadata_cache() else {
                 return self.load_metadata(options.as_ref()).await;
             };
-            let shared = context.shared_parquet();
-            load_cached_parquet_metadata(&cache, self, options.as_ref(), shared.as_deref()).await
+            load_cached_parquet_metadata(&cache, self, options.as_ref()).await
         })
     }
 }

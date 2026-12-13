@@ -16,7 +16,7 @@
 // under the License.
 
 use super::index_cache::GlobalIndexCacheContext;
-use super::metadata_cache::{FileMetadataCache, FormatKey, SharedParquetLoads};
+use super::metadata_cache::{FileMetadataCache, FormatKey, SharedCacheRegistry};
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
 use lru::LruCache;
@@ -133,26 +133,11 @@ pub struct FileIO {
 const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const ROW_SIDECAR_SIZE_CACHE_MAX_ENTRIES: usize = 4096;
-const IMMUTABLE_FILE_ID_LIMIT: usize = 16_384;
 
-type ParquetMetadataRegistry = HashMap<(u32, usize), std::sync::Weak<SharedParquetLoads>>;
-static SHARED_PARQUET_LOADS: Mutex<Option<ParquetMetadataRegistry>> = Mutex::new(None);
-
-fn shared_parquet_loads(max_bytes: usize) -> Arc<SharedParquetLoads> {
-    // Sharing is best-effort; never wait on a registry lock inherited by fork.
-    let Ok(mut registry) = SHARED_PARQUET_LOADS.try_lock() else {
-        return Arc::default();
-    };
-    let slots = registry.get_or_insert_with(HashMap::new);
-    slots.retain(|_, slot| slot.strong_count() > 0);
-    let key = (std::process::id(), max_bytes);
-    if let Some(slot) = slots.get(&key).and_then(std::sync::Weak::upgrade) {
-        return slot;
-    }
-    let slot = Arc::<SharedParquetLoads>::default();
-    slots.insert(key, Arc::downgrade(&slot));
-    slot
-}
+static SHARED_FORMAT_CACHES: SharedCacheRegistry<FileMetadataCache<FormatKey>> =
+    SharedCacheRegistry::new();
+static SHARED_INDEX_CACHES: SharedCacheRegistry<GlobalIndexCacheContext> =
+    SharedCacheRegistry::new();
 
 #[cfg(test)]
 pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
@@ -177,10 +162,8 @@ pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
 pub(crate) struct FileFormatMetadataCacheContext {
     max_bytes: usize,
     cache: Arc<FileMetadataCache<FormatKey>>,
-    shared_parquet: Option<Arc<SharedParquetLoads>>,
     process_id: u32,
     memory_prefix: String,
-    file_ids: OnceLock<Mutex<LruCache<String, uuid::Uuid>>>,
     row_sidecar_sizes: OnceLock<Mutex<LruCache<String, u64>>>,
 }
 
@@ -208,6 +191,15 @@ fn cache_size_bytes(
         })
 }
 
+fn cache_shared(props: &HashMap<String, String>, option: &str) -> crate::Result<bool> {
+    let Some(value) = props.get(option) else {
+        return Ok(false);
+    };
+    value.parse().map_err(|_| Error::ConfigInvalid {
+        message: format!("Invalid value for {option}: {value}"),
+    })
+}
+
 impl GlobalIndexCacheContext {
     fn from_props(props: &HashMap<String, String>) -> crate::Result<Arc<Self>> {
         let max_bytes = cache_size_bytes(
@@ -215,7 +207,12 @@ impl GlobalIndexCacheContext {
             CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE,
             DEFAULT_GLOBAL_INDEX_CACHE_MAX_BYTES,
         )?;
-        Ok(Arc::new(Self::new(max_bytes)))
+        let shared = cache_shared(props, CatalogOptions::GLOBAL_INDEX_CACHE_SHARED)?;
+        Ok(if shared && max_bytes > 0 {
+            SHARED_INDEX_CACHES.acquire(max_bytes, || Self::with_sharing(max_bytes, true))
+        } else {
+            Arc::new(Self::new(max_bytes))
+        })
     }
 }
 
@@ -226,25 +223,19 @@ impl FileFormatMetadataCacheContext {
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
             DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES,
         )?;
-        let shared = props
-            .get(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED)
-            .map(|value| {
-                value.parse::<bool>().map_err(|_| Error::ConfigInvalid {
-                    message: format!(
-                        "Invalid value for {}: {value}",
-                        CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED
-                    ),
-                })
+        let shared = cache_shared(props, CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED)?;
+        let cache = if shared && max_bytes > 0 {
+            SHARED_FORMAT_CACHES.acquire(max_bytes, || {
+                FileMetadataCache::with_sharing(max_bytes, true)
             })
-            .transpose()?
-            .unwrap_or(false);
+        } else {
+            Arc::new(FileMetadataCache::new(max_bytes))
+        };
         Ok(Arc::new(Self {
             max_bytes,
-            cache: Arc::new(FileMetadataCache::new(max_bytes)),
-            shared_parquet: (shared && max_bytes > 0).then(|| shared_parquet_loads(max_bytes)),
+            cache,
             process_id: std::process::id(),
             memory_prefix: format!("{}:", uuid::Uuid::new_v4()),
-            file_ids: OnceLock::new(),
             row_sidecar_sizes: OnceLock::new(),
         }))
     }
@@ -253,54 +244,11 @@ impl FileFormatMetadataCacheContext {
         self.max_bytes
     }
 
-    /// Only paths actually used by a decoded index get a generation. Losing
-    /// an ID (mutation or LRU eviction) makes even in-flight old loads
-    /// unreachable to new readers, without scanning the block caches.
-    pub(crate) fn immutable_file_id(&self, key: &str) -> Option<uuid::Uuid> {
-        if self.process_id != std::process::id() {
-            return None;
-        }
-        let path = key.strip_prefix(&self.memory_prefix).unwrap_or(key);
-        let mut ids = self
-            .file_ids
-            .get_or_init(|| {
-                Mutex::new(LruCache::new(
-                    NonZeroUsize::new(IMMUTABLE_FILE_ID_LIMIT).unwrap(),
-                ))
-            })
-            .lock()
-            .unwrap();
-        if let Some(id) = ids.get(path) {
-            return Some(*id);
-        }
-        let id = uuid::Uuid::new_v4();
-        ids.put(path.to_owned(), id);
-        Some(id)
-    }
-
-    fn invalidate_file_id(&self, path: &str) {
-        if self.process_id == std::process::id() {
-            if let Some(ids) = self.file_ids.get() {
-                ids.lock().unwrap().pop(path);
-            }
-        }
-    }
-
-    fn invalidate_file_prefix(&self, prefix: &str) {
-        if self.process_id != std::process::id() {
-            return;
-        }
-        if let Some(ids) = self.file_ids.get() {
-            let mut ids = ids.lock().unwrap();
-            let paths = ids
-                .iter()
-                .filter(|(path, _)| path.starts_with(prefix))
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            for path in paths {
-                ids.pop(&path);
-            }
-        }
+    // Memory operators can recycle addresses. Keep their generated keys
+    // context-local while invalidating by the original storage path.
+    pub(super) fn split_memory_key<'a>(&'a self, key: &'a str) -> (&'a str, &'a str) {
+        key.strip_prefix(&self.memory_prefix)
+            .map_or(("", key), |path| (&self.memory_prefix, path))
     }
 
     fn row_sidecar_size(&self, key: &str) -> Option<u64> {
@@ -360,13 +308,6 @@ impl FileFormatMetadataCacheContext {
         (self.max_bytes > 0 && self.process_id == std::process::id())
             .then(|| Arc::clone(&self.cache))
     }
-
-    pub(crate) fn shared_parquet(&self) -> Option<Arc<SharedParquetLoads>> {
-        if self.process_id != std::process::id() {
-            return None;
-        }
-        self.shared_parquet.clone()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +317,24 @@ pub(crate) struct FileIOCacheContext {
 }
 
 impl FileIOCacheContext {
+    fn invalidate_file(&self, path: &str) {
+        let format = &self.file_format_metadata_cache;
+        if format.process_id == std::process::id() {
+            self.global_index_cache.entries.invalidate_file(path);
+            format.cache.invalidate_file(path);
+            format.invalidate_row_sidecar_size(path);
+        }
+    }
+
+    fn invalidate_prefix(&self, path: &str) {
+        let format = &self.file_format_metadata_cache;
+        if format.process_id == std::process::id() {
+            self.global_index_cache.entries.invalidate_prefix(path);
+            format.cache.invalidate_prefix(path);
+            format.invalidate_row_sidecar_prefix(path);
+        }
+    }
+
     pub(crate) fn from_props(props: &HashMap<String, String>) -> crate::Result<Self> {
         Ok(Self {
             file_format_metadata_cache: FileFormatMetadataCacheContext::from_props(props)?,
@@ -612,7 +571,7 @@ impl FileIO {
         Ok(OutputFile {
             source: self.file_source(path)?,
             path: path.to_string(),
-            file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
+            cache_context: self.cache_context(),
             cache: self
                 .cache
                 .as_ref()
@@ -845,10 +804,7 @@ impl FileIO {
             Error::from_opendal_with_context(error, format!("Failed to delete file '{path}'"))
         })?;
         if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_file_id(cache_path);
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_size(cache_path);
+            self.cache_context().invalidate_file(cache_path);
         }
         if let (Some(cache), Some(cache_path)) = (
             self.cache.as_ref().filter(|cache| cache.is_cacheable(path)),
@@ -880,10 +836,7 @@ impl FileIO {
                 )
             })?;
         if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_file_prefix(cache_path);
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_prefix(cache_path);
+            self.cache_context().invalidate_prefix(cache_path);
         }
         if let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) {
             cache.invalidate_prefix(&cache_path).await?;
@@ -1120,7 +1073,7 @@ impl FileIO {
             .into_iter()
             .flatten()
         {
-            self.file_format_metadata_cache.invalidate_file_prefix(path);
+            self.cache_context().invalidate_prefix(path);
         }
         if let Some(invalidation) = shared_invalidation {
             invalidation.finish().await;
@@ -1387,9 +1340,9 @@ impl FileIOBuilder {
 pub trait FileRead: Send + Sync + Unpin + 'static {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes>;
 
-    /// Check current access before reusing metadata from another context.
+    /// Check current access before reusing metadata or indexes across contexts.
     /// Implementations must bypass data caches and propagate storage errors.
-    /// Returning false disables cross-context metadata reuse for this reader.
+    /// Returning false disables cross-context reuse for this reader.
     #[doc(hidden)]
     async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
         Ok(false)
@@ -1511,7 +1464,7 @@ impl FileWrite for opendal::Writer {
 #[derive(Clone)]
 struct CacheInvalidation {
     cache: Option<Arc<LocalCache>>,
-    metadata: Arc<FileFormatMetadataCacheContext>,
+    metadata: FileIOCacheContext,
     path: String,
 }
 
@@ -1521,7 +1474,7 @@ impl CacheInvalidation {
             Some(cache) => cache.invalidate_path(&self.path).await,
             None => Ok(()),
         };
-        self.metadata.invalidate_file_id(&self.path);
+        self.metadata.invalidate_file(&self.path);
         result
     }
 
@@ -2029,7 +1982,7 @@ impl InputFile {
 pub struct OutputFile {
     source: FileSource,
     path: String,
-    file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
+    cache_context: FileIOCacheContext,
     cache: Option<Arc<LocalCache>>,
 }
 
@@ -2048,7 +2001,7 @@ impl OutputFile {
         InputFile {
             source: self.source,
             path: self.path,
-            file_format_metadata_cache: self.file_format_metadata_cache,
+            file_format_metadata_cache: self.cache_context.file_format_metadata_cache,
             cache,
         }
     }
@@ -2107,7 +2060,7 @@ impl OutputFile {
     fn invalidation_target(&self, path: String) -> CacheInvalidation {
         CacheInvalidation {
             cache: self.cache.clone(),
-            metadata: Arc::clone(&self.file_format_metadata_cache),
+            metadata: self.cache_context.clone(),
             path,
         }
     }
@@ -3806,6 +3759,127 @@ mod input_output_test {
     }
 
     #[test]
+    fn catalog_cache_sharing_is_independent_and_budget_scoped() {
+        if !run_isolated_metadata_cache_test(
+            "io::file_io::input_output_test::catalog_cache_sharing_is_independent_and_budget_scoped",
+        ) {
+            return;
+        }
+        let build = |index: &str, format: &str, index_size: &str, format_size: &str| {
+            FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, index)
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, format)
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_MAX_SIZE, index_size)
+                .with_prop(
+                    CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
+                    format_size,
+                )
+                .build()
+        };
+        assert!(build("invalid", "false", "0", "1").is_err());
+        let both = build("true", "true", "64 MiB", "64 MiB").unwrap();
+        let index = build("true", "false", "64 MiB", "64 MiB").unwrap();
+        let format = build("false", "true", "64 MiB", "64 MiB").unwrap();
+        let check = |other: &FileIO, share_index, share_format| {
+            assert_eq!(
+                Arc::ptr_eq(&both.global_index_cache, &other.global_index_cache),
+                share_index
+            );
+            assert_eq!(
+                Arc::ptr_eq(
+                    &both.file_format_metadata_cache.cache,
+                    &other.file_format_metadata_cache.cache
+                ),
+                share_format
+            );
+        };
+        check(&setup_memory_file_io(), false, false);
+        check(&index, true, false);
+        check(&format, false, true);
+        check(
+            &build("true", "true", "64 MiB", "1 MiB").unwrap(),
+            true,
+            false,
+        );
+        check(
+            &build("true", "true", "1 MiB", "64 MiB").unwrap(),
+            false,
+            true,
+        );
+        let disabled = build("true", "true", "0", "0").unwrap();
+        check(&disabled, false, false);
+        assert!(!disabled.global_index_cache.entries.is_shared());
+        assert!(disabled
+            .file_format_metadata_cache
+            .metadata_cache()
+            .is_none());
+        let weak = Arc::downgrade(&both.global_index_cache);
+        drop(both);
+        drop(index);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn shared_pools_follow_writes_renames_and_deletes_across_catalogs() {
+        if !run_isolated_metadata_cache_test(
+            "io::file_io::input_output_test::shared_pools_follow_writes_renames_and_deletes_across_catalogs",
+        ) {
+            return;
+        }
+        let build = || {
+            FileIOBuilder::new("file")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CACHE_SHARED, "true")
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true")
+                .build()
+                .unwrap()
+        };
+        let writer = build();
+        let reader = build();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let path = path.to_str().unwrap();
+        let renamed = format!("{path}.renamed");
+        let keys = || async {
+            let input = reader.new_input(path).unwrap().reader().await.unwrap();
+            let (_, id) = reader
+                .global_index_cache
+                .context()
+                .for_file(&input, 3)
+                .await
+                .unwrap();
+            let format = reader
+                .file_format_metadata_cache
+                .cache
+                .format_file_key(&input)
+                .unwrap();
+            (id, format)
+        };
+        let output = writer.new_output(path).unwrap();
+        let write = |data| output.write(Bytes::from_static(data));
+        write(b"abc").await.unwrap();
+        let mut before = keys().await;
+        assert_eq!(before, keys().await);
+        for mutation in 0..3 {
+            match mutation {
+                0 => write(b"xyz").await.unwrap(),
+                1 => {
+                    writer.rename(path, &renamed).await.unwrap();
+                    writer.rename(&renamed, path).await.unwrap();
+                }
+                _ => {
+                    writer.delete_file(path).await.unwrap();
+                    write(b"abc").await.unwrap();
+                }
+            }
+            let after = keys().await;
+            assert_ne!(before.0, after.0);
+            assert_ne!(before.1, after.1);
+            before = after;
+        }
+    }
+
+    #[test]
     fn test_shared_metadata_cache_budget_lifetime_and_format_isolation() {
         if !run_isolated_metadata_cache_test(
             "io::file_io::input_output_test::test_shared_metadata_cache_budget_lifetime_and_format_isolation",
@@ -3824,19 +3898,22 @@ mod input_output_test {
         ]);
         let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(!Arc::ptr_eq(&first.cache, &second.cache));
-        assert!(Arc::ptr_eq(
-            first.shared_parquet.as_ref().unwrap(),
-            second.shared_parquet.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&first.cache, &second.cache));
+        assert_ne!(first.memory_prefix, second.memory_prefix);
+        let different = FileFormatMetadataCacheContext::from_props(&HashMap::from([(
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
+            "true".to_string(),
+        )]))
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first.cache, &different.cache));
         props.insert(
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
             "0".to_string(),
         );
         let zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         assert!(zero.metadata_cache().is_none());
-        assert!(zero.shared_parquet().is_none());
-        let weak = Arc::downgrade(first.shared_parquet.as_ref().unwrap());
+        assert!(!zero.cache.is_shared());
+        let weak = Arc::downgrade(&first.cache);
         drop(first);
         drop(second);
         assert!(weak.upgrade().is_none());
@@ -3854,7 +3931,7 @@ mod input_output_test {
             "true".to_string(),
         )]);
         let shared = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let guard = SHARED_PARQUET_LOADS.lock().unwrap();
+        let guard = SHARED_FORMAT_CACHES.lock_for_test();
         let (tx, rx) = std::sync::mpsc::channel();
         let concurrent_props = props.clone();
         let constructor = std::thread::spawn(move || {
@@ -3870,15 +3947,9 @@ mod input_output_test {
         let fallback = fallback
             .expect("cache construction must not wait for the registry lock")
             .unwrap();
-        assert!(!Arc::ptr_eq(
-            shared.shared_parquet.as_ref().unwrap(),
-            fallback.shared_parquet.as_ref().unwrap()
-        ));
+        assert!(!Arc::ptr_eq(&shared.cache, &fallback.cache));
         let available = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(Arc::ptr_eq(
-            shared.shared_parquet.as_ref().unwrap(),
-            available.shared_parquet.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&shared.cache, &available.cache));
     }
 
     #[test]
@@ -3899,13 +3970,14 @@ mod input_output_test {
             return;
         }
         // The child must not wait for a lock whose owning thread stayed in the parent.
-        let guard = SHARED_PARQUET_LOADS.lock().unwrap();
+        let guard = SHARED_FORMAT_CACHES.lock_for_test();
         unsafe {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
                 libc::alarm(3);
-                let _slot = shared_parquet_loads(123456);
+                let _slot = SHARED_FORMAT_CACHES
+                    .acquire(123456, || FileMetadataCache::with_sharing(123456, true));
                 libc::_exit(0);
             }
             let mut status = 0;
@@ -3922,7 +3994,6 @@ mod input_output_test {
         assert!(context.metadata_cache().is_some());
         Arc::get_mut(&mut context).unwrap().process_id = 0;
         assert!(context.metadata_cache().is_none());
-        assert!(context.shared_parquet().is_none());
     }
 
     #[test]

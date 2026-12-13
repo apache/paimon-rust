@@ -2139,8 +2139,10 @@ global-index files, even when the local disk cache already holds the file
 bytes. BTree caches the footer, index block and data blocks. Bitmap and
 multivalue cache footers, dictionary indexes and dictionary
 blocks. Each query still reads its matching Roaring bitmaps on demand.
-Readers without a stable file identity skip reuse across scans. Independent
-catalogs have separate caches.
+Readers without a stable file identity skip reuse across scans. Catalogs
+have separate caches by default. Set `cache.global-index.shared` to
+`true` on catalogs in the same process to share one LRU when their index
+budgets match. Each shared index file open checks storage access once.
 
 Set the [catalog option](getting-started.md#in-memory-metadata-and-global-index-caches)
 `cache.global-index.max-size` to control the combined decoded index cache
