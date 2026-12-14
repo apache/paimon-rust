@@ -180,7 +180,6 @@ pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
 
 pub(crate) struct FileFormatMetadataCacheContext {
     max_bytes: usize,
-    shared: bool,
     cache: Arc<ParquetMetadataSlot>,
     row_metadata_cache: OnceLock<Arc<dyn Any + Send + Sync>>,
     process_id: u32,
@@ -232,7 +231,6 @@ impl FileFormatMetadataCacheContext {
         };
         Ok(Arc::new(Self {
             max_bytes,
-            shared,
             cache,
             row_metadata_cache: OnceLock::new(),
             process_id: std::process::id(),
@@ -320,10 +318,6 @@ impl FileFormatMetadataCacheContext {
             Ok(cache) => cache,
             Err(_) => panic!("file-format metadata cache type mismatch"),
         }
-    }
-
-    pub(crate) fn parquet_metadata_is_shared(&self) -> bool {
-        self.shared && self.process_id == std::process::id()
     }
 
     /// ROW footer and block index metadata has its own typed cache. Keep it
@@ -1434,21 +1428,14 @@ impl FileIOBuilder {
 pub trait FileRead: Send + Sync + Unpin + 'static {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes>;
 
-    /// Check current access before reusing metadata from another context.
-    /// Implementations must bypass data caches and propagate storage errors.
-    /// Returning false disables cross-context metadata reuse for this reader.
-    #[doc(hidden)]
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        Ok(false)
-    }
-
     #[doc(hidden)]
     #[deprecated(note = "BLOB index caching no longer uses numeric FileIO namespaces")]
     fn cache_namespace(&self) -> Option<usize> {
         None
     }
 
-    /// Stable identity of an immutable file within one storage context.
+    /// Stable identity of an immutable file. When sharing metadata across
+    /// contexts, include the storage location so distinct files cannot collide.
     fn cache_key(&self) -> Option<&str> {
         None
     }
@@ -1466,11 +1453,6 @@ pub trait FileRead: Send + Sync + Unpin + 'static {
 
 #[async_trait::async_trait]
 impl FileRead for opendal::Reader {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        self.read(0..1).await?;
-        Ok(true)
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         Ok(opendal::Reader::read(self, range).await?.to_bytes())
     }
@@ -1494,13 +1476,6 @@ enum InputFileReader {
 
 #[async_trait::async_trait]
 impl FileRead for InputFileReader {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        match self {
-            Self::Direct { reader, .. } => reader.check_shared_metadata_access().await,
-            Self::Cached { reader, .. } => reader.check_shared_metadata_access().await,
-        }
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         match self {
             Self::Direct { reader, .. } => FileRead::read(reader, range).await,
@@ -3112,6 +3087,29 @@ mod object_storage_path_test {
 
             assert_relative_paths(&file_io, &path, "warehouse/table/data.parquet");
             assert_relative_paths(&file_io, &dir_path, "warehouse/table/");
+        }
+    }
+
+    #[cfg(feature = "storage-azdls")]
+    #[tokio::test]
+    async fn azure_cache_keys_follow_the_account_across_credential_changes() {
+        async fn key(account: &str, option: &str, value: &str) -> String {
+            let path = format!("abfs://fs@{account}.dfs.core.windows.net/data.parquet");
+            let io = FileIOBuilder::new("abfs")
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
+                .with_prop(option, value)
+                .build()
+                .unwrap();
+            let reader = io.new_input(&path).unwrap().reader().await.unwrap();
+            reader.cache_key().unwrap().to_owned()
+        }
+        for option in [
+            "fs.azure.account.key.alpha.dfs.core.windows.net",
+            "fs.azure.sas.fixed.token.alpha",
+        ] {
+            let first = key("alpha", option, "first").await;
+            assert_eq!(first, key("alpha", option, "second").await);
+            assert_ne!(first, key("other", option, "first").await);
         }
     }
 

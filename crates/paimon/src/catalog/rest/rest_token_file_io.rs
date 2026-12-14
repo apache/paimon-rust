@@ -261,6 +261,118 @@ mod tests {
         FileIOCacheContext::from_props(options.to_map()).unwrap()
     }
 
+    // Separate table loads share the catalog caches but can have different grants.
+    async fn cached_table_loads(
+        dir: &std::path::Path,
+        disk: Option<&std::path::Path>,
+        budget: &str,
+    ) -> impl Fn(i64) -> Arc<RESTTokenFileIO> {
+        let mut options = Options::new();
+        options.set(CatalogOptions::URI, "http://localhost:1");
+        options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+        options.set(CatalogOptions::TOKEN, "test-token");
+        let api = Arc::new(RESTApi::new(options.clone(), false).await.unwrap());
+        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
+        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, budget);
+        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        if let Some(disk) = disk {
+            options.set(CatalogOptions::LOCAL_CACHE_DIR, disk.to_string_lossy());
+        }
+        let local = create_local_cache(&options).unwrap();
+        let context = file_io_cache(&options);
+        let path = dir.to_string_lossy().into_owned();
+        move |expiry| {
+            Arc::new(
+                RESTTokenFileIO::new(
+                    Identifier::new("database", "table"),
+                    path.clone(),
+                    options.clone(),
+                    api.clone(),
+                    local.clone(),
+                    context.clone(),
+                )
+                .with_initial_token(RESTToken::new(HashMap::new(), expiry)),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_table_loads_invalidate_the_same_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot-1");
+        let path = path.to_str().unwrap();
+        for cache_dir in [None, Some(disk.path())] {
+            let load = cached_table_loads(dir.path(), cache_dir, "1 MiB").await;
+            let first = load(i64::MAX).build_file_io().await.unwrap();
+            let second = load(i64::MAX - 1).build_file_io().await.unwrap();
+            std::fs::write(path, b"old").unwrap();
+            let input = first.new_input(path).unwrap();
+            assert_eq!(input.read().await.unwrap().as_ref(), b"old");
+            second.delete_file(path).await.unwrap();
+            assert!(input.read().await.is_err());
+            second
+                .new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"new"))
+                .await
+                .unwrap();
+            assert_eq!(input.read().await.unwrap().as_ref(), b"new");
+            second
+                .new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"longer"))
+                .await
+                .unwrap();
+            assert_eq!(input.read().await.unwrap().as_ref(), b"longer");
+            let destination = dir.path().join("snapshot-2");
+            let destination = destination.to_str().unwrap();
+            std::fs::write(destination, b"stale").unwrap();
+            let target = first.new_input(destination).unwrap();
+            assert_eq!(target.read().await.unwrap().as_ref(), b"stale");
+            std::fs::remove_file(destination).unwrap();
+            second.rename(path, destination).await.unwrap();
+            assert!(input.read().await.is_err());
+            assert_eq!(target.read().await.unwrap().as_ref(), b"longer");
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_table_loads_reuse_disk_blocks_across_expiries() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest-1");
+        std::fs::write(&path, b"manifest").unwrap();
+        let load = cached_table_loads(dir.path(), Some(disk.path()), "1 MiB").await;
+        for i in 0..4 {
+            let io = load(i64::MAX - i).build_file_io().await.unwrap();
+            let input = io.new_input(path.to_str().unwrap()).unwrap();
+            assert_eq!(input.read().await.unwrap().as_ref(), b"manifest");
+            if i == 0 {
+                // Subsequent loads must find the same cached size and block.
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_zero_metadata_budget_keeps_local_cache_reuse() {
+        use crate::io::FileRead;
+        let dir = tempfile::tempdir().unwrap();
+        let load = cached_table_loads(dir.path(), None, "0").await;
+        let path = dir.path().join("snapshot-1");
+        std::fs::write(&path, b"data").unwrap();
+        for expiry in [i64::MAX, i64::MAX - 1] {
+            let io = load(expiry).build_file_io().await.unwrap();
+            let input = io.new_input(path.to_str().unwrap()).unwrap();
+            let reader = input.reader().await.unwrap();
+            assert_eq!(reader.read(0..4).await.unwrap().as_ref(), b"data");
+            if expiry == i64::MAX {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_token_file_io_keeps_catalog_local_cache() {
         let table_directory = tempfile::tempdir().unwrap();
@@ -280,6 +392,45 @@ mod tests {
         let file_io = token_file_io.build_file_io().await.unwrap();
 
         assert!(file_io.has_local_cache());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn token_refresh_preserves_the_file_key_on_an_existing_input() {
+        use crate::io::FileRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.parquet");
+        std::fs::write(&file, b"data").unwrap();
+        let (mut options, api, requests, server) = token_api().await;
+        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
+        let initial = HashMap::from([("fs.oss.accessKeyId".to_string(), "first".to_string())]);
+        let provider = Arc::new(
+            RESTTokenFileIO::new(
+                Identifier::new("database", "table"),
+                dir.path().to_string_lossy().into_owned(),
+                options.clone(),
+                api,
+                None,
+                file_io_cache(&options),
+            )
+            .with_initial_token(RESTToken::new(initial, i64::MAX)),
+        );
+        let io = provider.build_file_io().await.unwrap();
+        let input = io.new_input(file.to_str().unwrap()).unwrap();
+        let before = input.reader().await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        provider
+            .state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .token
+            .expire_at_millis = 0;
+        let after = input.reader().await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(before.cache_key().unwrap(), after.cache_key().unwrap());
         server.abort();
     }
 

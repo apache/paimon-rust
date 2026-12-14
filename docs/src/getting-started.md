@@ -489,11 +489,18 @@ eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 ### Parsed Parquet Metadata Cache
 
 Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only equal budgets share
-a pool; this is not a process-wide memory limit. Shared hits perform an uncached
-one-byte storage-access check; readers without that check reload metadata.
-ROW metadata and BLOB indexes remain context-local. This is independent of
-`local-cache.shared`, which shares disk blocks across processes.
+across read contexts in one process (default `false`). Only contexts with the
+same positive metadata budget share a pool. Setting
+`file-format.metadata-cache.max-size=0` disables parsed metadata caching
+and leaves local block caching unchanged.
+
+Entries match by storage and file path, file size and page index policies.
+A cache hit reuses metadata across credentials without a storage request
+or a permission check. Enable sharing only when all readers in the process
+may reuse each other's metadata. Readers without a stable file key skip reuse.
+
+ROW metadata and BLOB indexes remain context-local. The separate
+`local-cache.shared` option controls disk block sharing across processes.
 
 ### BLOB Index Cache
 
