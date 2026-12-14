@@ -159,6 +159,11 @@ fn apply_multivalue_options(map: &mut HashMap<String, String>) {
 }
 
 impl GlobalIndexScanner {
+    #[cfg(test)]
+    pub(super) fn test_index_context(&self) -> &IndexReadContext {
+        &self.index_context
+    }
+
     /// Create a scanner from index manifest entries.
     /// Returns `Ok(None)` if there are no global index entries.
     #[cfg(test)]
@@ -193,6 +198,31 @@ impl GlobalIndexScanner {
         index_entries: &[IndexManifestEntry],
         schema_fields: &[DataField],
         fm_read_options: FMReadOptions,
+    ) -> Result<Option<Self>> {
+        Self::create_with_context(
+            file_io,
+            table_path,
+            global_index_thread_num,
+            btree_fallback_scan_max_size,
+            bitmap_fallback_scan_max_size,
+            index_entries,
+            schema_fields,
+            fm_read_options,
+            Arc::new(file_io.global_index_cache.context()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_with_context(
+        file_io: &FileIO,
+        table_path: &str,
+        global_index_thread_num: usize,
+        btree_fallback_scan_max_size: i64,
+        bitmap_fallback_scan_max_size: i64,
+        index_entries: &[IndexManifestEntry],
+        schema_fields: &[DataField],
+        fm_read_options: FMReadOptions,
+        index_context: Arc<IndexReadContext>,
     ) -> Result<Option<Self>> {
         if global_index_thread_num == 0 {
             return Err(Error::DataInvalid {
@@ -349,7 +379,7 @@ impl GlobalIndexScanner {
             global_index_thread_num,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
-            index_context: Arc::new(file_io.global_index_cache.context()),
+            index_context,
             bitmap_fallback_scan_max_size,
             fm_read_options,
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),

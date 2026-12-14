@@ -369,21 +369,8 @@ mod tests {
     #[tokio::test]
     async fn unkeyed_centroid_fields_share_one_content_budget() {
         use crate::common::CatalogOptions;
-        use crate::io::{FileIOBuilder, FileIOProvider};
+        use crate::io::FileIOBuilder;
         use crate::spec::{FileKind, IndexFileMeta};
-        use std::sync::Arc;
-
-        #[derive(Debug)]
-        struct Provider(opendal::Operator);
-        #[async_trait::async_trait]
-        impl FileIOProvider for Provider {
-            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
-                Ok((
-                    self.0.clone(),
-                    path.strip_prefix("memory:/").unwrap().to_string(),
-                ))
-            }
-        }
 
         let data_type = DataType::Int(IntType::new());
         let cols = ["a", "b", "c", "d"];
@@ -398,9 +385,7 @@ mod tests {
             let mut builder = FileIOBuilder::new("memory")
                 .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "1 KiB");
             if unkeyed {
-                let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
-                    .unwrap();
-                builder = builder.with_provider(Arc::new(Provider(op)));
+                builder = builder.with_provider(crate::io::index_cache::unkeyed_memory_provider());
             }
             let table = Table::new(
                 builder.build().unwrap(),
