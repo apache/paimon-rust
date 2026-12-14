@@ -152,7 +152,7 @@ impl BitmapGlobalIndexReader {
             )),
             PredicateOperator::ArrayContains | PredicateOperator::Eq => {
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.equal(&key, data_type).await
+                self.equal(&key, data_type).await.map(Arc::unwrap_or_clone)
             }
             PredicateOperator::In | PredicateOperator::ArraysOverlap => {
                 self.query_keys(literals, data_type, false).await
@@ -161,7 +161,7 @@ impl BitmapGlobalIndexReader {
             PredicateOperator::NotEq => {
                 let mut result = self.is_not_null().await?;
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                result -= self.equal(&key, data_type).await?;
+                result -= self.equal(&key, data_type).await?.as_ref();
                 Ok(result)
             }
             PredicateOperator::NotIn => {
@@ -301,18 +301,21 @@ impl BitmapGlobalIndexReader {
     }
 
     async fn is_null(&self) -> io::Result<RoaringTreemap> {
-        self.read_bitmap(self.index.footer.null_rows_block).await
+        self.read_bitmap(self.index.footer.null_rows_block)
+            .await
+            .map(Arc::unwrap_or_clone)
     }
 
     async fn is_not_null(&self) -> io::Result<RoaringTreemap> {
         self.read_bitmap(self.index.footer.non_null_rows_block)
             .await
+            .map(Arc::unwrap_or_clone)
     }
 
-    async fn equal(&self, key: &[u8], data_type: &DataType) -> io::Result<RoaringTreemap> {
+    async fn equal(&self, key: &[u8], data_type: &DataType) -> io::Result<Arc<RoaringTreemap>> {
         let cmp = io_key_comparator(data_type);
         let Some(meta) = self.find_dictionary_block_meta(key, &cmp)? else {
-            return Ok(RoaringTreemap::new());
+            return Ok(Arc::default());
         };
         let entries = self.read_dictionary_block(meta.block).await?;
         self.equal_in_block(&entries, key, &cmp).await
@@ -323,7 +326,7 @@ impl BitmapGlobalIndexReader {
         entries: &[DictionaryEntry],
         key: &[u8],
         cmp: &IoKeyComparator<'_>,
-    ) -> io::Result<RoaringTreemap> {
+    ) -> io::Result<Arc<RoaringTreemap>> {
         for entry in entries {
             match cmp(&entry.key, key)? {
                 Ordering::Equal => return self.read_bitmap(entry.bitmap_block).await,
@@ -331,7 +334,7 @@ impl BitmapGlobalIndexReader {
                 Ordering::Less => {}
             }
         }
-        Ok(RoaringTreemap::new())
+        Ok(Arc::default())
     }
 
     async fn query_keys(
@@ -361,9 +364,9 @@ impl BitmapGlobalIndexReader {
             for key in keys {
                 let rows = self.equal_in_block(&entries, &key, &cmp).await?;
                 match &mut result {
-                    None => result = Some(rows),
-                    Some(current) if match_all => *current &= rows,
-                    Some(current) => *current |= rows,
+                    None => result = Some(Arc::unwrap_or_clone(rows)),
+                    Some(current) if match_all => *current &= rows.as_ref(),
+                    Some(current) => *current |= rows.as_ref(),
                 }
             }
         }
@@ -388,7 +391,7 @@ impl BitmapGlobalIndexReader {
         for block_meta in &self.index.dictionary_blocks {
             for entry in self.read_dictionary_block(block_meta.block).await?.iter() {
                 if predicate(&entry.key)? {
-                    result |= self.read_bitmap(entry.bitmap_block).await?;
+                    result |= self.read_bitmap(entry.bitmap_block).await?.as_ref();
                 }
             }
         }
@@ -418,6 +421,10 @@ impl BitmapGlobalIndexReader {
             .and_then(|index| self.index.dictionary_blocks.get(index)))
     }
 
+    fn block_key(&self, block: BlockInfo) -> IndexKey {
+        IndexKey::Block(Arc::clone(&self.cache_key), block.offset, block.length)
+    }
+
     async fn read_dictionary_block(
         &self,
         block: BlockInfo,
@@ -425,11 +432,7 @@ impl BitmapGlobalIndexReader {
         self.cache
             .entries
             .get_or_try_insert_with(
-                Some(IndexKey::Block(
-                    Arc::clone(&self.cache_key),
-                    block.offset,
-                    block.length,
-                )),
+                Some(self.block_key(block)),
                 self.cache_key.len(),
                 || self.load_dictionary_block(block),
                 |entries| {
@@ -470,14 +473,33 @@ impl BitmapGlobalIndexReader {
         Ok(Arc::new(entries))
     }
 
-    async fn read_bitmap(&self, block: BlockInfo) -> io::Result<RoaringTreemap> {
-        let bytes = self
-            .reader
-            .read(block.offset..block.offset + block.length as u64)
+    // Borrow cached postings for set operations and copy only for owned results.
+    async fn read_bitmap(&self, block: BlockInfo) -> io::Result<Arc<RoaringTreemap>> {
+        self.cache
+            .entries
+            .get_or_try_insert_with(
+                Some(self.block_key(block)),
+                self.cache_key.len(),
+                || async {
+                    let bytes = self
+                        .reader
+                        .read(block.offset..block.offset + block.length as u64)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    RoaringTreemap::deserialize_from(bytes.as_ref())
+                        .map(Arc::new)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                },
+                |rows| {
+                    rows.bitmaps()
+                        .fold(std::mem::size_of_val(rows), |total, (_, bitmap)| {
+                            total.saturating_add(crate::common::roaring_bitmap_retained_bytes(
+                                bitmap,
+                            ))
+                        })
+                },
+            )
             .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        RoaringTreemap::deserialize_from(bytes.as_ref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -676,6 +698,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dense_bitmap_fits_content_budget_and_avoids_reread() {
+        let ty = DataType::Int(IntType::new());
+        let values = (0..65536i64)
+            .step_by(2)
+            .map(|i| (Datum::Int(42), i))
+            .collect::<Vec<_>>();
+        let bytes = write_bitmap_bytes(&ty, &values, 1 << 20).await;
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let cache = Arc::new(GlobalIndexCacheContext::new(32768, 32768));
+        let reader = BitmapGlobalIndexReader::open_with_context(
+            Box::new(TrackingFileRead {
+                bytes: Bytes::from(bytes.clone()),
+                ranges: ranges.clone(),
+            }),
+            bytes.len() as u64,
+            &cache.context(),
+        )
+        .await
+        .unwrap();
+        let block = reader
+            .read_dictionary_block(reader.index.dictionary_blocks[0].block)
+            .await
+            .unwrap()[0]
+            .bitmap_block;
+        let posting = reader.read_bitmap(block).await.unwrap();
+        let (_, part) = posting.bitmaps().next().unwrap();
+        let stats = part.statistics();
+        let charged = crate::common::roaring_bitmap_retained_bytes(part);
+        assert_eq!(stats.n_bitset_containers, 1);
+        assert!((8192..9000).contains(&charged));
+        assert_eq!(posting.len(), 32768);
+        ranges.lock().unwrap().clear();
+        let again = reader
+            .query(PredicateOperator::Eq, &[Datum::Int(42)], &ty)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 32768);
+        assert!(
+            ranges.lock().unwrap().is_empty(),
+            "an 8 KiB bitmap was reread with a 32 KiB budget"
+        );
+    }
+
     async fn write_bitmap_bytes(
         data_type: &DataType,
         values: &[(Datum, i64)],
@@ -811,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multivalue_queries_reuse_dictionary_block_reads() {
+    async fn test_multivalue_queries_reuse_dictionary_and_immutable_postings() {
         let data_type = DataType::Int(IntType::new());
         let values = [(Datum::Int(1), 0), (Datum::Int(2), 1), (Datum::Int(3), 2)];
         let bytes = write_bitmap_bytes(&data_type, &values, 1 << 20).await;
@@ -861,15 +927,15 @@ mod tests {
             .await
             .unwrap();
         assert!(contains_all.is_empty());
-        assert_eq!(
-            ranges
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|range| **range == dictionary_range)
-                .count(),
-            0,
-            "the reader should retain parsed dictionary blocks across predicates"
+        // The intersection must leave the cached first posting intact.
+        let again = reader
+            .query(PredicateOperator::Eq, &[Datum::Int(1)], &data_type)
+            .await
+            .unwrap();
+        assert_eq!(again.iter().collect::<Vec<_>>(), vec![0]);
+        assert!(
+            ranges.lock().unwrap().is_empty(),
+            "both predicates should reuse the dictionary and all postings"
         );
     }
 
@@ -1188,7 +1254,7 @@ mod tests {
             let actual_ranges = ranges.lock().unwrap().clone();
             assert_eq!(
                 actual_ranges.len(),
-                if was_cached { 1 } else { 2 },
+                if was_cached { 0 } else { 2 },
                 "{data_type:?}: {op}"
             );
             if !was_cached {

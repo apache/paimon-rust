@@ -53,7 +53,8 @@ impl FileRead for CountingFile {
         let data = self.data.slice(range.start as usize..range.end as usize);
         if self.corrupt_read == Some(attempt) {
             let mut bytes = data.to_vec();
-            *bytes.last_mut().unwrap() ^= 1;
+            // Break the block CRC or inflate the Roaring partition count.
+            bytes[0] ^= 2;
             return Ok(bytes.into());
         }
         Ok(data)
@@ -157,15 +158,14 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
     let independent = FileIOBuilder::new("memory").build().unwrap();
     for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
         let mut file = CountingFile::new(kind).await;
-        // Concurrent opens share footer, directory and data/dictionary block.
-        // Bitmap postings remain per query.
+        // Concurrent opens share the footer, directory, blocks and Bitmap postings.
         for lookup in join_all((0..8).map(|_| file.lookup(&io))).await {
             lookup.unwrap();
         }
-        assert_eq!(file.take_reads(), 3 + 8 * postings);
+        assert_eq!(file.take_reads(), 3 + postings);
         assert_eq!(Arc::strong_count(&file.reads), 1);
         file.lookup(&sibling).await.unwrap();
-        assert_eq!(file.take_reads(), postings);
+        assert_eq!(file.take_reads(), 0);
         file.lookup(&independent).await.unwrap();
         assert_eq!(file.take_reads(), 3 + postings);
         for _ in 0..2 {
@@ -173,7 +173,7 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
             assert_eq!(file.take_reads(), 3 + postings);
         }
         file.lookup(&io).await.unwrap();
-        assert_eq!(file.take_reads(), postings);
+        assert_eq!(file.take_reads(), 0);
 
         // Four anonymous opens use one content budget, with no cross-open hits.
         let io = FileIOBuilder::new("memory")
@@ -216,12 +216,12 @@ async fn shared_indexes_reuse_the_same_file_across_credentials() {
         file.lookup(&first).await.unwrap();
         assert_eq!(file.take_reads(), 3 + postings);
         file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), postings);
+        assert_eq!(file.take_reads(), 0);
         file.key = Some("other.index");
         file.lookup(&second).await.unwrap();
         assert_eq!(file.take_reads(), 3 + postings);
         file.lookup(&first).await.unwrap();
-        assert_eq!(file.take_reads(), postings);
+        assert_eq!(file.take_reads(), 0);
         for key in [None, Some("")] {
             file.key = key;
             for _ in 0..2 {
@@ -262,21 +262,63 @@ async fn metadata_and_content_reuse_are_independent() {
             .unwrap();
         for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
             let file = CountingFile::new(kind).await;
-            // The directory takes two reads, the decoded block takes one.
-            let missing = if metadata { 1 } else { 2 };
+            // The directory takes two reads. Content includes the decoded block and postings.
+            let missing = if metadata { 1 + postings } else { 2 };
             file.lookup(&first).await.unwrap();
             assert_eq!(file.take_reads(), 3 + postings);
             file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), missing + postings);
+            assert_eq!(file.take_reads(), missing);
             file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), postings);
+            assert_eq!(file.take_reads(), 0);
 
             file.lookup(&private).await.unwrap();
             assert_eq!(file.take_reads(), 3 + postings);
             file.lookup(&private).await.unwrap();
-            assert_eq!(file.take_reads(), missing + postings);
+            assert_eq!(file.take_reads(), missing);
         }
     }
+}
+
+#[tokio::test]
+async fn bitmap_dictionary_and_postings_share_one_content_lru() {
+    let file = CountingFile::new(Kind::Bitmap).await;
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    file.lookup(&io).await.unwrap();
+    assert_eq!(file.take_reads(), 4);
+    let combined = io.global_index_cache.content.entries.retained_bytes();
+
+    // Each entry fits alone. Loading the posting evicts the dictionary,
+    // then the next dictionary lookup evicts the posting.
+    let bounded = FileIOBuilder::new("memory")
+        .with_prop(
+            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+            (combined - 1).to_string(),
+        )
+        .build()
+        .unwrap();
+    file.lookup(&bounded).await.unwrap();
+    assert_eq!(file.take_reads(), 4);
+    let retained = bounded.global_index_cache.content.entries.retained_bytes();
+    assert!(retained > 0 && retained < combined);
+    file.lookup(&bounded).await.unwrap();
+    assert_eq!(file.take_reads(), 2);
+}
+
+#[tokio::test]
+async fn failed_bitmap_payloads_can_be_retried() {
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let mut file = CountingFile::new(Kind::Bitmap).await;
+    file.corrupt_read = Some(4);
+    assert_eq!(
+        file.lookup(&io).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(file.take_reads(), 4);
+    file.corrupt_read = None;
+    file.lookup(&io).await.unwrap();
+    assert_eq!(file.take_reads(), 1);
+    file.lookup(&io).await.unwrap();
+    assert_eq!(file.take_reads(), 0);
 }
 
 #[tokio::test]

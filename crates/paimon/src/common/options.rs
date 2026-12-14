@@ -112,7 +112,8 @@ impl CatalogOptions {
     pub const GLOBAL_INDEX_METADATA_CACHE_SHARED: &'static str =
         "cache.global-index-metadata.shared";
 
-    /// Budget for decoded BTree, Bitmap/multivalue and FM blocks (default 128 MiB).
+    /// Budget for decoded BTree and FM blocks, Bitmap/multivalue dictionaries
+    /// and their Roaring bitmaps (default 128 MiB).
     pub const GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-content.max-size";
 
