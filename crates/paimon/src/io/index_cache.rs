@@ -135,13 +135,11 @@ impl IndexReadContext {
                 return catalog.for_key(format!("{size}:{path}"));
             }
         }
-        // Unkeyed readers share a scan-local budget but never each other's entries.
-        let local = self.local.get_or_init(|| {
-            GlobalIndexCacheContext::new(
-                catalog.metadata.max_bytes(),
-                catalog.content.entries.max_bytes(),
-            )
-        });
+        // Each open gets a fresh key. The reader can reuse its blocks, but
+        // no later open can reuse its directory.
+        let local = self
+            .local
+            .get_or_init(|| GlobalIndexCacheContext::new(0, catalog.content.entries.max_bytes()));
         local.for_key(uuid::Uuid::new_v4().to_string())
     }
 }

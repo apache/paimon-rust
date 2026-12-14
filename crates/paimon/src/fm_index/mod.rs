@@ -248,6 +248,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unkeyed_readers_reuse_blocks_without_retaining_directories() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: None,
+        };
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let scan = Arc::new(cache.context());
+        let size = file.bytes.len() as u64;
+        for _ in 0..2 {
+            let reader = FMGlobalIndexReader::open_with_context(
+                Box::new(file.clone()),
+                size,
+                &meta,
+                FMReadOptions::default(),
+                Arc::clone(&scan),
+            )
+            .await
+            .unwrap();
+            assert!(file.take_reads() > 0);
+            let nulls = reader.is_null().await.unwrap();
+            assert_eq!(nulls.iter().collect::<Vec<_>>(), vec![0]);
+            assert_eq!(file.take_reads(), 1);
+            assert_eq!(reader.is_null().await.unwrap(), nulls);
+            assert_eq!(file.take_reads(), 0);
+        }
+        assert_eq!(scan.for_file(&file, size).metadata.retained_bytes(), 0);
+        assert_eq!(cache.metadata.retained_bytes(), 0);
+        assert_eq!(cache.content.entries.retained_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn locate_requires_room_for_one_full_rank_block_entry() {
+        // The row separator and terminator fill the last two positions.
+        let value = vec![b'a'; format::QUAD_BLOCK_VALUES - 2];
+        let (bytes, meta) = build(&[Some(value)], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/full-rank-block"),
+        };
+        // Backward search revisits the same block before ruling out 'b'.
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let options = FMReadOptions::default();
+        let reader = file.open(&cache, &meta, options).await.unwrap();
+        assert!(reader.contains(b"baaa").await.unwrap().unwrap().is_empty());
+        let weight = cache.content.entries.retained_bytes();
+        assert!(weight > 0);
+
+        for (budget, fits) in [(weight - 1, false), (weight, true)] {
+            let cache = Arc::new(GlobalIndexCacheContext::new(0, budget));
+            let reader = file.open(&cache, &meta, options).await.unwrap();
+            file.take_reads();
+            let result = reader.contains(b"baaa").await.unwrap();
+            assert_eq!(file.take_reads(), usize::from(fits));
+            assert_eq!(result, fits.then(roaring::RoaringTreemap::new));
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_scans_share_cold_metadata_and_demand_reads() {
         let (bytes, meta) = build(
             &[Some(b"banana".to_vec()), None, Some(b"cabana".to_vec())],

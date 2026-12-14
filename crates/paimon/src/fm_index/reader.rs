@@ -25,6 +25,7 @@ use super::format::{
 #[cfg(test)]
 use crate::io::index_cache::GlobalIndexCacheContext;
 use crate::io::index_cache::{IndexContentCache, IndexKey, IndexReadContext};
+use crate::io::metadata_cache::FileMetadataCache;
 use crate::io::FileRead;
 use roaring::RoaringTreemap;
 use sha2::{Digest, Sha256};
@@ -33,7 +34,7 @@ use std::io;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
-const MIN_LOCATE_CACHE_BYTES: usize = BLOCK_WORDS * 8 + (BLOCK_WORDS.div_ceil(64) + 1) * 4 * 4;
+const FULL_QUAD_BLOCK_BYTES: usize = BLOCK_WORDS * 8 + (BLOCK_WORDS.div_ceil(64) + 1) * 4 * 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FMReadOptions {
@@ -245,7 +246,8 @@ impl FMGlobalIndexReader {
     }
 
     fn supports_locate(&self) -> bool {
-        self.cache.entries.max_bytes() >= MIN_LOCATE_CACHE_BYTES
+        let bytes = std::mem::size_of::<CacheValue>() + FULL_QUAD_BLOCK_BYTES;
+        self.cache.entries.max_bytes() >= FileMetadataCache::<IndexKey>::entry_weight(0, bytes)
     }
 
     async fn locate(
