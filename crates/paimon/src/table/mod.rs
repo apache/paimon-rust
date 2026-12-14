@@ -336,6 +336,7 @@ pub struct Table {
     location: String,
     schema: TableSchema,
     schema_manager: SchemaManager,
+    snapshot_hint: Arc<std::sync::atomic::AtomicI64>,
     branch: String,
     branch_reference: bool,
     /// Minted only by [`RESTEnv::build_table`]; a [`Table::new`] handle cannot
@@ -371,6 +372,7 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: false,
             query_auth_session: None,
@@ -415,6 +417,7 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference,
             query_auth_session: None,
@@ -528,13 +531,7 @@ impl Table {
     }
 
     pub fn snapshot_manager(&self) -> SnapshotManager {
-        let manager = SnapshotManager::new(self.file_io.clone(), self.location.clone())
-            .with_rest_env(self.rest_env.clone());
-        if self.is_main_branch() {
-            manager
-        } else {
-            manager.with_branch(&self.branch)
-        }
+        SnapshotManager::for_table(self)
     }
 
     pub fn tag_manager(&self) -> TagManager {
@@ -804,6 +801,7 @@ impl Table {
             location: self.location.clone(),
             schema: self.schema.copy_with_options(extra),
             schema_manager: self.schema_manager.clone(),
+            snapshot_hint: Arc::clone(&self.snapshot_hint),
             branch: self.branch.clone(),
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
@@ -875,6 +873,7 @@ impl Table {
         Ok(Self {
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch: branch.to_string(),
             branch_reference: self.branch_reference || branch != DEFAULT_MAIN_BRANCH,
             time_traveled: false,
@@ -1209,6 +1208,7 @@ impl Table {
             location: self.location.clone(),
             schema: schema.copy_with_replaced_options(options),
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: true,
             query_auth_session: self.query_auth_session,
