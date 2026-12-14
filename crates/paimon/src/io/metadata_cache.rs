@@ -179,7 +179,6 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         state.entries.put(key, Entry { load, weight });
     }
 
-    #[cfg(test)]
     pub(crate) fn get<V: Send + Sync + 'static>(&self, key: K) -> Option<Arc<V>> {
         let mut state = self.state.lock().unwrap();
         let entry = state.entries.get(&(TypeId::of::<V>(), key))?;

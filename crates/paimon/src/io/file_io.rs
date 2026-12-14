@@ -161,7 +161,7 @@ pub(crate) struct FileFormatMetadataCacheContext {
     max_bytes: usize,
     cache: Arc<FileMetadataCache<FormatKey>>,
     process_id: u32,
-    memory_prefix: String,
+    context_prefix: String,
     row_sidecar_sizes: OnceLock<Mutex<LruCache<String, u64>>>,
 }
 
@@ -230,13 +230,17 @@ impl FileFormatMetadataCacheContext {
             max_bytes,
             cache,
             process_id: std::process::id(),
-            memory_prefix: format!("{}:", uuid::Uuid::new_v4()),
+            context_prefix: format!("{}:", uuid::Uuid::new_v4()),
             row_sidecar_sizes: OnceLock::new(),
         }))
     }
 
     pub(crate) fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    pub(crate) fn scoped_key(&self, path: &str) -> String {
+        format!("{}{path}", self.context_prefix)
     }
 
     fn row_sidecar_size(&self, key: &str) -> Option<u64> {
@@ -1869,7 +1873,7 @@ impl InputFile {
                 // OpenDAL's address-based Memory name can be recycled. Keep
                 // parsed metadata context-local without changing block-cache
                 // keys or invalidation for operators shared by several FileIOs.
-                format!("{}{path}", self.file_format_metadata_cache.memory_prefix)
+                self.file_format_metadata_cache.scoped_key(path)
             } else {
                 path.clone()
             }
@@ -3705,7 +3709,7 @@ mod input_output_test {
         let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         assert!(Arc::ptr_eq(&first.cache, &second.cache));
-        assert_ne!(first.memory_prefix, second.memory_prefix);
+        assert_ne!(first.scoped_key("file"), second.scoped_key("file"));
         let different = FileFormatMetadataCacheContext::from_props(&HashMap::from([(
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
             "true".to_string(),
