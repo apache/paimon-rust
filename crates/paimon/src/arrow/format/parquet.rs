@@ -3317,8 +3317,7 @@ impl AsyncFileReader for ArrowFileReader {
             // Two-phase range optimization:
             // Phase 1: Merge nearby ranges based on coalesce threshold.
             let coalesced = merge_byte_ranges(&ranges, coalesce_bytes);
-            // Phase 2: Split large merged ranges to utilize concurrency,
-            // but only at original range boundaries.
+            // Phase 2: Split large merged ranges at aligned block boundaries.
             let fetch_ranges = split_ranges_for_concurrency(coalesced, concurrency);
 
             // Fetch merged ranges concurrently.
@@ -3502,11 +3501,16 @@ fn split_ranges_for_concurrency(merged: Vec<Range<u64>>, concurrency: usize) -> 
 
     let mut result = Vec::with_capacity(merged.len());
 
-    for range in &merged {
+    for range in merged {
         let length = range.end - range.start;
+        // Check before alignment so a short range crossing a block boundary
+        // still needs only one request.
+        if length < 2 * IO_BLOCK_SIZE {
+            result.push(range);
+            continue;
+        }
         let raw_size = IO_BLOCK_SIZE.max(length.div_ceil(concurrency as u64));
-        // Round up to the nearest multiple of IO_BLOCK_SIZE (4 MB) so that
-        // every split boundary is 4 MB-aligned relative to the range start.
+        // Round up to keep split boundaries aligned after the first chunk.
         let expected_size = raw_size.div_ceil(IO_BLOCK_SIZE) * IO_BLOCK_SIZE;
         let min_tail_size = expected_size.max(IO_BLOCK_SIZE * 2);
 
@@ -4158,6 +4162,16 @@ mod tests {
         let merged = vec![0..20 * mb];
         let result = super::split_ranges_for_concurrency(merged, 4);
         assert_eq!(result, vec![0..8 * mb, 8 * mb..16 * mb, 16 * mb..20 * mb]);
+    }
+
+    #[test]
+    fn test_keep_short_ranges_crossing_block_boundaries() {
+        let block = super::IO_BLOCK_SIZE;
+        let merged = vec![block - 1..block + 1, 2 * block + 1..4 * block];
+        assert_eq!(
+            super::split_ranges_for_concurrency(merged.clone(), 10),
+            merged
+        );
     }
 
     #[test]
