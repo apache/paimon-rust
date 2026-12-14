@@ -380,51 +380,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_fm_cache_reuses_partitions_and_blocks_across_catalogs() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "fm_index::tests::shared_fm_cache_reuses_partitions_and_blocks_across_catalogs",
-        ) {
-            return;
-        }
-        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
-        let file = CountingFileRead {
-            bytes: bytes.into(),
-            reads: Arc::default(),
-            key: Some("storage/index.fm"),
-        };
-        for (metadata, content) in [(true, true), (true, false), (false, true), (false, false)] {
-            let io = |token: &str| {
-                crate::io::FileIOBuilder::new("memory")
-                    .with_prop(crate::CatalogOptions::TOKEN, token)
-                    .with_prop(
-                        crate::CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
-                        metadata,
-                    )
-                    .with_prop(
-                        crate::CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
-                        content,
-                    )
-                    .build()
-                    .unwrap()
-            };
-            let first = io("first");
-            let second = io("second");
-            for (io, cold) in [(&first, true), (&second, false)] {
-                let reader = file
-                    .open(&io.global_index_cache, &meta, FMReadOptions::default())
-                    .await
-                    .unwrap();
-                assert_eq!(file.take_reads() > 0, cold || !metadata);
-                assert_eq!(
-                    reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
-                    vec![0]
-                );
-                assert_eq!(file.take_reads() > 0, cold || !content);
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn decoded_cache_requires_matching_storage_context_key_and_budget() {
         let (bytes, meta) = build(&[Some(b"hello".to_vec())], Default::default()).await;
         let mut file = CountingFileRead {

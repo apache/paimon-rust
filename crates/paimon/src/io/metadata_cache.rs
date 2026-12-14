@@ -20,7 +20,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -46,39 +46,6 @@ pub(crate) enum FormatKey {
 type Key<K> = (TypeId, K);
 type Value = Arc<dyn Any + Send + Sync>;
 type Load = OnceCell<Value>;
-
-type CachePools<T> = HashMap<(u32, usize), Weak<T>>;
-
-/// Pool lifetimes follow their readers. The registry neither owns entries nor
-/// participates in cache hits, loads, or eviction.
-pub(super) struct SharedCacheRegistry<T>(Mutex<Option<CachePools<T>>>);
-
-impl<T> SharedCacheRegistry<T> {
-    pub(super) const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    #[cfg(test)]
-    pub(super) fn lock_for_test(&self) -> impl Drop + '_ {
-        self.0.lock().unwrap()
-    }
-
-    pub(super) fn acquire(&self, max_bytes: usize, create: impl FnOnce() -> T) -> Arc<T> {
-        // A child must never block on a registry lock inherited across fork.
-        let Ok(mut registry) = self.0.try_lock() else {
-            return Arc::new(create());
-        };
-        let pools = registry.get_or_insert_with(HashMap::new);
-        pools.retain(|_, pool| pool.strong_count() > 0);
-        let key = (std::process::id(), max_bytes);
-        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
-            return pool;
-        }
-        let pool = Arc::new(create());
-        pools.insert(key, Arc::downgrade(&pool));
-        pool
-    }
-}
 
 struct Entry {
     load: Arc<Load>,
@@ -312,12 +279,9 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn shared_formats_use_one_budget_and_eviction_order() {
-        let shared = SharedCacheRegistry::new();
+    async fn formats_use_one_budget_and_eviction_order() {
         let weight = FileMetadataCache::<FormatKey>::entry_weight(1, 1024);
-        let acquire = || shared.acquire(2 * weight, || FileMetadataCache::new(2 * weight));
-        let first = acquire();
-        let second = acquire();
+        let cache = FileMetadataCache::new(2 * weight);
         let parquet = FormatKey::Parquet {
             file: "f".into(),
             size: 1,
@@ -333,46 +297,23 @@ mod tests {
             size: 1,
         };
         let load = || async { Ok::<_, Infallible>(Arc::new(42u64)) };
-        let a = first
-            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
-            .await
-            .unwrap();
-        let b = second
-            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
-        let r = first
-            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
-            .await
-            .unwrap();
-        let other = second
-            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&r, &other));
-        assert_eq!(first.retained_bytes(), 2 * weight);
-        assert_eq!(second.retained_bytes(), 2 * weight);
-        // Touch Parquet before admitting BLOB. Both catalogs see the same eviction.
-        assert!(first.get::<u64>(parquet.clone()).is_some());
-        first
+        for key in [parquet.clone(), row.clone()] {
+            cache
+                .get_or_try_insert_with(Some(key), 1, load, |_| 1024)
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache.retained_bytes(), 2 * weight);
+        // Touch Parquet before admitting BLOB, making ROW the eviction candidate.
+        assert!(cache.get::<u64>(parquet.clone()).is_some());
+        cache
             .get_or_try_insert_with(Some(blob.clone()), 1, load, |_| 1024)
             .await
             .unwrap();
-        assert!(!first.contains::<u64>(row.clone()));
-        assert!(!second.contains::<u64>(row));
-        assert!(first.contains::<u64>(parquet.clone()));
-        assert!(first.contains::<u64>(blob.clone()));
-        assert!(second.contains::<u64>(blob));
-        // The weak registry releases the pool with its last owner.
-        drop(first);
-        drop(second);
-        let third = acquire();
-        let c = third
-            .get_or_try_insert_with(Some(parquet), 1, load, |_| 1024)
-            .await
-            .unwrap();
-        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(!cache.contains::<u64>(row));
+        assert!(cache.contains::<u64>(parquet));
+        assert!(cache.contains::<u64>(blob));
+        assert_eq!(cache.retained_bytes(), 2 * weight);
     }
 
     #[tokio::test]

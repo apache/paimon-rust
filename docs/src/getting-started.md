@@ -488,18 +488,15 @@ eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
 ### In-memory metadata and global index caches
 
-Set these options when creating a catalog. All tables in the catalog share
-three in-memory caches. Each has its own byte limit and LRU eviction order.
-Set a size to `0` to disable just that cache.
+Each catalog owns three in-memory caches that serve all its tables. Each
+cache has its own byte limit and LRU eviction order. Set the limits when
+creating a catalog. A limit of `0` disables that cache.
 
 | Catalog option | Default | Behavior |
 | --- | --- | --- |
 | `cache.global-index-metadata.max-size` | `32 MiB` | Limit BTree and Bitmap/multivalue footers and directories and FM partition metadata. |
-| `cache.global-index-metadata.shared` | `false` | Share global index metadata across catalogs in this process. |
 | `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks plus dictionary blocks and Roaring bitmaps for Bitmap/multivalue indexes. |
-| `cache.global-index-content.shared` | `false` | Share global index blocks across catalogs in this process. |
 | `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
-| `cache.file-format-metadata.shared` | `false` | Share the file format metadata cache across catalogs in this process. |
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.
@@ -508,21 +505,12 @@ Bitmap and multivalue queries load matching Roaring bitmaps on demand.
 These bitmaps share the content LRU with their dictionary blocks.
 BLOB payloads are read on demand and stay outside the metadata cache.
 
-Enable sharing separately for each cache. Catalogs that opt in with the
-same byte limit for that cache use one LRU and one combined budget.
-For example, catalogs can share index metadata even if they have different
-content limits or keep their blocks private. The process registry holds weak
-references, so dropping the last owner releases the pool. Construction
-falls back to a separate pool if the registry lock is busy.
-
 Entries match by storage location, immutable file path and file size.
 When a provider supplies no storage namespace, the in-memory caches use
 the full path and size of each immutable data or index file. The local
 block cache stays disabled for that provider. Parquet entries also
-include the page index policies. A cache hit reuses
-metadata or index blocks across credentials without a storage request
-or a permission check. Enable sharing only when all participating readers
-may reuse each other's cached data.
+include the page index policies. Cache hits can skip a storage request,
+so use a separate catalog for readers with different access permissions.
 
 The separate `local-cache.shared` option controls disk block sharing across processes.
 

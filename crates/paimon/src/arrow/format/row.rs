@@ -4122,27 +4122,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_metadata_is_shared_across_opted_in_catalogs() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::row::tests::row_metadata_is_shared_across_opted_in_catalogs",
-        ) {
-            return;
-        }
-        let props = HashMap::from([(
-            crate::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let key = Some("storage/shared.row");
-        read_counted_fixture(first, key, reads.clone()).await;
-        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
-        read_counted_fixture(second, key, reads.clone()).await;
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
     async fn row_reader_caches_footer_and_index_by_file_io_context() {
         let enabled = FileFormatMetadataCacheContext::from_props(&HashMap::new()).unwrap();
         let reads = Arc::new(AtomicUsize::new(0));

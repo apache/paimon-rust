@@ -6376,68 +6376,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn parquet_metadata_cache_shares_independently_created_contexts() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::parquet_metadata_cache_shares_independently_created_contexts",
-        ) {
-            return;
-        }
-        let data = Bytes::from(
-            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
-        );
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let mut trackers = Vec::new();
-        let mut metadata = Vec::new();
-        for _ in 0..40 {
-            let context = crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap();
-            let tracker = TrackingFileRead::new(data.clone())
-                .with_cache_key("process-sharing-test\0data.parquet")
-                .with_metadata_cache(context);
-            let mut reader =
-                super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
-            metadata.push(reader.get_metadata(None).await.unwrap());
-            trackers.push(tracker);
-        }
-        assert_eq!(
-            trackers
-                .iter()
-                .map(TrackingFileRead::read_count)
-                .sum::<usize>(),
-            1
-        );
-        assert!(trackers
-            .iter()
-            .skip(1)
-            .all(|reader| reader.bytes_read() == 0));
-        assert!(metadata
-            .iter()
-            .all(|value| Arc::ptr_eq(value, &metadata[0])));
-    }
-
     #[cfg(feature = "storage-fs")]
     #[tokio::test]
-    async fn shared_metadata_reuses_the_same_file_across_credentials() {
-        use crate::common::CatalogOptions;
-
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::shared_metadata_reuses_the_same_file_across_credentials",
-        ) {
-            return;
-        }
+    async fn parquet_metadata_cache_isolates_independent_catalogs() {
         let data = write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.parquet");
         let path = path.to_str().unwrap();
         std::fs::write(path, &data).unwrap();
-        let open = |token: &str| {
+        let open = || {
             crate::io::FileIO::from_path(path)
                 .unwrap()
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
-                .with_prop(CatalogOptions::TOKEN, token)
                 .build()
                 .unwrap()
                 .new_input(path)
@@ -6446,14 +6395,14 @@ mod tests {
         let size = data.len() as u64;
         let mut first = super::ArrowFileReader::new(
             size,
-            Arc::new(open("first").reader_with_size(size).await.unwrap()),
+            Arc::new(open().reader_with_size(size).await.unwrap()),
         );
         let metadata = first.get_metadata(None).await.unwrap();
         let mut second = super::ArrowFileReader::new(
             size,
-            Arc::new(open("second").reader_with_size(size).await.unwrap()),
+            Arc::new(open().reader_with_size(size).await.unwrap()),
         );
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &metadata,
             &second.get_metadata(None).await.unwrap()
         ));
@@ -6461,7 +6410,7 @@ mod tests {
 
     #[cfg(feature = "storage-fs")]
     #[tokio::test]
-    async fn parquet_metadata_cache_reuses_metadata_across_file_io_instances() {
+    async fn parquet_metadata_cache_reuses_metadata_within_one_context() {
         let data = Bytes::from(
             write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
         );
@@ -6494,143 +6443,6 @@ mod tests {
         let second_metadata = second_reader.get_metadata(None).await.unwrap();
 
         assert!(Arc::ptr_eq(&first_metadata, &second_metadata));
-    }
-
-    #[cfg(feature = "storage-memory")]
-    #[tokio::test]
-    async fn shared_metadata_separates_recycled_memory_storage_identities() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::shared_metadata_separates_recycled_memory_storage_identities",
-        ) {
-            return;
-        }
-        use crate::io::FileRead;
-
-        struct RecycledMemoryReader {
-            inner: Arc<dyn FileRead>,
-            key: String,
-        }
-        impl RecycledMemoryReader {
-            fn new(inner: impl FileRead) -> Self {
-                let mut parts = inner.cache_key().unwrap().split('\0').collect::<Vec<_>>();
-                assert_eq!(parts.len(), 5);
-                assert_eq!(parts[1], "memory");
-                // Simulate OpenDAL reusing an address-based service name. Keep
-                // the real FileIO namespace, root and path; do not rely on malloc.
-                parts[2] = "recycled-memory-address";
-                let key = parts.join("\0");
-                Self {
-                    inner: Arc::new(inner),
-                    key,
-                }
-            }
-        }
-        #[async_trait::async_trait]
-        impl FileRead for RecycledMemoryReader {
-            async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
-                self.inner.read(range).await
-            }
-            fn cache_key(&self) -> Option<&str> {
-                Some(&self.key)
-            }
-            fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-                self.inner.file_format_metadata_cache()
-            }
-        }
-        fn parquet_data(name: &str, value: i32) -> Bytes {
-            let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-                name,
-                ArrowDataType::Int32,
-                false,
-            )]));
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int32Array::from(vec![value; 4]))],
-            )
-            .unwrap();
-            let mut data = Vec::new();
-            let mut writer = parquet::arrow::ArrowWriter::try_new(&mut data, schema, None).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-            Bytes::from(data)
-        }
-
-        let first_data = parquet_data("first", 1);
-        let second_data = parquet_data("other", 9);
-        assert_eq!(first_data.len(), second_data.len());
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let _keep_pool_alive =
-            crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let path = "memory:/recycled-identity.parquet";
-        let first = FileIOBuilder::new("memory")
-            .with_props(props.clone())
-            .build()
-            .unwrap();
-        first
-            .new_output(path)
-            .unwrap()
-            .write(first_data.clone())
-            .await
-            .unwrap();
-        let mut reader = super::ArrowFileReader::new(
-            first_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                first.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        let first_metadata = reader.get_metadata(None).await.unwrap();
-        assert_eq!(
-            first_metadata
-                .file_metadata()
-                .schema_descr()
-                .column(0)
-                .name(),
-            "first"
-        );
-        let clone = first.clone();
-        let mut cloned_reader = super::ArrowFileReader::new(
-            first_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                clone.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        assert!(Arc::ptr_eq(
-            &first_metadata,
-            &cloned_reader.get_metadata(None).await.unwrap()
-        ));
-        drop(cloned_reader);
-        drop(clone);
-        drop(reader);
-        drop(first);
-
-        let second = FileIOBuilder::new("memory")
-            .with_props(props)
-            .build()
-            .unwrap();
-        second
-            .new_output(path)
-            .unwrap()
-            .write(second_data.clone())
-            .await
-            .unwrap();
-        let mut reader = super::ArrowFileReader::new(
-            second_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                second.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        let metadata = reader.get_metadata(None).await.unwrap();
-        assert_eq!(
-            metadata.file_metadata().schema_descr().column(0).name(),
-            "other"
-        );
-        match metadata.row_group(0).column(0).statistics().unwrap() {
-            ParquetStatistics::Int32(stats) => assert_eq!(stats.min_opt(), Some(&9)),
-            _ => panic!("expected Int32 statistics"),
-        }
     }
 
     #[tokio::test]
