@@ -170,7 +170,6 @@ const ROW_METADATA_MIN_TAIL_SIZE: u64 = 4 * 1024;
 const ROW_METADATA_MAX_TAIL_SIZE: u64 = 64 * 1024;
 const ROW_MAGIC: i32 = 0x524F5753;
 const ROW_VERSION: u8 = 1;
-const ROW_METADATA_CACHE_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RowMetadataCacheKey {
@@ -184,13 +183,13 @@ struct RowFileMetadata {
 }
 
 struct RowMetadataCache {
-    inner: FileMetadataCache<RowMetadataCacheKey, RowFileMetadata>,
+    inner: FileMetadataCache<RowMetadataCacheKey>,
 }
 
 impl RowMetadataCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            inner: FileMetadataCache::new(max_bytes, ROW_METADATA_CACHE_MAX_ENTRIES),
+            inner: FileMetadataCache::new(max_bytes),
         }
     }
 
