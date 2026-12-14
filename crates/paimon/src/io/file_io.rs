@@ -78,8 +78,8 @@ pub trait FileBlockCache: std::fmt::Debug + Send + Sync + 'static {
 /// Already-open readers and writers retain their operator, so its backend must
 /// refresh credentials internally if those handles need to outlive credentials.
 ///
-/// Caching is disabled unless `create_with_cache_namespace` supplies a stable
-/// identity for the concrete storage target.
+/// The local block cache requires a stable storage namespace. For immutable
+/// data and index files, decoded caches can also use the original file path.
 #[async_trait::async_trait]
 pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     /// Return an operator and its relative path, preserving literal object keys.
@@ -105,8 +105,8 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Return a stable namespace for the resolved storage target. `None`
-    /// disables caching; distinct endpoints must use distinct namespaces.
+    /// Return a stable namespace for the resolved storage target. With `None`,
+    /// immutable files use their full paths and the local block cache is bypassed.
     async fn create_with_cache_namespace(
         &self,
         path: &str,
@@ -378,8 +378,8 @@ impl FileIO {
         Ok(self)
     }
 
-    /// Replace the storage backend with a provider. Caching requires the provider
-    /// to supply a stable storage namespace for each resolved path.
+    /// Replace the storage backend with a provider. The local block cache
+    /// requires a stable storage namespace for each resolved path.
     ///
     /// Resolution is deferred to async operations, including for file handles
     /// subsequently created by [`Self::new_input`] and [`Self::new_output`].
@@ -608,10 +608,8 @@ impl FileIO {
     /// status requests for subsequent reads through the same cache context.
     pub(crate) async fn immutable_row_sidecar_size(&self, path: &str) -> Result<u64> {
         let (op, relative_path, cache_key) = self.create_with_cache_path(path).await?;
-        if let Some(size) = cache_key
-            .as_deref()
-            .and_then(|key| self.file_format_metadata_cache.row_sidecar_size(key))
-        {
+        let key = cache_key.unwrap_or_else(|| path.to_owned());
+        if let Some(size) = self.file_format_metadata_cache.row_sidecar_size(&key) {
             return Ok(size);
         }
         let size = op
@@ -624,10 +622,8 @@ impl FileIO {
                 )
             })?
             .content_length();
-        if let Some(key) = cache_key {
-            self.file_format_metadata_cache
-                .cache_row_sidecar_size(key, size);
-        }
+        self.file_format_metadata_cache
+            .cache_row_sidecar_size(key, size);
         Ok(size)
     }
 
@@ -805,10 +801,8 @@ impl FileIO {
         op.delete(relative_path.as_ref()).await.map_err(|error| {
             Error::from_opendal_with_context(error, format!("Failed to delete file '{path}'"))
         })?;
-        if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_size(cache_path);
-        }
+        self.file_format_metadata_cache
+            .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(path));
         if let (Some(cache), Some(cache_path)) = (
             self.cache.as_ref().filter(|cache| cache.is_cacheable(path)),
             cache_path,
@@ -838,10 +832,8 @@ impl FileIO {
                     format!("Failed to delete directory '{path}'"),
                 )
             })?;
-        if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_prefix(cache_path);
-        }
+        self.file_format_metadata_cache
+            .invalidate_row_sidecar_prefix(cache_path.as_deref().unwrap_or(path));
         if let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) {
             cache.invalidate_prefix(&cache_path).await?;
         }
@@ -1901,16 +1893,18 @@ impl InputFile {
 
     async fn reader_with_size_hint(&self, size: Option<u64>) -> crate::Result<InputFileReader> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let cache_key = cache_path.as_ref().map(|path| {
-            if op.info().scheme() == "memory" {
+        let cache_key = match &cache_path {
+            Some(path) if op.info().scheme() == "memory" => {
                 // OpenDAL's address-based Memory name can be recycled. Keep
                 // parsed metadata context-local without changing block-cache
                 // keys or invalidation for operators shared by several FileIOs.
-                self.file_format_metadata_cache.scoped_key(path)
-            } else {
-                path.clone()
+                Some(self.file_format_metadata_cache.scoped_key(path))
             }
-        });
+            Some(path) => Some(path.clone()),
+            // Manifest-backed files have immutable names. Keep this fallback
+            // separate from the storage keys used by the local block cache.
+            None => size.map(|_| format!("path:{}", self.path)),
+        };
         let reader = op.reader(&relative_path).await?;
         let (Some(cache), Some(cache_path)) = (&self.cache, cache_path.as_ref()) else {
             return Ok(InputFileReader::Direct {

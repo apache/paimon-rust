@@ -514,11 +514,13 @@ references, so dropping the last owner releases the pool. Construction
 falls back to a separate pool if the registry lock is busy.
 
 Entries match by storage location, immutable file path and file size.
-Parquet entries also include the page index policies. A cache hit reuses
+When a provider supplies no storage namespace, the in-memory caches use
+the full path and size of each immutable data or index file. The local
+block cache stays disabled for that provider. Parquet entries also
+include the page index policies. A cache hit reuses
 metadata or index blocks across credentials without a storage request
 or a permission check. Enable sharing only when all participating readers
-may reuse each other's cached data. Readers without a stable file key skip
-reuse across scans.
+may reuse each other's cached data.
 
 The separate `local-cache.shared` option controls disk block sharing across processes.
 

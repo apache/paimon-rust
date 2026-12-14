@@ -19,7 +19,7 @@
 
 use super::metadata_cache::FileMetadataCache;
 use super::FileRead;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const MAX_CONCURRENT_FM_FILE_READS: usize = 8;
 
@@ -75,7 +75,6 @@ impl GlobalIndexCacheContext {
     pub(crate) fn context(self: &Arc<Self>) -> IndexReadContext {
         IndexReadContext {
             catalog: Arc::clone(self),
-            local: OnceLock::new(),
             fm_file_reads: tokio::sync::Semaphore::new(MAX_CONCURRENT_FM_FILE_READS),
         }
     }
@@ -116,34 +115,31 @@ pub(crate) struct IndexFileCache {
 
 pub(crate) struct IndexReadContext {
     catalog: Arc<GlobalIndexCacheContext>,
-    local: OnceLock<GlobalIndexCacheContext>,
     pub(crate) fm_file_reads: tokio::sync::Semaphore,
 }
 
 impl IndexReadContext {
-    #[cfg(test)]
-    pub(crate) fn local_content(&self) -> Option<&Arc<IndexContentCache>> {
-        self.local.get().map(|local| &local.content)
-    }
-
     /// An immutable index file has the same key in both pools, even when
     /// only one of the pools is shared across catalogs.
     pub(crate) fn for_file(&self, reader: &dyn FileRead, size: u64) -> IndexFileCache {
         let catalog = self.catalog.as_ref();
-        if catalog.process_id == std::process::id() {
-            if catalog.metadata.max_bytes() == 0 && catalog.content.entries.max_bytes() == 0 {
-                return catalog.for_key("");
-            }
-            if let Some(path) = reader.cache_key().filter(|key| !key.is_empty()) {
-                return catalog.for_key(format!("{size}:{path}"));
-            }
+        if catalog.process_id != std::process::id() {
+            // Never lock a cache inherited across fork.
+            return GlobalIndexCacheContext::new(0, 0).for_key("");
         }
-        // Each open gets a fresh key. The reader can reuse its blocks, but
-        // no later open can reuse its directory.
-        let local = self
-            .local
-            .get_or_init(|| GlobalIndexCacheContext::new(0, catalog.content.entries.max_bytes()));
-        local.for_key(uuid::Uuid::new_v4().to_string())
+        if catalog.metadata.max_bytes() == 0 && catalog.content.entries.max_bytes() == 0 {
+            return catalog.for_key("");
+        }
+        if let Some(path) = reader.cache_key().filter(|key| !key.is_empty()) {
+            return catalog.for_key(format!("{size}:{path}"));
+        }
+        // A reader with no path can only reuse its own blocks. Charge them
+        // to the catalog and skip retaining a directory no other open can use.
+        IndexFileCache {
+            key: uuid::Uuid::new_v4().to_string().into(),
+            metadata: Arc::new(FileMetadataCache::new(0)),
+            content: Arc::clone(&catalog.content),
+        }
     }
 }
 

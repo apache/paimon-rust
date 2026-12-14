@@ -582,12 +582,14 @@ async fn unkeyed_bitmap_buckets_share_one_content_budget() {
         let position = 5 - i64::from(split.bucket());
         assert_eq!(rows, Some(vec![RowRange::new(position, position)]));
     }
-    let pool = evaluation.index_context.local_content().unwrap();
+    let pool = &table.file_io().global_index_cache.content;
     assert!((1..=1024).contains(&pool.entries.retained_bytes()));
     for group in &evaluation.groups {
         let scanner = group.scanner.as_ref().unwrap();
-        let local = scanner.test_index_context().local_content().unwrap();
-        assert!(Arc::ptr_eq(pool, local));
+        assert!(std::ptr::eq(
+            evaluation.index_context.as_ref(),
+            scanner.test_index_context()
+        ));
     }
 }
 
