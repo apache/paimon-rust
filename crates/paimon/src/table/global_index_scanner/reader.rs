@@ -409,10 +409,11 @@ impl GlobalIndexScanner {
                 .size
         };
         let file_reader = input
-            .reader()
+            .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        BitmapGlobalIndexReader::open(Box::new(file_reader), file_size).await
+        let context = &self.index_context;
+        BitmapGlobalIndexReader::open_with_context(Box::new(file_reader), file_size, context).await
     }
 
     pub(super) fn fallback_scan_plan(

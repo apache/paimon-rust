@@ -38,13 +38,14 @@ use std::sync::Arc;
 #[test]
 fn multivalue_field_options_override_bitmap_reader_defaults() {
     let options = HashMap::from([
+        ("bitmap-index.cache-size".into(), "invalid default".into()),
         (
             "bitmap-index.fallback-scan-max-size".into(),
             "invalid default".into(),
         ),
         (
             "fields.tags.index-options".into(),
-            r#"{"fallback-scan-max-size":"1 mb"}"#.into(),
+            r#"{"fallback-scan-max-size":"1 mb","cache-size":"ignored"}"#.into(),
         ),
     ]);
     let fields = vec![DataField::new(

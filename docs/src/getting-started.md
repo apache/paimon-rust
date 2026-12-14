@@ -494,17 +494,17 @@ Set a size to `0` to disable just that cache.
 
 | Catalog option | Default | Behavior |
 | --- | --- | --- |
-| `cache.global-index-metadata.max-size` | `32 MiB` | Limit BTree footers and directories and FM partition metadata. |
+| `cache.global-index-metadata.max-size` | `32 MiB` | Limit BTree and Bitmap/multivalue footers and directories and FM partition metadata. |
 | `cache.global-index-metadata.shared` | `false` | Share global index metadata across catalogs in this process. |
-| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks. |
+| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree data blocks, Bitmap/multivalue dictionary blocks and FM blocks. |
 | `cache.global-index-content.shared` | `false` | Share global index blocks across catalogs in this process. |
 | `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
 | `cache.file-format-metadata.shared` | `false` | Share the file format metadata cache across catalogs in this process. |
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.
-Reading data blocks cannot evict the index directories.
-BLOB payloads are read on demand and stay outside the metadata cache.
+Reading many distinct data blocks cannot evict the index directories.
+Queries read matching Roaring bitmaps and BLOB payloads on demand.
 
 Enable sharing separately for each cache. Catalogs that opt in with the
 same byte limit for that cache use one LRU and one combined budget.

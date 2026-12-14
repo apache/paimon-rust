@@ -2136,17 +2136,21 @@ continue to follow the selected global-index search mode.
 
 Repeated scans within one catalog can reuse decoded blocks from immutable
 global-index files, even when the local disk cache already holds the file
-bytes. BTree caches the footer, index block and data blocks.
+bytes. BTree caches the footer, index block and data blocks. Bitmap and
+multivalue cache footers, dictionary indexes and dictionary
+blocks. Each query still reads its matching Roaring bitmaps on demand.
 Readers without a stable file identity skip reuse across scans. Catalogs
 have separate caches by default.
 
 The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
 control two independent byte-bounded LRUs for global indexes.
 
-- `cache.global-index-metadata.max-size` (default `32 MiB`) limits BTree directories and FM partition metadata.
-- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded BTree and FM blocks.
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits footers,
+  index directories and FM partition metadata.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded
+  BTree data blocks, Bitmap and multivalue dictionary blocks and FM blocks.
 
-Setting a size to `0` disables only
+Each cache serves all index types. Setting a size to `0` disables only
 that cache. Disabling the content cache also disables FM suffix location.
 Table and column options still control scan fallback thresholds.
 

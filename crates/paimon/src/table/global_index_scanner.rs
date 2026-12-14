@@ -151,6 +151,13 @@ struct FieldReadOptions {
     fm_options: FMReadOptions,
 }
 
+/// Multivalue files use the Bitmap reader but have their own fallback threshold.
+fn apply_multivalue_options(map: &mut HashMap<String, String>) {
+    if let Some(value) = map.get("multivalue-index.fallback-scan-max-size").cloned() {
+        map.insert("bitmap-index.fallback-scan-max-size".into(), value);
+    }
+}
+
 impl GlobalIndexScanner {
     /// Create a scanner from index manifest entries.
     /// Returns `Ok(None)` if there are no global index entries.
@@ -387,17 +394,15 @@ impl GlobalIndexScanner {
             }
             let resolved =
                 crate::spec::CoreOptions::new(options).global_index_options(kind, field.name())?;
-            if kind == "multivalue" {
-                if let Some(value) = resolved.get("multivalue-index.fallback-scan-max-size") {
-                    defaults.insert("bitmap-index.fallback-scan-max-size".into(), value.clone());
-                }
-            }
             let prefix = format!("{kind}-index.");
             defaults.extend(
                 resolved
                     .into_iter()
                     .filter(|(key, _)| key.starts_with(&prefix)),
             );
+            if kind == "multivalue" {
+                apply_multivalue_options(&mut defaults);
+            }
         }
         Ok(defaults)
     }
@@ -441,11 +446,7 @@ impl GlobalIndexScanner {
                     let mut map = crate::spec::CoreOptions::new(options)
                         .global_index_options(kind, field.name())?;
                     if kind == "multivalue" {
-                        if let Some(value) =
-                            map.get("multivalue-index.fallback-scan-max-size").cloned()
-                        {
-                            map.insert("bitmap-index.fallback-scan-max-size".into(), value);
-                        }
+                        apply_multivalue_options(&mut map);
                     }
                     let core = crate::spec::CoreOptions::new(&map);
                     let fm = if kind == "fm" {

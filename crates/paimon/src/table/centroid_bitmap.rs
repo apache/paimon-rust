@@ -20,6 +20,7 @@
 use super::bitmap_global_index_reader::BitmapGlobalIndexReader;
 use super::centroid_index::{self, Batch, Generation};
 use crate::btree::key_serde::normalize_key_literal;
+use crate::io::index_cache::IndexReadContext;
 use crate::spec::{
     validate_datum_matches_type, DataField, DataType, Datum, IndexManifestEntry, Predicate,
     PredicateOperator, TableSchema,
@@ -185,8 +186,9 @@ impl BitmapPredicate {
         batch: &Batch<'_>,
         batch_size: u64,
     ) -> Result<RoaringTreemap> {
+        let context = table.file_io().global_index_cache.context();
         let rows = self
-            .evaluate(table, &batch.bitmaps, &mut HashMap::new())
+            .evaluate(table, &batch.bitmaps, &mut HashMap::new(), &context)
             .await?;
         let count = rows.len();
         if count > batch.vector_count {
@@ -215,6 +217,7 @@ impl BitmapPredicate {
         table: &'a Table,
         files: &'a BTreeMap<i32, &IndexManifestEntry>,
         readers: &'a mut HashMap<i32, BitmapGlobalIndexReader>,
+        context: &'a IndexReadContext,
     ) -> BoxFuture<'a, Result<RoaringTreemap>> {
         Box::pin(async move {
             match self {
@@ -232,11 +235,19 @@ impl BitmapPredicate {
                                 table_path: table.location().trim_end_matches('/'),
                             }
                             .resolve(&file.file_name, file.external_path.as_deref());
-                            let input = table.file_io().new_input(&path)?.reader().await?;
+                            let size = u64::try_from(file.file_size).map_err(|_| {
+                                centroid_index::invalid("Invalid centroid bitmap file size")
+                            })?;
+                            let input = table
+                                .file_io()
+                                .new_input(&path)?
+                                .reader_with_size(size)
+                                .await?;
                             entry.insert(
-                                BitmapGlobalIndexReader::open(
+                                BitmapGlobalIndexReader::open_with_context(
                                     Box::new(input),
-                                    file.file_size as u64,
+                                    size,
+                                    context,
                                 )
                                 .await
                                 .map_err(bitmap_error)?,
@@ -252,16 +263,16 @@ impl BitmapPredicate {
                     let (first, rest) = children.split_first().ok_or_else(|| {
                         centroid_index::invalid("Empty centroid bitmap predicate")
                     })?;
-                    let mut rows = first.evaluate(table, files, readers).await?;
+                    let mut rows = first.evaluate(table, files, readers, context).await?;
                     let intersection = matches!(self, Self::And(_));
                     for child in rest {
                         if intersection {
                             if rows.is_empty() {
                                 break;
                             }
-                            rows &= child.evaluate(table, files, readers).await?;
+                            rows &= child.evaluate(table, files, readers, context).await?;
                         } else {
-                            rows |= child.evaluate(table, files, readers).await?;
+                            rows |= child.evaluate(table, files, readers, context).await?;
                         }
                     }
                     Ok(rows)
@@ -354,6 +365,112 @@ mod tests {
     use crate::catalog::Identifier;
     use crate::spec::{IntType, Schema};
     use axum::{routing::get, Json, Router};
+
+    #[tokio::test]
+    async fn unkeyed_centroid_fields_share_one_content_budget() {
+        use crate::common::CatalogOptions;
+        use crate::io::{FileIOBuilder, FileIOProvider};
+        use crate::spec::{FileKind, IndexFileMeta};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct Provider(opendal::Operator);
+        #[async_trait::async_trait]
+        impl FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                Ok((
+                    self.0.clone(),
+                    path.strip_prefix("memory:/").unwrap().to_string(),
+                ))
+            }
+        }
+
+        let data_type = DataType::Int(IntType::new());
+        let cols = ["a", "b", "c", "d"];
+        let mut schema = Schema::builder();
+        for name in cols {
+            schema = schema.column(name, data_type.clone());
+        }
+        let schema = schema.build().unwrap();
+        let bytes = BitmapGlobalIndexReader::test_bitmap_bytes().await;
+        let budget = 1024usize;
+        for unkeyed in [false, true] {
+            let mut builder = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "1 KiB");
+            if unkeyed {
+                let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
+                    .unwrap();
+                builder = builder.with_provider(Arc::new(Provider(op)));
+            }
+            let table = Table::new(
+                builder.build().unwrap(),
+                Identifier::new("db", "table"),
+                "memory:/table".to_string(),
+                TableSchema::new(0, &schema),
+                None,
+            );
+            let mut entries = Vec::new();
+            let mut predicates = Vec::new();
+            for field in 0..cols.len() as i32 {
+                let name = format!("global-index-{field}.index");
+                table
+                    .file_io()
+                    .new_output(&format!("memory:/table/index/{name}"))
+                    .unwrap()
+                    .write(bytes.clone().into())
+                    .await
+                    .unwrap();
+                entries.push(IndexManifestEntry {
+                    version: 1,
+                    kind: FileKind::Add,
+                    partition: vec![],
+                    bucket: 0,
+                    index_file: IndexFileMeta {
+                        index_type: "bitmap".into(),
+                        file_name: name,
+                        file_size: bytes.len() as i64,
+                        row_count: 1,
+                        deletion_vectors_ranges: None,
+                        external_path: None,
+                        global_index_meta: None,
+                    },
+                });
+                predicates.push(BitmapPredicate::Leaf(
+                    field,
+                    data_type.clone(),
+                    PredicateOperator::Eq,
+                    vec![Datum::Int(42)],
+                ));
+            }
+            let files = entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i as i32, e))
+                .collect::<BTreeMap<_, _>>();
+            let mut readers = HashMap::new();
+            let matches = BitmapPredicate::Or(predicates)
+                .evaluate(
+                    &table,
+                    &files,
+                    &mut readers,
+                    &table.file_io().global_index_cache.context(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(matches, RoaringTreemap::from([7u64]));
+            assert_eq!(readers.len(), cols.len());
+            let pools = readers
+                .values()
+                .map(BitmapGlobalIndexReader::test_content_pool)
+                .collect::<HashMap<usize, usize>>();
+            let total: usize = pools.values().sum();
+            assert_eq!(pools.len(), 1);
+            assert!(
+                total <= budget,
+                "one centroid predicate retained more than the content budget"
+            );
+        }
+    }
 
     #[test]
     fn centroid_bitmap_decodes_only_the_selected_64_bit_position_range() {

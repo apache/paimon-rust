@@ -21,14 +21,24 @@ use crate::btree::{
 };
 use crate::common::options::CatalogOptions;
 use crate::io::{FileIO, FileIOBuilder, FileRead};
-use crate::spec::{DataType, IntType};
+use crate::spec::{DataType, Datum, IntType, PredicateOperator};
+use crate::table::bitmap_global_index_format::make_bitmap_key_comparator;
+use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
+use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use bytes::Bytes;
 use futures::future::join_all;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+enum Kind {
+    BTree,
+    Bitmap,
+}
+
 #[derive(Clone)]
 struct CountingFile {
+    kind: Kind,
     data: Bytes,
     key: Option<&'static str>,
     reads: Arc<AtomicUsize>,
@@ -43,8 +53,7 @@ impl FileRead for CountingFile {
         let data = self.data.slice(range.start as usize..range.end as usize);
         if self.corrupt_read == Some(attempt) {
             let mut bytes = data.to_vec();
-            // Break the block CRC or inflate the Roaring partition count.
-            bytes[0] ^= 2;
+            *bytes.last_mut().unwrap() ^= 1;
             return Ok(bytes.into());
         }
         Ok(data)
@@ -56,19 +65,34 @@ impl FileRead for CountingFile {
 }
 
 impl CountingFile {
-    async fn new() -> Self {
+    async fn new(kind: Kind) -> Self {
         let data_type = DataType::Int(IntType::new());
         let output = VecFileWrite::new();
         let key = 42i32.to_le_bytes();
-        let mut writer = BTreeIndexWriter::with_comparator(
-            Box::new(output.clone()),
-            256,
-            BlockCompressionType::None,
-            make_key_comparator(&data_type),
-        );
-        writer.write(Some(&key), 7).await.unwrap();
-        writer.finish().await.unwrap();
+        match kind {
+            Kind::BTree => {
+                let mut writer = BTreeIndexWriter::with_comparator(
+                    Box::new(output.clone()),
+                    256,
+                    BlockCompressionType::None,
+                    make_key_comparator(&data_type),
+                );
+                writer.write(Some(&key), 7).await.unwrap();
+                writer.finish().await.unwrap();
+            }
+            Kind::Bitmap => {
+                let mut writer = BitmapGlobalIndexWriter::new(
+                    Box::new(output.clone()),
+                    256,
+                    BlockCompressionType::None,
+                    make_bitmap_key_comparator(&data_type),
+                );
+                writer.write(Some(&key), 7).unwrap();
+                writer.finish().await.unwrap();
+            }
+        }
         Self {
+            kind,
             data: output.to_vec().into(),
             key: Some("immutable.index"),
             reads: Arc::default(),
@@ -80,20 +104,34 @@ impl CountingFile {
     async fn lookup(&self, io: &FileIO) -> std::io::Result<()> {
         let data_type = DataType::Int(IntType::new());
         let size = self.data.len() as u64;
-        let rows = {
-            let key = 42i32.to_le_bytes();
-            let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
-            let context = io.global_index_cache.context();
-            let cache = context.for_file(self, size);
-            let reader = BTreeIndexReader::open_with_cache(
-                Box::new(self.clone()),
-                size,
-                &meta,
-                make_key_comparator(&data_type),
-                cache,
-            )
-            .await?;
-            reader.query_equal(&key).await?
+        let rows = match self.kind {
+            Kind::BTree => {
+                let key = 42i32.to_le_bytes();
+                let meta = BTreeIndexMeta::new(Some(key.to_vec()), Some(key.to_vec()), false);
+                let context = io.global_index_cache.context();
+                let cache = context.for_file(self, size);
+                let reader = BTreeIndexReader::open_with_cache(
+                    Box::new(self.clone()),
+                    size,
+                    &meta,
+                    make_key_comparator(&data_type),
+                    cache,
+                )
+                .await?;
+                reader.query_equal(&key).await?
+            }
+            Kind::Bitmap => {
+                let context = io.global_index_cache.context();
+                let reader = BitmapGlobalIndexReader::open_with_context(
+                    Box::new(self.clone()),
+                    size,
+                    &context,
+                )
+                .await?;
+                reader
+                    .query(PredicateOperator::Eq, &[Datum::Int(42)], &data_type)
+                    .await?
+            }
         };
         assert_eq!(rows.iter().collect::<Vec<_>>(), vec![7]);
         Ok(())
@@ -117,30 +155,31 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
         .build()
         .unwrap();
     let independent = FileIOBuilder::new("memory").build().unwrap();
-    {
-        let mut file = CountingFile::new().await;
-        // Concurrent opens share the footer, directory and data block.
+    for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
+        let mut file = CountingFile::new(kind).await;
+        // Concurrent opens share footer, directory and data/dictionary block.
+        // Bitmap postings remain per query.
         for lookup in join_all((0..8).map(|_| file.lookup(&io))).await {
             lookup.unwrap();
         }
-        assert_eq!(file.take_reads(), 3);
+        assert_eq!(file.take_reads(), 3 + 8 * postings);
         assert_eq!(Arc::strong_count(&file.reads), 1);
         file.lookup(&sibling).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
+        assert_eq!(file.take_reads(), postings);
         file.lookup(&independent).await.unwrap();
-        assert_eq!(file.take_reads(), 3);
+        assert_eq!(file.take_reads(), 3 + postings);
         for _ in 0..2 {
             file.lookup(&disabled).await.unwrap();
-            assert_eq!(file.take_reads(), 3);
+            assert_eq!(file.take_reads(), 3 + postings);
         }
         file.lookup(&io).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
+        assert_eq!(file.take_reads(), postings);
 
         for key in [None, Some("")] {
             file.key = key;
             for _ in 0..2 {
                 file.lookup(&io).await.unwrap();
-                assert_eq!(file.take_reads(), 3);
+                assert_eq!(file.take_reads(), 3 + postings);
             }
         }
     }
@@ -164,22 +203,22 @@ async fn shared_indexes_reuse_the_same_file_across_credentials() {
     };
     let first = build("first");
     let second = build("second");
-    {
-        let mut file = CountingFile::new().await;
+    for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
+        let mut file = CountingFile::new(kind).await;
         file.lookup(&first).await.unwrap();
-        assert_eq!(file.take_reads(), 3);
+        assert_eq!(file.take_reads(), 3 + postings);
         file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
+        assert_eq!(file.take_reads(), postings);
         file.key = Some("other.index");
         file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), 3);
+        assert_eq!(file.take_reads(), 3 + postings);
         file.lookup(&first).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
+        assert_eq!(file.take_reads(), postings);
         for key in [None, Some("")] {
             file.key = key;
             for _ in 0..2 {
                 file.lookup(&second).await.unwrap();
-                assert_eq!(file.take_reads(), 3);
+                assert_eq!(file.take_reads(), 3 + postings);
             }
         }
     }
@@ -213,38 +252,41 @@ async fn metadata_and_content_reuse_are_independent() {
             )
             .build()
             .unwrap();
-        {
-            let file = CountingFile::new().await;
-            // The directory takes two reads. Content includes the decoded block.
+        for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
+            let file = CountingFile::new(kind).await;
+            // The directory takes two reads, the decoded block takes one.
             let missing = if metadata { 1 } else { 2 };
             file.lookup(&first).await.unwrap();
-            assert_eq!(file.take_reads(), 3);
+            assert_eq!(file.take_reads(), 3 + postings);
             file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), missing);
+            assert_eq!(file.take_reads(), missing + postings);
             file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), 0);
+            assert_eq!(file.take_reads(), postings);
 
             file.lookup(&private).await.unwrap();
-            assert_eq!(file.take_reads(), 3);
+            assert_eq!(file.take_reads(), 3 + postings);
             file.lookup(&private).await.unwrap();
-            assert_eq!(file.take_reads(), missing);
+            assert_eq!(file.take_reads(), missing + postings);
         }
     }
 }
 
 #[tokio::test]
 async fn failed_directory_and_block_loads_can_be_retried() {
-    {
+    for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
         for attempt in [2, 3] {
             let io = FileIOBuilder::new("memory").build().unwrap();
-            let mut file = CountingFile::new().await;
+            let mut file = CountingFile::new(kind).await;
             file.corrupt_read = Some(attempt);
             let err = file.lookup(&io).await.unwrap_err();
             assert!(err.to_string().contains("CRC"), "{err}");
             assert_eq!(file.take_reads(), attempt);
             file.corrupt_read = None;
             file.lookup(&io).await.unwrap();
-            assert_eq!(file.take_reads(), if attempt == 2 { 3 } else { 1 });
+            assert_eq!(
+                file.take_reads(),
+                if attempt == 2 { 3 } else { 1 } + postings
+            );
         }
     }
 }
@@ -262,7 +304,7 @@ async fn identity_includes_size_and_budgets_belong_to_the_catalog() {
         .with_cache_context(io.cache_context())
         .build()
         .unwrap();
-    let file = CountingFile::new().await;
+    let file = CountingFile::new(Kind::BTree).await;
     let scan = io.global_index_cache.context();
     let cache = scan.for_file(&file, 10);
     let resized = scan.for_file(&file, 11);

@@ -608,14 +608,15 @@ async fn invalid_payload_positions_and_fragmentation_keep_full_file() {
     assert_eq!(result[0].row_ranges(), None);
     for matching_rows in [MAX_POSITION_RANGES, MAX_POSITION_RANGES + 1] {
         let row_count = matching_rows * 2;
+        let name = format!("fragmented-{matching_rows}.idx");
         let values: Vec<_> = (0..row_count).map(|i| Some((i % 2) as i32)).collect();
         let entry = payload(
             &table,
             "b",
             &[("a", row_count as i64)],
             &values,
-            "fragmented.idx",
-            "memory:/table/index/fragmented.idx",
+            &name,
+            &format!("memory:/table/index/{name}"),
         )
         .await;
         let result = run(
@@ -676,6 +677,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
     let ty = table.schema().fields()[2].data_type();
     for position in [i64::from(i32::MAX), i64::from(i32::MAX) + 1] {
         let row_count = position + 1;
+        let name = format!("large-{position}.idx");
         let output = VecFileWrite::new();
         let mut writer = BitmapGlobalIndexWriter::new(
             Box::new(output.clone()),
@@ -698,7 +700,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
         let bytes = output.to_vec();
         table
             .file_io()
-            .new_output("memory:/table/index/large.idx")
+            .new_output(&format!("memory:/table/index/{name}"))
             .unwrap()
             .write(bytes::Bytes::from(bytes.clone()))
             .await
@@ -710,7 +712,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
             bucket: 0,
             index_file: IndexFileMeta {
                 index_type: "bitmap".into(),
-                file_name: "large.idx".into(),
+                file_name: name,
                 file_size: bytes.len() as i64,
                 row_count,
                 deletion_vectors_ranges: None,
