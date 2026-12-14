@@ -2148,10 +2148,11 @@ The [catalog options](getting-started.md#in-memory-metadata-and-global-index-cac
 control two independent byte-bounded LRUs for global indexes.
 
 - `cache.global-index-metadata.max-size` (default `32 MiB`) limits footers,
-  index directories and FM partition metadata.
+  index directories, FM partition metadata and R-tree branch pages.
 - `cache.global-index-content.max-size` (default `128 MiB`) limits decoded
   BTree data blocks and FM blocks. Dictionary blocks and Roaring bitmaps
-  from Bitmap and multivalue indexes share the same budget and eviction order.
+  from Bitmap and multivalue indexes share this budget and eviction order
+  with R-tree leaf pages and serialized row-ID bitmaps.
 
 Each cache serves all index types. Setting a size to `0` disables only
 that cache. Disabling the content cache also disables FM suffix location.
@@ -2186,6 +2187,15 @@ geometry predicate.
 Each build shard with source rows produces one R-tree file. Null and empty
 geometries count toward the shard size. The build stages envelopes on disk and
 spills the Hilbert sort when it exceeds `write-buffer-size`.
+
+R-tree scans in the same catalog reuse verified blocks through the two global
+index caches. Closing a reader leaves those blocks available to other scans.
+Concurrent queries can share an in-flight range read even when the pages are
+too large to retain. Each batch covers up to 64 consecutive missing pages
+within a 512 KiB aligned window and a single local cache block. A page
+spanning a boundary is handled separately. A local cache hit loads the
+whole disk block. Adjacent batches in the same traversal can share one
+read of the selected portion of that block, up to the 1 MiB traversal budget.
 
 A bbox lookup in `fast` mode returns matches from indexed ranges. In `full` and
 `detail`, the scan also checks original geometries in uncovered ranges. A covered
@@ -4339,8 +4349,6 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `multivalue-index.compression-level` | `1` | Multivalue compression level (used by codecs that support levels). |
 | `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per R-tree shard and file. |
 | `rtree-index.block-size` | `64 KiB` | Maximum size of a leaf or branch page. The minimum is 92 bytes. |
-| `rtree-index.cache-size` | `128 MiB` | Shared block cache budget. Zero disables the shared cache. |
-| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 | `fm-index.partition-size` | `16mb` | Maximum encoded symbol count targeted by each FM partition. A single encoded value must be smaller than this limit. |
 | `fm-index.partition-row-count` | `100000` | Maximum row count per FM partition. |
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |

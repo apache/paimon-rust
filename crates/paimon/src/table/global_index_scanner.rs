@@ -124,7 +124,6 @@ pub(crate) struct GlobalIndexScanner {
     index_context: Arc<IndexReadContext>,
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
-    rtree: Arc<crate::rtree::RTreeReadContext>,
     field_read_options: HashMap<String, Arc<FieldReadOptions>>,
     /// Global index entries grouped by field_id.
     entries_by_field: Vec<(i32, Vec<GlobalIndexEntry>)>,
@@ -145,7 +144,6 @@ pub(crate) struct GlobalIndexScanner {
 }
 
 struct FieldReadOptions {
-    rtree: Option<Arc<crate::rtree::RTreeReadContext>>,
     btree_fallback: i64,
     bitmap_fallback: i64,
     fm_options: FMReadOptions,
@@ -382,7 +380,6 @@ impl GlobalIndexScanner {
             index_context,
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
             composite_entries: composite_entries.into_iter().collect(),
@@ -485,11 +482,6 @@ impl GlobalIndexScanner {
                         self.fm_read_options
                     };
                     let settings = Arc::new(FieldReadOptions {
-                        rtree: (kind == "rtree")
-                            .then(|| {
-                                crate::rtree::RTreeReadContext::from_options(&map).map(Arc::new)
-                            })
-                            .transpose()?,
                         btree_fallback: if kind == "btree" {
                             core.btree_index_fallback_scan_max_size()?
                         } else {

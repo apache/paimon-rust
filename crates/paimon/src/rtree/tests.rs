@@ -665,6 +665,10 @@ async fn shared_cache_does_not_retain_the_backing_file_of_range_slices() {
 
 #[async_trait::async_trait]
 impl crate::io::FileRead for CountedRead {
+    fn cache_key(&self) -> Option<&str> {
+        Some("counted.index")
+    }
+
     async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -725,12 +729,9 @@ async fn branch_pages_and_footer_survive_leaf_cache_pressure() {
             .unwrap();
     }
     let file = writer.finish().await.unwrap().unwrap();
-    let cache = RTreeReadContext::from_options(&std::collections::HashMap::from([
-        ("rtree-index.cache-size".into(), "512 B".into()),
-        ("rtree-index.high-priority-pool-ratio".into(), "0.6".into()),
-    ]))
-    .unwrap()
-    .cache;
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(
+        4096, 0,
+    ));
     let reads = Arc::new(AtomicUsize::new(0));
     let source = RTreeFileSource {
         meta: file,
@@ -739,7 +740,7 @@ async fn branch_pages_and_footer_survive_leaf_cache_pressure() {
             reads: reads.clone(),
         }),
     };
-    let index = RTreeIndexReader::new(vec![source], 16, cache.clone(), 4096).unwrap();
+    let index = RTreeIndexReader::with_context(source, 16, &cache.context(), None).unwrap();
     assert_eq!(
         index
             .query(BoundingBox::new(0.0, 0.0, 15.0, 0.0).unwrap())
@@ -756,7 +757,8 @@ async fn branch_pages_and_footer_survive_leaf_cache_pressure() {
         [0].into_iter().collect()
     );
     assert_eq!(reads.load(Ordering::Relaxed) - before, 1);
-    assert_eq!(cache.cached_page_bytes(), FOOTER_SIZE + 2 * page_bytes(4));
+    assert!(cache.metadata.retained_bytes() > 0);
+    assert_eq!(cache.content.entries.retained_bytes(), 0);
 }
 
 #[tokio::test]
@@ -1112,4 +1114,454 @@ async fn reject_impossible_row_domains_before_pruning() {
     footer[52..60].copy_from_slice(&3u64.to_be_bytes());
     checksum(footer);
     assert!(open_fixture(bytes, 1, 9).is_err());
+}
+
+struct CatalogFile {
+    bytes: Bytes,
+    ranges: Mutex<Vec<std::ops::Range<u64>>>,
+    pause: Option<u64>,
+    resume: tokio::sync::Notify,
+    corrupt: bool,
+}
+
+impl CatalogFile {
+    async fn points(capacity: usize, count: u64) -> (RTreeFileMeta, Self) {
+        let output = Output::default();
+        let mut writer =
+            RTreeIndexWriter::new(output.clone(), options_with_page_size(capacity)).unwrap();
+        for id in 0..count {
+            writer.write(Some(&point(id as f64, 0.)), id).await.unwrap();
+        }
+        writer.write(None, count).await.unwrap();
+        let meta = writer.finish().await.unwrap().unwrap();
+        let bytes = output.0.lock().unwrap()[0].to_vec().into();
+        (
+            meta,
+            Self {
+                bytes,
+                ranges: Mutex::default(),
+                pause: None,
+                resume: tokio::sync::Notify::new(),
+                corrupt: false,
+            },
+        )
+    }
+
+    fn open(
+        self: &Arc<Self>,
+        file: &RTreeFileMeta,
+        cache: &Arc<crate::io::index_cache::GlobalIndexCacheContext>,
+        block: Option<u64>,
+    ) -> RTreeIndexReader {
+        RTreeIndexReader::with_context(
+            RTreeFileSource {
+                meta: file.clone(),
+                reader: self.clone(),
+            },
+            file.row_count,
+            &cache.context(),
+            block,
+        )
+        .unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::io::FileRead for CatalogFile {
+    fn cache_key(&self) -> Option<&str> {
+        Some("immutable.index")
+    }
+
+    async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
+        let pause = {
+            let mut ranges = self.ranges.lock().unwrap();
+            let first = !ranges.iter().any(|prev| prev.start == range.start);
+            ranges.push(range.clone());
+            first && self.pause == Some(range.start)
+        };
+        let data = self.bytes.slice(range.start as usize..range.end as usize);
+        if pause {
+            self.resume.notified().await;
+            if self.corrupt {
+                let mut bad = data.to_vec();
+                bad[0] ^= 1;
+                return Ok(bad.into());
+            }
+        }
+        Ok(data)
+    }
+}
+
+#[tokio::test]
+async fn catalog_blocks_survive_scans_with_independent_metadata_and_content_budgets() {
+    use crate::io::index_cache::GlobalIndexCacheContext;
+    let (meta, data) = CatalogFile::points(2, 3).await;
+    let data = Arc::new(data);
+    for (metadata, content, expected) in [
+        (4096, 4096, 0),
+        (4096, 0, 3),
+        (0, 4096, 2),
+        (0, 0, 5),
+        (64, 64, 5),
+    ] {
+        let cache = Arc::new(GlobalIndexCacheContext::new(metadata, content));
+        for reads in [5, expected] {
+            data.ranges.lock().unwrap().clear();
+            let index = data.open(&meta, &cache, None);
+            assert_eq!(
+                index
+                    .query(BoundingBox::new(0., 0., 0., 0.).unwrap())
+                    .await
+                    .unwrap(),
+                [0].into_iter().collect()
+            );
+            assert_eq!(
+                index.query_nulls(true).await.unwrap(),
+                [3].into_iter().collect()
+            );
+            assert_eq!(index.query_nulls(false).await.unwrap(), (0..3).collect());
+            // Footer and root, one matching leaf and two serialized bitmaps.
+            assert_eq!(data.ranges.lock().unwrap().len(), reads);
+            assert!(cache.metadata.retained_bytes() <= metadata);
+            assert!(cache.content.entries.retained_bytes() <= content);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_footer_is_checked_against_each_manifest() {
+    let (meta, data) = CatalogFile::points(2, 3).await;
+    let data = Arc::new(data);
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::default());
+    let mut bad = meta.clone();
+    bad.footer[60..68].copy_from_slice(&(-2.0_f64).to_be_bytes());
+    checksum(&mut bad.footer);
+    for file in [&bad, &meta, &bad] {
+        let query = data.open(file, &cache, None).query_nulls(true).await;
+        if file.footer == meta.footer {
+            assert_eq!(query.unwrap(), [3].into_iter().collect());
+        } else {
+            assert!(query.unwrap_err().to_string().contains("footer disagrees"));
+        }
+    }
+    assert_eq!(data.ranges.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn overlapping_scans_share_every_leaf_even_when_pages_cannot_be_retained() {
+    use crate::io::index_cache::GlobalIndexCacheContext;
+    let page = page_bytes(4) as u64;
+    for (budget, first) in [(0, 0), (64, 0), (0, 1), (4096, 1)] {
+        let (meta, mut input) = CatalogFile::points(4, 16).await;
+        input.pause = Some(first * page);
+        let data = Arc::new(input);
+        let cache = Arc::new(GlobalIndexCacheContext::new(4096, budget));
+        let a = data.open(&meta, &cache, None);
+        let b = data.open(&meta, &cache, None);
+        let mut owner =
+            Box::pin(a.query(BoundingBox::new((first * 4) as f64, 0., 15., 0.).unwrap()));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let mut waiter = Box::pin(b.query(BoundingBox::new(0., 0., 15., 0.).unwrap()));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        data.resume.notify_one();
+        assert_eq!(owner.await.unwrap(), (first * 4..16).collect());
+        assert_eq!(waiter.await.unwrap(), (0..16).collect());
+        let ranges = data.ranges.lock().unwrap();
+        assert_eq!(ranges[2], first * page..4 * page);
+        if first == 1 {
+            assert_eq!(ranges[3], 0..page);
+        }
+        assert_eq!(ranges.len(), 3 + first as usize);
+    }
+}
+
+#[tokio::test]
+async fn leaf_waiters_retry_cancelled_io_and_share_checksum_failures() {
+    for corrupt in [false, true] {
+        let (meta, mut input) = CatalogFile::points(4, 16).await;
+        input.pause = Some(0);
+        input.corrupt = corrupt;
+        let data = Arc::new(input);
+        let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::default());
+        let a = data.open(&meta, &cache, None);
+        let b = data.open(&meta, &cache, None);
+        let point = BoundingBox::new(0., 0., 0., 0.).unwrap();
+        let mut owner = Box::pin(a.query(BoundingBox::new(0., 0., 15., 0.).unwrap()));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let mut waiter = Box::pin(b.query(point));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        if corrupt {
+            data.resume.notify_one();
+            assert_eq!(
+                owner.await.unwrap_err().to_string(),
+                "R-tree checksum mismatch"
+            );
+            assert_eq!(
+                waiter.await.unwrap_err().to_string(),
+                "R-tree checksum mismatch"
+            );
+            assert_eq!(data.ranges.lock().unwrap().len(), 3);
+        } else {
+            drop(owner);
+            assert_eq!(waiter.await.unwrap(), [0].into_iter().collect());
+        }
+        assert_eq!(b.query(point).await.unwrap(), [0].into_iter().collect());
+        assert_eq!(data.ranges.lock().unwrap().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn batches_respect_page_limit_aligned_windows_and_actual_cache_blocks() {
+    for (capacity, leaves, block) in [
+        (65, 65, None),
+        (65, 60, Some(8160)),
+        (65, 60, Some(2048)),
+        (256, 110, None),
+        (256, 60, Some(16384)),
+        (256, 60, Some(1 << 20)),
+        (102, 256, Some(1 << 20)),
+    ] {
+        let rows = capacity as u64 * leaves;
+        let (meta, input) = CatalogFile::points(capacity, rows).await;
+        let data = Arc::new(input);
+        let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(0, 0));
+        let index = data.open(&meta, &cache, block);
+        assert_eq!(
+            index
+                .query(BoundingBox::new(0., 0., rows as f64, 0.).unwrap())
+                .await
+                .unwrap(),
+            (0..rows).collect()
+        );
+        let size = page_bytes(capacity) as u64;
+        let ranges = data.ranges.lock().unwrap();
+        let mut next = 0;
+        for range in ranges.iter().filter(|r| r.start < leaves * size) {
+            assert_eq!(range.start, next);
+            next = range.end;
+            if let Some(block) = block {
+                // Overlapping slices of a local block share one physical read.
+                // A page larger than the cache block uses one ordinary range read.
+                let bytes = if block >= size {
+                    block - range.start % block
+                } else {
+                    size
+                };
+                assert_eq!(range.end, (range.start + bytes).min(leaves * size));
+            } else {
+                let remaining = (512 << 10) - range.start % (512 << 10);
+                let count = (remaining / size)
+                    .clamp(1, 64)
+                    .min(leaves - range.start / size);
+                assert_eq!(range.end - range.start, count * size);
+            }
+        }
+        assert_eq!(next, leaves * size);
+    }
+}
+
+#[cfg(all(not(windows), feature = "storage-fs"))]
+#[tokio::test]
+async fn rtree_only_observes_the_block_size_of_a_cached_input() {
+    use crate::io::{FileIOBuilder, FileRead};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rtree-global-index-id.index");
+    let file = format!("file:{}", path.display());
+    let (meta, data) = CatalogFile::points(4, 16).await;
+    std::fs::write(&path, &data.bytes).unwrap();
+    for (whitelist, expected) in [("meta", None), ("global-index", Some(512))] {
+        let cache = tempfile::tempdir().unwrap();
+        let io = FileIOBuilder::new("file")
+            .with_prop("local-cache.enabled", "true")
+            .with_prop("local-cache.whitelist", whitelist)
+            .with_prop("local-cache.block-size", "512")
+            .with_prop("local-cache.dir", cache.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        let input = io.new_input(&file).unwrap();
+        let (reader, block) = input
+            .reader_with_size_and_block_size(meta.file_size)
+            .await
+            .unwrap();
+        assert_eq!(block, expected);
+        if block.is_some() {
+            assert_eq!(reader.read(0..meta.file_size).await.unwrap(), data.bytes);
+            std::fs::remove_file(&path).unwrap();
+        }
+        let index = RTreeIndexReader::with_context(
+            RTreeFileSource {
+                meta: meta.clone(),
+                reader: Arc::new(reader),
+            },
+            17,
+            &io.global_index_cache.context(),
+            block,
+        )
+        .unwrap();
+        assert_eq!(
+            index
+                .query(BoundingBox::new(0., 0., 15., 0.).unwrap())
+                .await
+                .unwrap(),
+            (0..16).collect()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_owner_does_not_discard_another_owners_result() {
+    let (meta, mut first) = CatalogFile::points(4, 16).await;
+    let (_, mut second) = CatalogFile::points(4, 16).await;
+    let (_, third) = CatalogFile::points(4, 16).await;
+    let page = page_bytes(4) as u64;
+    first.pause = Some(0);
+    second.pause = Some(page);
+    let first = Arc::new(first);
+    let second = Arc::new(second);
+    let third = Arc::new(third);
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(
+        4096, 0,
+    ));
+    let a = first.open(&meta, &cache, None);
+    let b = second.open(&meta, &cache, None);
+    let c = third.open(&meta, &cache, None);
+    let mut owner = Box::pin(a.query(BoundingBox::new(0., 0., 3., 0.).unwrap()));
+    let mut sibling = Box::pin(b.query(BoundingBox::new(4., 0., 7., 0.).unwrap()));
+    let mut waiter = Box::pin(c.query(BoundingBox::new(0., 0., 7., 0.).unwrap()));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut sibling).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    second.resume.notify_one();
+    assert_eq!(sibling.await.unwrap(), (4..8).collect());
+    drop(owner);
+    assert_eq!(waiter.await.unwrap(), (0..8).collect());
+    assert_eq!(*third.ranges.lock().unwrap(), vec![0..page]);
+}
+
+#[tokio::test]
+async fn retry_cancelled_batch_one_page_at_a_time() {
+    let (meta, mut data) = CatalogFile::points(4, 16).await;
+    data.pause = Some(0);
+    let data = Arc::new(data);
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(
+        4096, 0,
+    ));
+    let a = data.open(&meta, &cache, None);
+    let b = data.open(&meta, &cache, None);
+    let bounds = BoundingBox::new(0., 0., 15., 0.).unwrap();
+    let mut owner = Box::pin(a.query(bounds));
+    let mut waiter = Box::pin(b.query(bounds));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    drop(owner);
+    assert_eq!(waiter.await.unwrap(), (0..16).collect());
+    let ranges = data.ranges.lock().unwrap();
+    assert_eq!(ranges.len(), 7);
+    assert!(ranges[3..]
+        .iter()
+        .all(|r| r.end - r.start == page_bytes(4) as u64));
+}
+
+#[tokio::test]
+async fn invalid_bitmap_is_not_retained_even_with_a_valid_checksum() {
+    let (meta, mut bad) = CatalogFile::points(4, 16).await;
+    let (_, good) = CatalogFile::points(4, 16).await;
+    let parsed = Metadata::parse(&meta, 17).unwrap();
+    let mut raw = bad.bytes.to_vec();
+    let start = parsed.rows_offset() as usize;
+    let bitmap = &mut raw[start..start + parsed.null_block_size];
+    bitmap[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    checksum(bitmap);
+    bad.bytes = raw.into();
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::default());
+    let bad = Arc::new(bad).open(&meta, &cache, None);
+    assert_eq!(
+        bad.query_nulls(true).await.unwrap_err().to_string(),
+        "Invalid R-tree row ID"
+    );
+    assert_eq!(cache.content.entries.retained_bytes(), 0);
+    let good = Arc::new(good).open(&meta, &cache, None);
+    assert_eq!(
+        good.query_nulls(true).await.unwrap(),
+        [16].into_iter().collect()
+    );
+}
+
+#[tokio::test]
+async fn scan_leaf_validates_nonmatching_rows_and_inclusive_bounds() {
+    let (meta, data) = CatalogFile::points(4, 4).await;
+    let query = BoundingBox::new(0., 0., 0., 0.).unwrap();
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(0, 0));
+    let original = Arc::new(data);
+    let reader = original.open(&meta, &cache, None);
+    assert_eq!(
+        reader.query(query).await.unwrap(),
+        [0].into_iter().collect()
+    );
+    for (field, value) in [
+        (0, f64::NAN),
+        (1, f64::NEG_INFINITY),
+        (2, f64::INFINITY),
+        (3, -1.),
+        (0, 2.),
+    ] {
+        let mut bytes = original.bytes.to_vec();
+        // The second point is outside the query, but its page is selected.
+        let at = 8 + super::format::ENTRY_SIZE + field * 8;
+        bytes[at..at + 8].copy_from_slice(&value.to_be_bytes());
+        checksum(&mut bytes[..page_bytes(4)]);
+        let index = open_fixture(bytes, 5, 5).unwrap();
+        assert_eq!(
+            index.query(query).await.unwrap_err().to_string(),
+            "Invalid R-tree bounding box"
+        );
+    }
+}
+
+#[tokio::test]
+async fn point_read_completes_while_another_disk_block_is_pending() {
+    let (meta, mut data) = CatalogFile::points(4, 16).await;
+    let boundary = 2 * page_bytes(4) as u64 + 3;
+    data.pause = Some(boundary);
+    let data = Arc::new(data);
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::default());
+    let scan = data.open(&meta, &cache, Some(boundary));
+    let point = data.open(&meta, &cache, Some(boundary));
+    let mut full = Box::pin(scan.query(BoundingBox::new(0., 0., 15., 0.).unwrap()));
+    assert!(futures::poll!(&mut full).is_pending());
+    let lookup = point.query(BoundingBox::new(0., 0., 0., 0.).unwrap());
+    let result = futures::FutureExt::now_or_never(lookup).expect("point blocked on a later block");
+    assert_eq!(result.unwrap(), [0].into_iter().collect());
+    assert_eq!(data.ranges.lock().unwrap().len(), 4); // footer, root and two disk blocks
+    data.resume.notify_one();
+    assert_eq!(full.await.unwrap(), (0..16).collect());
+}
+
+#[tokio::test]
+async fn local_reads_stop_at_a_page_owned_by_another_scan() {
+    let (meta, mut data) = CatalogFile::points(4, 16).await;
+    let page = page_bytes(4) as u64;
+    data.pause = Some(page);
+    let data = Arc::new(data);
+    let cache = Arc::new(crate::io::index_cache::GlobalIndexCacheContext::new(
+        4096, 0,
+    ));
+    let block = Some(2 * page + 3);
+    let point = data.open(&meta, &cache, block);
+    let scan = data.open(&meta, &cache, block);
+    let mut lookup = Box::pin(point.query(BoundingBox::new(4., 0., 4., 0.).unwrap()));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let mut full = Box::pin(scan.query(BoundingBox::new(0., 0., 15., 0.).unwrap()));
+    assert!(futures::poll!(&mut full).is_pending());
+    data.resume.notify_one();
+    assert_eq!(lookup.await.unwrap(), [4].into_iter().collect());
+    assert_eq!(full.await.unwrap(), (0..16).collect());
+    let ranges = data.ranges.lock().unwrap();
+    assert_eq!(
+        ranges
+            .iter()
+            .filter(|range| range.start < 2 * page && range.end > page)
+            .count(),
+        1
+    );
 }
