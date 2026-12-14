@@ -24,7 +24,7 @@ mod suffix_array;
 mod writer;
 
 pub(crate) use options::FMOptions;
-pub(crate) use reader::{FMGlobalIndexReader, FMIndexCache, FMReadContext, FMReadOptions};
+pub(crate) use reader::{CacheKey as FMCacheKey, FMGlobalIndexReader, FMPageLoads, FMReadOptions};
 pub(crate) use writer::{FMGlobalIndexWriter, FMWriteOptions};
 
 pub(crate) fn manifest_row_range(bytes: &[u8]) -> std::io::Result<(u64, u64)> {
@@ -41,11 +41,52 @@ mod tests {
     use super::*;
     use crate::btree::test_util::{BytesFileRead, VecFileWrite};
     use crate::btree::BlockCompressionType;
+    use crate::io::index_cache::GlobalIndexCacheContext;
     use bytes::Bytes;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn disabled_content_cache_does_not_serialize_independent_scans() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/nulls"),
+        };
+        for same_catalog in [false, true] {
+            let one = Arc::new(GlobalIndexCacheContext::new(1 << 20, 0));
+            let two = if same_catalog {
+                one.clone()
+            } else {
+                Arc::new(GlobalIndexCacheContext::new(1 << 20, 0))
+            };
+            let a = file
+                .open(&one, &meta, FMReadOptions::default())
+                .await
+                .unwrap();
+            let b = file
+                .open(&two, &meta, FMReadOptions::default())
+                .await
+                .unwrap();
+            file.take_reads();
+            let mut left = Box::pin(a.is_null());
+            let mut right = Box::pin(b.is_null());
+            assert!(futures::poll!(left.as_mut()).is_pending());
+            assert!(futures::poll!(right.as_mut()).is_pending());
+            let started = file.reads.load(Ordering::SeqCst);
+            let (rows_a, rows_b) = futures::join!(left, right);
+            assert_eq!(rows_a.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+            assert_eq!(rows_b.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+            let total = file.take_reads();
+            assert!(
+                started == 2 || total == 1,
+                "two reads serialized without reusing the result"
+            );
+        }
+    }
 
     #[derive(Clone)]
     struct CountingFileRead {
@@ -70,7 +111,7 @@ mod tests {
     impl CountingFileRead {
         async fn open(
             &self,
-            cache: &Arc<FMIndexCache>,
+            cache: &Arc<GlobalIndexCacheContext>,
             meta: &[u8],
             options: FMReadOptions,
         ) -> std::io::Result<FMGlobalIndexReader> {
@@ -79,7 +120,7 @@ mod tests {
                 self.bytes.len() as u64,
                 meta,
                 options,
-                Arc::new(FMReadContext::new(options.cache_size, Arc::clone(cache))),
+                Arc::new(cache.context()),
             )
             .await
         }
@@ -168,7 +209,7 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/index"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let options = FMReadOptions {
             locate_cost_ratio: 1.0,
             ..Default::default()
@@ -227,7 +268,7 @@ mod tests {
         };
         let mut counts = Vec::new();
         for scans in [1, 8] {
-            let cache = Arc::<FMIndexCache>::default();
+            let cache = Arc::<GlobalIndexCacheContext>::default();
             let readers = futures::future::try_join_all(
                 (0..scans).map(|_| file.open(&cache, &meta, options)),
             )
@@ -256,7 +297,7 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/cancel"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let open = || file.open(&cache, &meta, FMReadOptions::default());
         let mut leader = Box::pin(open());
         let mut waiter = Box::pin(open());
@@ -278,6 +319,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_fm_cache_reuses_partitions_and_blocks_across_catalogs() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "fm_index::tests::shared_fm_cache_reuses_partitions_and_blocks_across_catalogs",
+        ) {
+            return;
+        }
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("storage/index.fm"),
+        };
+        for (metadata, content) in [(true, true), (true, false), (false, true), (false, false)] {
+            let io = |token: &str| {
+                crate::io::FileIOBuilder::new("memory")
+                    .with_prop(crate::CatalogOptions::TOKEN, token)
+                    .with_prop(
+                        crate::CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
+                        metadata,
+                    )
+                    .with_prop(
+                        crate::CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
+                        content,
+                    )
+                    .build()
+                    .unwrap()
+            };
+            let first = io("first");
+            let second = io("second");
+            for (io, cold) in [(&first, true), (&second, false)] {
+                let reader = file
+                    .open(&io.global_index_cache, &meta, FMReadOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(file.take_reads() > 0, cold || !metadata);
+                assert_eq!(
+                    reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                    vec![0]
+                );
+                assert_eq!(file.take_reads() > 0, cold || !content);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn decoded_cache_requires_matching_storage_context_key_and_budget() {
         let (bytes, meta) = build(&[Some(b"hello".to_vec())], Default::default()).await;
         let mut file = CountingFileRead {
@@ -285,12 +371,12 @@ mod tests {
             reads: Arc::default(),
             key: Some("store/index"),
         };
-        let cache = Arc::<FMIndexCache>::default();
+        let cache = Arc::<GlobalIndexCacheContext>::default();
         let options = FMReadOptions::default();
         let first = file.open(&cache, &meta, options).await.unwrap();
         first.is_null().await.unwrap();
         assert!(file.take_reads() > 0);
-        file.open(&Arc::<FMIndexCache>::default(), &meta, options)
+        file.open(&Arc::<GlobalIndexCacheContext>::default(), &meta, options)
             .await
             .unwrap();
         assert!(file.take_reads() > 0);
@@ -300,15 +386,14 @@ mod tests {
             assert!(file.take_reads() > 0);
         }
         file.key = Some("store/index");
-        for cache_size in [0, 1, 1, options.cache_size] {
-            let opts = FMReadOptions {
-                cache_size,
-                ..options
-            };
-            file.open(&cache, &meta, opts).await.unwrap();
-            assert!(file.take_reads() > 0);
+        for budget in [0, 1] {
+            let tiny = Arc::new(GlobalIndexCacheContext::new(budget, budget));
+            for _ in 0..2 {
+                file.open(&tiny, &meta, options).await.unwrap();
+                assert!(file.take_reads() > 0);
+            }
         }
-        // A budget switch must not evict an in-flight reader's working set.
+        file.open(&cache, &meta, options).await.unwrap();
         first.is_null().await.unwrap();
         assert_eq!(file.take_reads(), 0);
     }
@@ -504,7 +589,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let options = FMReadOptions::default();
-        let context = Arc::new(FMReadContext::new(options.cache_size, Arc::default()));
+        let context = Arc::new(Arc::<GlobalIndexCacheContext>::default().context());
 
         futures::future::try_join_all((0..16).map(|_| {
             FMGlobalIndexReader::open_with_context(

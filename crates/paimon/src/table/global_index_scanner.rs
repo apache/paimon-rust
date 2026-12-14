@@ -43,7 +43,8 @@ use super::global_index_types::{
     FM_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
 };
 use crate::btree::{BTreeDataBlockCache, BTreeIndexMeta, BTreeIndexReader};
-use crate::fm_index::{manifest_row_range, FMReadContext, FMReadOptions};
+use crate::fm_index::{manifest_row_range, FMReadOptions};
+use crate::io::index_cache::IndexReadContext;
 use crate::io::FileIO;
 use crate::spec::{DataField, FileKind, GlobalIndexSearchMode, IndexManifestEntry, Predicate};
 use crate::table::RowRange;
@@ -124,7 +125,7 @@ pub(crate) struct GlobalIndexScanner {
     btree_data_block_cache_size: usize,
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
-    fm_read_context: Arc<FMReadContext>,
+    index_context: Arc<IndexReadContext>,
     rtree: Arc<crate::rtree::RTreeReadContext>,
     field_read_options: HashMap<String, Arc<FieldReadOptions>>,
     /// Global index entries grouped by field_id.
@@ -151,7 +152,6 @@ struct FieldReadOptions {
     bitmap_fallback: i64,
     btree_cache: Arc<BTreeDataBlockCache>,
     fm_options: FMReadOptions,
-    fm_context: Arc<FMReadContext>,
 }
 
 impl GlobalIndexScanner {
@@ -351,10 +351,7 @@ impl GlobalIndexScanner {
             btree_data_block_cache_size,
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            fm_read_context: Arc::new(FMReadContext::new(
-                fm_read_options.cache_size,
-                Arc::clone(&file_io.fm_index_cache),
-            )),
+            index_context: Arc::new(file_io.global_index_cache.context()),
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
@@ -422,10 +419,6 @@ impl GlobalIndexScanner {
         let mut btree_caches = HashMap::from([(
             self.btree_data_block_cache_size,
             Arc::clone(&self.btree_data_block_cache),
-        )]);
-        let mut fm_contexts = HashMap::from([(
-            self.fm_read_options.cache_size,
-            Arc::clone(&self.fm_read_context),
         )]);
         for entry in entries.iter().filter(|entry| entry.kind == FileKind::Add) {
             let Some(kind) = normalize_queryable_global_index_type(&entry.index_file.index_type)
@@ -498,14 +491,6 @@ impl GlobalIndexScanner {
                             Arc::clone(&self.btree_data_block_cache)
                         },
                         fm_options: fm,
-                        fm_context: Arc::clone(fm_contexts.entry(fm.cache_size).or_insert_with(
-                            || {
-                                Arc::new(FMReadContext::new(
-                                    fm.cache_size,
-                                    Arc::clone(&self.file_io.fm_index_cache),
-                                ))
-                            },
-                        )),
                     });
                     resolved.insert(key, Arc::clone(&settings));
                     settings

@@ -17,6 +17,7 @@
 
 pub(crate) mod cache;
 mod file_io;
+pub(crate) mod index_cache;
 pub(crate) mod metadata_cache;
 pub(crate) mod uri_reader;
 pub use file_io::*;
