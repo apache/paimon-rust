@@ -25,9 +25,7 @@ const MAX_CONCURRENT_FM_FILE_READS: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum IndexKey {
-    #[cfg(test)]
     File(Arc<str>),
-    #[cfg(test)]
     Block(Arc<str>, u64, usize),
     Fm(crate::fm_index::FMCacheKey),
 }
@@ -123,6 +121,11 @@ pub(crate) struct IndexReadContext {
 }
 
 impl IndexReadContext {
+    #[cfg(test)]
+    pub(crate) fn local_content(&self) -> Option<&Arc<IndexContentCache>> {
+        self.local.get().map(|local| &local.content)
+    }
+
     /// An immutable index file has the same key in both pools, even when
     /// only one of the pools is shared across catalogs.
     pub(crate) fn for_file(&self, reader: &dyn FileRead, size: u64) -> IndexFileCache {
@@ -142,6 +145,24 @@ impl IndexReadContext {
             .get_or_init(|| GlobalIndexCacheContext::new(0, catalog.content.entries.max_bytes()));
         local.for_key(uuid::Uuid::new_v4().to_string())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unkeyed_memory_provider() -> Arc<dyn super::FileIOProvider> {
+    #[derive(Debug)]
+    struct Provider(opendal::Operator);
+    #[async_trait::async_trait]
+    impl super::FileIOProvider for Provider {
+        async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+            Ok((
+                self.0.clone(),
+                path.strip_prefix("memory:/").unwrap().to_string(),
+            ))
+        }
+    }
+    Arc::new(Provider(
+        opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap(),
+    ))
 }
 
 #[cfg(test)]

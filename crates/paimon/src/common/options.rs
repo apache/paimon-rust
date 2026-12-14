@@ -104,7 +104,7 @@ impl CatalogOptions {
     /// Share the file format metadata LRU across catalogs with the same budget (default false).
     pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "cache.file-format-metadata.shared";
 
-    /// Budget for FM partition metadata (default 32 MiB).
+    /// Budget for global index footers and directories (default 32 MiB).
     pub const GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-metadata.max-size";
 
@@ -112,7 +112,7 @@ impl CatalogOptions {
     pub const GLOBAL_INDEX_METADATA_CACHE_SHARED: &'static str =
         "cache.global-index-metadata.shared";
 
-    /// Budget for decoded FM blocks (default 128 MiB).
+    /// Budget for decoded BTree, Bitmap/multivalue and FM blocks (default 128 MiB).
     pub const GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-content.max-size";
 

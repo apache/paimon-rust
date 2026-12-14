@@ -744,7 +744,7 @@ async fn composite_lookup_batches_reads_without_block_cache() {
         let bytes = Bytes::from(buf.to_vec());
         let size = bytes.len() as u64;
         let reads = Arc::new(Mutex::new(HashMap::new()));
-        let reader = BTreeIndexReader::open_with_data_block_cache(
+        let reader = BTreeIndexReader::open(
             Box::new(CountedRead {
                 bytes,
                 reads: Arc::clone(&reads),
@@ -752,8 +752,6 @@ async fn composite_lookup_batches_reads_without_block_cache() {
             size,
             &result.meta,
             make_key_comparator(&key_type),
-            Arc::new(BTreeDataBlockCache::new(0)),
-            Arc::from("memory:/composite-batch.btree"),
         )
         .await
         .unwrap();

@@ -33,6 +33,10 @@ use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use crate::table::{DataSplitBuilder, DeletionFile};
 
 fn table(extra: &[(&str, &str)]) -> Table {
+    table_with_io(extra, FileIOBuilder::new("memory").build().unwrap())
+}
+
+fn table_with_io(extra: &[(&str, &str)], io: crate::io::FileIO) -> Table {
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("a", DataType::Int(IntType::new()))
@@ -45,7 +49,7 @@ fn table(extra: &[(&str, &str)]) -> Table {
         .build()
         .unwrap();
     Table::new(
-        FileIOBuilder::new("memory").build().unwrap(),
+        io,
         Identifier::new("db", "t"),
         "memory:/table".into(),
         TableSchema::new(0, &schema),
@@ -80,12 +84,16 @@ fn file(name: &str, rows: i64) -> DataFileMeta {
 }
 
 fn split(files: Vec<DataFileMeta>, raw: bool) -> DataSplit {
+    bucket_split(files, raw, 0, 1)
+}
+
+fn bucket_split(files: Vec<DataFileMeta>, raw: bool, bucket: i32, total: i32) -> DataSplit {
     DataSplitBuilder::new()
         .with_snapshot(7)
         .with_partition(BinaryRow::new(0))
-        .with_bucket(0)
-        .with_bucket_path("memory:/table/bucket-0".into())
-        .with_total_buckets(1)
+        .with_bucket(bucket)
+        .with_bucket_path(format!("memory:/table/bucket-{bucket}"))
+        .with_total_buckets(total)
         .with_data_files(files)
         .with_raw_convertible(raw)
         .build()
@@ -426,7 +434,7 @@ async fn malformed_or_ambiguous_coverage_never_drops_data() {
 #[tokio::test]
 async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
     let table = table(&[]);
-    let entry = payload(
+    let mut entry = payload(
         &table,
         "a",
         &[("a", 2)],
@@ -444,11 +452,13 @@ async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
     )
     .await;
     assert_eq!(and[0].row_ranges(), Some([RowRange::new(1, 1)].as_slice()));
+    // Index files are immutable. Read a different file with the same size.
+    entry.index_file.file_name = "corrupt.idx".into();
     table
         .file_io()
-        .new_output("memory:/table/index/a.idx")
+        .new_output("memory:/table/index/corrupt.idx")
         .unwrap()
-        .write(bytes::Bytes::from_static(b"corrupt"))
+        .write(vec![0; entry.index_file.file_size as usize].into())
         .await
         .unwrap();
     let result = run(&table, input, &[entry], equal(&table, "a", 2)).await;
@@ -460,7 +470,7 @@ async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
 fn per_column_read_options_follow_java_resolution_and_conflicts() {
     let table = table(&[(
         "fields.a.pk-btree.index.options",
-        r#"{"fallback-scan-max-size":"17 kb","cache-size":"0"}"#,
+        r#"{"fallback-scan-max-size":"17 kb"}"#,
     )]);
     let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
     let opts = CoreOptions::new(&defs[0].options);
@@ -468,7 +478,6 @@ fn per_column_read_options_follow_java_resolution_and_conflicts() {
         opts.btree_index_fallback_scan_max_size().unwrap(),
         17 * 1024
     );
-    assert_eq!(opts.btree_index_data_block_cache_size().unwrap(), 0);
     for json in [
         "[]",
         "null",
@@ -535,6 +544,54 @@ async fn combined_bounds_respect_per_column_fallback_scan_budget() {
 }
 
 #[tokio::test]
+async fn unkeyed_bitmap_buckets_share_one_content_budget() {
+    use crate::common::CatalogOptions;
+
+    let io = FileIOBuilder::new("memory")
+        .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "1 KiB")
+        .with_provider(crate::io::index_cache::unkeyed_memory_provider())
+        .build()
+        .unwrap();
+    let table = table_with_io(&[("bucket", "2")], io);
+    let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
+    let mut splits = Vec::new();
+    let mut entries = Vec::new();
+    for bucket in 0..2 {
+        let name = format!("b-{bucket}.idx");
+        let values = (0..12).map(|i| Some(i + bucket)).collect::<Vec<_>>();
+        let mut entry = payload(
+            &table,
+            "b",
+            &[("data", 12)],
+            &values,
+            &name,
+            &format!("memory:/table/index/{name}"),
+        )
+        .await;
+        entry.bucket = bucket;
+        entries.push(entry);
+        splits.push(bucket_split(vec![file("data", 12)], true, bucket, 2));
+    }
+    let mut evaluation = plan_groups(&table, &splits, &entries, &defs);
+    let predicate = equal(&table, "b", 5);
+    for split in &splits {
+        let rows = evaluation
+            .evaluate(split, &split.data_files()[0], &predicate)
+            .await
+            .unwrap();
+        let position = 5 - i64::from(split.bucket());
+        assert_eq!(rows, Some(vec![RowRange::new(position, position)]));
+    }
+    let pool = evaluation.index_context.local_content().unwrap();
+    assert!((1..=1024).contains(&pool.entries.retained_bytes()));
+    for group in &evaluation.groups {
+        let scanner = group.scanner.as_ref().unwrap();
+        let local = scanner.test_index_context().local_content().unwrap();
+        assert!(Arc::ptr_eq(pool, local));
+    }
+}
+
+#[tokio::test]
 async fn shared_query_is_cached_before_localizing_each_source() {
     let table = table(&[]);
     let entry = payload(
@@ -548,13 +605,7 @@ async fn shared_query_is_cached_before_localizing_each_source() {
     .await;
     let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
     let input = split(vec![file("a", 2), file("b", 2)], true);
-    let (groups, sources) = plan_groups(&table, std::slice::from_ref(&input), &[entry], &defs);
-    let mut evaluation = Evaluation {
-        table: &table,
-        definitions: &defs,
-        groups,
-        sources,
-    };
+    let mut evaluation = plan_groups(&table, std::slice::from_ref(&input), &[entry], &defs);
     let predicate = equal(&table, "b", 1);
     assert_eq!(
         evaluation
@@ -607,14 +658,15 @@ async fn invalid_payload_positions_and_fragmentation_keep_full_file() {
     assert_eq!(result[0].row_ranges(), None);
     for matching_rows in [MAX_POSITION_RANGES, MAX_POSITION_RANGES + 1] {
         let row_count = matching_rows * 2;
+        let name = format!("fragmented-{matching_rows}.idx");
         let values: Vec<_> = (0..row_count).map(|i| Some((i % 2) as i32)).collect();
         let entry = payload(
             &table,
             "b",
             &[("a", row_count as i64)],
             &values,
-            "fragmented.idx",
-            "memory:/table/index/fragmented.idx",
+            &name,
+            &format!("memory:/table/index/{name}"),
         )
         .await;
         let result = run(
@@ -675,6 +727,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
     let ty = table.schema().fields()[2].data_type();
     for position in [i64::from(i32::MAX), i64::from(i32::MAX) + 1] {
         let row_count = position + 1;
+        let name = format!("large-{position}.idx");
         let output = VecFileWrite::new();
         let mut writer = BitmapGlobalIndexWriter::new(
             Box::new(output.clone()),
@@ -697,7 +750,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
         let bytes = output.to_vec();
         table
             .file_io()
-            .new_output("memory:/table/index/large.idx")
+            .new_output(&format!("memory:/table/index/{name}"))
             .unwrap()
             .write(bytes::Bytes::from(bytes.clone()))
             .await
@@ -709,7 +762,7 @@ async fn positions_at_java_integer_max_are_allowed_but_larger_positions_fall_bac
             bucket: 0,
             index_file: IndexFileMeta {
                 index_type: "bitmap".into(),
-                file_name: "large.idx".into(),
+                file_name: name,
                 file_size: bytes.len() as i64,
                 row_count,
                 deletion_vectors_ranges: None,
