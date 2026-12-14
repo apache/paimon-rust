@@ -1787,6 +1787,20 @@ impl InputFile {
         self.reader_with_size_hint(Some(size)).await
     }
 
+    /// Report the effective local block boundary for R-tree range planning.
+    /// A configured cache may exclude this path or have no storage key for it.
+    pub(crate) async fn reader_with_size_and_block_size(
+        &self,
+        size: u64,
+    ) -> crate::Result<(impl FileRead, Option<u64>)> {
+        let reader = self.reader_with_size_hint(Some(size)).await?;
+        let block_size = match &reader {
+            InputFileReader::Cached { reader, .. } => Some(reader.block_size()),
+            InputFileReader::Direct { .. } => None,
+        };
+        Ok((reader, block_size))
+    }
+
     /// Read up to `max_len` bytes from the start of an immutable file.
     /// On a cache miss, the cache entry covers only the prefix.
     pub(crate) async fn read_prefix_with_cache(

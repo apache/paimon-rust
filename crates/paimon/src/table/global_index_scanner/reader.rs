@@ -319,19 +319,20 @@ impl GlobalIndexScanner {
                 let GlobalIndexEntryMeta::RTree(meta, _) = &entry.meta else {
                     unreachable!("R-tree metadata")
                 };
-                let mut meta = meta.clone();
-                meta.name = entry.resolved_path(&self.table_path);
-                let input = self.file_io.new_input(&meta.name)?;
-                let reader = Arc::new(input.reader_with_size(meta.file_size).await?);
-                let context = self
-                    .field_options(entry)
-                    .and_then(|opts| opts.rtree.as_ref())
-                    .unwrap_or(&self.rtree);
-                let reader = crate::rtree::RTreeIndexReader::new(
-                    vec![crate::rtree::RTreeFileSource { meta, reader }],
+                let input = self
+                    .file_io
+                    .new_input(&entry.resolved_path(&self.table_path))?;
+                let (reader, block_size) = input
+                    .reader_with_size_and_block_size(meta.file_size)
+                    .await?;
+                let reader = crate::rtree::RTreeIndexReader::with_context(
+                    crate::rtree::RTreeFileSource {
+                        meta: meta.clone(),
+                        reader: Arc::new(reader),
+                    },
                     (entry.row_range_end - entry.row_range_start + 1) as u64,
-                    context.cache.clone(),
-                    crate::rtree::RTreeIndexReader::DEFAULT_BATCH_BYTES,
+                    &self.index_context,
+                    block_size,
                 )
                 .map_err(|e| Self::query_error(entry, e))?;
                 Ok(OpenedGlobalIndexReader::RTree(reader))

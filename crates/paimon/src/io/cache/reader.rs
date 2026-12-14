@@ -61,6 +61,10 @@ impl CachedFileReader {
         }
     }
 
+    pub(in crate::io) fn block_size(&self) -> u64 {
+        self.cache.block_size()
+    }
+
     /// Cache a prefix at its own size while reusing any ordinary cached blocks that cover it.
     pub(in crate::io) async fn read_prefix(&self, length: u64) -> crate::Result<Bytes> {
         if length == 0 {

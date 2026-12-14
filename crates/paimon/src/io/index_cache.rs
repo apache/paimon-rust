@@ -30,10 +30,11 @@ pub(crate) enum IndexKey {
     Fm(crate::fm_index::FMCacheKey),
 }
 
-/// FM readers that share this content pool also coalesce demand reads.
+/// FM and R-tree readers sharing this pool can coalesce demand reads.
 pub(crate) struct IndexContentCache {
     pub(crate) entries: FileMetadataCache<IndexKey>,
     pub(crate) fm_page_loads: crate::fm_index::FMPageLoads,
+    pub(crate) rtree_page_loads: crate::rtree::PageLoads,
 }
 
 impl IndexContentCache {
@@ -41,6 +42,7 @@ impl IndexContentCache {
         Self {
             entries: FileMetadataCache::new(max_bytes),
             fm_page_loads: Default::default(),
+            rtree_page_loads: Default::default(),
         }
     }
 }
