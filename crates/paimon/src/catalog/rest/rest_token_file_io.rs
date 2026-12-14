@@ -404,6 +404,8 @@ mod tests {
         std::fs::write(&file, b"data").unwrap();
         let (mut options, api, requests, server) = token_api().await;
         options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
+        options.set(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, "true");
+        options.set(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, "true");
         let initial = HashMap::from([("fs.oss.accessKeyId".to_string(), "first".to_string())]);
         let provider = Arc::new(
             RESTTokenFileIO::new(
@@ -419,6 +421,7 @@ mod tests {
         let io = provider.build_file_io().await.unwrap();
         let input = io.new_input(file.to_str().unwrap()).unwrap();
         let before = input.reader().await.unwrap();
+        let before_index = io.global_index_cache.context().for_file(&before, 4);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         provider
             .state
@@ -431,6 +434,8 @@ mod tests {
         let after = input.reader().await.unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         assert_eq!(before.cache_key().unwrap(), after.cache_key().unwrap());
+        let after_index = io.global_index_cache.context().for_file(&after, 4);
+        assert_eq!(before_index.key, after_index.key);
         server.abort();
     }
 

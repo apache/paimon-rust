@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::index_cache::{GlobalIndexCacheContext, IndexContentCache, IndexKey};
 use super::metadata_cache::{FileMetadataCache, FormatKey, SharedCacheRegistry};
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
-use crate::fm_index::FMIndexCache;
 use lru::LruCache;
 use std::any::Any;
 use std::collections::HashMap;
@@ -128,13 +128,19 @@ pub struct FileIO {
     cache_namespace: Arc<str>,
     cache: Option<Arc<LocalCache>>,
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
-    pub(crate) fm_index_cache: Arc<FMIndexCache>,
+    pub(crate) global_index_cache: Arc<GlobalIndexCacheContext>,
 }
 
 const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const DEFAULT_GLOBAL_INDEX_METADATA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const DEFAULT_GLOBAL_INDEX_CONTENT_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const ROW_SIDECAR_SIZE_CACHE_MAX_ENTRIES: usize = 4096;
 
 static SHARED_FORMAT_CACHES: SharedCacheRegistry<FileMetadataCache<FormatKey>> =
+    SharedCacheRegistry::new();
+static SHARED_INDEX_METADATA_CACHES: SharedCacheRegistry<FileMetadataCache<IndexKey>> =
+    SharedCacheRegistry::new();
+static SHARED_INDEX_CONTENT_CACHES: SharedCacheRegistry<IndexContentCache> =
     SharedCacheRegistry::new();
 
 #[cfg(test)]
@@ -213,6 +219,28 @@ fn catalog_cache<T>(
     } else {
         Arc::new(create(max_bytes))
     })
+}
+
+impl GlobalIndexCacheContext {
+    fn from_props(props: &HashMap<String, String>) -> crate::Result<Arc<Self>> {
+        let metadata = catalog_cache(
+            props,
+            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
+            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
+            DEFAULT_GLOBAL_INDEX_METADATA_CACHE_MAX_BYTES,
+            &SHARED_INDEX_METADATA_CACHES,
+            FileMetadataCache::new,
+        )?;
+        let content = catalog_cache(
+            props,
+            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
+            DEFAULT_GLOBAL_INDEX_CONTENT_CACHE_MAX_BYTES,
+            &SHARED_INDEX_CONTENT_CACHES,
+            IndexContentCache::new,
+        )?;
+        Ok(Arc::new(Self::from_pools(metadata, content)))
+    }
 }
 
 impl FileFormatMetadataCacheContext {
@@ -305,14 +333,14 @@ impl FileFormatMetadataCacheContext {
 #[derive(Clone, Debug)]
 pub(crate) struct FileIOCacheContext {
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
-    fm_index_cache: Arc<FMIndexCache>,
+    global_index_cache: Arc<GlobalIndexCacheContext>,
 }
 
 impl FileIOCacheContext {
     pub(crate) fn from_props(props: &HashMap<String, String>) -> crate::Result<Self> {
         Ok(Self {
             file_format_metadata_cache: FileFormatMetadataCacheContext::from_props(props)?,
-            fm_index_cache: Arc::default(),
+            global_index_cache: GlobalIndexCacheContext::from_props(props)?,
         })
     }
 }
@@ -326,6 +354,7 @@ impl std::fmt::Debug for FileIO {
                 "file_format_metadata_cache_max_bytes",
                 &self.file_format_metadata_cache.max_bytes(),
             )
+            .field("global_index_cache", &self.global_index_cache)
             .finish()
     }
 }
@@ -379,7 +408,7 @@ impl FileIO {
     pub(crate) fn cache_context(&self) -> FileIOCacheContext {
         FileIOCacheContext {
             file_format_metadata_cache: self.file_format_metadata_cache(),
-            fm_index_cache: Arc::clone(&self.fm_index_cache),
+            global_index_cache: Arc::clone(&self.global_index_cache),
         }
     }
 
@@ -1181,7 +1210,7 @@ pub struct FileIOBuilder {
     // Unset uses properties; Some(None) preserves the caller's decision to disable caching.
     cache: Option<Option<Arc<LocalCache>>>,
     file_format_metadata_cache: Option<Arc<FileFormatMetadataCacheContext>>,
-    fm_index_cache: Option<Arc<FMIndexCache>>,
+    global_index_cache: Option<Arc<GlobalIndexCacheContext>>,
     operator: Option<Operator>,
     provider: Option<Arc<dyn FileIOProvider>>,
 }
@@ -1193,7 +1222,7 @@ impl FileIOBuilder {
             props: HashMap::default(),
             cache: None,
             file_format_metadata_cache: None,
-            fm_index_cache: None,
+            global_index_cache: None,
             operator: None,
             provider: None,
         }
@@ -1263,7 +1292,7 @@ impl FileIOBuilder {
 
     pub(crate) fn with_cache_context(mut self, cache: FileIOCacheContext) -> Self {
         self.file_format_metadata_cache = Some(cache.file_format_metadata_cache);
-        self.fm_index_cache = Some(cache.fm_index_cache);
+        self.global_index_cache = Some(cache.global_index_cache);
         self
     }
 
@@ -1280,7 +1309,11 @@ impl FileIOBuilder {
             .take()
             .map(Ok)
             .unwrap_or_else(|| FileFormatMetadataCacheContext::from_props(&self.props))?;
-        let fm_index_cache = self.fm_index_cache.take().unwrap_or_default();
+        let global_index_cache = self
+            .global_index_cache
+            .take()
+            .map(Ok)
+            .unwrap_or_else(|| GlobalIndexCacheContext::from_props(&self.props))?;
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
@@ -1296,7 +1329,7 @@ impl FileIOBuilder {
             cache_namespace,
             cache,
             file_format_metadata_cache,
-            fm_index_cache,
+            global_index_cache,
         })
     }
 }
@@ -3503,16 +3536,47 @@ mod input_output_test {
     }
 
     #[test]
-    fn test_fm_index_cache_is_scoped_to_file_io_context() {
+    fn global_index_caches_use_independent_catalog_budgets() {
+        let defaults = setup_memory_file_io();
+        assert_eq!(
+            defaults.global_index_cache.metadata.max_bytes(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            defaults.global_index_cache.content.entries.max_bytes(),
+            128 * 1024 * 1024
+        );
+        for (metadata, content) in [(0, 1), (3, 0), (200, 1027)] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(
+                    CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
+                    metadata.to_string(),
+                )
+                .with_prop(
+                    CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+                    content.to_string(),
+                )
+                .build()
+                .unwrap();
+            assert_eq!(io.global_index_cache.metadata.max_bytes(), metadata);
+            assert_eq!(io.global_index_cache.content.entries.max_bytes(), content);
+        }
+    }
+
+    #[test]
+    fn test_global_index_cache_is_scoped_to_file_io_context() {
         let first = setup_memory_file_io();
         let sibling = FileIOBuilder::new("memory")
             .with_cache_context(first.cache_context())
             .build()
             .unwrap();
-        assert!(Arc::ptr_eq(&first.fm_index_cache, &sibling.fm_index_cache));
+        assert!(Arc::ptr_eq(
+            &first.global_index_cache,
+            &sibling.global_index_cache
+        ));
         assert!(!Arc::ptr_eq(
-            &first.fm_index_cache,
-            &setup_memory_file_io().fm_index_cache
+            &first.global_index_cache,
+            &setup_memory_file_io().global_index_cache
         ));
     }
 
@@ -3690,6 +3754,120 @@ mod input_output_test {
     }
 
     #[test]
+    fn catalog_cache_sharing_is_independent_and_budget_scoped() {
+        if !run_isolated_metadata_cache_test(
+            "io::file_io::input_output_test::catalog_cache_sharing_is_independent_and_budget_scoped",
+        ) {
+            return;
+        }
+        let build = |[metadata, content, format]: [bool; 3], [m, c, f]: [usize; 3]| {
+            FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, metadata)
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, content)
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, format)
+                .with_prop(
+                    CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
+                    m.to_string(),
+                )
+                .with_prop(
+                    CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+                    c.to_string(),
+                )
+                .with_prop(
+                    CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
+                    f.to_string(),
+                )
+                .build()
+                .unwrap()
+        };
+        let all = build([true; 3], [1024; 3]);
+        let check = |all: &FileIO, other: &FileIO, expected| {
+            let shared = [
+                Arc::ptr_eq(
+                    &all.global_index_cache.metadata,
+                    &other.global_index_cache.metadata,
+                ),
+                Arc::ptr_eq(
+                    &all.global_index_cache.content,
+                    &other.global_index_cache.content,
+                ),
+                Arc::ptr_eq(
+                    &all.file_format_metadata_cache.cache,
+                    &other.file_format_metadata_cache.cache,
+                ),
+            ];
+            assert_eq!(shared, expected);
+        };
+        for mask in 0..8 {
+            let flags = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            check(&all, &build(flags, [1024; 3]), flags);
+            let budgets = flags.map(|same| if same { 1024 } else { 2048 });
+            check(&all, &build([true; 3], budgets), flags);
+        }
+        check(&setup_memory_file_io(), &setup_memory_file_io(), [false; 3]);
+        let disabled = build([true; 3], [0; 3]);
+        check(&disabled, &build([true; 3], [0; 3]), [false; 3]);
+        assert!(disabled
+            .file_format_metadata_cache
+            .metadata_cache()
+            .is_none());
+        let metadata = Arc::downgrade(&all.global_index_cache.metadata);
+        let content = Arc::downgrade(&all.global_index_cache.content);
+        drop(all);
+        assert!(metadata.upgrade().is_none());
+        assert!(content.upgrade().is_none());
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn shared_decoded_keys_match_across_credentials_and_cache_settings() {
+        if !run_isolated_metadata_cache_test(
+            "io::file_io::input_output_test::shared_decoded_keys_match_across_credentials_and_cache_settings",
+        ) {
+            return;
+        }
+        let build = |token: &str, index: bool, format: bool| {
+            FileIOBuilder::new("file")
+                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, index)
+                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, index)
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, format)
+                .with_prop(CatalogOptions::TOKEN, token)
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, index && format)
+                .build()
+                .unwrap()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        async fn keys(io: &FileIO, path: &str) -> (Arc<str>, String) {
+            let r = io
+                .new_input(path)
+                .unwrap()
+                .reader_with_size(3)
+                .await
+                .unwrap();
+            let index = io.global_index_cache.context().for_file(&r, 3);
+            let format = io
+                .file_format_metadata_cache
+                .cache
+                .format_file_key(&r)
+                .unwrap();
+            (index.key, format)
+        }
+        let first = build("a", true, true);
+        let (index, format) = keys(&first, path).await;
+        assert_eq!(index, keys(&build("a", true, false), path).await.0);
+        assert_eq!(format, keys(&build("a", false, true), path).await.1);
+        let second = build("b", true, true);
+        let (other, other_format) = keys(&second, path).await;
+        assert_eq!(index, other);
+        assert_eq!(format, other_format);
+        let different = tempfile::NamedTempFile::new().unwrap();
+        let (distinct, distinct_format) = keys(&second, different.path().to_str().unwrap()).await;
+        assert_ne!(index, distinct);
+        assert_ne!(format, distinct_format);
+    }
+
+    #[test]
     fn test_shared_metadata_cache_budget_lifetime_and_format_isolation() {
         if !run_isolated_metadata_cache_test(
             "io::file_io::input_output_test::test_shared_metadata_cache_budget_lifetime_and_format_isolation",
@@ -3804,6 +3982,22 @@ mod input_output_test {
         assert!(context.metadata_cache().is_some());
         Arc::get_mut(&mut context).unwrap().process_id = 0;
         assert!(context.metadata_cache().is_none());
+    }
+
+    #[test]
+    fn test_global_index_cache_options_reject_invalid_values() {
+        for option in [
+            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
+            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
+            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
+            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
+        ] {
+            let error = FileIOBuilder::new("memory")
+                .with_prop(option, "invalid")
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains(option));
+        }
     }
 
     #[tokio::test]

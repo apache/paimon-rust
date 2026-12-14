@@ -179,19 +179,28 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         state.entries.put(key, Entry { load, weight });
     }
 
+    // FM demand paging can decode several adjacent blocks on a single miss.
     pub(crate) fn get<V: Send + Sync + 'static>(&self, key: K) -> Option<Arc<V>> {
         let mut state = self.state.lock().unwrap();
         let entry = state.entries.get(&(TypeId::of::<V>(), key))?;
         entry.load.get().map(typed)
     }
 
-    #[cfg(test)]
     pub(crate) fn contains<V: Send + Sync + 'static>(&self, key: K) -> bool {
         self.state
             .lock()
             .unwrap()
             .entries
             .contains(&(TypeId::of::<V>(), key))
+    }
+
+    pub(crate) fn insert<V: Send + Sync + 'static>(&self, key: K, value: Arc<V>, bytes: usize) {
+        let weight = Self::entry_weight(0, bytes);
+        if weight <= self.max_bytes {
+            let load = Arc::new(OnceCell::new_with(Some(value as Value)));
+            let mut state = self.state.lock().unwrap();
+            self.admit(&mut state, (TypeId::of::<V>(), key), load, weight);
+        }
     }
 
     pub(crate) async fn get_or_try_insert_with<V, E, Fut>(

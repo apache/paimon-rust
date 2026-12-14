@@ -2134,6 +2134,29 @@ into one range query; contradictory bounds produce no indexed candidates
 without opening index files. Unindexed-tail handling and residual filtering
 continue to follow the selected global-index search mode.
 
+Repeated scans within one catalog can reuse decoded blocks from immutable
+global-index files, even when the local disk cache already holds the file
+bytes.
+Readers without a stable file identity skip reuse across scans. Catalogs
+have separate caches by default.
+
+The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
+control two independent byte-bounded LRUs for global indexes.
+
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits FM partition metadata.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded FM blocks.
+
+Setting a size to `0` disables only
+that cache. Disabling the content cache also disables FM suffix location.
+Table and column options still control scan fallback thresholds.
+
+Enable `cache.global-index-metadata.shared` or
+`cache.global-index-content.shared` to share the corresponding cache
+across catalogs in the same process. Both default to `false`. Sharing
+requires matching byte limits and a stable file key. Cache hits can reuse
+index data across credentials without a storage request or a permission
+check. See the [sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches).
+
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the
 Java-compatible partitioned V1 format. `sorted-index.records-per-range` bounds
@@ -2143,16 +2166,14 @@ Build options are
 `fm-index.partition-size`, `fm-index.partition-row-count`,
 `fm-index.sa-sample-rate`, `fm-index.compression`, and
 `fm-index.compression-level`. Scan-time table options are
-`fm-index.read-cache-size`, `fm-index.demand-page-size`, and
+`fm-index.demand-page-size` and
 `fm-index.locate-cost-ratio`. When locating a dense result would cost more than
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
 
 Scans in one catalog can reuse validated partition directories and decoded FM
-blocks for immutable files with a stable storage identity. They share the
-`fm-index.read-cache-size` budget. The catalog retains only the most recently
-used nonzero budget. A change of budget leaves running scans on their original
-cache. Readers without a stable identity keep their blocks local to the scan.
+blocks for immutable files with a stable storage identity. Readers without a
+stable identity keep their blocks local to the scan.
 
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
@@ -4326,7 +4347,6 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |
 | `fm-index.compression` | `lz4` | FM block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `fm-index.compression-level` | `1` | FM compression level (used by codecs that support levels). |
-| `fm-index.read-cache-size` | `64mb` | Cache budget for FM partition metadata and decoded blocks. Zero disables caching and suffix location. |
 | `fm-index.demand-page-size` | `512kb` | Target compressed-block read-ahead size for FM demand paging. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated locate work as a fraction of indexed text; denser matches fall back to the source scan. |
 | `btree-index.fallback-scan-max-size` | `256mb` | Maximum total size of BTree global-index files requiring fallback scans for range/between and suffix/contains/complex LIKE predicates; files proven to match completely by metadata need no scan and are excluded. `0` disables BTree fallback index scans. |

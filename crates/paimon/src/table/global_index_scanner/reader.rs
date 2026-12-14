@@ -394,10 +394,7 @@ impl GlobalIndexScanner {
             manifest_meta,
             self.field_options(entry)
                 .map_or(self.fm_read_options, |s| s.fm_options),
-            Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.fm_read_context, |s| &s.fm_context),
-            ),
+            Arc::clone(&self.index_context),
         )
         .await
     }
