@@ -438,11 +438,9 @@ impl TableSchema {
             .unwrap_or(true);
         // Capture stable IDs before applying changes so removing the option or
         // renaming its column cannot bypass historical bucket-key protection.
-        let old_bucket_key_field_ids: HashSet<i32> = self
-            .core_options()
-            .bucket_key()
-            .into_iter()
-            .flatten()
+        let mut bucket_keys = self.core_options().bucket_key().unwrap_or_default();
+        let old_bucket_key_field_ids: HashSet<i32> = bucket_keys
+            .iter()
             .filter_map(|name| {
                 self.fields
                     .iter()
@@ -474,13 +472,20 @@ impl TableSchema {
                         renamed_sequence_entries = None;
                         java_sequence_fields_before_rename = None;
                     }
+                    let set_bucket_key = key == BUCKET_KEY_OPTION;
                     new_schema.options.insert(key, value);
+                    if set_bucket_key {
+                        bucket_keys = new_schema.core_options().bucket_key().unwrap_or_default();
+                    }
                 }
                 SchemaChange::RemoveOption { key } => {
                     if key == SEQUENCE_FIELD_OPTION {
                         renamed_sequence_fields = None;
                         renamed_sequence_entries = None;
                         java_sequence_fields_before_rename = None;
+                    }
+                    if key == BUCKET_KEY_OPTION {
+                        bucket_keys.clear();
                     }
                     new_schema.options.remove(&key);
                 }
@@ -614,12 +619,9 @@ impl TableSchema {
                     }
                     fields[idx] = fields[idx].clone().with_name(new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
-                    rename_in_option_list(
-                        &mut new_schema.options,
-                        BUCKET_KEY_OPTION,
-                        name,
-                        &new_name,
-                    );
+                    // Keep parsed names through the whole ALTER. A temporary name may
+                    // contain a comma or padding that would change how it parses.
+                    rename_in_keys(&mut bucket_keys, name, &new_name);
                     // Field-scoped options can reference the column in their keys
                     // or in values that list top-level fields.
                     rename_field_scoped_options(&mut new_schema.options, name, &new_name);
@@ -652,10 +654,7 @@ impl TableSchema {
                     // fall back to bucket 0), so reject it instead.
                     {
                         let core_options = CoreOptions::new(&new_schema.options);
-                        if core_options
-                            .bucket_key()
-                            .is_some_and(|keys| keys.iter().any(|k| k == name))
-                        {
+                        if bucket_keys.iter().any(|k| k == name) {
                             return Err(crate::Error::Unsupported {
                                 message: format!(
                                     "Cannot drop column '{name}' referenced by '{BUCKET_KEY_OPTION}'"
@@ -834,6 +833,10 @@ impl TableSchema {
                     apply_move(&mut fields, &column_move, full_name)?;
                 }
             }
+        }
+
+        if let Some(value) = new_schema.options.get_mut(BUCKET_KEY_OPTION) {
+            rewrite_bucket_keys(value, &bucket_keys)?;
         }
 
         let java_field_ids = java_sequence_fields_before_rename
@@ -1150,7 +1153,7 @@ fn assert_not_updating_bucket_key_column(
     Ok(())
 }
 
-/// Rename a key in a partition/primary key list, if present.
+/// Rename exact matches in a list of resolved column names.
 fn rename_in_keys(keys: &mut [String], old: &str, new: &str) {
     for key in keys.iter_mut() {
         if key == old {
@@ -1245,24 +1248,24 @@ fn preserve_java_sequence_fields(
     Ok(())
 }
 
-/// Rename an exact entry in the comma-separated bucket key option.
-///
-/// Mirrors Java `SchemaManager.applyRenameColumnsToOptions`.
-fn rename_in_option_list(
-    options: &mut HashMap<String, String>,
-    option_key: &str,
-    old: &str,
-    new: &str,
-) {
-    let Some(value) = options.get(option_key) else {
-        return;
-    };
-    let renamed = value
-        .split(',')
-        .map(|col| if col == old { new } else { col })
-        .collect::<Vec<_>>()
-        .join(",");
-    options.insert(option_key.to_string(), renamed);
+/// Only replace renamed entries. Keep the spelling of other entries, including
+/// the blank ones skipped by `CoreOptions::bucket_key`.
+fn rewrite_bucket_keys(value: &mut String, keys: &[String]) -> crate::Result<()> {
+    let mut entries: Vec<_> = value.split(',').collect();
+    let non_empty = entries.iter_mut().filter(|entry| !entry.trim().is_empty());
+    for (entry, name) in non_empty.zip(keys) {
+        if entry.trim() == name {
+            continue;
+        }
+        if name.is_empty() || name.contains(',') || name.trim() != name {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!("Cannot represent column '{name}' in '{BUCKET_KEY_OPTION}'."),
+            });
+        }
+        *entry = name;
+    }
+    *value = entries.join(",");
+    Ok(())
 }
 
 /// The highest field ID nested inside a data type, or -1 if it contains none.
@@ -7166,6 +7169,88 @@ mod tests {
         );
 
         assert_eq!(table_schema.bucket_keys(), vec!["id".to_string()]);
+    }
+
+    #[test]
+    fn test_bucket_key_rename_matches_parsed_names_only() {
+        use crate::spec::SchemaChange;
+
+        let schema = Schema::builder()
+            .column("a", DataType::Int(IntType::new()))
+            .column("b", DataType::Int(IntType::new()))
+            .column(" b", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", " a , , b")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let renamed = table
+            .apply_changes(vec![SchemaChange::rename_column(
+                " b".into(),
+                "other".into(),
+            )])
+            .unwrap();
+        assert_eq!(renamed.options()[BUCKET_KEY_OPTION], " a , , b");
+
+        // A temporary name need not be representable in the final comma-separated option.
+        let renamed = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("b".into(), "tmp,x".into()),
+                SchemaChange::rename_column("tmp,x".into(), "c".into()),
+            ])
+            .unwrap();
+        assert_eq!(renamed.bucket_keys(), ["a", "c"]);
+        assert_eq!(renamed.options()[BUCKET_KEY_OPTION], " a , ,c");
+    }
+
+    #[test]
+    fn test_bucket_key_rename_cannot_bind_to_another_column() {
+        use crate::spec::SchemaChange;
+
+        let schema = Schema::builder()
+            .column("b", DataType::Int(IntType::new()))
+            .column("other", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", "b")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        for name in [" other", "other,", "other "] {
+            assert_config_invalid(
+                table.apply_changes(vec![SchemaChange::rename_column("b".into(), name.into())]),
+                "bucket-key",
+            );
+        }
+    }
+
+    #[test]
+    fn test_bucket_key_rename_respects_option_changes() {
+        use crate::spec::SchemaChange;
+
+        let schema = Schema::builder()
+            .column("a", DataType::Int(IntType::new()))
+            .column("b", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", "a")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let updated = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("a".into(), "x".into()),
+                SchemaChange::set_option(BUCKET_KEY_OPTION.into(), " b ".into()),
+                SchemaChange::rename_column("b".into(), "y".into()),
+            ])
+            .unwrap();
+        assert_eq!(updated.bucket_keys(), ["y"]);
+
+        let reset = table
+            .apply_changes(vec![
+                SchemaChange::rename_column("a".into(), "x".into()),
+                SchemaChange::remove_option(BUCKET_KEY_OPTION.into()),
+            ])
+            .unwrap();
+        assert!(!reset.options().contains_key(BUCKET_KEY_OPTION));
     }
 
     #[test]
