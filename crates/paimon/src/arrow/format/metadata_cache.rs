@@ -174,12 +174,22 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
                 finished: false,
             }
         };
+        // Only the initializer weighs the value and removes the pending entry,
+        // even when the admission callback rejects the value.
+        let mut admission = None;
         let value = guard
             .load
-            .get_or_try_init(|| async { load().await.map(|v| v as Value) })
+            .get_or_try_init(|| async {
+                let value = load().await?;
+                admission = Some(admitted_weight(&value));
+                Ok::<_, E>(value as Value)
+            })
             .await?;
+        guard.finished = true;
         let value = typed(value);
-        let weight = admitted_weight(&value);
+        let Some(weight) = admission else {
+            return Ok(value);
+        };
         let mut state = self.state.lock().unwrap();
         if state
             .pending
@@ -196,7 +206,6 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
                 );
             }
         }
-        guard.finished = true;
         Ok(value)
     }
 }
@@ -286,6 +295,31 @@ mod tests {
         }
 
         assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert_eq!(weights.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesced_load_calculates_weight_once() {
+        let cache = FileMetadataCache::new(1024);
+        let weights = AtomicUsize::new(0);
+        let read = || {
+            cache.get_or_try_insert_with(
+                Some("shared"),
+                0,
+                || async {
+                    // Let the other reader join the pending load before it completes.
+                    tokio::task::yield_now().await;
+                    Ok::<_, Infallible>(Arc::new(7usize))
+                },
+                |value| {
+                    weights.fetch_add(1, Ordering::Relaxed);
+                    *value
+                },
+            )
+        };
+
+        let (first, second) = tokio::try_join!(read(), read()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(weights.load(Ordering::Relaxed), 1);
     }
 
