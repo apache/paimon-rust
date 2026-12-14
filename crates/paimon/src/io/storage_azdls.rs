@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use opendal::{Configurator, Operator};
 use opendal_service_azdls::AzdlsConfig;
@@ -55,19 +56,24 @@ const KEY_ALIASES: &[(&str, &str)] = &[
 pub struct AzdlsStorageConfig {
     config: AzdlsConfig,
     normalized: HashMap<String, String>,
+    private_scope: OnceLock<Arc<str>>,
 }
 
 impl AzdlsStorageConfig {
-    pub(super) fn has_static_identity(&self) -> bool {
-        self.config
-            .sas_token
-            .as_ref()
-            .is_some_and(|v| !v.is_empty())
-            || self
-                .config
-                .account_key
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
+    pub(super) fn cache_scope(&self, path: &str, fingerprint: &Arc<str>) -> Result<Arc<str>> {
+        // A single handle can address both explicitly configured accounts
+        // and accounts that rely on ambient credentials.
+        let (cfg, _) = azdls_config_for_path(self, path)?;
+        if cfg.sas_token.as_ref().is_some_and(|v| !v.is_empty())
+            || cfg.account_key.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            Ok(fingerprint.clone())
+        } else {
+            Ok(self
+                .private_scope
+                .get_or_init(super::file_io::private_cache_scope)
+                .clone())
+        }
     }
 }
 
@@ -75,7 +81,11 @@ pub(crate) fn azdls_config_parse(props: HashMap<String, String>) -> Result<Azdls
     let normalized = normalize_storage_config(props, CONFIG_PREFIXES, "azure.", KEY_ALIASES);
     let config = config_from_normalized(&normalized);
 
-    Ok(AzdlsStorageConfig { config, normalized })
+    Ok(AzdlsStorageConfig {
+        config,
+        normalized,
+        private_scope: OnceLock::new(),
+    })
 }
 
 pub(crate) fn azdls_config_build(

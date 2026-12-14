@@ -115,10 +115,31 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     }
 }
 
+/// Resolve the operator and metadata scope from the same FileIO on every open.
+#[async_trait::async_trait]
+pub(crate) trait TokenFileIOProvider: FileIOProvider {
+    async fn current_file_io(&self) -> Result<FileIO>;
+}
+
+#[derive(Clone, Debug)]
+enum Provider {
+    Custom(Arc<dyn FileIOProvider>),
+    Token(Arc<dyn TokenFileIOProvider>),
+}
+
+impl Provider {
+    fn as_ref(&self) -> &dyn FileIOProvider {
+        match self {
+            Self::Custom(provider) => provider.as_ref(),
+            Self::Token(provider) => provider.as_ref(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum FileIOBackend {
     Storage(Arc<Storage>),
-    Provider(Arc<dyn FileIOProvider>),
+    Provider(Provider),
 }
 
 #[derive(Clone)]
@@ -324,7 +345,7 @@ impl FileFormatMetadataCacheContext {
     }
 
     pub(crate) fn parquet_metadata_is_shared(&self) -> bool {
-        self.shared && self.process_id == std::process::id()
+        self.shared && self.max_bytes > 0 && self.process_id == std::process::id()
     }
 
     /// ROW footer and block index metadata has its own typed cache. Keep it
@@ -473,27 +494,14 @@ impl FileIO {
         if self.shared_cache_scope.is_some() {
             self.shared_cache_scope = Some(private_cache_scope());
         }
-        self.backend = FileIOBackend::Provider(provider);
+        self.backend = FileIOBackend::Provider(Provider::Custom(provider));
         self
     }
 
-    /// REST resolves a fresh scope with the operator on every open. Never
-    /// bind this wrapper to the token that happened to create it.
-    pub(crate) fn with_token_provider(mut self, provider: Arc<dyn FileIOProvider>) -> Self {
-        if self.shared_cache_scope.is_some() {
-            self.shared_cache_scope = Some(Arc::from("rest"));
-        }
-        self.backend = FileIOBackend::Provider(provider);
-        self
-    }
-
-    /// Bind the resolved namespace to one token grant. This also isolates
-    /// local bytes on refresh, even when the catalog's cache outlives the token.
-    pub(crate) fn with_token_expiration(mut self, expires_at: i64) -> Self {
-        if let Some(scope) = &self.shared_cache_scope {
-            self.cache_namespace =
-                format!("{}\0rest\0{expires_at}\0{scope}", self.cache_namespace).into();
-        }
+    /// REST supplies the current storage options when opening a reader.
+    pub(crate) fn with_token_provider(mut self, provider: Arc<dyn TokenFileIOProvider>) -> Self {
+        self.shared_cache_scope = None;
+        self.backend = FileIOBackend::Provider(Provider::Token(provider));
         self
     }
 
@@ -504,7 +512,7 @@ impl FileIO {
                 Arc::ptr_eq(left, right)
             }
             (FileIOBackend::Provider(left), FileIOBackend::Provider(right)) => {
-                Arc::ptr_eq(left, right)
+                std::ptr::addr_eq(left.as_ref(), right.as_ref())
             }
             _ => false,
         }
@@ -592,7 +600,7 @@ impl FileIO {
                     false
                 };
                 Ok(FileSource::Static {
-                    shared_scope: self.shared_cache_scope.clone(),
+                    shared_scope: self.shared_cache_scope_for_path(path)?,
                     op,
                     relative_path,
                     cache_path,
@@ -600,6 +608,18 @@ impl FileIO {
                 })
             }
         }
+    }
+
+    fn shared_cache_scope_for_path(&self, _path: &str) -> Result<Option<Arc<str>>> {
+        #[cfg(feature = "storage-azdls")]
+        if let (Some(scope), FileIOBackend::Storage(storage)) =
+            (&self.shared_cache_scope, &self.backend)
+        {
+            if let Storage::Azdls { config, .. } = storage.as_ref() {
+                return config.cache_scope(_path, scope).map(Some);
+            }
+        }
+        Ok(self.shared_cache_scope.clone())
     }
 
     pub(crate) fn cache_namespace_for_path(&self, _path: &str) -> crate::Result<String> {
@@ -1006,6 +1026,7 @@ impl FileIO {
     ) -> Result<bool> {
         if let FileIOBackend::Provider(provider) = &self.backend {
             if let Some(published) = provider
+                .as_ref()
                 .write_atomic_if_not_exists(path, bytes.clone())
                 .await?
             {
@@ -1291,7 +1312,7 @@ fn cache_object_path(namespace: &str, op: &Operator, relative_path: &str) -> Str
     )
 }
 
-fn private_cache_scope() -> Arc<str> {
+pub(super) fn private_cache_scope() -> Arc<str> {
     Arc::from(uuid::Uuid::new_v4().to_string())
 }
 
@@ -1457,12 +1478,14 @@ impl FileIOBuilder {
                     message: "with_provider and with_fs_operator cannot be combined".to_string(),
                 });
             }
-            FileIOBackend::Provider(provider)
+            FileIOBackend::Provider(Provider::Custom(provider))
         } else {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
         let shared_cache_scope = shared_cache_scope.map(|scope| match &backend {
-            FileIOBackend::Storage(storage) if storage.has_static_identity() => Arc::from(scope),
+            FileIOBackend::Storage(storage) if storage.uses_options_fingerprint() => {
+                Arc::from(scope)
+            }
             _ => private_cache_scope(),
         });
         Ok(FileIO {
@@ -1953,10 +1976,34 @@ enum FileSource {
         cache_path: String,
         local_fs: bool,
     },
-    Provider(Arc<dyn FileIOProvider>, Option<Arc<str>>),
+    Provider(Provider, Option<Arc<str>>),
 }
 
 impl FileSource {
+    async fn resolve_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Operator, String, Option<String>, Option<Arc<str>>)> {
+        let scope = match self {
+            Self::Provider(Provider::Token(provider), _) => {
+                let io = provider.current_file_io().await?;
+                let (op, relative_path, cache_path) = io.create_with_cache_path(path).await?;
+                validate_provider_path(path, &relative_path)?;
+                return Ok((
+                    op,
+                    relative_path,
+                    cache_path,
+                    io.shared_cache_scope_for_path(path)?,
+                ));
+            }
+            Self::Static { shared_scope, .. } | Self::Provider(_, shared_scope) => {
+                shared_scope.clone()
+            }
+        };
+        let (op, relative_path, cache_path) = self.resolve(path).await?;
+        Ok((op, relative_path, cache_path, scope))
+    }
+
     async fn resolve(&self, path: &str) -> crate::Result<(Operator, String, Option<String>)> {
         match self {
             Self::Provider(provider, _) => {
@@ -2080,12 +2127,8 @@ impl InputFile {
     }
 
     async fn reader_with_size_hint(&self, size: Option<u64>) -> crate::Result<InputFileReader> {
-        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let shared_scope = match &self.source {
-            FileSource::Static { shared_scope, .. } | FileSource::Provider(_, shared_scope) => {
-                shared_scope.clone()
-            }
-        };
+        let (op, relative_path, cache_path, shared_scope) =
+            self.source.resolve_reader(&self.path).await?;
         let cache_key = cache_path.as_ref().map(|path| {
             if op.info().scheme() == "memory" {
                 // OpenDAL's address-based Memory name can be recycled. Keep
@@ -3990,6 +4033,37 @@ mod input_output_test {
         assert!(error
             .to_string()
             .contains(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE));
+    }
+
+    #[cfg(feature = "storage-azdls")]
+    #[tokio::test]
+    async fn shared_azure_scope_uses_the_resolved_account() {
+        async fn scope(io: &FileIO, account: &str) -> String {
+            let path = format!("abfs://fs@{account}.dfs.core.windows.net/data.parquet");
+            let reader = io.new_input(&path).unwrap().reader().await.unwrap();
+            reader.shared_cache_scope().unwrap().to_owned()
+        }
+        for key in [
+            "fs.azure.account.key.alpha.dfs.core.windows.net",
+            "fs.azure.sas.fixed.token.alpha",
+        ] {
+            let build = |value| {
+                FileIOBuilder::new("abfs")
+                    .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
+                    .with_prop(key, value)
+                    .build()
+                    .unwrap()
+            };
+            let a = build("first");
+            let b = build("first");
+            assert_eq!(scope(&a, "alpha").await, scope(&b, "alpha").await);
+            assert_ne!(
+                scope(&a, "alpha").await,
+                scope(&build("second"), "alpha").await
+            );
+            assert_ne!(scope(&a, "other").await, scope(&b, "other").await);
+            assert_eq!(scope(&a, "other").await, scope(&a, "other").await);
+        }
     }
 
     #[cfg(feature = "storage-oss")]

@@ -139,7 +139,7 @@ pub enum Storage {
 impl Storage {
     // A credential chain, role provider or externally supplied operator can
     // change its effective identity without any change to FileIO properties.
-    pub(super) fn has_static_identity(&self) -> bool {
+    pub(super) fn uses_options_fingerprint(&self) -> bool {
         match self {
             #[cfg(feature = "storage-fs")]
             Self::LocalFs { .. } => true,
@@ -147,8 +147,9 @@ impl Storage {
             Self::OssCpp { .. } => true,
             #[cfg(feature = "storage-jindo")]
             Self::Jindo { config, .. } => config.has_static_identity(),
+            // Azure checks the resolved account before using the fingerprint.
             #[cfg(feature = "storage-azdls")]
-            Self::Azdls { config, .. } => config.has_static_identity(),
+            Self::Azdls { .. } => true,
             #[cfg(feature = "storage-oss")]
             Self::Oss { config, .. } => config.has_static_identity(),
             #[cfg(feature = "storage-s3")]
