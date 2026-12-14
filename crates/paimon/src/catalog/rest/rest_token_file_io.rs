@@ -99,7 +99,7 @@ impl RESTTokenFileIO {
 
     pub(crate) async fn build_file_io(self: &Arc<Self>) -> Result<FileIO> {
         let file_io = self.current_file_io().await?;
-        Ok(file_io.with_provider(self.clone()))
+        Ok(file_io.with_token_provider(self.clone()))
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
@@ -142,7 +142,9 @@ impl RESTTokenFileIO {
         let mut builder = FileIO::from_path(&self.path)?.with_props(merged_props);
         builder = builder.with_cache_context(self.file_io_cache.clone());
         builder = builder.with_local_cache(self.local_cache.clone());
-        builder.build()
+        Ok(builder
+            .build()?
+            .with_token_expiration(token.expire_at_millis))
     }
 
     async fn refresh_token(&self) -> Result<RESTToken> {
@@ -280,6 +282,60 @@ mod tests {
         let file_io = token_file_io.build_file_io().await.unwrap();
 
         assert!(file_io.has_local_cache());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_cache_keys_follow_the_current_token_on_an_existing_input() {
+        use crate::io::FileRead;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data");
+        std::fs::write(&file, b"old").unwrap();
+        let (mut options, api, requests, server) = token_api().await;
+        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
+        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+        options.set(CatalogOptions::LOCAL_CACHE_WHITELIST, "*");
+        let provider = Arc::new(
+            RESTTokenFileIO::new(
+                Identifier::new("database", "table"),
+                dir.path().to_string_lossy().into_owned(),
+                options.clone(),
+                api,
+                create_local_cache(&options).unwrap(),
+                file_io_cache(&options),
+            )
+            .with_initial_token(RESTToken::new(HashMap::new(), i64::MAX)),
+        );
+        let io = provider.build_file_io().await.unwrap();
+        let input = io.new_input(file.to_str().unwrap()).unwrap();
+        let key = || async {
+            let reader = input.reader_with_size(3).await.unwrap();
+            (
+                reader.cache_key().unwrap().to_owned(),
+                reader.shared_cache_scope().unwrap().to_owned(),
+            )
+        };
+        let old = key().await;
+        assert_eq!(key().await, old);
+        assert_eq!(input.read().await.unwrap(), Bytes::from_static(b"old"));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // A new grant must also isolate cached bytes when the new token
+        // returns identical properties and a different expiry.
+        std::fs::write(file, b"new").unwrap();
+        provider
+            .state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .token
+            .expire_at_millis = 0;
+        let reader = input.reader_with_size(3).await.unwrap();
+        assert_ne!(reader.cache_key(), Some(old.0.as_str()));
+        assert_eq!(reader.shared_cache_scope(), Some(old.1.as_str()));
+        assert_eq!(reader.read(0..3).await.unwrap(), Bytes::from_static(b"new"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
         server.abort();
     }
 

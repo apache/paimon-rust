@@ -137,6 +137,43 @@ pub enum Storage {
 }
 
 impl Storage {
+    // A credential chain, role provider or externally supplied operator can
+    // change its effective identity without any change to FileIO properties.
+    pub(super) fn has_static_identity(&self) -> bool {
+        match self {
+            #[cfg(feature = "storage-fs")]
+            Self::LocalFs { .. } => true,
+            #[cfg(feature = "storage-oss-cpp")]
+            Self::OssCpp { .. } => true,
+            #[cfg(feature = "storage-jindo")]
+            Self::Jindo { config, .. } => config.has_static_identity(),
+            #[cfg(feature = "storage-azdls")]
+            Self::Azdls { config, .. } => config.has_static_identity(),
+            #[cfg(feature = "storage-oss")]
+            Self::Oss { config, .. } => config.has_static_identity(),
+            #[cfg(feature = "storage-s3")]
+            Self::S3 { config, .. } => config.has_static_identity(),
+            #[cfg(feature = "storage-cos")]
+            Self::Cos { config, .. } => {
+                config.secret_id.as_ref().is_some_and(|v| !v.is_empty())
+                    && config.secret_key.as_ref().is_some_and(|v| !v.is_empty())
+            }
+            #[cfg(feature = "storage-obs")]
+            Self::Obs { config, .. } => {
+                config.access_key_id.as_ref().is_some_and(|v| !v.is_empty())
+                    && config
+                        .secret_access_key
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty())
+            }
+            #[cfg(feature = "storage-gcs")]
+            Self::Gcs { config, .. } => {
+                config.skip_signature || config.token.as_ref().is_some_and(|v| !v.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn build(file_io_builder: FileIOBuilder) -> crate::Result<Self> {
         let (scheme_str, props, operator) = file_io_builder.into_parts();
         if let Some(op) = operator {

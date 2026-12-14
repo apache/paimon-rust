@@ -490,10 +490,26 @@ eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
 Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
 across read contexts in one process (default `false`). Only equal budgets share
-a pool; this is not a process-wide memory limit. Shared hits perform an uncached
-one-byte storage-access check; readers without that check reload metadata.
-ROW metadata and BLOB indexes remain context-local. This is independent of
-`local-cache.shared`, which shares disk blocks across processes.
+a pool. ROW metadata and BLOB indexes remain context-local.
+
+Sharing requires both a stable immutable file identity and the same
+storage access scope. For built-in storage with a known identity, Paimon
+fingerprints the effective FileIO options, including credentials, when
+building the handle. The fingerprint excludes `cache.*`, `file-format.metadata-cache.*` and `local-cache.*`
+so different local cache settings do not prevent reuse. A REST table token
+refresh uses the new grant's options and expiry when resolving the file.
+Custom providers, caller-supplied operators and backends that depend on
+ambient credentials keep decoded entries local to their FileIO instance.
+Readers without a stable file key skip reuse across scans.
+
+A hit adds no storage request. Data reads, cache misses and required REST
+token refreshes may still involve I/O.
+Enable sharing only within a trusted access scope. Storage-side permission
+changes that leave the effective options and token grant unchanged cannot
+be detected from cache hits. If access is revoked, rotate the credentials
+or release all owners of the affected pools before reusing the same
+configuration. The separate `local-cache.shared` option controls raw
+disk block sharing across processes.
 
 ### BLOB Index Cache
 

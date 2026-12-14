@@ -3131,6 +3131,7 @@ const PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ParquetMetadataCacheKey {
+    scope: Option<String>,
     file: String,
     size: u64,
     column_index: u8,
@@ -3156,46 +3157,45 @@ impl ParquetMetadataCache {
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
         let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
         let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
+        let scope = if shared {
+            let Some(scope) = reader
+                .r
+                .shared_cache_scope()
+                .filter(|scope| !scope.is_empty())
+            else {
+                return reader.load_metadata(options).await;
+            };
+            Some(scope.to_owned())
+        } else {
+            None
+        };
         let key = reader
             .r
             .cache_key()
             .filter(|key| !key.is_empty())
             .map(|file| ParquetMetadataCacheKey {
+                scope,
                 file: file.to_string(),
                 // Paimon data files are immutable; size separates supported replacements.
                 size: reader.file_size,
                 column_index: page_index_policy_tag(column_index),
                 offset_index: page_index_policy_tag(offset_index),
             });
-        let key_heap_bytes = key.as_ref().map_or(0, |key| key.file.capacity());
-        let mut loaded = false;
-        let metadata = self
-            .inner
+        let key_heap_bytes = key.as_ref().map_or(0, |key| {
+            key.file.capacity() + key.scope.as_ref().map_or(0, String::capacity)
+        });
+        self.inner
             .get_or_try_insert_with(
                 key,
                 key_heap_bytes,
-                || {
-                    loaded = true;
-                    reader.load_metadata(options)
-                },
+                || reader.load_metadata(options),
                 |metadata| {
                     metadata
                         .memory_size()
                         .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
                 },
             )
-            .await?;
-        if shared
-            && !loaded
-            && !reader
-                .r
-                .check_shared_metadata_access()
-                .await
-                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))?
-        {
-            return reader.load_metadata(options).await;
-        }
-        Ok(metadata)
+            .await
     }
 }
 
@@ -6340,9 +6340,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::io::FileRead for TrackingFileRead {
-        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-            self.read(0..1).await?;
-            Ok(true)
+        fn shared_cache_scope(&self) -> Option<&str> {
+            Some("test-scope")
         }
 
         async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
@@ -6421,12 +6420,12 @@ mod tests {
                 .iter()
                 .map(TrackingFileRead::read_count)
                 .sum::<usize>(),
-            40
+            1
         );
         assert!(trackers
             .iter()
             .skip(1)
-            .all(|reader| reader.bytes_read() == 1));
+            .all(|reader| reader.bytes_read() == 0));
         assert!(metadata
             .iter()
             .all(|value| Arc::ptr_eq(value, &metadata[0])));
@@ -6439,7 +6438,7 @@ mod tests {
         ) {
             return;
         }
-        struct DeniedReader(TrackingFileRead, bool, Arc<AtomicUsize>);
+        struct DeniedReader(TrackingFileRead, Option<&'static str>);
         #[async_trait::async_trait]
         impl crate::io::FileRead for DeniedReader {
             async fn read(&self, _: std::ops::Range<u64>) -> crate::Result<Bytes> {
@@ -6448,13 +6447,8 @@ mod tests {
                     "denied",
                 )))
             }
-            async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-                self.2.fetch_add(1, AtomicOrdering::SeqCst);
-                if !self.1 {
-                    return Ok(false);
-                }
-                self.read(0..1).await?;
-                Ok(true)
+            fn shared_cache_scope(&self) -> Option<&str> {
+                self.1
             }
             fn cache_key(&self) -> Option<&str> {
                 self.0.cache_key()
@@ -6482,11 +6476,10 @@ mod tests {
             .with_metadata_cache(
                 crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap(),
             );
-        for supports_check in [true, false] {
-            let checks = Arc::new(AtomicUsize::new(0));
+        for scope in [Some("other"), Some(""), None] {
             let mut denied = super::ArrowFileReader::new(
                 data.len() as u64,
-                Arc::new(DeniedReader(second.clone(), supports_check, checks.clone())),
+                Arc::new(DeniedReader(second.clone(), scope)),
             );
             assert!(denied
                 .get_metadata(None)
@@ -6494,7 +6487,6 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("denied"));
-            assert_eq!(checks.load(AtomicOrdering::SeqCst), 1);
         }
     }
 
@@ -6569,8 +6561,8 @@ mod tests {
             async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
                 self.inner.read(range).await
             }
-            async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-                self.inner.check_shared_metadata_access().await
+            fn shared_cache_scope(&self) -> Option<&str> {
+                self.inner.shared_cache_scope()
             }
             fn cache_key(&self) -> Option<&str> {
                 Some(&self.key)
