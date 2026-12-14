@@ -80,7 +80,7 @@ impl LazyBlobFile {
                 source: Some(Box::new(e)),
             })?;
             let input = file_io.new_input(&self.path)?;
-            let reader = input.reader().await?;
+            let reader = input.reader_with_size(file_size).await?;
             let reader = if self.file_name.to_ascii_lowercase().ends_with(".video") {
                 if !matches!(field_kind, BlobFieldKind::Scalar) {
                     return Err(Error::DataInvalid {

@@ -277,7 +277,7 @@ mod tests {
         }
         assert_eq!(scan.for_file(&file, size).metadata.retained_bytes(), 0);
         assert_eq!(cache.metadata.retained_bytes(), 0);
-        assert_eq!(cache.content.entries.retained_bytes(), 0);
+        assert!(cache.content.entries.retained_bytes() > 0);
     }
 
     #[tokio::test]

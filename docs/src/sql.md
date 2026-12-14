@@ -2157,9 +2157,11 @@ Table and column options still control scan fallback thresholds.
 Enable `cache.global-index-metadata.shared` or
 `cache.global-index-content.shared` to share the corresponding cache
 across catalogs in the same process. Both default to `false`. Sharing
-requires matching byte limits and a stable file key. Cache hits can reuse
-index data across credentials without a storage request or a permission
-check. See the [sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches).
+requires matching byte limits and a stable file key. If a storage provider
+supplies no namespace, the full path and size identify the immutable file.
+Cache hits can reuse index data across credentials without a storage
+request or a permission check. See the
+[sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches).
 
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the
@@ -2175,9 +2177,8 @@ Build options are
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
 
-Scans in one catalog can reuse validated partition directories and decoded FM
-blocks for immutable files with a stable storage identity. Readers without a
-stable identity keep their blocks local to the scan.
+FM scans also include the manifest metadata in the cache key for partition
+directories and decoded blocks.
 
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in

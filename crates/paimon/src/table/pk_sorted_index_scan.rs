@@ -232,7 +232,7 @@ fn plan_groups<'a>(
         definitions,
         groups,
         sources,
-        // All bucket and level scanners share one fallback budget for unkeyed files.
+        // All bucket and level scanners share the catalog's index caches.
         index_context: Arc::new(table.file_io().global_index_cache.context()),
     }
 }

@@ -175,6 +175,11 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
         file.lookup(&io).await.unwrap();
         assert_eq!(file.take_reads(), postings);
 
+        // Four anonymous opens use one content budget, with no cross-open hits.
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE, "512")
+            .build()
+            .unwrap();
         for key in [None, Some("")] {
             file.key = key;
             for _ in 0..2 {
@@ -182,6 +187,9 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
                 assert_eq!(file.take_reads(), 3 + postings);
             }
         }
+        let bytes = io.global_index_cache.content.entries.retained_bytes();
+        assert!((1..=512).contains(&bytes));
+        assert_eq!(io.global_index_cache.metadata.retained_bytes(), 0);
     }
 }
 
