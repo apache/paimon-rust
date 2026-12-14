@@ -97,15 +97,12 @@ impl CatalogOptions {
     /// Comma-separated file types eligible for local caching.
     pub const LOCAL_CACHE_WHITELIST: &'static str = "local-cache.whitelist";
 
-    /// Maximum process-local cache size for parsed file-format metadata.
+    /// Budget for parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
-        "file-format.metadata-cache.max-size";
+        "cache.file-format-metadata.max-size";
 
-    /// Share parsed Parquet metadata across contexts in the same process (default: false).
-    pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "file-format.metadata-cache.shared";
-
-    /// Maximum catalog-local cache size for decoded BLOB indexes.
-    pub const BLOB_INDEX_CACHE_MAX_SIZE: &'static str = "cache.blob-index.max-size";
+    /// Share the file format metadata LRU across catalogs with the same budget (default false).
+    pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "cache.file-format-metadata.shared";
 }
 
 /// FUSE mount options shared with PyPaimon's REST catalog.
@@ -316,11 +313,11 @@ mod tests {
         );
         assert_eq!(
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
-            "file-format.metadata-cache.max-size"
+            "cache.file-format-metadata.max-size"
         );
         assert_eq!(
-            CatalogOptions::BLOB_INDEX_CACHE_MAX_SIZE,
-            "cache.blob-index.max-size"
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED,
+            "cache.file-format-metadata.shared"
         );
     }
 

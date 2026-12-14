@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::metadata_cache::FileMetadataCache;
 use super::shredding::PhysicalFormatWriterFactory;
 use super::{
     timestamp_millis_schema, FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult,
@@ -26,6 +25,7 @@ use crate::arrow::read_budget::ReadPermit;
 use crate::arrow::shredding::map::MapShreddingReadPlan;
 use crate::arrow::shredding::ShreddingReadPlan;
 use crate::arrow::{ReadBudget, RowFilter, RowFilterContext};
+use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileRead, OutputFile};
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
@@ -3128,57 +3128,34 @@ fn build_row_ranges_selection(
 
 const PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ParquetMetadataCacheKey {
-    file: String,
-    size: u64,
-    column_index: u8,
-    offset_index: u8,
-}
-
-struct ParquetMetadataCache {
-    inner: FileMetadataCache<ParquetMetadataCacheKey>,
-}
-
-impl ParquetMetadataCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: FileMetadataCache::new(max_bytes),
-        }
-    }
-
-    async fn load(
-        &self,
-        reader: &mut ArrowFileReader,
-        options: Option<&ArrowReaderOptions>,
-    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
-        let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
-        let key = reader
-            .r
-            .cache_key()
-            .filter(|key| !key.is_empty())
-            .map(|file| ParquetMetadataCacheKey {
-                file: file.to_string(),
-                // Paimon data files are immutable; size separates supported replacements.
-                size: reader.file_size,
-                column_index: page_index_policy_tag(column_index),
-                offset_index: page_index_policy_tag(offset_index),
-            });
-        let key_heap_bytes = key.as_ref().map_or(0, |key| key.file.capacity());
-        self.inner
-            .get_or_try_insert_with(
-                key,
-                key_heap_bytes,
-                || reader.load_metadata(options),
-                |metadata| {
-                    metadata
-                        .memory_size()
-                        .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
-                },
-            )
-            .await
-    }
+async fn load_cached_parquet_metadata(
+    cache: &FileMetadataCache<FormatKey>,
+    reader: &mut ArrowFileReader,
+    options: Option<&ArrowReaderOptions>,
+) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+    let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
+    let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
+    let file = cache.format_file_key(reader.r.as_ref());
+    let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+    let key = file.map(|file| FormatKey::Parquet {
+        file,
+        // Paimon data files are immutable; size separates supported replacements.
+        size: reader.file_size,
+        column_index: page_index_policy_tag(column_index),
+        offset_index: page_index_policy_tag(offset_index),
+    });
+    cache
+        .get_or_try_insert_with(
+            key,
+            key_heap_bytes,
+            || reader.load_metadata(options),
+            |metadata| {
+                metadata
+                    .memory_size()
+                    .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
+            },
+        )
+        .await
 }
 
 fn page_index_policy_tag(policy: PageIndexPolicy) -> u8 {
@@ -3410,13 +3387,10 @@ impl AsyncFileReader for ArrowFileReader {
             }) else {
                 return self.load_metadata(options.as_ref()).await;
             };
-            if context.max_bytes() == 0 {
+            let Some(cache) = context.metadata_cache() else {
                 return self.load_metadata(options.as_ref()).await;
-            }
-            context
-                .get_or_init(ParquetMetadataCache::new)
-                .load(self, options.as_ref())
-                .await
+            };
+            load_cached_parquet_metadata(&cache, self, options.as_ref()).await
         })
     }
 }
@@ -6364,6 +6338,42 @@ mod tests {
         }
 
         assert_eq!(tracker.read_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn parquet_alone_can_fill_the_format_budget() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let probe = TrackingFileRead::new(data.clone());
+        let mut reader = super::ArrowFileReader::new(data.len() as u64, Arc::new(probe));
+        let bytes = reader
+            .get_metadata(None)
+            .await
+            .unwrap()
+            .memory_size()
+            .max(super::PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES);
+        let budget = 2 * super::FileMetadataCache::<super::FormatKey>::entry_weight(1, bytes);
+        let context = crate::io::FileFormatMetadataCacheContext::from_props(&HashMap::from([(
+            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.into(),
+            budget.to_string(),
+        )]))
+        .unwrap();
+        let trackers = ["a", "b", "c"].map(|key| {
+            TrackingFileRead::new(data.clone())
+                .with_cache_key(key)
+                .with_metadata_cache(Arc::clone(&context))
+        });
+        for i in [0, 1, 0, 2, 0, 1] {
+            let mut reader =
+                super::ArrowFileReader::new(data.len() as u64, Arc::new(trackers[i].clone()));
+            reader.get_metadata(None).await.unwrap();
+        }
+        assert_eq!(context.metadata_cache().unwrap().retained_bytes(), budget);
+        assert_eq!(
+            trackers.each_ref().map(TrackingFileRead::read_count),
+            [1, 2, 1]
+        );
     }
 
     #[tokio::test]

@@ -20,14 +20,65 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OnceCell;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum FormatKey {
+    Parquet {
+        file: String,
+        size: u64,
+        column_index: u8,
+        offset_index: u8,
+    },
+    Row {
+        file: String,
+        size: u64,
+    },
+    Blob {
+        file: String,
+        size: u64,
+    },
+}
 
 // The result type is part of the key. Different decoders can safely address
 // the same file and byte range in a heterogeneous pool.
 type Key<K> = (TypeId, K);
 type Value = Arc<dyn Any + Send + Sync>;
 type Load = OnceCell<Value>;
+
+type CachePools<T> = HashMap<(u32, usize), Weak<T>>;
+
+/// Pool lifetimes follow their readers. The registry neither owns entries nor
+/// participates in cache hits, loads, or eviction.
+pub(super) struct SharedCacheRegistry<T>(Mutex<Option<CachePools<T>>>);
+
+impl<T> SharedCacheRegistry<T> {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_for_test(&self) -> impl Drop + '_ {
+        self.0.lock().unwrap()
+    }
+
+    pub(super) fn acquire(&self, max_bytes: usize, create: impl FnOnce() -> T) -> Arc<T> {
+        // A child must never block on a registry lock inherited across fork.
+        let Ok(mut registry) = self.0.try_lock() else {
+            return Arc::new(create());
+        };
+        let pools = registry.get_or_insert_with(HashMap::new);
+        pools.retain(|_, pool| pool.strong_count() > 0);
+        let key = (std::process::id(), max_bytes);
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            return pool;
+        }
+        let pool = Arc::new(create());
+        pools.insert(key, Arc::downgrade(&pool));
+        pool
+    }
+}
 
 struct Entry {
     load: Arc<Load>,
@@ -94,6 +145,15 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         }
     }
 
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.state.lock().unwrap().weight
+    }
+
     pub(crate) fn entry_weight(key_heap_bytes: usize, value_weight: usize) -> usize {
         std::mem::size_of::<Key<K>>()
             .saturating_add(std::mem::size_of::<Entry>())
@@ -117,6 +177,22 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         }
         state.weight += weight;
         state.entries.put(key, Entry { load, weight });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get<V: Send + Sync + 'static>(&self, key: K) -> Option<Arc<V>> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entries.get(&(TypeId::of::<V>(), key))?;
+        entry.load.get().map(typed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains<V: Send + Sync + 'static>(&self, key: K) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .contains(&(TypeId::of::<V>(), key))
     }
 
     pub(crate) async fn get_or_try_insert_with<V, E, Fut>(
@@ -210,6 +286,15 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
     }
 }
 
+impl FileMetadataCache<FormatKey> {
+    pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<String> {
+        reader
+            .cache_key()
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +302,70 @@ mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn shared_formats_use_one_budget_and_eviction_order() {
+        let shared = SharedCacheRegistry::new();
+        let weight = FileMetadataCache::<FormatKey>::entry_weight(1, 1024);
+        let acquire = || shared.acquire(2 * weight, || FileMetadataCache::new(2 * weight));
+        let first = acquire();
+        let second = acquire();
+        let parquet = FormatKey::Parquet {
+            file: "f".into(),
+            size: 1,
+            column_index: 0,
+            offset_index: 0,
+        };
+        let row = FormatKey::Row {
+            file: "f".into(),
+            size: 1,
+        };
+        let blob = FormatKey::Blob {
+            file: "f".into(),
+            size: 1,
+        };
+        let load = || async { Ok::<_, Infallible>(Arc::new(42u64)) };
+        let a = first
+            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        let b = second
+            .get_or_try_insert_with(Some(parquet.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let r = first
+            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        let other = second
+            .get_or_try_insert_with(Some(row.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&r, &other));
+        assert_eq!(first.retained_bytes(), 2 * weight);
+        assert_eq!(second.retained_bytes(), 2 * weight);
+        // Touch Parquet before admitting BLOB. Both catalogs see the same eviction.
+        assert!(first.get::<u64>(parquet.clone()).is_some());
+        first
+            .get_or_try_insert_with(Some(blob.clone()), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(!first.contains::<u64>(row.clone()));
+        assert!(!second.contains::<u64>(row));
+        assert!(first.contains::<u64>(parquet.clone()));
+        assert!(first.contains::<u64>(blob.clone()));
+        assert!(second.contains::<u64>(blob));
+        // The weak registry releases the pool with its last owner.
+        drop(first);
+        drop(second);
+        let third = acquire();
+        let c = third
+            .get_or_try_insert_with(Some(parquet), 1, load, |_| 1024)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
 
     #[tokio::test]
     async fn different_decoders_can_share_the_same_key() {
