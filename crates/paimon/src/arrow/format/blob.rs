@@ -1759,16 +1759,14 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
     Ok(bytes)
 }
 
-type BlobIndexLoadResult = Result<Arc<BlobFileIndex>, Arc<Error>>;
-
 struct BlobIndexCache {
-    entries: FileMetadataCache<String, BlobIndexLoadResult>,
+    entries: FileMetadataCache<String>,
 }
 
 impl BlobIndexCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            entries: FileMetadataCache::new(max_bytes, usize::MAX),
+            entries: FileMetadataCache::new(max_bytes),
         }
     }
 }
@@ -4889,10 +4887,7 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<String, BlobFileIndex>::entry_weight(
-            key.len(),
-            index.estimated_cache_bytes(),
-        )
+        FileMetadataCache::<String>::entry_weight(key.len(), index.estimated_cache_bytes())
     }
 
     #[cfg(feature = "storage-oss")]

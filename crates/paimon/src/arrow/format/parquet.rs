@@ -3126,7 +3126,6 @@ fn build_row_ranges_selection(
 // ArrowFileReader — async Parquet IO adapter
 // ---------------------------------------------------------------------------
 
-const PARQUET_METADATA_CACHE_MAX_ENTRIES: usize = 4096;
 const PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -3138,13 +3137,13 @@ struct ParquetMetadataCacheKey {
 }
 
 struct ParquetMetadataCache {
-    inner: FileMetadataCache<ParquetMetadataCacheKey, ParquetMetaData>,
+    inner: FileMetadataCache<ParquetMetadataCacheKey>,
 }
 
 impl ParquetMetadataCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            inner: FileMetadataCache::new(max_bytes, PARQUET_METADATA_CACHE_MAX_ENTRIES),
+            inner: FileMetadataCache::new(max_bytes),
         }
     }
 
