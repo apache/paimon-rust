@@ -106,10 +106,6 @@ struct TimedFileRead {
 
 #[async_trait::async_trait]
 impl FileRead for TimedFileRead {
-    fn shared_cache_scope(&self) -> Option<&str> {
-        self.inner.shared_cache_scope()
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<bytes::Bytes> {
         let start = Instant::now();
         let result = self.inner.read(range).await;

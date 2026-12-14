@@ -489,33 +489,18 @@ eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 ### Parsed Parquet Metadata Cache
 
 Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only equal budgets share
-a pool. ROW metadata and BLOB indexes remain context-local.
+across read contexts in one process (default `false`). Only contexts with the
+same positive metadata budget share a pool. Setting
+`file-format.metadata-cache.max-size=0` disables parsed metadata caching
+and leaves local block caching unchanged.
 
-Sharing requires both a stable immutable file identity and the same
-storage access scope. For built-in storage with a known identity, Paimon
-fingerprints the effective FileIO options, including credentials, when
-building the handle. The fingerprint excludes `cache.*`, `file-format.metadata-cache.*` and `local-cache.*`
-so different local cache settings do not prevent reuse. Azure resolves
-account-specific keys and SAS tokens for the endpoint of each file.
-Custom providers, caller-supplied operators and backends that depend on
-ambient credentials keep decoded entries local to their FileIO instance.
-Readers without a stable file key skip reuse across scans.
+Entries match by storage and file path, file size and page index policies.
+A cache hit reuses metadata across credentials without a storage request
+or a permission check. Enable sharing only when all readers in the process
+may reuse each other's metadata. Readers without a stable file key skip reuse.
 
-REST readers use the current storage options when opening a file.
-Changing only the token expiry preserves cache reuse. Local block caches
-use the storage path across table loads, so writes, deletes and renames
-invalidate cached bytes across handles. Setting `file-format.metadata-cache.max-size=0`
-disables metadata sharing and leaves local block caching unchanged.
-
-A hit adds no storage request. Data reads, cache misses and required REST
-token refreshes may still involve I/O.
-Enable sharing only within a trusted access scope. Storage-side permission
-changes that leave the effective storage options unchanged cannot
-be detected from cache hits. If access is revoked, rotate the credentials
-or release all owners of the affected pools before reusing the same
-configuration. The separate `local-cache.shared` option controls raw
-disk block sharing across processes.
+ROW metadata and BLOB indexes remain context-local. The separate
+`local-cache.shared` option controls disk block sharing across processes.
 
 ### BLOB Index Cache
 

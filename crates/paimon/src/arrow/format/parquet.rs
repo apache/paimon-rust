@@ -3131,7 +3131,6 @@ const PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ParquetMetadataCacheKey {
-    scope: Option<String>,
     file: String,
     size: u64,
     column_index: u8,
@@ -3153,37 +3152,21 @@ impl ParquetMetadataCache {
         &self,
         reader: &mut ArrowFileReader,
         options: Option<&ArrowReaderOptions>,
-        shared: bool,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
         let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
         let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
-        let scope = if shared {
-            let Some(scope) = reader
-                .r
-                .shared_cache_scope()
-                .filter(|scope| !scope.is_empty())
-            else {
-                return reader.load_metadata(options).await;
-            };
-            Some(scope.to_owned())
-        } else {
-            None
-        };
         let key = reader
             .r
             .cache_key()
             .filter(|key| !key.is_empty())
             .map(|file| ParquetMetadataCacheKey {
-                scope,
                 file: file.to_string(),
                 // Paimon data files are immutable; size separates supported replacements.
                 size: reader.file_size,
                 column_index: page_index_policy_tag(column_index),
                 offset_index: page_index_policy_tag(offset_index),
             });
-        let key_heap_bytes = key.as_ref().map_or(0, |key| {
-            key.file.capacity() + key.scope.as_ref().map_or(0, String::capacity)
-        });
+        let key_heap_bytes = key.as_ref().map_or(0, |key| key.file.capacity());
         self.inner
             .get_or_try_insert_with(
                 key,
@@ -3431,10 +3414,9 @@ impl AsyncFileReader for ArrowFileReader {
             if context.max_bytes() == 0 {
                 return self.load_metadata(options.as_ref()).await;
             }
-            let shared = context.parquet_metadata_is_shared();
             context
                 .get_or_init(ParquetMetadataCache::new)
-                .load(self, options.as_ref(), shared)
+                .load(self, options.as_ref())
                 .await
         })
     }
@@ -6340,10 +6322,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::io::FileRead for TrackingFileRead {
-        fn shared_cache_scope(&self) -> Option<&str> {
-            Some("test-scope")
-        }
-
         async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
             self.ranges.lock().unwrap().push(range.clone());
             // Count each source allocation until its last slice is dropped, not slice lengths.
@@ -6431,63 +6409,45 @@ mod tests {
             .all(|value| Arc::ptr_eq(value, &metadata[0])));
     }
 
+    #[cfg(feature = "storage-fs")]
     #[tokio::test]
-    async fn shared_metadata_rejects_an_unauthorized_reader() {
+    async fn shared_metadata_reuses_the_same_file_across_credentials() {
+        use crate::common::CatalogOptions;
+
         if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::shared_metadata_rejects_an_unauthorized_reader",
+            "arrow::format::parquet::tests::shared_metadata_reuses_the_same_file_across_credentials",
         ) {
             return;
         }
-        struct DeniedReader(TrackingFileRead, Option<&'static str>);
-        #[async_trait::async_trait]
-        impl crate::io::FileRead for DeniedReader {
-            async fn read(&self, _: std::ops::Range<u64>) -> crate::Result<Bytes> {
-                Err(crate::Error::from(opendal::Error::new(
-                    opendal::ErrorKind::PermissionDenied,
-                    "denied",
-                )))
-            }
-            fn shared_cache_scope(&self) -> Option<&str> {
-                self.1
-            }
-            fn cache_key(&self) -> Option<&str> {
-                self.0.cache_key()
-            }
-            fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-                self.0.file_format_metadata_cache()
-            }
-        }
-        let data = Bytes::from(
-            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        let data = write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.parquet");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, &data).unwrap();
+        let open = |token: &str| {
+            crate::io::FileIO::from_path(path)
+                .unwrap()
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
+                .with_prop(CatalogOptions::TOKEN, token)
+                .build()
+                .unwrap()
+                .new_input(path)
+                .unwrap()
+        };
+        let size = data.len() as u64;
+        let mut first = super::ArrowFileReader::new(
+            size,
+            Arc::new(open("first").reader_with_size(size).await.unwrap()),
         );
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let first = TrackingFileRead::new(data.clone())
-            .with_cache_key("authorization-test/data.parquet")
-            .with_metadata_cache(
-                crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            );
-        let mut allowed = super::ArrowFileReader::new(data.len() as u64, Arc::new(first));
-        allowed.get_metadata(None).await.unwrap();
-        let second = TrackingFileRead::new(data.clone())
-            .with_cache_key("authorization-test/data.parquet")
-            .with_metadata_cache(
-                crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            );
-        for scope in [Some("other"), Some(""), None] {
-            let mut denied = super::ArrowFileReader::new(
-                data.len() as u64,
-                Arc::new(DeniedReader(second.clone(), scope)),
-            );
-            assert!(denied
-                .get_metadata(None)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("denied"));
-        }
+        let metadata = first.get_metadata(None).await.unwrap();
+        let mut second = super::ArrowFileReader::new(
+            size,
+            Arc::new(open("second").reader_with_size(size).await.unwrap()),
+        );
+        assert!(Arc::ptr_eq(
+            &metadata,
+            &second.get_metadata(None).await.unwrap()
+        ));
     }
 
     #[cfg(feature = "storage-fs")]
@@ -6560,9 +6520,6 @@ mod tests {
         impl FileRead for RecycledMemoryReader {
             async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
                 self.inner.read(range).await
-            }
-            fn shared_cache_scope(&self) -> Option<&str> {
-                self.inner.shared_cache_scope()
             }
             fn cache_key(&self) -> Option<&str> {
                 Some(&self.key)

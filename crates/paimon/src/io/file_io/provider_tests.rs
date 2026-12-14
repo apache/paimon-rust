@@ -89,25 +89,6 @@ impl FileIOProvider for RejectingProvider {
 }
 
 #[tokio::test]
-async fn a_provider_namespace_does_not_grant_cross_catalog_reuse() {
-    let (_, provider) = provider_io(vec![("app://bucket/".to_string(), memory_operator())]);
-    provider.cacheable.store(true, Ordering::SeqCst);
-    let build = || {
-        FileIOBuilder::new("memory")
-            .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
-    };
-    let first = build().with_provider(provider.clone()).build().unwrap();
-    let second = build().build().unwrap().with_provider(provider);
-    let path = "app://bucket/key";
-    let scope = |io: FileIO| async move {
-        let reader = io.new_input(path).unwrap().reader().await.unwrap();
-        reader.shared_cache_scope().unwrap().to_owned()
-    };
-    assert_eq!(scope(first.clone()).await, scope(first.clone()).await);
-    assert_ne!(scope(first).await, scope(second).await);
-}
-
-#[tokio::test]
 async fn provider_handles_defer_resolution_without_using_static_storage() {
     let operator = Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
     let io = FileIOBuilder::new("file")

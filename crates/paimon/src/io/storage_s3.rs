@@ -78,19 +78,6 @@ pub struct S3StorageConfig {
     user_agent: String,
 }
 
-impl S3StorageConfig {
-    pub(super) fn has_static_identity(&self) -> bool {
-        let cfg = &self.service;
-        cfg.skip_signature
-            || (cfg.role_arn.is_none()
-                && cfg.access_key_id.as_ref().is_some_and(|v| !v.is_empty())
-                && cfg
-                    .secret_access_key
-                    .as_ref()
-                    .is_some_and(|v| !v.is_empty()))
-    }
-}
-
 /// Paimon-java config key prefixes that map to S3 configuration.
 ///
 /// Java's `S3FileIO` normalizes all of these prefixes to `fs.s3a.*` before

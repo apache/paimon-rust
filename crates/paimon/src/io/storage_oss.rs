@@ -64,20 +64,6 @@ pub struct OssStorageConfig {
     user_agent: String,
 }
 
-impl OssStorageConfig {
-    pub(super) fn has_static_identity(&self) -> bool {
-        self.service
-            .access_key_id
-            .as_ref()
-            .is_some_and(|v| !v.is_empty())
-            && self
-                .service
-                .access_key_secret
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-    }
-}
-
 /// Parse paimon catalog options into an [`OssStorageConfig`].
 ///
 /// Extracts OSS-related configuration keys (endpoint, access key, secret key,

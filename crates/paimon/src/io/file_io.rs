@@ -115,38 +115,16 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
     }
 }
 
-/// Resolve the operator and metadata scope from the same FileIO on every open.
-#[async_trait::async_trait]
-pub(crate) trait TokenFileIOProvider: FileIOProvider {
-    async fn current_file_io(&self) -> Result<FileIO>;
-}
-
-#[derive(Clone, Debug)]
-enum Provider {
-    Custom(Arc<dyn FileIOProvider>),
-    Token(Arc<dyn TokenFileIOProvider>),
-}
-
-impl Provider {
-    fn as_ref(&self) -> &dyn FileIOProvider {
-        match self {
-            Self::Custom(provider) => provider.as_ref(),
-            Self::Token(provider) => provider.as_ref(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 enum FileIOBackend {
     Storage(Arc<Storage>),
-    Provider(Provider),
+    Provider(Arc<dyn FileIOProvider>),
 }
 
 #[derive(Clone)]
 pub struct FileIO {
     backend: FileIOBackend,
     cache_namespace: Arc<str>,
-    shared_cache_scope: Option<Arc<str>>,
     cache: Option<Arc<LocalCache>>,
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
     blob_index_cache: Arc<BlobIndexCacheContext>,
@@ -202,7 +180,6 @@ pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
 
 pub(crate) struct FileFormatMetadataCacheContext {
     max_bytes: usize,
-    shared: bool,
     cache: Arc<ParquetMetadataSlot>,
     row_metadata_cache: OnceLock<Arc<dyn Any + Send + Sync>>,
     process_id: u32,
@@ -254,7 +231,6 @@ impl FileFormatMetadataCacheContext {
         };
         Ok(Arc::new(Self {
             max_bytes,
-            shared,
             cache,
             row_metadata_cache: OnceLock::new(),
             process_id: std::process::id(),
@@ -342,10 +318,6 @@ impl FileFormatMetadataCacheContext {
             Ok(cache) => cache,
             Err(_) => panic!("file-format metadata cache type mismatch"),
         }
-    }
-
-    pub(crate) fn parquet_metadata_is_shared(&self) -> bool {
-        self.shared && self.max_bytes > 0 && self.process_id == std::process::id()
     }
 
     /// ROW footer and block index metadata has its own typed cache. Keep it
@@ -490,18 +462,7 @@ impl FileIO {
     /// Resolution is deferred to async operations, including for file handles
     /// subsequently created by [`Self::new_input`] and [`Self::new_output`].
     pub fn with_provider(mut self, provider: Arc<dyn FileIOProvider>) -> Self {
-        // A provider's storage namespace alone says nothing about its user.
-        if self.shared_cache_scope.is_some() {
-            self.shared_cache_scope = Some(private_cache_scope());
-        }
-        self.backend = FileIOBackend::Provider(Provider::Custom(provider));
-        self
-    }
-
-    /// REST supplies the current storage options when opening a reader.
-    pub(crate) fn with_token_provider(mut self, provider: Arc<dyn TokenFileIOProvider>) -> Self {
-        self.shared_cache_scope = None;
-        self.backend = FileIOBackend::Provider(Provider::Token(provider));
+        self.backend = FileIOBackend::Provider(provider);
         self
     }
 
@@ -512,7 +473,7 @@ impl FileIO {
                 Arc::ptr_eq(left, right)
             }
             (FileIOBackend::Provider(left), FileIOBackend::Provider(right)) => {
-                std::ptr::addr_eq(left.as_ref(), right.as_ref())
+                Arc::ptr_eq(left, right)
             }
             _ => false,
         }
@@ -584,10 +545,7 @@ impl FileIO {
 
     fn file_source(&self, path: &str) -> crate::Result<FileSource> {
         match &self.backend {
-            FileIOBackend::Provider(provider) => Ok(FileSource::Provider(
-                provider.clone(),
-                self.shared_cache_scope.clone(),
-            )),
+            FileIOBackend::Provider(provider) => Ok(FileSource::Provider(provider.clone())),
             FileIOBackend::Storage(storage) => {
                 let (op, relative_path) = self.create_static(path)?;
                 let namespace = self.cache_namespace_for_path(path)?;
@@ -600,7 +558,6 @@ impl FileIO {
                     false
                 };
                 Ok(FileSource::Static {
-                    shared_scope: self.shared_cache_scope_for_path(path)?,
                     op,
                     relative_path,
                     cache_path,
@@ -608,18 +565,6 @@ impl FileIO {
                 })
             }
         }
-    }
-
-    fn shared_cache_scope_for_path(&self, _path: &str) -> Result<Option<Arc<str>>> {
-        #[cfg(feature = "storage-azdls")]
-        if let (Some(scope), FileIOBackend::Storage(storage)) =
-            (&self.shared_cache_scope, &self.backend)
-        {
-            if let Storage::Azdls { config, .. } = storage.as_ref() {
-                return config.cache_scope(_path, scope).map(Some);
-            }
-        }
-        Ok(self.shared_cache_scope.clone())
     }
 
     pub(crate) fn cache_namespace_for_path(&self, _path: &str) -> crate::Result<String> {
@@ -1026,7 +971,6 @@ impl FileIO {
     ) -> Result<bool> {
         if let FileIOBackend::Provider(provider) = &self.backend {
             if let Some(published) = provider
-                .as_ref()
                 .write_atomic_if_not_exists(path, bytes.clone())
                 .await?
             {
@@ -1312,10 +1256,6 @@ fn cache_object_path(namespace: &str, op: &Operator, relative_path: &str) -> Str
     )
 }
 
-pub(super) fn private_cache_scope() -> Arc<str> {
-    Arc::from(uuid::Uuid::new_v4().to_string())
-}
-
 fn storage_cache_namespace(props: &HashMap<String, String>) -> Arc<str> {
     // Credentials may rotate while the storage namespace stays unchanged.
     // Endpoints identify storage without coupling cache reuse to credentials.
@@ -1463,34 +1403,18 @@ impl FileIOBuilder {
             .map(Ok)
             .unwrap_or_else(|| BlobIndexCacheContext::from_props(&self.props))?;
         let fm_index_cache = self.fm_index_cache.take().unwrap_or_default();
-        let shared_cache_scope = file_format_metadata_cache
-            .parquet_metadata_is_shared()
-            .then(|| {
-                super::cache::options_fingerprint(self.props.iter().filter(|(k, _)| {
-                    !k.starts_with("cache.")
-                        && !k.starts_with("file-format.metadata-cache.")
-                        && !k.starts_with("local-cache.")
-                }))
-            });
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
                     message: "with_provider and with_fs_operator cannot be combined".to_string(),
                 });
             }
-            FileIOBackend::Provider(Provider::Custom(provider))
+            FileIOBackend::Provider(provider)
         } else {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
-        let shared_cache_scope = shared_cache_scope.map(|scope| match &backend {
-            FileIOBackend::Storage(storage) if storage.uses_options_fingerprint() => {
-                Arc::from(scope)
-            }
-            _ => private_cache_scope(),
-        });
         Ok(FileIO {
             backend,
-            shared_cache_scope,
             cache_namespace,
             cache,
             file_format_metadata_cache,
@@ -1504,21 +1428,14 @@ impl FileIOBuilder {
 pub trait FileRead: Send + Sync + Unpin + 'static {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes>;
 
-    /// Opaque authorization scope for shared decoded entries. Only supply
-    /// this for readers with identical access. Rotate it with the credentials.
-    /// The default disables reuse of shared entries for this reader.
-    #[doc(hidden)]
-    fn shared_cache_scope(&self) -> Option<&str> {
-        None
-    }
-
     #[doc(hidden)]
     #[deprecated(note = "BLOB index caching no longer uses numeric FileIO namespaces")]
     fn cache_namespace(&self) -> Option<usize> {
         None
     }
 
-    /// Stable identity of an immutable file within one storage context.
+    /// Stable identity of an immutable file. When sharing metadata across
+    /// contexts, include the storage location so distinct files cannot collide.
     fn cache_key(&self) -> Option<&str> {
         None
     }
@@ -1543,14 +1460,12 @@ impl FileRead for opendal::Reader {
 
 enum InputFileReader {
     Direct {
-        shared_scope: Option<Arc<str>>,
         reader: opendal::Reader,
         cache_key: Option<String>,
         file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
         blob_index_cache: Arc<BlobIndexCacheContext>,
     },
     Cached {
-        shared_scope: Option<Arc<str>>,
         reader: CachedFileReader,
         source: opendal::Reader,
         cache_key: String,
@@ -1561,14 +1476,6 @@ enum InputFileReader {
 
 #[async_trait::async_trait]
 impl FileRead for InputFileReader {
-    fn shared_cache_scope(&self) -> Option<&str> {
-        match self {
-            Self::Direct { shared_scope, .. } | Self::Cached { shared_scope, .. } => {
-                shared_scope.as_deref()
-            }
-        }
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         match self {
             Self::Direct { reader, .. } => FileRead::read(reader, range).await,
@@ -1970,43 +1877,18 @@ pub struct FileStatus {
 #[derive(Clone, Debug)]
 enum FileSource {
     Static {
-        shared_scope: Option<Arc<str>>,
         op: Operator,
         relative_path: String,
         cache_path: String,
         local_fs: bool,
     },
-    Provider(Provider, Option<Arc<str>>),
+    Provider(Arc<dyn FileIOProvider>),
 }
 
 impl FileSource {
-    async fn resolve_reader(
-        &self,
-        path: &str,
-    ) -> Result<(Operator, String, Option<String>, Option<Arc<str>>)> {
-        let scope = match self {
-            Self::Provider(Provider::Token(provider), _) => {
-                let io = provider.current_file_io().await?;
-                let (op, relative_path, cache_path) = io.create_with_cache_path(path).await?;
-                validate_provider_path(path, &relative_path)?;
-                return Ok((
-                    op,
-                    relative_path,
-                    cache_path,
-                    io.shared_cache_scope_for_path(path)?,
-                ));
-            }
-            Self::Static { shared_scope, .. } | Self::Provider(_, shared_scope) => {
-                shared_scope.clone()
-            }
-        };
-        let (op, relative_path, cache_path) = self.resolve(path).await?;
-        Ok((op, relative_path, cache_path, scope))
-    }
-
     async fn resolve(&self, path: &str) -> crate::Result<(Operator, String, Option<String>)> {
         match self {
-            Self::Provider(provider, _) => {
+            Self::Provider(provider) => {
                 let (op, relative_path, resolved_namespace) =
                     resolve_provider_with_cache_namespace(provider.as_ref(), path).await?;
                 let cache_path = resolved_namespace
@@ -2127,8 +2009,7 @@ impl InputFile {
     }
 
     async fn reader_with_size_hint(&self, size: Option<u64>) -> crate::Result<InputFileReader> {
-        let (op, relative_path, cache_path, shared_scope) =
-            self.source.resolve_reader(&self.path).await?;
+        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let cache_key = cache_path.as_ref().map(|path| {
             if op.info().scheme() == "memory" {
                 // OpenDAL's address-based Memory name can be recycled. Keep
@@ -2142,7 +2023,6 @@ impl InputFile {
         let reader = op.reader(&relative_path).await?;
         let (Some(cache), Some(cache_path)) = (&self.cache, cache_path.as_ref()) else {
             return Ok(InputFileReader::Direct {
-                shared_scope,
                 reader,
                 cache_key,
                 file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
@@ -2160,7 +2040,6 @@ impl InputFile {
             size
         };
         Ok(InputFileReader::Cached {
-            shared_scope,
             reader: CachedFileReader::new_with_token(
                 Arc::new(reader.clone()),
                 cache_path.as_str(),
@@ -3212,6 +3091,29 @@ mod object_storage_path_test {
     }
 
     #[cfg(feature = "storage-azdls")]
+    #[tokio::test]
+    async fn azure_cache_keys_follow_the_account_across_credential_changes() {
+        async fn key(account: &str, option: &str, value: &str) -> String {
+            let path = format!("abfs://fs@{account}.dfs.core.windows.net/data.parquet");
+            let io = FileIOBuilder::new("abfs")
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
+                .with_prop(option, value)
+                .build()
+                .unwrap();
+            let reader = io.new_input(&path).unwrap().reader().await.unwrap();
+            reader.cache_key().unwrap().to_owned()
+        }
+        for option in [
+            "fs.azure.account.key.alpha.dfs.core.windows.net",
+            "fs.azure.sas.fixed.token.alpha",
+        ] {
+            let first = key("alpha", option, "first").await;
+            assert_eq!(first, key("alpha", option, "second").await);
+            assert_ne!(first, key("other", option, "first").await);
+        }
+    }
+
+    #[cfg(feature = "storage-azdls")]
     #[test]
     fn test_azdls_file_io_relative_paths_and_scheme_aliases() {
         for scheme in ["abfs", "abfss"] {
@@ -4033,77 +3935,6 @@ mod input_output_test {
         assert!(error
             .to_string()
             .contains(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE));
-    }
-
-    #[cfg(feature = "storage-azdls")]
-    #[tokio::test]
-    async fn shared_azure_scope_uses_the_resolved_account() {
-        async fn scope(io: &FileIO, account: &str) -> String {
-            let path = format!("abfs://fs@{account}.dfs.core.windows.net/data.parquet");
-            let reader = io.new_input(&path).unwrap().reader().await.unwrap();
-            reader.shared_cache_scope().unwrap().to_owned()
-        }
-        for key in [
-            "fs.azure.account.key.alpha.dfs.core.windows.net",
-            "fs.azure.sas.fixed.token.alpha",
-        ] {
-            let build = |value| {
-                FileIOBuilder::new("abfs")
-                    .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
-                    .with_prop(key, value)
-                    .build()
-                    .unwrap()
-            };
-            let a = build("first");
-            let b = build("first");
-            assert_eq!(scope(&a, "alpha").await, scope(&b, "alpha").await);
-            assert_ne!(
-                scope(&a, "alpha").await,
-                scope(&build("second"), "alpha").await
-            );
-            assert_ne!(scope(&a, "other").await, scope(&b, "other").await);
-            assert_eq!(scope(&a, "other").await, scope(&a, "other").await);
-        }
-    }
-
-    #[cfg(feature = "storage-oss")]
-    #[test]
-    fn shared_oss_scope_tracks_effective_credentials() {
-        let build = |secret: &str, token: &str| {
-            FileIOBuilder::new("oss")
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
-                .with_prop("fs.oss.endpoint", "https://oss.example")
-                .with_prop("fs.oss.accessKeyId", "id")
-                .with_prop("fs.oss.accessKeySecret", secret)
-                .with_prop("fs.oss.securityToken", token)
-                .build()
-                .unwrap()
-                .shared_cache_scope
-                .unwrap()
-        };
-        let first = build("first", "a");
-        assert_eq!(first, build("first", "a"));
-        assert_ne!(first, build("second", "a"));
-        assert_ne!(first, build("first", "b"));
-    }
-
-    #[cfg(feature = "storage-s3")]
-    #[test]
-    fn shared_s3_requires_a_known_identity() {
-        let scope = |extra: &[(&str, &str)]| {
-            FileIOBuilder::new("s3")
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
-                .with_props(extra.iter().copied())
-                .build()
-                .unwrap()
-                .shared_cache_scope
-                .unwrap()
-        };
-        assert_ne!(scope(&[]), scope(&[]));
-        let mut props = vec![("fs.s3a.access.key", "a"), ("fs.s3a.secret.key", "b")];
-        assert_eq!(scope(&props), scope(&props));
-        props.push(("s3.assumed.role.arn", "role"));
-        assert_ne!(scope(&props), scope(&props));
     }
 
     #[test]
