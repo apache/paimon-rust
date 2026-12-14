@@ -3136,7 +3136,7 @@ async fn load_cached_parquet_metadata(
     let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
     let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
     let file = cache.format_file_key(reader.r.as_ref());
-    let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+    let key_heap_bytes = file.as_ref().map_or(0, |file| file.len());
     let key = file.map(|file| FormatKey::Parquet {
         file,
         // Paimon data files are immutable; size separates supported replacements.

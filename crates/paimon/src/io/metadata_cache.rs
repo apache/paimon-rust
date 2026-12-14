@@ -26,17 +26,17 @@ use tokio::sync::OnceCell;
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) enum FormatKey {
     Parquet {
-        file: String,
+        file: Arc<str>,
         size: u64,
         column_index: u8,
         offset_index: u8,
     },
     Row {
-        file: String,
+        file: Arc<str>,
         size: u64,
     },
     Blob {
-        file: String,
+        file: Arc<str>,
         size: u64,
     },
 }
@@ -80,6 +80,42 @@ impl<T> SharedCacheRegistry<T> {
     }
 }
 
+/// Only live keys (including pending loads) keep an identity alive. A separate
+/// file-count LRU would orphan decoded entries that still fit the byte budget.
+#[derive(Default)]
+struct FileIds {
+    by_path: HashMap<String, Vec<(String, Weak<str>)>>,
+    next_sweep: usize,
+}
+
+impl FileIds {
+    fn resolve(&mut self, path: &str, identity: String) -> Arc<str> {
+        if let Some(ids) = self.by_path.get_mut(path) {
+            ids.retain(|(_, id)| id.strong_count() != 0);
+            if let Some(id) =
+                ids.iter()
+                    .find_map(|(key, id)| if *key == identity { id.upgrade() } else { None })
+            {
+                return id;
+            }
+        }
+        // Amortize cleanup without scanning all file names on a cache hit.
+        if self.by_path.len() >= self.next_sweep {
+            self.by_path.retain(|_, ids| {
+                ids.retain(|(_, id)| id.strong_count() != 0);
+                !ids.is_empty()
+            });
+            self.next_sweep = self.by_path.len().saturating_mul(2).max(1024);
+        }
+        let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+        self.by_path
+            .entry(path.to_owned())
+            .or_default()
+            .push((identity, Arc::downgrade(&id)));
+        id
+    }
+}
+
 struct Entry {
     load: Arc<Load>,
     weight: usize,
@@ -101,6 +137,9 @@ struct State<K> {
 pub(crate) struct FileMetadataCache<K> {
     max_bytes: usize,
     state: Mutex<State<K>>,
+    shared: bool,
+    file_ids: Mutex<FileIds>,
+    local_caches: Mutex<Vec<Weak<super::cache::LocalCache>>>,
 }
 
 struct EntryGuard<'a, K: Eq + Hash> {
@@ -134,9 +173,17 @@ fn typed<V: Send + Sync + 'static>(value: &Value) -> Arc<V> {
 }
 
 impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
+    #[cfg(test)]
     pub(crate) fn new(max_bytes: usize) -> Self {
+        Self::with_sharing(max_bytes, false)
+    }
+
+    pub(super) fn with_sharing(max_bytes: usize, shared: bool) -> Self {
         Self {
             max_bytes,
+            shared,
+            file_ids: Mutex::default(),
+            local_caches: Mutex::default(),
             state: Mutex::new(State {
                 entries: LruCache::unbounded(),
                 pending: HashMap::new(),
@@ -147,6 +194,63 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 
     pub(crate) fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// A generation belongs to the pool, so a replacement by any participant
+    /// also invalidates other catalogs' hits and loads still in flight.
+    pub(super) fn file_id(&self, reader: &dyn super::FileRead, size: u64) -> Option<Arc<str>> {
+        let key = reader.cache_key().filter(|key| !key.is_empty())?;
+        let (prefix, path) = reader
+            .file_format_metadata_cache()
+            .and_then(|ctx| ctx.downcast_ref::<super::FileFormatMetadataCacheContext>())
+            .map_or(("", key), |ctx| ctx.split_memory_key(key));
+        let identity = format!("{size}:{prefix}");
+        Some(self.file_ids.lock().unwrap().resolve(path, identity))
+    }
+
+    pub(super) fn invalidate_file(&self, path: &str) {
+        self.file_ids.lock().unwrap().by_path.remove(path);
+    }
+
+    pub(super) fn invalidate_prefix(&self, prefix: &str) {
+        self.file_ids
+            .lock()
+            .unwrap()
+            .by_path
+            .retain(|p, _| !p.starts_with(prefix));
+    }
+
+    // A peer with private disk blocks must not refill a new decoded generation
+    // with old bytes. Only writers need to enumerate the participating caches.
+    pub(super) fn register_local_cache(&self, cache: &Arc<super::cache::LocalCache>) {
+        if self.shared {
+            let mut caches = self.local_caches.lock().unwrap();
+            caches.retain(|c| c.strong_count() != 0);
+            if !caches.iter().any(|c| c.as_ptr() == Arc::as_ptr(cache)) {
+                caches.push(Arc::downgrade(cache));
+            }
+        }
+    }
+
+    pub(super) fn collect_local_caches(&self, caches: &mut Vec<Arc<super::cache::LocalCache>>) {
+        if self.shared {
+            for cache in self
+                .local_caches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                if !caches.iter().any(|c| Arc::ptr_eq(c, &cache)) {
+                    caches.push(cache);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -286,11 +390,16 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 }
 
 impl FileMetadataCache<FormatKey> {
-    pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<String> {
-        reader
-            .cache_key()
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
+    pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<Arc<str>> {
+        if self.shared {
+            // FormatKey carries the file size separately.
+            self.file_id(reader, 0)
+        } else {
+            reader
+                .cache_key()
+                .filter(|key| !key.is_empty())
+                .map(Arc::from)
+        }
     }
 }
 
@@ -301,6 +410,45 @@ mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn resident_file_keys_survive_large_sequential_scans() {
+        #[derive(Debug)]
+        struct File(String);
+        #[async_trait::async_trait]
+        impl crate::io::FileRead for File {
+            async fn read(&self, _: std::ops::Range<u64>) -> crate::Result<bytes::Bytes> {
+                unreachable!()
+            }
+            fn cache_key(&self) -> Option<&str> {
+                Some(&self.0)
+            }
+        }
+        let cache = FileMetadataCache::<FormatKey>::with_sharing(64 * 1024 * 1024, true);
+        let count = 16385;
+        for pass in 0..2 {
+            let mut misses = 0;
+            for i in 0..count {
+                let f = File(format!("file:/table/data-{i}.blob"));
+                let file = cache.format_file_key(&f).unwrap();
+                let size = file.len();
+                let k = FormatKey::Blob { file, size: 30 };
+                cache
+                    .get_or_try_insert_with(
+                        Some(k),
+                        size,
+                        || {
+                            misses += 1;
+                            async { Ok::<_, std::convert::Infallible>(Arc::new(17usize)) }
+                        },
+                        |_| 128,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(misses, if pass == 0 { count } else { 0 });
+        }
+    }
 
     #[tokio::test]
     async fn shared_formats_use_one_budget_and_eviction_order() {

@@ -182,7 +182,7 @@ async fn load_cached_row_file_metadata(
     file_size: u64,
 ) -> crate::Result<Arc<RowFileMetadata>> {
     let file = cache.format_file_key(reader);
-    let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+    let key_heap_bytes = file.as_ref().map_or(0, |file| file.len());
     let key = file.map(|file| FormatKey::Row {
         file,
         // ROW sidecars are immutable; size separates supported replacements.

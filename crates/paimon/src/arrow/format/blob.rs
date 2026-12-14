@@ -1770,13 +1770,13 @@ impl BlobFileIndex {
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        let file = reader.cache_key().filter(|key| !key.is_empty());
-        let key_heap_bytes = file.map_or(0, str::len);
+        let file = cache.format_file_key(reader);
+        let key_heap_bytes = file.as_deref().map_or(0, str::len);
         let key = |file| FormatKey::Blob {
             file,
             size: file_size,
         };
-        let shared_key = || file.map(|file| key(file.to_owned()));
+        let shared_key = || file.clone().map(key);
         if let Some(index) = shared_key().and_then(|key| cache.get::<Self>(key)) {
             return Ok(index);
         }
@@ -1785,7 +1785,8 @@ impl BlobFileIndex {
         // publishes successes, so another catalog can retry with its own reader.
         let load = cache
             .get_or_try_insert_with_admission(
-                file.map(|file| key(context.scoped_key(file))),
+                file.as_deref()
+                    .map(|file| key(context.scoped_key(file).into())),
                 key_heap_bytes,
                 || async {
                     let index = cache
@@ -2765,6 +2766,31 @@ mod tests {
         assert!(Arc::ptr_eq(&index, &hit));
         assert_eq!(failing.ranges().len(), 1);
         assert_eq!(healthy.ranges().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_blob_index_refreshes_after_same_size_overwrite() {
+        let io = crate::io::FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
+            .build()
+            .unwrap();
+        let path = "memory:///table/data.blob";
+        let output = io.new_output(path).unwrap();
+        let value = b"value".as_slice();
+        let first = blob_test_utils::build_blob_file_bytes(&[None, Some(value)]);
+        let second = blob_test_utils::build_blob_file_bytes(&[Some(value), None]);
+        assert_eq!(first.len(), second.len());
+
+        output.write(first.into()).await.unwrap();
+        assert_eq!(
+            read_scalar_blob_file(&io, path).await,
+            vec![None, Some(value.to_vec())]
+        );
+        output.write(second.into()).await.unwrap();
+        assert_eq!(
+            read_scalar_blob_file(&io, path).await,
+            vec![Some(value.to_vec()), None]
+        );
     }
 
     #[tokio::test]

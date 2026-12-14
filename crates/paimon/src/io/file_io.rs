@@ -22,7 +22,6 @@ use crate::fm_index::FMIndexCache;
 use lru::LruCache;
 use std::any::Any;
 use std::collections::HashMap;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -204,14 +203,14 @@ fn catalog_cache<T>(
     shared_option: &str,
     default_bytes: usize,
     registry: &SharedCacheRegistry<T>,
-    create: impl FnOnce(usize) -> T,
+    create: impl FnOnce(usize, bool) -> T,
 ) -> crate::Result<Arc<T>> {
     let max_bytes = cache_size_bytes(props, size_option, default_bytes)?;
     let shared = cache_shared(props, shared_option)?;
     Ok(if shared && max_bytes > 0 {
-        registry.acquire(max_bytes, || create(max_bytes))
+        registry.acquire(max_bytes, || create(max_bytes, true))
     } else {
-        Arc::new(create(max_bytes))
+        Arc::new(create(max_bytes, false))
     })
 }
 
@@ -223,7 +222,7 @@ impl FileFormatMetadataCacheContext {
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED,
             DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES,
             &SHARED_FORMAT_CACHES,
-            FileMetadataCache::new,
+            FileMetadataCache::with_sharing,
         )?;
         let max_bytes = cache.max_bytes();
         Ok(Arc::new(Self {
@@ -241,6 +240,13 @@ impl FileFormatMetadataCacheContext {
 
     pub(crate) fn scoped_key(&self, path: &str) -> String {
         format!("{}{path}", self.context_prefix)
+    }
+
+    // Memory operators can recycle addresses. Keep their generated keys
+    // context-local while invalidating by the original storage path.
+    pub(super) fn split_memory_key<'a>(&'a self, key: &'a str) -> (&'a str, &'a str) {
+        key.strip_prefix(&self.context_prefix)
+            .map_or(("", key), |path| (&self.context_prefix, path))
     }
 
     fn row_sidecar_size(&self, key: &str) -> Option<u64> {
@@ -309,6 +315,71 @@ pub(crate) struct FileIOCacheContext {
 }
 
 impl FileIOCacheContext {
+    fn register_local_cache(&self, cache: &Arc<LocalCache>) {
+        self.file_format_metadata_cache
+            .cache
+            .register_local_cache(cache);
+    }
+
+    async fn invalidate(
+        &self,
+        path: &str,
+        local: Option<&Arc<LocalCache>>,
+        prefix: bool,
+        fenced: bool,
+    ) -> crate::Result<()> {
+        let mut peers = Vec::new();
+        if self.file_format_metadata_cache.process_id == std::process::id() {
+            self.file_format_metadata_cache
+                .cache
+                .collect_local_caches(&mut peers);
+        }
+        if !prefix {
+            // The cache identity ends with the operator-relative file name.
+            let relative = path.rsplit(char::from(0)).next().unwrap_or(path);
+            peers.retain(|cache| cache.is_cacheable(relative));
+        }
+        if let Some(local) = local {
+            peers.retain(|c| !Arc::ptr_eq(c, local));
+            if !fenced {
+                peers.push(Arc::clone(local));
+            }
+        }
+        // Rotate the decoded identity after the raw caches have been fenced.
+        // A lookup racing this loop can only fill the previous generation.
+        let mut result = Ok(());
+        for cache in peers {
+            let invalidation = if prefix {
+                cache.invalidate_prefix(path).await
+            } else {
+                cache.invalidate_path(path).await
+            };
+            result = result.and(invalidation);
+        }
+        if prefix {
+            self.invalidate_prefix(path);
+        } else {
+            self.invalidate_file(path);
+        }
+        result
+    }
+
+    fn invalidate_file(&self, path: &str) {
+        let format = &self.file_format_metadata_cache;
+        if format.process_id == std::process::id() {
+            format.cache.invalidate_file(path);
+            format.invalidate_row_sidecar_size(path);
+        }
+    }
+
+    fn invalidate_prefix(&self, path: &str) {
+        let format = &self.file_format_metadata_cache;
+        if format.process_id == std::process::id() {
+            format.cache.invalidate_prefix(path);
+            format.invalidate_row_sidecar_prefix(path);
+        }
+    }
+
     pub(crate) fn from_props(props: &HashMap<String, String>) -> crate::Result<Self> {
         Ok(Self {
             file_format_metadata_cache: FileFormatMetadataCacheContext::from_props(props)?,
@@ -343,9 +414,9 @@ impl FileIO {
         block_size: u64,
         whitelist: &str,
     ) -> crate::Result<Self> {
-        self.cache = Some(Arc::new(LocalCache::external(
-            cache, block_size, whitelist,
-        )?));
+        let cache = Arc::new(LocalCache::external(cache, block_size, whitelist)?);
+        self.cache_context().register_local_cache(&cache);
+        self.cache = Some(cache);
         Ok(self)
     }
 
@@ -544,7 +615,7 @@ impl FileIO {
         Ok(OutputFile {
             source: self.file_source(path)?,
             path: path.to_string(),
-            file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
+            cache_context: self.cache_context(),
             cache: self
                 .cache
                 .as_ref()
@@ -776,17 +847,16 @@ impl FileIO {
         op.delete(relative_path.as_ref()).await.map_err(|error| {
             Error::from_opendal_with_context(error, format!("Failed to delete file '{path}'"))
         })?;
-        if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_size(cache_path);
+        if let Some(cache_path) = &cache_path {
+            self.cache_context()
+                .invalidate(
+                    cache_path,
+                    self.cache.as_ref().filter(|cache| cache.is_cacheable(path)),
+                    false,
+                    false,
+                )
+                .await?;
         }
-        if let (Some(cache), Some(cache_path)) = (
-            self.cache.as_ref().filter(|cache| cache.is_cacheable(path)),
-            cache_path,
-        ) {
-            cache.invalidate_path(&cache_path).await?;
-        }
-
         Ok(())
     }
 
@@ -809,14 +879,11 @@ impl FileIO {
                     format!("Failed to delete directory '{path}'"),
                 )
             })?;
-        if let Some(ref cache_path) = cache_path {
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_prefix(cache_path);
+        if let Some(cache_path) = &cache_path {
+            self.cache_context()
+                .invalidate(cache_path, self.cache.as_ref(), true, false)
+                .await?;
         }
-        if let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) {
-            cache.invalidate_prefix(&cache_path).await?;
-        }
-
         Ok(())
     }
 
@@ -1047,17 +1114,14 @@ impl FileIO {
         if let Some(invalidation) = shared_invalidation {
             invalidation.finish().await;
         }
-        if !shared_cache_fenced {
-            if let Some(cache) = &self.cache {
-                if let Some(cache_path) = cache_path_src {
-                    cache.invalidate_prefix(&cache_path).await?;
-                }
-                if let Some(cache_path) = cache_path_dst {
-                    cache.invalidate_prefix(&cache_path).await?;
-                }
-            }
+        for path in [cache_path_src.as_deref(), cache_path_dst.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            self.cache_context()
+                .invalidate(path, self.cache.as_ref(), true, shared_cache_fenced)
+                .await?;
         }
-
         Ok(())
     }
 }
@@ -1291,13 +1355,17 @@ impl FileIOBuilder {
         } else {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
-        Ok(FileIO {
+        let io = FileIO {
             backend,
             cache_namespace,
             cache,
             file_format_metadata_cache,
             fm_index_cache,
-        })
+        };
+        if let Some(cache) = &io.cache {
+            io.cache_context().register_local_cache(cache);
+        }
+        Ok(io)
     }
 }
 
@@ -1407,10 +1475,29 @@ impl FileWrite for opendal::Writer {
     }
 }
 
+#[derive(Clone)]
+struct CacheInvalidation {
+    cache: Option<Arc<LocalCache>>,
+    metadata: FileIOCacheContext,
+    path: String,
+}
+
+impl CacheInvalidation {
+    async fn invalidate(&self) -> crate::Result<()> {
+        self.metadata
+            .invalidate(&self.path, self.cache.as_ref(), false, false)
+            .await
+    }
+
+    fn pending(&self) -> BoxFuture<'static, crate::Result<()>> {
+        let target = self.clone();
+        Box::pin(async move { target.invalidate().await })
+    }
+}
+
 struct CacheInvalidatingWriter {
     delegate: Box<dyn FileWrite>,
-    cache: Arc<LocalCache>,
-    path: String,
+    target: CacheInvalidation,
     delegate_closed: bool,
 }
 
@@ -1645,8 +1732,7 @@ impl FileWrite for CacheInvalidatingWriter {
 
     async fn flush(&mut self) -> crate::Result<()> {
         self.delegate.flush().await?;
-        self.cache.invalidate_path(&self.path).await?;
-        Ok(())
+        self.target.invalidate().await
     }
 
     async fn close(&mut self) -> crate::Result<()> {
@@ -1654,8 +1740,7 @@ impl FileWrite for CacheInvalidatingWriter {
             self.delegate.close().await?;
             self.delegate_closed = true;
         }
-        self.cache.invalidate_path(&self.path).await?;
-        Ok(())
+        self.target.invalidate().await
     }
 }
 
@@ -1666,10 +1751,9 @@ impl<T: tokio::io::AsyncWrite + Unpin + Send> AsyncFileWrite for T {}
 
 struct CacheInvalidatingAsyncWriter {
     delegate: Box<dyn AsyncFileWrite>,
-    cache: Arc<LocalCache>,
-    path: String,
+    target: CacheInvalidation,
     delegate_shutdown: bool,
-    invalidation: Option<Pin<Box<dyn Future<Output = crate::Result<()>> + Send>>>,
+    invalidation: Option<BoxFuture<'static, crate::Result<()>>>,
 }
 
 impl tokio::io::AsyncWrite for CacheInvalidatingAsyncWriter {
@@ -1698,10 +1782,7 @@ impl tokio::io::AsyncWrite for CacheInvalidatingAsyncWriter {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {
                     self.delegate_shutdown = true;
-                    let cache = self.cache.clone();
-                    let path = self.path.clone();
-                    self.invalidation =
-                        Some(Box::pin(async move { cache.invalidate_path(&path).await }));
+                    self.invalidation = Some(self.target.pending());
                 }
             }
         }
@@ -1713,10 +1794,7 @@ impl tokio::io::AsyncWrite for CacheInvalidatingAsyncWriter {
                 Poll::Ready(Err(error)) => {
                     // A retry must retry invalidation, not report successful
                     // shutdown merely because the delegate is already closed.
-                    let cache = self.cache.clone();
-                    let path = self.path.clone();
-                    self.invalidation =
-                        Some(Box::pin(async move { cache.invalidate_path(&path).await }));
+                    self.invalidation = Some(self.target.pending());
                     return Poll::Ready(Err(std::io::Error::other(error)));
                 }
             }
@@ -1915,7 +1993,7 @@ impl InputFile {
 pub struct OutputFile {
     source: FileSource,
     path: String,
-    file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
+    cache_context: FileIOCacheContext,
     cache: Option<Arc<LocalCache>>,
 }
 
@@ -1934,7 +2012,7 @@ impl OutputFile {
         InputFile {
             source: self.source,
             path: self.path,
-            file_format_metadata_cache: self.file_format_metadata_cache,
+            file_format_metadata_cache: self.cache_context.file_format_metadata_cache,
             cache,
         }
     }
@@ -1990,18 +2068,25 @@ impl OutputFile {
         Ok(self.with_cache_invalidation(writer, cache_path))
     }
 
+    fn invalidation_target(&self, path: String) -> CacheInvalidation {
+        CacheInvalidation {
+            cache: self.cache.clone(),
+            metadata: self.cache_context.clone(),
+            path,
+        }
+    }
+
     fn with_cache_invalidation(
         &self,
         writer: Box<dyn FileWrite>,
         cache_path: Option<String>,
     ) -> Box<dyn FileWrite> {
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let Some(cache_path) = cache_path else {
             return writer;
         };
         Box::new(CacheInvalidatingWriter {
             delegate: writer,
-            cache: cache.clone(),
-            path: cache_path,
+            target: self.invalidation_target(cache_path),
             delegate_closed: false,
         })
     }
@@ -2017,13 +2102,12 @@ impl OutputFile {
                 .into_futures_async_write()
                 .compat_write(),
         );
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let Some(cache_path) = cache_path else {
             return Ok(writer);
         };
         Ok(Box::new(CacheInvalidatingAsyncWriter {
             delegate: writer,
-            cache: cache.clone(),
-            path: cache_path,
+            target: self.invalidation_target(cache_path),
             delegate_shutdown: false,
             invalidation: None,
         }))
@@ -3689,6 +3773,69 @@ mod input_output_test {
             .contains(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE));
     }
 
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn shared_metadata_cannot_reload_stale_private_disk_blocks() {
+        if !run_isolated_metadata_cache_test(
+            "io::file_io::input_output_test::shared_metadata_cannot_reload_stale_private_disk_blocks",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.blob");
+        let path = file.to_str().unwrap();
+        let build = |name: &str| {
+            FileIOBuilder::new("file")
+                .with_prop(CatalogOptions::TOKEN, name)
+                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_WHITELIST, "*")
+                .with_prop(
+                    CatalogOptions::LOCAL_CACHE_DIR,
+                    dir.path().join(name).to_str().unwrap(),
+                )
+                .build()
+                .unwrap()
+        };
+        let writer = build("writer");
+        let reader = build("reader");
+        assert!(Arc::ptr_eq(
+            &writer.file_format_metadata_cache.cache,
+            &reader.file_format_metadata_cache.cache
+        ));
+        let output = writer.new_output(path).unwrap();
+        let read = || async {
+            let r = reader
+                .new_input(path)
+                .unwrap()
+                .reader_with_size(3)
+                .await
+                .unwrap();
+            let key = reader
+                .file_format_metadata_cache
+                .cache
+                .format_file_key(&r)
+                .unwrap();
+            (key, r.read(0..3).await.unwrap())
+        };
+        output.write(Bytes::from_static(b"old")).await.unwrap();
+        let before = read().await;
+        assert_eq!(before, read().await);
+        output.write(Bytes::from_static(b"new")).await.unwrap();
+        let after = read().await;
+        assert_ne!(before.0, after.0);
+        assert_eq!(after.1, Bytes::from_static(b"new"));
+        let other = dir.path().join("other.blob");
+        let other = other.to_str().unwrap();
+        writer.rename(path, other).await.unwrap();
+        writer.rename(other, path).await.unwrap();
+        let renamed = read().await;
+        assert_ne!(after.0, renamed.0);
+        writer.delete_file(path).await.unwrap();
+        assert!(!writer.exists_file(path).await.unwrap());
+        assert!(reader.new_input(path).unwrap().read().await.is_err());
+    }
+
     #[test]
     fn test_shared_metadata_cache_budget_lifetime_and_format_isolation() {
         if !run_isolated_metadata_cache_test(
@@ -3722,8 +3869,7 @@ mod input_output_test {
         );
         let zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
         assert!(zero.metadata_cache().is_none());
-        let other_zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(!Arc::ptr_eq(&zero.cache, &other_zero.cache));
+        assert!(!zero.cache.is_shared());
         let weak = Arc::downgrade(&first.cache);
         drop(first);
         drop(second);
