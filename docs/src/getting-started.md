@@ -494,15 +494,16 @@ Set a size to `0` to disable just that cache.
 
 | Catalog option | Default | Behavior |
 | --- | --- | --- |
-| `cache.global-index-metadata.max-size` | `32 MiB` | Limit FM partition metadata. |
+| `cache.global-index-metadata.max-size` | `32 MiB` | Limit BTree footers and directories and FM partition metadata. |
 | `cache.global-index-metadata.shared` | `false` | Share global index metadata across catalogs in this process. |
-| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded FM blocks. |
+| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks. |
 | `cache.global-index-content.shared` | `false` | Share global index blocks across catalogs in this process. |
 | `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
 | `cache.file-format-metadata.shared` | `false` | Share the file format metadata cache across catalogs in this process. |
 
 The caches grow on demand. The default budgets add up to 224 MiB per
-catalog. Reading FM blocks cannot evict the partition directories.
+catalog. Any index family can use the full capacity of either index cache.
+Reading data blocks cannot evict the index directories.
 BLOB payloads are read on demand and stay outside the metadata cache.
 
 Enable sharing separately for each cache. Catalogs that opt in with the

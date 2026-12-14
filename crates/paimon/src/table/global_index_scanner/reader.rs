@@ -273,23 +273,14 @@ impl GlobalIndexScanner {
         let file_reader = input.reader_with_size(file_size).await?;
 
         let cmp = make_key_comparator(data_type);
-        BTreeIndexReader::open_with_data_block_cache(
-            Box::new(file_reader),
-            file_size,
-            meta,
-            cmp,
-            Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.btree_data_block_cache, |s| &s.btree_cache),
-            ),
-            Arc::from(resolved_path.as_str()),
-        )
-        .await
-        .map(OpenedGlobalIndexReader::BTree)
-        .map_err(|e| crate::Error::DataInvalid {
-            message: format!("Failed to open BTree index file: {resolved_path}"),
-            source: Some(Box::new(e)),
-        })
+        let cache = self.index_context.for_file(&file_reader, file_size);
+        BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache)
+            .await
+            .map(OpenedGlobalIndexReader::BTree)
+            .map_err(|e| crate::Error::DataInvalid {
+                message: format!("Failed to open BTree index file: {resolved_path}"),
+                source: Some(Box::new(e)),
+            })
     }
 
     async fn open_reader_for_entry(

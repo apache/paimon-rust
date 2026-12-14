@@ -324,7 +324,6 @@ async fn scalar_source_projection_does_not_decode_unrelated_evolved_columns() {
         current.location(),
         1,
         i64::MAX,
-        128 * 1024 * 1024,
         i64::MAX,
         &[entry],
         current.schema().fields(),

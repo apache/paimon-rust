@@ -274,7 +274,6 @@ impl Group {
                 table.location(),
                 options.global_index_thread_num()?,
                 options.btree_index_fallback_scan_max_size()?,
-                options.btree_index_data_block_cache_size()?,
                 options.bitmap_index_fallback_scan_max_size()?,
                 std::slice::from_ref(&self.entry),
                 table.schema().fields(),

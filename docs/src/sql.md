@@ -2136,15 +2136,15 @@ continue to follow the selected global-index search mode.
 
 Repeated scans within one catalog can reuse decoded blocks from immutable
 global-index files, even when the local disk cache already holds the file
-bytes.
+bytes. BTree caches the footer, index block and data blocks.
 Readers without a stable file identity skip reuse across scans. Catalogs
 have separate caches by default.
 
 The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
 control two independent byte-bounded LRUs for global indexes.
 
-- `cache.global-index-metadata.max-size` (default `32 MiB`) limits FM partition metadata.
-- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded FM blocks.
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits BTree directories and FM partition metadata.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded BTree and FM blocks.
 
 Setting a size to `0` disables only
 that cache. Disabling the content cache also disables FM suffix location.

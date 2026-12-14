@@ -426,7 +426,7 @@ async fn malformed_or_ambiguous_coverage_never_drops_data() {
 #[tokio::test]
 async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
     let table = table(&[]);
-    let entry = payload(
+    let mut entry = payload(
         &table,
         "a",
         &[("a", 2)],
@@ -444,11 +444,13 @@ async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
     )
     .await;
     assert_eq!(and[0].row_ranges(), Some([RowRange::new(1, 1)].as_slice()));
+    // Index files are immutable. Read a different file with the same size.
+    entry.index_file.file_name = "corrupt.idx".into();
     table
         .file_io()
-        .new_output("memory:/table/index/a.idx")
+        .new_output("memory:/table/index/corrupt.idx")
         .unwrap()
-        .write(bytes::Bytes::from_static(b"corrupt"))
+        .write(vec![0; entry.index_file.file_size as usize].into())
         .await
         .unwrap();
     let result = run(&table, input, &[entry], equal(&table, "a", 2)).await;
@@ -460,7 +462,7 @@ async fn corrupt_payload_and_unsupported_and_conjunct_fall_back_safely() {
 fn per_column_read_options_follow_java_resolution_and_conflicts() {
     let table = table(&[(
         "fields.a.pk-btree.index.options",
-        r#"{"fallback-scan-max-size":"17 kb","cache-size":"0"}"#,
+        r#"{"fallback-scan-max-size":"17 kb"}"#,
     )]);
     let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
     let opts = CoreOptions::new(&defs[0].options);
@@ -468,7 +470,6 @@ fn per_column_read_options_follow_java_resolution_and_conflicts() {
         opts.btree_index_fallback_scan_max_size().unwrap(),
         17 * 1024
     );
-    assert_eq!(opts.btree_index_data_block_cache_size().unwrap(), 0);
     for json in [
         "[]",
         "null",

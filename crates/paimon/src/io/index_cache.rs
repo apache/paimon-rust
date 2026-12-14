@@ -25,9 +25,7 @@ const MAX_CONCURRENT_FM_FILE_READS: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum IndexKey {
-    #[cfg(test)]
     File(Arc<str>),
-    #[cfg(test)]
     Block(Arc<str>, u64, usize),
     Fm(crate::fm_index::FMCacheKey),
 }
