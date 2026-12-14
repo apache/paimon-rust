@@ -3492,6 +3492,34 @@ mod input_output_test {
     }
 
     #[test]
+    fn legacy_shared_options_keep_catalog_caches_independent() {
+        let build = || {
+            FileIOBuilder::new("memory")
+                .with_prop("file-format.metadata-cache.shared", true)
+                .with_prop("cache.file-format-metadata.shared", true)
+                .with_prop("cache.global-index-metadata.shared", true)
+                .with_prop("cache.global-index-content.shared", true)
+                .build()
+                .unwrap()
+        };
+        let first = build();
+        let second = build();
+        // The old registries shared the underlying pools across distinct contexts.
+        assert!(!Arc::ptr_eq(
+            &first.file_format_metadata_cache.cache,
+            &second.file_format_metadata_cache.cache
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.global_index_cache.metadata,
+            &second.global_index_cache.metadata
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.global_index_cache.content,
+            &second.global_index_cache.content
+        ));
+    }
+
+    #[test]
     fn test_global_index_cache_is_scoped_to_file_io_context() {
         let first = setup_memory_file_io();
         let sibling = FileIOBuilder::new("memory")

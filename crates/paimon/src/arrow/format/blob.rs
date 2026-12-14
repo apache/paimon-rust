@@ -1786,9 +1786,11 @@ impl BlobFileIndex {
                     Ok::<_, std::convert::Infallible>(Arc::new(index.map_err(Arc::new)))
                 },
                 |load| {
-                    load.as_ref()
-                        .ok()
-                        .map(|index| index.estimated_cache_bytes())
+                    let index = load.as_ref().ok()?;
+                    // The cached Result has its own Arc with strong and weak counts.
+                    let result_bytes =
+                        std::mem::size_of_val(load) + 2 * std::mem::size_of::<usize>();
+                    Some(index.estimated_cache_bytes().saturating_add(result_bytes))
                 },
             )
             .await
@@ -2827,6 +2829,7 @@ mod tests {
         let file_bytes = blob_test_utils::build_blob_file_bytes(&[None, None]);
         let max_bytes = blob_index_cache_entry_weight(first_key, 2);
         let cache = blob_index_cache(&max_bytes.to_string());
+        let entries = cache.metadata_cache().unwrap();
         let first = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
@@ -2847,6 +2850,7 @@ mod tests {
             )
             .await
             .unwrap();
+            assert_eq!(entries.retained_bytes(), max_bytes);
         }
 
         assert_eq!(first.ranges().len(), 1);
@@ -4874,7 +4878,12 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<FormatKey>::entry_weight(key.len(), index.estimated_cache_bytes())
+        let result_bytes = std::mem::size_of::<Result<Arc<BlobFileIndex>, Arc<Error>>>()
+            + 2 * std::mem::size_of::<usize>();
+        FileMetadataCache::<FormatKey>::entry_weight(
+            key.len(),
+            index.estimated_cache_bytes() + result_bytes,
+        )
     }
 
     #[cfg(feature = "storage-oss")]
