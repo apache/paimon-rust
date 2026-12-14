@@ -1763,42 +1763,33 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
 
 impl BlobFileIndex {
     async fn load_cached(reader: &dyn FileRead, file_size: u64) -> crate::Result<Arc<Self>> {
-        let Some((context, cache)) = reader
+        let Some(cache) = reader
             .file_format_metadata_cache()
             .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
-            .and_then(|context| context.metadata_cache().map(|cache| (context, cache)))
+            .and_then(FileFormatMetadataCacheContext::metadata_cache)
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        let file = reader.cache_key().filter(|key| !key.is_empty());
-        let key_heap_bytes = file.map_or(0, str::len);
-        let key = |file| FormatKey::Blob {
+        let file = cache.format_file_key(reader);
+        let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+        let key = file.map(|file| FormatKey::Blob {
             file,
             size: file_size,
-        };
-        let shared_key = || file.map(|file| key(file.to_owned()));
-        if let Some(index) = shared_key().and_then(|key| cache.get::<Self>(key)) {
-            return Ok(index);
-        }
-
-        // Coalesce the Result only within this catalog. The shared load below
-        // publishes successes, so another catalog can retry with its own reader.
+        });
+        // Concurrent readers see the same result, but only successful loads enter the LRU.
         let load = cache
             .get_or_try_insert_with_admission(
-                file.map(|file| key(context.scoped_key(file))),
+                key,
                 key_heap_bytes,
                 || async {
-                    let index = cache
-                        .get_or_try_insert_with(
-                            shared_key(),
-                            key_heap_bytes,
-                            || async { Self::load(reader, file_size).await.map(Arc::new) },
-                            Self::estimated_cache_bytes,
-                        )
-                        .await;
+                    let index = Self::load(reader, file_size).await.map(Arc::new);
                     Ok::<_, std::convert::Infallible>(Arc::new(index.map_err(Arc::new)))
                 },
-                |_| None,
+                |load| {
+                    load.as_ref()
+                        .ok()
+                        .map(|index| index.estimated_cache_bytes())
+                },
             )
             .await
             .unwrap();
@@ -2680,91 +2671,6 @@ mod tests {
         assert_eq!(first_reader.num_rows(), second_reader.num_rows());
         assert_eq!(first.ranges().len(), 1);
         assert!(second.ranges().is_empty());
-    }
-
-    #[tokio::test]
-    async fn shared_blob_index_reuses_the_decoded_index_without_io() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::blob::tests::shared_blob_index_reuses_the_decoded_index_without_io",
-        ) {
-            return;
-        }
-        let props = std::collections::HashMap::from([(
-            crate::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let data = Bytes::from(load_blob_fixture("blob-basic.blob"));
-        let reader = || {
-            TrackingFileRead::new(data.clone()).with_blob_index_cache(
-                "storage/shared.blob",
-                FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            )
-        };
-        let first = reader();
-        let second = reader();
-        let size = data.len() as u64;
-        let (a, b) = tokio::try_join!(
-            biased;
-            BlobFileIndex::load_cached(&first, size),
-            BlobFileIndex::load_cached(&second, size),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
-        assert_eq!(first.ranges().len(), 1);
-        assert!(second.ranges().is_empty());
-        let offline = reader().with_io_failure();
-        let hit = BlobFileIndex::load_cached(&offline, size).await.unwrap();
-        assert!(Arc::ptr_eq(&a, &hit));
-        assert!(offline.ranges().is_empty());
-    }
-
-    #[tokio::test]
-    async fn shared_blob_index_retries_failures_from_another_catalog() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::blob::tests::shared_blob_index_retries_failures_from_another_catalog",
-        ) {
-            return;
-        }
-        let props = std::collections::HashMap::from([(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let data = Bytes::from(load_blob_fixture("blob-basic.blob"));
-        let size = data.len() as u64;
-        let reader = || {
-            TrackingFileRead::new(data.clone()).with_blob_index_cache(
-                "storage/shared.blob",
-                FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            )
-        };
-        let failing = reader().with_io_failure();
-        let healthy = reader();
-        let mut first = Box::pin(BlobFileIndex::load_cached(&failing, size));
-        let mut same_catalog = Box::pin(BlobFileIndex::load_cached(&failing, size));
-        let mut other_catalog = Box::pin(BlobFileIndex::load_cached(&healthy, size));
-        assert!(futures::poll!(&mut first).is_pending());
-        assert!(futures::poll!(&mut same_catalog).is_pending());
-        assert!(futures::poll!(&mut other_catalog).is_pending());
-        assert!(healthy.ranges().is_empty());
-        assert!(first.await.unwrap_err().is_io_unexpected());
-        assert!(same_catalog.await.unwrap_err().is_io_unexpected());
-
-        // A new reader arrives after the failure but before the original waiter resumes.
-        let mut new_reader = Box::pin(BlobFileIndex::load_cached(&healthy, size));
-        assert!(futures::poll!(&mut new_reader).is_pending());
-        assert!(futures::poll!(&mut other_catalog).is_pending());
-        let (index, joined, late) = tokio::try_join!(
-            other_catalog,
-            new_reader,
-            BlobFileIndex::load_cached(&healthy, size),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&index, &late));
-        assert!(Arc::ptr_eq(&index, &joined));
-        let hit = BlobFileIndex::load_cached(&failing, size).await.unwrap();
-        assert!(Arc::ptr_eq(&index, &hit));
-        assert_eq!(failing.ranges().len(), 1);
-        assert_eq!(healthy.ranges().len(), 1);
     }
 
     #[tokio::test]

@@ -2140,8 +2140,9 @@ bytes. BTree caches the footer, index block and data blocks. Bitmap and
 multivalue indexes cache footers, dictionary indexes, dictionary blocks
 and decoded Roaring bitmaps. A repeated lookup can reuse a matching
 bitmap without reading or decoding it again.
-Readers without a stable file identity skip reuse across scans. Catalogs
-have separate caches by default.
+Each catalog has its own caches. Readers without a stable file identity
+skip reuse across scans. If a storage provider supplies no namespace,
+the full path and size identify the immutable file.
 
 The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
 control two independent byte-bounded LRUs for global indexes.
@@ -2155,15 +2156,6 @@ control two independent byte-bounded LRUs for global indexes.
 Each cache serves all index types. Setting a size to `0` disables only
 that cache. Disabling the content cache also disables FM suffix location.
 Table and column options still control scan fallback thresholds.
-
-Enable `cache.global-index-metadata.shared` or
-`cache.global-index-content.shared` to share the corresponding cache
-across catalogs in the same process. Both default to `false`. Sharing
-requires matching byte limits and a stable file key. If a storage provider
-supplies no namespace, the full path and size identify the immutable file.
-Cache hits can reuse index data across credentials without a storage
-request or a permission check. See the
-[sharing requirements](getting-started.md#in-memory-metadata-and-global-index-caches).
 
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the

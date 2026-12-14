@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::index_cache::{GlobalIndexCacheContext, IndexContentCache, IndexKey};
-use super::metadata_cache::{FileMetadataCache, FormatKey, SharedCacheRegistry};
+use super::index_cache::GlobalIndexCacheContext;
+use super::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
 use lru::LruCache;
@@ -136,35 +136,7 @@ pub(super) const DEFAULT_GLOBAL_INDEX_METADATA_CACHE_MAX_BYTES: usize = 32 * 102
 pub(super) const DEFAULT_GLOBAL_INDEX_CONTENT_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const ROW_SIDECAR_SIZE_CACHE_MAX_ENTRIES: usize = 4096;
 
-static SHARED_FORMAT_CACHES: SharedCacheRegistry<FileMetadataCache<FormatKey>> =
-    SharedCacheRegistry::new();
-static SHARED_INDEX_METADATA_CACHES: SharedCacheRegistry<FileMetadataCache<IndexKey>> =
-    SharedCacheRegistry::new();
-static SHARED_INDEX_CONTENT_CACHES: SharedCacheRegistry<IndexContentCache> =
-    SharedCacheRegistry::new();
-
-#[cfg(test)]
-pub(crate) fn run_isolated_metadata_cache_test(test_name: &str) -> bool {
-    const CHILD: &str = "PAIMON_TEST_ISOLATED_METADATA_CACHE";
-    if std::env::var(CHILD).as_deref() == Ok(test_name) {
-        return true;
-    }
-    // Registry contention legitimately disables sharing. Tests requiring a
-    // shared slot must not race unrelated tests constructing cache contexts.
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_name, "--test-threads=1"])
-        .env(CHILD, test_name)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "isolated test {test_name} failed: {status}"
-    );
-    false
-}
-
 pub(crate) struct FileFormatMetadataCacheContext {
-    max_bytes: usize,
     cache: Arc<FileMetadataCache<FormatKey>>,
     process_id: u32,
     context_prefix: String,
@@ -174,7 +146,7 @@ pub(crate) struct FileFormatMetadataCacheContext {
 impl std::fmt::Debug for FileFormatMetadataCacheContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileFormatMetadataCacheContext")
-            .field("max_bytes", &self.max_bytes)
+            .field("max_bytes", &self.max_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -195,68 +167,31 @@ fn cache_size_bytes(
         })
 }
 
-fn cache_shared(props: &HashMap<String, String>, option: &str) -> crate::Result<bool> {
-    let Some(value) = props.get(option) else {
-        return Ok(false);
-    };
-    value.parse().map_err(|_| Error::ConfigInvalid {
-        message: format!("Invalid value for {option}: {value}"),
-    })
-}
-
-fn catalog_cache<T>(
-    props: &HashMap<String, String>,
-    size_option: &str,
-    shared_option: &str,
-    default_bytes: usize,
-    registry: &SharedCacheRegistry<T>,
-    create: impl FnOnce(usize) -> T,
-) -> crate::Result<Arc<T>> {
-    let max_bytes = cache_size_bytes(props, size_option, default_bytes)?;
-    let shared = cache_shared(props, shared_option)?;
-    Ok(if shared && max_bytes > 0 {
-        registry.acquire(max_bytes, || create(max_bytes))
-    } else {
-        Arc::new(create(max_bytes))
-    })
-}
-
 impl GlobalIndexCacheContext {
     fn from_props(props: &HashMap<String, String>) -> crate::Result<Arc<Self>> {
-        let metadata = catalog_cache(
+        let metadata_bytes = cache_size_bytes(
             props,
             CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
-            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
             DEFAULT_GLOBAL_INDEX_METADATA_CACHE_MAX_BYTES,
-            &SHARED_INDEX_METADATA_CACHES,
-            FileMetadataCache::new,
         )?;
-        let content = catalog_cache(
+        let content_bytes = cache_size_bytes(
             props,
             CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
-            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
             DEFAULT_GLOBAL_INDEX_CONTENT_CACHE_MAX_BYTES,
-            &SHARED_INDEX_CONTENT_CACHES,
-            IndexContentCache::new,
         )?;
-        Ok(Arc::new(Self::from_pools(metadata, content)))
+        Ok(Arc::new(Self::new(metadata_bytes, content_bytes)))
     }
 }
 
 impl FileFormatMetadataCacheContext {
     pub(crate) fn from_props(props: &HashMap<String, String>) -> crate::Result<Arc<Self>> {
-        let cache = catalog_cache(
+        let max_bytes = cache_size_bytes(
             props,
             CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED,
             DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES,
-            &SHARED_FORMAT_CACHES,
-            FileMetadataCache::new,
         )?;
-        let max_bytes = cache.max_bytes();
         Ok(Arc::new(Self {
-            max_bytes,
-            cache,
+            cache: Arc::new(FileMetadataCache::new(max_bytes)),
             process_id: std::process::id(),
             context_prefix: format!("{}:", uuid::Uuid::new_v4()),
             row_sidecar_sizes: OnceLock::new(),
@@ -264,7 +199,7 @@ impl FileFormatMetadataCacheContext {
     }
 
     pub(crate) fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.cache.max_bytes()
     }
 
     pub(crate) fn scoped_key(&self, path: &str) -> String {
@@ -272,7 +207,7 @@ impl FileFormatMetadataCacheContext {
     }
 
     fn row_sidecar_size(&self, key: &str) -> Option<u64> {
-        if self.max_bytes == 0 || self.process_id != std::process::id() {
+        if self.max_bytes() == 0 || self.process_id != std::process::id() {
             return None;
         }
         self.row_sidecar_sizes
@@ -284,7 +219,7 @@ impl FileFormatMetadataCacheContext {
     }
 
     fn cache_row_sidecar_size(&self, key: String, size: u64) {
-        if self.max_bytes == 0 || self.process_id != std::process::id() {
+        if self.max_bytes() == 0 || self.process_id != std::process::id() {
             return;
         }
         self.row_sidecar_sizes
@@ -325,7 +260,7 @@ impl FileFormatMetadataCacheContext {
     }
 
     pub(crate) fn metadata_cache(&self) -> Option<Arc<FileMetadataCache<FormatKey>>> {
-        (self.max_bytes > 0 && self.process_id == std::process::id())
+        (self.max_bytes() > 0 && self.process_id == std::process::id())
             .then(|| Arc::clone(&self.cache))
     }
 }
@@ -1336,8 +1271,8 @@ pub trait FileRead: Send + Sync + Unpin + 'static {
         None
     }
 
-    /// Stable identity of an immutable file. When sharing metadata across
-    /// contexts, include the storage location so distinct files cannot collide.
+    /// Stable identity of an immutable file within the catalog. Include the
+    /// storage location so distinct files cannot collide.
     fn cache_key(&self) -> Option<&str> {
         None
     }
@@ -2977,7 +2912,6 @@ mod object_storage_path_test {
         async fn key(account: &str, option: &str, value: &str) -> String {
             let path = format!("abfs://fs@{account}.dfs.core.windows.net/data.parquet");
             let io = FileIOBuilder::new("abfs")
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, true)
                 .with_prop(option, value)
                 .build()
                 .unwrap();
@@ -3748,229 +3682,6 @@ mod input_output_test {
     }
 
     #[test]
-    fn catalog_cache_sharing_is_independent_and_budget_scoped() {
-        if !run_isolated_metadata_cache_test(
-            "io::file_io::input_output_test::catalog_cache_sharing_is_independent_and_budget_scoped",
-        ) {
-            return;
-        }
-        let build = |[metadata, content, format]: [bool; 3], [m, c, f]: [usize; 3]| {
-            FileIOBuilder::new("memory")
-                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, metadata)
-                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, content)
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, format)
-                .with_prop(
-                    CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
-                    m.to_string(),
-                )
-                .with_prop(
-                    CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
-                    c.to_string(),
-                )
-                .with_prop(
-                    CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE,
-                    f.to_string(),
-                )
-                .build()
-                .unwrap()
-        };
-        let all = build([true; 3], [1024; 3]);
-        let check = |all: &FileIO, other: &FileIO, expected| {
-            let shared = [
-                Arc::ptr_eq(
-                    &all.global_index_cache.metadata,
-                    &other.global_index_cache.metadata,
-                ),
-                Arc::ptr_eq(
-                    &all.global_index_cache.content,
-                    &other.global_index_cache.content,
-                ),
-                Arc::ptr_eq(
-                    &all.file_format_metadata_cache.cache,
-                    &other.file_format_metadata_cache.cache,
-                ),
-            ];
-            assert_eq!(shared, expected);
-        };
-        for mask in 0..8 {
-            let flags = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
-            check(&all, &build(flags, [1024; 3]), flags);
-            let budgets = flags.map(|same| if same { 1024 } else { 2048 });
-            check(&all, &build([true; 3], budgets), flags);
-        }
-        check(&setup_memory_file_io(), &setup_memory_file_io(), [false; 3]);
-        let disabled = build([true; 3], [0; 3]);
-        check(&disabled, &build([true; 3], [0; 3]), [false; 3]);
-        assert!(disabled
-            .file_format_metadata_cache
-            .metadata_cache()
-            .is_none());
-        let metadata = Arc::downgrade(&all.global_index_cache.metadata);
-        let content = Arc::downgrade(&all.global_index_cache.content);
-        drop(all);
-        assert!(metadata.upgrade().is_none());
-        assert!(content.upgrade().is_none());
-    }
-
-    #[cfg(feature = "storage-fs")]
-    #[tokio::test]
-    async fn shared_decoded_keys_match_across_credentials_and_cache_settings() {
-        if !run_isolated_metadata_cache_test(
-            "io::file_io::input_output_test::shared_decoded_keys_match_across_credentials_and_cache_settings",
-        ) {
-            return;
-        }
-        let build = |token: &str, index: bool, format: bool| {
-            FileIOBuilder::new("file")
-                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, index)
-                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, index)
-                .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, format)
-                .with_prop(CatalogOptions::TOKEN, token)
-                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, index && format)
-                .build()
-                .unwrap()
-        };
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = file.path().to_str().unwrap();
-        async fn keys(io: &FileIO, path: &str) -> (Arc<str>, String) {
-            let r = io
-                .new_input(path)
-                .unwrap()
-                .reader_with_size(3)
-                .await
-                .unwrap();
-            let index = io.global_index_cache.context().for_file(&r, 3);
-            let format = io
-                .file_format_metadata_cache
-                .cache
-                .format_file_key(&r)
-                .unwrap();
-            (index.key, format)
-        }
-        let first = build("a", true, true);
-        let (index, format) = keys(&first, path).await;
-        assert_eq!(index, keys(&build("a", true, false), path).await.0);
-        assert_eq!(format, keys(&build("a", false, true), path).await.1);
-        let second = build("b", true, true);
-        let (other, other_format) = keys(&second, path).await;
-        assert_eq!(index, other);
-        assert_eq!(format, other_format);
-        let different = tempfile::NamedTempFile::new().unwrap();
-        let (distinct, distinct_format) = keys(&second, different.path().to_str().unwrap()).await;
-        assert_ne!(index, distinct);
-        assert_ne!(format, distinct_format);
-    }
-
-    #[test]
-    fn test_shared_metadata_cache_budget_lifetime_and_format_isolation() {
-        if !run_isolated_metadata_cache_test(
-            "io::file_io::input_output_test::test_shared_metadata_cache_budget_lifetime_and_format_isolation",
-        ) {
-            return;
-        }
-        let mut props = HashMap::from([
-            (
-                CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-                "true".to_string(),
-            ),
-            (
-                CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
-                "123456".to_string(),
-            ),
-        ]);
-        let first = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let second = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(Arc::ptr_eq(&first.cache, &second.cache));
-        assert_ne!(first.scoped_key("file"), second.scoped_key("file"));
-        let different = FileFormatMetadataCacheContext::from_props(&HashMap::from([(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]))
-        .unwrap();
-        assert!(!Arc::ptr_eq(&first.cache, &different.cache));
-        props.insert(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
-            "0".to_string(),
-        );
-        let zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(zero.metadata_cache().is_none());
-        let other_zero = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(!Arc::ptr_eq(&zero.cache, &other_zero.cache));
-        let weak = Arc::downgrade(&first.cache);
-        drop(first);
-        drop(second);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn test_shared_metadata_cache_falls_back_under_registry_contention() {
-        if !run_isolated_metadata_cache_test(
-            "io::file_io::input_output_test::test_shared_metadata_cache_falls_back_under_registry_contention",
-        ) {
-            return;
-        }
-        let props = HashMap::from([(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let shared = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let guard = SHARED_FORMAT_CACHES.lock_for_test();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let concurrent_props = props.clone();
-        let constructor = std::thread::spawn(move || {
-            tx.send(FileFormatMetadataCacheContext::from_props(
-                &concurrent_props,
-            ))
-            .unwrap();
-        });
-        let fallback = rx.recv_timeout(std::time::Duration::from_secs(5));
-        // Release the gate before joining, even if construction incorrectly waited.
-        drop(guard);
-        constructor.join().unwrap();
-        let fallback = fallback
-            .expect("cache construction must not wait for the registry lock")
-            .unwrap();
-        assert!(!Arc::ptr_eq(&shared.cache, &fallback.cache));
-        let available = FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        assert!(Arc::ptr_eq(&shared.cache, &available.cache));
-    }
-
-    #[test]
-    fn test_shared_metadata_cache_rejects_invalid_flag() {
-        let props = HashMap::from([(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "invalid".to_string(),
-        )]);
-        assert!(FileFormatMetadataCacheContext::from_props(&props).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_shared_metadata_registry_fork_with_locked_registry() {
-        if !run_isolated_metadata_cache_test(
-            "io::file_io::input_output_test::test_shared_metadata_registry_fork_with_locked_registry",
-        ) {
-            return;
-        }
-        // The child must not wait for a lock whose owning thread stayed in the parent.
-        let guard = SHARED_FORMAT_CACHES.lock_for_test();
-        unsafe {
-            let pid = libc::fork();
-            assert!(pid >= 0);
-            if pid == 0 {
-                libc::alarm(3);
-                let _slot = SHARED_FORMAT_CACHES.acquire(123456, || FileMetadataCache::new(123456));
-                libc::_exit(0);
-            }
-            let mut status = 0;
-            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
-            assert!(libc::WIFEXITED(status));
-            assert_eq!(libc::WEXITSTATUS(status), 0);
-        }
-        drop(guard);
-    }
-
-    #[test]
     fn test_metadata_cache_bypasses_inherited_context() {
         let mut context = FileFormatMetadataCacheContext::from_props(&HashMap::new()).unwrap();
         assert!(context.metadata_cache().is_some());
@@ -3982,9 +3693,7 @@ mod input_output_test {
     fn test_global_index_cache_options_reject_invalid_values() {
         for option in [
             CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
-            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
             CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
-            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
         ] {
             let error = FileIOBuilder::new("memory")
                 .with_prop(option, "invalid")

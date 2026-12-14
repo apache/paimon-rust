@@ -194,62 +194,9 @@ async fn only_immutable_decoded_blocks_are_shared_within_a_catalog() {
 }
 
 #[tokio::test]
-async fn shared_indexes_reuse_the_same_file_across_credentials() {
-    if !crate::io::run_isolated_metadata_cache_test(
-        "table::global_index_scanner::cache_tests::shared_indexes_reuse_the_same_file_across_credentials",
-    ) {
-        return;
-    }
-    let build = |token: &str| {
-        FileIOBuilder::new("memory")
-            .with_prop(CatalogOptions::TOKEN, token)
-            .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, "true")
-            .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, "true")
-            .with_prop(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, "0")
-            .build()
-            .unwrap()
-    };
-    let first = build("first");
-    let second = build("second");
-    for (kind, postings) in [(Kind::BTree, 0), (Kind::Bitmap, 1)] {
-        let mut file = CountingFile::new(kind).await;
-        file.lookup(&first).await.unwrap();
-        assert_eq!(file.take_reads(), 3 + postings);
-        file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
-        file.key = Some("other.index");
-        file.lookup(&second).await.unwrap();
-        assert_eq!(file.take_reads(), 3 + postings);
-        file.lookup(&first).await.unwrap();
-        assert_eq!(file.take_reads(), 0);
-        for key in [None, Some("")] {
-            file.key = key;
-            for _ in 0..2 {
-                file.lookup(&second).await.unwrap();
-                assert_eq!(file.take_reads(), 3 + postings);
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn metadata_and_content_reuse_are_independent() {
-    if !crate::io::run_isolated_metadata_cache_test(
-        "table::global_index_scanner::cache_tests::metadata_and_content_reuse_are_independent",
-    ) {
-        return;
-    }
     for (metadata, content) in [(true, false), (false, true)] {
-        let build = || {
-            FileIOBuilder::new("memory")
-                .with_prop(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, metadata)
-                .with_prop(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, content)
-                .build()
-                .unwrap()
-        };
-        let first = build();
-        let second = build();
-        let private = FileIOBuilder::new("memory")
+        let io = FileIOBuilder::new("memory")
             .with_prop(
                 CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
                 if metadata { "1 MiB" } else { "0" },
@@ -264,16 +211,9 @@ async fn metadata_and_content_reuse_are_independent() {
             let file = CountingFile::new(kind).await;
             // The directory takes two reads. Content includes the decoded block and postings.
             let missing = if metadata { 1 + postings } else { 2 };
-            file.lookup(&first).await.unwrap();
+            file.lookup(&io).await.unwrap();
             assert_eq!(file.take_reads(), 3 + postings);
-            file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), missing);
-            file.lookup(&second).await.unwrap();
-            assert_eq!(file.take_reads(), 0);
-
-            file.lookup(&private).await.unwrap();
-            assert_eq!(file.take_reads(), 3 + postings);
-            file.lookup(&private).await.unwrap();
+            file.lookup(&io).await.unwrap();
             assert_eq!(file.take_reads(), missing);
         }
     }

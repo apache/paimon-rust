@@ -272,7 +272,6 @@ mod tests {
         options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
         options.set(CatalogOptions::TOKEN, "test-token");
         let api = Arc::new(RESTApi::new(options.clone(), false).await.unwrap());
-        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
         options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE, budget);
         options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
         if let Some(disk) = disk {
@@ -402,10 +401,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data.parquet");
         std::fs::write(&file, b"data").unwrap();
-        let (mut options, api, requests, server) = token_api().await;
-        options.set(CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED, "true");
-        options.set(CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED, "true");
-        options.set(CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED, "true");
+        let (options, api, requests, server) = token_api().await;
         let initial = HashMap::from([("fs.oss.accessKeyId".to_string(), "first".to_string())]);
         let provider = Arc::new(
             RESTTokenFileIO::new(

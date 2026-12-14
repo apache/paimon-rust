@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Decoded global index metadata and blocks, optionally shared across catalogs.
+//! Catalog-scoped caches for decoded global index metadata and blocks.
 
 use super::metadata_cache::FileMetadataCache;
 use super::FileRead;
@@ -37,7 +37,7 @@ pub(crate) struct IndexContentCache {
 }
 
 impl IndexContentCache {
-    pub(super) fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             entries: FileMetadataCache::new(max_bytes),
             fm_page_loads: Default::default(),
@@ -55,20 +55,10 @@ pub(crate) struct GlobalIndexCacheContext {
 
 impl GlobalIndexCacheContext {
     pub(crate) fn new(metadata_bytes: usize, content_bytes: usize) -> Self {
-        Self::from_pools(
-            Arc::new(FileMetadataCache::new(metadata_bytes)),
-            Arc::new(IndexContentCache::new(content_bytes)),
-        )
-    }
-
-    pub(super) fn from_pools(
-        metadata: Arc<FileMetadataCache<IndexKey>>,
-        content: Arc<IndexContentCache>,
-    ) -> Self {
         Self {
             process_id: std::process::id(),
-            metadata,
-            content,
+            metadata: Arc::new(FileMetadataCache::new(metadata_bytes)),
+            content: Arc::new(IndexContentCache::new(content_bytes)),
         }
     }
 
@@ -119,8 +109,7 @@ pub(crate) struct IndexReadContext {
 }
 
 impl IndexReadContext {
-    /// An immutable index file has the same key in both pools, even when
-    /// only one of the pools is shared across catalogs.
+    /// An immutable index file has the same key in both pools.
     pub(crate) fn for_file(&self, reader: &dyn FileRead, size: u64) -> IndexFileCache {
         let catalog = self.catalog.as_ref();
         if catalog.process_id != std::process::id() {

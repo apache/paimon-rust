@@ -101,24 +101,14 @@ impl CatalogOptions {
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.file-format-metadata.max-size";
 
-    /// Share the file format metadata LRU across catalogs with the same budget (default false).
-    pub const FILE_FORMAT_METADATA_CACHE_SHARED: &'static str = "cache.file-format-metadata.shared";
-
     /// Budget for global index footers and directories (default 32 MiB).
     pub const GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-metadata.max-size";
-
-    /// Share index metadata across catalogs with the same metadata budget (default false).
-    pub const GLOBAL_INDEX_METADATA_CACHE_SHARED: &'static str =
-        "cache.global-index-metadata.shared";
 
     /// Budget for decoded BTree and FM blocks, Bitmap/multivalue dictionaries
     /// and their Roaring bitmaps (default 128 MiB).
     pub const GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-content.max-size";
-
-    /// Share index blocks across catalogs with the same content budget (default false).
-    pub const GLOBAL_INDEX_CONTENT_CACHE_SHARED: &'static str = "cache.global-index-content.shared";
 }
 
 /// FUSE mount options shared with PyPaimon's REST catalog.
@@ -332,24 +322,12 @@ mod tests {
             "cache.file-format-metadata.max-size"
         );
         assert_eq!(
-            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED,
-            "cache.file-format-metadata.shared"
-        );
-        assert_eq!(
             CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_MAX_SIZE,
             "cache.global-index-metadata.max-size"
         );
         assert_eq!(
-            CatalogOptions::GLOBAL_INDEX_METADATA_CACHE_SHARED,
-            "cache.global-index-metadata.shared"
-        );
-        assert_eq!(
             CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE,
             "cache.global-index-content.max-size"
-        );
-        assert_eq!(
-            CatalogOptions::GLOBAL_INDEX_CONTENT_CACHE_SHARED,
-            "cache.global-index-content.shared"
         );
     }
 
