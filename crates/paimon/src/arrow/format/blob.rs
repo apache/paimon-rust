@@ -20,10 +20,12 @@ use super::delta_varint::{
 };
 #[cfg(test)]
 use super::delta_varint::{decode_varint, encode_varint};
-use super::metadata_cache::FileMetadataCache;
 use super::{FilePredicates, FormatFileReader};
 use crate::arrow::build_target_arrow_schema;
-use crate::io::{BlobIndexCacheContext, FileRead};
+#[cfg(test)]
+use crate::io::metadata_cache::FileMetadataCache;
+use crate::io::metadata_cache::FormatKey;
+use crate::io::{FileFormatMetadataCacheContext, FileRead};
 use crate::spec::{BlobDescriptor, DataField, DataType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
@@ -1759,50 +1761,44 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
     Ok(bytes)
 }
 
-struct BlobIndexCache {
-    entries: FileMetadataCache<String>,
-}
-
-impl BlobIndexCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            entries: FileMetadataCache::new(max_bytes),
-        }
-    }
-}
-
 impl BlobFileIndex {
     async fn load_cached(reader: &dyn FileRead, file_size: u64) -> crate::Result<Arc<Self>> {
-        let Some(context) = reader
-            .blob_index_cache()
-            .and_then(|cache| cache.downcast_ref::<BlobIndexCacheContext>())
+        let Some((context, cache)) = reader
+            .file_format_metadata_cache()
+            .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
+            .and_then(|context| context.metadata_cache().map(|cache| (context, cache)))
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        if !context.belongs_to_current_process() {
-            return Ok(Arc::new(Self::load(reader, file_size).await?));
+        let file = reader.cache_key().filter(|key| !key.is_empty());
+        let key_heap_bytes = file.map_or(0, str::len);
+        let key = |file| FormatKey::Blob {
+            file,
+            size: file_size,
+        };
+        let shared_key = || file.map(|file| key(file.to_owned()));
+        if let Some(index) = shared_key().and_then(|key| cache.get::<Self>(key)) {
+            return Ok(index);
         }
-        let cache = context.get_or_init(BlobIndexCache::new);
-        let cache_key = reader.cache_key().map(ToOwned::to_owned);
-        let key_heap_bytes = cache_key.as_ref().map_or(0, String::capacity);
+
+        // Coalesce the Result only within this catalog. The shared load below
+        // publishes successes, so another catalog can retry with its own reader.
         let load = cache
-            .entries
             .get_or_try_insert_with_admission(
-                cache_key,
+                file.map(|file| key(context.scoped_key(file))),
                 key_heap_bytes,
                 || async {
-                    Ok::<_, std::convert::Infallible>(Arc::new(
-                        Self::load(reader, file_size)
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new),
-                    ))
+                    let index = cache
+                        .get_or_try_insert_with(
+                            shared_key(),
+                            key_heap_bytes,
+                            || async { Self::load(reader, file_size).await.map(Arc::new) },
+                            Self::estimated_cache_bytes,
+                        )
+                        .await;
+                    Ok::<_, std::convert::Infallible>(Arc::new(index.map_err(Arc::new)))
                 },
-                |load| {
-                    load.as_ref()
-                        .ok()
-                        .map(|index| index.estimated_cache_bytes())
-                },
+                |_| None,
             )
             .await
             .unwrap();
@@ -2152,7 +2148,7 @@ mod tests {
     use crate::io::FileIOCacheContext;
     #[cfg(feature = "storage-oss")]
     use crate::io::FileIOProvider;
-    use crate::io::{BlobIndexCacheContext, FileIO, FileIOBuilder};
+    use crate::io::{FileFormatMetadataCacheContext, FileIO, FileIOBuilder};
     use crate::spec::{ArrayType, BlobType, MapType, VarCharType};
     use arrow_array::Array;
     #[cfg(feature = "storage-oss")]
@@ -2228,7 +2224,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct ForkBoundBlobRead {
         parent_pid: u32,
-        cache: Arc<BlobIndexCacheContext>,
+        cache: Arc<FileFormatMetadataCacheContext>,
         started: Arc<tokio::sync::Notify>,
     }
 
@@ -2249,7 +2245,7 @@ mod tests {
             Some("fork-pending-blob")
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             Some(self.cache.as_ref())
         }
     }
@@ -2687,6 +2683,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_blob_index_reuses_the_decoded_index_without_io() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "arrow::format::blob::tests::shared_blob_index_reuses_the_decoded_index_without_io",
+        ) {
+            return;
+        }
+        let props = std::collections::HashMap::from([(
+            crate::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
+            "true".to_string(),
+        )]);
+        let data = Bytes::from(load_blob_fixture("blob-basic.blob"));
+        let reader = || {
+            TrackingFileRead::new(data.clone()).with_blob_index_cache(
+                "storage/shared.blob",
+                FileFormatMetadataCacheContext::from_props(&props).unwrap(),
+            )
+        };
+        let first = reader();
+        let second = reader();
+        let size = data.len() as u64;
+        let (a, b) = tokio::try_join!(
+            biased;
+            BlobFileIndex::load_cached(&first, size),
+            BlobFileIndex::load_cached(&second, size),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(first.ranges().len(), 1);
+        assert!(second.ranges().is_empty());
+        let offline = reader().with_io_failure();
+        let hit = BlobFileIndex::load_cached(&offline, size).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &hit));
+        assert!(offline.ranges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_blob_index_retries_failures_from_another_catalog() {
+        if !crate::io::run_isolated_metadata_cache_test(
+            "arrow::format::blob::tests::shared_blob_index_retries_failures_from_another_catalog",
+        ) {
+            return;
+        }
+        let props = std::collections::HashMap::from([(
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
+            "true".to_string(),
+        )]);
+        let data = Bytes::from(load_blob_fixture("blob-basic.blob"));
+        let size = data.len() as u64;
+        let reader = || {
+            TrackingFileRead::new(data.clone()).with_blob_index_cache(
+                "storage/shared.blob",
+                FileFormatMetadataCacheContext::from_props(&props).unwrap(),
+            )
+        };
+        let failing = reader().with_io_failure();
+        let healthy = reader();
+        let mut first = Box::pin(BlobFileIndex::load_cached(&failing, size));
+        let mut same_catalog = Box::pin(BlobFileIndex::load_cached(&failing, size));
+        let mut other_catalog = Box::pin(BlobFileIndex::load_cached(&healthy, size));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut same_catalog).is_pending());
+        assert!(futures::poll!(&mut other_catalog).is_pending());
+        assert!(healthy.ranges().is_empty());
+        assert!(first.await.unwrap_err().is_io_unexpected());
+        assert!(same_catalog.await.unwrap_err().is_io_unexpected());
+
+        // A new reader arrives after the failure but before the original waiter resumes.
+        let mut new_reader = Box::pin(BlobFileIndex::load_cached(&healthy, size));
+        assert!(futures::poll!(&mut new_reader).is_pending());
+        assert!(futures::poll!(&mut other_catalog).is_pending());
+        let (index, joined, late) = tokio::try_join!(
+            other_catalog,
+            new_reader,
+            BlobFileIndex::load_cached(&healthy, size),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&index, &late));
+        assert!(Arc::ptr_eq(&index, &joined));
+        let hit = BlobFileIndex::load_cached(&failing, size).await.unwrap();
+        assert!(Arc::ptr_eq(&index, &hit));
+        assert_eq!(failing.ranges().len(), 1);
+        assert_eq!(healthy.ranges().len(), 1);
+    }
+
+    #[tokio::test]
     async fn test_blob_index_cache_can_be_disabled() {
         let file_path = "file:///blob-index-cache-disabled/data.blob";
         let file_bytes = load_blob_fixture("blob-basic.blob");
@@ -2938,8 +3019,8 @@ mod tests {
             .unwrap();
 
         assert!(!Arc::ptr_eq(
-            &first_io.blob_index_cache(),
-            &second_io.blob_index_cache()
+            &first_io.file_format_metadata_cache(),
+            &second_io.file_format_metadata_cache()
         ));
 
         assert_eq!(
@@ -3104,7 +3185,7 @@ mod tests {
         let first_bytes = blob_test_utils::build_blob_file_bytes(&[None, Some(value)]);
         let second_bytes = blob_test_utils::build_blob_file_bytes(&[Some(value), None]);
         assert_eq!(first_bytes.len(), second_bytes.len());
-        let cache = first_io.blob_index_cache();
+        let cache = first_io.file_format_metadata_cache();
         let first = TrackingFileRead::new(Bytes::from(first_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(second_bytes.clone()))
@@ -4875,9 +4956,9 @@ mod tests {
         std::fs::read(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"))
     }
 
-    fn blob_index_cache(max_size: &str) -> Arc<BlobIndexCacheContext> {
-        BlobIndexCacheContext::from_props(&std::collections::HashMap::from([(
-            CatalogOptions::BLOB_INDEX_CACHE_MAX_SIZE.to_string(),
+    fn blob_index_cache(max_size: &str) -> Arc<FileFormatMetadataCacheContext> {
+        FileFormatMetadataCacheContext::from_props(&std::collections::HashMap::from([(
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
             max_size.to_string(),
         )]))
         .unwrap()
@@ -4887,7 +4968,7 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<String>::entry_weight(key.len(), index.estimated_cache_bytes())
+        FileMetadataCache::<FormatKey>::entry_weight(key.len(), index.estimated_cache_bytes())
     }
 
     #[cfg(feature = "storage-oss")]
@@ -4955,7 +5036,7 @@ mod tests {
     struct TrackingFileRead {
         bytes: Bytes,
         cache_key: Option<String>,
-        blob_index_cache: Option<Arc<BlobIndexCacheContext>>,
+        blob_index_cache: Option<Arc<FileFormatMetadataCacheContext>>,
         fail: bool,
         io_fail: bool,
         in_flight: Arc<AtomicUsize>,
@@ -4980,7 +5061,7 @@ mod tests {
         fn with_blob_index_cache(
             mut self,
             cache_key: impl Into<String>,
-            cache: Arc<BlobIndexCacheContext>,
+            cache: Arc<FileFormatMetadataCacheContext>,
         ) -> Self {
             self.cache_key = Some(cache_key.into());
             self.blob_index_cache = Some(cache);
@@ -5036,7 +5117,7 @@ mod tests {
             self.cache_key.as_deref()
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             self.blob_index_cache
                 .as_deref()
                 .map(|cache| cache as &(dyn std::any::Any + Send + Sync))

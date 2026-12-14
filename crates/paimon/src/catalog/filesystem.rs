@@ -887,8 +887,8 @@ mod tests {
             &derived.file_format_metadata_cache()
         ));
         assert!(Arc::ptr_eq(
-            &catalog.file_io().blob_index_cache(),
-            &derived.blob_index_cache()
+            &catalog.file_io().fm_index_cache,
+            &derived.fm_index_cache
         ));
     }
 

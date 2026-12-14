@@ -486,27 +486,28 @@ unsupported. After failed invalidation or rename, verify storage state and use
 a fresh cache directory before resuming sharing. Allow disk headroom for up to
 eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
-### Parsed Parquet Metadata Cache
+### File format metadata cache
 
-Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only contexts with the
-same positive metadata budget share a pool. Setting
-`file-format.metadata-cache.max-size=0` disables parsed metadata caching
-and leaves local block caching unchanged.
+Set these options when creating the catalog. Parquet, ROW and BLOB share
+one LRU across all tables in that catalog.
 
-Entries match by storage and file path, file size and page index policies.
+| Catalog option | Default | Behavior |
+| --- | --- | --- |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.file-format-metadata.shared` | `false` | Share the file format metadata cache across catalogs in this process. |
+
+The cache grows on demand. Each format can use the full budget. Set the
+limit to zero to disable the cache. BLOB payloads are read on demand.
+Catalogs opting into sharing with equal budgets use one LRU in the process.
+The last owner releases the pool. Registry contention falls back to a private pool.
+
+Entries match by storage location, immutable file path and file size.
+Parquet entries also include the page index policies.
 A cache hit reuses metadata across credentials without a storage request
 or a permission check. Enable sharing only when all readers in the process
 may reuse each other's metadata. Readers without a stable file key skip reuse.
 
-ROW metadata and BLOB indexes remain context-local. The separate
-`local-cache.shared` option controls disk block sharing across processes.
-
-### BLOB Index Cache
-
-Decoded `.blob` indexes are cached per catalog. Set
-`cache.blob-index.max-size` to control the budget (default `64 MiB`; `0`
-disables caching). BLOB payloads are not cached.
+The separate `local-cache.shared` option controls disk block sharing across processes.
 
 ### Manage Databases
 
