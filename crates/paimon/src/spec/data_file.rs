@@ -251,6 +251,19 @@ fn read_compact_millis_as_utc(
         .ok_or_else(|| data_file_err("creation_time out of range"))
 }
 
+pub(crate) fn creation_time_epoch_millis_in_zone(
+    creation_time: Option<DateTime<Utc>>,
+    zone: &jiff::tz::TimeZone,
+) -> crate::Result<Option<i64>> {
+    creation_time
+        .map(|time| {
+            let millis = time.timestamp_millis();
+            crate::common::date_time::local_to_utc_seconds(millis.div_euclid(1000), zone)
+                .map(|seconds| seconds * 1000 + millis.rem_euclid(1000))
+        })
+        .transpose()
+}
+
 impl DataFileMeta {
     /// Resolve the stored local creation timestamp in the system time zone,
     /// matching Java DataFileMeta.creationTimeEpochMillis().
@@ -262,13 +275,7 @@ impl DataFileMeta {
         &self,
         zone: &jiff::tz::TimeZone,
     ) -> crate::Result<Option<i64>> {
-        self.creation_time
-            .map(|time| {
-                let millis = time.timestamp_millis();
-                crate::common::date_time::local_to_utc_seconds(millis.div_euclid(1000), zone)
-                    .map(|seconds| seconds * 1000 + millis.rem_euclid(1000))
-            })
-            .transpose()
+        creation_time_epoch_millis_in_zone(self.creation_time, zone)
     }
 
     /// Placeholder for `row_count` when the producer cannot know how many rows

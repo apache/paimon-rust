@@ -61,6 +61,10 @@ impl CachedFileReader {
         }
     }
 
+    pub(in crate::io) fn block_size(&self) -> u64 {
+        self.cache.block_size()
+    }
+
     /// Cache a prefix at its own size while reusing any ordinary cached blocks that cover it.
     pub(in crate::io) async fn read_prefix(&self, length: u64) -> crate::Result<Bytes> {
         if length == 0 {
@@ -366,10 +370,6 @@ impl CachedFileReader {
 
 #[async_trait::async_trait]
 impl FileRead for CachedFileReader {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        self.delegate.check_shared_metadata_access().await
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         if range.start > range.end || range.end > self.file_size {
             return self.delegate.read(range).await;

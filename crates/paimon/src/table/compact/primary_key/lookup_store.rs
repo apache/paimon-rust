@@ -251,16 +251,14 @@ impl LookupProvider for LevelLookup {
                 let identity = file
                     .identity
                     .get_or_try_init(|| async {
+                        let path = self.split.data_file_path(&file.meta);
                         let reader = self
                             .table
                             .file_io()
-                            .new_input(&self.split.data_file_path(&file.meta))?
+                            .new_input(&path)?
                             .reader_with_size(file.meta.file_size as u64)
                             .await?;
-                        let namespace = reader
-                            .cache_key()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                        let namespace = reader.cache_key().unwrap_or(&path);
                         let mut physical = file.meta.clone();
                         physical.level = 0;
                         let mut digest = Sha256::new();

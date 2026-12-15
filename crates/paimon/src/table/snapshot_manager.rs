@@ -23,6 +23,8 @@ use crate::io::FileIO;
 use crate::spec::Snapshot;
 use futures::future::try_join_all;
 use std::str;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 const SNAPSHOT_DIR: &str = "snapshot";
 const SNAPSHOT_PREFIX: &str = "snapshot-";
@@ -38,6 +40,8 @@ pub struct SnapshotManager {
     table_path: String,
     branch: String,
     rest_env: Option<super::RESTEnv>,
+    // A prediction for scheduling I/O only. Always reread LATEST from storage.
+    last_hint: Arc<AtomicI64>,
 }
 
 impl SnapshotManager {
@@ -48,6 +52,17 @@ impl SnapshotManager {
             table_path,
             branch: DEFAULT_MAIN_BRANCH.to_string(),
             rest_env: None,
+            last_hint: Arc::default(),
+        }
+    }
+
+    pub(super) fn for_table(table: &super::Table) -> Self {
+        Self {
+            file_io: table.file_io.clone(),
+            table_path: table.location.clone(),
+            branch: table.branch.clone(),
+            rest_env: table.rest_env.clone(),
+            last_hint: Arc::clone(&table.snapshot_hint),
         }
     }
 
@@ -82,6 +97,7 @@ impl SnapshotManager {
             table_path: self.table_path.clone(),
             branch: branch.to_string(),
             rest_env: self.rest_env.clone(),
+            last_hint: Arc::default(),
         }
     }
 
@@ -162,12 +178,32 @@ impl SnapshotManager {
 
     async fn latest_snapshot_id_from_filesystem(&self) -> crate::Result<Option<i64>> {
         let hint_path = self.latest_hint_path();
-        if let Some(hint_id) = self.read_hint(&hint_path).await {
-            if hint_id > 0 {
-                let next_path = self.snapshot_path(hint_id + 1);
-                if !self.file_io.exists_file(&next_path).await? {
-                    return Ok(Some(hint_id));
+        let previous = self.last_hint.load(Ordering::Relaxed);
+        let read_hint = self.read_hint(&hint_path);
+        let (hint, probe) = if previous > 0 {
+            let next_path = self.snapshot_path(previous + 1);
+            let (hint, next) = futures::join!(read_hint, self.file_io.exists_file(&next_path));
+            (hint, Some(next))
+        } else {
+            (read_hint.await, None)
+        };
+        let hint = hint.filter(|&id| id > 0 && id < i64::MAX);
+        self.last_hint
+            .store(hint.unwrap_or_default(), Ordering::Relaxed);
+        if let Some(id) = hint {
+            // Ignore even a failed speculative read if LATEST changed. Check the
+            // current file only after ruling out its successor: expiration may
+            // remove both files while the successor check is pending.
+            let has_next = match probe {
+                Some(result) if id == previous => result?,
+                _ => {
+                    self.file_io
+                        .exists_file(&self.snapshot_path(id + 1))
+                        .await?
                 }
+            };
+            if !has_next {
+                return Ok(Some(id));
             }
         }
         self.find_by_list_files(i64::max).await
@@ -523,6 +559,118 @@ mod tests {
     use super::*;
     use crate::io::FileIOBuilder;
     use crate::spec::CommitKind;
+
+    #[tokio::test]
+    async fn repeat_lookup_overlaps_hint_with_successor_and_discards_stale_probe() {
+        #[derive(Debug)]
+        struct Provider {
+            op: opendal::Operator,
+            checks: tokio::sync::Barrier,
+            warm: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if self.warm.load(Ordering::Relaxed)
+                    && matches!(
+                        relative,
+                        "table/snapshot/LATEST" | "table/snapshot/snapshot-2"
+                    )
+                {
+                    self.checks.wait().await;
+                    if relative.ends_with("snapshot-2") {
+                        return Err(crate::Error::SnapshotNotExist { snapshot_id: 2 });
+                    }
+                }
+                Ok((self.op.clone(), relative.to_string()))
+            }
+        }
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        let provider = Arc::new(Provider {
+            op: op.clone(),
+            checks: tokio::sync::Barrier::new(2),
+            warm: false.into(),
+        });
+        let io = FileIOBuilder::new("memory")
+            .with_provider(provider.clone())
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "memory:/table".into());
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), Some(1));
+        provider.warm.store(true, Ordering::Relaxed);
+        op.write("table/snapshot/LATEST", "3").await.unwrap();
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.get_latest_snapshot_id(),
+        )
+        .await
+        .expect("probe must overlap LATEST")
+        .unwrap();
+        assert_eq!(id, Some(3));
+    }
+
+    #[tokio::test]
+    async fn latest_snapshot_rejects_expired_cached_hint() {
+        use crate::common::CatalogOptions;
+        use std::sync::Arc;
+        #[derive(Debug)]
+        struct Provider(opendal::Operator);
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if relative == "table/snapshot/snapshot-2" {
+                    tokio::task::yield_now().await;
+                    self.0.delete("table/snapshot/snapshot-1").await.unwrap();
+                    self.0.delete("table/snapshot/snapshot-2").await.unwrap();
+                }
+                Ok((self.0.clone(), relative.to_string()))
+            }
+            async fn create_with_cache_namespace(
+                &self,
+                path: &str,
+            ) -> crate::Result<(opendal::Operator, String, Option<String>)> {
+                Ok((
+                    self.0.clone(),
+                    path.strip_prefix("memory:/").unwrap().to_string(),
+                    Some("fixture".into()),
+                ))
+            }
+        }
+
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        for id in 1..=3 {
+            op.write(
+                &format!("table/snapshot/snapshot-{id}"),
+                serde_json::to_vec(&test_snapshot(id)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(Provider(op.clone())))
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(
+                CatalogOptions::LOCAL_CACHE_DIR,
+                dir.path().to_str().unwrap(),
+            )
+            .build()
+            .unwrap();
+        let m = SnapshotManager::new(io, "memory:/table".into());
+        assert_eq!(m.get_snapshot(1).await.unwrap().id(), 1);
+        m.last_hint.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            m.get_latest_snapshot().await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
+        assert!(op.exists("table/snapshot/snapshot-3").await.unwrap());
+    }
 
     fn test_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
