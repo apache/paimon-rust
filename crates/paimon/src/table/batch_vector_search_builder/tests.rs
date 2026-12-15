@@ -438,15 +438,48 @@ async fn distance_range_de_rejects_top_k_plans_and_reuses_range_plans() {
     builder.with_vector_column("embedding");
     let top_k_plan = builder.new_scan().unwrap().plan().await.unwrap();
     let restored = serde_json::from_slice(&serde_json::to_vec(&top_k_plan).unwrap()).unwrap();
+
+    // Before range support, Top-K plans could omit raw files without recording why.
+    let mut wire = serde_json::to_value(&top_k_plan).unwrap();
+    assert_eq!(
+        wire.as_object_mut().unwrap().remove("planned_for_range"),
+        Some(serde_json::json!(false))
+    );
+    let legacy: VectorScanPlan = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), wire);
+    let result = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1., 0.])
+        .with_limit(1)
+        .new_read()
+        .unwrap()
+        .read(legacy.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [0]);
+
     builder
         .with_query_vector(vec![0., 0.])
         .with_distance_range(VectorDistanceRange::closed(16., 16.).unwrap());
     let read = builder.new_read().unwrap();
-    let error = read.read(restored).await.unwrap_err().to_string();
-    assert!(
-        error.contains("with_distance_range before new_scan"),
-        "{error}"
-    );
+    for incompatible in [restored, legacy.clone()] {
+        let error = read.read(incompatible).await.unwrap_err().to_string();
+        assert!(
+            error.contains("with_distance_range before new_scan"),
+            "{error}"
+        );
+    }
+
+    // The caller can deliberately select just the index, even after transport.
+    let explicit =
+        VectorScanPlan::new(top_k_plan.snapshot().cloned(), top_k_plan.splits().to_vec()).unwrap();
+    let mut explicit = serde_json::to_value(explicit).unwrap();
+    let restored = serde_json::from_value(explicit.clone()).unwrap();
+    assert!(read.read(restored).await.unwrap().is_empty());
+    explicit["planned_for_range"] = serde_json::json!(false);
+    assert!(serde_json::from_value::<VectorScanPlan>(explicit).is_err());
+
     let plan = builder.new_scan().unwrap().plan().await.unwrap();
     let plan: VectorScanPlan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
     assert_eq!(
@@ -465,6 +498,7 @@ async fn distance_range_de_rejects_top_k_plans_and_reuses_range_plans() {
         .with_limit(1);
     assert!(batch.new_read().unwrap().read(plan.clone()).await.is_err());
     batch.with_distance_range(VectorDistanceRange::at_least(10.).unwrap());
+    assert!(batch.new_read().unwrap().read(legacy).await.is_err());
     assert_eq!(
         batch.new_read().unwrap().read(plan).await.unwrap()[0]
             .row_ids()

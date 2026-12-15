@@ -680,9 +680,11 @@ architectures can round the last bits of a distance differently.
 When planning DE reads separately, call `with_distance_range` before
 `new_scan()`. Range searches can need additional unindexed data. A range
 plan can be reused with other vectors, endpoints and limits. Switching
-between ordinary Top-K and range search requires a new DE plan. Distributed
-DE range queries require workers that support range tasks. Older workers
-reject these tasks.
+between ordinary Top-K and range search requires a new DE plan. Replan
+older serialized DE plans before a range read. They remain valid for Top-K.
+Explicit split lists created with `VectorScanPlan::new` retain their exact
+sources across serialization. Distributed DE range queries require workers
+that support range tasks. Older workers reject these tasks.
 
 Without a limit, the Rust builder materializes all matches in memory. A positive
 limit keeps the best K within the range. The default search covers every
