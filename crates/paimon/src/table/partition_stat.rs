@@ -41,11 +41,19 @@ pub struct PartitionStat {
 impl Table {
     /// Compute per-partition statistics from the selected snapshot.
     ///
-    /// Mirrors [`catalog::list_partitions_from_file_system`]: streams slim
+    /// Mirrors [`crate::catalog::list_partitions_from_file_system`]: streams slim
     /// manifest entries in two phases (netting DELETE entries before
     /// aggregating surviving ADD entries) without decoding column-level stats,
     /// returning partitions ordered deterministically by serialized partition
     /// bytes.
+    ///
+    /// Like Java `AbstractFileStoreScan.readPartitionEntries`, [`crate::TableScan`],
+    /// and [`Table::partition_row_counts`], this assumes Paimon's manifest
+    /// invariant that each file [`crate::spec::Identifier`] is added at most once
+    /// and deleted at most once across a snapshot's base and delta manifests.
+    /// Duplicate `ADD` entries for the same identifier are unsupported and are
+    /// not deduplicated, keeping memory bounded by partitions and delete entries
+    /// rather than all live files.
     ///
     /// **Warning:** This method reads all manifest lists and entries from the selected snapshot.
     /// For tables with a large number of manifests, this operation can be expensive.

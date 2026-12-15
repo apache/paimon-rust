@@ -38,6 +38,14 @@ use crate::Result;
 
 /// Scan a table's manifest entries and aggregate them into [`Partition`] rows,
 /// matching the shape catalogs would otherwise return from a metastore.
+///
+/// Streams slim manifest entries in two phases without decoding column-level
+/// statistics. Like Java `AbstractFileStoreScan.readPartitionEntries`,
+/// [`crate::TableScan`], and [`Table::partition_row_counts`], this assumes
+/// Paimon's manifest invariant that each file [`crate::spec::Identifier`] is
+/// added at most once and deleted at most once across a snapshot's base and
+/// delta manifests; duplicate `ADD` entries for the same identifier are
+/// unsupported and are not deduplicated.
 pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Partition>> {
     let schema = table.schema();
     let core = CoreOptions::new(schema.options());
