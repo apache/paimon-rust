@@ -1960,6 +1960,58 @@ async fn test_alter_table_update_column_type_and_nullability() {
 }
 
 #[tokio::test]
+async fn test_alter_bucket_key_rename() {
+    assert_bucket_key_rename("RENAME COLUMN b TO c").await;
+}
+
+#[tokio::test]
+async fn test_alter_bucket_key_rename_with_name_reuse() {
+    assert_bucket_key_rename("RENAME COLUMN b TO c, RENAME COLUMN other TO b").await;
+}
+
+async fn assert_bucket_key_rename(renames: &str) {
+    fn bucket_key_ids(schema: &paimon::spec::TableSchema) -> Vec<i32> {
+        let fields = schema.fields();
+        schema
+            .bucket_keys()
+            .iter()
+            .map(|key| fields.iter().find(|f| f.name() == key).unwrap().id())
+            .collect()
+    }
+
+    for keys in ["a,b", "a, b"] {
+        let (_tmp, catalog) = create_test_env();
+        let ctx = create_sql_context(catalog.clone()).await;
+        common::exec(&ctx, "CREATE SCHEMA paimon.db").await;
+        common::exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE paimon.db.t (
+                    a INT, b INT, other INT, v INT, PRIMARY KEY (a, b, other)
+                ) WITH ('bucket' = '4', 'bucket-key' = '{keys}')"
+            ),
+        )
+        .await;
+        common::exec(&ctx, "INSERT INTO paimon.db.t VALUES (1, 2, 8, 100)").await;
+        let id = Identifier::new("db", "t");
+        let original = catalog.get_table(&id).await.unwrap();
+        assert_eq!(bucket_key_ids(original.schema()), [0, 1]);
+        common::exec(&ctx, &format!("ALTER TABLE paimon.db.t {renames}")).await;
+
+        // With four buckets, (1, 2) and (1, 8) route the same primary key to different buckets.
+        let reopened = create_sql_context(catalog.clone()).await;
+        let table = catalog.get_table(&id).await.unwrap();
+        common::exec(&reopened, "INSERT INTO paimon.db.t VALUES (1, 2, 8, 999)").await;
+        let values = collect_ids(&reopened, "SELECT v AS id FROM paimon.db.t").await;
+        assert_eq!(
+            (bucket_key_ids(table.schema()), values),
+            (bucket_key_ids(original.schema()), vec![999]),
+            "bucket-key = '{keys}', {renames}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_alter_column_preserves_quoted_identifier() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
