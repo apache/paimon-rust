@@ -132,6 +132,35 @@ impl BranchManager {
     /// branch directory does not exist.
     pub async fn list_all(&self) -> crate::Result<Vec<String>> {
         let branch_dir = self.branch_directory();
+        // OpenDAL's local lister calls normalize_path before appending the
+        // directory slash. It turns two distinct branch names, "dev" and
+        // "dev ", into "dev". Preserve the directory entries verbatim.
+        #[cfg(feature = "storage-fs")]
+        if let Ok((op, relative)) = self.file_io.create_static(&branch_dir) {
+            if op.info().scheme() == "fs" {
+                use opendal::raw::{new_std_io_error, normalize_path};
+                let path = std::path::Path::new(&op.info().root()).join(normalize_path(&relative));
+                let mut entries = match tokio::fs::read_dir(path).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(new_std_io_error(e).into()),
+                };
+                let mut names = Vec::new();
+                while let Some(entry) = entries.next_entry().await.map_err(new_std_io_error)? {
+                    if let Some(name) = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix(BRANCH_PREFIX)
+                    {
+                        if entry.file_type().await.map_err(new_std_io_error)?.is_dir() {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                names.sort_unstable();
+                return Ok(names);
+            }
+        }
         let statuses = match self.file_io.list_status(&branch_dir).await {
             Ok(s) => s,
             Err(crate::Error::IoUnexpected { ref source, .. })
@@ -413,6 +442,19 @@ mod tests {
         let file_io = test_file_io();
         let bm = BranchManager::new(file_io, "memory:/test_branch_missing".to_string());
         assert!(bm.list_all().await.unwrap().is_empty());
+    }
+
+    #[cfg(all(feature = "storage-fs", not(windows)))]
+    #[tokio::test]
+    async fn list_local_branches_preserves_trailing_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let io = FileIO::from_path(&path).unwrap().build().unwrap();
+        let manager = BranchManager::new(io, path);
+        for name in ["dev", "dev "] {
+            std::fs::create_dir_all(manager.branch_path(name)).unwrap();
+        }
+        assert_eq!(manager.list_all().await.unwrap(), vec!["dev", "dev "]);
     }
 
     #[tokio::test]
