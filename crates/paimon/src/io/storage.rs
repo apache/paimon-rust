@@ -443,6 +443,9 @@ impl Storage {
     fn fs_relative_path(path: &str) -> crate::Result<Cow<'_, str>> {
         // A `file://` / `file:/` URL is already in scheme-relative form.
         if let Some(stripped) = path.strip_prefix("file:/") {
+            // Java LocalFileIO resolves the URI path. The localhost authority
+            // is not a directory. Keep literal partition escapes in the suffix.
+            let stripped = stripped.strip_prefix("/localhost/").unwrap_or(stripped);
             #[cfg(windows)]
             {
                 let drive_path = stripped.trim_start_matches('/');
@@ -705,8 +708,31 @@ mod fs_relative_path_tests {
     #[test]
     fn file_scheme_is_stripped() {
         assert_eq!(rel("file:/tmp/wh"), "tmp/wh");
+        assert_eq!(rel("file://localhost/tmp/wh/pt=a%2Fb"), "tmp/wh/pt=a%2Fb");
+        assert_eq!(rel("file:/localhost/tmp/wh"), "localhost/tmp/wh");
         // `file://` keeps the leading authority slash, matching prior behavior.
         assert_eq!(rel("file:///tmp/wh"), "//tmp/wh");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn localhost_listing_round_trips_literal_partition_paths() {
+        use crate::io::FileIO;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pt=a%2Fb"), b"data").unwrap();
+        let root = format!("file://localhost{}", dir.path().display());
+        let io = FileIO::from_path(&root).unwrap().build().unwrap();
+        let entries = io.list_status(&root).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, format!("{root}/pt=a%2Fb"));
+        let contents = io
+            .new_input(&entries[0].path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(&contents[..], b"data");
     }
 
     #[cfg(not(windows))]
