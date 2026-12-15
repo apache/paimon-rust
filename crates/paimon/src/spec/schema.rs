@@ -129,6 +129,20 @@ impl TableSchema {
         }
     }
 
+    /// Convert this `TableSchema` into a [`Schema`], preserving field IDs,
+    /// partition keys, primary keys, options, and comment.
+    ///
+    /// Corresponds to Java `TableSchema.toSchema()`.
+    pub fn to_schema(&self) -> Schema {
+        Schema {
+            fields: self.fields.clone(),
+            partition_keys: self.partition_keys.clone(),
+            primary_keys: self.primary_keys.clone(),
+            options: self.options.clone(),
+            comment: self.comment.clone(),
+        }
+    }
+
     /// Get the highest field ID from a list of fields, including fields nested
     /// inside row types (mirrors Java `RowType.currentHighestFieldId`).
     pub fn current_highest_field_id(fields: &[DataField]) -> i32 {
@@ -7938,5 +7952,89 @@ mod tests {
             .option("rowkind.field", "op")
             .build()
             .unwrap();
+    }
+
+    #[test]
+    fn table_schema_to_schema_round_trips_and_preserves_evolved_field_ids() {
+        use crate::spec::SchemaChange;
+
+        let original = Schema::builder()
+            .column("pt", DataType::Int(IntType::new()))
+            .column("id", DataType::Int(IntType::new()))
+            .column_with_description(
+                "drop_me",
+                DataType::VarChar(VarCharType::string_type()),
+                Some("transient".into()),
+            )
+            .field(
+                DataField::new(
+                    0,
+                    "nested".into(),
+                    DataType::Row(RowType::new(vec![DataField::new(
+                        0,
+                        "inner".into(),
+                        DataType::Int(IntType::new()),
+                    )])),
+                )
+                .with_description(Some("nested struct".into())),
+            )
+            .partition_keys(["pt"])
+            .primary_key(["pt", "id"])
+            .option("bucket", "4")
+            .comment(Some("table comment".into()))
+            .build()
+            .unwrap();
+
+        let table_schema = TableSchema::new(0, &original);
+        assert_eq!(table_schema.to_schema(), original);
+
+        // Evolve so field IDs are non-contiguous and include newly assigned nested IDs.
+        let evolved = table_schema
+            .apply_changes(vec![
+                SchemaChange::drop_column("drop_me".into()),
+                SchemaChange::add_column(
+                    "added".into(),
+                    DataType::Row(RowType::new(vec![DataField::new(
+                        0,
+                        "leaf".into(),
+                        DataType::Int(IntType::new()),
+                    )])),
+                ),
+                SchemaChange::update_comment(Some("updated comment".into())),
+            ])
+            .unwrap();
+
+        let converted = evolved.to_schema();
+        assert_eq!(converted.fields(), evolved.fields());
+        assert_eq!(converted.partition_keys(), evolved.partition_keys());
+        assert_eq!(converted.primary_keys(), evolved.primary_keys());
+        assert_eq!(converted.options(), evolved.options());
+        assert_eq!(converted.comment(), evolved.comment());
+
+        // Matches wire-format projection from TableSchema JSON into Schema.
+        let json_projected: Schema =
+            serde_json::from_value(serde_json::to_value(&evolved).unwrap()).unwrap();
+        assert_eq!(converted, json_projected);
+    }
+
+    #[test]
+    fn table_schema_to_schema_preserves_legacy_stored_schema_verbatim() {
+        let mut json = schema_json_with_version(Some(1));
+        json["options"] = serde_json::json!({
+            "merge-engine": "PARTIAL_UPDATE",
+            "type": "iceberg-table",
+        });
+        let stored: TableSchema = serde_json::from_value(json).unwrap();
+        let converted = stored.to_schema();
+        assert_eq!(converted.fields(), stored.fields());
+        assert_eq!(converted.options(), stored.options());
+        assert_eq!(
+            converted.options().get("merge-engine").map(String::as_str),
+            Some("PARTIAL_UPDATE")
+        );
+        assert_eq!(
+            converted.options().get("type").map(String::as_str),
+            Some("iceberg-table")
+        );
     }
 }
