@@ -1304,12 +1304,19 @@ impl SQLContext {
             )?
             .ok_or_else(|| plan_datafusion_err!("Unknown Paimon system table: {system_name}"))
         } else {
-            Ok(Arc::new(
-                PaimonTableProvider::try_new_with_blob_reader_registry(
-                    table,
-                    self.blob_reader_registry.clone(),
-                )?,
-            ))
+            let mut provider = PaimonTableProvider::try_new_with_blob_reader_registry(
+                table,
+                self.blob_reader_registry.clone(),
+            )?;
+            let catalog_provider = self.ctx.catalog(catalog_name);
+            if let Some(catalog) = catalog_provider
+                .as_ref()
+                .and_then(|c| c.downcast_ref::<PaimonCatalogProvider>())
+            {
+                provider =
+                    provider.with_schema_force_view_types(catalog.schema_force_view_types())?;
+            }
+            Ok(Arc::new(provider))
         }
     }
 
