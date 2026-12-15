@@ -21,11 +21,7 @@
 
 use std::collections::HashMap;
 
-#[cfg(test)]
-use crate::catalog::aggregate_partition_entries;
 use crate::catalog::{list_partition_entries, FileSystemPartitionEntry};
-#[cfg(test)]
-use crate::spec::ManifestEntry;
 use crate::spec::{CoreOptions, PartitionComputer};
 use crate::table::Table;
 
@@ -45,10 +41,19 @@ pub struct PartitionStat {
 impl Table {
     /// Compute per-partition statistics from the selected snapshot.
     ///
-    /// Mirrors [`catalog::list_partitions_from_file_system`]: calls
-    /// `merge_active_entries` first to deduplicate entries that appear in both
-    /// the base and delta manifests, then aggregates the remaining live ADD
-    /// files in a `BTreeMap` for a deterministic result order.
+    /// Mirrors [`crate::catalog::list_partitions_from_file_system`]: streams slim
+    /// manifest entries in two phases (netting DELETE entries before
+    /// aggregating surviving ADD entries) without decoding column-level stats,
+    /// returning partitions ordered deterministically by serialized partition
+    /// bytes.
+    ///
+    /// Like Java `AbstractFileStoreScan.readPartitionEntries`, [`crate::TableScan`],
+    /// and [`Table::partition_row_counts`], this assumes Paimon's manifest
+    /// invariant that each file [`crate::spec::Identifier`] is added at most once
+    /// and deleted at most once across a snapshot's base and delta manifests.
+    /// Duplicate `ADD` entries for the same identifier are unsupported and are
+    /// not deduplicated, keeping memory bounded by partitions and delete entries
+    /// rather than all live files.
     ///
     /// **Warning:** This method reads all manifest lists and entries from the selected snapshot.
     /// For tables with a large number of manifests, this operation can be expensive.
@@ -104,18 +109,15 @@ fn partition_stats_from_entries(
 }
 
 #[cfg(test)]
-fn aggregate_partition_stats(
-    entries: Vec<ManifestEntry>,
-    computer: &PartitionComputer,
-) -> crate::Result<Vec<PartitionStat>> {
-    partition_stats_from_entries(aggregate_partition_entries(entries)?, computer)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Identifier;
+    use crate::io::FileIOBuilder;
     use crate::spec::stats::BinaryTableStats;
-    use crate::spec::{DataFileMeta, FileKind, ManifestEntry};
+    use crate::spec::{
+        CommitKind, DataFileMeta, DataType, FileKind, IntType, Manifest, ManifestEntry,
+        ManifestFileMeta, ManifestList, Schema, Snapshot, TableSchema, EMPTY_SERIALIZED_ROW,
+    };
 
     #[tokio::test]
     async fn test_query_auth_table_refuses_partition_stats_and_listing() {
@@ -139,11 +141,11 @@ mod tests {
     }
 
     /// Build a minimal synthetic ManifestEntry for unit testing.
-    /// Mirrors the helper used in `spec::manifest` tests.
     fn make_entry(
         kind: FileKind,
         partition: Vec<u8>,
         file_name: &str,
+        level: i32,
         row_count: i64,
     ) -> ManifestEntry {
         let stats = BinaryTableStats::empty();
@@ -158,7 +160,7 @@ mod tests {
             min_sequence_number: 0,
             max_sequence_number: 0,
             schema_id: 0,
-            level: 0,
+            level,
             extra_files: vec![],
             creation_time: None,
             delete_row_count: None,
@@ -173,47 +175,174 @@ mod tests {
         ManifestEntry::new(kind, partition, 0, 1, file, 2)
     }
 
-    /// Duplicate ADD entries (same file appearing in both base and delta
-    /// manifests after compaction) must not be double-counted.
-    /// `merge_active_entries` collapses identical identifiers to one.
-    #[test]
-    fn test_duplicate_add_entries_are_not_double_counted() {
-        let computer =
-            PartitionComputer::new(&[] as &[String], &[], "__DEFAULT_PT__", false).unwrap();
-
-        // Same file_name / level appears twice (base manifest + delta manifest).
-        let entries = vec![
-            make_entry(FileKind::Add, vec![], "file-001.parquet", 10),
-            make_entry(FileKind::Add, vec![], "file-001.parquet", 10), // duplicate
-        ];
-
-        let stats = aggregate_partition_stats(entries, &computer).unwrap();
-
-        // Must produce exactly 1 entry with record_count == 10, not 20.
-        assert_eq!(stats.len(), 1, "expected 1 partition entry");
-        assert_eq!(
-            stats[0].record_count, 10,
-            "duplicate ADD must be collapsed to a single count, not double-counted"
+    async fn table_with_manifests(
+        name: &str,
+        base_entries: &[ManifestEntry],
+        delta_entries: &[ManifestEntry],
+    ) -> Table {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let location = format!("memory:/partition_stat/{name}");
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let table = Table::new(
+            file_io.clone(),
+            Identifier::new("default", name),
+            location.clone(),
+            TableSchema::new(0, &schema),
+            None,
         );
-        assert_eq!(stats[0].file_count, 1);
+        let sm = table.snapshot_manager();
+        file_io
+            .mkdirs(&format!("{}/", sm.manifest_dir()))
+            .await
+            .unwrap();
+        file_io
+            .mkdirs(&format!("{location}/snapshot/"))
+            .await
+            .unwrap();
+
+        let write_list = |manifest_name: &str, list_name: &str, entries: &[ManifestEntry]| {
+            let file_io = file_io.clone();
+            let manifest_path = sm.manifest_path(manifest_name);
+            let list_path = sm.manifest_path(list_name);
+            let manifest_name = manifest_name.to_string();
+            let entries = entries.to_vec();
+            async move {
+                let mut metas = Vec::new();
+                if !entries.is_empty() {
+                    Manifest::write(&file_io, &manifest_path, &entries)
+                        .await
+                        .unwrap();
+                    let deleted = entries
+                        .iter()
+                        .filter(|e| *e.kind() == FileKind::Delete)
+                        .count() as i64;
+                    metas.push(ManifestFileMeta::new(
+                        manifest_name,
+                        1,
+                        entries.len() as i64 - deleted,
+                        deleted,
+                        BinaryTableStats::empty(),
+                        0,
+                    ));
+                }
+                ManifestList::write(&file_io, &list_path, &metas)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        write_list("manifest-base-0", "manifest-list-base-1", base_entries).await;
+        write_list("manifest-delta-0", "manifest-list-delta-1", delta_entries).await;
+
+        let snapshot = Snapshot::builder()
+            .version(3)
+            .id(1)
+            .schema_id(0)
+            .base_manifest_list("manifest-list-base-1".to_string())
+            .delta_manifest_list("manifest-list-delta-1".to_string())
+            .commit_user("test".to_string())
+            .commit_identifier(1)
+            .commit_kind(CommitKind::APPEND)
+            .time_millis(0)
+            .build();
+        file_io
+            .new_output(&sm.snapshot_path(1))
+            .unwrap()
+            .write(serde_json::to_vec(&snapshot).unwrap().into())
+            .await
+            .unwrap();
+        file_io
+            .new_output(&format!("{location}/snapshot/LATEST"))
+            .unwrap()
+            .write("1".as_bytes().to_vec().into())
+            .await
+            .unwrap();
+
+        table
     }
 
-    /// A DELETE entry that follows an ADD for the same file must cancel it
-    /// out completely; the partition must not appear in the result.
-    #[test]
-    fn test_add_then_delete_removes_partition() {
-        let computer =
-            PartitionComputer::new(&[] as &[String], &[], "__DEFAULT_PT__", false).unwrap();
+    /// An in-place compaction upgrade (DELETE at level 0 + ADD at level 5)
+    /// must keep only the upgraded entry and not double-count.
+    #[tokio::test]
+    async fn test_compaction_level_upgrade_is_not_double_counted() {
+        let empty = EMPTY_SERIALIZED_ROW.clone();
+        let table = table_with_manifests(
+            "level_upgrade",
+            &[make_entry(
+                FileKind::Add,
+                empty.clone(),
+                "file-001.parquet",
+                0,
+                10,
+            )],
+            &[
+                make_entry(FileKind::Delete, empty.clone(), "file-001.parquet", 0, 10),
+                make_entry(FileKind::Add, empty, "file-001.parquet", 5, 10),
+            ],
+        )
+        .await;
 
-        let entries = vec![
-            make_entry(FileKind::Add, vec![], "file-002.parquet", 5),
-            make_entry(FileKind::Delete, vec![], "file-002.parquet", 5),
-        ];
+        let stats = table.partition_stats().await.unwrap();
+        assert_eq!(stats.len(), 1, "expected 1 partition entry");
+        assert_eq!(stats[0].record_count, 10);
+        assert_eq!(stats[0].file_count, 1);
+        assert_eq!(stats[0].total_size_bytes, 1000);
+    }
 
-        let stats = aggregate_partition_stats(entries, &computer).unwrap();
+    /// A DELETE entry in delta that cancels the only ADD in base must remove
+    /// the partition from the result completely.
+    #[tokio::test]
+    async fn test_add_then_delete_removes_partition() {
+        let empty = EMPTY_SERIALIZED_ROW.clone();
+        let table = table_with_manifests(
+            "delete_removes_partition",
+            &[make_entry(
+                FileKind::Add,
+                empty.clone(),
+                "file-002.parquet",
+                0,
+                5,
+            )],
+            &[make_entry(
+                FileKind::Delete,
+                empty,
+                "file-002.parquet",
+                0,
+                5,
+            )],
+        )
+        .await;
+
+        let stats = table.partition_stats().await.unwrap();
         assert!(
             stats.is_empty(),
             "partition should be gone after its only file is deleted"
         );
+    }
+
+    #[test]
+    fn test_partition_stats_runs_without_tokio_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let empty = EMPTY_SERIALIZED_ROW.clone();
+        futures::executor::block_on(async {
+            let table = table_with_manifests(
+                "no_tokio",
+                &[
+                    make_entry(FileKind::Add, empty.clone(), "keep.parquet", 0, 10),
+                    make_entry(FileKind::Add, empty.clone(), "drop.parquet", 0, 5),
+                ],
+                &[make_entry(FileKind::Delete, empty, "drop.parquet", 0, 5)],
+            )
+            .await;
+
+            let stats = table.partition_stats().await.unwrap();
+            assert_eq!(stats.len(), 1);
+            assert_eq!(stats[0].record_count, 10);
+            assert_eq!(stats[0].file_count, 1);
+            assert_eq!(stats[0].total_size_bytes, 1000);
+        });
     }
 }
