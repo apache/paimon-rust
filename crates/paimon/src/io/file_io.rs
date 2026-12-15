@@ -1294,24 +1294,30 @@ struct SizeCheckedReader {
     reader: opendal::Reader,
     path: String,
     size: u64,
+    cache_source: Option<(Operator, String)>,
 }
 
 #[async_trait::async_trait]
 impl FileRead for SizeCheckedReader {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         let bytes = FileRead::read(&self.reader, range).await?;
-        if let Some(metadata) = self.reader.metadata().filter(|metadata| metadata.is_file()) {
-            if metadata.content_length() != self.size {
-                return Err(Error::DataInvalid {
-                    message: format!(
-                        "File '{}' has length {}, expected {}",
-                        self.path,
-                        metadata.content_length(),
-                        self.size
-                    ),
-                    source: None,
-                });
-            }
+        let actual = if let Some(metadata) = self.reader.metadata().filter(|m| m.is_file()) {
+            metadata.content_length()
+        } else if let Some((op, path)) = &self.cache_source {
+            // A bounded read can return a prefix without reporting EOF (e.g. Jindo).
+            // Verify the object length before publishing any blocks or file size.
+            op.stat(path).await?.content_length()
+        } else {
+            return Ok(bytes);
+        };
+        if actual != self.size {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "File '{}' has length {}, expected {}",
+                    self.path, actual, self.size
+                ),
+                source: None,
+            });
         }
         Ok(bytes)
     }
@@ -1811,9 +1817,7 @@ impl InputFile {
 
     /// Read an immutable file using its recorded length, normally without a status request.
     ///
-    /// `size` must be the exact object length, not an upper or lower bound. Storage
-    /// metadata is checked when the read reports it; otherwise the length is trusted
-    /// for cache framing, and an understated length can cache a prefix as a full file.
+    /// `size` must be exact. Cached reads verify it with stat if the read omits object metadata.
     pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
         // Don't let a corrupt manifest length drive an unbounded cache allocation.
         // This limits the hint, not the size of a valid file.
@@ -1838,13 +1842,15 @@ impl InputFile {
 
     async fn read_with_size_hint(&self, size: u64) -> crate::Result<Bytes> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let reader = SizeCheckedReader {
+        let mut reader = SizeCheckedReader {
             reader: op.reader(&relative_path).await?,
             path: self.path.clone(),
             size,
+            cache_source: None,
         };
         match (&self.cache, cache_path) {
             (Some(cache), Some(path)) => {
+                reader.cache_source = Some((op, relative_path));
                 let read_token = cache.read_token(&path);
                 CachedFileReader::new_with_token(
                     Arc::new(reader),
@@ -2126,8 +2132,29 @@ mod file_action_test {
         stat_response: Option<(Arc<AtomicUsize>, u64)>,
     }
 
+    struct MetadataFreeReader;
+
+    impl oio::Read for MetadataFreeReader {
+        async fn open(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            let (response, data) = self.read(range).await?;
+            Ok((response, Box::new(data)))
+        }
+
+        async fn read(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, opendal::Buffer)> {
+            let data = Bytes::from_static(b"manifest");
+            let range = range.to_content_range(data.len())?;
+            Ok((opendal::raw::RpRead::default(), data.slice(range).into()))
+        }
+    }
+
     impl Service for CountingListService {
-        type Reader = ();
+        type Reader = MetadataFreeReader;
         type Writer = ();
         type Lister = CountingLister;
         type Deleter = ();
@@ -2140,6 +2167,7 @@ mod file_action_test {
 
         fn capability(&self) -> Capability {
             Capability {
+                read: true,
                 stat: true,
                 list: true,
                 list_with_recursive: true,
@@ -2178,7 +2206,7 @@ mod file_action_test {
             _path: &str,
             _args: OpRead,
         ) -> opendal::Result<Self::Reader> {
-            Err(unsupported_test_operation())
+            Ok(MetadataFreeReader)
         }
 
         fn write(
@@ -2344,6 +2372,34 @@ mod file_action_test {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manifest_read_without_response_metadata_checks_size_before_caching() {
+        for block_size in ["4", "16"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service: Servicer = Arc::new(CountingListService {
+                pulls: Arc::new(AtomicUsize::new(0)),
+                fork_error: None,
+                stat_response: Some((calls.clone(), 8)),
+            });
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(Operator::from_parts(OperationContext::default(), service))
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let input = io.new_input("file:///manifest-test").unwrap();
+            assert!(matches!(
+                input.read_with_size(4).await,
+                Err(Error::DataInvalid { .. })
+            ));
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+            assert_eq!(input.read().await.unwrap(), "manifest");
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
         }
     }
 
