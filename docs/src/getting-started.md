@@ -423,6 +423,11 @@ backend supports stat, reads and listings, with 8 concurrent requests per
 operator by default. OpenDAL remains the default backend.
 See the [build instructions and options](https://github.com/apache/paimon-rust/tree/main/integrations/oss-cpp).
 
+For OSS writes, set `fs.oss.impl=legacy` on the catalog to select OpenDAL
+explicitly. REST data tokens can still supply and refresh the OSS credentials
+and endpoint. A `jindo` or `cpp` setting in a token cannot replace this explicit
+choice with a read-only backend.
+
 Supported metastore types:
 
 | Metastore Type | Description                      |

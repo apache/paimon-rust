@@ -39,6 +39,7 @@ use super::rest_token::RESTToken;
 /// Safe time margin (in milliseconds) before token expiration to trigger refresh.
 const TOKEN_EXPIRATION_SAFE_TIME_MILLIS: i64 = 3_600_000;
 const OSS_ENDPOINT: &str = "fs.oss.endpoint";
+const OSS_IMPL: &str = "fs.oss.impl";
 
 /// A FileIO wrapper that refreshes data access tokens from the REST server.
 #[derive(Debug)]
@@ -175,6 +176,19 @@ impl RESTTokenFileIO {
         token: HashMap<String, String>,
     ) -> HashMap<String, String> {
         let mut merged = token;
+        // An OSS writer explicitly selects OpenDAL. A token hint for a read-only
+        // SDK must not replace it on initial load or credential refresh.
+        if self.path.starts_with("oss://")
+            && self
+                .catalog_options
+                .get(OSS_IMPL)
+                .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+            && merged
+                .get(OSS_IMPL)
+                .is_some_and(|v| v.eq_ignore_ascii_case("jindo") || v.eq_ignore_ascii_case("cpp"))
+        {
+            merged.remove(OSS_IMPL);
+        }
         if let Some(dlf_oss_endpoint) = self.catalog_options.get(CatalogOptions::DLF_OSS_ENDPOINT) {
             if !dlf_oss_endpoint.trim().is_empty() {
                 merged.insert(OSS_ENDPOINT.to_string(), dlf_oss_endpoint.clone());
@@ -259,6 +273,45 @@ mod tests {
 
     fn file_io_cache(options: &Options) -> FileIOCacheContext {
         FileIOCacheContext::from_props(options.to_map()).unwrap()
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn test_rest_token_keeps_explicit_writable_oss_backend() {
+        let (mut options, api, _, server) = token_api().await;
+        let path = "oss://bucket/table";
+        options.set(OSS_IMPL, "legacy");
+        let mut provider = RESTTokenFileIO::new(
+            Identifier::new("database", "table"),
+            path.into(),
+            options.clone(),
+            api,
+            None,
+            file_io_cache(&options),
+        );
+        let mut token = HashMap::from([
+            (OSS_ENDPOINT.into(), "https://oss.example.com".into()),
+            ("fs.oss.accessKeyId".into(), "test-id".into()),
+            ("fs.oss.accessKeySecret".into(), "test-key".into()),
+        ]);
+        for sdk in ["jindo", "CPP"] {
+            token.insert(OSS_IMPL.into(), sdk.into());
+            token.insert("fs.oss.securityToken".into(), format!("sts-{sdk}"));
+            let merged = provider.merge_token_with_catalog_options(token.clone());
+            assert_eq!(merged["fs.oss.securityToken"], format!("sts-{sdk}"));
+            let io = provider
+                .build_static_file_io(&RESTToken::new(merged, i64::MAX))
+                .unwrap();
+            let (op, _) = io.create_static(path).unwrap();
+            assert_eq!(op.info().scheme(), "oss");
+            assert!(op.info().capability().write);
+        }
+        provider.catalog_options = Options::new();
+        assert_eq!(
+            provider.merge_token_with_catalog_options(token.clone()),
+            token
+        );
+        server.abort();
     }
 
     // Separate table loads share the catalog caches but can have different grants.
