@@ -117,10 +117,10 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
     /// Materialize the current accumulator as a 1-row Arrow array.
     fn result(&self) -> crate::Result<ArrayRef>;
 
-    /// Start from the accumulator before any input instead of NULL, for a
-    /// non-nullable field whose merge starts with a retraction. Returns false
-    /// when the aggregator has no such accumulator.
-    fn start_empty(&mut self) -> bool {
+    /// Start a merge that begins with a retraction from the accumulator
+    /// before any input, or from NULL when `nullable`. Called after `reset`.
+    /// Returns false when the aggregator has no such accumulator.
+    fn start_empty(&mut self, _nullable: bool) -> bool {
         false
     }
 
@@ -269,8 +269,8 @@ impl FieldAggregator for IgnoreRetractAgg {
     fn result(&self) -> crate::Result<ArrayRef> {
         self.0.result()
     }
-    fn start_empty(&mut self) -> bool {
-        self.0.start_empty()
+    fn start_empty(&mut self, nullable: bool) -> bool {
+        self.0.start_empty(nullable)
     }
 }
 

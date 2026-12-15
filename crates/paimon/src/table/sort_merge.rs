@@ -536,15 +536,13 @@ impl PartialUpdateMergeFunction {
             selected_by_col[index] = if nullable { None } else { source };
             if let Some(aggregator) = aggregator {
                 aggregator.reset();
-                if !aggregator.start_empty() {
+                if !aggregator.start_empty(nullable) {
                     selected_by_col[index] = source;
                     aggregator.replace_with_delete(
                         batch_buffer[row.batch_idx]
                             .column_for_output(index, source_output_col_indices),
                         row.row_idx,
                     )?;
-                } else if nullable {
-                    aggregator.reset();
                 }
             }
         }

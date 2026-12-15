@@ -22,12 +22,14 @@ mod common;
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, Int8Array, RecordBatch};
+use arrow_array::{
+    Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, Int8Array, RecordBatch,
+};
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::spec::{
-    BigIntType, DataType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME,
+    BigIntType, DataType, DecimalType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME,
 };
 use paimon::table::{CompactResult, Table};
 use RowKind::{Insert, UpdateAfter, UpdateBefore};
@@ -287,4 +289,144 @@ async fn postpone_writer_commits_a_null_sequence_retraction_of_the_minimum() {
     )
     .await;
     write(&table, &[(UpdateBefore, i64::MIN, None)], true).await;
+}
+
+/// A checked sum whose update pair passes through `0 - i64::MIN` in one
+/// commit keeps the value, as it does when the pair is split.
+#[tokio::test]
+async fn checked_sum_update_pair_of_the_minimum() {
+    let options = [
+        ("bucket", "1"),
+        ("fields.amount.sum.fail-on-overflow", "true"),
+    ];
+    let pair = [
+        (UpdateBefore, i64::MIN, Some(2)),
+        (UpdateAfter, i64::MIN, Some(3)),
+    ];
+    for required in [false, true] {
+        for split in [false, true] {
+            let table = table_with(required, &options).await;
+            write(&table, &[(Insert, i64::MIN, Some(1))], required).await;
+            if split {
+                for row in pair {
+                    write(&table, &[row], required).await;
+                }
+            } else {
+                write(&table, &pair, required).await;
+            }
+            assert_eq!(amounts(&table).await, vec![Some(i64::MIN)]);
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(i64::MIN)]);
+        }
+    }
+}
+
+async fn decimal_table() -> Table {
+    let schema = Schema::builder()
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "partial-update")
+        .option("fields.seq.sequence-group", "amount")
+        .option("fields.amount.aggregate-function", "sum")
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column("amount", DataType::Decimal(DecimalType::new(2, 0).unwrap()))
+        .column("seq", DataType::Int(IntType::new()))
+        .build()
+        .unwrap();
+    let path = format!("memory:/pu-first-retract-decimal-{}", uuid::Uuid::new_v4());
+    let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, &path).await;
+    persist_table_schema(&file_io, &path, table.schema()).await;
+    table
+}
+
+async fn write_decimal(table: &Table, rows: &[(RowKind, i128, i32)]) {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowType::Int32, false),
+        Field::new("amount", ArrowType::Decimal128(2, 0), true),
+        Field::new("seq", ArrowType::Int32, true),
+        Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
+    ]));
+    let amounts = Decimal128Array::from(rows.iter().map(|row| row.1).collect::<Vec<_>>())
+        .with_precision_and_scale(2, 0)
+        .unwrap();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(amounts),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int8Array::from(
+                rows.iter().map(|row| row.0.to_value()).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+}
+
+async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let amounts = batch
+                .column_by_name("amount")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .clone();
+            (0..amounts.len()).map(move |row| (!amounts.is_null(row)).then(|| amounts.value(row)))
+        })
+        .collect()
+}
+
+/// A merge that starts with a retraction sums DECIMAL(2, 0) values exactly,
+/// although its partial sums such as 160 do not fit the type.
+#[tokio::test]
+async fn decimal_sum_leaves_its_precision_within_a_commit() {
+    let retractions = [
+        (UpdateBefore, -80, 2),
+        (UpdateBefore, -80, 3),
+        (UpdateBefore, 60, 4),
+        (UpdateBefore, 60, 5),
+    ];
+    let updates = [
+        (UpdateBefore, -80, 2),
+        (UpdateAfter, 60, 3),
+        (UpdateBefore, 60, 4),
+        (UpdateAfter, -70, 5),
+    ];
+    for (rows, expected) in [(retractions, -40), (updates, -70)] {
+        for split in [false, true] {
+            let table = decimal_table().await;
+            write_decimal(&table, &[(Insert, -80, 1)]).await;
+            if split {
+                for row in rows {
+                    write_decimal(&table, &[row]).await;
+                }
+            } else {
+                write_decimal(&table, &rows).await;
+            }
+            assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
+            compact(&table).await;
+            assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
+        }
+    }
 }
