@@ -237,7 +237,7 @@ impl RTreeIndexReader {
                             continue;
                         }
                         // Push children in reverse so the stack follows their entry order.
-                        for entry in entries.chunks_exact(ENTRY_SIZE).rev() {
+                        for entry in entries.as_chunks::<ENTRY_SIZE>().0.iter().rev() {
                             let bounds = get_box(&entry[..32])?;
                             let id = long(entry, 32);
                             if id >= page_id || !children.insert(id) {
@@ -265,7 +265,7 @@ impl RTreeIndexReader {
         // Each leaf entry contains four big-endian coordinates and one row ID.
         // Validate even entries outside the query, as in the branch decoder.
         let (fields, _) = entries.as_chunks::<8>();
-        for entry in fields.chunks_exact(ENTRY_SIZE / 8) {
+        for entry in fields.as_chunks::<{ ENTRY_SIZE / 8 }>().0 {
             let min_x = f64::from_be_bytes(entry[0]);
             let min_y = f64::from_be_bytes(entry[1]);
             let max_x = f64::from_be_bytes(entry[2]);
