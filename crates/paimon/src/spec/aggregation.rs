@@ -308,18 +308,15 @@ const FIELD_SCOPED_RENAMEABLE_SUFFIXES: [&str; 7] = [
     MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY_SUFFIX,
 ];
 
-/// Field-scoped option suffixes where BOTH the key's comma-separated field
-/// list and the value may name columns (`fields.<col,col,...>.<suffix>`).
-/// Mirrors case 3 of Java `SchemaManager.applyRenameColumnsToOptions`.
+/// Field-scoped option suffixes whose key may contain a comma-separated field list.
 const FIELD_SCOPED_FIELD_LIST_SUFFIXES: [&str; 2] = [SEQUENCE_GROUP_SUFFIX, NESTED_KEY_SUFFIX];
 
-/// Rename a column inside field-scoped option keys (and, for field-list
-/// options, values), mirroring Java `SchemaManager.applyRenameColumnsToOptions`:
+/// Rename a top-level column inside field-scoped options:
 ///
 /// - case 2: `fields.<old>.<suffix>` -> `fields.<new>.<suffix>`, value kept
-/// - case 3 (`sequence-group`, `nested-key`): every comma-separated entry
-///   equal to `old` is renamed in BOTH the key's field list and the value
-/// - `sequence-group.sort-order`: rename the key's field list only
+/// - `sequence-group`: rename matches in both the key's field list and the value
+/// - `sequence-group.sort-order` and `nested-key`: rename the key only. A
+///   `nested-key` value refers to fields inside the array element.
 pub(crate) fn rename_field_scoped_options(
     options: &mut HashMap<String, String>,
     old: &str,
@@ -345,10 +342,10 @@ pub(crate) fn rename_field_scoped_options(
         };
         let key_fields = &key[FIELDS_PREFIX.len()..key.len() - suffix.len()];
         let new_key_fields = rename_in_field_list(key_fields, old, new);
-        let new_value = if *suffix == SEQUENCE_GROUP_SORT_ORDER_SUFFIX {
-            value.clone()
-        } else {
+        let new_value = if *suffix == SEQUENCE_GROUP_SUFFIX {
             rename_in_field_list(value, old, new)
+        } else {
+            value.clone()
         };
         if new_key_fields != key_fields || new_value != *value {
             rewritten.push((
@@ -1066,7 +1063,7 @@ mod tests {
             ("fields.g1,g2.sequence-group", "g2,price"),
             // No reference to the renamed column: must stay untouched.
             ("fields.other.sequence-group", "price"),
-            // nested-key: the column can appear in the key and in the value.
+            // The top-level column and a nested field can share a name.
             ("fields.g2.nested-key", "g2"),
         ]
         .into_iter()
@@ -1089,7 +1086,7 @@ mod tests {
         );
         assert_eq!(
             options.get("fields.g3.nested-key").map(String::as_str),
-            Some("g3")
+            Some("g2")
         );
         assert!(!options.contains_key("fields.g1,g2.sequence-group"));
         assert!(!options.contains_key("fields.g2.nested-key"));
