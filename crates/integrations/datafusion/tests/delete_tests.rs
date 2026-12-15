@@ -267,6 +267,121 @@ async fn test_delete_partitioned_no_match() {
 }
 
 #[tokio::test]
+async fn test_cow_dml_evaluates_volatile_predicate_once_per_row() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use datafusion::arrow::array::{BooleanArray, Int32Array};
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{create_udf, ColumnarValue, Volatility};
+
+    let (_tmp, ctx) = setup_partitioned().await;
+    let before = query_pt(&ctx).await;
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let seen_by_udf = Arc::clone(&seen);
+    ctx.ctx().register_udf(create_udf(
+        "seen_before",
+        vec![DataType::Int32],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let ColumnarValue::Array(ids) = &args[0] else {
+                panic!("expected the id column");
+            };
+            let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+            let mut seen = seen_by_udf.lock().unwrap();
+            let matches =
+                BooleanArray::from_iter(ids.iter().map(|id| id.map(|id| !seen.insert(id))));
+            Ok(ColumnarValue::Array(Arc::new(matches)))
+        }),
+    ));
+
+    for sql in [
+        "DELETE FROM paimon.test_db.t WHERE seen_before(id)",
+        "UPDATE paimon.test_db.t SET name = 'changed' WHERE seen_before(id)",
+    ] {
+        assert_eq!(dml_count(&ctx, sql).await, 0, "{sql}");
+        assert_eq!(query_pt(&ctx).await, before, "{sql}");
+        assert_eq!(*seen.lock().unwrap(), HashSet::from([1, 2, 3, 4]));
+        seen.lock().unwrap().clear();
+    }
+}
+
+#[tokio::test]
+async fn test_cow_dml_prunes_unrelated_files_and_keeps_row_positions() {
+    let (tmp, ctx) = setup_partitioned().await;
+    exec(
+        &ctx,
+        "ALTER TABLE paimon.test_db.t SET TBLPROPERTIES ('read.batch-size' = '1')",
+    )
+    .await;
+    let other_partition = tmp.path().join("test_db.db/t/pt=1");
+    let hidden_partition = tmp.path().join("hidden-partition");
+    // Any attempt to open the files in pt=1 must fail while this directory is hidden.
+    std::fs::rename(&other_partition, &hidden_partition).unwrap();
+
+    assert_eq!(
+        dml_count(&ctx, "DELETE FROM paimon.test_db.t LIMIT 0").await,
+        0
+    );
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET name = 'updated' WHERE pt = 2 AND id = 4",
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        dml_count(&ctx, "DELETE FROM paimon.test_db.t WHERE pt = 2 AND id = 3",).await,
+        1
+    );
+
+    std::fs::rename(hidden_partition, other_partition).unwrap();
+    assert_eq!(
+        query_pt(&ctx).await,
+        vec![
+            (1, "a".into(), 1),
+            (2, "b".into(), 1),
+            (4, "updated".into(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_cow_dml_prunes_files_using_non_partition_column_stats() {
+    let (tmp, ctx) = setup_partitioned().await;
+    let other_partition = tmp.path().join("test_db.db/t/pt=1");
+    let hidden_partition = tmp.path().join("hidden-partition");
+    std::fs::rename(&other_partition, &hidden_partition).unwrap();
+
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET name = 'updated' WHERE id = 4",
+        )
+        .await,
+        1
+    );
+    // The remaining files now have statistics written with an older schema.
+    exec(&ctx, "ALTER TABLE paimon.test_db.t ADD COLUMN extra INT").await;
+    assert_eq!(
+        dml_count(&ctx, "DELETE FROM paimon.test_db.t WHERE id = 3").await,
+        1
+    );
+
+    std::fs::rename(hidden_partition, other_partition).unwrap();
+    assert_eq!(
+        query_pt(&ctx).await,
+        vec![
+            (1, "a".into(), 1),
+            (2, "b".into(), 1),
+            (4, "updated".into(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_delete_partitioned_full_table() {
     let (_tmp, sql_context) = setup_partitioned().await;
 

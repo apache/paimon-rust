@@ -34,15 +34,15 @@ use datafusion::logical_expr::{Expr, ExprSchemable};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{AssignmentTarget, TableFactor, Update};
 
+use futures::TryStreamExt;
 use paimon::spec::{CoreOptions, RowKind};
 use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
 use crate::merge_into::{
-    build_dml_selection_clause, build_partition_set_from_where, dml_table_alias,
-    extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
-    project_update_columns, quote_identifier, register_cow_target_table, retry_on_conflict,
-    validate_update_columns, TempTableTracker,
+    build_dml_selection_clause, dml_table_alias, extract_tracking_columns, is_delete_conflict,
+    is_row_id_conflict, ok_result, project_update_columns, quote_identifier,
+    register_cow_target_table, retry_on_conflict, validate_update_columns, TempTableTracker,
 };
 use crate::primary_key_dml;
 use crate::sql_context::{normalize_schema_identifier, SQLContext};
@@ -300,21 +300,12 @@ async fn execute_cow_update_once(
     let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
     validate_update_columns(&columns, table.schema().fields())?;
 
-    let table_ref = update.table.to_string();
-    let where_str = update.selection.as_ref().map(|e| e.to_string());
-    let partition_set =
-        build_partition_set_from_where(ctx, table, &table_ref, where_str.as_deref()).await?;
-
-    let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), partition_set)
+    let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), None)
         .await
         .map_err(to_datafusion_error)?;
 
     let mut temp_tracker = TempTableTracker::new(ctx);
-    let (has_data, cow_table_name) =
-        register_cow_target_table(ctx, table, &writer, &mut temp_tracker).await?;
-    if !has_data {
-        return ok_result(ctx.ctx(), 0);
-    }
+    let cow_table_name = register_cow_target_table(ctx, table, &writer, &mut temp_tracker)?;
 
     // The read schema permits runtime NULLs. Validate assignments against the
     // declared write schema before staging rewritten files.
@@ -326,17 +317,15 @@ async fn execute_cow_update_once(
         .collect::<Result<Vec<_>, _>>()?;
     let update_schema = Arc::new(target_schema.project(&update_indices)?);
 
-    let cow_target_name = cow_table_name;
-    let result = execute_cow_update_inner(
+    let total_count = execute_cow_update_inner(
         ctx.ctx(),
         update_schema,
         &exprs,
-        &cow_target_name,
+        &cow_table_name,
         update,
         &mut writer,
     )
-    .await;
-    let total_count = result?;
+    .await?;
 
     let messages = writer.prepare_commit().await.map_err(to_datafusion_error)?;
     if !messages.is_empty() {
@@ -384,18 +373,17 @@ async fn execute_cow_update_inner(
         "SELECT {select_clause} FROM \
          (SELECT * FROM {cow_table_name} AS {alias}{selection_clause}) AS {alias}"
     );
-    let join_result = ctx.sql(&query_sql).await?.collect().await?;
+    let mut batches = ctx.sql(&query_sql).await?.execute_stream().await?;
 
     let mut update_value_batches: Vec<RecordBatch> = Vec::new();
-    let mut batch_counter: usize = 0;
     let mut total_count: u64 = 0;
 
-    for batch in &join_result {
+    while let Some(batch) = batches.try_next().await? {
         if batch.num_rows() == 0 {
             continue;
         }
 
-        let (file_idx_col, row_offset_col) = extract_tracking_columns(batch)?;
+        let (file_idx_col, row_offset_col) = extract_tracking_columns(&batch)?;
 
         let mut upd_columns = Vec::with_capacity(update_schema.fields().len());
         for field in update_schema.fields() {
@@ -407,9 +395,8 @@ async fn execute_cow_update_inner(
         }
         let upd_batch = RecordBatch::try_new(Arc::clone(&update_schema), upd_columns)?;
 
-        let current_batch_idx = batch_counter;
+        let current_batch_idx = update_value_batches.len();
         update_value_batches.push(upd_batch);
-        batch_counter += 1;
 
         for row in 0..batch.num_rows() {
             let file_idx = file_idx_col.value(row) as usize;
