@@ -672,10 +672,10 @@ the index metric's distance units. L2 uses squared Euclidean distance, cosine
 uses one minus cosine similarity, and inner product uses the negative dot
 product. Results carry the usual higher-is-better scores. Use `row_ids()?` for
 DE results or `positions()?` for PK results. Batch results follow query order.
-Raw range checks use the same float32 distance calculations as IVF-Flat
-for all three metrics, including normalization for cosine. The resulting
-distance is compared with the supplied float64 bounds. Different CPU
-architectures can round the last bits of a distance differently.
+Raw files, IVF-Flat and exhaustive DiskANN scans with `diskann.raw-vector-encoding=f32`
+use the same float32 distance calculations for all three metrics, including
+cosine normalization. The reader compares each distance with the supplied
+float64 bounds. Rounding can differ across CPU architectures.
 
 When planning DE reads separately, call `with_distance_range` before
 `new_scan()`. Range searches can need additional unindexed data. A range
@@ -690,11 +690,13 @@ Without a limit, the Rust builder materializes all matches in memory. A positive
 limit keeps the best K within the range. The default search covers every
 centroid shard and IVF list, uses exhaustive DiskANN search and checks eligible
 unindexed files. PK search only considers compacted files above level 0.
+For PK `ARRAY<FLOAT>` columns, each non-null array in an unindexed file
+must match the configured vector dimension.
 Set `vector-index.search-mode` to `fast` to search indexed data only.
 Setting `centroid.nprobe`, `ivf.nprobe` or `diskann.l_search` can reduce recall.
-Quantized indexes apply the bounds to estimated distances, so rows near a
-boundary can be included or missed. Top-K refinement factors do not apply to
-range queries.
+Quantized indexes and DiskANN with float16 vectors use approximate distances,
+so rows near a boundary can be included or missed. Top-K refinement factors
+do not apply to range queries.
 
 ## Building from Source
 

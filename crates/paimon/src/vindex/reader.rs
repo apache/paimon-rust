@@ -121,7 +121,7 @@ type VindexBatchSearchResult = (Vec<Option<HashMap<u64, f32>>>, Option<VindexBat
 trait ErasedSeekRead: Send {
     fn pread_erased(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()>;
 
-    fn try_clone_erased(&self) -> io::Result<Option<Box<dyn ErasedSeekRead>>>;
+    fn try_clone_erased(&self) -> io::Result<Option<VindexInput>>;
 
     fn capabilities_erased(&self) -> SeekReadCapabilities;
 }
@@ -131,9 +131,8 @@ impl<T: SeekRead + 'static> ErasedSeekRead for T {
         SeekRead::pread(self, ranges)
     }
 
-    fn try_clone_erased(&self) -> io::Result<Option<Box<dyn ErasedSeekRead>>> {
-        Ok(SeekRead::try_clone_reader(self)?
-            .map(|reader| Box::new(reader) as Box<dyn ErasedSeekRead>))
+    fn try_clone_erased(&self) -> io::Result<Option<VindexInput>> {
+        Ok(SeekRead::try_clone_reader(self)?.map(VindexInput::new))
     }
 
     fn capabilities_erased(&self) -> SeekReadCapabilities {
@@ -141,25 +140,33 @@ impl<T: SeekRead + 'static> ErasedSeekRead for T {
     }
 }
 
-struct VindexInput(Box<dyn ErasedSeekRead>);
+// The native reader owns its input. A DiskANN F32 scan also needs positional
+// access to that same immutable file, including for non-cloneable sources.
+#[derive(Clone)]
+struct VindexInput(Arc<Mutex<dyn ErasedSeekRead>>);
 
 impl VindexInput {
     fn new<S: SeekRead + 'static>(source: S) -> Self {
-        Self(Box::new(source))
+        Self(Arc::new(Mutex::new(source)))
     }
 }
 
 impl SeekRead for VindexInput {
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
-        self.0.pread_erased(ranges)
+        // Only a non-cloneable DiskANN input needs to stay shared after open.
+        if let Some(input) = Arc::get_mut(&mut self.0) {
+            return input.get_mut().unwrap().pread_erased(ranges);
+        }
+        self.0.lock().unwrap().pread_erased(ranges)
     }
 
     fn try_clone_reader(&self) -> io::Result<Option<Self>> {
-        Ok(self.0.try_clone_erased()?.map(Self))
+        // Native workers still get independent handles when supported.
+        self.0.lock().unwrap().try_clone_erased()
     }
 
     fn read_capabilities(&self) -> SeekReadCapabilities {
-        self.0.capabilities_erased()
+        self.0.lock().unwrap().capabilities_erased()
     }
 }
 
@@ -169,6 +176,7 @@ pub struct VindexVectorGlobalIndexReader {
     batch_index_parallelism: usize,
     list_row_count: Option<u64>,
     reader: Option<VIndexReader<VindexInput>>,
+    diskann_f32_input: Option<VindexInput>,
     metadata: Option<VectorIndexMetadata>,
     timing_enabled: bool,
     load_timing: VindexLoadTiming,
@@ -183,6 +191,7 @@ impl VindexVectorGlobalIndexReader {
             batch_index_parallelism: 1,
             list_row_count: None,
             reader: None,
+            diskann_f32_input: None,
             metadata: None,
             timing_enabled: vector_search_timing_enabled(),
             load_timing: VindexLoadTiming::default(),
@@ -439,21 +448,38 @@ impl VindexVectorGlobalIndexReader {
             READER_MEMORY_BUDGET_PARAMETER,
             VectorIndexReaderOptions::default().memory_budget_bytes,
         )?);
-        let source = stream_fn(&self.io_meta.file_path)?;
-        let mut reader = VIndexReader::open_with_options(VindexInput::new(source), reader_options)
-            .map_err(|e| crate::Error::DataInvalid {
-                message: format!("Failed to open paimon-vindex-core reader: {}", e),
-                source: Some(Box::new(e)),
+        let source = VindexInput::new(stream_fn(&self.io_meta.file_path)?);
+        let mut reader =
+            VIndexReader::open_with_options(source.clone(), reader_options).map_err(|e| {
+                crate::Error::DataInvalid {
+                    message: format!("Failed to open paimon-vindex-core reader: {}", e),
+                    source: Some(Box::new(e)),
+                }
             })?;
         let vindex_open = open_start.map_or(Duration::ZERO, |start| start.elapsed());
         let metadata_start = self.timing_enabled.then(Instant::now);
         let metadata = reader.metadata();
         let metadata_elapsed = metadata_start.map_or(Duration::ZERO, |start| start.elapsed());
         validate(&metadata)?;
+        use paimon_vindex_core::diskann::DiskAnnRawVectorEncoding;
+        let f32_input = match &reader {
+            VIndexReader::DiskAnn(index)
+                if index.header.raw_vector_encoding == DiskAnnRawVectorEncoding::F32 as u32 =>
+            {
+                // Cloning is optional: a cursor or a reader that cannot acquire
+                // another handle can always share the original immutable source.
+                Some(source.try_clone_reader().ok().flatten().unwrap_or(source))
+            }
+            _ => {
+                drop(source);
+                None
+            }
+        };
         let optimize_start = self.timing_enabled.then(Instant::now);
         optimize(&mut reader)?;
         let optimize_elapsed = optimize_start.map_or(Duration::ZERO, |start| start.elapsed());
 
+        self.diskann_f32_input = f32_input;
         self.reader = Some(reader);
         self.metadata = Some(metadata);
         self.load_timing = VindexLoadTiming {
@@ -1269,6 +1295,82 @@ mod tests {
         assert!(probed > 0 && probed < full.len());
     }
 
+    fn build_range_diskann(labels: &[i64], vectors: &[f32], build: DiskAnnBuildParams) -> Vec<u8> {
+        let config = VectorIndexConfig::DiskAnn {
+            dimension: 8,
+            metric: MetricType::L2,
+            pq_m: 2,
+            pq_bits: 4,
+            build: DiskAnnBuildParams {
+                max_degree: 8,
+                build_search_list_size: 32,
+                ..build
+            },
+            pq_train_max_points_per_centroid: 256,
+        };
+        let training = VectorIndexTrainer::train(config, vectors, labels.len()).unwrap();
+        let mut writer = VectorIndexWriter::new(training);
+        writer.add_vectors(labels, vectors, labels.len()).unwrap();
+        let mut index = Vec::new();
+        writer.write(&mut PosWriter::new(&mut index)).unwrap();
+        index
+    }
+
+    #[test]
+    fn distance_range_diskann_f32_gathers_filtered_vectors_in_both_layouts() {
+        use crate::vector_search::VectorDistanceRange;
+        use paimon_vindex_core::diskann::{DiskAnnRawVectorEncoding, DiskAnnStorageLayout};
+
+        let labels = (0..65).map(|i| i * 3 + 42).collect::<Vec<i64>>();
+        let vectors = (0..labels.len())
+            .flat_map(|i| [i as f32, 0., 0., 0., 0., 0., 0., 0.])
+            .collect::<Vec<_>>();
+        for layout in [
+            DiskAnnStorageLayout::Compact,
+            DiskAnnStorageLayout::Interleaved,
+        ] {
+            let bytes = build_range_diskann(
+                &labels,
+                &vectors,
+                DiskAnnBuildParams {
+                    raw_vector_encoding: DiskAnnRawVectorEncoding::F32,
+                    storage_layout: layout,
+                    ..DiskAnnBuildParams::default()
+                },
+            );
+            let meta = GlobalIndexIOMeta::new("f32.index".into(), bytes.len() as u64, vec![]);
+            // A small per-index budget forces multiple, non-aligned locator reads.
+            let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new())
+                .with_batch_index_parallelism(32768);
+            let search = |i: usize| {
+                let mut query =
+                    VectorSearch::new(vectors[i * 8..i * 8 + 8].to_vec(), 2, "embedding".into())
+                        .unwrap()
+                        .with_include_row_ids(
+                            labels.iter().step_by(2).map(|&id| id as u64).collect(),
+                        );
+                query.distance_range = Some(VectorDistanceRange::closed(1., 9.).unwrap());
+                query
+            };
+            let hits = reader
+                .visit_batch_vector_search(&[search(1), search(63)], |_| Ok(Cursor::new(bytes)))
+                .unwrap();
+            // Reuse the same input with both queries in one batch.
+            let batched = reader
+                .with_batch_index_parallelism(1)
+                .search_loaded_batch(&[search(1), search(63)], None)
+                .unwrap();
+            assert_eq!(hits, batched, "{layout:?}");
+            for (actual, expected) in hits.iter().zip([[0, 2], [62, 64]]) {
+                let expected = expected
+                    .into_iter()
+                    .map(|i| (labels[i] as u64, 0.5))
+                    .collect();
+                assert_eq!(actual.as_ref(), Some(&expected), "{layout:?}");
+            }
+        }
+    }
+
     #[test]
     fn distance_range_diskann_is_exhaustive_by_default() {
         let dimension = 8;
@@ -1276,23 +1378,7 @@ mod tests {
             .flat_map(|id| [id as f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             .collect::<Vec<_>>();
         let labels = (0..64).collect::<Vec<i64>>();
-        let config = VectorIndexConfig::DiskAnn {
-            dimension,
-            metric: MetricType::L2,
-            pq_m: 2,
-            pq_bits: 4,
-            build: DiskAnnBuildParams {
-                max_degree: 8,
-                build_search_list_size: 32,
-                ..DiskAnnBuildParams::default()
-            },
-            pq_train_max_points_per_centroid: 256,
-        };
-        let training = VectorIndexTrainer::train(config, &vectors, labels.len()).unwrap();
-        let mut writer = VectorIndexWriter::new(training);
-        writer.add_vectors(&labels, &vectors, labels.len()).unwrap();
-        let mut index = Vec::new();
-        writer.write(&mut PosWriter::new(&mut index)).unwrap();
+        let index = build_range_diskann(&labels, &vectors, DiskAnnBuildParams::default());
         let meta = GlobalIndexIOMeta::new("graph.index".into(), index.len() as u64, vec![]);
         let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
         let mut search =

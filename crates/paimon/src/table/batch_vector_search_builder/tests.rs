@@ -583,3 +583,92 @@ async fn distance_range_de_raw_and_ivf_flat_agree_at_simd_boundaries() {
         }
     }
 }
+
+#[tokio::test]
+async fn distance_range_de_diskann_f32_preserves_membership_across_sources() {
+    use crate::table::vector_search_test_utils::{append_de_vectors, empty_de_vector_table};
+    use paimon_vindex_core::distance::MetricType;
+
+    async fn check<const D: usize>(
+        metric: MetricType,
+        query: [f32; D],
+        stored: [f32; D],
+        range: VectorDistanceRange,
+    ) {
+        let table = empty_de_vector_table(Some(metric.as_str()), D, 1)
+            .await
+            .copy_with_options(HashMap::from([
+                ("global-index.row-count-per-shard".into(), "1024".into()),
+                ("diskann.dimension".into(), D.to_string()),
+                ("diskann.raw-vector-encoding".into(), "f32".into()),
+                ("diskann.metric".into(), metric.as_str().into()),
+                ("diskann.pq.bits".into(), "4".into()),
+            ]));
+        let mut rows = (0..512)
+            .map(|i| [2. + i as f32 / 512.; D])
+            .collect::<Vec<_>>();
+        rows[0] = stored;
+        append_de_vectors(&table, (0..512).collect(), &rows).await;
+
+        let mut search = table.new_vector_search_builder();
+        search
+            .with_vector_column("embedding")
+            .with_query_vector(query.to_vec())
+            .with_distance_range(range);
+        // The raw endpoint can round differently on different CPUs.
+        let raw = search.execute().await.unwrap();
+        let before = &raw.row_ids().unwrap().row_ids;
+        assert!(before.is_empty() || before == &[0]);
+        let built = table
+            .new_global_index_build_builder()
+            .with_index_type("diskann")
+            .with_index_column("embedding")
+            .execute()
+            .await
+            .unwrap();
+        assert!(built > 0);
+        let indexed = search.execute().await.unwrap();
+        assert_eq!(&indexed.row_ids().unwrap().row_ids, before, "{metric:?}");
+
+        append_de_vectors(&table, vec![512], &[stored]).await;
+        let mixed = search.execute().await.unwrap();
+        let expected: &[u64] = if before.is_empty() { &[] } else { &[0, 512] };
+        assert_eq!(mixed.row_ids().unwrap().row_ids, expected, "{metric:?}");
+
+        if metric == MetricType::L2 {
+            // A squared L2 overflow cannot match a finite upper bound of 1.
+            let result = search
+                .with_query_vector(vec![1e19; D])
+                .execute()
+                .await
+                .unwrap();
+            assert!(result.is_empty());
+        }
+    }
+
+    let mut row = [0.; 16];
+    row[0] = 1.;
+    row[4] = 1. / 4096.;
+    row[12] = 1. / 4096.;
+    check(
+        MetricType::L2,
+        [0.; 16],
+        row,
+        VectorDistanceRange::at_most(1.).unwrap(),
+    )
+    .await;
+    check(
+        MetricType::InnerProduct,
+        [1.; 8],
+        [1., -1., 0., 0., 1e-8, 0., 0., 0.],
+        VectorDistanceRange::closed(0., 0.).unwrap(),
+    )
+    .await;
+    check(
+        MetricType::Cosine,
+        [1., 1., 0., 0., 0., 0., 0., 0.],
+        [1., 2., 0., 0., 0., 0., 0., 0.],
+        VectorDistanceRange::at_most(0.05131665).unwrap(),
+    )
+    .await;
+}

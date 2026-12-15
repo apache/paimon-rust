@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod diskann;
+
 use super::*;
 use crate::vector_search::{canonical_distance, VectorDistanceRange};
-use paimon_vindex_core::range::{DistanceBand, RangeSearchParams};
+use paimon_vindex_core::range::{Bound, DistanceBand, RangeSearchParams};
 
 const CHUNK_SIZE: usize = 4096;
 
@@ -102,44 +104,68 @@ impl VindexVectorGlobalIndexReader {
             }
             for indices in indices.chunks(chunk_size) {
                 let _permit = acquire_native_batch_memory(budget);
-                let queries: Vec<_> = indices
+                let mut queries: Vec<_> = indices
                     .iter()
                     .flat_map(|&idx| searches[idx].borrow().vector.iter().copied())
                     .collect();
                 let mut candidates = vec![Vec::new(); indices.len()];
-                reader
-                    .range_search_batch_consume(
-                        &queries,
-                        indices.len(),
-                        params,
-                        CHUNK_SIZE,
-                        group.filter_bytes.as_deref(),
-                        &mut |query, hits| {
-                            let out = &mut candidates[query];
-                            for &(label, raw) in hits {
-                                if label < 0 || !raw.is_finite() {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "Invalid vector range hit",
-                                    ));
+                // Reduce by blocks so wide ranges take linear work even for
+                // small K, while bounding temporary hits for each query.
+                let reduce_at = limit.saturating_mul(2).max(CHUNK_SIZE);
+                let mut offer = |query: usize, label, distance| {
+                    let out = &mut candidates[query];
+                    out.push((label, distance));
+                    if out.len() >= reduce_at {
+                        reduce(out);
+                    }
+                };
+                // With no finite upper cut even an explicit l_search falls
+                // back to an exhaustive scan in vindex.
+                let exhaustive = group.params.search_width == SearchWidth::Auto
+                    || params.band().raw_upper() == Bound::Unbounded;
+                if let (VIndexReader::DiskAnn(index), Some(input)) = (
+                    &mut *reader,
+                    self.diskann_f32_input.as_mut().filter(|_| exhaustive),
+                ) {
+                    let filter = searches[indices[0]].borrow().effective_include_row_ids();
+                    diskann::scan_f32(
+                        index,
+                        input,
+                        &mut queries,
+                        filter,
+                        range,
+                        budget,
+                        &mut offer,
+                    )?;
+                } else {
+                    reader
+                        .range_search_batch_consume(
+                            &queries,
+                            indices.len(),
+                            params,
+                            CHUNK_SIZE,
+                            group.filter_bytes.as_deref(),
+                            &mut |query, hits| {
+                                for &(label, raw) in hits {
+                                    if label < 0 || !raw.is_finite() {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "Invalid vector range hit",
+                                        ));
+                                    }
+                                    let distance = canonical_distance(raw, metadata.metric);
+                                    if range.contains(distance) {
+                                        offer(query, label as u64, distance);
+                                    }
                                 }
-                                let distance = canonical_distance(raw, metadata.metric);
-                                if range.contains(distance) {
-                                    out.push((label as u64, distance));
-                                }
-                            }
-                            // Reduce by blocks to bound Top-K memory and keep
-                            // amortized work linear even for very wide bands.
-                            if out.len() >= limit.saturating_mul(2) {
-                                reduce(out);
-                            }
-                            Ok(())
-                        },
-                    )
-                    .map_err(|e| crate::Error::DataInvalid {
-                        message: format!("paimon-vindex-core range search failed: {e}"),
-                        source: Some(Box::new(e)),
-                    })?;
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| crate::Error::DataInvalid {
+                            message: format!("paimon-vindex-core range search failed: {e}"),
+                            source: Some(Box::new(e)),
+                        })?;
+                }
                 for (&idx, mut rows) in indices.iter().zip(candidates) {
                     if !rows.is_empty() {
                         reduce(&mut rows);

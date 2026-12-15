@@ -32,7 +32,7 @@ use crate::table::vector_search_test_utils::{
 };
 use crate::table::{Table, TableCommit, TableWrite};
 use crate::vindex::pkvector::metric::VectorSearchMetric;
-use crate::vindex::IVF_FLAT_IDENTIFIER;
+use crate::vindex::{DISKANN_IDENTIFIER, IVF_FLAT_IDENTIFIER};
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -311,12 +311,13 @@ fn pk_vector_batch<const DIM: usize>(first: i32, vectors: &[[f32; DIM]]) -> Reco
 /// bucket, `nlist = 1`, so the ANN search is exact. Returns the opened table,
 /// ready for vector search.
 async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
-    build_committed_pk_vector_table_with_metric(vectors, "l2").await
+    build_committed_pk_vector_table_with_index(vectors, "l2", IVF_FLAT_IDENTIFIER).await
 }
 
-async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
+async fn build_committed_pk_vector_table_with_index<const DIM: usize>(
     vectors: &[[f32; DIM]],
     metric: &str,
+    index_type: &str,
 ) -> Table {
     use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
     use crate::table::CommitMessage;
@@ -338,7 +339,7 @@ async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
         .option("bucket", "1")
         .option("deletion-vectors.enabled", "true")
         .option("pk-vector.index.columns", "embedding")
-        .option("fields.embedding.pk-vector.index.type", IVF_FLAT_IDENTIFIER)
+        .option("fields.embedding.pk-vector.index.type", index_type)
         .option("fields.embedding.pk-vector.distance.metric", metric)
         .build()
         .unwrap();
@@ -379,16 +380,24 @@ async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
         ..base_meta
     };
 
-    // Real vindex IVF-flat segment (nlist=1 -> exact) over the vectors.
+    // Both fixture formats support exhaustive float32 range reads.
     let n = vectors.len();
     let flat: Vec<f32> = vectors.iter().flat_map(|v| v.iter().copied()).collect();
     let seg_ids: Vec<i64> = (0..n as i64).collect();
-    let native = HashMap::from([
-        ("index.type".to_string(), "ivf_flat".to_string()),
-        ("dimension".to_string(), DIM.to_string()),
-        ("nlist".to_string(), "1".to_string()),
-        ("metric".to_string(), metric.to_string()),
+    let mut native = HashMap::from([
+        (
+            "index.type".into(),
+            crate::vindex::native_index_type(index_type).unwrap().into(),
+        ),
+        ("dimension".into(), DIM.to_string()),
+        ("metric".into(), metric.to_string()),
     ]);
+    if index_type == DISKANN_IDENTIFIER {
+        native.insert("diskann.raw-vector-encoding".into(), "f32".into());
+        native.insert("pq.bits".into(), "4".into());
+    } else {
+        native.insert("nlist".into(), "1".into());
+    }
     let config = VectorIndexConfig::from_options(&native).unwrap();
     let training = VectorIndexTrainer::train(config, &flat, n).unwrap();
     let mut ann_writer = VectorIndexWriter::new(training);
@@ -398,7 +407,7 @@ async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
         let mut out = PosWriter::new(&mut seg_bytes);
         ann_writer.write(&mut out).unwrap();
     }
-    let index_file_name = "vector-ivf-flat-route.index".to_string();
+    let index_file_name = format!("vector-{index_type}-route.index");
     let index_file_size = seg_bytes.len() as u64;
     file_io
         .new_output(&format!("{table_path}/index/{index_file_name}"))
@@ -414,7 +423,7 @@ async fn build_committed_pk_vector_table_with_metric<const DIM: usize>(
         .unwrap()
         .id();
     let index_file = IndexFileMeta {
-        index_type: IVF_FLAT_IDENTIFIER.to_string(),
+        index_type: index_type.to_string(),
         file_name: index_file_name,
         file_size: i64::try_from(index_file_size).unwrap(),
         row_count,
@@ -1365,62 +1374,67 @@ async fn append_compacted_pk_vectors<const DIM: usize>(table: &Table, vectors: &
 }
 
 #[tokio::test]
-async fn distance_range_pk_cosine_matches_ivf_flat_at_rounding_boundaries() {
+async fn distance_range_pk_cosine_matches_f32_indexes_at_rounding_boundaries() {
     use crate::table::VectorDistanceRange;
     let vectors = [[1.0, 0.0001], [4.0, 3.0], [1.0, 0.0]];
-    let table = build_committed_pk_vector_table_with_metric(&vectors, "cosine").await;
-    append_compacted_pk_vectors(&table, &vectors).await;
-    let mut search = table.new_vector_search_builder();
-    search
-        .with_vector_column("embedding")
-        .with_query_vector(vec![1.0, 0.0]);
-    for (range, expected) in [
-        (
-            VectorDistanceRange::closed(0., 0.).unwrap(),
-            vec![0, 0, 2, 2],
-        ),
-        (VectorDistanceRange::at_least(0.2).unwrap(), vec![]),
-        (VectorDistanceRange::at_least(0.19).unwrap(), vec![1, 1]),
-    ] {
-        let result = search.with_distance_range(range).execute().await.unwrap();
-        let mut rows = result
-            .positions()
-            .unwrap()
-            .iter()
-            .map(|p| p.row_position)
-            .collect::<Vec<_>>();
-        rows.sort_unstable();
-        assert_eq!(rows, expected, "{range:?}");
+    for kind in [IVF_FLAT_IDENTIFIER, DISKANN_IDENTIFIER] {
+        let table = build_committed_pk_vector_table_with_index(&vectors, "cosine", kind).await;
+        append_compacted_pk_vectors(&table, &vectors).await;
+        let mut search = table.new_vector_search_builder();
+        search
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.0, 0.0]);
+        for (range, expected) in [
+            (
+                VectorDistanceRange::closed(0., 0.).unwrap(),
+                vec![0, 0, 2, 2],
+            ),
+            (VectorDistanceRange::at_least(0.2).unwrap(), vec![]),
+            (VectorDistanceRange::at_least(0.19).unwrap(), vec![1, 1]),
+        ] {
+            let result = search.with_distance_range(range).execute().await.unwrap();
+            let mut rows = result
+                .positions()
+                .unwrap()
+                .iter()
+                .map(|p| p.row_position)
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{kind} {range:?}");
+        }
     }
 }
 
 #[tokio::test]
-async fn distance_range_pk_raw_and_ivf_flat_agree_at_simd_boundaries() {
+async fn distance_range_pk_raw_and_f32_indexes_agree_at_simd_boundaries() {
     use crate::table::vector_search_test_utils::RANGE_ROUNDING_CASES;
     use crate::table::VectorDistanceRange;
     use paimon_vindex_core::distance::fvec_distance;
 
     for (metric, query, stored, scalar) in RANGE_ROUNDING_CASES {
         let native = f64::from(fvec_distance(&query, &stored, metric));
-        let table =
-            build_committed_pk_vector_table_with_metric(&[stored; 3], metric.as_str()).await;
-        append_compacted_pk_vectors(&table, &[stored; 3]).await;
-        for bound in [scalar, native] {
-            let hits = table
-                .new_vector_search_builder()
-                .with_vector_column("embedding")
-                .with_query_vector(query.to_vec())
-                .with_distance_range(VectorDistanceRange::closed(bound, bound).unwrap())
-                .execute()
-                .await
-                .unwrap();
-            // Each of the two files has three identical copies.
-            let positions = hits.positions().unwrap();
-            assert_eq!(
-                positions.len(),
-                if bound == native { 6 } else { 0 },
-                "{metric:?} at {bound}"
-            );
+        for kind in [IVF_FLAT_IDENTIFIER, DISKANN_IDENTIFIER] {
+            let table =
+                build_committed_pk_vector_table_with_index(&[stored; 3], metric.as_str(), kind)
+                    .await;
+            append_compacted_pk_vectors(&table, &[stored; 3]).await;
+            for bound in [scalar, native] {
+                let hits = table
+                    .new_vector_search_builder()
+                    .with_vector_column("embedding")
+                    .with_query_vector(query.to_vec())
+                    .with_distance_range(VectorDistanceRange::closed(bound, bound).unwrap())
+                    .execute()
+                    .await
+                    .unwrap();
+                // Each of the two files has three identical copies.
+                let positions = hits.positions().unwrap();
+                assert_eq!(
+                    positions.len(),
+                    if bound == native { 6 } else { 0 },
+                    "{kind} {metric:?} at {bound}"
+                );
+            }
         }
     }
 }

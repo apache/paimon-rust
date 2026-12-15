@@ -152,7 +152,7 @@ impl RangeCosine {
         })
     }
 
-    fn normalize(vector: &mut [f32]) -> crate::Result<()> {
+    pub(crate) fn normalize(vector: &mut [f32]) -> crate::Result<()> {
         if !fvec_normalize(vector).is_finite() || vector.iter().any(|v| !v.is_finite()) {
             return Err(crate::Error::DataInvalid {
                 message: "Non-finite cosine vector or norm in range search".into(),
