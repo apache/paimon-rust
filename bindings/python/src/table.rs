@@ -27,6 +27,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::catalog::execute;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -44,6 +45,31 @@ pub struct PyTable {
 impl PyTable {
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
         Self { inner }
+    }
+
+    fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
+        if self.inner.rest_env().is_some() {
+            return Err(PyValueError::new_err(
+                "REST catalogs do not support renaming branches",
+            ));
+        }
+        Ok(&self.inner)
+    }
+
+    async fn tag_snapshot(&self, id: Option<i64>) -> paimon::Result<paimon::spec::Snapshot> {
+        let manager = self.inner.snapshot_manager();
+        match id {
+            Some(id) => manager.get_snapshot(id).await,
+            None => {
+                manager
+                    .get_latest_snapshot()
+                    .await?
+                    .ok_or_else(|| paimon::Error::DataInvalid {
+                        message: "No snapshot exists in this table.".into(),
+                        source: None,
+                    })
+            }
+        }
     }
 }
 
@@ -202,6 +228,12 @@ impl PyTable {
         self.inner.rest_table_uuid()
     }
 
+    /// Full Java TableSchema, including version, schema ID, field IDs and time.
+    fn schema_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.inner.schema())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
     fn schema(&self) -> PyTableSchema {
         PyTableSchema::new(self.inner.schema().clone())
     }
@@ -314,6 +346,86 @@ impl PyTable {
         let sm = self.inner.snapshot_manager();
         let snaps = runtime().block_on(sm.list_all()).map_err(to_py_err)?;
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+    }
+
+    /// Read the tag names without fetching each snapshot file.
+    fn list_tag_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        execute(py, self.inner.tag_manager().list_all_names())
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None))]
+    fn create_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        ignore_if_exists: bool,
+        time_retained: Option<&str>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if manager.tag_exists(name).await? {
+                return if ignore_if_exists {
+                    Ok(())
+                } else {
+                    Err(paimon::Error::TagAlreadyExist {
+                        tag_name: name.to_string(),
+                    })
+                };
+            }
+            let snapshot = self.tag_snapshot(snapshot_id).await?;
+            manager
+                .create_with_retention(name, &snapshot, time_retained)
+                .await
+        })
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, time_retained=None))]
+    fn replace_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        time_retained: Option<&str>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            let snapshot = self.tag_snapshot(snapshot_id).await?;
+            manager.replace(name, &snapshot, time_retained).await
+        })
+    }
+
+    fn delete_tag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if !manager.tag_exists(name).await? {
+                return Ok(false);
+            }
+            manager.delete(name).await?;
+            Ok(true)
+        })
+    }
+
+    fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, manager.rename(source, target))
+    }
+
+    fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let table = self.filesystem_table()?;
+        let branches =
+            paimon::table::BranchManager::new(table.file_io().clone(), table.location().to_owned());
+        execute(py, branches.rename_branch(source, target))
+    }
+
+    /// Read partition statistics from manifests, including distinct partitions
+    /// that share the same displayed partition spec.
+    fn filesystem_partitions_json(&self, py: Python<'_>) -> PyResult<String> {
+        let rows = execute(
+            py,
+            paimon::catalog::list_partitions_from_file_system(&self.inner),
+        )?;
+        serde_json::to_string(&rows).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {

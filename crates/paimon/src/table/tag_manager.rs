@@ -346,15 +346,13 @@ impl TagManager {
         let src = self.tag_path(tag_name);
         let dst = self.tag_path(target_tag_name);
         if !self.file_io.new_input(&src)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' does not exist"),
-                source: None,
+            return Err(crate::Error::TagNotExist {
+                tag_name: tag_name.to_owned(),
             });
         }
         if self.file_io.new_input(&dst)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{target_tag_name}' already exists"),
-                source: None,
+            return Err(crate::Error::TagAlreadyExist {
+                tag_name: target_tag_name.to_owned(),
             });
         }
         let _invalidate = self.invalidate_on_write();
@@ -711,9 +709,15 @@ mod tests {
         assert_eq!(after_retained, before_retained);
 
         // A missing source or an existing target is rejected.
-        assert!(tm.rename("missing", "whatever").await.is_err());
+        assert!(matches!(
+            tm.rename("missing", "whatever").await,
+            Err(crate::Error::TagNotExist { tag_name }) if tag_name == "missing"
+        ));
         tm.create("other", &test_snapshot(8)).await.unwrap();
-        assert!(tm.rename("release", "other").await.is_err());
+        assert!(matches!(
+            tm.rename("release", "other").await,
+            Err(crate::Error::TagAlreadyExist { tag_name }) if tag_name == "other"
+        ));
     }
 
     #[tokio::test]

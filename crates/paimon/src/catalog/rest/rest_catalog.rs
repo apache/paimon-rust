@@ -114,6 +114,12 @@ impl RESTCatalog {
         &self.options
     }
 
+    /// Shared transport for binding operations that need the full REST response.
+    #[cfg(feature = "internal-api")]
+    pub fn api(&self) -> &RESTApi {
+        &self.api
+    }
+
     /// Whether data token is enabled.
     pub fn data_token_enabled(&self) -> bool {
         self.data_token_enabled
@@ -287,6 +293,28 @@ impl Catalog for RESTCatalog {
             self.data_token_enabled,
             self.local_cache.clone(),
             self.file_io_cache.clone(),
+            self.fuse_resolver.clone(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "internal-api")]
+    async fn table_from_rest_response(
+        &self,
+        identifier: &Identifier,
+        response: crate::api::GetTableResponse,
+        token: Option<super::RESTToken>,
+    ) -> Result<Table> {
+        identifier.validate()?;
+        RESTEnv::build_table_with_token(
+            identifier,
+            response,
+            self.api.clone(),
+            self.options.clone(),
+            self.data_token_enabled,
+            self.local_cache.clone(),
+            self.file_io_cache.clone(),
+            token,
             self.fuse_resolver.clone(),
         )
         .await

@@ -422,6 +422,13 @@ impl RESTApi {
         self.client.get(&path, None::<&[(&str, &str)]>).await
     }
 
+    /// Resolve a table by its catalog UUID without a second lookup by name.
+    pub async fn get_table_by_id(&self, table_id: &str) -> Result<GetTableResponse> {
+        validate_non_empty(table_id, "table id")?;
+        let path = self.resource_paths.table_by_id(table_id);
+        self.client.get(&path, None::<&[(&str, &str)]>).await
+    }
+
     /// Load the latest snapshot and statistics from the catalog.
     pub async fn load_snapshot(
         &self,

@@ -736,6 +736,17 @@ impl FileIO {
         op.delete(relative_path.as_ref()).await.map_err(|error| {
             Error::from_opendal_with_context(error, format!("Failed to delete file '{path}'"))
         })?;
+        self.invalidate_path(path, cache_path).await
+    }
+
+    /// Invalidate immutable metadata before a binding replaces it out of band.
+    #[cfg(feature = "internal-api")]
+    pub async fn invalidate_cached_file(&self, path: &str) -> Result<()> {
+        let (_, _, cache_path) = self.create_with_cache_path(path).await?;
+        self.invalidate_path(path, cache_path).await
+    }
+
+    async fn invalidate_path(&self, path: &str, cache_path: Option<String>) -> Result<()> {
         self.file_format_metadata_cache
             .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(path));
         if let (Some(cache), Some(cache_path)) = (

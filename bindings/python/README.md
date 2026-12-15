@@ -529,6 +529,33 @@ outputs that have not been handed off to the caller.
 Compact increments remain
 unsupported by the Rust committer and are rejected.
 
+### Reusing a catalog from a Python client
+
+Keep a `PaimonCatalog` for the lifetime of a client. Tables obtained from it
+share the catalog's FileIO caches. Each lookup can still see a new schema or
+snapshot. `table.schema_json()` returns the resolved Java TableSchema including
+field IDs and schema version.
+
+A REST client that needs to inspect table type, path or audit fields can use a
+single metadata request before choosing its table implementation.
+
+```python
+response = catalog.get_table_response(("db", "events"))
+table = catalog.table_from_rest_response(("db", "events"), response)
+```
+
+The returned table keeps the catalog's REST client, FileIO, tag cache and token
+refresh path. `initial_data_token=(properties, expires_at_millis)` lets a client
+reuse a valid data token. `rest_options()` returns the effective properties after
+server configuration. Use `config_required=False` with those merged properties
+when recreating a worker's catalog.
+
+For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
+schema_json, branch="main")` restores the captured schema using that catalog's
+FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+functions and persistent SQL views delegate to core. See `datafusion.pyi` for
+signatures and the JSON parameters of the Java REST objects.
+
 ### Tables resolved outside the Rust catalog
 
 `Table.from_resolved_schema(location, schema_json, *, database="default",

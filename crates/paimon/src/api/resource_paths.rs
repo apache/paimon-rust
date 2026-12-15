@@ -116,6 +116,15 @@ impl ResourcePaths {
         )
     }
 
+    /// Resolve a table by its catalog UUID.
+    pub fn table_by_id(&self, id: &str) -> String {
+        format!(
+            "{}/id/{}",
+            self.tables(None),
+            RESTUtil::encode_string(id).replace("%7E", "~")
+        )
+    }
+
     /// Get the latest table snapshot endpoint path, including an optional branch suffix.
     pub fn table_snapshot(&self, database_name: &str, table_name: &str) -> String {
         format!("{}/snapshot", self.table(database_name, table_name))

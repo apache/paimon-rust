@@ -175,3 +175,91 @@ def test_native_tag_ignore_existing_is_the_core_catalog_contract(transport):
     server.status, server.body = 409, {"resourceType": "TAG", "resourceName": "release"}
     native.create_tag("db.table", "release", ignore_if_exists=True)
     assert len(server.requests) == 1
+
+
+def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    assert catalog.get_database("d") == {}
+    schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[],
+                  partitionKeys=[], options={"bucket": "-1"})
+    catalog.create_table(("d", "t"), json.dumps(schema))
+    original = catalog.get_table("d.t")
+    document = json.loads(original.schema_json())
+    assert (document["id"], document["highestFieldId"]) == (0, 0)
+    with pytest.raises(CatalogError) as conflict:
+        catalog.create_table("d.t", json.dumps(schema))
+    assert (conflict.value.code, conflict.value.resource_type) == (409, "TABLE")
+    catalog.alter_table("d.t", json.dumps([dict(action="setOption", key="a", value="b")]))
+    assert json.loads(catalog.get_table("d.t").schema_json())["id"] == 1
+    restored = catalog.table_from_resolved_schema("d.t", original.location(), original.schema_json())
+    assert json.loads(restored.schema_json()) == document
+    catalog.rename_table("d.t", "d.u")
+    assert catalog.list_tables("d") == ["u"]
+    catalog.drop_table("d.u")
+    catalog.drop_database("d")
+    with pytest.raises(CatalogError) as missing:
+        catalog.get_database("d")
+    assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
+
+
+def test_catalog_reuses_one_rest_response(transport, tmp_path):
+    server, catalog = transport
+    server.body = dict(id="uuid", database="db", name="t", schemaId=7, owner="owner",
+                       path=str(tmp_path), isExternal=False, schema=dict(
+                           fields=[dict(id=0, name="id", type="INT")], partitionKeys=[],
+                           primaryKeys=[], options={"bucket": "-1"}))
+    response = catalog.get_table_response(("db", "t"))
+    assert json.loads(response)["owner"] == "owner"
+    table = catalog.table_from_rest_response(("db", "t"), response)
+    assert table.rest_table_uuid() == "uuid"
+    assert json.loads(table.schema_json())["id"] == 7
+    assert len(server.requests) == 1
+    with pytest.raises(ValueError):
+        catalog.table_from_rest_response("db.other", response)
+    assert len(server.requests) == 1
+    assert json.loads(catalog.get_table_by_id("u/+~"))["id"] == "uuid"
+    assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
+
+
+def test_catalog_rest_pagination_and_metadata(transport):
+    server, catalog = transport
+    server.body = {"tables": ["t"], "nextPageToken": "more"}
+    assert catalog.list_tables_paged("db", 1, "a+b", "t*") == (["t"], "more")
+    server.body = {"partitions": [{"spec": {"x": "a"}, "recordCount": 42}], "nextPageToken": "b"}
+    rows, token = catalog.list_partitions_paged("db.t", 1, "a")
+    assert json.loads(rows)[0]["recordCount"] == 42 and token == "b"
+    server.body = {"name": "db", "location": "file:///tmp/test", "options": {"k": "v"}, "owner": "u"}
+    assert catalog.get_database("db") == {"location": "file:///tmp/test", "k": "v", "owner": "u"}
+    server.body = {"filter": ["p"], "columnMasking": {"c": "m"}}
+    assert json.loads(catalog.auth_table_query("db.t", ["c"])) == server.body
+
+
+def test_rest_options_token_and_partition_lookups(transport):
+    server, catalog = transport
+    assert catalog.rest_options()["prefix"] == "tenant"
+    server.body = {"token": {"region": "us-east-1"}, "expiresAtMillis": 1234}
+    assert json.loads(catalog.load_table_token("db.t")) == server.body
+    server.body = {"partitions": [{"spec": {"x": "a"}}], "nextPageToken": "more"}
+    assert json.loads(catalog.list_partitions_by_names("db.t", [{"x": "a"}]))[0]["spec"] == {"x": "a"}
+    rows, token = catalog.list_partitions_by_filter_paged("db.t", "x = 'a'", 1, "next")
+    assert json.loads(rows)[0]["spec"] == {"x": "a"}
+    assert token == "more"
+    assert server.requests[-1][2]["filter"] == "x = 'a'"
+
+
+def test_persistent_view_lifecycle(transport):
+    server, catalog = transport
+    schema = {"fields": [{"id": 0, "name": "a", "type": "INT"}], "query": "SELECT 1 AS a"}
+    server.body = {}
+    catalog.create_view("db.v", json.dumps(schema))
+    assert server.requests[-1][2]["schema"]["query"] == schema["query"]
+    server.body = {"views": ["v"], "nextPageToken": "more"}
+    assert catalog.list_views_paged("db", 1) == (["v"], "more")
+    server.body = {"views": ["v"]}
+    assert catalog.list_views("db") == ["v"]
+    server.body = {"name": "v", "schema": schema}
+    assert json.loads(catalog.get_view("db.v"))["schema"]["query"] == schema["query"]
+    server.body = {}
+    catalog.drop_view("db.v")
+    assert server.requests[-1][0] == "DELETE"
