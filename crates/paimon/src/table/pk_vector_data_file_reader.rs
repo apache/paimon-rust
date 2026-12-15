@@ -34,7 +34,7 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array, ListArray};
 use futures::TryStreamExt;
 use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr};
 
-use crate::spec::{DataField, DataType};
+use crate::spec::DataField;
 use crate::table::data_file_reader::DataFileReader;
 use crate::table::source::{DataSplit, RowRange};
 use crate::vindex::pkvector::bucket::BucketActiveFile;
@@ -63,29 +63,21 @@ pub(crate) struct DataFilePkVectorReaderFactory {
 }
 
 impl DataFilePkVectorReaderFactory {
-    /// Configure `reader` to project the vector column only and capture the
-    /// vector dimension from the schema field. The field must be a fixed-length
-    /// `Vector` type; anything else is rejected as invalid.
+    /// Use the same dimension as query validation. For ARRAY<FLOAT> it comes
+    /// from the index options, and each non-null row must have that length.
     pub(crate) fn new(
         reader: DataFileReader,
         data_split: DataSplit,
         vector_field: DataField,
-    ) -> crate::Result<Self> {
-        let dimension = match vector_field.data_type() {
-            DataType::Vector(vector_type) => vector_type.length() as usize,
-            other => {
-                return Err(data_invalid(format!(
-                    "PK-vector reader requires a fixed-length Vector field, got {other:?}"
-                )));
-            }
-        };
+        dimension: usize,
+    ) -> Self {
         let reader = reader.with_read_type(vec![vector_field.clone()]);
-        Ok(Self {
+        Self {
             reader,
             data_split,
             vector_field,
             dimension,
-        })
+        }
     }
 
     /// Stream the vector column of `file` one Arrow batch at a time and return one
@@ -342,7 +334,7 @@ mod integration_tests {
     use crate::arrow::format::{FormatFileWriter, ParquetFormatWriter};
     use crate::io::FileIOBuilder;
     use crate::spec::stats::BinaryTableStats;
-    use crate::spec::{DataFileMeta, FloatType, VectorType};
+    use crate::spec::{DataFileMeta, DataType, FloatType, VectorType};
     use crate::table::schema_manager::SchemaManager;
     use crate::table::source::DataSplitBuilder;
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
@@ -490,7 +482,7 @@ mod integration_tests {
             read_fields.clone(),
             Vec::new(),
         );
-        let factory = DataFilePkVectorReaderFactory::new(reader, data_split, field).unwrap();
+        let factory = DataFilePkVectorReaderFactory::new(reader, data_split, field, 2);
         (factory, file_name.to_string())
     }
 

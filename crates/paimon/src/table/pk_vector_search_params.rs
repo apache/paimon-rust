@@ -36,6 +36,7 @@ pub(super) struct PkVectorSearchParams {
     pub(super) concurrency: usize,
     pub(super) vector_options: VectorIndexOptions,
     pub(super) vector_field: DataField,
+    pub(super) dimension: Option<usize>,
     pub(super) skip_exact_fallback: bool,
     pub(super) refine_factor: usize,
     pub(super) indexed_limit: usize,
@@ -147,16 +148,19 @@ impl PkVectorSearchParams {
         } else {
             core.vector_index_search_mode()?
         };
-        if let Some(kind) = vector_options.index_type.as_deref() {
-            if let Some(dimension) = resolved_query_dimension(
+        let dimension = if let Some(kind) = vector_options.index_type.as_deref() {
+            resolved_query_dimension(
                 &vector_options.options,
                 &configuration.query_options,
                 kind,
                 &vector_field,
-            )? {
-                for query in queries {
-                    validate_query(query, dimension)?;
-                }
+            )?
+        } else {
+            None
+        };
+        if let Some(dimension) = dimension {
+            for query in queries {
+                validate_query(query, dimension)?;
             }
         }
         Ok(Self {
@@ -164,6 +168,7 @@ impl PkVectorSearchParams {
             concurrency: core.global_index_thread_num()?,
             vector_options,
             vector_field,
+            dimension,
             skip_exact_fallback: search_mode == GlobalIndexSearchMode::Fast,
             refine_factor,
             indexed_limit,

@@ -495,6 +495,7 @@ async fn search_pk_raw_candidates_batch_with_plan(
     // per-query bounded heaps (all queries share one stream).
     let reader_for_factory = reader.clone();
     let vector_field_for_factory = vector_field.clone();
+    let dimension = params.dimension;
     // The plan's own per-file selection, so an exact fallback reads only the rows an
     // engine-supplied split allows. `is_excluded` still rejects on top of it, but it
     // cannot un-read a row.
@@ -523,7 +524,12 @@ async fn search_pk_raw_candidates_batch_with_plan(
                     .cloned()
             });
             Box::pin(async move {
-                let factory = DataFilePkVectorReaderFactory::new(reader, data_split, vector_field)?;
+                let dimension = dimension.ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!("Missing PK vector dimension for '{}'", vector_field.name()),
+                    source: None,
+                })?;
+                let factory =
+                    DataFilePkVectorReaderFactory::new(reader, data_split, vector_field, dimension);
                 let query_refs: Vec<&[f32]> = owned_queries.iter().map(|q| q.as_slice()).collect();
                 factory
                     .search_file(
