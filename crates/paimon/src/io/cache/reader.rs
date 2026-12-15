@@ -283,13 +283,39 @@ impl CachedFileReader {
     }
 
     pub(crate) async fn read_full(&self) -> crate::Result<Bytes> {
-        if self.file_size == 0 {
-            return Ok(Bytes::new());
+        self.read_full_inner(false).await
+    }
+
+    pub(crate) async fn read_full_with_size_hint(&self) -> crate::Result<Bytes> {
+        self.read_full_inner(true).await
+    }
+
+    async fn cached_full(&self, size_is_hint: bool) -> crate::Result<Option<Bytes>> {
+        if size_is_hint {
+            match self.cache.file_size(&self.path, &self.read_token).await {
+                Some(size) if size != self.file_size => {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "File '{}' has length {size}, expected {}",
+                            self.path, self.file_size
+                        ),
+                        source: None,
+                    });
+                }
+                // A full block can be a prefix. Only a short native block proves EOF.
+                None if self.file_size.is_multiple_of(self.cache.block_size())
+                    || matches!(self.cache.backend, CacheBackend::External(_)) =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
-        if let Some(payload) = self.read_cached_range(0..self.file_size).await {
-            self.cache
-                .put_file_size(&self.path, self.file_size, &self.read_token)
-                .await;
+        Ok(self.read_cached_range(0..self.file_size).await)
+    }
+
+    async fn read_full_inner(&self, size_is_hint: bool) -> crate::Result<Bytes> {
+        if let Some(payload) = self.cached_full(size_is_hint).await? {
             return Ok(payload);
         }
 
@@ -297,9 +323,10 @@ impl CachedFileReader {
         let load_lock = self.cache.block_load_lock(&first_key).await;
         let load_guard = load_lock.lock().await;
         let _shared_guard = self.cache.shared_load_lock(&first_key).await;
-        let result = if let Some(payload) = self.read_cached_range(0..self.file_size).await {
-            Ok(payload)
-        } else {
+        let result = async {
+            if let Some(payload) = self.cached_full(size_is_hint).await? {
+                return Ok(payload);
+            }
             match self.delegate.read(0..self.file_size).await {
                 Ok(payload) if payload.len() as u64 == self.file_size => {
                     let chunk_size = usize::try_from(self.cache.block_size()).map_err(|_| {
@@ -319,6 +346,9 @@ impl CachedFileReader {
                             .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
                             .await;
                     }
+                    self.cache
+                        .put_file_size(&self.path, self.file_size, &self.read_token)
+                        .await;
                     Ok(payload)
                 }
                 Ok(payload) => Err(crate::Error::DataInvalid {
@@ -332,16 +362,12 @@ impl CachedFileReader {
                 }),
                 Err(error) => Err(error),
             }
-        };
+        }
+        .await;
         drop(load_guard);
         self.cache
             .release_block_load_lock(&first_key, &load_lock)
             .await;
-        if result.is_ok() {
-            self.cache
-                .put_file_size(&self.path, self.file_size, &self.read_token)
-                .await;
-        }
         result
     }
 
@@ -1311,6 +1337,28 @@ mod tests {
         let reader = CachedFileReader::new(Arc::new(ShortReader), "snapshot-1", 8, cache);
 
         assert!(reader.read(2..4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_full_read_rechecks_size_after_waiting_for_load() {
+        let cache = test_cache();
+        let delegate = Arc::new(CountingReader {
+            data: Bytes::from_static(b"manifest"),
+            reads: AtomicUsize::new(0),
+        });
+        let path = "manifest-test";
+        let reader = CachedFileReader::new(delegate.clone(), path, 4, cache.clone());
+        let key = cache.block_key(path, 0);
+        let lock = cache.block_load_lock(&key).await;
+        let guard = lock.lock().await;
+        let mut read = std::pin::pin!(reader.read_full_with_size_hint());
+        assert!(futures::poll!(&mut read).is_pending());
+        cache.put_file_size(path, 8, &reader.read_token).await;
+        drop(guard);
+
+        assert!(matches!(read.await, Err(crate::Error::DataInvalid { .. })));
+        assert_eq!(delegate.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.file_size(path, &reader.read_token).await, Some(8));
     }
 
     #[tokio::test]

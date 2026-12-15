@@ -1831,7 +1831,7 @@ impl InputFile {
                     cache.clone(),
                     read_token,
                 )
-                .read_full()
+                .read_full_with_size_hint()
                 .await?
             }
             _ => reader.read(0..size).await?,
@@ -2322,15 +2322,40 @@ mod file_action_test {
                         .write(Bytes::from_static(b"manifest"))
                         .await
                         .unwrap();
-                    let error = input.read_with_size(size).await.unwrap_err();
-                    assert!(
-                        matches!(error, Error::DataInvalid { .. }),
-                        "{mode}: {error}"
-                    );
-                    assert_eq!(input.read().await.unwrap().as_ref(), b"manifest", "{mode}");
+                    // Repeat after warming the cache, including an exact block boundary.
+                    for state in ["cold", "warm"] {
+                        let error = input.read_with_size(size).await.unwrap_err();
+                        assert!(
+                            matches!(error, Error::DataInvalid { .. }),
+                            "{mode} {state}: {error}"
+                        );
+                        assert_eq!(input.read().await.unwrap().as_ref(), b"manifest", "{mode}");
+                    }
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_cached_prefix_does_not_establish_file_size() {
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
+            .build()
+            .unwrap();
+        let path = "memory:/prefix/manifest-test";
+        io.new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        let input = io.new_input(path).unwrap();
+        assert_eq!(input.read_prefix_with_cache(8, 4).await.unwrap(), "mani");
+        assert!(matches!(
+            input.read_with_size(4).await,
+            Err(Error::DataInvalid { .. })
+        ));
+        assert_eq!(input.read().await.unwrap(), "manifest");
     }
 
     #[tokio::test]
