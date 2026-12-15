@@ -1809,32 +1809,19 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
-    /// Read an immutable file using its recorded length, without a status request.
+    /// Read an immutable file using its recorded length, normally without a status request.
     ///
     /// `size` must be the exact object length, not an upper or lower bound. Storage
     /// metadata is checked when the read reports it; otherwise the length is trusted
     /// for cache framing, and an understated length can cache a prefix as a full file.
     pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
-        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let reader = SizeCheckedReader {
-            reader: op.reader(&relative_path).await?,
-            path: self.path.clone(),
-            size,
-        };
-        let bytes = match (&self.cache, cache_path) {
-            (Some(cache), Some(path)) => {
-                let read_token = cache.read_token(&path);
-                CachedFileReader::new_with_token(
-                    Arc::new(reader),
-                    path,
-                    size,
-                    cache.clone(),
-                    read_token,
-                )
-                .read_full_with_size_hint()
-                .await?
-            }
-            _ => reader.read(0..size).await?,
+        // Don't let a corrupt manifest length drive an unbounded cache allocation.
+        // This limits the hint, not the size of a valid file.
+        const MAX_FULL_READ_HINT: u64 = 64 * 1024 * 1024;
+        let bytes = if size > MAX_FULL_READ_HINT {
+            self.read().await?
+        } else {
+            self.read_with_size_hint(size).await?
         };
         if bytes.len() as u64 != size {
             return Err(Error::DataInvalid {
@@ -1847,6 +1834,30 @@ impl InputFile {
             });
         }
         Ok(bytes)
+    }
+
+    async fn read_with_size_hint(&self, size: u64) -> crate::Result<Bytes> {
+        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
+        let reader = SizeCheckedReader {
+            reader: op.reader(&relative_path).await?,
+            path: self.path.clone(),
+            size,
+        };
+        match (&self.cache, cache_path) {
+            (Some(cache), Some(path)) => {
+                let read_token = cache.read_token(&path);
+                CachedFileReader::new_with_token(
+                    Arc::new(reader),
+                    path,
+                    size,
+                    cache.clone(),
+                    read_token,
+                )
+                .read_full_with_size_hint()
+                .await
+            }
+            _ => reader.read(0..size).await,
+        }
     }
 
     /// Open an immutable file using the length recorded in its manifest.

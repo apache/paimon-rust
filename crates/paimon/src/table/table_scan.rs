@@ -5245,10 +5245,29 @@ mod tests {
                         .unwrap();
                     assert_eq!(bytes.as_ref(), b"manifest");
                 }
+                {
+                    let mut requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), if cached { 1 } else { 3 });
+                    assert!(requests.iter().all(|(method, range)| {
+                        *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                    }));
+                    requests.clear();
+                }
+
+                // A corrupt size must not determine the allocation or the GET range.
+                let input = file_io.new_input("file:///manifest-oversized").unwrap();
+                assert!(matches!(
+                    input.read_with_size(65 * 1024 * 1024).await,
+                    Err(crate::Error::DataInvalid { .. })
+                ));
+                assert_eq!(input.read().await.unwrap(), "manifest");
                 let requests = requests.lock().unwrap();
-                assert_eq!(requests.len(), if cached { 1 } else { 3 });
-                assert!(requests.iter().all(|(method, range)| {
-                    *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                assert!(requests.iter().any(|(method, _)| *method == Method::GET));
+                assert!(requests.iter().all(|(_, range)| {
+                    matches!(
+                        range.as_deref(),
+                        None | Some("bytes=0-7") | Some("bytes=0-")
+                    )
                 }));
             }
         }
