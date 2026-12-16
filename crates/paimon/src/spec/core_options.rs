@@ -94,6 +94,7 @@ const STATS_MODE_SUFFIX: &str = "stats-mode";
 const ROW_TRACKING_ENABLED_OPTION: &str = "row-tracking.enabled";
 const ROW_TRACKING_PARTITION_GROUP_ON_COMMIT_OPTION: &str =
     "row-tracking.partition-group-on-commit";
+const PK_CLUSTERING_OVERRIDE_OPTION: &str = "pk-clustering-override";
 const CLUSTERING_INCREMENTAL_OPTION: &str = "clustering.incremental";
 const COMPACTION_MIN_FILE_NUM_OPTION: &str = "compaction.min.file-num";
 const COMPACTION_SMALL_FILE_RATIO_OPTION: &str = "compaction.small-file-ratio";
@@ -1606,8 +1607,59 @@ impl<'a> CoreOptions<'a> {
     /// Whether clustering replaces the primary-key sort order.
     pub fn pk_clustering_override(&self) -> bool {
         self.options
-            .get("pk-clustering-override")
+            .get(PK_CLUSTERING_OVERRIDE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Java CoreOptions.clusteringColumns uses the legacy key only when the
+    /// canonical key is absent. String.split(",") drops trailing empty tokens
+    /// before String.trim() strips characters through U+0020.
+    pub(super) fn clustering_columns(&self) -> Vec<&str> {
+        let columns = self
+            .options
+            .get("clustering.columns")
+            .or_else(|| self.options.get("sink.clustering.by-columns"))
+            .map_or("", |s| s.trim_end_matches(','));
+        if columns.is_empty() {
+            return Vec::new();
+        }
+        columns
+            .split(',')
+            .map(|name| name.trim_matches(|c| c <= ' '))
+            .collect()
+    }
+
+    pub(super) fn validate_clustering_flags(&self, has_primary_keys: bool) -> crate::Result<()> {
+        // Java parses these flags strictly when validating a table schema.
+        let flag = |key: &str, default| match self.options.get(key) {
+            None => Ok(default),
+            Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+            Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+            Some(v) => Err(crate::Error::ConfigInvalid {
+                message: format!("Option '{key}' must be true or false, got '{v}'"),
+            }),
+        };
+        if !flag(PK_CLUSTERING_OVERRIDE_OPTION, false)? {
+            return Ok(());
+        }
+        let deletion_vectors = flag(DELETION_VECTORS_ENABLED_OPTION, false)?;
+        if !flag(CLUSTERING_INCREMENTAL_OPTION, false)? {
+            return Ok(());
+        }
+        let message = if has_primary_keys {
+            "Cannot define primary-key for incremental clustering table."
+        } else if self.bucket() == -1 {
+            return Ok(());
+        } else if flag("bucket-append-ordered", true)? {
+            "bucket-append-ordered must be false for incremental clustering table."
+        } else if deletion_vectors {
+            "Cannot enable deletion-vectors for incremental clustering table which bucket is not -1."
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::ConfigInvalid {
+            message: message.into(),
+        })
     }
 
     /// Whether incremental clustering is enabled. Default is false.
