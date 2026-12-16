@@ -205,9 +205,9 @@ impl PyTable {
         self.inner.location().to_string()
     }
 
-    /// REST catalog table identity used by callers with an already resolved schema.
-    fn rest_table_uuid(&self) -> Option<&str> {
-        self.inner.rest_table_uuid()
+    /// Java Table.uuid(), including the filesystem fallback for unregistered tables.
+    fn uuid(&self, py: Python<'_>) -> PyResult<String> {
+        execute(py, self.inner.uuid())
     }
 
     /// Full Java TableSchema, including version, schema ID, field IDs and time.
@@ -400,16 +400,6 @@ impl PyTable {
         let branches =
             paimon::table::BranchManager::new(table.file_io().clone(), table.location().to_owned());
         execute(py, branches.rename_branch(source, target))
-    }
-
-    /// Read partition statistics from manifests, including distinct partitions
-    /// that share the same displayed partition spec.
-    fn filesystem_partitions_json(&self, py: Python<'_>) -> PyResult<String> {
-        let rows = execute(
-            py,
-            paimon::catalog::list_partitions_from_file_system(&self.inner),
-        )?;
-        serde_json::to_string(&rows).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {

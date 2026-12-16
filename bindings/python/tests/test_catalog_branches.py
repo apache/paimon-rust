@@ -389,7 +389,12 @@ def test_filesystem_branch_ddl(tmp_path):
     native.create_branch("db.t", "dev")
     assert native.list_branches("db.t") == ["dev"]
     assert native.get_table("db.t$branch_dev").branch() == "dev"
-    with pytest.raises(NotImplementedError, match="branch management"):
+    with pytest.raises(CatalogError, match="no snapshot"):
         native.fast_forward("db.t", "dev")
+    with pytest.raises(CatalogError, match="current branch"):
+        native.fast_forward("db.t$branch_dev", "dev")
+    with pytest.raises(CatalogError) as missing:
+        native.fast_forward("db.t", "missing")
+    assert (missing.value.code, missing.value.resource_type) == (404, "BRANCH")
     native.drop_branch("db.t", "dev")
     assert native.list_branches("db.t") == []

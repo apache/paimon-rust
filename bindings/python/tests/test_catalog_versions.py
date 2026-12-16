@@ -41,8 +41,10 @@ def transport():
             body = json.loads(self.rfile.read(size)) if size else None
             self.server.requests.append((self.command, self.path, body))
             assert self.headers["Authorization"] == "Bearer token"
-            data = self.server.body
-            if data is None and self.server.status == 200:
+            status, data = self.server.status, self.server.body
+            if callable(data):
+                status, data = data(urlsplit(self.path).path)
+            if data is None and status == 200:
                 path = urlsplit(self.path).path
                 if path.endswith("/snapshot"):
                     data = {"snapshot": dict(snapshot=SNAPSHOT, recordCount=0, fileCount=2,
@@ -53,7 +55,7 @@ def transport():
                     data = dict(tagName="release", snapshot=SNAPSHOT, tagCreateTime=123,
                                 tagTimeRetained="2 d")
             output = data.encode() if isinstance(data, str) else json.dumps(data).encode()
-            self.send_response(self.server.status)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(output)))
             self.end_headers()
             self.wfile.write(output)
@@ -222,7 +224,7 @@ def test_catalog_reuses_one_rest_response(transport, tmp_path):
     response = catalog.get_table_response(("db", "t"))
     assert json.loads(response)["owner"] == "owner"
     table = catalog.table_from_rest_response(("db", "t"), response)
-    assert table.rest_table_uuid() == "uuid"
+    assert table.uuid() == "uuid"
     assert json.loads(table.schema_json())["id"] == 7
     assert len(server.requests) == 1
     with pytest.raises(ValueError):
@@ -243,6 +245,27 @@ def test_catalog_rest_pagination_and_metadata(transport):
     assert catalog.get_database("db") == {"location": "file:///tmp/test", "k": "v", "owner": "u"}
     server.body = {"filter": ["p"], "columnMasking": {"c": "m"}}
     assert json.loads(catalog.auth_table_query("db.t", ["c"])) == server.body
+
+
+@pytest.mark.parametrize("pattern", [None, "dt=*"])
+def test_partition_page_uses_catalog_fallback_on_501(transport, tmp_path, pattern):
+    server, catalog = transport
+
+    def reply(path):
+        if path.endswith("/partitions"):
+            return 501, {"message": "no partition endpoint"}
+        return 200, dict(id="uuid", database="db", name="t", schemaId=0,
+                         path=str(tmp_path), isExternal=True, schema=dict(
+                             fields=[dict(id=0, name="dt", type="STRING")],
+                             partitionKeys=["dt"], primaryKeys=[], options={"bucket": "-1"}))
+
+    server.body = reply
+    assert catalog.list_partitions_paged("db.t", 5, None, pattern) == ("[]", None)
+    assert [urlsplit(path).path.split("/")[-1] for _, path, _ in server.requests] == [
+        "partitions", "t"
+    ]
+    if pattern:
+        assert parse_qs(urlsplit(server.requests[0][1]).query)["partitionNamePattern"] == [pattern]
 
 
 def test_rest_options_token_and_partition_lookups(transport):

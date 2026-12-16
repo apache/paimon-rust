@@ -74,12 +74,15 @@ impl PaimonCatalog {
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
     }
 
-    fn rest(&self) -> PyResult<&RESTApi> {
+    fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
         self.catalog
             .as_any()
             .and_then(|catalog| catalog.downcast_ref::<RESTCatalog>())
-            .map(RESTCatalog::api)
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a REST catalog"))
+    }
+
+    fn rest(&self) -> PyResult<&RESTApi> {
+        Ok(self.rest_catalog()?.api())
     }
 }
 
@@ -253,7 +256,7 @@ impl PaimonCatalog {
 
     /// Effective options after applying REST defaults and overrides.
     fn rest_options(&self) -> PyResult<Properties> {
-        Ok(self.rest()?.options().to_map().clone())
+        Ok(self.rest_catalog()?.options().to_map().clone())
     }
 
     fn load_table_token(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -317,22 +320,6 @@ impl PaimonCatalog {
         Ok(PyTable::new(Arc::new(table)))
     }
 
-    fn invalidate_files(&self, py: Python<'_>, paths: Vec<String>) -> PyResult<()> {
-        let io = self.filesystem()?.file_io();
-        execute(py, async {
-            for path in paths {
-                io.invalidate_cached_file(&path).await?;
-            }
-            Ok(())
-        })
-    }
-
-    fn invalidate_table(&self, identifier: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.catalog
-            .invalidate_table(&catalog_identifier(identifier)?);
-        Ok(())
-    }
-
     #[pyo3(signature = (max_results=None, page_token=None, database_name_pattern=None))]
     fn list_databases_paged(
         &self,
@@ -343,8 +330,11 @@ impl PaimonCatalog {
     ) -> PyResult<StringPage> {
         let result = execute(
             py,
-            self.rest()?
-                .list_databases_paged(max_results, page_token, database_name_pattern),
+            self.rest_catalog()?.list_databases_paged(
+                max_results,
+                page_token,
+                database_name_pattern,
+            ),
         )?;
         Ok((result.elements, result.next_page_token))
     }
@@ -365,15 +355,6 @@ impl PaimonCatalog {
     }
 
     fn get_database(&self, py: Python<'_>, name: &str) -> PyResult<Properties> {
-        if let Ok(api) = self.rest() {
-            let response = execute(py, api.get_database(name))?;
-            let mut options = response.options;
-            if let Some(location) = response.location {
-                options.insert("location".to_string(), location);
-            }
-            response.audit.put_audit_options_to(&mut options);
-            return Ok(options);
-        }
         Ok(execute(py, self.catalog.get_database(name))?.options)
     }
 
@@ -519,20 +500,17 @@ impl PaimonCatalog {
         partition_name_pattern: Option<&str>,
     ) -> PyResult<(String, Option<String>)> {
         let id = catalog_table_identifier(identifier)?;
-        if let Ok(api) = self.rest() {
+        if let Some(pattern) = partition_name_pattern {
+            let rest = self.rest_catalog()?;
             return page(execute(
                 py,
-                api.list_partitions_paged(&id, max_results, page_token, partition_name_pattern),
+                rest.list_partitions_by_pattern(&id, max_results, page_token, Some(pattern)),
             )?);
-        }
-        if partition_name_pattern.is_some() || max_results.is_some() || page_token.is_some() {
-            return Err(PyNotImplementedError::new_err(
-                "Filesystem partition pagination requires client-side filtering",
-            ));
         }
         page(execute(
             py,
-            self.catalog.list_partitions_paged(&id, None, None),
+            self.catalog
+                .list_partitions_paged(&id, max_results, page_token),
         )?)
     }
 
@@ -753,11 +731,18 @@ impl PaimonCatalog {
             max_results,
             page_token,
         };
-        page(execute(py, self.rest()?.list_permissions_paged(&request))?)
+        page(execute(
+            py,
+            self.rest_catalog()?.list_permissions_paged(&request),
+        )?)
     }
 
     fn grant_permission(&self, py: Python<'_>, assignment_json: &str) -> PyResult<()> {
-        execute(py, self.rest()?.grant_permission(&decode(assignment_json)?))
+        execute(
+            py,
+            self.rest_catalog()?
+                .grant_permission(&decode(assignment_json)?),
+        )
     }
 
     fn revoke_permission(
@@ -769,7 +754,7 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         execute(
             py,
-            self.rest()?
+            self.rest_catalog()?
                 .revoke_permission(&decode(resource_json)?, access, principal),
         )
     }
@@ -797,11 +782,17 @@ impl PaimonCatalog {
             max_results,
             page_token,
         };
-        page(execute(py, self.rest()?.list_policies_paged(&request))?)
+        page(execute(
+            py,
+            self.rest_catalog()?.list_policies_paged(&request),
+        )?)
     }
 
     fn create_policy(&self, py: Python<'_>, policy_json: &str) -> PyResult<()> {
-        execute(py, self.rest()?.create_policy(&decode(policy_json)?))
+        execute(
+            py,
+            self.rest_catalog()?.create_policy(&decode(policy_json)?),
+        )
     }
 
     #[pyo3(signature = (resource_json, policy_type, principal, column=None, ignore_if_not_exists=false))]
@@ -816,7 +807,7 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         execute(
             py,
-            self.rest()?.drop_policy(
+            self.rest_catalog()?.drop_policy(
                 &decode(resource_json)?,
                 policy_type.parse().map_err(to_catalog_py_err)?,
                 principal,
@@ -845,7 +836,7 @@ impl PaimonCatalog {
         .map_err(to_catalog_py_err)
     }
 
-    /// Delete branch metadata through the REST catalog.
+    /// Delete branch metadata through its owning catalog.
     fn drop_branch(
         &self,
         py: Python<'_>,
@@ -857,7 +848,7 @@ impl PaimonCatalog {
             .map_err(to_catalog_py_err)
     }
 
-    /// Fast-forward the identifier's current branch through the REST catalog.
+    /// Fast-forward the identifier's current branch through its owning catalog.
     fn fast_forward(
         &self,
         py: Python<'_>,
@@ -869,7 +860,7 @@ impl PaimonCatalog {
             .map_err(to_catalog_py_err)
     }
 
-    /// List branch names in REST server order.
+    /// List branch names in catalog order.
     fn list_branches(
         &self,
         py: Python<'_>,

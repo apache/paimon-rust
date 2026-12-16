@@ -534,7 +534,15 @@ unsupported by the Rust committer and are rejected.
 Keep a `PaimonCatalog` for the lifetime of a client. Tables obtained from it
 share the catalog's FileIO caches. Each lookup can still see a new schema or
 snapshot. `table.schema_json()` returns the resolved Java TableSchema including
-field IDs and schema version.
+field IDs and schema version. `table.uuid()` returns the catalog registration
+UUID, including for REST external tables. For filesystem tables it joins the
+full table name and the earliest schema file's modification time in milliseconds
+with a dot, matching Java `AbstractFileStoreTable.uuid()`.
+
+Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
+the bucket count and last file creation time. A filesystem catalog returns one
+page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
+the catalog manages the table's partitions.
 
 A REST client that needs to inspect table type, path or audit fields can use a
 single metadata request before choosing its table implementation.
@@ -584,11 +592,14 @@ without reading a branch schema file. Omit it to retain the original branch.
 Cached time-travel resolution is discarded so the supplied options select the
 snapshot, with the externally resolved fields preserved.
 
-REST catalogs also expose `create_branch(identifier, branch, from_tag=None)`,
+Both catalogs expose `create_branch(identifier, branch, from_tag=None)`,
 `drop_branch(identifier, branch)`, `fast_forward(identifier, branch)` and
-`list_branches(identifier)`. These delegate to core REST catalog operations and
-release the GIL while waiting for requests. Creation without a tag creates an
-empty branch, as in Java. REST branch rename is unsupported.
+`list_branches(identifier)`. Creation without a tag creates an empty branch.
+Filesystem fast-forward copies the source branch's schemas, snapshots and tags
+into the identifier's current branch. When histories diverge it replaces the
+target history from the source's earliest snapshot onward. Run it without
+concurrent writes to the target. REST catalogs delegate to the server and do
+not support branch rename.
 
 REST authentication also supports explicit `dlf.signing-algorithm=openapi-v4`.
 Rust core signs ACS4-HMAC-SHA256 requests with the same canonical request,

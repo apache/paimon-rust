@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
+import os
 import shutil
 from pathlib import Path
 
@@ -62,6 +64,19 @@ def test_branch_identity_and_read(branch_tables):
         batches = builder.new_read().read(plan.splits())
         assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == expected
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
+
+
+def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = root / "schema" / "schema-0"
+    os.utime(schema, (1700000000, 1700000000))
+    assert main.uuid() == "bdb.t.1700000000000"
+    branch = root / "branch" / "branch-blue" / "schema"
+    schema = branch / "schema-0"
+    schema.rename(branch / "schema-3")
+    os.utime(branch / "schema-3", (1700000123, 1700000123))
+    assert blue.uuid() == "bdb.t$branch_blue.1700000123000"
 
 
 def test_branch_snapshots_are_isolated(branch_tables):
@@ -113,6 +128,54 @@ def test_branch_write_commit_keeps_main_history(tmp_path, branch_tables, branch,
         assert empty.latest_snapshot() is None
     else:
         assert blue.latest_snapshot().id() == 1
+
+
+def test_fast_forward_replaces_cached_metadata_and_preserves_source(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path), "local-cache.enabled": "true"})
+    main = catalog.get_table("bdb.t")
+    assert main.latest_snapshot().id() == 2
+    builder = blue.new_batch_write_builder()
+    writer, committer = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch(
+            [[3], ["branch"]], schema=pa.schema([("id", pa.int32()), ("dt", pa.string())])
+        ))
+        committer.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        committer.close()
+    blue.create_tag("release", 2, time_retained="1 d")
+    root = Path(main.location())
+    branch = root / "branch" / "branch-blue"
+    # The source and destination now have different commits at snapshot 2.
+    (branch / "snapshot" / "LATEST").write_text("1")
+    catalog.fast_forward("bdb.t", "blue")
+    assert main.latest_snapshot().uuid() == blue.latest_snapshot().uuid()
+    assert main.list_tag_names() == ["blue", "release"]
+    assert (root / "tag" / "tag-release").read_bytes() == (branch / "tag" / "tag-release").read_bytes()
+    assert (root / "snapshot" / "LATEST").read_text() == "2"
+    assert (root / "snapshot" / "EARLIEST").read_text() == "1"
+    for table in (catalog.get_table("bdb.t"), blue):
+        reader = table.new_read_builder()
+        batches = reader.new_read().read(reader.new_scan().plan().splits())
+        assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == [1, 3]
+    # Once the target is a prefix, retries preserve its own tags.
+    main.create_tag("local", 2)
+    catalog.fast_forward("bdb.t", "blue")
+    assert "local" in main.list_tag_names()
+
+
+def test_fast_forward_rejects_gaps_before_changing_current_branch(tmp_path, branch_tables):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    snapshots = Path(blue.location()) / "branch" / "branch-blue" / "snapshot"
+    third = json.loads((snapshots / "snapshot-1").read_text())
+    (snapshots / "snapshot-3").write_text(json.dumps(dict(third, id=3)))
+    with pytest.raises(CatalogError, match="Missing snapshot"):
+        catalog.fast_forward("bdb.t", "blue")
+    assert main.latest_snapshot().id() == 2
+    assert main.list_tag_names() == ["main"]
 
 
 def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
@@ -171,6 +234,19 @@ def test_invalid_branch_and_system_table_identifiers_do_not_read_main(branch_tab
     catalog = PaimonCatalog({"warehouse": str(Path(main.location()).parent.parent)})
     with pytest.raises(ValueError):
         catalog.get_table("bdb.t" + suffix)
+
+
+def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
+    # Java's filesystem catalog returns every partition in a single page.
+    assert token is None
+    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
+    part, = json.loads(rows)
+    assert part["spec"] == {"dt": "blue"}
+    assert part["recordCount"] == part["fileCount"] == 1
+    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
 
 
 def test_branch_partition_statistics_are_isolated(branch_tables):
