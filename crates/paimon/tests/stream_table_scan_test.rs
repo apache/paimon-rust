@@ -519,10 +519,10 @@ async fn initial_lookup_and_full_compaction_select_java_levels_only_once() {
             table.location(),
             snapshot.delta_manifest_list()
         );
-        for meta in ManifestList::read(table.file_io(), &list_path)
+        let mut metas = ManifestList::read(table.file_io(), &list_path)
             .await
-            .unwrap()
-        {
+            .unwrap();
+        for meta in &mut metas {
             let path = format!("{}/manifest/{}", table.location(), meta.file_name());
             let entries = Manifest::read(table.file_io(), &path).await.unwrap();
             let entries: Vec<ManifestEntry> = entries
@@ -536,7 +536,21 @@ async fn initial_lookup_and_full_compaction_select_java_levels_only_once() {
             Manifest::write(table.file_io(), &path, &entries)
                 .await
                 .unwrap();
+            let size = table
+                .file_io()
+                .new_input(&path)
+                .unwrap()
+                .metadata()
+                .await
+                .unwrap()
+                .size;
+            let mut value = serde_json::to_value(&*meta).unwrap();
+            value["_FILE_SIZE"] = size.into();
+            *meta = serde_json::from_value(value).unwrap();
         }
+        ManifestList::write(table.file_io(), &list_path, &metas)
+            .await
+            .unwrap();
     }
     for (producer, levels, expected) in [
         ("lookup", None, vec![(1, 10), (2, 20)]),

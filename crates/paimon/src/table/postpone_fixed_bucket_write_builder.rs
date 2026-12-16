@@ -325,6 +325,14 @@ mod tests {
         let mut meta = serde_json::to_value(&metas[0]).unwrap();
         meta["_NUM_ADDED_FILES"] = serde_json::json!(entries.len());
         meta["_TOTAL_BUCKETS"] = serde_json::Value::Null;
+        let size = io
+            .new_input(&manifest_path)
+            .unwrap()
+            .metadata()
+            .await
+            .unwrap()
+            .size;
+        meta["_FILE_SIZE"] = serde_json::json!(size);
         metas[0] = serde_json::from_value(meta).unwrap();
         ManifestList::write(&io, &list_path, &metas).await.unwrap();
         let error = table
