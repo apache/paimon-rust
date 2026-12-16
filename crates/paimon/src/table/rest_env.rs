@@ -389,7 +389,7 @@ impl RESTEnv {
 
     // Keep the REST construction inputs explicit, including the optional initial token.
     #[allow(clippy::too_many_arguments)]
-    async fn build_table_with_token(
+    pub(crate) async fn build_table_with_token(
         identifier: &Identifier,
         response: crate::api::GetTableResponse,
         api: Arc<RESTApi>,

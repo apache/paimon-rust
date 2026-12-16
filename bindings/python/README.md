@@ -529,13 +529,51 @@ outputs that have not been handed off to the caller.
 Compact increments remain
 unsupported by the Rust committer and are rejected.
 
+### Reusing a catalog from a Python client
+
+Keep a `PaimonCatalog` for the lifetime of a client. Tables obtained from it
+share the catalog's FileIO caches. Each lookup can still see a new schema or
+snapshot. `table.schema_json()` returns the resolved Java TableSchema including
+field IDs and schema version. `table.uuid()` returns the catalog registration
+UUID, including for REST external tables. For filesystem tables it joins the
+full table name and the earliest schema file's modification time in milliseconds
+with a dot, matching Java `AbstractFileStoreTable.uuid()`.
+
+Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
+the bucket count and last file creation time. A filesystem catalog returns one
+page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
+the catalog manages the table's partitions.
+
+A REST client that needs to inspect table type, path or audit fields can use a
+single metadata request before choosing its table implementation.
+
+```python
+response = catalog.get_table_response(("db", "events"))
+table = catalog.table_from_rest_response(("db", "events"), response)
+```
+
+The returned table keeps the catalog's REST client, FileIO, tag cache and token
+refresh path. `initial_data_token=(properties, expires_at_millis)` lets a client
+reuse a valid data token. `rest_options()` returns the effective properties after
+server configuration. Use `config_required=False` with those merged properties
+when recreating a worker's catalog.
+
+For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
+schema_json, branch=None)` restores the captured schema using that catalog's
+FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+functions and persistent SQL views delegate to core. See `datafusion.pyi` for
+signatures and the JSON parameters of the Java REST objects.
+
 ### Tables resolved outside the Rust catalog
 
 `Table.from_resolved_schema(location, schema_json, *, database="default",
-table="table", branch="main", options=None)` accepts a Java-format TableSchema
+table="table", branch=None, options=None)` accepts a Java-format TableSchema
 JSON document. It preserves the supplied fields, field IDs and complete table
 options, including removed options, without reloading a catalog schema.
-`options` configures FileIO; `branch` selects the snapshot/schema/tag namespace.
+`options` configures FileIO. Both filesystem constructors infer the branch from
+a `$branch_<name>` suffix and default to `main` for an unqualified name.
+An explicit `branch` selects the snapshot, schema and tag namespace and must
+match any suffix.
 
 Use `new_read_builder()` without extra options to keep that resolved schema.
 Snapshot selectors in the schema's options still select the requested snapshot.
@@ -554,11 +592,14 @@ without reading a branch schema file. Omit it to retain the original branch.
 Cached time-travel resolution is discarded so the supplied options select the
 snapshot, with the externally resolved fields preserved.
 
-REST catalogs also expose `create_branch(identifier, branch, from_tag=None)`,
+Both catalogs expose `create_branch(identifier, branch, from_tag=None)`,
 `drop_branch(identifier, branch)`, `fast_forward(identifier, branch)` and
-`list_branches(identifier)`. These delegate to core REST catalog operations and
-release the GIL while waiting for requests. Creation without a tag creates an
-empty branch, as in Java. REST branch rename is unsupported.
+`list_branches(identifier)`. Creation without a tag creates an empty branch.
+Filesystem fast-forward copies the source branch's schemas, snapshots and tags
+into the identifier's current branch. When histories diverge it replaces the
+target history from the source's earliest snapshot onward. Run it without
+concurrent writes to the target. REST catalogs delegate to the server and do
+not support branch rename.
 
 REST authentication also supports explicit `dlf.signing-algorithm=openapi-v4`.
 Rust core signs ACS4-HMAC-SHA256 requests with the same canonical request,

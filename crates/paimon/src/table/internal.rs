@@ -28,6 +28,14 @@ use super::{
     VectorRead, VectorScanPlan,
 };
 
+/// Resolve a tag's snapshot using the filesystem catalog's retained-tag fallback.
+pub async fn resolve_tag_snapshot(
+    table: &Table,
+    snapshot_id: Option<i64>,
+) -> crate::Result<crate::spec::Snapshot> {
+    crate::catalog::resolve_tag_snapshot(table, snapshot_id).await
+}
+
 /// Low-level packed video encoder for language bindings. The caller owns the
 /// output stream and publication; table writers should use the normal write API.
 pub struct PackedVideoWriter {
