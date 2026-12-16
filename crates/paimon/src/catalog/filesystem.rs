@@ -213,7 +213,15 @@ impl FileSystemCatalog {
 
     fn schema_manager(&self, identifier: &Identifier) -> Result<(String, SchemaManager)> {
         let parsed = identifier.parsed_object_name()?;
+        // System tables are resolved by the engine. A physical table operation
+        // must never turn a system-table suffix into a mutation of its base.
+        if parsed.system_table().is_some() {
+            return Err(Error::TableNotExist {
+                full_name: identifier.full_name(),
+            });
+        }
         let base = Identifier::new(identifier.database(), parsed.table());
+        base.validate()?;
         let path = self.table_path(&base);
         let mut manager = SchemaManager::new(self.file_io.clone(), path.clone());
         if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
@@ -1182,6 +1190,38 @@ mod tests {
             catalog.get_table(&dev).await,
             Err(Error::TableNotExist { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn system_table_suffixes_do_not_resolve_to_physical_tables() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("d", false, HashMap::new())
+            .await
+            .unwrap();
+        let main = Identifier::new("d", "t");
+        catalog
+            .create_table(&main, testing_schema(), false)
+            .await
+            .unwrap();
+        catalog.create_branch(&main, "dev", None).await.unwrap();
+        for name in ["t", "t$branch_dev"] {
+            let system = Identifier::new("d", format!("{name}$snapshots"));
+            assert!(matches!(
+                catalog.get_table(&system).await,
+                Err(Error::TableNotExist { .. })
+            ));
+            let change = SchemaChange::set_option("x".into(), "y".into());
+            assert!(matches!(
+                catalog.alter_table(&system, vec![change], false).await,
+                Err(Error::TableNotExist { .. })
+            ));
+            let table = catalog
+                .get_table(&Identifier::new("d", name))
+                .await
+                .unwrap();
+            assert_eq!(table.schema().id(), 0);
+        }
     }
 
     #[tokio::test]
