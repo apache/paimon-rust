@@ -203,23 +203,25 @@ impl BranchManager {
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
         let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone());
-        let snapshot =
-            tag_manager
-                .get(tag_name)
-                .await?
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!("Tag '{}' does not exist.", tag_name),
-                    source: None,
-                })?;
+        let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Tag '{tag_name}' does not exist."),
+                source: None,
+            });
+        };
 
-        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+        // A retained tag can outlive a snapshot, but its schema must still be readable.
+        // Check before writing any files that would make the branch visible.
+        SchemaManager::new(self.file_io.clone(), self.table_path.clone())
+            .schema(snapshot.schema_id())
+            .await?;
 
-        // Copy tag file to branch
-        let tag_src = tag_manager.tag_path(tag_name);
+        // Reopening the source path could copy a concurrent replacement of the tag.
         let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
-        self.file_io.copy_file(&tag_src, &tag_dst).await?;
+        self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
 
         // Copy the live snapshot, or restore an expired snapshot from the tag.
+        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
         let snap_src = snapshot_manager.snapshot_path(snapshot.id());
         let snap_dst = snapshot_manager
             .with_branch(branch_name)

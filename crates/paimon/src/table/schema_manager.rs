@@ -179,6 +179,17 @@ impl SchemaManager {
                 message: format!("Failed to parse schema file: {path}"),
                 source: Some(Box::new(e)),
             })?;
+        // ALTER derives its next file name from the stored ID. A lower ID
+        // would make it retry the same occupied version indefinitely.
+        if schema.id() != schema_id {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Expected schema {schema_id} in '{path}', found {}",
+                    schema.id()
+                ),
+                source: None,
+            });
+        }
         let schema = Arc::new(schema);
 
         // Insert into shared cache (short lock).
@@ -340,6 +351,23 @@ mod tests {
         let file_io = memory_file_io();
         let sm = SchemaManager::new(file_io, "memory:/latest_none".to_string());
         assert!(sm.latest().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_rejects_a_schema_with_a_mismatched_id_before_caching() {
+        let io = memory_file_io();
+        let manager = SchemaManager::new(io.clone(), "memory:/wrong_id".into());
+        let schema = TableSchema::new(0, &Schema::builder().build().unwrap());
+        io.new_output(&manager.schema_path(1))
+            .unwrap()
+            .write(serde_json::to_vec(&schema).unwrap().into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.latest().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
+        assert!(manager.cached_schema(1).is_none());
     }
 
     #[tokio::test]

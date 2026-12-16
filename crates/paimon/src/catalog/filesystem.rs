@@ -726,7 +726,8 @@ impl Catalog for FileSystemCatalog {
             name.starts_with(tag_name_prefix.unwrap_or_default())
                 && name.as_str() > page_token.unwrap_or_default()
         });
-        tags.sort_unstable();
+        // list_all_names is sorted. The last name remains a valid exclusive
+        // cursor even if that tag is removed between page requests.
         let token = if let Some(size) = max_results.filter(|n| *n > 0 && (*n as usize) < tags.len())
         {
             tags.truncate(size as usize);
@@ -902,6 +903,18 @@ fn check_alter_option(
 ) -> Result<()> {
     let old = options.get(key).map(String::as_str);
     let unsupported = |message: String| Err(Error::Unsupported { message });
+    // Java's template strategy changes how external paths are interpreted.
+    // Switching to or from it is forbidden even before the first snapshot.
+    if key == "data-file.external-paths.strategy" {
+        let template = |strategy: Option<&str>| {
+            strategy.is_some_and(|s| s.eq_ignore_ascii_case("entropy-inject-template"))
+        };
+        if template(old) != template(value) {
+            return unsupported(
+                "Switching to or from entropy-inject-template is not supported.".into(),
+            );
+        }
+    }
     if key == TABLE_TYPE_OPTION
         || (matches!(
             key,
@@ -1708,6 +1721,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tag_pages_stay_on_the_branch_after_the_cursor_tag_is_deleted() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        for tag in ["base", "v2"] {
+            catalog
+                .create_tag(&main, tag, Some(1), false)
+                .await
+                .unwrap();
+        }
+        catalog
+            .create_branch(&main, "dev", Some("base"))
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        for tag in ["v3", "v1", "z"] {
+            catalog.create_tag(&dev, tag, Some(1), false).await.unwrap();
+        }
+        let first = catalog
+            .list_tags_paged(&dev, Some(1), None, Some("v"))
+            .await
+            .unwrap();
+        assert_eq!(first.elements, ["v1"]);
+        assert_eq!(first.next_page_token.as_deref(), Some("v1"));
+        catalog.delete_tag(&dev, "v1", false).await.unwrap();
+        let last = catalog
+            .list_tags_paged(&dev, Some(1), first.next_page_token.as_deref(), Some("v"))
+            .await
+            .unwrap();
+        assert_eq!(last.elements, ["v3"]);
+        assert!(last.next_page_token.is_none());
+    }
+
+    #[tokio::test]
     async fn test_tag_operations() {
         let (_temp_dir, catalog) = create_test_catalog();
         catalog
@@ -2001,6 +2048,30 @@ mod tests {
             let table = catalog.get_table(&id).await.unwrap();
             assert_eq!(table.schema().options()["x"], "a");
             assert_eq!(table.schema().id(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn alter_table_cannot_switch_external_path_template_mode() {
+        let key = "data-file.external-paths.strategy";
+        let template = "entropy-inject-template";
+        let set = |value: &str| SchemaChange::set_option(key.into(), value.into());
+        for (old, change) in [
+            ("none", set(template)),
+            (template, set("round-robin")),
+            (
+                "ENTROPY-INJECT-TEMPLATE",
+                SchemaChange::remove_option(key.into()),
+            ),
+        ] {
+            let catalog = create_memory_catalog();
+            let id =
+                create_table_for_alter(&catalog, HashMap::from([(key.into(), old.into())])).await;
+            assert!(matches!(
+                catalog.alter_table(&id, vec![change], false).await,
+                Err(Error::Unsupported { .. })
+            ));
+            assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
         }
     }
 

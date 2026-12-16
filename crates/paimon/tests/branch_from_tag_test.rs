@@ -306,6 +306,44 @@ impl FileIOProvider for FailingSnapshotProvider {
 }
 
 #[tokio::test]
+async fn branch_uses_the_same_tag_read_for_the_copy_and_snapshot_selection() {
+    let (dir, table) = tagged_table().await;
+    let mut config = opendal_service_fs::FsConfig::default();
+    config.root = Some(table.location().into());
+    let provider = Arc::new(FailingSnapshotProvider {
+        operator: opendal::Operator::from_config(config).unwrap(),
+        kind: opendal::ErrorKind::Unexpected,
+        table_path: table.location().into(),
+        path: table.tag_manager().tag_path("base"),
+        allowed_calls: 1,
+        matching_calls: AtomicUsize::new(0),
+    });
+    let io = FileIOBuilder::new("file")
+        .with_provider(provider.clone())
+        .build()
+        .unwrap();
+    BranchManager::new(io, table.location().into())
+        .create_branch_from_tag("dev", "base")
+        .await
+        .unwrap();
+    assert_eq!(provider.matching_calls.load(Ordering::SeqCst), 1);
+    let root = dir.path().join("table");
+    assert_eq!(
+        std::fs::read(root.join("branch/branch-dev/tag/tag-base")).unwrap(),
+        std::fs::read(root.join("tag/tag-base")).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn tag_with_a_missing_schema_leaves_no_unreadable_branch() {
+    let (dir, table) = tagged_table().await;
+    std::fs::remove_file(dir.path().join("table/schema/schema-0")).unwrap();
+    let manager = BranchManager::new(table.file_io().clone(), table.location().into());
+    assert!(manager.create_branch_from_tag("dev", "base").await.is_err());
+    assert!(!manager.branch_exists("dev").await.unwrap());
+}
+
+#[tokio::test]
 async fn snapshot_storage_errors_are_propagated_without_fallback() {
     for kind in [
         opendal::ErrorKind::PermissionDenied,

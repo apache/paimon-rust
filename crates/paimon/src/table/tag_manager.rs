@@ -110,10 +110,22 @@ impl TagManager {
 
     /// Read the current tag file, or return `None` if it does not exist.
     pub async fn get(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
-        self.read_tag_file(tag_name)
+        Ok(self
+            .get_with_bytes(tag_name)
             .await?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
-            .transpose()
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Return the exact tag bytes that selected this snapshot, including retention metadata.
+    pub(super) async fn get_with_bytes(
+        &self,
+        tag_name: &str,
+    ) -> crate::Result<Option<(Snapshot, bytes::Bytes)>> {
+        let Some(bytes) = self.read_tag_file(tag_name).await? else {
+            return Ok(None);
+        };
+        let snapshot = serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e))?;
+        Ok(Some((snapshot, bytes)))
     }
 
     /// Resolve a scan's tag selector using the cache for this loaded branch.
