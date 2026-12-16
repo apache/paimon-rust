@@ -187,7 +187,7 @@ pub(crate) fn build_python_scalar_udf(
     DFScalarUDF::new_from_impl(PyScalarUDF::new(name, func, return_type, signature))
 }
 
-#[pyclass(name = "PythonScalarUDF")]
+#[pyclass(name = "PythonScalarUDF", module = "pypaimon_rust.datafusion")]
 pub struct PyPythonScalarUDFObject {
     name: String,
     udf: DFScalarUDF,

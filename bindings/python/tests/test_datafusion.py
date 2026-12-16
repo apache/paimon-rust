@@ -31,13 +31,8 @@ import pyarrow as pa
 import pytest
 from datafusion import SessionContext
 
-from pypaimon_rust.datafusion import (
-    PaimonCatalog,
-    PythonScalarUDF,
-    SQLContext,
-    SQLOptions,
-    udf,
-)
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import PythonScalarUDF, SQLContext, SQLOptions, udf
 
 
 @pytest.fixture(scope="module")

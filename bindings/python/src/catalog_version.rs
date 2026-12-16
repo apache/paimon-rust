@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use crate::snapshot::PySnapshot;
 
 /// Typed rollback target; serialization and rollback semantics belong to core.
-#[pyclass(name = "Instant", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Instant", module = "pypaimon_rust")]
 pub(crate) struct PyInstant {
     pub(crate) inner: Instant,
 }
@@ -45,7 +45,7 @@ impl PyInstant {
     }
 }
 
-#[pyclass(name = "GetTagResponse", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "GetTagResponse", module = "pypaimon_rust")]
 pub(crate) struct PyGetTagResponse {
     pub(crate) inner: GetTagResponse,
 }
@@ -69,7 +69,7 @@ impl PyGetTagResponse {
     }
 }
 
-#[pyclass(name = "TableSnapshot", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "TableSnapshot", module = "pypaimon_rust")]
 pub(crate) struct PyTableSnapshot {
     pub(crate) inner: TableSnapshot,
 }
