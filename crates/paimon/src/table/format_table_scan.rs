@@ -770,9 +770,12 @@ fn partition_path_from_row(
 }
 
 fn local_file_path(location: &str) -> Option<&Path> {
+    if let Some(path) = crate::io::localhost_file_uri_path(location) {
+        return Some(Path::new(path));
+    }
     if let Some(path) = location.strip_prefix("file:") {
         let path = path.strip_prefix("//").unwrap_or(path);
-        // Only accept an absolute file URI with no authority.
+        // Reject other authorities when comparing local paths.
         return path.starts_with('/').then_some(Path::new(path));
     }
     let path = Path::new(location);
