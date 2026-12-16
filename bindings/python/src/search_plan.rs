@@ -28,7 +28,7 @@ use pyo3::types::{PyByteArray, PyBytes, PySequence, PyString};
 use crate::error::to_py_err;
 use crate::read::PySplit;
 
-#[pyclass(name = "IndexFileMeta", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "IndexFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyIndexFileMeta {
     pub(crate) inner: IndexFileMeta,
 }
@@ -184,11 +184,7 @@ macro_rules! split_methods {
     };
 }
 
-#[pyclass(
-    name = "IndexVectorSearchSplit",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "IndexVectorSearchSplit", module = "pypaimon_rust", frozen)]
 pub struct PyIndexVectorSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -241,11 +237,7 @@ split_methods!(PyIndexVectorSearchSplit, SearchScanSplit::Index { .. }, {
     }
 });
 
-#[pyclass(
-    name = "RawVectorSearchSplit",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "RawVectorSearchSplit", module = "pypaimon_rust", frozen)]
 pub struct PyRawVectorSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -290,11 +282,7 @@ split_methods!(PyRawVectorSearchSplit, SearchScanSplit::Raw { .. }, {
     }
 });
 
-#[pyclass(
-    name = "PrimaryKeyVectorSearchSplit",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "PrimaryKeyVectorSearchSplit", module = "pypaimon_rust", frozen)]
 pub struct PyPrimaryKeyVectorSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -356,11 +344,7 @@ split_methods!(
     }
 );
 
-#[pyclass(
-    name = "IndexFullTextSearchSplit",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "IndexFullTextSearchSplit", module = "pypaimon_rust", frozen)]
 pub struct PyIndexFullTextSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -425,11 +409,7 @@ split_methods!(PyIndexFullTextSearchSplit, SearchScanSplit::Index { .. }, {
     }
 });
 
-#[pyclass(
-    name = "RawFullTextSearchSplit",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "RawFullTextSearchSplit", module = "pypaimon_rust", frozen)]
 pub struct PyRawFullTextSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -455,7 +435,7 @@ split_methods!(PyRawFullTextSearchSplit, SearchScanSplit::Raw { .. }, {
 
 #[pyclass(
     name = "PrimaryKeyFullTextSearchSplit",
-    module = "pypaimon_rust.datafusion",
+    module = "pypaimon_rust",
     frozen
 )]
 pub struct PyPrimaryKeyFullTextSearchSplit {

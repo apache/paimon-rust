@@ -19,7 +19,8 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 def _register(tmp_path):
@@ -58,7 +59,7 @@ def _read_rows(table):
 
 
 def test_compact_builder_class_is_importable():
-    from pypaimon_rust.datafusion import CompactBuilder
+    from pypaimon_rust import CompactBuilder
 
     assert CompactBuilder.__name__ == 'CompactBuilder'
 

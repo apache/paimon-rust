@@ -23,6 +23,11 @@ This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.o
 
 ## Usage
 
+Import native catalog, table, read, write and search APIs directly from
+`pypaimon_rust`. Use `pypaimon_rust.datafusion` for SQL contexts, SQL options
+and Python UDFs. Existing imports of native types from
+`pypaimon_rust.datafusion` continue to work.
+
 ```python
 import pyarrow as pa
 from pypaimon_rust.datafusion import SQLContext
@@ -132,7 +137,8 @@ Time travel is supported via the `options` dict on `new_read_builder`.
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import SQLContext, PaimonCatalog
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 WAREHOUSE = "/tmp/paimon-warehouse"
 
@@ -216,7 +222,7 @@ available from `plan.snapshot_id()`.
 `RowIdPlan` provides pure routing for distributed Data Evolution operations:
 
 ```python
-from pypaimon_rust.datafusion import RowIdPlan
+from pypaimon_rust import RowIdPlan
 
 routing = RowIdPlan(table.new_read_builder().new_scan().plan_all())
 first_row_ids = routing.route(row_ids)  # row_ids is an Arrow Int64Array
@@ -259,12 +265,16 @@ Transport the snapshot ID together with the picklable splits, then reconstruct
 `Plan` in the worker:
 
 ```python
-from pypaimon_rust.datafusion import Plan
+from pypaimon_rust import Plan
 
 worker_plan = Plan(captured_snapshot_id, assigned_complete_splits)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```
+
+When exchanging pickled splits, upgrade workers before the coordinator.
+New workers can read the old `pypaimon_rust.datafusion` class names. Older
+workers cannot resolve the new `pypaimon_rust` class names.
 
 Keep every group's normal and partial-column files and deletion metadata.
 Selected row ranges, scores and incremental/streaming splits are not mutation
@@ -379,7 +389,7 @@ The Python binding follows Java's batch/stream builder structure. Use
 Both create writers and committers with the same commit identity.
 
 ```python
-from pypaimon_rust.datafusion import CommitMessage
+from pypaimon_rust import CommitMessage
 
 builder = table.new_stream_write_builder().with_commit_user("ingest-job")
 committer = builder.new_commit()
@@ -447,7 +457,7 @@ array in input order. It accepts reordered columns and ignores unused payload
 fields. It performs no catalog access or file writes:
 
 ```python
-from pypaimon_rust.datafusion import BucketRouter, PostponeBucketPlanner
+from pypaimon_rust import BucketRouter, PostponeBucketPlanner
 
 buckets = BucketRouter(table.schema()).route(batch)  # Fixed-bucket table
 ```
@@ -476,7 +486,7 @@ For HASH_DYNAMIC primary-key inputs (`bucket=-1`), route rows to assigners
 before allocating buckets:
 
 ```python
-from pypaimon_rust.datafusion import DynamicBucketAssigner, DynamicBucketAssignerRouter
+from pypaimon_rust import DynamicBucketAssigner, DynamicBucketAssignerRouter
 
 routing = DynamicBucketAssignerRouter(table.schema(), num_channels=4, num_assigners=4).route(batch)
 # Group rows and key_hash by routing's assigner column, then on that worker:
@@ -561,8 +571,9 @@ when recreating a worker's catalog.
 For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
 schema_json, branch=None)` restores the captured schema using that catalog's
 FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
-functions and persistent SQL views delegate to core. See `datafusion.pyi` for
-signatures and the JSON parameters of the Java REST objects.
+functions and persistent SQL views delegate to core. See the
+[Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
+and the JSON parameters of the Java REST objects.
 
 ### Tables resolved outside the Rust catalog
 

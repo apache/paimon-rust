@@ -35,7 +35,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-#[pyclass(name = "BucketRouter", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BucketRouter", module = "pypaimon_rust")]
 pub struct PyBucketRouter {
     schema: TableSchema,
     inner: BucketRouter,
@@ -73,10 +73,7 @@ impl PyBucketRouter {
     }
 }
 
-#[pyclass(
-    name = "DynamicBucketAssignerRouter",
-    module = "pypaimon_rust.datafusion"
-)]
+#[pyclass(name = "DynamicBucketAssignerRouter", module = "pypaimon_rust")]
 pub struct PyDynamicBucketAssignerRouter {
     inner: DynamicBucketAssignerRouter,
 }
@@ -107,7 +104,7 @@ impl PyDynamicBucketAssignerRouter {
     }
 }
 
-#[pyclass(name = "DynamicBucketAssigner", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "DynamicBucketAssigner", module = "pypaimon_rust")]
 pub struct PyDynamicBucketAssigner {
     inner: DynamicBucketAssigner,
 }
@@ -174,7 +171,7 @@ impl PyDynamicBucketAssigner {
     }
 }
 
-#[pyclass(name = "PostponeBucketPlanner", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "PostponeBucketPlanner", module = "pypaimon_rust")]
 pub struct PyPostponeBucketPlanner {
     schema: TableSchema,
     inner: PostponeBucketPlanner,
@@ -355,9 +352,7 @@ assert overwritten.assign(batch.slice(1, 1)).to_pylist() == [0]
                 .set_item("pypaimon_rust", &package)
                 .unwrap();
             let locals = PyDict::new(py);
-            locals
-                .set_item("sdk", package.getattr("datafusion").unwrap())
-                .unwrap();
+            locals.set_item("sdk", package).unwrap();
             for (name, bucket, function) in [("fixed", "5", "mod"), ("postpone", "-2", "default")] {
                 let schema = Schema::builder()
                     .column("pt", DataType::VarChar(VarCharType::string_type()))
