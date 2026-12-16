@@ -452,38 +452,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixed_bucket_counts_treat_all_empty_partition_encodings_as_one_table() {
-        let io = test_file_io();
-        let path = "memory:/fixed_bucket_empty_partition_encodings";
-        setup_dirs(&io, path).await;
-        let table = test_postpone_pk_table(&io, path);
-        let first =
-            write_fixed_batch(&table, "first", 2, &make_batch(vec![1, 2], vec![10, 20])).await;
-        let mut stale = write_fixed_batch(&table, "stale", 1, &make_batch(vec![9], vec![90])).await;
-        TableCommit::new(table.clone(), "first".into())
-            .commit(first)
-            .await
-            .unwrap();
-        for partition in [
-            vec![],
-            vec![0; 4],
-            crate::spec::EMPTY_SERIALIZED_ROW.to_vec(),
-        ] {
-            stale[0].partition = partition;
-            let error = TableCommit::new(table.clone(), "stale".into())
-                .commit(stale.clone())
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(error, crate::Error::CommitConflict { .. }),
-                "{error}"
-            );
-            assert!(error.to_string().contains("changed from 2 to 1"), "{error}");
-        }
-        assert_eq!(read_id_value_rows(&table).await, vec![(1, 10), (2, 20)]);
-    }
-
-    #[tokio::test]
     async fn test_postpone_batch_write_uses_visible_fixed_buckets() {
         let file_io = test_file_io();
         let table_path = "memory:/test_postpone_fixed_bucket_write";
@@ -516,13 +484,7 @@ mod tests {
             .commit(stale_messages)
             .await
             .unwrap_err();
-        assert!(matches!(error, crate::Error::CommitConflict { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("changed from 2 to 1 without overwrite"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("Fixed-bucket conflict"));
         assert_eq!(
             read_id_value_rows(&table).await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40)]
@@ -701,8 +663,7 @@ mod tests {
             .await
             .unwrap();
         let first_messages = first_write.prepare_commit().await.unwrap();
-        let mut second_messages = second_write.prepare_commit().await.unwrap();
-        second_messages[0].partition = vec![0; 4];
+        let second_messages = second_write.prepare_commit().await.unwrap();
 
         first_builder
             .new_commit()
@@ -1252,13 +1213,7 @@ mod tests {
             .commit(messages.clone())
             .await
             .unwrap_err();
-        assert!(matches!(error, crate::Error::CommitConflict { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("changed from 5 to 3 without overwrite"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("different total bucket counts"));
         builder.new_commit().abort(&messages).await.unwrap();
     }
 

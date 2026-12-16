@@ -501,32 +501,8 @@ async fn rotated_index_without_source_cannot_hide_a_concurrent_update() {
 }
 
 #[tokio::test]
-async fn missing_index_source_or_intermediate_snapshot_is_a_commit_conflict() {
+async fn rotated_run_requires_complete_source_snapshot_history() {
     for missing in [1, 2] {
-        let table = table(false, false);
-        append(&table, vec![1], vec![Some("a")], vec![None]).await;
-        let mut builder = table.new_global_index_build_builder();
-        builder.with_index_column("id").with_index_type("btree");
-        let messages = builder.build().await.unwrap();
-        append(&table, vec![2], vec![Some("b")], vec![None]).await;
-        append(&table, vec![3], vec![Some("c")], vec![None]).await;
-        table
-            .snapshot_manager()
-            .delete_snapshot(missing)
-            .await
-            .unwrap();
-        let commit = TableCommit::new(table.clone(), "publish".into());
-        let error = commit.commit(messages).await.unwrap_err();
-        assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
-        assert!(error
-            .to_string()
-            .contains(&format!("snapshot {missing} is missing")));
-    }
-}
-
-#[tokio::test]
-async fn sorted_run_must_be_retired_as_a_whole() {
-    for kind in ["btree", "bitmap"] {
         let table = table(false, false);
         append(
             &table,
@@ -535,24 +511,58 @@ async fn sorted_run_must_be_retired_as_a_whole() {
             vec![None; 3],
         )
         .await;
-        let mut messages = rotated_index_messages(&table, kind).await;
-        let commit = TableCommit::new(table.clone(), "publish".into());
-        commit.commit(messages.clone()).await.unwrap();
-        for message in &mut messages {
-            message.deleted_index_files = std::mem::take(&mut message.new_index_files);
-        }
-        let error = commit.commit(vec![messages[1].clone()]).await.unwrap_err();
-        assert!(error.to_string().contains("partial"), "{error}");
-        let predicate = PredicateBuilder::new(table.schema().fields())
-            .equal("name", Datum::String("b".into()))
+        let messages = rotated_index_messages(&table, "btree").await;
+        append(&table, vec![4], vec![Some("d")], vec![None]).await;
+        append(&table, vec![5], vec![Some("e")], vec![None]).await;
+        table
+            .snapshot_manager()
+            .delete_snapshot(missing)
+            .await
             .unwrap();
-        assert_eq!(read_ids(&table, predicate.clone()).await, vec![2]);
+        let commit = TableCommit::new(table.clone(), "publish".into());
+        let error = commit.commit(messages).await.unwrap_err();
+        assert!(
+            matches!(error, Error::SnapshotNotExist { snapshot_id } if snapshot_id == missing),
+            "{error}"
+        );
+    }
+}
 
-        // Retire the old run together with all the pieces of its replacement.
-        let mut replacement = rotated_index_messages(&table, kind).await;
-        replacement.extend(messages);
-        commit.commit(replacement).await.unwrap();
-        assert_eq!(read_ids(&table, predicate).await, vec![2]);
+#[tokio::test]
+async fn sorted_run_must_be_retired_as_a_whole() {
+    for kind in ["btree", "bitmap"] {
+        // Row tracking enables the build even when DE reads are disabled.
+        for de in [true, false] {
+            let table = table(false, false).copy_with_options(HashMap::from([(
+                "data-evolution.enabled".into(),
+                de.to_string(),
+            )]));
+            append(
+                &table,
+                vec![1, 2, 3],
+                vec![Some("a"), Some("b"), Some("c")],
+                vec![None; 3],
+            )
+            .await;
+            let mut messages = rotated_index_messages(&table, kind).await;
+            let commit = TableCommit::new(table.clone(), "publish".into());
+            commit.commit(messages.clone()).await.unwrap();
+            for message in &mut messages {
+                message.deleted_index_files = std::mem::take(&mut message.new_index_files);
+            }
+            let error = commit.commit(vec![messages[1].clone()]).await.unwrap_err();
+            assert!(error.to_string().contains("partial"), "{error}");
+            let predicate = PredicateBuilder::new(table.schema().fields())
+                .equal("name", Datum::String("b".into()))
+                .unwrap();
+            assert_eq!(read_ids(&table, predicate.clone()).await, vec![2]);
+
+            // Retire the old run together with all the pieces of its replacement.
+            let mut replacement = rotated_index_messages(&table, kind).await;
+            replacement.extend(messages);
+            commit.commit(replacement).await.unwrap();
+            assert_eq!(read_ids(&table, predicate).await, vec![2]);
+        }
     }
 }
 
@@ -664,10 +674,12 @@ async fn complete_sorted_file_requires_valid_source_and_index_metadata() {
                 Err(Error::DataInvalid { .. })
             ));
         }
-        assert!(matches!(
-            commit.commit(messages).await,
-            Err(Error::CommitConflict { .. })
-        ));
+        let error = commit.commit(messages).await.unwrap_err();
+        assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+        assert!(
+            error.to_string().contains("indexed values changed"),
+            "{error}"
+        );
         let predicate = PredicateBuilder::new(table.schema().fields())
             .equal("name", Datum::String("changed".into()))
             .unwrap();

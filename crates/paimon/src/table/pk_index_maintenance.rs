@@ -69,29 +69,6 @@ pub(super) fn source(entry: &IndexManifestEntry) -> Result<PrimaryKeyIndexSource
     PrimaryKeyIndexSourceMeta::from_global_index_meta(meta)
 }
 
-/// A Java PK sorted payload has one ordinal space per level. Publication
-/// can be asynchronous, so active file membership is resolved at read time.
-pub(super) fn sorted_source(entry: &IndexManifestEntry) -> Result<PrimaryKeyIndexSourceMeta> {
-    let source = source(entry)?;
-    let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-    let files = source.source_files();
-    let rows = files
-        .iter()
-        .try_fold(0i64, |n, file| n.checked_add(file.row_count()))
-        .ok_or_else(|| invalid("PK index row count overflow"))?;
-    if rows <= 0
-        || entry.index_file.row_count != rows
-        || meta.row_range_start != 0
-        || meta.row_range_end != rows - 1
-        || files
-            .windows(2)
-            .any(|pair| pair[0].file_name() >= pair[1].file_name())
-    {
-        return Err(invalid("Invalid PK sorted index source ordinals"));
-    }
-    Ok(source)
-}
-
 fn unit(entry: &IndexManifestEntry) -> Result<Unit> {
     Ok((
         entry.partition.clone(),

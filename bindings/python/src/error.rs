@@ -232,7 +232,6 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
-        paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
     };
     with_diagnostic_code(exception, diagnostic_code)
@@ -241,13 +240,11 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
 pub fn df_to_py_err(err: datafusion::error::DataFusionError) -> PyErr {
     let mut causes: Vec<&(dyn std::error::Error + 'static)> = vec![&err];
     let mut diagnostic_code = None;
-    let mut commit_conflict = false;
     while let Some(cause) = causes.pop() {
         if let Some(paimon_error) = cause.downcast_ref::<paimon::Error>() {
             if paimon_error.is_process_fork_unsupported() {
                 return ForkSafetyError::new_err(err.to_string());
             }
-            commit_conflict |= matches!(paimon_error, paimon::Error::CommitConflict { .. });
             diagnostic_code = diagnostic_code.or_else(|| paimon_error.diagnostic_code());
         } else if cause.is::<paimon_datafusion::ViewSchemaMismatch>() {
             diagnostic_code = diagnostic_code.or(Some(paimon_datafusion::ViewSchemaMismatch::CODE));
@@ -264,12 +261,7 @@ pub fn df_to_py_err(err: datafusion::error::DataFusionError) -> PyErr {
             causes.push(source);
         }
     }
-    let exception = if commit_conflict {
-        PyRuntimeError::new_err(err.to_string())
-    } else {
-        PyValueError::new_err(err.to_string())
-    };
-    with_diagnostic_code(exception, diagnostic_code)
+    with_diagnostic_code(PyValueError::new_err(err.to_string()), diagnostic_code)
 }
 
 fn with_diagnostic_code(exception: PyErr, diagnostic_code: Option<&str>) -> PyErr {
@@ -284,31 +276,6 @@ fn with_diagnostic_code(exception: PyErr, diagnostic_code: Option<&str>) -> PyEr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn global_index_conflicts_are_not_retryable_row_id_rewrites() {
-        Python::attach(|py| {
-            let error = to_py_err(paimon::Error::CommitConflict {
-                message: "stale index source".into(),
-            });
-            assert!(error.is_instance_of::<PyRuntimeError>(py));
-            assert!(!error.is_instance_of::<RowIdExistenceConflict>(py));
-        });
-    }
-
-    #[test]
-    fn sql_commit_conflicts_preserve_context_without_requesting_a_rewrite() {
-        Python::attach(|py| {
-            let conflict = paimon_datafusion::to_datafusion_error(paimon::Error::CommitConflict {
-                message: "conflicting writes".into(),
-            });
-            let error = df_to_py_err(conflict.context("MERGE INTO demo.events"));
-            assert!(error.is_instance_of::<PyRuntimeError>(py));
-            assert!(!error.is_instance_of::<RowIdExistenceConflict>(py));
-            assert!(error.to_string().contains("MERGE INTO demo.events"));
-            assert!(error.to_string().contains("conflicting writes"));
-        });
-    }
 
     #[test]
     fn row_id_existence_error_preserves_structured_layout() {

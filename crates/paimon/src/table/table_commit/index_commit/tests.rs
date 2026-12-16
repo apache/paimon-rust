@@ -22,7 +22,7 @@ use crate::spec::{
 
 fn entry(domain: IndexDomain, name: &str, field: i32, level: i32) -> IndexManifestEntry {
     let source_meta = match domain {
-        IndexDomain::GlobalRowIds => None,
+        IndexDomain::GlobalRowIds | IndexDomain::DisjointRanges => None,
         IndexDomain::PrimaryKeyLevel => Some(
             PrimaryKeyIndexSourceMeta::new(
                 level,
@@ -78,9 +78,26 @@ fn external_basename_must_be_unique_across_live_ranges() {
             "{error}"
         );
     }
+    // Existing entries do not prevent unrelated writes or repairs.
+    TableCommit::merge_index_entries(vec![first.clone(), next.clone()], &[], domain).unwrap();
     let mut retired = first.clone();
     retired.kind = FileKind::Delete;
     TableCommit::merge_index_entries(vec![first], &[retired, next], domain).unwrap();
+}
+
+#[test]
+fn only_global_sorted_runs_can_share_a_range() {
+    let domain = IndexDomain::DisjointRanges;
+    let first = entry(domain, "first.index", 0, 1);
+    let second = entry(domain, "second.index", 0, 1);
+    // Tables without global row IDs do not supply DE index metadata.
+    assert!(domain
+        .validate_added_global_index_overlap(std::slice::from_ref(&first))
+        .unwrap()
+        .is_empty());
+    assert!(domain
+        .validate_added_global_index_overlap(&[first, second])
+        .is_err());
 }
 
 #[test]
@@ -161,12 +178,15 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     let router = centroid_entry("router.index", 0, Role::Router(2), Some(b"l2"));
     let first = centroid_entry("first.index", 6, Role::Shard(0), None);
     let second = centroid_entry("second.index", 4, Role::Shard(1), None);
-    let error = TableCommit::validate_added_global_index_overlap(std::slice::from_ref(&router))
+    let error = IndexDomain::GlobalRowIds
+        .validate_added_global_index_overlap(std::slice::from_ref(&router))
         .expect_err("a nonempty router requires a populated shard");
     assert!(error
         .to_string()
         .contains("Incomplete or conflicting centroid"));
-    TableCommit::validate_added_global_index_overlap(&[router.clone(), first.clone()]).unwrap();
+    IndexDomain::GlobalRowIds
+        .validate_added_global_index_overlap(&[router.clone(), first.clone()])
+        .unwrap();
 
     let unrelated = entry(domain, "unrelated.index", 1, 1);
     let generation = [router, first, second];
@@ -226,7 +246,8 @@ fn pk_level_ordinals_can_overlap_while_global_row_id_ranges_cannot() {
         } else {
             (vec![], vec![first.clone(), second.clone()])
         };
-        let error = TableCommit::validate_added_global_index_overlap(&additions)
+        let error = IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&additions)
             .and_then(|_| {
                 TableCommit::merge_index_entries(previous, &additions, IndexDomain::GlobalRowIds)
             })

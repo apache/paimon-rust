@@ -2276,34 +2276,6 @@ async fn legacy_results_require_reexecution_but_completed_results_recover_withou
 }
 
 #[tokio::test]
-async fn asynchronous_pk_sorted_index_append_uses_level_local_ordinals() {
-    use paimon::table::CommitMessage;
-
-    for kind in ["btree", "bitmap"] {
-        let table = table(&[(&format!("pk-{kind}.index.columns"), "value")]).await;
-        write_batch(&table, &make_batch(vec![1, 2], vec![10, 20])).await;
-        compact(&table).await;
-        let original = indexes(&table).await;
-        let file = &original[0];
-        let commit = table.new_write_builder().new_commit();
-        let mut message = CommitMessage::new(file.partition.clone(), file.bucket, vec![]);
-        message.deleted_index_files.push(file.index_file.clone());
-        commit.commit(vec![message.clone()]).await.unwrap();
-        assert!(indexes(&table).await.is_empty());
-
-        // Java publishes the completed payload in a later append increment.
-        message.new_index_files = std::mem::take(&mut message.deleted_index_files);
-        let mut invalid = message.clone();
-        invalid.new_index_files[0].row_count += 1;
-        assert!(commit.commit(vec![invalid]).await.is_err());
-        let message = CommitMessage::deserialize(14, &message.serialize().unwrap()).unwrap();
-        commit.commit(vec![message]).await.unwrap();
-        assert_eq!(indexes(&table).await, original);
-        assert_eq!(filtered_rows(&table, 20).await, vec![(2, 20)]);
-    }
-}
-
-#[tokio::test]
 async fn concurrent_l0_append_rebases_but_changed_index_membership_is_rejected() {
     for conflict in [false, true] {
         let table = table(&[("pk-btree.index.columns", "value")]).await;

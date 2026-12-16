@@ -82,7 +82,8 @@ async fn sparse_runs_cannot_hide_restored_rows() {
                     .await
                     .unwrap();
                 let error = commit.commit(sparse).await.unwrap_err();
-                assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+                assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+                assert!(error.to_string().contains("was restored"), "{error}");
                 assert_eq!(
                     table
                         .snapshot_manager()
@@ -325,20 +326,27 @@ async fn legacy_java_bounds_without_source_recheck_column_changes() {
                 .unwrap();
             let mut other = CommitMessage::new(messages[0].partition.clone(), 0, vec![]);
             other.check_from_snapshot = Some(2);
-            for batch in [messages.clone(), vec![messages[0].clone(), other]] {
-                assert!(matches!(
-                    commit.commit(batch).await,
-                    Err(Error::CommitConflict { .. })
-                ));
+            for (batch, reason) in [
+                (messages.clone(), "indexed values changed"),
+                (
+                    vec![messages[0].clone(), other],
+                    "missing its check-from snapshot",
+                ),
+            ] {
+                let error = commit.commit(batch).await.unwrap_err();
+                assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+                assert!(error.to_string().contains(reason), "{error}");
             }
             messages[0].check_from_snapshot = Some(1);
         }
         let message = CommitMessage::deserialize(14, &messages[0].serialize().unwrap()).unwrap();
         let result = commit.commit(vec![message]).await;
         if stale {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
             assert!(
-                matches!(result, Err(Error::CommitConflict { .. })),
-                "{result:?}"
+                error.to_string().contains("indexed values changed"),
+                "{error}"
             );
         } else {
             result.unwrap();

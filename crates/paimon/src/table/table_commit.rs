@@ -34,7 +34,6 @@ use crate::table::commit_callback::{CommitCallback, CommitCallbackContext};
 use crate::table::commit_message::CommitMessage;
 use crate::table::format_table_commit::FormatTableCommit;
 use crate::table::global_index_build_common::same_extra_field_ids;
-use crate::table::global_index_types::global_index_identity_type;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
@@ -155,7 +154,7 @@ fn validate_bucket_ownership(messages: &[CommitMessage]) -> Result<()> {
         if message.new_files.is_empty() {
             continue;
         }
-        if !owners.insert((partition_key(&message.partition), message.bucket)) {
+        if !owners.insert((message.partition.as_slice(), message.bucket)) {
             return Err(crate::Error::DataInvalid {
                 message: format!(
                     "Postpone fixed-bucket writer ownership conflict for bucket {}: route all rows for one partition and bucket to a single writer",
@@ -2443,16 +2442,25 @@ impl TableCommit {
         let action =
             CoreOptions::new(self.table.schema().options()).global_index_column_update_action()?;
         let ignore = action == GlobalIndexColumnUpdateAction::Ignore;
+        // An explicit retirement must match the same sorted files here and
+        // when merging the manifest, including mixed-case writer identifiers.
+        let domain = self.direct_index_domain();
+        let explicitly_deleted = |entry: &IndexManifestEntry| {
+            new_index_entries.iter().any(|deleted| {
+                deleted.kind == FileKind::Delete
+                    && entry.index_file.file_name == deleted.index_file.file_name
+                    && entry.bucket == deleted.bucket
+                    && same_index_partition(&entry.partition, &deleted.partition)
+                    && domain.index_type(entry) == domain.index_type(deleted)
+            })
+        };
         let retained_bitmaps = if ignore {
             previous_entries
                 .iter()
                 .filter(|entry| {
                     entry.kind == FileKind::Add
                         && super::centroid_index::Descriptor::has_bitmaps(&entry.index_file)
-                        && !new_index_entries.iter().any(|deleted| {
-                            deleted.kind == FileKind::Delete
-                                && same_index_file_entry(entry, deleted)
-                        })
+                        && !explicitly_deleted(entry)
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -2567,9 +2575,7 @@ impl TableCommit {
         let mut conflicted_cols = HashSet::new();
         for entry in previous_entries {
             if entry.kind != FileKind::Add
-                || new_index_entries.iter().any(|deleted| {
-                    deleted.kind == FileKind::Delete && same_index_file_entry(entry, deleted)
-                })
+                || explicitly_deleted(entry)
                 || !written_partitions
                     .iter()
                     .any(|partition| same_index_partition(partition, &entry.partition))
@@ -2917,15 +2923,13 @@ impl TableCommit {
         self.check_delete_entries_against_base(base_entries, delta_entries)?;
         validate_file_entries(base_entries.iter().chain(delta_entries))?;
 
+        // Validate delta entries before duplicate files are merged.
+        self.check_total_bucket_conflicts(delta_entries)?;
+        // Check the final layout so overwrite migration and rescaling remain valid.
         let mut all_entries = base_entries.to_vec();
         all_entries.extend(delta_entries.iter().cloned());
         let merged_entries = merge_active_entries(all_entries);
-        self.check_total_bucket_conflicts(
-            base_entries,
-            delta_entries,
-            &merged_entries,
-            commit_kind,
-        )?;
+        self.check_total_bucket_conflicts(&merged_entries)?;
         self.check_fixed_bucket_ownership_conflicts(
             latest_snapshot,
             delta_entries,
@@ -2976,11 +2980,11 @@ impl TableCommit {
         }
         let owned_buckets = fixed_entries
             .iter()
-            .map(|entry| (partition_key(entry.partition()), entry.bucket()))
+            .map(|entry| (entry.partition(), entry.bucket()))
             .collect::<HashSet<_>>();
         let owned_partitions = fixed_entries
             .iter()
-            .map(|entry| partition_key(entry.partition()))
+            .map(|entry| entry.partition())
             .collect::<HashSet<_>>();
         let partition_filter = self.build_entries_partition_filter(&fixed_entries)?;
 
@@ -2991,7 +2995,7 @@ impl TableCommit {
                 .await?;
             for entry in concurrent_entries {
                 if commit_kind == &CommitKind::OVERWRITE
-                    && owned_partitions.contains(partition_key(entry.partition()))
+                    && owned_partitions.contains(entry.partition())
                 {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -3003,7 +3007,7 @@ impl TableCommit {
                 if *entry.kind() != FileKind::Add {
                     continue;
                 }
-                if owned_buckets.contains(&(partition_key(entry.partition()), entry.bucket())) {
+                if owned_buckets.contains(&(entry.partition(), entry.bucket())) {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
                             "Postpone fixed-bucket writer ownership conflict for bucket {}: another commit wrote the same partition and bucket after snapshot {check_from_snapshot}",
@@ -3017,72 +3021,26 @@ impl TableCommit {
         Ok(())
     }
 
-    fn check_total_bucket_conflicts(
-        &self,
-        base: &[ManifestEntry],
-        delta: &[ManifestEntry],
-        merged: &[ManifestEntry],
-        commit_kind: &CommitKind,
-    ) -> Result<()> {
-        // Java checks the committed layout before the proposed counts. The
-        // merged manifest is unordered and cannot tell us which count is new.
-        let overwrite = commit_kind == &CommitKind::OVERWRITE;
-        let previous = if overwrite { &[][..] } else { base };
-        let mut bucket_counts = HashMap::new();
-        for entry in previous.iter().chain(delta) {
-            if entry.total_buckets() <= 0 || (overwrite && *entry.kind() != FileKind::Add) {
+    fn check_total_bucket_conflicts(&self, entries: &[ManifestEntry]) -> Result<()> {
+        let mut bucket_counts: HashMap<Vec<u8>, i32> = HashMap::new();
+        for entry in entries {
+            if *entry.kind() != FileKind::Add || entry.bucket() < 0 || entry.total_buckets() <= 0 {
                 continue;
             }
-            if let Some(previous) =
-                bucket_counts.insert(partition_key(entry.partition()), entry.total_buckets())
-            {
+            let partition = entry.partition().to_vec();
+            if let Some(previous) = bucket_counts.insert(partition, entry.total_buckets()) {
                 if previous != entry.total_buckets() {
-                    if overwrite {
-                        return Err(self.bucket_num_mismatch(
-                            entry.partition(),
-                            previous,
-                            entry.total_buckets(),
-                        ));
-                    }
-                    return Err(crate::Error::CommitConflict {
+                    return Err(crate::Error::DataInvalid {
                         message: format!(
-                            "Total buckets of partition {} changed from {previous} to {} without overwrite. Give up committing.",
-                            self.partition_to_string(entry.partition()), entry.total_buckets()
+                            "Fixed-bucket conflict: one partition uses different total bucket counts {previous} and {}",
+                            entry.total_buckets()
                         ),
+                        source: None,
                     });
                 }
             }
         }
-        // Full overwrites may rescale. A partial overwrite must still match
-        // the buckets of every surviving file in the affected partition.
-        if overwrite {
-            for entry in merged {
-                if let Some(&added) = bucket_counts.get(partition_key(entry.partition())) {
-                    if entry.total_buckets() > 0 && entry.total_buckets() != added {
-                        return Err(self.bucket_num_mismatch(
-                            entry.partition(),
-                            entry.total_buckets(),
-                            added,
-                        ));
-                    }
-                }
-            }
-        }
         Ok(())
-    }
-
-    fn bucket_num_mismatch(&self, partition: &[u8], previous: i32, added: i32) -> crate::Error {
-        let target = if self.table.schema().partition_keys().is_empty() {
-            "table".to_string()
-        } else {
-            format!("partition {{{}}}", self.partition_to_string(partition))
-        };
-        crate::Error::CommitConflict {
-            message: format!(
-                "Try to write {target} with a new bucket num {added}, but the previous bucket num is {previous}. \
-                 Please switch to batch mode, and perform INSERT OVERWRITE to rescale current data layout first."
-            ),
-        }
     }
 
     /// Validate DV references against the state this attempt will publish. Index
@@ -3175,8 +3133,9 @@ impl TableCommit {
         }
         for key in referenced_files {
             if !active_files.contains(&key) {
-                return Err(crate::Error::CommitConflict {
-                    message: format!("Deletion vector index conflict: Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
+                return Err(crate::Error::DataInvalid {
+                    message: format!("Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
+                    source: None,
                 });
             }
         }
@@ -3524,8 +3483,9 @@ impl TableCommit {
                             .iter()
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
-                    return Err(crate::Error::CommitConflict {
+                    return Err(crate::Error::DataInvalid {
                         message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
+                        source: None,
                     });
                 }
             }
@@ -3927,8 +3887,9 @@ impl TableCommit {
                     .iter()
                     .any(index_commit::legacy_sorted_file)
                 {
-                    return Err(crate::Error::CommitConflict {
+                    return Err(crate::Error::DataInvalid {
                         message: "A legacy sorted index is missing its check-from snapshot in a mixed commit.".into(),
+                        source: None,
                     });
                 }
                 if message
@@ -4233,9 +4194,8 @@ fn normalize_index_entries(entries: Vec<IndexManifestEntry>) -> Vec<IndexManifes
 fn same_index_file_entry(left: &IndexManifestEntry, right: &IndexManifestEntry) -> bool {
     same_index_partition(&left.partition, &right.partition)
         && left.bucket == right.bucket
+        && left.index_file.index_type == right.index_file.index_type
         && left.index_file.file_name == right.index_file.file_name
-        && global_index_identity_type(&left.index_file.index_type)
-            == global_index_identity_type(&right.index_file.index_type)
 }
 
 fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
@@ -4288,6 +4248,7 @@ fn rand_f64() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::index_commit::IndexDomain;
     use super::*;
 
     mod parity {
@@ -4663,41 +4624,6 @@ mod tests {
     fn setup_partitioned_commit(file_io: &FileIO, table_path: &str) -> TableCommit {
         let table = test_partitioned_table(file_io, table_path);
         TableCommit::new(table, "test-user".to_string())
-    }
-
-    #[test]
-    fn overwrite_can_rescale_only_when_no_old_buckets_survive() {
-        let commit = setup_commit(&test_file_io(), "memory:/overwrite_bucket_counts");
-        let entry = |name, buckets, partition| {
-            ManifestEntry::new(
-                FileKind::Add,
-                partition,
-                0,
-                buckets,
-                test_data_file(name, 1),
-                2,
-            )
-        };
-        let base = [entry("old.parquet", 5, EMPTY_SERIALIZED_ROW.to_vec())];
-        let delta = [entry("new.parquet", 3, vec![])];
-        commit
-            .check_total_bucket_conflicts(&base, &delta, &delta, &CommitKind::OVERWRITE)
-            .unwrap();
-        for merged in [
-            [base[0].clone(), delta[0].clone()],
-            [delta[0].clone(), base[0].clone()],
-        ] {
-            let error = commit
-                .check_total_bucket_conflicts(&base, &delta, &merged, &CommitKind::OVERWRITE)
-                .unwrap_err();
-            assert!(matches!(error, crate::Error::CommitConflict { .. }));
-            assert!(
-                error
-                    .to_string()
-                    .contains("new bucket num 3, but the previous bucket num is 5"),
-                "{error}"
-            );
-        }
     }
 
     #[test]
@@ -5745,7 +5671,8 @@ mod tests {
         btree.index_type = "btree".to_string();
         let retained = vec![add_index_entry(diskann)];
         let added = vec![add_index_entry(btree)];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("different index types on the same field must coexist");
     }
 
@@ -5767,7 +5694,8 @@ mod tests {
             5,
             14,
         ))];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("same field but different extra_field_ids must coexist");
     }
 
@@ -5787,7 +5715,7 @@ mod tests {
             5,
             14,
         ))];
-        let result = TableCommit::validate_global_index_overlap(&retained, &added);
+        let result = IndexDomain::GlobalRowIds.validate_global_index_overlap(&retained, &added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(
@@ -5821,11 +5749,12 @@ mod tests {
             let mut right = add_index_entry(right);
             right.partition = EMPTY_SERIALIZED_ROW.to_vec();
             let additions = [left, right];
-            TableCommit::validate_added_global_index_overlap(&additions).unwrap();
-            assert!(
-                TableCommit::validate_global_index_overlap(&additions[..1], &additions[1..])
-                    .is_err()
-            );
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&additions)
+                .unwrap();
+            assert!(IndexDomain::GlobalRowIds
+                .validate_global_index_overlap(&additions[..1], &additions[1..])
+                .is_err());
             fn meta(entry: &mut IndexManifestEntry) -> &mut GlobalIndexMeta {
                 entry.index_file.global_index_meta.as_mut().unwrap()
             }
@@ -5833,18 +5762,24 @@ mod tests {
             let mut single = additions[0].clone();
             single.index_file.row_count = 10;
             meta(&mut single).index_meta = None;
-            assert!(TableCommit::validate_added_global_index_overlap(&[single]).is_err());
+            assert!(IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&[single])
+                .is_err());
 
             let mut nulls = additions.clone();
             for entry in &mut nulls {
                 meta(entry).index_meta = Some(BTreeIndexMeta::new(None, None, true).serialize());
             }
-            TableCommit::validate_added_global_index_overlap(&nulls).unwrap();
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&nulls)
+                .unwrap();
 
             let reject = |change: fn(&mut IndexManifestEntry, &mut IndexManifestEntry)| {
                 let [mut left, mut right] = additions.clone();
                 change(&mut left, &mut right);
-                TableCommit::validate_added_global_index_overlap(&[left, right]).unwrap_err();
+                IndexDomain::GlobalRowIds
+                    .validate_added_global_index_overlap(&[left, right])
+                    .unwrap_err();
             };
             reject(|a, b| b.index_file.file_name.clone_from(&a.index_file.file_name));
             reject(|_, b| meta(b).row_range_start = 5);
@@ -5884,7 +5819,8 @@ mod tests {
         );
         meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
         let added = vec![add_index_entry(diskann), add_index_entry(btree)];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("different index types on the same field must coexist within a commit");
     }
 
@@ -5909,7 +5845,8 @@ mod tests {
                 14,
             )),
         ];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("same field but different extra_field_ids must coexist within a commit");
     }
 
@@ -5921,7 +5858,7 @@ mod tests {
             add_index_entry(test_global_index_file("diskann-0.index", 0, 0, 9)),
             add_index_entry(test_global_index_file("diskann-1.index", 0, 5, 14)),
         ];
-        let result = TableCommit::validate_added_global_index_overlap(&added);
+        let result = IndexDomain::GlobalRowIds.validate_added_global_index_overlap(&added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(

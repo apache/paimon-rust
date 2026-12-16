@@ -113,9 +113,8 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
     # A second preparation from the captured snapshot cannot replace its old
     # index again after the first publication.
     snapshot = table.latest_snapshot().id()
-    with pytest.raises(RuntimeError, match='missing deletion vector index') as conflict:
+    with pytest.raises(ValueError, match='missing deletion vector index'):
         commit(stale, 42)
-    assert not isinstance(conflict.value, pypaimon_rust.RowIdExistenceConflict)
     assert table.latest_snapshot().id() == snapshot
     assert rows() == [11, 30]
 

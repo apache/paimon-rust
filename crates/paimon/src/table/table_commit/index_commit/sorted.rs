@@ -194,7 +194,7 @@ impl TableCommit {
                         .await?,
                 );
             } else {
-                let source = Some(self.index_history_snapshot(id).await?);
+                let source = Some(self.snapshot_manager.get_snapshot(id).await?);
                 let manifest = Self::read_prev_index_entries(
                     self.snapshot_manager.file_io(),
                     &self.snapshot_manager.manifest_dir(),
@@ -220,8 +220,9 @@ impl TableCommit {
                 ids.advance_to(start as u64);
                 for id in ids.take_while(|id| *id <= end as u64) {
                     if !target.contains(id) {
-                        return Err(Error::CommitConflict {
+                        return Err(Error::DataInvalid {
                             message: format!("Sorted index source conflict: deleted row {id} was restored. Rebuild the index."),
+                            source: None,
                         });
                     }
                     covered.insert(id - start as u64);

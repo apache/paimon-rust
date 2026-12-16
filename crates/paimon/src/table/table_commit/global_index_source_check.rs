@@ -124,7 +124,7 @@ impl TableCommit {
                 // The centroid guard uses the complete delta history after its baseline.
                 // Retention can remove the baseline snapshot while keeping those deltas.
                 if !router && source_id != latest.id() {
-                    self.index_history_snapshot(source_id).await?;
+                    self.snapshot_manager.get_snapshot(source_id).await?;
                 }
                 sources.push((source_id, entry));
             }
@@ -149,7 +149,10 @@ impl TableCommit {
                 .iter()
                 .any(|(_, entry)| index_commit::legacy_sorted_file(&entry.index_file));
         let mut next_id = if untagged_legacy && earliest < latest.id() {
-            self.index_history_snapshot(earliest).await?.next_row_id()
+            self.snapshot_manager
+                .get_snapshot(earliest)
+                .await?
+                .next_row_id()
         } else {
             None
         };
@@ -157,7 +160,7 @@ impl TableCommit {
             let snapshot = if id == latest.id() {
                 latest.clone()
             } else {
-                self.index_history_snapshot(id).await?
+                self.snapshot_manager.get_snapshot(id).await?
             };
             let first_new_id = if untagged_legacy && snapshot.commit_kind() == &CommitKind::APPEND {
                 next_id
@@ -179,20 +182,6 @@ impl TableCommit {
                 .await?;
         }
         Ok(())
-    }
-
-    // A gap in the history makes the staged index unverifiable. Leave other
-    // snapshot consumers and transient storage failures unchanged.
-    pub(super) async fn index_history_snapshot(&self, id: i64) -> Result<Snapshot> {
-        self.snapshot_manager
-            .get_snapshot(id)
-            .await
-            .map_err(|error| match error {
-                crate::Error::SnapshotNotExist { snapshot_id } => index_conflict(format!(
-                    "Global index source conflict: snapshot {snapshot_id} is missing."
-                )),
-                other => other,
-            })
     }
 
     async fn check_index_column_changes(
@@ -239,7 +228,7 @@ impl TableCommit {
         for entry in retained {
             if Descriptor::is_router(&entry.index_file) {
                 routers
-                    .entry((partition_key(&entry.partition).to_vec(), entry.bucket))
+                    .entry((partition_key(&entry.partition), entry.bucket))
                     .or_default()
                     .push(entry);
             }
@@ -253,7 +242,7 @@ impl TableCommit {
                 continue;
             }
             let Some(candidates) =
-                routers.get(&(partition_key(change.partition()).to_vec(), change.bucket()))
+                routers.get(&(partition_key(change.partition()), change.bucket()))
             else {
                 continue;
             };
@@ -308,11 +297,7 @@ impl IndexSourceRanges {
             if !is_data_evolution_normal_file(entry.file()) {
                 continue;
             }
-            let key = (
-                partition_key(entry.partition()).to_vec(),
-                entry.bucket(),
-                range,
-            );
+            let key = (partition_key(entry.partition()), entry.bucket(), range);
             let anchor = anchors.entry(key).or_insert(entry);
             if data_evolution_anchor_key(entry.file()) < data_evolution_anchor_key(anchor.file()) {
                 *anchor = entry;
@@ -327,7 +312,7 @@ impl IndexSourceRanges {
         for entry in merge_active_entries(base) {
             if let Some((start, end)) = entry.file().row_id_range() {
                 ranges
-                    .entry((partition_key(entry.partition()).to_vec(), entry.bucket()))
+                    .entry((partition_key(entry.partition()), entry.bucket()))
                     .or_default()
                     .push(RowRange::new(start, end));
             }
@@ -341,7 +326,7 @@ impl IndexSourceRanges {
     fn covers(&self, entry: &IndexManifestEntry) -> bool {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         self.0
-            .get(&(partition_key(&entry.partition).to_vec(), entry.bucket))
+            .get(&(partition_key(&entry.partition), entry.bucket))
             .is_some_and(|ranges| {
                 let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
                 ranges.get(first).is_some_and(|range| {
@@ -373,7 +358,7 @@ fn router_key<'a>(
     meta: &crate::spec::GlobalIndexMeta,
 ) -> (Vec<u8>, i32, &'a str, i32, i64) {
     (
-        partition_key(&entry.partition).to_vec(),
+        partition_key(&entry.partition),
         entry.bucket,
         &entry.index_file.index_type,
         meta.index_field_id,
@@ -382,7 +367,16 @@ fn router_key<'a>(
 }
 
 fn index_conflict(message: impl Into<String>) -> crate::Error {
-    crate::Error::CommitConflict {
+    crate::Error::DataInvalid {
         message: message.into(),
+        source: None,
+    }
+}
+
+fn partition_key(partition: &[u8]) -> Vec<u8> {
+    if is_empty_partition(partition) {
+        Vec::new()
+    } else {
+        partition.to_vec()
     }
 }
