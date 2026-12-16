@@ -305,7 +305,7 @@ impl TableCommit {
     ///
     /// Both snapshot IDs are resolved through this table's snapshot manager.
     /// Files retain their historical field identities across compatible schema
-    /// changes. Written fields must still exist in the current schema, even
+    /// changes. Updated fields must still exist in the current schema, even
     /// when DDL has not published a new data snapshot.
     /// Like Java's `checkRowIdFromSnapshot(..., false)`, COMPACT snapshots are
     /// excluded: the caller may rewrite physical layouts only after this check
@@ -347,14 +347,16 @@ impl TableCommit {
                 .get_snapshot(check_from_snapshot)
                 .await?;
         }
-        let schema = self.latest_row_id_schema().await?;
         let files = messages
             .iter()
             .flat_map(|message| &message.new_files)
-            .filter(|file| file.first_row_id.is_some())
+            .filter(|file| Self::references_existing_rows(file, latest.next_row_id()))
             .cloned()
             .collect::<Vec<_>>();
-        self.validate_row_id_update_fields(&schema, &files).await?;
+        if !files.is_empty() {
+            let schema = self.latest_row_id_schema().await?;
+            self.validate_row_id_update_fields(&schema, &files).await?;
+        }
         self.check_row_id_from_snapshot(
             Some(&latest),
             &self.messages_to_entries(messages),
@@ -1469,6 +1471,7 @@ impl TableCommit {
         created_files: &mut Vec<String>,
     ) -> Result<(Snapshot, Vec<PartitionStatistics>)> {
         let new_snapshot_id = latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1);
+        let previous_next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
 
         // Capture existing-row updates before assigning IDs to new appends.
         // A mixed update/delete can be an OVERWRITE through deletion vectors.
@@ -1479,7 +1482,8 @@ impl TableCommit {
                 .entries
                 .iter()
                 .filter(|entry| {
-                    *entry.kind() == FileKind::Add && entry.file().first_row_id.is_some()
+                    *entry.kind() == FileKind::Add
+                        && Self::references_existing_rows(entry.file(), previous_next_row_id)
                 })
                 .map(|entry| entry.file().clone())
                 .collect::<Vec<_>>()
@@ -1512,15 +1516,9 @@ impl TableCommit {
         // Row tracking
         let mut next_row_id: Option<i64> = None;
         if self.row_tracking_enabled {
-            let first_row_id_start = latest_snapshot
-                .as_ref()
-                .and_then(|s| s.next_row_id())
-                .unwrap_or(0);
+            let first_row_id_start = previous_next_row_id.unwrap_or(0);
             if resolved.entries.is_empty() {
-                next_row_id = latest_snapshot
-                    .as_ref()
-                    .and_then(|s| s.next_row_id())
-                    .or(Some(first_row_id_start));
+                next_row_id = Some(first_row_id_start);
             } else {
                 let mut entries = std::mem::take(&mut resolved.entries);
                 if CoreOptions::new(self.table.schema().options())
@@ -2365,6 +2363,7 @@ impl TableCommit {
         previous_entries: &[IndexManifestEntry],
         commit_entries: &[ManifestEntry],
         new_index_entries: &[IndexManifestEntry],
+        next_row_id: Option<i64>,
     ) -> Result<Vec<IndexManifestEntry>> {
         if !previous_entries
             .iter()
@@ -2401,9 +2400,14 @@ impl TableCommit {
             .filter(|entry| *entry.kind() == FileKind::Add)
         {
             let file = entry.file();
-            // Dedicated normal/vector/blob INSERT files also carry write_cols.
-            // Only files targeting existing row IDs can invalidate an existing index.
-            if file.first_row_id.is_none()
+            // Without row tracking there is no allocator. Preserve the index
+            // checks for explicit IDs on these tables.
+            let targets_existing_rows = if self.row_tracking_enabled {
+                Self::references_existing_rows(file, next_row_id)
+            } else {
+                file.first_row_id.is_some()
+            };
+            if !targets_existing_rows
                 && !file.write_cols.as_ref().is_some_and(|columns| {
                     columns
                         .iter()
@@ -3139,6 +3143,14 @@ impl TableCommit {
         Ok(())
     }
 
+    /// As in Java's checkNonCompactRowIdExistence, only IDs below the
+    /// previous snapshot's nextRowId refer to existing rows.
+    fn references_existing_rows(file: &DataFileMeta, next_row_id: Option<i64>) -> bool {
+        file.first_row_id
+            .zip(next_row_id)
+            .is_some_and(|(first, next)| first < next)
+    }
+
     fn check_row_id_existence(
         &self,
         base_entries: &[ManifestEntry],
@@ -3172,18 +3184,11 @@ impl TableCommit {
                 }
             }
         }
-        let Some(next_row_id) = next_row_id else {
-            return Ok(());
-        };
-
         let files_to_check = delta_entries
             .iter()
             .filter(|entry| {
                 *entry.kind() == FileKind::Add
-                    && entry
-                        .file()
-                        .first_row_id
-                        .is_some_and(|first_row_id| first_row_id < next_row_id)
+                    && Self::references_existing_rows(entry.file(), next_row_id)
             })
             .collect::<Vec<_>>();
         if files_to_check.is_empty() {
@@ -3489,8 +3494,8 @@ impl TableCommit {
         Ok(ids)
     }
 
-    /// Validate that files with pre-assigned `first_row_id` (e.g. partial-column
-    /// files from MERGE INTO) still match existing files in the current snapshot.
+    /// Validate that updates to existing row IDs (e.g. partial-column files
+    /// from MERGE INTO) still match files in the current snapshot.
     ///
     /// When MERGE INTO and COMPACT run concurrently, compaction may rewrite the
     /// original files that partial-column files reference. If the original file's
@@ -3501,44 +3506,20 @@ impl TableCommit {
         commit_entries: &[ManifestEntry],
         latest_snapshot: &Option<Snapshot>,
     ) -> Result<()> {
-        // As in Java's checkNonCompactRowIdExistence, only Data Evolution
-        // ranges below nextRowId refer to existing rows. The rest are new.
-        let next_row_id = latest_snapshot
-            .as_ref()
-            .and_then(Snapshot::next_row_id)
-            .unwrap_or(0);
+        let Some(snap) = latest_snapshot else {
+            return Ok(());
+        };
         let files_to_check: Vec<_> = commit_entries
             .iter()
             .filter(|e| {
                 *e.kind() == FileKind::Add
-                    && e.file()
-                        .first_row_id
-                        .is_some_and(|id| !self.data_evolution_enabled || id < next_row_id)
+                    && Self::references_existing_rows(e.file(), snap.next_row_id())
             })
             .collect();
 
         if files_to_check.is_empty() {
             return Ok(());
         }
-
-        let snap = match latest_snapshot {
-            Some(s) => s,
-            None => {
-                // No existing snapshot means no existing files — any pre-assigned
-                // first_row_id cannot match anything.
-                let entry = &files_to_check[0];
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Row ID conflict: file '{}' has pre-assigned first_row_id={} \
-                         but no snapshot exists. The referenced files may have been removed \
-                         by a concurrent compaction.",
-                        entry.file().file_name,
-                        entry.file().first_row_id.unwrap(),
-                    ),
-                    source: None,
-                });
-            }
-        };
 
         // Read current files from the latest snapshot, filtered by partitions.
         let partition_filter = self.build_entries_partition_filter(&files_to_check)?;
@@ -5825,7 +5806,7 @@ mod tests {
                     let entries =
                         commit.messages_to_entries(&[CommitMessage::new(vec![], 0, vec![file])]);
                     let result = commit
-                        .global_index_update_entries(&previous, &entries, &[])
+                        .global_index_update_entries(&previous, &entries, &[], None)
                         .await;
                     if mode == "drop_readd" || action == "IGNORE" {
                         assert!(result.unwrap().is_empty(), "{mode}/{action}/{extra_field}");
@@ -5886,7 +5867,7 @@ mod tests {
                 let entries =
                     commit.messages_to_entries(&[CommitMessage::new(vec![], 0, vec![update])]);
                 let result = commit
-                    .global_index_update_entries(&previous, &entries, &deletions)
+                    .global_index_update_entries(&previous, &entries, &deletions, None)
                     .await;
                 if action == "THROW_ERROR" && deleted == "other" {
                     assert!(
@@ -6877,34 +6858,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_row_id_conflict_no_snapshot_rejects() {
-        // Committing a file with pre-assigned first_row_id when no snapshot exists
-        // should be rejected.
-        let file_io = test_file_io();
-        let table_path = "memory:/test_row_id_no_snap";
-        setup_dirs(&file_io, table_path).await;
+    async fn test_row_tracking_reserves_preassigned_ids_without_data_evolution() {
+        // Java also reserves copied files on tables without Data Evolution.
+        let io = test_file_io();
+        let path = "memory:/row-tracking-copied-files";
+        setup_dirs(&io, path).await;
+        let commit = setup_row_tracking_commit(&io, path);
+        for (first, write_cols) in [(0, None), (5, Some(vec!["name".to_string()]))] {
+            let mut auto = test_data_file(&format!("auto-{first}.parquet"), 1);
+            auto.file_source = Some(0);
+            let mut copied = test_data_file(&format!("copied-{first}.parquet"), 2);
+            copied.file_source = Some(0);
+            copied.first_row_id = Some(first);
+            copied.write_cols = write_cols;
+            commit
+                .commit(vec![CommitMessage::new(
+                    EMPTY_SERIALIZED_ROW.clone(),
+                    0,
+                    vec![auto, copied],
+                )])
+                .await
+                .unwrap();
 
-        let commit = setup_row_tracking_commit(&file_io, table_path);
-
-        let mut partial_file = test_data_file("partial-0.parquet", 100);
-        partial_file.first_row_id = Some(0);
-        partial_file.file_source = Some(0);
-        partial_file.write_cols = Some(vec!["name".to_string()]);
-
-        let result = commit
-            .commit(vec![CommitMessage::new(
-                vec![0, 0, 0, 0],
-                0,
-                vec![partial_file],
-            )])
-            .await;
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("Row ID conflict"),
-            "Expected 'Row ID conflict' error, got: {err_msg}"
-        );
+            let snapshot = latest_snapshot(&io, path).await.unwrap();
+            assert_eq!(snapshot.next_row_id(), Some(first + 3));
+            let entries = commit.read_delta_entries(None, &snapshot).await.unwrap();
+            assert_eq!(entries[0].file().first_row_id, Some(first + 2));
+            assert_eq!(entries[1].file().first_row_id, Some(first));
+        }
     }
 
     #[tokio::test]

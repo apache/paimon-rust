@@ -132,7 +132,12 @@ impl TableCommit {
         let mut updates = Cow::Borrowed(explicit);
         if !overwrite {
             let invalidated = self
-                .global_index_update_entries(&previous, data_entries, explicit)
+                .global_index_update_entries(
+                    &previous,
+                    data_entries,
+                    explicit,
+                    latest_snapshot.as_ref().and_then(Snapshot::next_row_id),
+                )
                 .await?;
             if !invalidated.is_empty() {
                 updates.to_mut().extend(invalidated);
