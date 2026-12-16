@@ -320,8 +320,9 @@ impl CachedFileReader {
         if let Some(size) = self.cache.file_size(&self.path, &self.read_token).await {
             return self.read_cached_range_for_size(0..size, size).await;
         }
-        // Without an observed length (e.g. shared disk), only a short native
-        // block proves EOF. Never evict a good block based on a stale hint.
+        // A short native block proves EOF. For aligned files the shared cache
+        // stores an empty tail, so check one block beyond the hinted range.
+        // Never evict a good block based on a stale hint.
         // External caches can slice blocks to the requested length.
         if matches!(self.cache.backend, CacheBackend::External(_)) {
             return None;
@@ -329,7 +330,7 @@ impl CachedFileReader {
         let block_size = self.cache.block_size();
         let block_len = usize::try_from(block_size).ok()?;
         let mut output = BytesMut::new();
-        for index in 0..self.file_size.div_ceil(block_size) {
+        for index in 0..=self.file_size.div_ceil(block_size) {
             let key = self.cache.block_key(&self.path, index);
             let block = self
                 .cache
@@ -379,6 +380,18 @@ impl CachedFileReader {
                 let key = self.cache.block_key(&self.path, block_index);
                 self.cache
                     .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
+                    .await;
+            }
+            // Shared caches cannot rely on process-local lengths. Publish EOF
+            // under the same generation as the data, only after a full read.
+            if matches!(self.cache.backend, CacheBackend::SharedDisk(_))
+                && payload.len().is_multiple_of(chunk_size)
+            {
+                let tail = self
+                    .cache
+                    .block_key(&self.path, (payload.len() / chunk_size) as u64);
+                self.cache
+                    .put_block(&tail, Bytes::new(), &self.read_token)
                     .await;
             }
             self.cache
@@ -1371,32 +1384,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_hints_preserve_the_shared_cache_and_use_the_actual_tail() {
+    async fn shared_full_reads_reuse_short_and_aligned_tails_across_reopens() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Arc::new(
-            LocalCache::new(LocalCacheConfig {
-                shared: true,
-                dir: Some(directory.path().to_path_buf()),
-                namespace: "test".into(),
-                max_size: Some(16 * 1024 * 1024),
-                block_size: 4,
-                whitelist: std::collections::HashSet::from([FileType::Meta]),
-            })
-            .unwrap(),
-        );
-        let delegate = Arc::new(CountingReader {
-            data: Bytes::from_static(b"abcdef"),
-            reads: AtomicUsize::new(0),
-        });
-        for hint in [6, 5, 7, 6] {
-            let reader = CachedFileReader::new(delegate.clone(), "manifest-1", hint, cache.clone());
-            let bytes = reader
-                .read_full_with_hint(delegate.read(0..6))
-                .await
-                .unwrap();
-            assert_eq!(bytes, "abcdef");
+        let open_cache = || {
+            Arc::new(
+                LocalCache::new(LocalCacheConfig {
+                    shared: true,
+                    dir: Some(directory.path().to_path_buf()),
+                    namespace: "test".into(),
+                    max_size: Some(16 * 1024 * 1024),
+                    block_size: 4,
+                    whitelist: std::collections::HashSet::from([FileType::Meta]),
+                })
+                .unwrap(),
+            )
+        };
+        let path = "manifest-1";
+        for size in [4, 6, 8] {
+            let delegate = Arc::new(CountingReader {
+                data: Bytes::from_static(b"abcdefgh").slice(..size as usize),
+                reads: AtomicUsize::new(0),
+            });
+            for hint in [size, size, size - 1, size + 1, size] {
+                let reader = CachedFileReader::new(delegate.clone(), path, hint, open_cache());
+                let bytes = reader
+                    .read_full_with_hint(delegate.read(0..size))
+                    .await
+                    .unwrap();
+                assert_eq!(bytes, delegate.data);
+            }
+            assert_eq!(delegate.reads.load(Ordering::SeqCst), 1);
+            open_cache().invalidate_path(path).await.unwrap();
         }
-        assert_eq!(delegate.reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

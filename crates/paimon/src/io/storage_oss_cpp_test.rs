@@ -152,6 +152,7 @@ struct Mock {
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     heads: Arc<AtomicUsize>,
+    full_gets: Arc<AtomicUsize>,
     tokens: Arc<Mutex<Vec<String>>>,
     ranges: Arc<Mutex<Vec<String>>>,
     list_requests: Arc<Mutex<Vec<(String, String)>>>,
@@ -250,7 +251,23 @@ async fn mock(
         tokio::time::sleep(Duration::from_millis(100)).await;
         state.active.fetch_sub(1, Ordering::SeqCst);
     }
-    let range = headers.get("range").unwrap().to_str().unwrap().to_string();
+    let Some(range) = headers.get("range") else {
+        state.full_gets.fetch_add(1, Ordering::SeqCst);
+        if path.ends_with("truncated") {
+            return Response::builder()
+                .status(206)
+                .header("content-range", "bytes 0-3/*")
+                .body(Body::from("0123"))
+                .unwrap();
+        }
+        let body = if path.ends_with("empty") {
+            ""
+        } else {
+            "0123456789"
+        };
+        return Response::new(Body::from(body));
+    };
+    let range = range.to_str().unwrap().to_string();
     if path.ends_with("partial") && state.partial_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
         let chunks = futures::stream::iter([
             Ok(bytes::Bytes::from_static(b"xx")),
@@ -325,6 +342,41 @@ async fn fixture(
         server,
         options,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the compiled OSS C++ SDK bridge; no cloud credentials"]
+async fn real_sdk_reads_complete_manifests_without_head() {
+    let (op, state, server, options) = fixture(2).await;
+    for cached in [false, true] {
+        let io = crate::io::FileIOBuilder::new("oss")
+            .with_props(options.clone())
+            .with_prop("local-cache.enabled", cached.to_string())
+            .build()
+            .unwrap();
+        for size in [10, 4, 11] {
+            let input = io
+                .new_input(&format!("oss://bucket/manifest/manifest-list-{size}"))
+                .unwrap();
+            let before = state.full_gets.load(Ordering::SeqCst);
+            for hint in [Some(size), None, Some(10)] {
+                assert_eq!(input.read_with_size_hint(hint).await.unwrap(), "0123456789");
+            }
+            assert_eq!(
+                state.full_gets.load(Ordering::SeqCst) - before,
+                if cached { 1 } else { 3 }
+            );
+        }
+    }
+    assert_eq!(state.heads.load(Ordering::SeqCst), 0);
+    assert!(state.ranges.lock().unwrap().is_empty());
+    assert!(op.read("truncated").await.is_err());
+    assert!(op.read("empty").await.unwrap().is_empty());
+    assert_eq!(
+        op.read("missing").await.unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

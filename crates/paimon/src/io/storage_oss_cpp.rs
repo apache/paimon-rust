@@ -478,6 +478,14 @@ type Read = unsafe extern "C" fn(
     *mut u8,
     *mut NativeError,
 ) -> i32;
+type ReadAll = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+    *mut c_void,
+    *mut NativeError,
+) -> i32;
 type List = unsafe extern "C" fn(
     *mut c_void,
     *const c_char,
@@ -497,6 +505,7 @@ struct Api {
     destroy: Destroy,
     stat: Stat,
     read: Read,
+    read_all: Option<ReadAll>,
     list: List,
     free_string: FreeString,
     _library: Library,
@@ -532,6 +541,11 @@ impl Api {
                 read: *library
                     .get(b"oss_cpp_bridge_read\0")
                     .map_err(|_| load_error())?,
+                // Older ABI v2 bridges only support exact ranges.
+                read_all: library
+                    .get::<ReadAll>(b"oss_cpp_bridge_read_all\0")
+                    .ok()
+                    .map(|f| *f),
                 list: *library
                     .get(b"oss_cpp_bridge_list\0")
                     .map_err(|_| load_error())?,
@@ -622,6 +636,9 @@ impl Client {
                 size: Some(length),
             } => (offset, length),
             BytesRange::Range { offset, size: None } => {
+                if let (0, Some(read_all)) = (offset, self.api.read_all) {
+                    return self.read_all(key, read_all);
+                }
                 let size = self.stat(key)?.content_length();
                 let length = size.checked_sub(offset).ok_or_else(|| {
                     Error::new(ErrorKind::RangeNotSatisfied, "Range starts after EOF")
@@ -658,6 +675,36 @@ impl Client {
                 offset,
                 length,
                 data.as_mut_ptr(),
+                &mut error,
+            )
+        };
+        error.check(status)?;
+        Ok(data)
+    }
+    fn read_all(&self, key: &str, read_all: ReadAll) -> Result<Vec<u8>> {
+        unsafe extern "C" fn allocate(ctx: *mut c_void, len: usize) -> *mut u8 {
+            // SAFETY: the synchronous call below owns the Vec exclusively.
+            // Every retry replaces the previous response buffer.
+            let data = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+            data.clear();
+            if data.try_reserve_exact(len).is_err() {
+                return std::ptr::null_mut();
+            }
+            data.resize(len, 0);
+            data.as_mut_ptr()
+        }
+        let key = cstring(key)?;
+        let mut data = Vec::<u8>::new();
+        let mut error = NativeError::default();
+        // SAFETY: the bridge calls allocate serially and retains no pointers
+        // after returning. It checks the HTTP status and number of bytes written.
+        let status = unsafe {
+            read_all(
+                self.pointer,
+                self.bucket.as_ptr(),
+                key.as_ptr(),
+                allocate,
+                std::ptr::from_mut(&mut data).cast(),
                 &mut error,
             )
         };

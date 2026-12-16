@@ -1815,25 +1815,19 @@ impl InputFile {
         scheme: &str,
         size: u64,
     ) -> crate::Result<Bytes> {
-        // OSS and S3 report the object length with a range GET. Jindo omits
-        // metadata and stats open-ended reads, so probe one byte past the hint.
-        if matches!(scheme, "oss" | "s3" | "jindo") {
-            let end = if scheme == "jindo" { size + 1 } else { size };
-            match source.read(0..end).await {
-                Ok(data) => {
-                    let complete = match source.metadata().filter(|m| m.is_file()) {
-                        Some(meta) => meta.content_length() == data.len() as u64,
-                        None => scheme == "jindo" && data.len() as u64 == size,
-                    };
-                    if complete {
-                        return Ok(data.to_bytes());
-                    }
-                }
+        // Jindo stats open-ended reads and returns no response metadata.
+        // Probe one byte past the hint so a full range cannot masquerade as EOF.
+        if scheme == "jindo" {
+            match source.read(0..size + 1).await {
+                Ok(data) if data.len() as u64 == size => return Ok(data.to_bytes()),
+                Ok(_) => {}
                 Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        // An open-ended read also works for sources without response metadata.
+        // Request the entire object in one GET. On a 206 with an unknown total
+        // (Content-Range: bytes start-end/*), OpenDAL reports the length of the
+        // response body, which cannot establish EOF for a bounded range.
         let data = source.read(..).await?;
         if let Some(meta) = source.metadata().filter(|m| m.is_file()) {
             if meta.content_length() != data.len() as u64 {

@@ -5139,7 +5139,7 @@ mod tests {
     async fn test_full_manifest_reads_use_recorded_size_without_head() {
         use axum::body::Body;
         use axum::extract::State;
-        use axum::http::{header, HeaderMap, Method, Response};
+        use axum::http::{header, HeaderMap, Method, Response, Uri};
         use axum::Router;
         use opendal::Configurator;
         use std::sync::{Arc, Mutex};
@@ -5148,6 +5148,7 @@ mod tests {
         async fn read_manifest(
             State(requests): State<Requests>,
             method: Method,
+            uri: Uri,
             headers: HeaderMap,
         ) -> Response<Body> {
             let range = headers
@@ -5156,9 +5157,14 @@ mod tests {
             let prefix = range.as_deref() == Some("bytes=0-3");
             requests.lock().unwrap().push((method.clone(), range));
             if prefix {
+                let total = if uri.path().ends_with("unknown") {
+                    "*"
+                } else {
+                    "8"
+                };
                 return Response::builder()
                     .status(206)
-                    .header(header::CONTENT_RANGE, "bytes 0-3/8")
+                    .header(header::CONTENT_RANGE, format!("bytes 0-3/{total}"))
                     .header(header::CONTENT_LENGTH, "4")
                     .body(Body::from("mani"))
                     .unwrap();
@@ -5193,6 +5199,10 @@ mod tests {
                     opendal_http_transport_reqwest::ReqwestTransport::default(),
                 ),
             ));
+        // A ranged response can expose just the payload length as metadata.
+        let probe = operator.reader("manifest-unknown").await.unwrap();
+        assert_eq!(probe.read(0..4).await.unwrap().to_bytes(), "mani");
+        assert_eq!(probe.metadata().unwrap().content_length(), 4);
         let manifest = ManifestFileMeta::new(
             "manifest-test".to_string(),
             8,
@@ -5248,23 +5258,21 @@ mod tests {
                     let mut requests = requests.lock().unwrap();
                     assert_eq!(requests.len(), if cached { 1 } else { 3 });
                     assert!(requests.iter().all(|(method, range)| {
-                        *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                        *method == Method::GET
+                            && matches!(range.as_deref(), None | Some("bytes=0-"))
                     }));
                     requests.clear();
                 }
 
-                // A partial GET reports the real object length. Only cache the
-                // complete response, even if the hint ends on a block boundary.
-                let input = file_io.new_input("file:///manifest-short").unwrap();
-                assert_eq!(
-                    input.read_with_size_hint(Some(4)).await.unwrap(),
-                    "manifest"
-                );
-                assert_eq!(input.read().await.unwrap(), "manifest");
-                {
+                // Both forms of Content-Range must yield the complete file,
+                // including later reads with no hint or with a corrected hint.
+                for name in ["manifest-short", "manifest-unknown"] {
+                    let input = file_io.new_input(&format!("file:///{name}")).unwrap();
+                    for hint in [Some(4), None, Some(8)] {
+                        assert_eq!(input.read_with_size_hint(hint).await.unwrap(), "manifest");
+                    }
                     let mut requests = requests.lock().unwrap();
-                    assert_eq!(requests.len(), if cached { 2 } else { 3 });
-                    assert_eq!(requests[0].1.as_deref(), Some("bytes=0-3"));
+                    assert_eq!(requests.len(), if cached { 1 } else { 3 });
                     assert!(requests.iter().all(|(method, _)| *method == Method::GET));
                     requests.clear();
                 }

@@ -22,6 +22,7 @@
 #include <alibabacloud/oss2/io/ByteWriter.h>
 #include <alibabacloud/oss2/models/BucketBasic.h>
 #include <alibabacloud/oss2/models/ObjectBasic.h>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -141,6 +142,59 @@ int32_t oss_cpp_bridge_read(void *client, const char *bucket, const char *key,
         value.getContentLength() != static_cast<int64_t>(length) || !sink ||
         sink->written() != length) {
       return failure(error, "InvalidRangeResponse", value.getStatusCode());
+    }
+    return 0;
+  });
+}
+
+int32_t oss_cpp_bridge_read_all(void *client, const char *bucket,
+                                const char *key, OssCppBridgeAllocate allocate,
+                                void *ctx, OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    // Use the GET response length to allocate the caller's buffer. A separate
+    // HEAD would defeat cold-cache manifest reads.
+    std::shared_ptr<oss::MemoryWriter> sink;
+    int64_t capacity = 0;
+    oss::SinkFactory factory;
+    factory.supplier = [&](int64_t, const oss::HeaderCollection &headers)
+        -> std::shared_ptr<oss::ByteWriter> {
+      sink.reset();
+      // Some curl versions still report an unknown length at this point.
+      const auto it = headers.find("Content-Length");
+      if (it == headers.end())
+        return nullptr;
+      const auto &text = it->second;
+      const auto end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, capacity);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || capacity < 0 ||
+          static_cast<uint64_t>(capacity) > SIZE_MAX)
+        return nullptr;
+      const auto size = static_cast<size_t>(capacity);
+      auto *buffer = allocate(ctx, size);
+      if (!buffer)
+        return nullptr;
+      sink = std::make_shared<oss::MemoryWriter>(buffer, size);
+      return sink;
+    };
+    auto result = static_cast<oss::OSSClient *>(client)->getObject(
+        oss::models::GetObjectRequest()
+            .setBucket(bucket)
+            .setKey(key)
+            .setSinkFactory(factory));
+    if (!result.has_value())
+      return sdk_failure(error, result.error());
+    const auto &value = result.value();
+    const auto length = value.getContentLength();
+    if (value.getStatusCode() != 200 || !value.getContentRange().empty() ||
+        length < 0)
+      return failure(error, "InvalidObjectResponse", value.getStatusCode());
+    // Empty responses need not invoke the sink, even after a partial retry.
+    if (length == 0) {
+      if (!allocate(ctx, 0))
+        return failure(error, "AllocationFailed");
+    } else if (!sink || capacity != length ||
+               sink->written() != static_cast<uint64_t>(length)) {
+      return failure(error, "InvalidContentLength");
     }
     return 0;
   });
