@@ -874,21 +874,23 @@ async fn startup_options_fail_at_startup_and_invalid_ones_also_on_restore() {
         (&[("scan.version", "1")][..], true, true),
         (&[("scan.file-creation-time-millis", "1")][..], true, true),
         (&[("scan.creation-time-millis", "1")][..], true, true),
+        // A single creation-time selector can be skipped on restore. Conflicting
+        // selectors fail shared scan validation even with a checkpoint.
         (
             &[
                 ("scan.snapshot-id", "1"),
                 ("scan.file-creation-time-millis", "1"),
             ][..],
-            true,
-            true,
+            false,
+            false,
         ),
         (
             &[
                 ("scan.timestamp-millis", "1"),
                 ("scan.creation-time-millis", "1"),
             ][..],
-            true,
-            true,
+            false,
+            false,
         ),
         (&[("scan.mode", "compacted-full")][..], true, false),
     ] {
