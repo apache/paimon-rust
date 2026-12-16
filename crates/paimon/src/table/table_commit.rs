@@ -3407,9 +3407,8 @@ impl TableCommit {
                             .iter()
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
-                    return Err(crate::Error::DataInvalid {
+                    return Err(crate::Error::CommitConflict {
                         message: "For Data Evolution table, multiple MERGE INTO operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
-                        source: None,
                     });
                 }
             }
