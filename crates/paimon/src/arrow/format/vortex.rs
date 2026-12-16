@@ -26,17 +26,23 @@ use crate::Error;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use vortex::array::dtype::DType;
 use vortex::array::{ArrayRef, VortexSessionExecute};
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
-use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::editions::EditionSessionExt;
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::compressed::CompressingStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::scan::split_by::SplitBy;
+use vortex::layout::LayoutStrategy;
 use vortex::scan::selection::Selection;
 use vortex::session::VortexSession;
 use vortex::VortexSessionDefault;
@@ -477,14 +483,40 @@ fn vortex_array_to_record_batch(
 // VortexFormatWriter
 // ---------------------------------------------------------------------------
 
+const DEFAULT_WRITE_EDITION: &str = "core2025.10.0";
+
+// Paimon 2.0's Vortex reader decodes a constant FixedSizeList as a variable
+// list and fails, even for a one-row file. Keep a single physical vector
+// and use constant integer codes for repeats, without expanding the column.
+fn compatible_vector_chunk(
+    chunk: &ArrayRef,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> vortex::error::VortexResult<ArrayRef> {
+    use vortex::array::arrays::{ConstantArray, DictArray};
+    use vortex::array::{Canonical, IntoArray};
+    if !matches!(chunk.dtype(), DType::FixedSizeList(..))
+        || chunk.as_constant().is_none()
+        || chunk.is_empty()
+    {
+        return Ok(chunk.clone());
+    }
+    let value = chunk.slice(0..1)?.execute::<Canonical>(ctx)?.into_array();
+    if chunk.len() == 1 {
+        return Ok(value);
+    }
+    let codes = ConstantArray::new(0u8, chunk.len()).into_array();
+    Ok(DictArray::try_new(codes, value)?.into_array())
+}
+
 /// Vortex implementation of [`FormatFileWriter`].
 ///
 /// `write()` converts each RecordBatch to a Vortex ArrayRef. `close()` then
 /// writes all accumulated arrays through Vortex into an in-memory buffer before
 /// flushing that buffer to Paimon's output file.
 pub(crate) struct VortexFormatWriter {
-    /// Reuse the Arrow conversion registry across input batches.
+    /// Keep the writer's edition and Arrow conversion registry together.
     session: VortexSession,
+    strategy: Arc<dyn LayoutStrategy>,
     /// Vortex dtype derived from the target Arrow schema.
     dtype: DType,
     /// Converted arrays pending final Vortex write.
@@ -498,9 +530,57 @@ pub(crate) struct VortexFormatWriter {
 }
 
 impl VortexFormatWriter {
-    pub(crate) async fn new(output: &OutputFile, schema: SchemaRef) -> crate::Result<Self> {
+    pub(crate) async fn new(
+        output: &OutputFile,
+        schema: SchemaRef,
+        options: Option<&HashMap<String, String>>,
+    ) -> crate::Result<Self> {
         validate_vortex_schema(&schema)?;
         let session = VortexSession::default();
+        // Java keeps new files readable by Paimon 2.0 and 2.1 unless the table opts in.
+        let name = options
+            .and_then(|opts| opts.get("vortex.write.edition"))
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_WRITE_EDITION);
+        let edition =
+            session
+                .editions()
+                .find_by_name(name)
+                .ok_or_else(|| Error::ConfigInvalid {
+                    message: format!("Unknown Vortex edition: {name}"),
+                })?;
+        session
+            .enable_edition(edition.id)
+            .map_err(|e| Error::ConfigInvalid {
+                message: format!("Cannot enable Vortex edition {name}: {e}"),
+            })?;
+        let compact = match options.and_then(|opts| opts.get("vortex.compact-encodings")) {
+            None => false,
+            Some(v) if v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v.eq_ignore_ascii_case("false") => false,
+            Some(v) => {
+                return Err(Error::ConfigInvalid {
+                    message: format!("vortex.compact-encodings must be true or false, got {v}"),
+                })
+            }
+        };
+        let mut strategy = WriteStrategyBuilder::from_session(&session);
+        if compact {
+            strategy = strategy.with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
+            );
+        }
+        if name == DEFAULT_WRITE_EDITION
+            && schema
+                .fields()
+                .iter()
+                .any(|f| matches!(f.data_type(), ArrowDataType::FixedSizeList(..)))
+        {
+            strategy = strategy.with_flat_strategy(Arc::new(
+                CompressingStrategy::new(FlatLayoutStrategy::default(), compatible_vector_chunk)
+                    .with_stats(&[]),
+            ));
+        }
         let dtype = session
             .arrow()
             .from_arrow_schema(schema.as_ref())
@@ -511,6 +591,7 @@ impl VortexFormatWriter {
 
         Ok(Self {
             session,
+            strategy: strategy.build(),
             dtype,
             arrays: Vec::new(),
             output: output.clone(),
@@ -590,7 +671,8 @@ impl FormatFileWriter for VortexFormatWriter {
     async fn close(self: Box<Self>) -> crate::Result<FormatWriteResult> {
         let this = *self;
         let VortexFormatWriter {
-            session: _,
+            session,
+            strategy,
             dtype,
             arrays,
             output,
@@ -600,12 +682,14 @@ impl FormatFileWriter for VortexFormatWriter {
 
         let (size, buffer) = {
             let _permit = acquire_vortex_io_permit().await?;
-            tokio::task::spawn_blocking(move || write_vortex_buffer_blocking(dtype, arrays))
-                .await
-                .map_err(|e| Error::DataInvalid {
-                    message: format!("Vortex write task failed: {e}"),
-                    source: None,
-                })??
+            tokio::task::spawn_blocking(move || {
+                write_vortex_buffer_blocking(session, strategy, dtype, arrays)
+            })
+            .await
+            .map_err(|e| Error::DataInvalid {
+                message: format!("Vortex write task failed: {e}"),
+                source: None,
+            })??
         };
         output.write(bytes::Bytes::from(buffer)).await?;
         bytes_written.store(size, Ordering::Relaxed);
@@ -615,16 +699,19 @@ impl FormatFileWriter for VortexFormatWriter {
 }
 
 fn write_vortex_buffer_blocking(
+    session: VortexSession,
+    strategy: Arc<dyn LayoutStrategy>,
     dtype: DType,
     arrays: Vec<ArrayRef>,
 ) -> crate::Result<(u64, Vec<u8>)> {
     run_vortex_on_thread("paimon-vortex-write", move || {
         let runtime = CurrentThreadRuntime::new();
-        let session = VortexSession::default().with_handle(runtime.handle());
+        let session = session.with_handle(runtime.handle());
         let mut buffer = Vec::new();
         let summary = runtime
             .block_on(async {
-                let mut writer = session.write_options().writer(&mut buffer, dtype);
+                let options = session.write_options().with_strategy(strategy);
+                let mut writer = options.writer(&mut buffer, dtype);
                 for array in arrays {
                     writer.push(array).await?;
                 }
@@ -671,6 +758,134 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use std::ops::Range;
+
+    #[test]
+    fn legacy_vector_chunks_do_not_store_a_fixed_size_list_scalar() {
+        use vortex::array::arrays::{ConstantArray, Dict, FixedSizeListArray, PrimitiveArray};
+        use vortex::array::validity::Validity;
+        use vortex::array::IntoArray;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let values = PrimitiveArray::from_option_iter([Some(1.0_f32), None]);
+        let vector = FixedSizeListArray::new(values.into_array(), 2, Validity::AllValid, 1)
+            .into_array()
+            .execute_scalar(0, &mut ctx)
+            .unwrap();
+        for len in [1, 10_000] {
+            let constant = ConstantArray::new(vector.clone(), len).into_array();
+            let chunk = compatible_vector_chunk(&constant, &mut ctx).unwrap();
+            assert!(chunk.as_constant().is_none());
+            assert_eq!(chunk.is::<Dict>(), len > 1);
+            assert_eq!(chunk.len(), len);
+            assert_eq!(chunk.dtype(), constant.dtype());
+            assert_eq!(chunk.execute_scalar(len - 1, &mut ctx).unwrap(), vector);
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_java_dedicated_vector_file() {
+        use crate::spec::{FloatType, VectorType};
+        use arrow_array::{FixedSizeListArray, Float32Array};
+        use futures::TryStreamExt;
+
+        // apache/paimon JavaPyVortexE2ETest.testJavaWriteVectorDedicatedFile
+        // (Vortex JNI 0.97.0, default write edition).
+        let bytes = Bytes::from_static(include_bytes!(
+            "../../../testdata/vortex_compat/java_0_97.vector.vortex"
+        ));
+        let vector = VectorType::try_new(true, 3, DataType::Float(FloatType::new())).unwrap();
+        let fields = [DataField::new(
+            1,
+            "embedding".into(),
+            DataType::Vector(vector),
+        )];
+        let mut stream = VortexFormatReader
+            .read_batch_stream(
+                Box::new(WholeFileOnlyRead {
+                    bytes: bytes.clone(),
+                }),
+                bytes.len() as u64,
+                &fields,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let batch = stream.try_next().await.unwrap().unwrap();
+        assert!(stream.try_next().await.unwrap().is_none());
+        let vectors = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(vectors.value_length(), 3);
+        let values = vectors
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(
+            values.values(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, 0.5, 2.5]
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_writer_uses_java_compatible_layout_unless_overridden() {
+        use crate::arrow::format::create_format_writer;
+        use arrow_array::{types::Float32Type, FixedSizeListArray};
+
+        // A small constant batch can skip the layout that older Java readers
+        // cannot decode. Exercise the stats layout with non-constant vectors.
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..10_000).map(|i| Some([Some(i as f32), Some((i + 1) as f32)])),
+            2,
+        );
+        let batch =
+            RecordBatch::try_from_iter([("embedding", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap();
+        for (edition, expected) in [
+            (None, "vortex.stats"),
+            (Some("core2026.08.3"), "vortex.zoned"),
+            (Some("core2025.10.0"), "vortex.stats"),
+        ] {
+            let io = FileIOBuilder::new("memory").build().unwrap();
+            let path = "memory:/data.vector.vortex";
+            let output = io.new_output(path).unwrap();
+            let options =
+                edition.map(|name| HashMap::from([("vortex.write.edition".into(), name.into())]));
+            let mut writer = create_format_writer(
+                &output,
+                batch.schema(),
+                "zstd",
+                1,
+                None,
+                None,
+                options.as_ref(),
+            )
+            .await
+            .unwrap();
+            writer.write(&batch).await.unwrap();
+            writer.close().await.unwrap();
+            let bytes = io.new_input(path).unwrap().read().await.unwrap();
+            let file = VortexSession::default()
+                .open_options()
+                .open_buffer(ByteBuffer::from(bytes))
+                .unwrap();
+            let mut stack = vec![file.footer().layout().to_layout()];
+            let mut layouts = Vec::new();
+            while let Some(layout) = stack.pop() {
+                layouts.push(layout.encoding_id().to_string());
+                stack.extend(layout.children().unwrap());
+            }
+            assert!(
+                layouts.iter().any(|id| id == expected),
+                "{edition:?}: {layouts:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn reads_vortex_0_75_file_with_nested_nulls_projection_and_selection() {
@@ -844,7 +1059,7 @@ mod tests {
             let io = FileIOBuilder::new("memory").build().unwrap();
             let path = format!("memory:/nullable_single_child_{repeats}.vortex");
             let output = io.new_output(&path).unwrap();
-            let mut writer = VortexFormatWriter::new(&output, schema.clone())
+            let mut writer = VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap();
             writer.write(&input).await.unwrap();
@@ -944,7 +1159,7 @@ mod tests {
             .build()
             .unwrap();
         let writer = caller_runtime.block_on(async {
-            let mut writer = VortexFormatWriter::new(&output, schema.clone())
+            let mut writer = VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap();
             let batch = test_batch(&schema, vec![1, 2, 3], vec![10, 20, 30]);
@@ -975,7 +1190,7 @@ mod tests {
             .build()
             .unwrap();
         let stream = caller_runtime.block_on(async {
-            let mut writer = VortexFormatWriter::new(&output, schema.clone())
+            let mut writer = VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap();
             let batch = test_batch(&schema, vec![1, 2, 3], vec![10, 20, 30]);
@@ -1023,7 +1238,7 @@ mod tests {
         let schema = test_arrow_schema();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1083,7 +1298,7 @@ mod tests {
         ]));
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1152,7 +1367,7 @@ mod tests {
         let schema = test_arrow_schema();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1214,7 +1429,7 @@ mod tests {
 
         // Write 5 rows: id=[1,2,3,4,5], value=[10,20,30,40,50]
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1282,7 +1497,7 @@ mod tests {
         let schema = test_arrow_schema();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1338,7 +1553,7 @@ mod tests {
             .collect();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1415,7 +1630,7 @@ mod tests {
 
         // Write 5 rows: id=[1,2,3,4,5], value=[10,20,30,40,50]
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1551,7 +1766,7 @@ mod tests {
         let schema = test_arrow_schema();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1676,7 +1891,7 @@ mod tests {
         let schema = test_arrow_schema();
 
         let mut writer: Box<dyn FormatFileWriter> = Box::new(
-            VortexFormatWriter::new(&output, schema.clone())
+            VortexFormatWriter::new(&output, schema.clone(), None)
                 .await
                 .unwrap(),
         );
@@ -1737,7 +1952,7 @@ mod tests {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let output = file_io.new_output("memory:/reject_map.vortex").unwrap();
 
-        let err = match VortexFormatWriter::new(&output, schema).await {
+        let err = match VortexFormatWriter::new(&output, schema, None).await {
             Ok(_) => panic!("the vortex writer cannot convert a Map column"),
             Err(err) => err,
         };
@@ -1774,7 +1989,7 @@ mod tests {
             .new_output("memory:/reject_nested_multiset.vortex")
             .unwrap();
 
-        let err = match VortexFormatWriter::new(&output, schema).await {
+        let err = match VortexFormatWriter::new(&output, schema, None).await {
             Ok(_) => panic!("a nested Multiset is just as unconvertible as a top-level Map"),
             Err(err) => err,
         };
@@ -1811,7 +2026,7 @@ mod tests {
             .new_output("memory:/accept_nested_row.vortex")
             .unwrap();
 
-        VortexFormatWriter::new(&output, schema)
+        VortexFormatWriter::new(&output, schema, None)
             .await
             .expect("a nested ROW of primitives is convertible");
     }

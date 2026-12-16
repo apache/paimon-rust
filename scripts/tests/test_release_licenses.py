@@ -25,12 +25,24 @@ from scripts.release_licenses import (
     Report,
     binary_notice,
     bundled_component_html,
+    cargo_features,
     correction_html,
     resolved_packages,
 )
 
 
 class LicenseCorrectionsTest(unittest.TestCase):
+    def test_only_wheel_reports_use_maturin_features(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "pyproject.toml").write_text(
+                '[tool.maturin]\nfeatures = ["vortex", "extra"]\n', encoding="utf-8"
+            )
+            wheel = Report("python", "Cargo.toml", "test", "out")
+            go = Report("go", "Cargo.toml", "test", "out")
+            self.assertEqual(cargo_features(root, wheel), ["--features", "vortex extra"])
+            self.assertEqual(cargo_features(root, go), [])
+
     def test_common_corrections_cover_jieba_workspace(self) -> None:
         corrections = [
             correction
