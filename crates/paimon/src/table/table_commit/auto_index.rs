@@ -70,16 +70,10 @@ impl TableCommit {
         let commit_user = self.auto_index_user(written);
         let lock = CommitLock::new(self, &commit_user)?;
         let start = current_time_millis();
-        let mut retries = 0u64;
-        let mut publication_error = None;
+        let mut retries = 0u32;
+        let mut last_error = None;
+        let mut check_only = false;
         loop {
-            if retries > 0 && retries <= u64::from(self.commit_max_retries) {
-                if let Some(lock) = &lock {
-                    let mut count = retries as u32;
-                    *lease = Some(lock.acquire(self, &mut count).await?);
-                    retries = u64::from(count);
-                }
-            }
             let latest = self.snapshot_manager.get_latest_snapshot().await?;
             let snapshot = latest
                 .as_ref()
@@ -102,12 +96,11 @@ impl TableCommit {
             {
                 return Ok(());
             }
-            if retries > u64::from(self.commit_max_retries)
-                || (retries > 0 && current_time_millis() - start > self.commit_timeout_ms)
+            if check_only || (retries > 0 && current_time_millis() - start > self.commit_timeout_ms)
             {
                 return Err(crate::Error::DataInvalid {
-                    message: format!("Automatic index build exhausted the commit retry budget after {retries} conflicts"),
-                    source: publication_error.map(|error| Box::new(error) as _),
+                    message: format!("Automatic index build exhausted the commit retry budget after {retries} retries"),
+                    source: last_error.map(|error| Box::new(error) as _),
                 });
             }
             if table.schema().core_options().write_only()? {
@@ -213,6 +206,12 @@ impl TableCommit {
                     .await?
                 {
                     CommitAttemptResult::Success(_) => return Ok(()),
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // This round never entered the publisher. Its private
+                        // index payloads are separate from the prepared manifests.
+                        let _ = commit.abort(&messages).await;
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(state) => match state.publication_error {
                         None => {
                             let _ = commit.abort(&messages).await;
@@ -220,19 +219,28 @@ impl TableCommit {
                         Some(error) => {
                             // Publication is uncertain. Retain every submitted
                             // file, and probe the stable identity on the next pass.
-                            publication_error = Some(error);
+                            last_error = Some(error);
                         }
                     },
                 }
             }
             Lease::close(lease).await;
-            let attempt = retries.min(u64::from(u32::MAX)) as u32;
-            if let Some(lock) = &lock {
-                lock.wait(self, attempt).await?;
-            } else {
-                self.commit_retry_wait(attempt).await;
+            // A lost response can still be confirmed without another attempt.
+            // Never prepare or publish without the required lease on this pass.
+            if retries >= self.commit_max_retries {
+                check_only = true;
+                continue;
             }
-            retries += 1;
+            match self
+                .wait_for_commit_retry(lock.as_ref(), &mut retries)
+                .await
+            {
+                Ok(next) => *lease = next,
+                Err(error) => {
+                    last_error.get_or_insert(error);
+                    check_only = true;
+                }
+            }
         }
     }
 }

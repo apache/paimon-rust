@@ -1188,16 +1188,11 @@ impl TableCommit {
         let mut filter_committed = filter_committed;
 
         let mut publication_uncertain = false;
-        let mut last_publication_error = None;
+        let mut last_error = None;
         let lock = CommitLock::new(self, &self.commit_user)?;
         let mut lease = None;
         let result = async {
             let outcome = loop {
-                if retry_count > 0 {
-                    if let Some(lock) = &lock {
-                        lease = Some(lock.acquire(self, &mut retry_count).await?);
-                    }
-                }
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
                 if filter_committed {
                     let recovery_start = match &plan {
@@ -1266,10 +1261,15 @@ impl TableCommit {
                     CommitAttemptResult::Success(snapshot) => {
                         break CommitOutcome::Published(snapshot)
                     }
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // Nothing was published. Retain the previous conflict
+                        // scan and any uncertain publication for duplicate checks.
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(mut state) => {
                         if let Some(error) = state.publication_error.take() {
                             publication_uncertain = true;
-                            last_publication_error = Some(error);
+                            last_error = Some(error);
                         }
                         duplicate_check_start_snapshot_id.get_or_insert_with(|| {
                             latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
@@ -1287,16 +1287,13 @@ impl TableCommit {
                          there may exist commit conflicts between multiple jobs.",
                             snap_id, elapsed_ms, retry_count
                         ),
-                        source: last_publication_error.map(|error| Box::new(error) as _),
+                        source: last_error.map(|error| Box::new(error) as _),
                     });
                 }
 
-                if let Some(lock) = &lock {
-                    lock.wait(self, retry_count).await?;
-                } else {
-                    self.commit_retry_wait(retry_count).await;
-                }
-                retry_count += 1;
+                lease = self
+                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .await?;
             };
 
             Ok(outcome)
@@ -1388,6 +1385,12 @@ impl TableCommit {
         Ok(())
     }
 
+    async fn clean_unpublished_files(&self, created_files: Vec<String>) {
+        for path in created_files {
+            let _ = self.snapshot_manager.file_io().delete_file(&path).await;
+        }
+    }
+
     /// Single commit attempt.
     async fn try_commit_once(
         &self,
@@ -1405,21 +1408,20 @@ impl TableCommit {
                 &mut created_files,
             )
             .await;
-        let prepared = prepared.and_then(|snapshot| {
-            if let Some(held) = lease.as_ref() {
-                held.check()?;
-            }
-            Ok(snapshot)
-        });
         let (snapshot, statistics) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                for path in created_files {
-                    let _ = self.snapshot_manager.file_io().delete_file(&path).await;
-                }
+                self.clean_unpublished_files(created_files).await;
                 return Err(error);
             }
         };
+        if let Some(held) = lease.as_ref() {
+            if let Err(error) = held.check() {
+                Lease::close(lease).await;
+                self.clean_unpublished_files(created_files).await;
+                return Ok(CommitAttemptResult::LeaseLost(error));
+            }
+        }
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
@@ -4026,6 +4028,7 @@ enum CommitOutcome {
 enum CommitAttemptResult {
     Success(Box<Snapshot>),
     Retry(Box<RetryState>),
+    LeaseLost(crate::Error),
 }
 
 struct RetryState {
