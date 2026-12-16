@@ -27,6 +27,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::catalog::{execute, resolved_table_identifier};
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -44,6 +45,15 @@ pub struct PyTable {
 impl PyTable {
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
         Self { inner }
+    }
+
+    fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
+        if self.inner.rest_env().is_some() {
+            return Err(PyValueError::new_err(
+                "REST catalogs do not support renaming branches",
+            ));
+        }
+        Ok(&self.inner)
     }
 }
 
@@ -74,15 +84,17 @@ impl PyTable {
     /// `options` configures FileIO, not table reads. `branch` selects the metadata
     /// namespace. REST authorization and credential refresh require a catalog.
     #[staticmethod]
-    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch="main", options=None))]
+    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch=None, options=None))]
     fn from_resolved_schema(
         location: String,
         schema_json: &str,
         database: &str,
         table: &str,
-        branch: &str,
+        branch: Option<&str>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let (identifier, branch) =
+            resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
         let properties = complete_storage_options(
@@ -95,11 +107,7 @@ impl PyTable {
             .and_then(|builder| builder.with_props(properties).build())
             .map_err(to_py_err)?;
         let table = paimon::table::Table::from_resolved_schema(
-            file_io,
-            Identifier::new(database, table),
-            location,
-            schema,
-            branch,
+            file_io, identifier, location, schema, branch,
         )
         .map_err(to_py_err)?;
         Ok(Self::new(Arc::new(table)))
@@ -197,9 +205,15 @@ impl PyTable {
         self.inner.location().to_string()
     }
 
-    /// REST catalog table identity used by callers with an already resolved schema.
-    fn rest_table_uuid(&self) -> Option<&str> {
-        self.inner.rest_table_uuid()
+    /// Java Table.uuid(), including the filesystem fallback for unregistered tables.
+    fn uuid(&self, py: Python<'_>) -> PyResult<String> {
+        execute(py, self.inner.uuid())
+    }
+
+    /// Full Java TableSchema, including version, schema ID, field IDs and time.
+    fn schema_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.inner.schema())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     fn schema(&self) -> PyTableSchema {
@@ -314,6 +328,78 @@ impl PyTable {
         let sm = self.inner.snapshot_manager();
         let snaps = runtime().block_on(sm.list_all()).map_err(to_py_err)?;
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+    }
+
+    /// Read the tag names without fetching each snapshot file.
+    fn list_tag_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        execute(py, self.inner.tag_manager().list_all_names())
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None))]
+    fn create_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        ignore_if_exists: bool,
+        time_retained: Option<&str>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if manager.tag_exists(name).await? {
+                return if ignore_if_exists {
+                    Ok(())
+                } else {
+                    Err(paimon::Error::TagAlreadyExist {
+                        tag_name: name.to_string(),
+                    })
+                };
+            }
+            let snapshot =
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
+            manager
+                .create_with_retention(name, &snapshot, time_retained)
+                .await
+        })
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, time_retained=None))]
+    fn replace_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        time_retained: Option<&str>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            let snapshot =
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
+            manager.replace(name, &snapshot, time_retained).await
+        })
+    }
+
+    fn delete_tag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if !manager.tag_exists(name).await? {
+                return Ok(false);
+            }
+            manager.delete(name).await?;
+            Ok(true)
+        })
+    }
+
+    fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, manager.rename(source, target))
+    }
+
+    fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let table = self.filesystem_table()?;
+        let branches =
+            paimon::table::BranchManager::new(table.file_io().clone(), table.location().to_owned());
+        execute(py, branches.rename_branch(source, target))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {

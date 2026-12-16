@@ -109,6 +109,28 @@ impl SchemaManager {
         format!("{}/{}{}", self.schema_directory(), SCHEMA_PREFIX, schema_id)
     }
 
+    /// Java FileSystemSchemaManager uses the file modification time, not the
+    /// timestamp in the schema JSON. Branches may start above schema zero.
+    pub(super) async fn earliest_creation_time(&self) -> crate::Result<i64> {
+        let mut path = self.schema_path(0);
+        if !self.file_io.exists_file(&path).await? {
+            let ids = self.list_all_ids().await?;
+            let id = ids.first().ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("No schema found for table '{}'", self.table_path),
+                source: None,
+            })?;
+            path = self.schema_path(*id);
+        }
+        let status = self.file_io.new_input(&path)?.metadata().await?;
+        status
+            .last_modified
+            .map(|time| time.timestamp_millis())
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("Missing modification time for '{path}'"),
+                source: None,
+            })
+    }
+
     /// List all schema ids sorted ascending. Returns an empty vector if the
     /// schema directory is missing or empty.
     ///

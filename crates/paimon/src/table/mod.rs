@@ -66,6 +66,7 @@ mod dynamic_bucket_assigner;
 mod dynamic_bucket_assigner_router;
 mod dynamic_bucket_index;
 mod external_path;
+mod fast_forward;
 mod file_pruning;
 mod format_partition;
 mod format_partition_location;
@@ -684,6 +685,17 @@ impl Table {
     /// Get the environment for a catalog-managed REST table.
     pub fn rest_env(&self) -> Option<&RESTEnv> {
         self.rest_env.as_ref()
+    }
+
+    /// Java AbstractFileStoreTable.uuid uses the registered UUID when available.
+    /// Otherwise the earliest schema file distinguishes successive tables at one path.
+    pub async fn uuid(&self) -> Result<String> {
+        if let Some(uuid) = self.rest_table_uuid() {
+            return Ok(uuid.to_owned());
+        }
+        let name = self.identifier.with_branch(self.branch())?.full_name();
+        let created = self.schema_manager.earliest_creation_time().await?;
+        Ok(format!("{name}.{created}"))
     }
 
     /// The registration UUID supplied by a REST catalog, including for external tables.

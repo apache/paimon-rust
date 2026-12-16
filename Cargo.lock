@@ -5847,6 +5847,7 @@ dependencies = [
  "paimon-vindex-core",
  "pyo3",
  "roaring",
+ "serde",
  "serde_json",
  "tokio",
 ]
