@@ -1269,11 +1269,12 @@ impl RESTApi {
 
     /// Commit a snapshot for a table.
     ///
-    /// Corresponds to Python `RESTApi.commit_snapshot`.
-    pub async fn commit_snapshot(
+    /// Java RESTApi.commitSnapshot accepts a nullable table UUID. Pass the
+    /// UUID from the loaded table whenever available to guard against recreation.
+    pub async fn commit_snapshot<'a>(
         &self,
         identifier: &Identifier,
-        table_uuid: &str,
+        table_uuid: impl Into<Option<&'a str>>,
         base_snapshot_uuid: Option<&str>,
         snapshot: &Snapshot,
         statistics: &[PartitionStatistics],
@@ -1283,7 +1284,7 @@ impl RESTApi {
         validate_non_empty_multi(&[(database, "database name"), (table, "table name")])?;
         let path = self.resource_paths.commit_table(database, table);
         let request = serde_json::json!({
-            "tableId": table_uuid,
+            "tableId": table_uuid.into(),
             "baseSnapshotUuid": base_snapshot_uuid,
             "snapshot": snapshot,
             "statistics": statistics,
