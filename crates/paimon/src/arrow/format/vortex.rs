@@ -39,7 +39,10 @@ use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyB
 use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::compressed::CompressingStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::scan::split_by::SplitBy;
+use vortex::layout::LayoutStrategy;
 use vortex::scan::selection::Selection;
 use vortex::session::VortexSession;
 use vortex::VortexSessionDefault;
@@ -481,6 +484,31 @@ fn vortex_array_to_record_batch(
 // VortexFormatWriter
 // ---------------------------------------------------------------------------
 
+const DEFAULT_WRITE_EDITION: &str = "core2025.10.0";
+
+// Paimon 2.0's Vortex reader decodes a constant FixedSizeList as a variable
+// list and fails, even for a one-row file. Keep a single physical vector
+// and use constant integer codes for repeats, without expanding the column.
+fn compatible_vector_chunk(
+    chunk: &ArrayRef,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> vortex::error::VortexResult<ArrayRef> {
+    use vortex::array::arrays::{ConstantArray, DictArray};
+    use vortex::array::{Canonical, IntoArray};
+    if !matches!(chunk.dtype(), DType::FixedSizeList(..))
+        || chunk.as_constant().is_none()
+        || chunk.is_empty()
+    {
+        return Ok(chunk.clone());
+    }
+    let value = chunk.slice(0..1)?.execute::<Canonical>(ctx)?.into_array();
+    if chunk.len() == 1 {
+        return Ok(value);
+    }
+    let codes = ConstantArray::new(0u8, chunk.len()).into_array();
+    Ok(DictArray::try_new(codes, value)?.into_array())
+}
+
 /// Vortex implementation of [`FormatFileWriter`].
 ///
 /// `write()` converts each RecordBatch to a Vortex ArrayRef. `close()` then
@@ -489,7 +517,7 @@ fn vortex_array_to_record_batch(
 pub(crate) struct VortexFormatWriter {
     /// Keep the writer's edition and Arrow conversion registry together.
     session: VortexSession,
-    compact: bool,
+    strategy: Arc<dyn LayoutStrategy>,
     /// Vortex dtype derived from the target Arrow schema.
     dtype: DType,
     /// Converted arrays pending final Vortex write.
@@ -514,7 +542,7 @@ impl VortexFormatWriter {
         let name = options
             .and_then(|opts| opts.get("vortex.write.edition"))
             .map(String::as_str)
-            .unwrap_or("core2025.10.0");
+            .unwrap_or(DEFAULT_WRITE_EDITION);
         let edition =
             session
                 .editions()
@@ -537,6 +565,23 @@ impl VortexFormatWriter {
                 })
             }
         };
+        let mut strategy = WriteStrategyBuilder::from_session(&session);
+        if compact {
+            strategy = strategy.with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
+            );
+        }
+        if name == DEFAULT_WRITE_EDITION
+            && schema
+                .fields()
+                .iter()
+                .any(|f| matches!(f.data_type(), ArrowDataType::FixedSizeList(..)))
+        {
+            strategy = strategy.with_flat_strategy(Arc::new(
+                CompressingStrategy::new(FlatLayoutStrategy::default(), compatible_vector_chunk)
+                    .with_stats(&[]),
+            ));
+        }
         let dtype = session
             .arrow()
             .from_arrow_field(&arrow_bridge::struct_field(&schema, false)?)
@@ -547,7 +592,7 @@ impl VortexFormatWriter {
 
         Ok(Self {
             session,
-            compact,
+            strategy: strategy.build(),
             dtype,
             arrays: Vec::new(),
             output: output.clone(),
@@ -628,7 +673,7 @@ impl FormatFileWriter for VortexFormatWriter {
         let this = *self;
         let VortexFormatWriter {
             session,
-            compact,
+            strategy,
             dtype,
             arrays,
             output,
@@ -639,7 +684,7 @@ impl FormatFileWriter for VortexFormatWriter {
         let (size, buffer) = {
             let _permit = acquire_vortex_io_permit().await?;
             tokio::task::spawn_blocking(move || {
-                write_vortex_buffer_blocking(session, compact, dtype, arrays)
+                write_vortex_buffer_blocking(session, strategy, dtype, arrays)
             })
             .await
             .map_err(|e| Error::DataInvalid {
@@ -656,7 +701,7 @@ impl FormatFileWriter for VortexFormatWriter {
 
 fn write_vortex_buffer_blocking(
     session: VortexSession,
-    compact: bool,
+    strategy: Arc<dyn LayoutStrategy>,
     dtype: DType,
     arrays: Vec<ArrayRef>,
 ) -> crate::Result<(u64, Vec<u8>)> {
@@ -666,16 +711,7 @@ fn write_vortex_buffer_blocking(
         let mut buffer = Vec::new();
         let summary = runtime
             .block_on(async {
-                let mut options = session.write_options();
-                if compact {
-                    let compressor =
-                        BtrBlocksCompressorBuilder::from_session(&session).with_compact();
-                    options = options.with_strategy(
-                        WriteStrategyBuilder::from_session(&session)
-                            .with_btrblocks_builder(compressor)
-                            .build(),
-                    );
-                }
+                let options = session.write_options().with_strategy(strategy);
                 let mut writer = options.writer(&mut buffer, dtype);
                 for array in arrays {
                     writer.push(array).await?;
@@ -723,6 +759,30 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use std::ops::Range;
+
+    #[test]
+    fn legacy_vector_chunks_do_not_store_a_fixed_size_list_scalar() {
+        use vortex::array::arrays::{ConstantArray, Dict, FixedSizeListArray, PrimitiveArray};
+        use vortex::array::validity::Validity;
+        use vortex::array::IntoArray;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let values = PrimitiveArray::from_option_iter([Some(1.0_f32), None]);
+        let vector = FixedSizeListArray::new(values.into_array(), 2, Validity::AllValid, 1)
+            .into_array()
+            .execute_scalar(0, &mut ctx)
+            .unwrap();
+        for len in [1, 10_000] {
+            let constant = ConstantArray::new(vector.clone(), len).into_array();
+            let chunk = compatible_vector_chunk(&constant, &mut ctx).unwrap();
+            assert!(chunk.as_constant().is_none());
+            assert_eq!(chunk.is::<Dict>(), len > 1);
+            assert_eq!(chunk.len(), len);
+            assert_eq!(chunk.dtype(), constant.dtype());
+            assert_eq!(chunk.execute_scalar(len - 1, &mut ctx).unwrap(), vector);
+        }
+    }
 
     #[tokio::test]
     async fn reads_java_dedicated_vector_file() {

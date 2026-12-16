@@ -65,7 +65,8 @@ def test_write_commit_read_roundtrip():
         assert result == {"id": [1, 2, 3], "name": ["a", "b", "c"]}
 
 
-def test_vortex_vector_roundtrip(tmp_path):
+@pytest.mark.parametrize("vectors", [[[1.0, 2.0]], [[1.0, 2.0]] * 3, [None] * 3, [[1.0, 2.0], None, [3.0, 4.0]]])
+def test_vortex_vector_roundtrip(tmp_path, vectors):
     assert VORTEX_SUPPORTED
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -78,7 +79,7 @@ def test_vortex_vector_roundtrip(tmp_path):
     commit = builder.new_commit()
     try:
         batch = pa.record_batch(
-            [[0, 1, 2, 3], [[0.0, 0.0], [1.0, 2.0], None, [3.0, 4.0]]],
+            [list(range(len(vectors) + 1)), [[0.0, 0.0]] + vectors],
             schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])).slice(1)
         write.write_arrow(batch)
         commit.commit(write.prepare_commit())
