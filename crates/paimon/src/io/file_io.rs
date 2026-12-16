@@ -1760,6 +1760,13 @@ impl InputFile {
         &self.path
     }
 
+    /// A cache hit without a status check can outlive an external deletion.
+    pub(crate) fn has_unversioned_cache(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| !cache.needs_file_status(&self.path))
+    }
+
     pub async fn exists(&self) -> crate::Result<bool> {
         let (op, relative_path, _) = self.source.resolve(&self.path).await?;
         Ok(op.exists(&relative_path).await?)

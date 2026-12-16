@@ -261,10 +261,9 @@ impl SnapshotManager {
     pub async fn get_snapshot(&self, snapshot_id: i64) -> crate::Result<Snapshot> {
         let snapshot_path = self.snapshot_path(snapshot_id);
         let snap_input = self.file_io.new_input(&snapshot_path)?;
-        // A block-cache hit can survive external snapshot expiration. Keep its
-        // existence check, but let uncached reads detect absence in one request.
-        if self.file_io.local_cache().is_some() && !self.file_io.exists_file(&snapshot_path).await?
-        {
+        // Disk-cached snapshots already check file status before a hit.
+        // Only an unversioned cache can hide external snapshot expiration.
+        if snap_input.has_unversioned_cache() && !self.file_io.exists_file(&snapshot_path).await? {
             return Err(crate::Error::SnapshotNotExist { snapshot_id });
         }
         let snap_bytes = snap_input.read().await.map_err(|error| match error {
@@ -1107,47 +1106,49 @@ mod tests {
     #[cfg(feature = "storage-fs")]
     #[tokio::test]
     async fn test_get_snapshot_does_not_revive_deleted_cached_snapshot() {
-        use crate::common::{CatalogOptions, Options};
+        use crate::common::CatalogOptions;
 
-        let source = tempfile::tempdir().unwrap();
-        let cache_directory = tempfile::tempdir().unwrap();
-        let mut options = Options::new();
-        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
-        options.set(
-            CatalogOptions::LOCAL_CACHE_DIR,
-            cache_directory.path().to_string_lossy(),
-        );
-        let cache = crate::io::cache::create_local_cache(&options)
-            .unwrap()
-            .unwrap();
-        let io = FileIOBuilder::new("file")
-            .with_local_cache(cache)
-            .build()
-            .unwrap();
-        let manager =
-            SnapshotManager::new(io.clone(), source.path().to_string_lossy().into_owned());
-        let snapshot_path = source.path().join("snapshot/snapshot-1");
-        std::fs::create_dir(snapshot_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &snapshot_path,
-            serde_json::to_vec(&test_snapshot(1)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(manager.get_snapshot(1).await.unwrap(), test_snapshot(1));
-        // An independent snapshot-expiration worker does not invalidate this
-        // process's block cache. Prove it is populated before checking absence.
-        std::fs::remove_file(snapshot_path).unwrap();
-        assert!(!io
-            .new_input(&manager.snapshot_path(1))
-            .unwrap()
-            .read()
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(matches!(
-            manager.get_snapshot(1).await,
-            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
-        ));
+        for disk in [false, true] {
+            let source = tempfile::tempdir().unwrap();
+            let cache_directory = tempfile::tempdir().unwrap();
+            let mut builder =
+                FileIOBuilder::new("file").with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
+            if disk {
+                builder = builder.with_prop(
+                    CatalogOptions::LOCAL_CACHE_DIR,
+                    cache_directory.path().to_str().unwrap(),
+                );
+            }
+            let io = builder.build().unwrap();
+            let manager =
+                SnapshotManager::new(io.clone(), source.path().to_string_lossy().into_owned());
+            let snapshot_path = source.path().join("snapshot/snapshot-1");
+            std::fs::create_dir(snapshot_path.parent().unwrap()).unwrap();
+            let bytes = serde_json::to_vec(&test_snapshot(1)).unwrap();
+            std::fs::write(&snapshot_path, &bytes).unwrap();
+            assert_eq!(manager.get_snapshot(1).await.unwrap(), test_snapshot(1));
+
+            // An independent expiration worker cannot invalidate this process's cache.
+            std::fs::remove_file(snapshot_path).unwrap();
+            let cached = io
+                .new_input(&manager.snapshot_path(1))
+                .unwrap()
+                .read()
+                .await;
+            if disk {
+                assert!(matches!(
+                    cached,
+                    Err(crate::Error::IoUnexpected { source, .. })
+                        if source.kind() == opendal::ErrorKind::NotFound
+                ));
+            } else {
+                assert_eq!(cached.unwrap(), bytes);
+            }
+            assert!(matches!(
+                manager.get_snapshot(1).await,
+                Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+            ));
+        }
     }
 
     #[tokio::test]
