@@ -65,6 +65,9 @@ pub(super) struct ColumnDefaults {
     // A present entry without an array is a valid Java literal which Arrow
     // cannot represent. Only fail a write if it needs that default.
     values: HashMap<String, Option<ArrayRef>>,
+    // Java .row files have independent validity bits for every nested value.
+    // Apply this layout only after validating ordinary input against the table.
+    row_fields: HashMap<String, ArrowField>,
 }
 
 impl ColumnDefaults {
@@ -83,7 +86,18 @@ impl ColumnDefaults {
                 Ok(value) => value,
                 // Older Rust Format Tables may already use literals that Java rejects.
                 Err(_) if is_format_table => {
-                    parse_default(field, text, arrow_field, DefaultParsing::Legacy)?
+                    // Legacy numeric TIMESTAMP(0) literals count seconds.
+                    let declared =
+                        crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
+                    parse_default(field, text, &declared, DefaultParsing::Legacy)?
+                        .map(|value| {
+                            super::write_batch_normalize::normalize_write_field(
+                                &value,
+                                arrow_field,
+                                None,
+                            )
+                        })
+                        .transpose()?
                 }
                 // Older Rust native writers ignored defaults. An invalid stored
                 // literal must not prevent those tables from accepting writes.
@@ -91,7 +105,99 @@ impl ColumnDefaults {
             };
             values.insert(field.name().to_owned(), value);
         }
-        Ok(Self { values })
+        Ok(Self {
+            values,
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn with_row_defaults(mut self, fields: &[DataField]) -> Result<Self> {
+        for field in fields {
+            let Some(slot @ None) = self.values.get_mut(field.name()) else {
+                continue;
+            };
+            let Some(text) = field.default_value() else {
+                continue;
+            };
+            let ty = crate::arrow::paimon_type_to_arrow_for_read(field.data_type())?;
+            let physical = ArrowField::new(field.name(), ty, true);
+            let physical = map_default_entries(field, &physical).unwrap_or(physical);
+            let value = parse_default(field, text, &physical, DefaultParsing::Java)?;
+            if value.is_some() {
+                self.row_fields.insert(field.name().to_owned(), physical);
+                *slot = value;
+            }
+        }
+        Ok(self)
+    }
+
+    pub(super) fn physical_field(&self, field: &ArrowField) -> ArrowField {
+        match self.row_fields.get(field.name()) {
+            Some(physical) => field.clone().with_data_type(physical.data_type().clone()),
+            None => field.clone(),
+        }
+    }
+
+    // A .row read may already contain the Java default. Only that exact
+    // value is exempt from the nested NOT NULL checks on ordinary input.
+    pub(super) fn validate_row_input(&self, input: &ArrayRef, field: &ArrowField) -> Result<bool> {
+        let Some(physical) = self.row_fields.get(field.name()) else {
+            return Ok(false);
+        };
+        if physical.data_type() != input.data_type() {
+            return Ok(false);
+        }
+        let Some(default) = self.value(field.name())? else {
+            return Ok(false);
+        };
+        let declared = match (field.data_type(), input.data_type()) {
+            (ArrowDataType::Map(entries, _), ArrowDataType::List(_)) => {
+                ArrowDataType::List(entries.clone())
+            }
+            (declared, _) => declared.clone(),
+        };
+        let default = default.to_data();
+        let data = input.to_data();
+        let explicit = arrow_array::BooleanArray::from_iter(
+            (0..input.len()).map(|i| input.is_valid(i) && data.slice(i, 1) != default),
+        );
+        let supplied =
+            arrow_select::filter::filter(input.as_ref(), &explicit).map_err(|source| {
+                Error::DataInvalid {
+                    message: "Cannot validate explicit .row values".into(),
+                    source: Some(Box::new(source)),
+                }
+            })?;
+        super::write_batch_normalize::normalize_write_array(&supplied, &declared)?;
+        Ok(true)
+    }
+
+    pub(super) fn row_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if self.row_fields.is_empty() {
+            return Ok(batch.clone());
+        }
+        let mut schema = arrow_schema::SchemaBuilder::from(batch.schema_ref().as_ref());
+        let mut columns = batch.columns().to_vec();
+        for (index, column) in columns.iter_mut().enumerate() {
+            let field = schema.field_mut(index);
+            let Some(physical) = self.row_fields.get(field.name()) else {
+                continue;
+            };
+            if let (Some(map), ArrowDataType::List(_)) = (
+                column.as_any().downcast_ref::<MapArray>(),
+                physical.data_type(),
+            ) {
+                *column = Arc::new(ListArray::from(map.clone()));
+            }
+            *column = super::write_batch_normalize::normalize_write_field(column, physical, None)?;
+            *field = Arc::new(self.physical_field(field));
+        }
+        RecordBatch::try_new(Arc::new(schema.finish()), columns).map_err(|source| {
+            Error::DataInvalid {
+                message: "Cannot prepare .row default values".into(),
+                source: Some(Box::new(source)),
+            }
+        })
     }
 
     pub(super) fn string_value(&self, name: &str) -> Option<&str> {
@@ -119,6 +225,13 @@ impl ColumnDefaults {
         batch: &RecordBatch,
         should_fill: impl Fn(usize) -> bool,
     ) -> Result<RecordBatch> {
+        let prepared;
+        let batch = if self.row_fields.is_empty() {
+            batch
+        } else {
+            prepared = self.row_batch(batch)?;
+            &prepared
+        };
         let fields = batch.schema_ref().fields();
         if self.values.is_empty()
             || !fields.iter().zip(batch.columns()).any(|(field, input)| {
@@ -169,6 +282,43 @@ impl ColumnDefaults {
             }
         })
     }
+}
+
+// Probe the top-level MAP using the nullable layout. A typed NULL map,
+// a NULL value, or a quoted "null" key must keep the ordinary MAP layout.
+pub(crate) fn has_null_map_key_default(field: &DataField) -> bool {
+    let (DataType::Map(_), Some(text)) = (field.data_type(), field.default_value()) else {
+        return false;
+    };
+    let Ok(ty) = crate::arrow::paimon_type_to_arrow_for_read(field.data_type()) else {
+        return false;
+    };
+    let Some(entries) = super::write_batch_normalize::map_entries_type(&ty) else {
+        return false;
+    };
+    let read_field = ArrowField::new(field.name(), entries, true);
+    let Ok(Some(value)) = parse_default(field, text, &read_field, DefaultParsing::Java) else {
+        return false;
+    };
+    use arrow_array::cast::AsArray;
+    value
+        .as_list::<i32>()
+        .values()
+        .as_struct()
+        .column(0)
+        .null_count()
+        != 0
+}
+
+pub(crate) fn map_default_entries(
+    field: &DataField,
+    read_field: &ArrowField,
+) -> Option<ArrowField> {
+    if !field.row_map_entries {
+        return None;
+    }
+    let entries = super::write_batch_normalize::map_entries_type(read_field.data_type())?;
+    Some(read_field.clone().with_data_type(entries))
 }
 
 pub(crate) fn validate_default_value(field: &DataField) -> Result<()> {
@@ -319,8 +469,10 @@ fn cast_default(
                     1,
                 )));
             }
-            let ArrowDataType::Map(entries_field, sorted) = arrow_field.data_type() else {
-                return Err(cast_error("MAP default has a non-map Arrow field"));
+            let (entries_field, sorted) = match arrow_field.data_type() {
+                ArrowDataType::Map(field, sorted) => (field, Some(*sorted)),
+                ArrowDataType::List(field) => (field, None),
+                _ => return Err(cast_error("MAP default has a non-map Arrow field")),
             };
             let ArrowDataType::Struct(entry_fields) = entries_field.data_type() else {
                 return Err(cast_error("MAP default entries are not a struct"));
@@ -402,12 +554,20 @@ fn cast_default(
                 ],
                 None,
             )?;
+            let Some(sorted) = sorted else {
+                return Ok(Some(Arc::new(ListArray::try_new(
+                    entries_field.clone(),
+                    single_offset(count)?,
+                    Arc::new(entries),
+                    None,
+                )?)));
+            };
             Ok(Some(Arc::new(MapArray::try_new(
                 Arc::clone(entries_field),
                 single_offset(count)?,
                 entries,
                 None,
-                *sorted,
+                sorted,
             )?)))
         }
         _ => cast_scalar_default(data_type, text, arrow_field.data_type(), parsing).map(Some),
@@ -446,7 +606,24 @@ fn cast_scalar_default(
             return Ok(value);
         }
     }
-    cast_java_scalar_default(data_type, text)
+    let value = cast_java_scalar_default(data_type, text)?;
+    // A zero-precision literal is parsed in seconds. The native writer
+    // buffers timestamps in milliseconds, including children of containers.
+    if matches!(
+        data_type,
+        DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
+    ) && value.data_type() != arrow_type
+    {
+        return arrow_cast::cast_with_options(
+            &value,
+            arrow_type,
+            &arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(value)
 }
 
 fn cast_legacy_timestamp(
@@ -1304,6 +1481,31 @@ mod tests {
             .value(0);
         let values = values.as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(values.iter().collect::<Vec<_>>(), vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn native_timestamp_defaults_use_storage_units_after_truncation() {
+        use crate::spec::{ArrayType, TimestampType};
+        let ts = DataType::Timestamp(TimestampType::new(0).unwrap());
+        let fields = [
+            DataField::new(0, "times".into(), DataType::Array(ArrayType::new(ts)))
+                .with_default_value(Some(
+                    "[1969-12-31 23:59:59.999,1970-01-01 00:00:02.123]".into(),
+                )),
+        ];
+        let schema = crate::arrow::build_storage_arrow_schema(&fields).unwrap();
+        let defaults = ColumnDefaults::new(&fields, &schema, false).unwrap();
+        let times = defaults
+            .value("times")
+            .unwrap()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(
+            times.values().as_ref(),
+            &TimestampMillisecondArray::from(vec![-1000, 2000])
+        );
     }
 
     #[test]

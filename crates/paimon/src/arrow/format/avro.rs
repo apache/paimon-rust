@@ -16,8 +16,10 @@
 // under the License.
 
 use super::{panic_payload_message, FilePredicates, FormatFileReader};
+#[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::residual::{filter_record_batch_by_predicates, widen_scan_fields};
+use crate::arrow::{build_storage_arrow_schema, storage_arrow_type};
 use crate::io::FileRead;
 use crate::spec::{DataField, DataType, IntType, MapType, RowType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
@@ -29,7 +31,6 @@ use arrow_array::{
     Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray, ListArray,
     MapArray, RecordBatch, StringArray, StructArray, Time32MillisecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::SchemaRef;
@@ -64,7 +65,7 @@ impl FormatFileReader for AvroFormatReader {
         row_selection: Option<Vec<RowRange>>,
     ) -> crate::Result<ArrowRecordBatchStream> {
         let scan_fields = widen_scan_fields(read_fields, predicates);
-        let target_schema = build_target_arrow_schema(&scan_fields)?;
+        let target_schema = build_storage_arrow_schema(&scan_fields)?;
         let batch_size = batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
         let predicates = predicates.map(|fp| FilePredicates {
             predicates: fp.predicates.clone(),
@@ -796,16 +797,7 @@ fn build_timestamp_column(
         .map(|i| get_field_at(&records[i], idx).and_then(value_as_i64))
         .collect();
     match precision {
-        0 => Arc::new(
-            TimestampSecondArray::from(
-                values
-                    .into_iter()
-                    .map(|value| value.map(|value| value.div_euclid(1_000)))
-                    .collect::<Vec<_>>(),
-            )
-            .with_timezone_opt(tz),
-        ),
-        1..=3 => Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(tz)),
+        0..=3 => Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(tz)),
         4..=6 => Arc::new(TimestampMicrosecondArray::from(values).with_timezone_opt(tz)),
         _ => Arc::new(TimestampNanosecondArray::from(values).with_timezone_opt(tz)),
     }
@@ -817,7 +809,7 @@ fn build_array_column(
     element_type: &DataType,
     num_rows: usize,
 ) -> crate::Result<Arc<dyn arrow_array::Array>> {
-    let arrow_element_type = crate::arrow::paimon_type_to_arrow(element_type)?;
+    let arrow_element_type = storage_arrow_type(element_type)?;
     let arrow_element_field =
         arrow_schema::Field::new("element", arrow_element_type, element_type.is_nullable());
 
@@ -973,8 +965,8 @@ fn build_map_like_column(
     value_nullable: bool,
     num_rows: usize,
 ) -> crate::Result<Arc<dyn arrow_array::Array>> {
-    let arrow_key_type = crate::arrow::paimon_type_to_arrow(key_type)?;
-    let arrow_value_type = crate::arrow::paimon_type_to_arrow(value_type)?;
+    let arrow_key_type = storage_arrow_type(key_type)?;
+    let arrow_value_type = storage_arrow_type(value_type)?;
 
     let idx = field_index(records, name);
     let mut offsets = vec![0i32];
@@ -1089,7 +1081,7 @@ fn build_row_column(
 
     for field in row_type.fields() {
         let col = build_column(&sub_records, field.name(), field.data_type(), num_rows)?;
-        let arrow_type = crate::arrow::paimon_type_to_arrow(field.data_type())?;
+        let arrow_type = storage_arrow_type(field.data_type())?;
         arrow_fields.push(Arc::new(arrow_schema::Field::new(
             field.name(),
             arrow_type,

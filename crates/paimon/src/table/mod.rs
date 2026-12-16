@@ -223,7 +223,9 @@ pub use blob_resolver::{BlobReader, BlobStream};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub use column_defaults::column_default_value;
-pub(crate) use column_defaults::validate_default_value;
+pub(crate) use column_defaults::{
+    has_null_map_key_default, map_default_entries, validate_default_value,
+};
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
 pub use commit_message::{CommitMessage, COMMIT_MESSAGE_SERIALIZER_VERSION};
 pub use compact::{

@@ -120,8 +120,15 @@ impl WriteProjection {
             .collect::<Result<Vec<_>>>()?;
         let mut fields = table_fields.to_vec();
         fields.push(storage_field());
+        let schema = crate::arrow::build_storage_arrow_schema(&fields)?;
         Ok(Self {
-            schema: crate::arrow::build_target_arrow_schema(&fields)?,
+            schema: Arc::new(Schema::new(
+                schema
+                    .fields()
+                    .iter()
+                    .map(|field| defaults.physical_field(field))
+                    .collect::<Vec<_>>(),
+            )),
             input_indices,
             metadata: write_metadata(input_fields)?,
         })
@@ -142,6 +149,7 @@ impl WriteProjection {
                 source: None,
             });
         }
+        let batch = defaults.row_batch(batch)?;
         let mut default_indices = None;
         let mut columns = Vec::with_capacity(self.schema.fields().len() + 1);
         for (position, index) in self.input_indices.iter().enumerate() {

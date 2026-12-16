@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Field, Schema as ArrowSchema};
+use arrow_schema::Schema as ArrowSchema;
 
 use super::column_defaults::ColumnDefaults;
 use super::commit_message::{CommitMessage, FormatFileCommit};
@@ -105,8 +105,17 @@ impl FormatTableWriter {
                 });
             }
         }
-        let full_schema = build_target_arrow_schema(schema.fields())?;
+        let full_schema = if matches!(format.as_str(), "row" | "avro" | "parquet" | "mosaic") {
+            crate::arrow::build_storage_arrow_schema(schema.fields())?
+        } else {
+            build_target_arrow_schema(schema.fields())?
+        };
         let defaults = ColumnDefaults::new(schema.fields(), &full_schema, true)?;
+        let defaults = if format == "row" {
+            defaults.with_row_defaults(schema.fields())?
+        } else {
+            defaults
+        };
         let partition_indices = schema
             .partition_keys()
             .iter()
@@ -131,7 +140,7 @@ impl FormatTableWriter {
         let file_schema = Arc::new(ArrowSchema::new(
             data_indices
                 .iter()
-                .map(|&index| Arc::new(Field::clone(full_schema.field(index))))
+                .map(|&index| Arc::new(defaults.physical_field(full_schema.field(index))))
                 .collect::<Vec<_>>(),
         ));
         let target_file_rows = schema
@@ -214,8 +223,8 @@ impl FormatTableWriter {
             });
         }
         // Reject schema mistakes before entering the mutation/failure path.
-        self.check_schema(batch)?;
-        let result = self.write_inner(batch).await;
+        let normalized = self.check_schema(batch)?;
+        let result = self.write_inner(normalized.as_ref().unwrap_or(batch)).await;
         if result.is_err() {
             self.failed = true;
             self.close().await;
@@ -291,7 +300,7 @@ impl FormatTableWriter {
         Ok(())
     }
 
-    fn check_schema(&self, batch: &RecordBatch) -> Result<()> {
+    fn check_schema(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
         let expected = self.full_schema.fields();
         let actual = batch.schema();
         if actual.fields().len() != expected.len() {
@@ -304,8 +313,27 @@ impl FormatTableWriter {
                 source: None,
             });
         }
+        let mut normalized = None;
         for (index, field) in expected.iter().enumerate() {
             let given = actual.field(index);
+            if field.name() == given.name() && field.data_type() != given.data_type() {
+                if self
+                    .defaults
+                    .validate_row_input(batch.column(index), field)?
+                {
+                    continue;
+                }
+                let logical = self.table.schema().fields()[index].data_type();
+                if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical)? {
+                    let columns = normalized.get_or_insert_with(|| batch.columns().to_vec());
+                    columns[index] = super::write_batch_normalize::normalize_write_field(
+                        batch.column(index),
+                        field,
+                        None,
+                    )?;
+                    continue;
+                }
+            }
             if field.name() != given.name() || field.data_type() != given.data_type() {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -320,7 +348,21 @@ impl FormatTableWriter {
                 });
             }
         }
-        Ok(())
+        normalized
+            .map(|columns| {
+                let mut schema = arrow_schema::SchemaBuilder::from(self.full_schema.as_ref());
+                for (index, column) in columns.iter().enumerate() {
+                    Arc::make_mut(schema.field_mut(index))
+                        .set_data_type(column.data_type().clone());
+                }
+                RecordBatch::try_new(Arc::new(schema.finish()), columns).map_err(|error| {
+                    crate::Error::DataInvalid {
+                        message: format!("Cannot normalize Format Table timestamps: {error}"),
+                        source: Some(Box::new(error)),
+                    }
+                })
+            })
+            .transpose()
     }
 
     fn project_data_columns(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -569,6 +611,45 @@ mod defaults_tests {
         }
         assert_eq!(input.column(0).null_count(), 1);
         assert_eq!(input.column(1).null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn format_table_accepts_both_zero_precision_layouts_without_losing_millis() {
+        use crate::spec::TimestampType;
+        use arrow_array::{TimestampMillisecondArray, TimestampSecondArray};
+        let schema = Schema::builder()
+            .column("t", DataType::Timestamp(TimestampType::new(0).unwrap()))
+            .option("type", "format-table")
+            .option("file.format", "avro")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "format_time"),
+            "memory:/format_time".into(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        let mut writer = FormatTableWriter::new(&table, None).unwrap();
+        let declared = build_target_arrow_schema(table.schema().fields()).unwrap();
+        let seconds = |v| {
+            RecordBatch::try_new(
+                declared.clone(),
+                vec![Arc::new(TimestampSecondArray::from(vec![v]))],
+            )
+            .unwrap()
+        };
+        assert!(writer.write(&seconds(i64::MAX)).await.is_err());
+        writer.write(&seconds(-1)).await.unwrap();
+        let read = crate::arrow::build_read_arrow_schema(table.schema().fields()).unwrap();
+        let millis = RecordBatch::try_new(
+            read,
+            vec![Arc::new(TimestampMillisecondArray::from(vec![123]))],
+        )
+        .unwrap();
+        writer.write(&millis).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        assert_eq!(messages.len(), 1);
     }
 
     #[tokio::test]

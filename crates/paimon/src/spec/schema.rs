@@ -102,7 +102,8 @@ impl<'de> Deserialize<'de> for TableSchema {
             options,
             comment: stored.comment,
             time_millis: stored.time_millis,
-        })
+        }
+        .with_map_layouts())
     }
 }
 
@@ -127,6 +128,17 @@ impl TableSchema {
             comment: schema.comment().map(|s| s.to_string()),
             time_millis: chrono::Utc::now().timestamp_millis(),
         }
+        .with_map_layouts()
+    }
+
+    // Carry the physical MAP layout through projections, including projections
+    // built by engines from fields() alone. It is never stored in schema JSON.
+    fn with_map_layouts(mut self) -> Self {
+        let row = self.core_options().file_format() == "row";
+        for field in &mut self.fields {
+            field.row_map_entries = row && crate::table::has_null_map_key_default(field);
+        }
+        self
     }
 
     /// Convert this `TableSchema` into a [`Schema`], preserving field IDs,
@@ -274,7 +286,7 @@ impl TableSchema {
         self.retain_immutable_options(&mut extra);
         let mut new_schema = self.clone();
         new_schema.options.extend(extra);
-        new_schema
+        new_schema.with_map_layouts()
     }
 
     /// REST returns a Schema without its creation timestamp. Independently
@@ -341,7 +353,7 @@ impl TableSchema {
     pub fn copy_with_replaced_options(&self, options: HashMap<String, String>) -> Self {
         let mut new_schema = self.clone();
         new_schema.options = options;
-        new_schema
+        new_schema.with_map_layouts()
     }
 
     /// Validate the structural invariants of an externally supplied, already
@@ -491,6 +503,7 @@ impl TableSchema {
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
         let mut key_renames = HashMap::new();
+        let mut renamed_collections = HashSet::new();
         // Keep sequence names intact across renames until the ALTER batch is complete.
         let mut renamed_sequence_fields = self.legacy_sequence_fields();
         let mut renamed_sequence_entries: Option<Vec<String>> = None;
@@ -622,19 +635,25 @@ impl TableSchema {
                     }
                 }
                 SchemaChange::RenameColumn {
-                    mut field_names,
+                    field_names,
                     new_name,
                 } => {
-                    // A trailing collection step has no name of its own. Java
-                    // renames the enclosing field, including its scoped options.
+                    // NestedColumnModifier renames the last named field, but
+                    // only a one-component input path rewrites keys and options.
+                    let depth = if field_names.len() > 1 {
+                        column_mut(&mut fields, &field_names)?.1
+                    } else {
+                        0
+                    };
+                    let owner = &field_names[..field_names.len() - depth];
+                    let (fields, name) = column_parent(&mut fields, owner)?;
                     if field_names.len() > 1 {
-                        let (_, depth) = column_mut(&mut fields, &field_names)?;
-                        field_names.truncate(field_names.len() - depth);
-                    }
-                    let (fields, name) = column_parent(&mut fields, &field_names)?;
-                    if field_names.len() > 1 {
-                        validate_field_name(&new_name)?;
-                        let idx = column_index(fields, name, &field_names)?;
+                        // Rebuilding a nested ROW validates its names immediately.
+                        // Top-level names are validated after all changes.
+                        if owner.len() > 1 {
+                            validate_field_name(&new_name)?;
+                        }
+                        let idx = column_index(fields, name, owner)?;
                         if field_index(fields, &new_name).is_some() {
                             let mut target = field_names;
                             *target.last_mut().unwrap() = new_name;
@@ -642,6 +661,9 @@ impl TableSchema {
                                 full_name: full_name.to_string(),
                                 column: target.join("."),
                             });
+                        }
+                        if owner.len() == 1 {
+                            renamed_collections.insert(name.to_owned());
                         }
                         fields[idx].name = new_name;
                         continue;
@@ -973,6 +995,21 @@ impl TableSchema {
                 });
             }
         }
+        // SchemaValidation.validateFieldsPrefix sees the final ALTER result.
+        // Do not reject unrelated options from older tables.
+        for name in renamed_collections {
+            if field_index(&fields, &name).is_none()
+                && new_schema.options.keys().any(|key| {
+                    key.strip_prefix("fields.")
+                        .and_then(|rest| rest.split_once('.'))
+                        .is_some_and(|(names, _)| names.split(',').any(|field| field == name))
+                })
+            {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("Field {name} can not be found in table schema."),
+                });
+            }
+        }
         // Java rebuilds Schema after ALTER, including keys supplied as options.
         new_schema.primary_keys =
             Schema::normalize_primary_keys(&new_schema.primary_keys, &mut new_schema.options)?;
@@ -1020,7 +1057,7 @@ impl TableSchema {
             &new_schema.primary_keys,
             &new_schema.options,
         )?;
-        Ok(new_schema)
+        Ok(new_schema.with_map_layouts())
     }
 
     pub fn comment(&self) -> Option<&str> {
@@ -1752,7 +1789,7 @@ pub const ROW_KIND_FIELD_ID: i32 = i32::MAX - 4;
 
 /// A field in a Paimon table schema.
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Hash, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, Deserialize, Serialize)]
 pub struct DataField {
     id: i32,
     name: String,
@@ -1762,11 +1799,37 @@ pub struct DataField {
     description: Option<String>,
     #[serde(rename = "defaultValue", skip_serializing_if = "Option::is_none")]
     default_value: Option<String>,
+    #[serde(skip)]
+    pub(crate) row_map_entries: bool,
     #[serde(
         rename = "generationExpression",
         skip_serializing_if = "Option::is_none"
     )]
     generation_expression: Option<String>,
+}
+
+// A physical layout hint must not affect the logical field identity. In
+// particular, unbound fields and fields loaded from schema JSON compare alike.
+impl PartialEq for DataField {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.typ == other.typ
+            && self.description == other.description
+            && self.default_value == other.default_value
+            && self.generation_expression == other.generation_expression
+    }
+}
+
+impl std::hash::Hash for DataField {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.name.hash(state);
+        self.typ.hash(state);
+        self.description.hash(state);
+        self.default_value.hash(state);
+        self.generation_expression.hash(state);
+    }
 }
 
 impl DataField {
@@ -1777,6 +1840,7 @@ impl DataField {
             typ,
             description: None,
             default_value: None,
+            row_map_entries: false,
             generation_expression: None,
         }
     }
@@ -1828,6 +1892,8 @@ impl DataField {
 
     pub fn with_default_value(mut self, default_value: Option<String>) -> Self {
         self.default_value = default_value;
+        self.row_map_entries =
+            self.row_map_entries && crate::table::has_null_map_key_default(&self);
         self
     }
 
@@ -3557,6 +3623,61 @@ mod tests {
                 .unwrap();
             assert_eq!(changed.fields[0].name(), "x");
             assert_eq!(changed.fields[0].data_type(), &items(string.clone()));
+        }
+    }
+
+    #[test]
+    fn collection_rename_does_not_rewrite_top_level_options() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(
+            DataType::VarChar(VarCharType::string_type())
+                .copy_with_nullable(false)
+                .unwrap(),
+            int.clone(),
+        ));
+        for (ty, step, suffix, value) in [
+            (map, "value", "map.storage-layout", "shared-shredding"),
+            (
+                DataType::Array(ArrayType::new(int)),
+                "element",
+                "distinct",
+                "true",
+            ),
+        ] {
+            let key = format!("fields.v.{suffix}");
+            let schema = Schema::builder()
+                .column("v", ty)
+                .option(&key, value)
+                .build()
+                .unwrap();
+            let table = TableSchema::new(0, &schema);
+            let rename = |target: &str| SchemaChange::RenameColumn {
+                field_names: vec!["v".into(), step.into()],
+                new_name: target.into(),
+            };
+            assert!(matches!(
+                table.apply_changes(vec![rename("v")]),
+                Err(crate::Error::ColumnAlreadyExist { .. })
+            ));
+            assert!(
+                matches!(table.apply_changes(vec![rename("x")]), Err(crate::Error::ConfigInvalid { message }) if message.contains("Field v"))
+            );
+            let direct = table
+                .apply_changes(vec![SchemaChange::rename_column("v".into(), "x".into())])
+                .unwrap();
+            assert_eq!(direct.options()[&format!("fields.x.{suffix}")], value);
+            let temporary = table
+                .apply_changes(vec![
+                    rename(" "),
+                    SchemaChange::rename_column(" ".into(), "v".into()),
+                ])
+                .unwrap();
+            assert_eq!(temporary.fields(), table.fields());
+            let changed = table
+                .apply_changes(vec![rename("x"), SchemaChange::remove_option(key)])
+                .unwrap();
+            assert_eq!(changed.fields()[0].name(), "x");
         }
     }
 

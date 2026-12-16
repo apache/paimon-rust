@@ -239,7 +239,7 @@ fn update_arrow_type(field: &DataField, batches: &[RecordBatch]) -> Result<arrow
         return Ok(target);
     }
     Ok(
-        super::super::write_batch_normalize::blob_map_row_type(&target)
+        super::super::write_batch_normalize::map_entries_type(&target)
             .expect("logical Blob maps have key/value entries"),
     )
 }

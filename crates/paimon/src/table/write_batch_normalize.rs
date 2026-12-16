@@ -29,7 +29,7 @@ use arrow_array::{
     LargeBinaryArray, LargeStringArray, ListArray, MapArray, StringArray, StructArray,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, TimeUnit};
 use std::sync::Arc;
 
 /// Normalize equivalent Arrow layouts for writing, validating NOT NULL children
@@ -77,10 +77,10 @@ pub(super) fn normalize_write_field(
     normalize_visible_array(array, expected.data_type(), parent_nulls)
 }
 
-/// Java Blob maps allow a NULL key. Arrow Map does not, so dedicated Blob
-/// writers use a list of key/value structs as their physical input. This
+/// Java maps allow a NULL key. Arrow Map does not, so Blob and .row
+/// writers use a list of key/value structs when needed. This
 /// representation must never be passed to an ordinary Parquet MAP writer.
-pub(super) fn blob_map_row_type(expected: &DataType) -> Option<DataType> {
+pub(super) fn map_entries_type(expected: &DataType) -> Option<DataType> {
     let DataType::Map(entries, _) = expected else {
         return None;
     };
@@ -132,7 +132,7 @@ fn normalize_blob_field(
     expected: &Field,
     normalize_values: bool,
 ) -> Result<(Field, ArrayRef)> {
-    let Some(target) = blob_map_row_type(expected.data_type()) else {
+    let Some(target) = map_entries_type(expected.data_type()) else {
         return Ok((
             expected.clone(),
             normalize_write_array(array, expected.data_type())?,
@@ -352,6 +352,20 @@ fn normalize_visible_array(
     }
 
     match (array.data_type(), expected) {
+        // Keep accepting the public TIMESTAMP(0) input layout. Convert once
+        // before buffering, including nested values. Never narrow read batches.
+        (
+            DataType::Timestamp(TimeUnit::Second, from),
+            DataType::Timestamp(TimeUnit::Millisecond, to),
+        ) if from == to => arrow_cast::cast_with_options(
+            array,
+            expected,
+            &arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(normalization_error),
         // Java has one STRING value representation. Arrow offset widths do
         // not change the logical values, including in keys and nested fields.
         (DataType::LargeUtf8, DataType::Utf8) => {

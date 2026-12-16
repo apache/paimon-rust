@@ -68,11 +68,21 @@ const PAIMON_GENERATION_EXPRESSION_META_KEY: &str = "paimon:generationExpression
 
 /// Converts a Paimon [`DataType`](PaimonDataType) to an Arrow [`DataType`](ArrowDataType).
 pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
-    paimon_arrow_type(dt, false)
+    paimon_arrow_type(dt, ArrowLayout::Declared)
 }
 
-fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<ArrowDataType> {
-    let field = |name: &str, ty: &PaimonDataType| paimon_arrow_field(name, ty, for_read);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowLayout {
+    /// Public input schema, including seconds for TIMESTAMP(0).
+    Declared,
+    /// File I/O retains milliseconds without relaxing write constraints.
+    Storage,
+    /// Evolved reads also allow missing or overflowed fields to be NULL.
+    Read,
+}
+
+fn paimon_arrow_type(dt: &PaimonDataType, layout: ArrowLayout) -> crate::Result<ArrowDataType> {
+    let field = |name: &str, ty: &PaimonDataType| paimon_arrow_field(name, ty, layout);
     Ok(match dt {
         PaimonDataType::Boolean(_) => ArrowDataType::Boolean,
         PaimonDataType::TinyInt(_) => ArrowDataType::Int8,
@@ -91,10 +101,10 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
         PaimonDataType::Date(_) => ArrowDataType::Date32,
         PaimonDataType::Time(_) => ArrowDataType::Time32(TimeUnit::Millisecond),
         PaimonDataType::Timestamp(t) => {
-            ArrowDataType::Timestamp(timestamp_time_unit(t.precision(), for_read)?, None)
+            ArrowDataType::Timestamp(timestamp_time_unit(t.precision(), layout)?, None)
         }
         PaimonDataType::LocalZonedTimestamp(t) => ArrowDataType::Timestamp(
-            timestamp_time_unit(t.precision(), for_read)?,
+            timestamp_time_unit(t.precision(), layout)?,
             Some("UTC".into()),
         ),
         PaimonDataType::Decimal(d) => {
@@ -167,9 +177,9 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
     })
 }
 
-fn timestamp_time_unit(precision: u32, for_read: bool) -> crate::Result<TimeUnit> {
+fn timestamp_time_unit(precision: u32, layout: ArrowLayout) -> crate::Result<TimeUnit> {
     match precision {
-        0 if !for_read => Ok(TimeUnit::Second),
+        0 if layout == ArrowLayout::Declared => Ok(TimeUnit::Second),
         // Java's TIME -> TIMESTAMP(0) preserves the original milliseconds.
         // Every file in a scan must share the same Arrow type, including
         // files written after the ALTER with whole-second timestamps.
@@ -396,27 +406,45 @@ fn convert_arrow_fields(fields: &[impl Borrow<ArrowField>]) -> crate::Result<Vec
 
 /// Build an Arrow [`Schema`](ArrowSchema) from Paimon [`DataField`]s.
 pub fn build_target_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
-    build_arrow_schema(fields, false)
+    build_arrow_schema(fields, ArrowLayout::Declared)
+}
+
+pub(crate) fn build_storage_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
+    build_arrow_schema(fields, ArrowLayout::Storage)
+}
+
+fn storage_arrow_type(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
+    paimon_arrow_type(dt, ArrowLayout::Storage)
 }
 
 /// Read results can contain NULL after a Java cast overflows or a historical
 /// file lacks a requested field, even when the current logical type is NOT NULL.
 pub(crate) fn paimon_type_to_arrow_for_read(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
-    paimon_arrow_type(dt, true)
+    paimon_arrow_type(dt, ArrowLayout::Read)
 }
 
 /// Build the nullable runtime schema used by table readers.
 /// TIMESTAMP(0) and TIMESTAMP_LTZ(0) use milliseconds on read so that
-/// schema evolution can preserve Java TIME values. Writes still use seconds.
+/// schema evolution can preserve Java TIME values. Writes accept both units.
+/// A .row MAP with a NULL-key default uses a list of key/value pairs, since
+/// Arrow forbids NULL keys in MapArray.
 pub fn build_read_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
-    build_arrow_schema(fields, true)
+    build_arrow_schema(fields, ArrowLayout::Read)
 }
 
-fn build_arrow_schema(fields: &[DataField], for_read: bool) -> crate::Result<Arc<ArrowSchema>> {
+fn build_arrow_schema(
+    fields: &[DataField],
+    layout: ArrowLayout,
+) -> crate::Result<Arc<ArrowSchema>> {
     let fields = fields
         .iter()
         .map(|f| {
-            let mut field = paimon_arrow_field(f.name(), f.data_type(), for_read)?;
+            let mut field = paimon_arrow_field(f.name(), f.data_type(), layout)?;
+            if layout == ArrowLayout::Read {
+                if let Some(entries) = crate::table::map_default_entries(f, &field) {
+                    field = entries;
+                }
+            }
             field
                 .metadata_mut()
                 .insert(PARQUET_FIELD_ID_META_KEY.into(), f.id().to_string());
@@ -443,19 +471,19 @@ fn geoarrow_metadata_error(error: serde_json::Error) -> crate::Error {
 
 /// Build an Arrow field, including extension metadata for logical types such as WKB.
 pub fn paimon_type_to_arrow_field(name: &str, ty: &PaimonDataType) -> crate::Result<ArrowField> {
-    paimon_arrow_field(name, ty, false)
+    paimon_arrow_field(name, ty, ArrowLayout::Declared)
 }
 
 fn paimon_arrow_field(
     name: &str,
     ty: &PaimonDataType,
-    for_read: bool,
+    layout: ArrowLayout,
 ) -> crate::Result<ArrowField> {
     use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
     let mut field = ArrowField::new(
         name,
-        paimon_arrow_type(ty, for_read)?,
-        for_read || ty.is_nullable(),
+        paimon_arrow_type(ty, layout)?,
+        layout == ArrowLayout::Read || ty.is_nullable(),
     );
     let (crs, edges) = match ty {
         PaimonDataType::Geometry(g) => (g.crs(), None),

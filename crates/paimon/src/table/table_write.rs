@@ -20,8 +20,8 @@
 //! Reference: [pypaimon TableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
 //! and [pypaimon FileStoreWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/file_store_write.py)
 
-use crate::arrow::build_target_arrow_schema;
 use crate::arrow::partition::partition_array;
+use crate::arrow::{build_storage_arrow_schema, build_target_arrow_schema};
 use crate::resource::ResourceContext;
 use crate::spec::PartitionComputer;
 use crate::spec::{
@@ -300,10 +300,15 @@ impl TableWrite {
             schema.options(),
         )?;
         crate::spec::map_shredding::validate_write(schema.fields(), schema.options())?;
-        let write_schema = build_target_arrow_schema(schema.fields())?;
+        let write_schema = build_storage_arrow_schema(schema.fields())?;
         let column_defaults =
             super::column_defaults::ColumnDefaults::new(schema.fields(), &write_schema, false)?;
         let core_options = CoreOptions::new(schema.options());
+        let column_defaults = if core_options.file_format() == "row" {
+            column_defaults.with_row_defaults(schema.fields())?
+        } else {
+            column_defaults
+        };
         let blob_descriptor_fields = core_options.blob_descriptor_fields();
         let blob_view_fields = core_options.blob_view_fields();
         let blob_inline_fields = core_options.blob_inline_fields();
@@ -751,7 +756,7 @@ impl TableWrite {
                 &fields,
                 &self.column_defaults,
             )?;
-            self.write_schema = build_target_arrow_schema(&fields)?;
+            self.write_schema = build_storage_arrow_schema(&fields)?;
             self.write_fields = fields;
             self.sparse_write = Some(projection);
             return Ok(self);
@@ -800,7 +805,7 @@ impl TableWrite {
                 total_buckets,
             ))
         };
-        let write_schema = build_target_arrow_schema(&fields)?;
+        let write_schema = build_storage_arrow_schema(&fields)?;
         self.bucket_assigner = assigner;
         self.write_schema = write_schema;
         self.write_fields = fields;
@@ -1208,6 +1213,14 @@ impl TableWrite {
             let actual_field = actual_schema.field(index);
             let normalized = if blob_maps.contains(expected_field.name().as_str()) {
                 normalize_blob_write_field(batch.column(index), expected_field)
+            } else if self
+                .column_defaults
+                .validate_row_input(batch.column(index), expected_field)?
+            {
+                Ok((
+                    self.column_defaults.physical_field(expected_field),
+                    batch.column(index).clone(),
+                ))
             } else {
                 normalize_write_field(batch.column(index), expected_field, None)
                     .map(|column| (expected_field.as_ref().clone(), column))

@@ -21,9 +21,11 @@
 //! `org.apache.paimon.format.row.RowFormatWriter` in paimon-java.
 
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
+#[cfg(test)]
+use crate::arrow::build_target_arrow_schema;
 use crate::arrow::{
-    build_target_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_type_to_arrow,
-    paimon_type_to_arrow_field, variant_arrow_type,
+    build_read_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_arrow_field,
+    paimon_type_to_arrow, variant_arrow_type, ArrowLayout,
 };
 use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileFormatMetadataCacheContext, FileRead, FileWrite, OutputFile};
@@ -34,7 +36,7 @@ use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
     Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, LargeBinaryBuilder,
     StringBuilder, Time32MillisecondBuilder, TimestampMicrosecondBuilder,
-    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
+    TimestampMillisecondBuilder, TimestampNanosecondBuilder,
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray,
@@ -412,7 +414,7 @@ impl FormatFileReader for RowFormatReader {
                 FloatProjectionState::new(keys.clone(), strict.clone()),
             );
         }
-        let schema = build_target_arrow_schema(&output_fields)?;
+        let schema = build_read_arrow_schema(&output_fields)?;
         let row_type = read_fields.to_vec();
         let batch_size = batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -652,10 +654,10 @@ fn validate_arrow_type_for_row_field(
         | (ArrowDataType::Time32(TimeUnit::Millisecond), DataType::Time(_)) => true,
         (ArrowDataType::Struct(fields), DataType::Variant(_)) => is_variant_arrow_fields(fields),
         (ArrowDataType::Timestamp(unit, tz), DataType::Timestamp(t)) => {
-            *unit == timestamp_time_unit_for_precision(t.precision()) && tz.is_none()
+            timestamp_unit_matches(*unit, t.precision()) && tz.is_none()
         }
         (ArrowDataType::Timestamp(unit, tz), DataType::LocalZonedTimestamp(t)) => {
-            *unit == timestamp_time_unit_for_precision(t.precision()) && tz.is_some()
+            timestamp_unit_matches(*unit, t.precision()) && tz.is_some()
         }
         (ArrowDataType::Decimal128(precision, scale), DataType::Decimal(d)) => {
             u32::from(*precision) == d.precision() && u32::try_from(*scale).ok() == Some(d.scale())
@@ -668,7 +670,7 @@ fn validate_arrow_type_for_row_field(
             validate_arrow_type_for_row_field(field_name, child.data_type(), v.element_type())?;
             *size == v.length() as i32
         }
-        (ArrowDataType::Map(entries, _), DataType::Map(m)) => {
+        (ArrowDataType::Map(entries, _) | ArrowDataType::List(entries), DataType::Map(m)) => {
             validate_arrow_map_entries(
                 field_name,
                 entries.data_type(),
@@ -744,12 +746,12 @@ fn validate_arrow_map_entries(
     validate_arrow_type_for_row_field(field_name, entries[1].data_type(), value_type)
 }
 
-fn timestamp_time_unit_for_precision(precision: u32) -> TimeUnit {
+fn timestamp_unit_matches(unit: TimeUnit, precision: u32) -> bool {
     match precision {
-        0 => TimeUnit::Second,
-        1..=3 => TimeUnit::Millisecond,
-        4..=6 => TimeUnit::Microsecond,
-        _ => TimeUnit::Nanosecond,
+        0 => matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
+        1..=3 => unit == TimeUnit::Millisecond,
+        4..=6 => unit == TimeUnit::Microsecond,
+        _ => unit == TimeUnit::Nanosecond,
     }
 }
 
@@ -956,8 +958,18 @@ fn write_field_value(
             write_array_slice(out, list.values(), start, end, a.element_type())?;
         }
         DataType::Map(m) => {
-            let map = downcast::<MapArray>(array, data_type)?;
-            write_map_value(out, map, row_idx, m.key_type(), m.value_type())?;
+            if let Some(list) = array.as_any().downcast_ref::<ListArray>() {
+                // A Java MAP default may contain a NULL key, which cannot be
+                // represented by Arrow MapArray. Both layouts encode two arrays.
+                let entries = downcast::<StructArray>(list.values(), data_type)?;
+                let start = list.value_offsets()[row_idx] as usize;
+                let end = list.value_offsets()[row_idx + 1] as usize;
+                write_array_slice(out, entries.column(0), start, end, m.key_type())?;
+                write_array_slice(out, entries.column(1), start, end, m.value_type())?;
+            } else {
+                let map = downcast::<MapArray>(array, data_type)?;
+                write_map_value(out, map, row_idx, m.key_type(), m.value_type())?;
+            }
         }
         DataType::Multiset(m) => {
             let map = downcast::<MapArray>(array, data_type)?;
@@ -1307,7 +1319,16 @@ fn decode_row_block_projected(
             })?;
     let mut builders = output_fields
         .iter()
-        .map(|f| ColumnBuilder::new(f.data_type(), positions.len()))
+        .zip(schema.fields())
+        .map(|(f, output)| {
+            let mut builder = ColumnBuilder::new(f.data_type(), positions.len())?;
+            if let (ColumnBuilder::Map { entries_field, .. }, ArrowDataType::List(entries)) =
+                (&mut builder, output.data_type())
+            {
+                *entries_field = entries.clone();
+            }
+            Ok(builder)
+        })
         .collect::<crate::Result<Vec<_>>>()?;
     let header_size = fields.len().div_ceil(8);
 
@@ -1514,7 +1535,6 @@ enum ColumnBuilder {
     LargeBinary(LargeBinaryBuilder),
     Date(Date32Builder),
     Time(Time32MillisecondBuilder),
-    TimestampS(TimestampSecondBuilder),
     TimestampMs(TimestampMillisecondBuilder),
     TimestampUs(TimestampMicrosecondBuilder),
     TimestampNs(TimestampNanosecondBuilder),
@@ -1594,18 +1614,17 @@ impl ColumnBuilder {
                     })?,
             ),
             DataType::Array(a) => Self::Array {
-                field: Arc::new(paimon_type_to_arrow_field("element", a.element_type())?),
+                field: Arc::new(paimon_arrow_field(
+                    "element",
+                    a.element_type(),
+                    ArrowLayout::Read,
+                )?),
                 offsets: vec![0],
                 validities: Vec::with_capacity(capacity),
                 values: Box::new(ColumnBuilder::new(a.element_type(), capacity)?),
             },
             DataType::Map(m) => Self::Map {
-                entries_field: map_entries_field(
-                    m.key_type(),
-                    m.value_type(),
-                    false,
-                    m.value_type().is_nullable(),
-                )?,
+                entries_field: map_entries_field(m.key_type(), m.value_type(), false, true)?,
                 offsets: vec![0],
                 validities: Vec::with_capacity(capacity),
                 keys: Box::new(ColumnBuilder::new(m.key_type(), capacity)?),
@@ -1660,7 +1679,6 @@ impl ColumnBuilder {
             Self::LargeBinary(b) => b.append_null(),
             Self::Date(b) => b.append_null(),
             Self::Time(b) => b.append_null(),
-            Self::TimestampS(b) => b.append_null(),
             Self::TimestampMs(b) => b.append_null(),
             Self::TimestampUs(b) => b.append_null(),
             Self::TimestampNs(b) => b.append_null(),
@@ -1737,9 +1755,6 @@ impl ColumnBuilder {
             (Self::LargeBinary(b), DataType::Blob(_)) => b.append_value(input.read_bytes()?),
             (Self::Date(b), DataType::Date(_)) => b.append_value(input.read_i32()?),
             (Self::Time(b), DataType::Time(_)) => b.append_value(input.read_i32()?),
-            (Self::TimestampS(b), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
-                b.append_value(read_timestamp_value(input, TimeUnit::Second)?);
-            }
             (Self::TimestampMs(b), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
                 b.append_value(read_timestamp_value(input, TimeUnit::Millisecond)?);
             }
@@ -1890,7 +1905,6 @@ impl ColumnBuilder {
             Self::LargeBinary(mut b) => Arc::new(b.finish()),
             Self::Date(mut b) => Arc::new(b.finish()),
             Self::Time(mut b) => Arc::new(b.finish()),
-            Self::TimestampS(mut b) => Arc::new(b.finish()),
             Self::TimestampMs(mut b) => Arc::new(b.finish()),
             Self::TimestampUs(mut b) => Arc::new(b.finish()),
             Self::TimestampNs(mut b) => Arc::new(b.finish()),
@@ -1948,6 +1962,7 @@ impl ColumnBuilder {
                         })
                     }
                 };
+                let nullable_keys = entry_fields[0].is_nullable();
                 let entries = StructArray::try_new(
                     entry_fields,
                     vec![keys.finish()?, values.finish()?],
@@ -1957,6 +1972,19 @@ impl ColumnBuilder {
                     message: format!("Failed to build .row Map entries: {e}"),
                     source: Some(Box::new(e)),
                 })?;
+                if nullable_keys {
+                    return ListArray::try_new(
+                        entries_field,
+                        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                        Arc::new(entries),
+                        Some(null_buffer(validities)),
+                    )
+                    .map(|array| Arc::new(array) as ArrayRef)
+                    .map_err(|e| Error::UnexpectedError {
+                        message: format!("Failed to build .row MAP entries: {e}"),
+                        source: Some(Box::new(e)),
+                    });
+                }
                 Arc::new(
                     MapArray::try_new(
                         entries_field,
@@ -2106,7 +2134,9 @@ fn append_binary_value(
 fn arrow_fields_for_row(fields: &[DataField]) -> crate::Result<Fields> {
     let fields = fields
         .iter()
-        .map(|field| paimon_type_to_arrow_field(field.name(), field.data_type()).map(Arc::new))
+        .map(|field| {
+            paimon_arrow_field(field.name(), field.data_type(), ArrowLayout::Read).map(Arc::new)
+        })
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(fields.into())
 }
@@ -2132,8 +2162,13 @@ fn map_entries_field(
     value_nullable: bool,
 ) -> crate::Result<Arc<Field>> {
     let fields: Fields = vec![
-        Arc::new(paimon_type_to_arrow_field("key", key_type)?.with_nullable(key_nullable)),
-        Arc::new(paimon_type_to_arrow_field("value", value_type)?.with_nullable(value_nullable)),
+        Arc::new(
+            paimon_arrow_field("key", key_type, ArrowLayout::Read)?.with_nullable(key_nullable),
+        ),
+        Arc::new(
+            paimon_arrow_field("value", value_type, ArrowLayout::Read)?
+                .with_nullable(value_nullable),
+        ),
     ]
     .into();
     Ok(Arc::new(Field::new(
@@ -2145,15 +2180,7 @@ fn map_entries_field(
 
 fn timestamp_builder(precision: u32, timezone: bool, capacity: usize) -> ColumnBuilder {
     match precision {
-        0 => {
-            let builder = TimestampSecondBuilder::with_capacity(capacity);
-            if timezone {
-                ColumnBuilder::TimestampS(builder.with_timezone("UTC"))
-            } else {
-                ColumnBuilder::TimestampS(builder)
-            }
-        }
-        1..=3 => {
+        0..=3 => {
             let builder = TimestampMillisecondBuilder::with_capacity(capacity);
             if timezone {
                 ColumnBuilder::TimestampMs(builder.with_timezone("UTC"))
@@ -3074,7 +3101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_writer_reader_roundtrip_timestamp_zero_as_seconds() {
+    async fn row_writer_accepts_seconds_and_reader_preserves_timestamp_zero_millis() {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let path = "memory:/row-timestamp-zero/data.row";
         let output = file_io.new_output(path).unwrap();
@@ -3125,15 +3152,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(actual.len(), 1);
-        assert_eq!(actual[0].schema().as_ref(), batch.schema().as_ref());
+        assert_eq!(
+            actual[0].schema(),
+            build_read_arrow_schema(&fields).unwrap()
+        );
         for column in 0..2 {
             let values = actual[0]
                 .column(column)
                 .as_any()
-                .downcast_ref::<TimestampSecondArray>()
+                .downcast_ref::<TimestampMillisecondArray>()
                 .unwrap();
-            assert_eq!(values.value(0), -1);
-            assert_eq!(values.value(1), 2);
+            assert_eq!(values.value(0), -1000);
+            assert_eq!(values.value(1), 2000);
             assert!(values.is_null(2));
         }
     }
