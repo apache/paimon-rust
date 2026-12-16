@@ -22,6 +22,28 @@ use common::incremental_helpers::{make_batch_with_kinds, memory_table, pk_schema
 use paimon::spec::{BinaryRow, POSTPONE_BUCKET};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+#[cfg(feature = "vortex")]
+#[tokio::test]
+async fn postpone_writer_forwards_vortex_edition() {
+    let (io, table) = memory_table(
+        "memory:/postpone_vortex_edition",
+        pk_schema(&[
+            ("bucket", "-2"),
+            ("file.format", "vortex"),
+            ("vortex.write.edition", "unknown"),
+        ]),
+    );
+    setup_dirs(&io, table.location()).await;
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    let error = writer
+        .write_arrow_batch(&make_batch_with_kinds(vec![1], vec![10], vec![0]))
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Unknown Vortex edition: unknown"));
+}
+
 #[tokio::test]
 async fn automatic_postpone_configuration_locks_on_buffered_not_filtered_input() {
     let (io, table) = memory_table(

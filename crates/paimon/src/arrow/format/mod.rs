@@ -723,7 +723,7 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
             #[cfg(feature = "vortex")]
             if lower.ends_with(".vortex") {
                 return Ok(Box::new(
-                    vortex::VortexFormatWriter::new(output, schema).await?,
+                    vortex::VortexFormatWriter::new(output, schema, format_options).await?,
                 ));
             }
             Err(Error::Unsupported {
