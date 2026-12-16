@@ -20,6 +20,7 @@
 use super::*;
 use crate::spec::DataEvolutionIndexSourceMeta;
 use crate::table::centroid_index::Descriptor;
+use crate::table::source::{data_evolution_anchor_key, is_data_evolution_normal_file};
 use crate::table::{merge_row_ranges, RowRange};
 
 impl TableCommit {
@@ -212,11 +213,9 @@ impl TableCommit {
             if overlapping.is_empty() {
                 continue;
             }
-            // A router covers even all-NULL rows from files that omitted the vector.
-            // For a partial-file removal the rows may survive in other files, but
-            // removing an indexed column can still expose an older value.
-            let ranges =
-                coverage.get_or_insert_with(|| IndexSourceRanges::new(base.to_vec(), changes));
+            // Deleting a non-anchor column file can still expose an older indexed value.
+            let ranges = coverage
+                .get_or_insert_with(|| IndexSourceRanges::for_retained_centroids(base, changes));
             if overlapping.iter().any(|index| !ranges.covers(index))
                 || self.changed_index(change, overlapping).await?.is_some()
             {
@@ -249,6 +248,27 @@ impl TableCommit {
 struct IndexSourceRanges(HashMap<PartitionBucketKey, Vec<RowRange>>);
 
 impl IndexSourceRanges {
+    fn for_retained_centroids(base: &[ManifestEntry], changes: &[ManifestEntry]) -> Self {
+        // Select each row group's anchor before applying the delete. A concurrent
+        // column update shares the same row IDs but cannot replace a deleted anchor,
+        // even when the anchor omitted the vector column.
+        let mut anchors = HashMap::new();
+        for entry in base {
+            let Some(range) = entry.file().row_id_range() else {
+                continue;
+            };
+            if !is_data_evolution_normal_file(entry.file()) {
+                continue;
+            }
+            let key = (partition_key(entry.partition()), entry.bucket(), range);
+            let anchor = anchors.entry(key).or_insert(entry);
+            if data_evolution_anchor_key(entry.file()) < data_evolution_anchor_key(anchor.file()) {
+                *anchor = entry;
+            }
+        }
+        Self::new(anchors.into_values().cloned().collect(), changes)
+    }
+
     fn new(mut base: Vec<ManifestEntry>, changes: &[ManifestEntry]) -> Self {
         base.extend_from_slice(changes);
         let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();

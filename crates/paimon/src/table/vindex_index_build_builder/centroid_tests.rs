@@ -843,6 +843,81 @@ async fn partition_delete_checks_centroid_coverage_when_embedding_was_omitted() 
     }
 }
 
+async fn backfill_partition_vectors(table: &Table) {
+    let vectors = build_vector_batch(vec![6, 7], vec![vec![2., 3.]; 2]);
+    let update = RecordBatch::try_from_iter([
+        (
+            ROW_ID_FIELD_NAME,
+            Arc::new(Int64Array::from(vec![6, 7])) as ArrayRef,
+        ),
+        ("embedding", vectors.column(1).clone()),
+    ])
+    .unwrap();
+    let write = table.new_write_builder();
+    let messages = write
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![update])
+        .await
+        .unwrap();
+    assert_eq!(messages[0].new_files[0].row_id_range(), Some((6, 7)));
+    write.new_commit().commit(messages).await.unwrap();
+}
+
+#[tokio::test]
+async fn partition_delete_rejects_centroid_coverage_from_a_concurrent_vector_backfill() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_backfill").await;
+    append_centroid_partition(&table, 6, 2, false).await;
+    let staged = prepare_partition_delete(&table, 2).await;
+    assert_eq!(staged[0].deleted_files.len(), 1);
+    assert_eq!(staged[0].deleted_files[0].row_id_range(), Some((6, 7)));
+
+    // Removing the original file would leave both rows visible with NULL ids.
+    backfill_partition_vectors(&table).await;
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_partition_delete_requires_replan(&table, 2, staged).await;
+}
+
+async fn rewind_to_snapshot(table: &Table, id: i64) {
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(0))
+        .unwrap()
+        .write(serde_json::to_vec(table.schema()).unwrap().into())
+        .await
+        .unwrap();
+    let base = table.snapshot_manager().get_snapshot(id).await.unwrap();
+    table.tag_manager().create("base", &base).await.unwrap();
+    crate::table::BranchManager::new(table.file_io().clone(), table.location().into())
+        .create_branch_from_tag("dev", "base")
+        .await
+        .unwrap();
+    table.fast_forward_from_filesystem("dev").await.unwrap();
+}
+
+#[tokio::test]
+async fn partition_delete_rejects_vector_backfill_reusing_the_planned_snapshot_id() {
+    let table = partitioned_centroid_table("memory:/centroid_backfill_reused_id").await;
+    let manager = table.snapshot_manager();
+    append_centroid_partition(&table, 6, 2, false).await;
+    append_centroid_partition(&table, 8, 1, true).await;
+    let staged = prepare_partition_delete(&table, 2).await;
+    assert_eq!(staged.len(), 1);
+    let message = CommitMessage::deserialize(
+        crate::table::COMMIT_MESSAGE_SERIALIZER_VERSION,
+        &staged[0].serialize().unwrap(),
+    )
+    .unwrap();
+
+    // Replace the unrelated append with the backfill at the same snapshot ID.
+    rewind_to_snapshot(&table, 4).await;
+    backfill_partition_vectors(&table).await;
+    let latest = manager.get_latest_snapshot_id().await.unwrap();
+    assert_eq!(latest, message.check_from_snapshot);
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_partition_delete_requires_replan(&table, 2, vec![message]).await;
+}
+
 #[tokio::test]
 async fn partition_delete_rechecks_centroids_after_snapshot_id_reuse() {
     let table = partitioned_centroid_table("memory:/centroid_snapshot_id_reuse").await;
@@ -852,20 +927,7 @@ async fn partition_delete_rechecks_centroids_after_snapshot_id_reuse() {
 
     // Snapshot 2 already contains pt=0. Replace snapshot 3's unrelated append
     // with an index build without changing any of the files staged for deletion.
-    table
-        .file_io()
-        .new_output(&table.schema_manager().schema_path(0))
-        .unwrap()
-        .write(serde_json::to_vec(table.schema()).unwrap().into())
-        .await
-        .unwrap();
-    let base = manager.get_snapshot(2).await.unwrap();
-    table.tag_manager().create("base", &base).await.unwrap();
-    crate::table::BranchManager::new(table.file_io().clone(), table.location().into())
-        .create_branch_from_tag("dev", "base")
-        .await
-        .unwrap();
-    table.fast_forward_from_filesystem("dev").await.unwrap();
+    rewind_to_snapshot(&table, 2).await;
     build_partition_centroids(&table, centroid_options()).await;
     assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), Some(3));
     assert_partition_delete_requires_replan(&table, 0, staged).await;
