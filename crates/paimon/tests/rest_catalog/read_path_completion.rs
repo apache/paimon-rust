@@ -800,25 +800,264 @@ async fn transported_stream_delta_is_verified_separately_from_snapshot_mode() {
     assert!(read.authorize_splits(&[old.clone(), fake]).await.is_err());
 }
 
+fn pk_people(options: &[(&str, &str)]) -> Schema {
+    Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("name", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .options(
+            options
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        )
+        .build()
+        .unwrap()
+}
+
+async fn assert_restored_ids(
+    builder: &paimon::table::ReadBuilder<'_>,
+    plan: &paimon::table::Plan,
+    expected: &[i32],
+) {
+    let read = builder.new_read().unwrap();
+    let restored = read.authorize_splits(&transport(plan)).await.unwrap();
+    for files in [plan.splits(), restored.as_slice()] {
+        let rows = read
+            .to_arrow(files)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), expected);
+    }
+}
+
+async fn writer_table(g: &Guarded) -> Table {
+    let mut options = Options::new();
+    options.set(
+        CatalogOptions::WAREHOUSE,
+        g._tmp.path().to_string_lossy().replace('\\', "/"),
+    );
+    FileSystemCatalog::new(options)
+        .unwrap()
+        .get_table(&g.identifier)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn transported_timestamp_window_keeps_its_end_after_an_append() {
+    let g = written("timestamp_append", people, vec![people_rows(1..=2)]).await;
+    let selected = g.table.copy_with_options(HashMap::from([(
+        "incremental-between-timestamp".into(),
+        format!("0,{}", i64::MAX),
+    )]));
+    let writer = writer_table(&g).await;
+    let builder = selected.new_read_builder();
+    let reader = builder.new_read().unwrap();
+    // Cover both a single delta and a combined batch containing older files.
+    for (end, next, expected) in [(1, 3..=4, &[1, 2][..]), (2, 5..=6, &[1, 2, 3, 4][..])] {
+        let plan = builder.new_scan().plan().await.unwrap();
+        assert_eq!(plan.snapshot_id(), Some(end));
+        let splits = transport(&plan);
+        reader.authorize_splits(&splits).await.unwrap();
+        write_batch(&writer, people_rows(next), &format!("writer-{end}")).await;
+        assert_eq!(
+            builder.new_scan().plan().await.unwrap().snapshot_id(),
+            Some(end + 1)
+        );
+        let restored = reader.authorize_splits(&splits).await.unwrap();
+        let rows = reader
+            .to_arrow(&restored)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), expected);
+    }
+}
+
+#[tokio::test]
+async fn transported_timestamp_window_preserves_exact_match_among_ties() {
+    let commits = (1..=7).map(|id| people_rows(id..=id)).collect();
+    let g = written("timestamp_ties", people, commits).await;
+    let table = writer_table(&g).await;
+    let manager = table.snapshot_manager();
+    for (index, time) in [100, 100, 100, 200, 300, 400, 500].into_iter().enumerate() {
+        let id = index as i64 + 1;
+        let mut json = serde_json::to_value(manager.get_snapshot(id).await.unwrap()).unwrap();
+        json["timeMillis"] = time.into();
+        table
+            .file_io()
+            .new_output(&manager.snapshot_path(id))
+            .unwrap()
+            .write(serde_json::to_vec(&json).unwrap().into())
+            .await
+            .unwrap();
+    }
+    // Java stops at the first exact match encountered in the full history.
+    // The tie can be at either the inclusive end or the exclusive start.
+    for (range, end, ids) in [("0,100", 2, &[1, 2][..]), ("100,300", 5, &[3, 4, 5][..])] {
+        let selected = g.table.copy_with_options(HashMap::from([(
+            "incremental-between-timestamp".into(),
+            range.into(),
+        )]));
+        let builder = selected.new_read_builder();
+        let plan = builder.new_scan().plan().await.unwrap();
+        assert_eq!(plan.snapshot_id(), Some(end));
+        assert_restored_ids(&builder, &plan, ids).await;
+    }
+}
+
+#[tokio::test]
+async fn transported_stream_uses_checkpoint_even_with_batch_options() {
+    let g = written(
+        "stream_with_window",
+        people,
+        vec![people_rows(1..=2), people_rows(3..=4)],
+    )
+    .await;
+    for (range, mode) in [("0,1", "auto"), ("0,2", "changelog")] {
+        let selected = g.table.copy_with_options(HashMap::from([
+            ("incremental-between".into(), range.into()),
+            ("incremental-between-scan-mode".into(), mode.into()),
+        ]));
+        let mut scan = selected.new_stream_scan().unwrap();
+        scan.restore(Some(2)).unwrap();
+        let plan = scan.plan().await.unwrap().unwrap();
+        assert_eq!(plan.snapshot_id(), Some(2));
+        assert_restored_ids(&selected.new_read_builder(), &plan, &[3, 4]).await;
+    }
+}
+
+#[tokio::test]
+async fn transported_pk_stream_at_batch_end_reads_only_checkpoint_delta() {
+    let g = written(
+        "stream_pk_window",
+        pk_people,
+        vec![people_rows(1..=2), people_rows(1..=2)],
+    )
+    .await;
+    let selected = g.table.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "0,2".into(),
+    )]));
+    let mut scan = selected.new_stream_scan().unwrap();
+    scan.restore(Some(2)).unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.splits()[0].data_files().len(), 1);
+    let builder = selected.new_read_builder();
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+
+    // A non-raw batch still needs both versions of these keys, even if
+    // the remaining file on its own would be a valid checkpoint delta.
+    let batch = builder.new_scan().plan().await.unwrap();
+    let [split] = batch.splits() else {
+        panic!("expected one merge group")
+    };
+    assert!(!split.raw_convertible());
+    assert_restored_ids(&builder, &batch, &[1, 1, 2, 2]).await;
+    let mut partial = serde_json::to_value(&transport(&batch)[0]).unwrap();
+    partial["data_files"] = serde_json::to_value(plan.splits()[0].data_files()).unwrap();
+    let partial = serde_json::from_value(partial).unwrap();
+    assert!(builder
+        .new_read()
+        .unwrap()
+        .authorize_splits(&[partial])
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn transported_incremental_projection_omits_unread_blob_file() {
+    let batch = blob_batch(vec![1, 2], vec!["a", "b"], vec![vec![1], vec![2]]);
+    let g = written("projection_window", blob_schema, vec![batch]).await;
+    let selected = g.table.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "0,1".into(),
+    )]));
+    let full = selected.new_read_builder().new_scan().plan().await.unwrap();
+    assert_eq!(full.splits()[0].data_files().len(), 2);
+    let mut builder = selected.new_read_builder();
+    builder.with_projection(&["id"]).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits()[0].data_files().len(), 1);
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+    let full_read = selected.new_read_builder().new_read().unwrap();
+    assert!(full_read.authorize_splits(&transport(&plan)).await.is_err());
+}
+
+#[tokio::test]
+async fn transported_incremental_pk_scan_accepts_key_pruning() {
+    for second in [3..=4, 2..=3] {
+        let g = written(
+            "pruned_pk_window",
+            pk_people,
+            vec![people_rows(1..=2), people_rows(second)],
+        )
+        .await;
+        let selected = g.table.copy_with_options(HashMap::from([(
+            "incremental-between-timestamp".into(),
+            format!("0,{}", i64::MAX),
+        )]));
+        let full = selected.new_read_builder().new_scan().plan().await.unwrap();
+        for key in [3, 1] {
+            let mut builder = selected.new_read_builder();
+            builder.with_filter(
+                PredicateBuilder::new(selected.schema().fields())
+                    .equal("id", Datum::Int(key))
+                    .unwrap(),
+            );
+            let plan = builder.new_scan().plan().await.unwrap();
+            assert_eq!(plan.splits().len(), 1);
+            assert_eq!(plan.splits()[0].data_files().len(), 1);
+            assert_restored_ids(&builder, &plan, &[key]).await;
+            // A filtered reader may also consume a complete, unpruned plan.
+            assert_restored_ids(&builder, &full, &[key]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn transported_pk_scan_keeps_file_creation_filter_before_merging() {
+    let g = written("pk_creation_time", pk_people, vec![people_rows(1..=2)]).await;
+    let table = writer_table(&g).await;
+    let first = table.new_read_builder().new_scan().plan().await.unwrap();
+    let created = first.splits()[0].data_files()[0].creation_time.unwrap();
+    // Control the metadata explicitly so both writes may finish in one millisecond.
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&people_rows(1..=2)).await.unwrap();
+    let mut messages = writer.prepare_commit().await.unwrap();
+    let file = &mut messages[0].new_files[0];
+    file.creation_time = Some(created + chrono::Duration::seconds(1));
+    let boundary = file.creation_time_epoch_millis().unwrap().unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    let full = g.table.new_read_builder().new_scan().plan().await.unwrap();
+    assert_eq!(full.splits()[0].data_files().len(), 2);
+    let selected = g.table.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        boundary.to_string(),
+    )]));
+    let builder = selected.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    assert_eq!(plan.splits()[0].data_files().len(), 1);
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+    assert!(builder
+        .new_read()
+        .unwrap()
+        .authorize_splits(&transport(&full))
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn transported_primary_key_splits_cannot_drop_merge_inputs_or_read_them_raw() {
-    let schema = |options: &[(&str, &str)]| {
-        Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .column("name", DataType::VarChar(VarCharType::string_type()))
-            .primary_key(["id"])
-            .option("bucket", "1")
-            .options(
-                options
-                    .iter()
-                    .map(|(key, value)| (key.to_string(), value.to_string())),
-            )
-            .build()
-            .unwrap()
-    };
     let g = written(
         "pk_restore",
-        schema,
+        pk_people,
         vec![people_rows(1..=2), people_rows(1..=2)],
     )
     .await;

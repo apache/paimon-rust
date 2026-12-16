@@ -124,7 +124,7 @@ impl PaimonTableScan<'_> {
     ) -> crate::Result<FileScanPlan> {
         let options = self.table.schema().core_options();
         if options.has_incremental_scan() {
-            let Some(incremental) = self.configured_incremental_scan().await? else {
+            let Some(incremental) = self.configured_incremental_scan(None).await? else {
                 return Ok(FileScanPlan {
                     files: Vec::new(),
                     snapshot_id: None,
@@ -193,7 +193,7 @@ impl PaimonTableScan<'_> {
             &self.table,
             source,
             skip_level0,
-            true,
+            !only_read_real_buckets,
             primary_key,
             self.partition_filter.as_ref(),
             &self.table.schema().partition_fields(),

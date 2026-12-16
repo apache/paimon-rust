@@ -728,7 +728,9 @@ pub(super) fn validate_range_scan_options(
     query: &HashMap<String, String>,
     prepared: bool,
 ) -> crate::Result<()> {
-    if prepared || table.travel_snapshot().is_some() {
+    // A snapshot cached by table time travel still accepts query options.
+    // Only a prepared search already owns its complete selection.
+    if prepared {
         return Ok(());
     }
     let mut effective = table.schema().options().clone();

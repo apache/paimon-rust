@@ -16,14 +16,15 @@
 // under the License.
 
 use super::{DataSplit, GlobalIndexResult, Plan, ScanStats, SnapshotManager, Table, TableScan};
-use crate::spec::{CommitKind, CoreOptions};
+use crate::spec::{CommitKind, CoreOptions, Snapshot};
 
 /// Java IncrementalDeltaStartingScanner.betweenTimestamps. Resolve both bounds
 /// once; readers consume the resulting plan and never reselect a source window.
-pub(super) async fn timestamp_snapshot_range(
+async fn timestamp_snapshot_range(
     manager: &SnapshotManager,
     start: i64,
     end: i64,
+    captured_end: Option<&Snapshot>,
 ) -> crate::Result<Option<(i64, i64)>> {
     let Some(earliest_id) = manager.earliest_snapshot_id().await? else {
         return Ok(None);
@@ -43,15 +44,27 @@ pub(super) async fn timestamp_snapshot_range(
     }
     // Fast-forward can leave a prefix of old snapshots on disk. Search the
     // same retained history for both bounds, including ties at EARLIEST.
-    let ids = manager.retained_ids(earliest_id, latest.id()).await?;
+    let mut ids = manager.retained_ids(earliest_id, latest.id()).await?;
+    let mut end_id = manager
+        .earlier_or_equal_in(&ids, end)
+        .await?
+        .map_or(latest.id(), |snapshot| snapshot.id());
+    if let Some(snapshot) = captured_end {
+        if snapshot.id() < earliest_id || snapshot.time_millis() as i64 > end {
+            return Ok(None);
+        }
+        // Keep the original upper bound after an append. For a closed
+        // window preserve the full search interval when it still resolves
+        // to that bound: Java's binary search stops at its first exact hit.
+        if snapshot.id() != end_id {
+            end_id = snapshot.id();
+            ids.retain(|id| *id <= end_id);
+        }
+    }
     let start_id = manager
         .earlier_or_equal_in(&ids, start)
         .await?
         .map_or(earliest.id() - 1, |snapshot| snapshot.id());
-    let end_id = manager
-        .earlier_or_equal_in(&ids, end)
-        .await?
-        .map_or(latest.id(), |snapshot| snapshot.id());
     Ok(Some((start_id, end_id)))
 }
 
@@ -74,9 +87,8 @@ async fn snapshot_or_tag_range(
         (Some(from), Some(to)) => {
             if !table
                 .schema()
-                .options()
-                .get("incremental-between-tag-to-snapshot")
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                .core_options()
+                .incremental_between_tag_to_snapshot()?
             {
                 if to.id() < from.id() {
                     return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
@@ -321,13 +333,14 @@ impl<'a> IncrementalScan<'a> {
     pub(super) async fn from_options(
         table: &'a Table,
         scan: TableScan<'a>,
+        captured_end: Option<&Snapshot>,
     ) -> crate::Result<Option<Self>> {
         let options = table.schema().core_options();
         let manager = table.snapshot_manager();
         let range = if let Some((start, end)) = options.incremental_between()? {
             snapshot_or_tag_range(table, start, end).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
-            timestamp_snapshot_range(&manager, start, end).await?
+            timestamp_snapshot_range(&manager, start, end, captured_end).await?
         } else {
             None
         };
@@ -530,7 +543,28 @@ impl<'a> IncrementalScan<'a> {
     /// the snapshot range. File metadata scans use the same AUTO selection as rows.
     pub(crate) async fn selected_event_manifest_lists(
         &self,
-    ) -> crate::Result<(crate::spec::Snapshot, Vec<String>)> {
+    ) -> crate::Result<(Snapshot, Vec<String>)> {
+        let end = self
+            .snapshot_manager
+            .get_snapshot(self.end_inclusive)
+            .await?;
+        let lists = self.event_manifest_lists(&end).await?;
+        Ok((end, lists))
+    }
+
+    /// A combined batch carries its end snapshot on every split. A restored
+    /// stream can advance independently of the configured batch bounds.
+    pub(super) async fn restored_event_manifest_lists(
+        &self,
+        snapshot: &Snapshot,
+    ) -> crate::Result<Option<Vec<String>>> {
+        if snapshot.id() != self.end_inclusive || self.empty_event_end().is_some() {
+            return Ok(None);
+        }
+        self.event_manifest_lists(snapshot).await.map(Some)
+    }
+
+    async fn event_manifest_lists(&self, end_snapshot: &Snapshot) -> crate::Result<Vec<String>> {
         let mode = self.resolve_mode();
         if !matches!(
             mode,
@@ -540,12 +574,8 @@ impl<'a> IncrementalScan<'a> {
                 message: "File event sources require Delta or Changelog mode".into(),
             });
         }
-        let end_snapshot = self
-            .snapshot_manager
-            .get_snapshot(self.end_inclusive)
-            .await?;
         let mut snapshots = Vec::new();
-        let selected = |snapshot: &crate::spec::Snapshot| match mode {
+        let selected = |snapshot: &Snapshot| match mode {
             IncrementalScanMode::Delta => snapshot.commit_kind() == &CommitKind::APPEND,
             IncrementalScanMode::Changelog => {
                 snapshot.commit_kind() != &CommitKind::OVERWRITE
@@ -559,7 +589,7 @@ impl<'a> IncrementalScan<'a> {
                 snapshots.push(snapshot);
             }
         }
-        if self.start_exclusive < self.end_inclusive && selected(&end_snapshot) {
+        if self.start_exclusive < self.end_inclusive && selected(end_snapshot) {
             snapshots.push(end_snapshot.clone());
         }
         let manifest_lists = snapshots
@@ -571,7 +601,7 @@ impl<'a> IncrementalScan<'a> {
             })
             .map(str::to_owned)
             .collect();
-        Ok((end_snapshot, manifest_lists))
+        Ok(manifest_lists)
     }
 
     fn resolve_mode(&self) -> IncrementalScanMode {

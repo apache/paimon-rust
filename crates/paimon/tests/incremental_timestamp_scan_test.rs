@@ -487,3 +487,90 @@ async fn invalid_source_window_fails_before_target_file_staging() {
         before_files
     );
 }
+
+async fn bucket_record_count(table: &Table) -> i64 {
+    let rows = table
+        .new_system_read("buckets")
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    let counts = rows
+        .column_by_name("record_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .unwrap();
+    counts.values().iter().sum()
+}
+
+#[tokio::test]
+async fn buckets_ignore_file_creation_time() {
+    let t = table("buckets", "append", "none").await;
+    write_batch(&t, &make_batch(vec![1], vec![10])).await;
+    assert_eq!(bucket_record_count(&t).await, 1);
+    let selected = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "9999999999999".into(),
+    )]));
+    assert!(selected
+        .new_read_builder()
+        .new_scan()
+        .plan()
+        .await
+        .unwrap()
+        .splits()
+        .is_empty());
+    assert_eq!(bucket_record_count(&selected).await, 1);
+}
+
+#[tokio::test]
+async fn buckets_report_the_complete_snapshot_for_incremental_reads() {
+    let t = table("buckets-delta", "append", "none").await;
+    write_batch(&t, &make_batch(vec![1], vec![10])).await;
+    write_batch(&t, &make_batch(vec![2], vec![20])).await;
+    assert_eq!(bucket_record_count(&t).await, 2);
+    let selected = t.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]));
+    assert_eq!(bucket_record_count(&selected).await, 2);
+}
+
+#[tokio::test]
+async fn manual_compaction_includes_pk_files_before_the_incremental_window() {
+    let t = table("compact", "pk", "none").await;
+    write_batch(&t, &make_batch(vec![1], vec![10])).await;
+    write_batch(&t, &make_batch(vec![1], vec![20])).await;
+    let selected = t.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]));
+    let compact = selected.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    assert_eq!(plan.tasks().len(), 1);
+    let task = &plan.tasks()[0];
+    assert_eq!(task.files().len(), 2);
+    compact.new_executor().unwrap().execute(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn tag_bounds_reject_invalid_tag_to_snapshot_boolean() {
+    let t = table("invalid-tag-mode", "append", "none").await;
+    write_batch(&t, &make_batch(vec![1], vec![10])).await;
+    let snapshot = t.snapshot_manager().get_snapshot(1).await.unwrap();
+    for tag in ["A", "B"] {
+        t.tag_manager().create(tag, &snapshot).await.unwrap();
+    }
+    let selected = t.copy_with_options(HashMap::from([
+        ("incremental-between".into(), "A,B".into()),
+        ("incremental-between-tag-to-snapshot".into(), "tru".into()),
+    ]));
+    let scan = selected.new_read_builder().new_scan();
+    for error in [scan.plan().await.err(), scan.plan_files().await.err()] {
+        assert!(
+            matches!(error, Some(paimon::Error::DataInvalid { message, .. })
+            if message.contains("incremental-between-tag-to-snapshot"))
+        );
+    }
+}

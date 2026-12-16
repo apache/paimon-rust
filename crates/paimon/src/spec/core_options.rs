@@ -820,6 +820,20 @@ impl<'a> CoreOptions<'a> {
         })
     }
 
+    /// Java reads this boolean only after both bounds resolve to tags.
+    pub(crate) fn incremental_between_tag_to_snapshot(&self) -> crate::Result<bool> {
+        const KEY: &str = "incremental-between-tag-to-snapshot";
+        match self.options.get(KEY) {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(crate::Error::DataInvalid {
+                message: format!("{KEY} must be true or false, got '{value}'"),
+                source: None,
+            }),
+        }
+    }
+
     /// Java String.split discards trailing empty strings. Tag names are not trimmed.
     pub(crate) fn incremental_between(&self) -> crate::Result<Option<(&str, &str)>> {
         let Some(raw) = self.options.get(INCREMENTAL_BETWEEN_OPTION) else {

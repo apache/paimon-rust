@@ -28,6 +28,136 @@ fn same_path(a: &str, b: &str) -> bool {
     a == b || matches!((local(a),local(b)), (Some(a),Some(b)) if a == b)
 }
 
+/// Resolve the captured file selection once for both the full inventory and
+/// the files required by the reader's projection.
+enum RestoreSource {
+    Snapshot(Option<i64>),
+    BatchEvents(Vec<String>),
+    Stream,
+}
+
+impl RestoreSource {
+    async fn resolve(
+        base: &PaimonTableScan<'_>,
+        scan: &PaimonTableScan<'_>,
+        snapshot: &Snapshot,
+        streaming: bool,
+        splits: &[DataSplit],
+    ) -> crate::Result<(Self, Plan)> {
+        let incremental = base.table.schema().core_options().has_incremental_scan();
+        let mismatch = || {
+            super::super::query_auth::unsupported(
+                "transported splits do not match the incremental window",
+            )
+        };
+        let source = if streaming {
+            // Java uses the same wire flag for a checkpoint delta and a
+            // combined batch. Check the actual files before applying startup
+            // options, even when the checkpoint equals the batch end.
+            let events = Self::Stream.plan(scan, snapshot).await?;
+            let primary_key = !scan.table.schema().primary_keys().is_empty();
+            if !incremental || contains_events(&events, splits, snapshot.id(), primary_key) {
+                return Ok((Self::Stream, events));
+            }
+            let window = base
+                .configured_incremental_scan(Some(snapshot))
+                .await?
+                .ok_or_else(mismatch)?;
+            let lists = window
+                .restored_event_manifest_lists(snapshot)
+                .await?
+                .ok_or_else(mismatch)?;
+            Self::BatchEvents(lists)
+        } else {
+            if incremental {
+                return Err(mismatch());
+            }
+            let (selected, since) = base.batch_snapshot_at(Some(snapshot.clone())).await?;
+            if selected.as_ref().map(Snapshot::id) != Some(snapshot.id()) {
+                return Err(super::super::query_auth::unsupported(
+                    "transported splits do not match the creation-time selection",
+                ));
+            }
+            Self::Snapshot(since)
+        };
+        let plan = source.plan(scan, snapshot).await?;
+        Ok((source, plan))
+    }
+
+    async fn plan(&self, scan: &PaimonTableScan<'_>, snapshot: &Snapshot) -> crate::Result<Plan> {
+        let mut stats = ScanStats::default();
+        let plan = match self {
+            Self::Snapshot(since) => {
+                scan.validate_read_options()?;
+                scan.plan_snapshot_from_lists(
+                    snapshot,
+                    ManifestListSource::Snapshot(snapshot, *since),
+                    scan.projected_read_field_ids.as_ref(),
+                    &mut stats,
+                )
+                .await?
+            }
+            Self::BatchEvents(lists) => {
+                scan.plan_incremental_lists(snapshot, lists.clone(), &mut stats)
+                    .await?
+            }
+            Self::Stream => {
+                let mut files = Vec::new();
+                if snapshot.commit_kind() == &CommitKind::APPEND
+                    || (snapshot.commit_kind() == &CommitKind::OVERWRITE
+                        && streams_append_overwrite(scan.table.schema()))
+                {
+                    files = scan
+                        .plan_snapshot_delta(snapshot, &mut stats)
+                        .await?
+                        .into_splits();
+                }
+                if snapshot.changelog_manifest_list().is_some() {
+                    files.extend(
+                        scan.plan_snapshot_changelog(snapshot, &mut stats)
+                            .await?
+                            .into_splits(),
+                    );
+                }
+                Plan::new(files)
+            }
+        };
+        scan.finish_plan(plan).await
+    }
+}
+
+// This only chooses the manifest source. Every file, deletion vector and
+// merge group is still checked against the chosen inventory below.
+fn contains_events(plan: &Plan, splits: &[DataSplit], id: i64, primary_key: bool) -> bool {
+    let names: HashSet<_> = plan
+        .splits()
+        .iter()
+        .flat_map(DataSplit::data_files)
+        .map(|file| file.file_name.as_str())
+        .collect();
+    splits
+        .iter()
+        .filter(|split| split.is_streaming() && split.snapshot_id() == id)
+        .all(|split| {
+            // The stream split generator emits raw PK events. A non-raw
+            // group belongs to a batch even if only its last file remains.
+            (!primary_key || split.raw_convertible())
+                && split
+                    .data_files()
+                    .iter()
+                    .all(|file| names.contains(file.file_name.as_str()))
+        })
+}
+
+fn preserves_merge(split: &DataSplit, group: &DataSplit) -> bool {
+    group.raw_convertible()
+        || (!split.raw_convertible()
+            && group
+                .data_files()
+                .iter()
+                .all(|file| split.data_files().contains(file)))
+}
+
 pub(super) async fn validate(
     scan: &TableScan<'_>,
     splits: &[DataSplit],
@@ -38,6 +168,7 @@ pub(super) async fn validate(
             "only Paimon data splits carry query authorization",
         ));
     };
+    let data_evolution = base.table.schema().core_options().data_evolution_enabled();
     let mut plans = HashMap::new();
     let mut normalized = Vec::with_capacity(splits.len());
     if let Some(view) = &base.table.travel_snapshot {
@@ -51,24 +182,6 @@ pub(super) async fn validate(
                 "transported splits address another captured snapshot",
             ));
         }
-    }
-    // Combined batch events carry the window's end ID even for files from
-    // earlier commits. Rebuild that window once under the current grant.
-    if !splits.is_empty() && base.table.schema().core_options().has_incremental_scan() {
-        let mut window = base.restricted_by(grant);
-        window.projected_read_field_ids = None;
-        let plan = window.plan().await?;
-        let end = splits[0].snapshot_id();
-        if plan.snapshot_id() != Some(end)
-            || splits
-                .iter()
-                .any(|split| !split.is_streaming() || split.snapshot_id() != end)
-        {
-            return Err(super::super::query_auth::unsupported(
-                "transported splits do not match the incremental window",
-            ));
-        }
-        plans.insert((end, true), (plan, None));
     }
     for split in splits {
         let key = (split.snapshot_id(), split.is_streaming());
@@ -87,6 +200,8 @@ pub(super) async fn validate(
                 }
             };
             let mut scan = base.restricted_by(grant);
+            // Keep overlapping key runs together, but never require files
+            // that were only packed together to reach the target split size.
             scan.table = ScanTable::Owned(Arc::new(
                 base.table
                     .copy_with_pinned_snapshot(Some(&snapshot))
@@ -99,26 +214,31 @@ pub(super) async fn validate(
                 s.snapshot_id() == split.snapshot_id()
                     && s.data_files().iter().any(|file| file.level == 0)
             });
+            let fields = scan.table.schema().partition_fields();
+            if !fields.is_empty() {
+                // An unrelated partition may contain legacy files without
+                // creation times. Only these partitions can supply inputs.
+                scan.partition_filter = Some(PartitionFilter::from_partition_set(
+                    splits
+                        .iter()
+                        .filter(|s| (s.snapshot_id(), s.is_streaming()) == key)
+                        .map(|s| s.partition().to_serialized_bytes())
+                        .collect(),
+                    &fields,
+                )?);
+            }
+            // A reader can consume a broader plan. Keep its complete inventory
+            // separate from the groups required after safe key pruning.
             let projected = scan.clone();
+            let filtered = !scan.data_predicates.is_empty();
+            scan.data_predicates.clear();
+            scan.bucket_predicate = None;
             scan.projected_read_field_ids = None;
-            let plan = if split.is_streaming() {
-                let mut stats = ScanStats::default();
-                let delta = scan.plan_snapshot_delta(&snapshot, &mut stats).await?;
-                let changelog = scan.plan_snapshot_changelog(&snapshot, &mut stats).await?;
-                let files = delta
-                    .splits()
-                    .iter()
-                    .chain(changelog.splits())
-                    .cloned()
-                    .collect();
-                scan.finish_plan(Plan::new(files)).await?
-            } else {
-                scan.plan().await?
-            };
-            let required = if base.table.schema().core_options().data_evolution_enabled()
-                && !split.is_streaming()
-            {
-                Some(projected.plan().await?)
+            let (source, plan) =
+                RestoreSource::resolve(base, &scan, &snapshot, split.is_streaming(), splits)
+                    .await?;
+            let required = if data_evolution || filtered {
+                Some(source.plan(&projected, &snapshot).await?)
             } else {
                 None
             };
@@ -170,7 +290,7 @@ pub(super) async fn validate(
                 ));
             }
             canonical = canonical.restore_bucket_layout(source);
-            if let Some(required) = required {
+            if let Some(required) = required.as_ref().filter(|_| data_evolution) {
                 let needed: Vec<_> = source
                     .data_files()
                     .iter()
@@ -194,12 +314,15 @@ pub(super) async fn validate(
                         "transported split omits required column files or their row merging",
                     ));
                 }
-            } else if !source.raw_convertible()
-                && (split.raw_convertible()
-                    || source
-                        .data_files()
-                        .iter()
-                        .any(|needed| !split.data_files().contains(needed)))
+            } else if !preserves_merge(split, source)
+                && !required.as_ref().is_some_and(|plan| {
+                    plan.splits().iter().any(|group| {
+                        group.partition() == split.partition()
+                            && group.bucket() == split.bucket()
+                            && group.data_files().contains(file)
+                            && preserves_merge(split, group)
+                    })
+                })
             {
                 return Err(super::super::query_auth::unsupported(
                     "transported split omits files required for logical row merging",

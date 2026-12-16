@@ -1621,6 +1621,22 @@ impl<'a> TableScan<'a> {
         }
     }
 
+    /// Like Java SnapshotReader.bucketEntries(), bucket statistics and manual
+    /// compaction need all files in the selected snapshot, including L0.
+    pub(super) async fn plan_bucket_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+        if let TableScanKind::Format(scan) = &self.0 {
+            return Ok((scan.plan().await?, None));
+        }
+        let scan = self.authorize_all_files().await?;
+        let Some(snapshot) = scan.snapshot_table().resolve_read_snapshot().await? else {
+            return Ok((Plan::new(Vec::new()), None));
+        };
+        let plan = scan
+            .plan_selected_snapshot(snapshot.clone(), SnapshotScanMode::All)
+            .await?;
+        Ok((plan, Some(snapshot)))
+    }
+
     /// Primary-key index searches use the batch scan's actual file selection.
     /// Empty event plans may have an end ID without carrying snapshot metadata.
     pub(super) async fn plan_for_pk_search(
@@ -2066,8 +2082,15 @@ impl<'a> PaimonTableScan<'a> {
     /// A creation timestamp inside the retained history selects the first
     /// snapshot at or after it. Outside that history it filters files at HEAD.
     async fn batch_snapshot(&self) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
-        let options = self.table.schema().core_options();
         let latest = super::time_travel::resolve_snapshot(&self.table).await?;
+        self.batch_snapshot_at(latest).await
+    }
+
+    async fn batch_snapshot_at(
+        &self,
+        latest: Option<Snapshot>,
+    ) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        let options = self.table.schema().core_options();
         let Some(time) = options.scan_creation_time_millis()? else {
             return Ok((latest, options.scan_file_creation_time_millis()?));
         };
@@ -2126,7 +2149,7 @@ impl<'a> PaimonTableScan<'a> {
             return Ok((plan, None));
         }
         if scan.table.schema().core_options().has_incremental_scan() {
-            let Some(incremental) = scan.configured_incremental_scan().await? else {
+            let Some(incremental) = scan.configured_incremental_scan(None).await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
             if let Some(end) = incremental.empty_event_end() {
@@ -2262,10 +2285,12 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn configured_incremental_scan(
         &self,
+        captured_end: Option<&Snapshot>,
     ) -> crate::Result<Option<super::IncrementalScan<'_>>> {
         super::IncrementalScan::from_options(
             &self.table,
             TableScan(TableScanKind::Paimon(self.clone())),
+            captured_end,
         )
         .await
     }
@@ -8523,8 +8548,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_file_scan_level_and_pending_bucket_policies_are_independent() {
+    async fn file_scan_policy_table() -> Table {
         let schema = PaimonSchema::builder()
             .column("id", DataType::Int(IntType::new()))
             .primary_key(["id"])
@@ -8540,26 +8564,68 @@ mod tests {
             None,
         );
         setup_scan_stats_dirs(&table).await;
-        let file = |name: &str, level| {
+        let file = |name: &str, level, creation_time| {
             let mut file = make_evo_file(name, 128, 2, 1, None);
+            file.creation_time = creation_time;
             file.level = level;
             file
         };
+        let created = DateTime::<Utc>::from_timestamp(1_000_000_000, 0);
         let mut real = CommitMessage::new(
             BinaryRowBuilder::new(0).build_serialized(),
             0,
-            vec![file("real-l0.parquet", 0), file("real-l1.parquet", 1)],
+            vec![
+                file("real-l0.parquet", 0, created),
+                file("real-l1.parquet", 1, created),
+            ],
         );
         real.total_buckets = Some(2);
         let pending = CommitMessage::new(
             BinaryRowBuilder::new(0).build_serialized(),
             -2,
-            vec![file("pending-l0.parquet", 0), file("pending-l1.parquet", 1)],
+            vec![
+                file("pending-l0.parquet", 0, None),
+                file("pending-l1.parquet", 1, None),
+            ],
         );
         TableCommit::new(table.clone(), "file-policies".into())
             .commit(vec![real, pending])
             .await
             .unwrap();
+        table
+    }
+
+    #[tokio::test]
+    async fn file_scan_skips_pending_buckets_before_checking_creation_time() {
+        let table = file_scan_policy_table()
+            .await
+            .copy_with_options(HashMap::from([(
+                "scan.file-creation-time-millis".into(),
+                "1".into(),
+            )]));
+        let scan = table
+            .new_read_builder()
+            .new_scan()
+            .with_file_filters(false, true)
+            .unwrap();
+        let rows = scan.plan().await.unwrap();
+        assert!(!rows.splits().is_empty());
+        assert!(rows.splits().iter().all(|split| split.bucket() == 0));
+        let files = scan.plan_files().await.unwrap();
+        assert_eq!(files.files().len(), 2);
+        assert!(files.files().iter().all(|entry| entry.bucket() == 0));
+        // The missing creation times are still errors when pending files are requested.
+        assert!(scan
+            .with_file_filters(false, false)
+            .unwrap()
+            .plan_files()
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_file_scan_level_and_pending_bucket_policies_are_independent() {
+        let table = file_scan_policy_table().await;
         let builder = table.new_read_builder();
         let mut scan = builder.new_scan();
         assert_eq!(scan.plan_files().await.unwrap().files().len(), 4);
