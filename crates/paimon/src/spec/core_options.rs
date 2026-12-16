@@ -341,6 +341,11 @@ pub(crate) fn first_row_supports_changelog_producer(producer: ChangelogProducer)
     )
 }
 
+// Java String.trim() strips U+0000 through U+0020, leaving non-breaking spaces intact.
+pub(super) fn java_trim(name: &str) -> &str {
+    name.trim_matches(|ch| ch <= ' ')
+}
+
 /// Format the bucket directory name for a given bucket number.
 /// Returns `"bucket-postpone"` for `POSTPONE_BUCKET` (-2), otherwise `"bucket-{N}"`.
 pub fn bucket_dir_name(bucket: i32) -> String {
@@ -812,7 +817,7 @@ impl<'a> CoreOptions<'a> {
         if names.is_empty() && !value.is_empty() {
             return Vec::new();
         }
-        names.split(',').map(str::trim).collect()
+        names.split(',').map(java_trim).collect()
     }
 
     /// User sequence fields sort ascending unless explicitly configured descending.
@@ -3580,6 +3585,7 @@ mod tests {
             ("ts, ver,,", vec!["ts", "ver"]),
             ("ts,,ver", vec!["ts", "", "ver"]),
             ("ts, ", vec!["ts", ""]),
+            ("\u{1c}ts, \u{a0}ts", vec!["ts", "\u{a0}ts"]),
             (",,", vec![]),
             ("", vec![""]),
         ] {
