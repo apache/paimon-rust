@@ -327,7 +327,7 @@ impl TableCommit {
                 source: None,
             });
         }
-        if Self::check_from_snapshot(messages)? != Some(check_from_snapshot) {
+        if self.check_from_snapshot(messages)? != Some(check_from_snapshot) {
             return Err(crate::Error::DataInvalid {
                 message: "Row-ID conflict check baseline must match the commit messages".into(),
                 source: None,
@@ -587,7 +587,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         // Never delete CommitMessage files on failure. A previous attempt may
         // have published them even when the caller received an exception.
         self.commit_with_maintenance(
@@ -636,7 +636,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         self.commit_with_maintenance(
             CommitEntriesPlan::Direct {
                 entries,
@@ -744,7 +744,7 @@ impl TableCommit {
             }
         }
 
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
 
         self.commit_with_maintenance(
             CommitEntriesPlan::Overwrite {
@@ -3815,8 +3815,10 @@ impl TableCommit {
         Ok(stats_map.into_values().collect())
     }
 
-    /// Check conflicts from the earliest writer snapshot, validating row-id baselines.
-    fn check_from_snapshot(messages: &[CommitMessage]) -> Result<Option<i64>> {
+    /// Java's configureRowIdCheckFromMessages requires one Data Evolution
+    /// baseline. An earlier snapshot's nextRowId would hide concurrent writes
+    /// to rows first seen by a later writer.
+    fn check_from_snapshot(&self, messages: &[CommitMessage]) -> Result<Option<i64>> {
         let mut check_from_snapshot: Option<i64> = None;
         for message in messages {
             let Some(snapshot) = message.check_from_snapshot else {
@@ -3828,8 +3830,19 @@ impl TableCommit {
                     source: None,
                 });
             }
-            check_from_snapshot =
-                Some(check_from_snapshot.map_or(snapshot, |previous| previous.min(snapshot)));
+            if let Some(previous) = check_from_snapshot {
+                if self.data_evolution_enabled && previous != snapshot {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Commit messages have different row-id check snapshots: {previous} and {snapshot}"
+                        ),
+                        source: None,
+                    });
+                }
+                check_from_snapshot = Some(previous.min(snapshot));
+            } else {
+                check_from_snapshot = Some(snapshot);
+            }
         }
         if check_from_snapshot.is_some() {
             for message in messages {
@@ -4226,14 +4239,15 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     #[test]
-    fn check_from_snapshot_uses_minimum_baseline() {
+    fn check_from_snapshot_uses_minimum_baseline_without_data_evolution() {
+        let commit = setup_row_tracking_commit(&test_file_io(), "memory:/minimum-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         assert_eq!(
-            TableCommit::check_from_snapshot(&[tagged.clone()]).unwrap(),
+            commit.check_from_snapshot(&[tagged.clone()]).unwrap(),
             Some(7)
         );
-        assert_eq!(TableCommit::check_from_snapshot(&[]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[]).unwrap(), None);
 
         let mut different = tagged.clone();
         different.check_from_snapshot = Some(8);
@@ -4242,24 +4256,29 @@ mod tests {
             vec![tagged.clone(), different.clone(), untagged.clone()],
             vec![different, untagged.clone(), tagged.clone()],
         ] {
-            assert_eq!(
-                TableCommit::check_from_snapshot(&messages).unwrap(),
-                Some(7)
-            );
+            assert_eq!(commit.check_from_snapshot(&messages).unwrap(), Some(7));
         }
-        assert_eq!(TableCommit::check_from_snapshot(&[untagged]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[untagged]).unwrap(), None);
     }
 
     #[test]
     fn check_from_snapshot_rejects_invalid_or_missing_baselines() {
+        let commit = setup_data_evolution_commit(&test_file_io(), "memory:/row-id-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         let mut negative = tagged.clone();
         negative.check_from_snapshot = Some(-1);
-        assert!(TableCommit::check_from_snapshot(&[negative]).is_err());
+        assert!(commit.check_from_snapshot(&[negative]).is_err());
+        let append = CommitMessage::new(Vec::new(), 0, vec![test_data_file("append", 1)]);
+        assert_eq!(
+            commit
+                .check_from_snapshot(&[tagged.clone(), append])
+                .unwrap(),
+            Some(7)
+        );
         let mut missing = CommitMessage::new(Vec::new(), 0, vec![test_data_file("x", 1)]);
         missing.new_files[0].first_row_id = Some(1);
-        assert!(TableCommit::check_from_snapshot(&[tagged, missing]).is_err());
+        assert!(commit.check_from_snapshot(&[tagged, missing]).is_err());
     }
 
     #[test]
