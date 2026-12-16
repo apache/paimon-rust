@@ -5636,6 +5636,34 @@ mod tests {
     }
 
     #[test]
+    fn test_sorted_index_run_can_span_multiple_files_in_one_commit() {
+        for index_type in ["btree", "bitmap"] {
+            let mut left = test_global_index_file("part-0.index", 0, 0, 9);
+            left.index_type = index_type.to_string();
+            let mut right = left.clone();
+            right.file_name = "part-1.index".into();
+            let left = add_index_entry(left);
+            let right = add_index_entry(right);
+            let additions = [left, right];
+            TableCommit::validate_added_global_index_overlap(&additions).unwrap();
+            assert!(
+                TableCommit::validate_global_index_overlap(&additions[..1], &additions[1..])
+                    .is_err()
+            );
+            let mut distinct = additions.clone();
+            distinct[1]
+                .index_file
+                .global_index_meta
+                .as_mut()
+                .unwrap()
+                .row_range_start = 5;
+            assert!(TableCommit::validate_added_global_index_overlap(&distinct).is_err());
+            let same = [additions[0].clone(), additions[0].clone()];
+            assert!(TableCommit::validate_added_global_index_overlap(&same).is_err());
+        }
+    }
+
+    #[test]
     fn test_added_global_index_overlap_allows_different_index_type() {
         // Two entries added within the same commit: same field id (0) and
         // overlapping row ranges, but distinct index types (`diskann` vs `btree`).

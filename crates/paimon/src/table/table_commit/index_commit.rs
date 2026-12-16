@@ -391,6 +391,18 @@ impl TableCommit {
                 let Some(right_meta) = right.index_file.global_index_meta.as_ref() else {
                     continue;
                 };
+                // A sorted index can rotate output files by key or size. All
+                // pieces of one run describe the same source row-ID range.
+                // Only co-published pieces may share it. Retained entries
+                // have already been checked independently above.
+                if matches!(left.index_file.index_type.as_str(), "btree" | "bitmap")
+                    && left.index_file.file_name != right.index_file.file_name
+                    && left_meta.row_range_start == right_meta.row_range_start
+                    && left_meta.row_range_end == right_meta.row_range_end
+                    && left_meta.source_meta == right_meta.source_meta
+                {
+                    continue;
+                }
                 if left_meta.index_field_id == right_meta.index_field_id
                     && left.index_file.index_type == right.index_file.index_type
                     && same_extra_field_ids(
