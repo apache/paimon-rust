@@ -19,7 +19,7 @@
 //!
 //! Reference: [org.apache.paimon.catalog.FileSystemCatalog](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/FileSystemCatalog.java)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::api::{GetTagResponse, PagedList};
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
@@ -271,6 +271,21 @@ impl FileSystemCatalog {
             schema,
             None,
         ))
+    }
+
+    // BranchManager operates on the table root, so the source tag and the
+    // scan options protecting a branch must also be resolved on main.
+    async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
+        let table = self.get_table(identifier).await?;
+        if !table.is_main_branch() {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "Creating or dropping a branch requires the main table, got '{}'",
+                    identifier.full_name()
+                ),
+            });
+        }
+        Ok(table)
     }
 
     /// Publish a complete schema only if another writer hasn't claimed its id.
@@ -570,12 +585,25 @@ impl Catalog for FileSystemCatalog {
                     })
                 };
             };
-            let mut batch = changes.clone();
-            batch.retain(|change| !unchanged_option(&current, change));
+            // Once a key changes, a SET matching the original value can undo
+            // an earlier SET or RESET and must stay in the batch.
+            let mut changed_keys = HashSet::new();
+            let mut batch = Vec::with_capacity(changes.len());
+            for change in &changes {
+                if let Some((key, value)) = option_change(change) {
+                    if !changed_keys.contains(key)
+                        && value.is_some_and(|v| unchanged_option(&current, key, v))
+                    {
+                        continue;
+                    }
+                    changed_keys.insert(key);
+                }
+                batch.push(change.clone());
+            }
             if batch.is_empty() {
                 return Ok(());
             }
-            if batch.iter().any(|change| option_change(change).is_some()) {
+            if !changed_keys.is_empty() {
                 let mut snapshots =
                     crate::table::SnapshotManager::new(self.file_io.clone(), path.clone());
                 let parsed = identifier.parsed_object_name()?;
@@ -714,7 +742,7 @@ impl Catalog for FileSystemCatalog {
         branch_name: &str,
         from_tag: Option<&str>,
     ) -> Result<()> {
-        let table = self.get_table(identifier).await?;
+        let table = self.main_table_for_branch_change(identifier).await?;
         let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
         BranchManager::validate_branch_name(branch_name)?;
         if manager.branch_exists(branch_name).await? {
@@ -744,7 +772,7 @@ impl Catalog for FileSystemCatalog {
             });
         }
         BranchManager::validate_branch_name(branch_name)?;
-        let table = self.get_table(identifier).await?;
+        let table = self.main_table_for_branch_change(identifier).await?;
         let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
         BranchManager::ensure_branch_deletable(table.schema().options(), branch_name)?;
         if !manager.branch_exists(branch_name).await? {
@@ -843,10 +871,7 @@ fn option_change(change: &SchemaChange) -> Option<(&str, Option<&str>)> {
 
 // Primary/partition keys are stored in dedicated fields. Replaying those or
 // the default table type must not add an option or publish a new schema.
-fn unchanged_option(schema: &TableSchema, change: &SchemaChange) -> bool {
-    let Some((key, Some(value))) = option_change(change) else {
-        return false;
-    };
+fn unchanged_option(schema: &TableSchema, key: &str, value: &str) -> bool {
     let old = schema.options().get(key).map(String::as_str);
     if key == TABLE_TYPE_OPTION {
         return value.eq_ignore_ascii_case(old.unwrap_or(TableType::default().as_str()));
@@ -1195,6 +1220,56 @@ mod tests {
             catalog.get_table(&dev).await,
             Err(Error::TableNotExist { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn create_branch_requires_main_even_when_the_tag_exists_on_both_branches() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog
+            .create_tag(&main, "release", Some(1), false)
+            .await
+            .unwrap();
+        let explicit_main = Identifier::new("db", "t$branch_main");
+        catalog
+            .create_branch(&explicit_main, "dev", Some("release"))
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        for tag in [None, Some("release")] {
+            assert!(matches!(
+                catalog.create_branch(&dev, "child", tag).await,
+                Err(Error::Unsupported { .. })
+            ));
+        }
+        assert_eq!(catalog.list_branches(&main).await.unwrap(), ["dev"]);
+    }
+
+    #[tokio::test]
+    async fn drop_branch_cannot_use_a_branch_schema_to_skip_main_scan_options() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        for name in ["dev", "prod"] {
+            catalog.create_branch(&main, name, None).await.unwrap();
+        }
+        let fallback = SchemaChange::set_option("scan.fallback-branch".into(), "prod".into());
+        catalog
+            .alter_table(&main, vec![fallback], false)
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        assert!(matches!(
+            catalog.drop_branch(&dev, "prod").await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.drop_branch(&main, "prod").await,
+            Err(Error::DataInvalid { .. })
+        ));
+        let explicit_main = Identifier::new("db", "t$branch_main");
+        catalog.drop_branch(&explicit_main, "dev").await.unwrap();
+        assert_eq!(catalog.list_branches(&main).await.unwrap(), ["prod"]);
     }
 
     #[tokio::test]
@@ -1910,6 +1985,22 @@ mod tests {
             .await
             .unwrap();
         identifier
+    }
+
+    #[tokio::test]
+    async fn alter_table_preserves_repeated_option_order() {
+        let catalog = create_memory_catalog();
+        let id = create_table_for_alter(&catalog, HashMap::from([("x".into(), "a".into())])).await;
+        let set = |value: &str| SchemaChange::set_option("x".into(), value.into());
+        for first in [set("b"), SchemaChange::remove_option("x".into())] {
+            catalog
+                .alter_table(&id, vec![first, set("a")], false)
+                .await
+                .unwrap();
+            let table = catalog.get_table(&id).await.unwrap();
+            assert_eq!(table.schema().options()["x"], "a");
+            assert_eq!(table.schema().id(), 0);
+        }
     }
 
     #[tokio::test]
@@ -3831,6 +3922,33 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn alter_table_rejects_rebinding_a_primary_key_to_a_reused_alias() {
+        let catalog = create_memory_catalog();
+        let schema = Schema::builder()
+            .column("k", DataType::Int(IntType::new()))
+            .column("v", DataType::Int(IntType::new()))
+            .primary_key(["k"])
+            .option("bucket", "1")
+            .build()
+            .unwrap();
+        let id = setup_table(&catalog, schema).await;
+        let before = catalog.get_table(&id).await.unwrap();
+        let changes = vec![
+            SchemaChange::rename_column("k".into(), "tmp".into()),
+            SchemaChange::rename_column("tmp".into(), "renamed_k".into()),
+            SchemaChange::rename_column("v".into(), "tmp".into()),
+        ];
+        assert!(matches!(
+            catalog.alter_table(&id, changes, false).await,
+            Err(Error::ConfigInvalid { .. })
+        ));
+        assert_eq!(
+            catalog.get_table(&id).await.unwrap().schema(),
+            before.schema()
+        );
     }
 
     #[tokio::test]

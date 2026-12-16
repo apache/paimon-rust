@@ -955,7 +955,7 @@ impl TableSchema {
         // SchemaManagerUtils.applyNotNestedColumnRename applies the complete
         // mapping once to the original keys, not transitively through aliases.
         if !key_renames.is_empty() {
-            new_schema.primary_keys = self
+            let mapped_keys: Vec<_> = self
                 .primary_keys
                 .iter()
                 .map(|key| key_renames.get(key).unwrap_or(key).clone())
@@ -964,7 +964,15 @@ impl TableSchema {
                 .iter()
                 .map(|f| f.name().to_string())
                 .collect::<Vec<_>>();
-            Schema::validate_primary_keys(&names, &new_schema.primary_keys)?;
+            Schema::validate_primary_keys(&names, &mapped_keys)?;
+            // The sequential renames track the original key columns. A reused
+            // alias can make the one-step mapping point to a different field.
+            if mapped_keys != new_schema.primary_keys {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "Renaming columns would bind a primary key to a different field."
+                        .into(),
+                });
+            }
         }
         // Java rebuilds Schema after ALTER, reapplying the key option even if
         // an individual column change requested a different nullability.
