@@ -90,7 +90,7 @@ async fn automatic_tasks_read_captured_metadata_once_and_keep_bucket_indexes() {
         let snapshot_path = table.snapshot_manager().snapshot_path(snapshot.id());
         watched.push(snapshot_path.clone());
         counter.watch(watched);
-        let prepared = execute_auto_plan(&table, &plan, &executor, 2)
+        let (prepared, _) = execute_auto_plan(&table, &plan, &executor, 2)
             .await
             .unwrap();
         let counts = counter.counts();
@@ -264,7 +264,7 @@ async fn automatic_pk_vector_header_reads_and_empty_stats_share_a_limit_across_b
         .await
         .expect("each round must start an index check while the other rounds are paused");
         for result in prepared {
-            assert_eq!(result.unwrap().index_entries.unwrap().len(), 2);
+            assert_eq!(result.unwrap().0.index_entries.unwrap().len(), 2);
         }
         assert!(counter
             .counts()

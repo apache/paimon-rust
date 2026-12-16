@@ -254,9 +254,9 @@ impl TableCommit {
     }
 
     async fn compact_after_write(&self, written: &Snapshot, buckets: CompactBuckets) -> Result<()> {
-        let result = async {
+        let attempt = || async {
             if buckets.is_empty() {
-                return Ok(());
+                return Ok(CommitOutcome::Empty);
             }
             let latest = self.snapshot_manager.get_latest_snapshot().await?;
             let commit_user = self.auto_compact_user(written);
@@ -272,7 +272,7 @@ impl TableCommit {
                     .is_committed_identifier_since(&latest, written.id(), Some(written.id() + 1))
                     .await?
                 {
-                    return Ok(());
+                    return Ok(CommitOutcome::Empty);
                 }
             }
             // Suppression must never consume a later append's pending lookup events.
@@ -289,20 +289,25 @@ impl TableCommit {
             compact.commit_callbacks = self.commit_callbacks.clone();
             match crate::table::compact::ensure_supported(&compact.table) {
                 Ok(()) => {}
-                Err(crate::Error::Unsupported { .. }) => return Ok(()),
+                Err(crate::Error::Unsupported { .. }) => return Ok(CommitOutcome::Empty),
                 Err(error) => return Err(error),
             }
             compact.validate_auto_compaction_policy()?;
             let builder = compact.table.new_compact_builder();
-            let plan = match builder.new_planner()?.for_write(buckets).plan().await {
+            let plan = match builder
+                .new_planner()?
+                .for_write(buckets.clone())
+                .plan()
+                .await
+            {
                 Ok(plan) => plan,
                 // Some limitations depend on snapshot metadata, for example
                 // global indexes outside Data Evolution mode.
-                Err(crate::Error::Unsupported { .. }) => return Ok(()),
+                Err(crate::Error::Unsupported { .. }) => return Ok(CommitOutcome::Empty),
                 Err(error) => return Err(error),
             };
             if plan.tasks().is_empty() {
-                return Ok(());
+                return Ok(CommitOutcome::Empty);
             }
             if overwrite
                 && compact
@@ -313,7 +318,7 @@ impl TableCommit {
                     )
                     .await?
             {
-                return Ok(());
+                return Ok(CommitOutcome::Empty);
             }
             let executor = builder.new_auto_executor()?;
             let executor = if overwrite {
@@ -328,7 +333,7 @@ impl TableCommit {
                     crate::spec::MergeEngine::PartialUpdate | crate::spec::MergeEngine::Aggregation
                 )
                 && options.try_changelog_producer()? != crate::spec::ChangelogProducer::Lookup;
-            let prepared = match crate::table::compact::execute_auto_plan(
+            let (prepared, results) = match crate::table::compact::execute_auto_plan(
                 &compact.table,
                 &plan,
                 &executor,
@@ -339,10 +344,12 @@ impl TableCommit {
                 Ok(prepared) => prepared,
                 // These valid raw states have no lossless compact encoding.
                 // Lookup errors must still propagate to preserve changelog delivery.
-                Err(crate::Error::Unsupported { .. }) if plain_stateful => return Ok(()),
+                Err(crate::Error::Unsupported { .. }) if plain_stateful => {
+                    return Ok(CommitOutcome::Empty)
+                }
                 Err(error) => return Err(error),
             };
-            compact
+            let outcome = compact
                 .try_commit(
                     CommitEntriesPlan::Compact {
                         entries: prepared.entries,
@@ -353,14 +360,38 @@ impl TableCommit {
                         read_snapshot: prepared.read_snapshot,
                         planned_snapshot_id: prepared.snapshot_id,
                     },
-                    None,
+                    latest.as_ref().map(Snapshot::id),
                     written.id(),
                     true,
                 )
-                .await
-                .map(|_| ())
-        }
-        .await;
+                .await?;
+            if matches!(outcome, CommitOutcome::Replan) {
+                // No attempt published these outputs. Keep the original data
+                // commit and rebuild just this maintenance round.
+                compact.abort_compact(&results).await?;
+            }
+            Ok(outcome)
+        };
+        let start = current_time_millis();
+        let mut retries = 0;
+        let result = loop {
+            match attempt().await {
+                Ok(CommitOutcome::Replan) => {
+                    if retries >= self.commit_max_retries
+                        || current_time_millis() - start > self.commit_timeout_ms
+                    {
+                        break Err(crate::Error::DataInvalid {
+                            message: "Automatic compaction exhausted the commit retry budget"
+                                .into(),
+                            source: None,
+                        });
+                    }
+                    self.commit_retry_wait(retries).await;
+                    retries += 1;
+                }
+                other => break other.map(|_| ()),
+            }
+        };
         result.map_err(|error| auto_compaction_error(written.commit_identifier(), error))
     }
 

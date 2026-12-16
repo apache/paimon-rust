@@ -493,6 +493,7 @@ impl TableCommit {
                         .await?
                 }
                 CommitOutcome::Empty => None,
+                CommitOutcome::Replan => unreachable!("manual compaction has no snapshot fence"),
             };
             if let Some(snapshot) = written {
                 commit.index_after_write(&snapshot).await?;
@@ -1228,6 +1229,20 @@ impl TableCommit {
                         }
                         break CommitOutcome::Published(Box::new(snapshot));
                     }
+                }
+                // Only automatic compaction passes its planning head here. A
+                // competing writer can have compacted the same inputs. Replan
+                // before resolving obsolete deletes, but never discard outputs
+                // if a previous publication may have succeeded.
+                if !publication_uncertain
+                    && matches!(plan, CommitEntriesPlan::Compact { .. })
+                    && expected_snapshot_id.is_some_and(|expected| {
+                        latest_snapshot
+                            .as_ref()
+                            .is_some_and(|latest| latest.id() > expected)
+                    })
+                {
+                    break CommitOutcome::Replan;
                 }
                 validate_expected_latest_snapshot(expected_snapshot_id, &latest_snapshot)?;
                 let resolved = self
@@ -3998,6 +4013,7 @@ enum CommitOutcome {
     Published(Box<Snapshot>),
     Filtered,
     Empty,
+    Replan,
 }
 
 enum CommitAttemptResult {
