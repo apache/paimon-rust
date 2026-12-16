@@ -122,7 +122,7 @@ pub(crate) fn plan_merge(
         ));
     }
     let options = CoreOptions::new(table.schema().options());
-    if let Some(key) = options.batch_window_option() {
+    if let Some(key) = options.incremental_or_creation_time_option() {
         return Err(DataFusionError::Plan(format!(
             "MERGE INTO requires a full target snapshot and cannot use '{key}'"
         )));

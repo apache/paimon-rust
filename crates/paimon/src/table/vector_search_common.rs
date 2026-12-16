@@ -738,7 +738,7 @@ pub(super) fn validate_range_scan_options(
         message: format!("Vector range search does not support '{key}'"),
         source: None,
     };
-    if let Some(key) = core.batch_window_option() {
+    if let Some(key) = core.incremental_or_creation_time_option() {
         return Err(unsupported(key));
     }
     for key in ["scan.bounded.watermark", "scan.bucket"] {

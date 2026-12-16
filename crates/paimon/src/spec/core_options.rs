@@ -774,9 +774,9 @@ impl<'a> CoreOptions<'a> {
         .find(|key| self.options.contains_key(*key))
     }
 
-    /// A batch selection that can require event or file filtering, so it
-    /// cannot be replaced with a single snapshot ID before planning.
-    pub fn batch_window_option(&self) -> Option<&'static str> {
+    /// Returns the configured incremental or creation-time scan option key.
+    /// These scans may need event or file filtering after snapshot selection.
+    pub fn incremental_or_creation_time_option(&self) -> Option<&'static str> {
         self.incremental_scan_option().or_else(|| {
             [SCAN_FILE_CREATION_TIME, SCAN_CREATION_TIME]
                 .into_iter()
@@ -785,7 +785,7 @@ impl<'a> CoreOptions<'a> {
     }
 
     pub(crate) fn ensure_snapshot_update_target(&self) -> crate::Result<()> {
-        if let Some(key) = self.batch_window_option() {
+        if let Some(key) = self.incremental_or_creation_time_option() {
             return Err(crate::Error::Unsupported {
                 message: format!(
                     "Row-level mutations require a full snapshot and cannot target '{key}'"
@@ -1617,7 +1617,7 @@ impl<'a> CoreOptions<'a> {
         self.ensure_query_auth_absent()?;
         self.validate_scan_options()?;
         let selector = self
-            .batch_window_option()
+            .incremental_or_creation_time_option()
             .or_else(|| self.has_time_travel_selector().then_some("time travel"));
         if let Some(selector) = selector {
             return Err(crate::Error::Unsupported {

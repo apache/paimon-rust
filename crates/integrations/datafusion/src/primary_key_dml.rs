@@ -156,7 +156,7 @@ pub(crate) async fn plan_input(
             && source
                 .schema()
                 .core_options()
-                .batch_window_option()
+                .incremental_or_creation_time_option()
                 .is_none()
     };
     // Validate the direct FROM source: a view can synthesize keys or hide scans.
