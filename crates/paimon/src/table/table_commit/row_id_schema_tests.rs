@@ -65,6 +65,50 @@ mod row_id_schema {
     }
 
     #[tokio::test]
+    async fn preassigned_appends_survive_a_concurrent_column_drop() {
+        let path = "memory:/preassigned-append-drop";
+        let commit = fixture(path).await;
+        let mut append = CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.clone(),
+            0,
+            vec![
+                column_file("id.parquet", "id", Some(12), 2),
+                column_file("name.parquet", "name", Some(12), 2),
+            ],
+        );
+
+        let mut schema = serde_json::to_value(commit.table.schema()).unwrap();
+        schema["id"] = 1.into();
+        schema["fields"].as_array_mut().unwrap().pop();
+        persist(&commit.table, &serde_json::from_value(schema).unwrap()).await;
+
+        append.check_from_snapshot = Some(1);
+        commit
+            .check_row_id_conflicts(std::slice::from_ref(&append), 1, 1)
+            .await
+            .unwrap();
+        append.check_from_snapshot = None;
+        commit.commit(vec![append]).await.unwrap();
+        // A second copied group fills the gap below the new nextRowId.
+        let gap = CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.clone(),
+            0,
+            vec![
+                column_file("gap-id.parquet", "id", Some(10), 2),
+                column_file("gap-name.parquet", "name", Some(10), 2),
+            ],
+        );
+        commit.commit(vec![gap]).await.unwrap();
+        let latest = latest_snapshot(commit.table.file_io(), path).await.unwrap();
+        assert_eq!(latest.schema_id(), 1);
+        assert_eq!(latest.next_row_id(), Some(14));
+
+        let update = row_id_check_message("update.parquet", "name");
+        let err = commit.commit(vec![update]).await.unwrap_err();
+        assert!(err.to_string().contains("dropped field"), "{err}");
+    }
+
+    #[tokio::test]
     async fn standalone_check_tracks_renamed_ids_across_snapshot_schemas() {
         for overlapping in [false, true] {
             let path = format!("memory:/cross-schema-check-{overlapping}");

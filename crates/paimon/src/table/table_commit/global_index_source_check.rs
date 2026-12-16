@@ -55,10 +55,15 @@ impl TableCommit {
                 &partition_fields,
             )?)
         };
-        let current = self
-            .scan_snapshot_entries(latest_snapshot, filter.as_ref())
-            .await?;
-        let ranges = IndexSourceRanges::new(current, data_entries);
+        // Java checks new indexes against the previous snapshot. Only the
+        // first snapshot can use the files being appended for coverage.
+        let current = if latest_snapshot.is_some() {
+            self.scan_snapshot_entries(latest_snapshot, filter.as_ref())
+                .await?
+        } else {
+            merge_active_entries(data_entries.to_vec())
+        };
+        let ranges = IndexSourceRanges::from_active(current);
         let mut sources = Vec::new();
         let removed_routers: HashMap<_, _> = if check_from_snapshot.is_some() {
             index_entries
@@ -266,13 +271,13 @@ impl IndexSourceRanges {
                 *anchor = entry;
             }
         }
-        Self::new(anchors.into_values().cloned().collect(), changes)
+        let entries = anchors.into_values().chain(changes).cloned().collect();
+        Self::from_active(merge_active_entries(entries))
     }
 
-    fn new(mut base: Vec<ManifestEntry>, changes: &[ManifestEntry]) -> Self {
-        base.extend_from_slice(changes);
+    fn from_active(entries: Vec<ManifestEntry>) -> Self {
         let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
-        for entry in merge_active_entries(base) {
+        for entry in entries {
             if let Some((start, end)) = entry.file().row_id_range() {
                 ranges
                     .entry((partition_key(entry.partition()), entry.bucket()))
