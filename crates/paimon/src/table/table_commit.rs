@@ -5748,6 +5748,11 @@ mod tests {
                 entry.index_file.global_index_meta.as_mut().unwrap()
             }
 
+            let mut single = additions[0].clone();
+            single.index_file.row_count = 10;
+            meta(&mut single).index_meta = None;
+            assert!(TableCommit::validate_added_global_index_overlap(&[single]).is_err());
+
             let mut nulls = additions.clone();
             for entry in &mut nulls {
                 meta(entry).index_meta = Some(BTreeIndexMeta::new(None, None, true).serialize());

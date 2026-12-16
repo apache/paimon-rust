@@ -306,6 +306,12 @@ async fn rotated_index_messages(table: &Table, kind: &str) -> Vec<CommitMessage>
     use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
     use crate::table::index_file_path::new_global_index_file_name;
 
+    let snapshot_id = table
+        .snapshot_manager()
+        .get_latest_snapshot_id()
+        .await
+        .unwrap()
+        .unwrap();
     let mut messages = Vec::new();
     for (id, key) in ["a", "b", "c"].into_iter().enumerate() {
         let file_name = new_global_index_file_name(kind);
@@ -339,7 +345,7 @@ async fn rotated_index_messages(table: &Table, kind: &str) -> Vec<CommitMessage>
                 index_meta: Some(meta.serialize()),
                 extra_field_ids: None,
                 source_meta: Some(
-                    DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                    DataEvolutionIndexSourceMeta::new_with_schema_id(snapshot_id, 0)
                         .unwrap()
                         .serialize(),
                 ),
@@ -366,6 +372,12 @@ async fn rotated_sorted_index_requires_all_physical_rows_before_publication() {
         .await;
         let messages = rotated_index_messages(&table, kind).await;
         let commit = TableCommit::new(table.clone(), "publish".into());
+        let retry = rotated_index_messages(&table, kind).await;
+        // The right number of records can still miss a row if two tasks
+        // publish different attempts at the same fragment.
+        let mixed = vec![messages[0].clone(), retry[0].clone(), messages[2].clone()];
+        let error = commit.commit(mixed).await.unwrap_err();
+        assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
         let delete = table.new_write_builder().new_update().unwrap();
         commit
             .commit(delete.delete_by_row_id(vec![1]).await.unwrap())
@@ -375,11 +387,54 @@ async fn rotated_sorted_index_requires_all_physical_rows_before_publication() {
             let error = commit.commit(messages[..count].to_vec()).await.unwrap_err();
             assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
         }
+        // The omitted row was live in the build snapshot.
+        let mut sparse = messages.clone();
+        sparse.remove(1);
+        assert!(commit.commit(sparse).await.is_err());
         commit.commit(messages).await.unwrap();
         let predicates = PredicateBuilder::new(table.schema().fields());
         for (key, expected) in [("a", vec![1]), ("b", vec![]), ("c", vec![3])] {
             let predicate = predicates.equal("name", Datum::String(key.into())).unwrap();
             assert_eq!(read_ids(&table, predicate).await, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn spark_sorted_index_can_omit_only_rows_deleted_in_the_build_snapshot() {
+    for kind in ["btree", "bitmap"] {
+        for deleted in [vec![1], vec![0, 1]] {
+            let table = table(false, false).copy_with_options(HashMap::from([(
+                "deletion-vectors.enabled".into(),
+                "true".into(),
+            )]));
+            append(
+                &table,
+                vec![1, 2, 3],
+                vec![Some("a"), Some("b"), Some("c")],
+                vec![None; 3],
+            )
+            .await;
+            let commit = TableCommit::new(table.clone(), "publish".into());
+            let delete = table.new_write_builder().new_update().unwrap();
+            commit
+                .commit(delete.delete_by_row_id(deleted.clone()).await.unwrap())
+                .await
+                .unwrap();
+            let mut messages = rotated_index_messages(&table, kind).await;
+            let error = commit
+                .commit(messages[..3 - deleted.len()].to_vec())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+            for row_id in deleted.into_iter().rev() {
+                messages.remove(row_id as usize);
+            }
+            commit.commit(messages).await.unwrap();
+            let predicate = PredicateBuilder::new(table.schema().fields())
+                .equal("name", Datum::String("c".into()))
+                .unwrap();
+            assert_eq!(read_ids(&table, predicate).await, vec![3]);
         }
     }
 }

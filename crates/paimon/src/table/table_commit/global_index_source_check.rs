@@ -178,7 +178,7 @@ impl TableCommit {
 
     // A gap in the history makes the staged index unverifiable. Leave other
     // snapshot consumers and transient storage failures unchanged.
-    async fn index_history_snapshot(&self, id: i64) -> Result<Snapshot> {
+    pub(super) async fn index_history_snapshot(&self, id: i64) -> Result<Snapshot> {
         self.snapshot_manager
             .get_snapshot(id)
             .await

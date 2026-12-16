@@ -135,12 +135,12 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     let router = centroid_entry("router.index", 0, Role::Router(2), Some(b"l2"));
     let first = centroid_entry("first.index", 6, Role::Shard(0), None);
     let second = centroid_entry("second.index", 4, Role::Shard(1), None);
-    let error = TableCommit::merge_index_entries(vec![], std::slice::from_ref(&router), domain)
+    let error = TableCommit::validate_added_global_index_overlap(std::slice::from_ref(&router))
         .expect_err("a nonempty router requires a populated shard");
     assert!(error
         .to_string()
         .contains("Incomplete or conflicting centroid"));
-    TableCommit::merge_index_entries(vec![], &[router.clone(), first.clone()], domain).unwrap();
+    TableCommit::validate_added_global_index_overlap(&[router.clone(), first.clone()]).unwrap();
 
     let unrelated = entry(domain, "unrelated.index", 1, 1);
     let generation = [router, first, second];
@@ -193,9 +193,11 @@ fn pk_level_ordinals_can_overlap_while_global_row_id_ranges_cannot() {
         } else {
             (vec![], vec![first.clone(), second.clone()])
         };
-        let error =
-            TableCommit::merge_index_entries(previous, &additions, IndexDomain::GlobalRowIds)
-                .expect_err("global indexes cannot overlap within or across commits");
+        let error = TableCommit::validate_added_global_index_overlap(&additions)
+            .and_then(|_| {
+                TableCommit::merge_index_entries(previous, &additions, IndexDomain::GlobalRowIds)
+            })
+            .expect_err("global indexes cannot overlap within or across commits");
         assert!(
             error.to_string().contains("overlapping row range"),
             "{error}"
