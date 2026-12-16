@@ -55,6 +55,9 @@ pub enum Error {
         current_first_row_id: Option<i64>,
         current_row_count: Option<i64>,
     },
+    /// The source snapshot or data files changed before a global index was published.
+    #[snafu(display("{}", message))]
+    GlobalIndexConflict { message: String },
     #[snafu(whatever, display("Paimon data invalid for {}: {:?}", message, source))]
     DataInvalid {
         message: String,
