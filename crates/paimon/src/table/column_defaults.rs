@@ -199,12 +199,8 @@ fn parse_default(
         .strip_prefix('\'')
         .and_then(|text| text.strip_suffix('\''))
         .unwrap_or(text);
-    let value = cast_default(data_type, text, arrow_field, parsing)
-        .map_err(|error| invalid(Some(Box::new(error))))?;
-    if value.is_null(0) {
-        return Err(invalid(None));
-    }
-    Ok(value)
+    cast_default(data_type, text, arrow_field, parsing)
+        .map_err(|error| invalid(Some(Box::new(error))))
 }
 
 fn supports_string_default(data_type: &DataType) -> bool {
@@ -459,9 +455,15 @@ fn cast_java_scalar_default(
     }
     let string = DataType::VarChar(VarCharType::string_type());
     let input: ArrayRef = Arc::new(StringArray::from(vec![text]));
-    CastExecutor::new(string.clone(), string, data_type.clone())
+    let value = CastExecutor::new(string.clone(), string, data_type.clone())
         .and_then(|cast| cast.cast(&input))
-        .map_err(|error| ArrowError::ExternalError(Box::new(error)))
+        .map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
+    // Decimal.fromBigDecimal returns null on precision overflow. Java's
+    // DefaultValueUtils rejects malformed text but accepts this result.
+    if value.is_null(0) && !matches!(data_type, DataType::Decimal(_)) {
+        return Err(cast_error(format!("Cannot cast '{text}' to {data_type}")));
+    }
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -483,14 +485,7 @@ fn cast_token(
     if !token.literal && token.value == "null" {
         return Ok(arrow_array::new_null_array(arrow_field.data_type(), 1));
     }
-    let value = cast_default(data_type, &token.value, arrow_field, parsing)?;
-    if value.is_null(0) {
-        return Err(cast_error(format!(
-            "Cannot cast '{}' to {data_type}",
-            token.value
-        )));
-    }
-    Ok(value)
+    cast_default(data_type, &token.value, arrow_field, parsing)
 }
 
 fn concat_default_values(

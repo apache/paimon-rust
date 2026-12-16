@@ -460,12 +460,12 @@ impl TableSchema {
         let disable_null_to_not_null = self
             .options
             .get(crate::spec::DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL_OPTION)
-            .map(|v| v == "true")
+            .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         let allow_explicit_cast = self
             .options
             .get(crate::spec::DISABLE_EXPLICIT_TYPE_CASTING_OPTION)
-            .map(|v| v != "true")
+            .map(|v| !v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         // Capture stable IDs before applying changes so removing the option or
         // renaming its column cannot bypass historical bucket-key protection.
@@ -838,7 +838,11 @@ impl TableSchema {
                             )?;
                             new_data_type
                         };
-                        if !supports_column_cast(source, &target, allow_explicit_cast) {
+                        if !crate::spec::supports_cast(source, &target, allow_explicit_cast)
+                            || !crate::arrow::nested_evolution::supports_column_cast(
+                                source, &target,
+                            )
+                        {
                             return Err(crate::Error::Unsupported {
                                 message: format!("Column type {name}[{source:?}] cannot be converted to {target:?} without losing information."),
                             });
@@ -878,13 +882,14 @@ impl TableSchema {
                             message: format!("Should not alter existing field's type through column directives: {comment}"),
                         });
                     }
-                    column_mut(&mut fields, &field_names)?.description = new_comment;
+                    let (field, _) = column_mut(&mut fields, &field_names)?;
+                    field.description = new_comment;
                 }
                 SchemaChange::UpdateColumnDefaultValue {
                     field_names,
                     new_default_value,
                 } => {
-                    let field = column_mut(&mut fields, &field_names)?;
+                    let (field, _) = column_mut(&mut fields, &field_names)?;
                     field.default_value = new_default_value;
                     crate::table::validate_default_value(field)?;
                 }
@@ -1130,44 +1135,8 @@ fn validate_nested_field_names(
     }
 }
 
-// A collection cast must also be valid for its elements. Arrow alone cannot
-// distinguish all TIME precisions or verify that a ROW keeps its field IDs.
-fn supports_column_cast(from: &DataType, to: &DataType, allow_explicit: bool) -> bool {
-    if !crate::spec::supports_cast(from, to, allow_explicit) {
-        return false;
-    }
-    // The reader has a dedicated renderer for constructed types. Arrow's
-    // generic cast does not implement the Java ROW and MAP string forms.
-    if matches!(
-        from,
-        DataType::Row(_) | DataType::Array(_) | DataType::Map(_)
-    ) && matches!(to, DataType::Char(_) | DataType::VarChar(_))
-    {
-        return true;
-    }
-    let compatible = |a, b| supports_column_cast(a, b, allow_explicit);
-    match (from, to) {
-        (DataType::Time(a), DataType::Time(b)) => a.precision() == b.precision(),
-        (DataType::Row(_), DataType::Row(_)) => from.equals_ignore_nullable(to),
-        (DataType::Array(a), DataType::Array(b)) => compatible(a.element_type(), b.element_type()),
-        (DataType::Multiset(a), DataType::Multiset(b)) => {
-            compatible(a.element_type(), b.element_type())
-        }
-        (DataType::Map(a), DataType::Map(b)) => {
-            compatible(a.key_type(), b.key_type()) && compatible(a.value_type(), b.value_type())
-        }
-        _ => match (
-            crate::arrow::paimon_type_to_arrow(from),
-            crate::arrow::paimon_type_to_arrow(to),
-        ) {
-            (Ok(source), Ok(target)) => arrow_cast::can_cast_types(&source, &target),
-            _ => false,
-        },
-    }
-}
-
 fn is_column_directive(comment: &str) -> bool {
-    let s = comment.trim();
+    let s = java_trim(comment);
     s.starts_with("__VECTOR") || s.starts_with("__BLOB") || s.starts_with("__VIDEO")
 }
 
@@ -1196,45 +1165,61 @@ fn column_parent<'a, 'b>(
     if parents.is_empty() {
         return Ok((fields, name));
     }
-    let mut parent = column_mut_by_name(fields, &parents[0], path)?;
-    for step in &parents[1..] {
-        parent = nested_type_mut(parent, step, path)?;
-    }
-    match parent {
+    let (field, depth) = column_mut(fields, parents)?;
+    match collection_type_mut(&mut field.typ, depth) {
         DataType::Row(row) => Ok((&mut row.fields, name)),
         _ => Err(missing_column(path)),
     }
 }
 
+/// Resolve the last named field and the number of collection steps after it.
+/// Java attaches comments and defaults to the field, while type and nullability
+/// changes descend through any remaining ARRAY elements or MAP values.
 fn column_mut<'a>(
-    fields: &'a mut Vec<DataField>,
+    mut fields: &'a mut [DataField],
     path: &[String],
-) -> crate::Result<&'a mut DataField> {
-    let (fields, name) = column_parent(fields, path)?;
-    let idx = column_index(fields, name, path)?;
-    Ok(&mut fields[idx])
-}
-
-fn column_mut_by_name<'a>(
-    fields: &'a mut [DataField],
-    name: &str,
-    path: &[String],
-) -> crate::Result<&'a mut DataType> {
-    let idx = column_index(fields, name, path)?;
-    Ok(&mut fields[idx].typ)
-}
-
-fn nested_type_mut<'a>(
-    parent: &'a mut DataType,
-    step: &str,
-    path: &[String],
-) -> crate::Result<&'a mut DataType> {
-    match parent {
-        DataType::Row(row) => column_mut_by_name(&mut row.fields, step, path),
-        DataType::Array(array) if step == "element" => Ok(&mut array.element_type),
-        DataType::Map(map) if step == "value" => Ok(&mut map.value_type),
-        _ => Err(missing_column(path)),
+) -> crate::Result<(&'a mut DataField, usize)> {
+    if path.is_empty() {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Schema change has empty fieldNames".to_string(),
+        });
     }
+    let mut pos = 0;
+    loop {
+        let idx = column_index(fields, &path[pos], &path[..=pos])?;
+        let field = &mut fields[idx];
+        pos += 1;
+        let start = pos;
+        let mut typ = field.data_type();
+        while let Some(step) = path.get(pos) {
+            typ = match typ {
+                DataType::Array(array) if step == "element" => array.element_type(),
+                DataType::Map(map) if step == "value" => map.value_type(),
+                DataType::Row(_) => break,
+                _ => return Err(missing_column(&path[..=pos])),
+            };
+            pos += 1;
+        }
+        let depth = pos - start;
+        if pos == path.len() {
+            return Ok((field, depth));
+        }
+        let DataType::Row(row) = collection_type_mut(&mut field.typ, depth) else {
+            unreachable!("only ROWs contain named fields")
+        };
+        fields = &mut row.fields;
+    }
+}
+
+fn collection_type_mut(mut typ: &mut DataType, depth: usize) -> &mut DataType {
+    for _ in 0..depth {
+        typ = match typ {
+            DataType::Array(array) => &mut array.element_type,
+            DataType::Map(map) => &mut map.value_type,
+            _ => unreachable!("collection steps checked by column_mut"),
+        };
+    }
+    typ
 }
 
 /// Unlike ADD or DROP, a type change can end at a collection element itself.
@@ -1244,22 +1229,10 @@ fn update_column_type(
     path: &[String],
     update: impl FnOnce(&DataType) -> crate::Result<DataType>,
 ) -> crate::Result<()> {
-    let Some((name, steps)) = path.split_first() else {
-        return Err(crate::Error::ConfigInvalid {
-            message: "Schema change has empty fieldNames".to_string(),
-        });
-    };
-    let idx = column_index(fields, name, path)?;
-    let field = &mut fields[idx];
-    let mut typ = &mut field.typ;
-    for (i, step) in steps.iter().enumerate() {
-        if let DataType::Row(row) = typ {
-            return update_column_type(&mut row.fields, &steps[i..], update);
-        } else {
-            typ = nested_type_mut(typ, step, path)?;
-        }
-    }
+    let (field, depth) = column_mut(fields, path)?;
+    let typ = collection_type_mut(&mut field.typ, depth);
     let target = update(typ)?;
+    // Preserve legacy stored defaults on no-ops and nullability-only changes.
     let validate = !typ.equals_ignore_nullable(&target);
     *typ = target;
     if validate {
@@ -1461,7 +1434,7 @@ fn vector_directive(
     data_type: &DataType,
     comment: Option<&str>,
 ) -> crate::Result<Option<(DataType, Option<String>)>> {
-    let Some(comment) = comment.map(str::trim).filter(|s| s.starts_with("__VECTOR")) else {
+    let Some(comment) = comment.map(java_trim).filter(|s| s.starts_with("__VECTOR")) else {
         return Ok(None);
     };
     let invalid = || crate::Error::ConfigInvalid {
@@ -1473,8 +1446,7 @@ fn vector_directive(
         .strip_prefix("__VECTOR_FIELD;")
         .ok_or_else(invalid)?;
     let (dim, description) = spec.split_once(';').unwrap_or((spec, ""));
-    let dim = dim
-        .trim()
+    let dim = java_trim(dim)
         .parse::<i32>()
         .ok()
         .filter(|n| *n > 0)
@@ -1491,7 +1463,7 @@ fn vector_directive(
         dim as u32,
         array.element_type().clone(),
     )?;
-    let description = description.trim();
+    let description = java_trim(description);
     Ok(Some((
         DataType::Vector(vector),
         (!description.is_empty()).then(|| description.to_string()),
@@ -1509,7 +1481,7 @@ fn parse_blob_comment_directive(
     let Some(comment) = comment else {
         return Ok(None);
     };
-    let comment = comment.trim();
+    let comment = java_trim(comment);
     if !comment.starts_with("__BLOB") && !comment.starts_with("__VIDEO") {
         return Ok(None);
     }
@@ -1525,7 +1497,7 @@ fn parse_blob_comment_directive(
     let real_comment = if comment.len() == marker.len() {
         None
     } else {
-        let real_comment = comment[marker.len() + 1..].trim();
+        let real_comment = java_trim(&comment[marker.len() + 1..]);
         (!real_comment.is_empty()).then(|| real_comment.to_string())
     };
     Ok(Some(BlobCommentDirective {
@@ -3370,9 +3342,136 @@ mod tests {
             .apply_changes(vec![comment("bad"), set(Some("oops".into()))])
             .is_err());
         assert_eq!(changed.fields[0].description(), Some("count"));
-        for directive in ["__BLOB_FIELD", "__VECTOR_FIELD;3", "__VIDEO_FRAME_FIELD"] {
+        for directive in [
+            "__BLOB_FIELD",
+            "__VECTOR_FIELD;3",
+            "__VIDEO_FRAME_FIELD",
+            "\u{0001}__BLOB_FIELD",
+        ] {
             assert!(changed.apply_changes(vec![comment(directive)]).is_err());
         }
+        let text = "\u{00a0}__BLOB_FIELD";
+        let updated = changed.apply_changes(vec![comment(text)]).unwrap();
+        assert_eq!(updated.fields[0].description(), Some(text));
+    }
+
+    #[test]
+    fn alter_collection_metadata_belongs_to_the_last_named_field() {
+        use crate::spec::SchemaChange;
+
+        let int = DataType::Int(IntType::new());
+        for (typ, step, literal) in [
+            (
+                DataType::Array(ArrayType::new(int.clone())),
+                "element",
+                "[7]",
+            ),
+            (
+                DataType::Map(MapType::new(int.clone(), int.clone())),
+                "value",
+                "{2 -> 3}",
+            ),
+        ] {
+            let schema = Schema::builder().column("v", typ).build().unwrap();
+            let original = TableSchema::new(0, &schema);
+            let path = vec!["v".into(), step.to_string()];
+            let set = |value| SchemaChange::UpdateColumnDefaultValue {
+                field_names: path.clone(),
+                new_default_value: value,
+            };
+            let changed = original
+                .apply_changes(vec![
+                    SchemaChange::update_columns_comment(path.clone(), "items".into()),
+                    set(Some(literal.into())),
+                ])
+                .unwrap();
+            assert_eq!(changed.fields[0].description(), Some("items"));
+            assert_eq!(changed.fields[0].default_value(), Some(literal));
+            // Validate against the entire container, not the INT element.
+            assert!(original.apply_changes(vec![set(Some("7".into()))]).is_err());
+            let cleared = changed
+                .apply_changes(vec![
+                    SchemaChange::UpdateColumnComment {
+                        field_names: path.clone(),
+                        new_comment: None,
+                    },
+                    set(None),
+                ])
+                .unwrap();
+            assert_eq!(cleared.fields, original.fields);
+        }
+    }
+
+    #[test]
+    fn alter_nested_reports_first_missing_field_with_its_parents() {
+        use crate::spec::SchemaChange;
+
+        let int = DataType::Int(IntType::new());
+        let row = DataType::Row(RowType::new(vec![DataField::new(
+            1,
+            "value".into(),
+            int.clone(),
+        )]));
+        let schema = Schema::builder().column("v", row).build().unwrap();
+        let table = TableSchema::new(0, &schema);
+        let changed = table
+            .apply_changes(vec![SchemaChange::update_columns_comment(
+                vec!["v".into(), "value".into()],
+                "child".into(),
+            )])
+            .unwrap();
+        let DataType::Row(row) = changed.fields[0].data_type() else {
+            panic!()
+        };
+        assert_eq!(row.fields()[0].description(), Some("child"));
+        assert_eq!(changed.fields[0].description(), None);
+
+        let path = vec!["v".into(), "invalid".into(), "n".into()];
+        for change in [
+            SchemaChange::UpdateColumnType {
+                field_names: path.clone(),
+                new_data_type: int,
+                keep_nullability: true,
+            },
+            SchemaChange::update_columns_comment(path.clone(), "missing".into()),
+            SchemaChange::DropColumn { field_names: path },
+        ] {
+            assert!(matches!(table.apply_changes(vec![change]),
+                Err(crate::Error::ColumnNotExist { column, .. }) if column == "v.invalid"
+            ));
+        }
+    }
+
+    #[test]
+    fn alter_decimal_default_preserves_overflow_but_rejects_invalid_text() {
+        use crate::spec::{DecimalType, SchemaChange};
+        use arrow_array::cast::AsArray;
+
+        let decimal = DataType::Decimal(DecimalType::new(3, 1).unwrap());
+        let schema = Schema::builder()
+            .column("n", decimal.clone())
+            .column("items", DataType::Array(ArrayType::new(decimal)))
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let set = |name: &str, value: &str| {
+            SchemaChange::update_column_default_value(name.into(), Some(value.into()))
+        };
+        let changed = table
+            .apply_changes(vec![set("n", "999.9"), set("items", "[999.9]")])
+            .unwrap();
+        assert_eq!(changed.fields[0].default_value(), Some("999.9"));
+        let value = |index| {
+            crate::table::column_default_value(&changed.fields[index])
+                .unwrap()
+                .unwrap()
+        };
+        assert!(value(0).is_null(0));
+        assert!(value(1).as_list::<i32>().values().is_null(0));
+        assert!(table.apply_changes(vec![set("n", "invalid")]).is_err());
+        assert!(table
+            .apply_changes(vec![set("items", "[invalid]")])
+            .is_err());
     }
 
     #[test]
@@ -3389,6 +3488,7 @@ mod tests {
             .column("n", int.clone())
             .column("items", DataType::Array(ArrayType::new(map)))
             .column("numbers", DataType::Array(ArrayType::new(int.clone())))
+            .option("alter-column-null-to-not-null.disabled", "TrUe")
             .build()
             .unwrap();
         let original = TableSchema::new(0, &schema);
@@ -3434,7 +3534,7 @@ mod tests {
             .unwrap();
         assert_eq!(changed.fields[0], original.fields[0]);
         assert_eq!(changed.highest_field_id, original.highest_field_id + 1);
-        let field = column_mut(&mut changed.fields, &path("n")).unwrap();
+        let (field, _) = column_mut(&mut changed.fields, &path("n")).unwrap();
         assert_eq!(field.id(), original.highest_field_id + 1);
         assert_eq!(field.description(), Some("child"));
         assert_eq!(field.default_value(), Some("7"));
@@ -3489,10 +3589,50 @@ mod tests {
             );
             table.options.insert(
                 crate::spec::DISABLE_EXPLICIT_TYPE_CASTING_OPTION.into(),
-                "true".into(),
+                "TRUE".into(),
             );
             assert!(table.apply_changes(vec![change]).is_err());
         }
+    }
+
+    #[test]
+    fn alter_collections_requires_an_element_or_value_path_and_preserves_map_keys() {
+        use crate::spec::{BigIntType, SchemaChange};
+
+        let int = DataType::Int(IntType::new());
+        let string = DataType::VarChar(VarCharType::string_type());
+        let row = |typ| DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), typ)]));
+        let array = |typ| DataType::Array(ArrayType::new(typ));
+        let map = |key, value| DataType::Map(MapType::new(key, value));
+        let change = |step: &str, new_data_type| SchemaChange::UpdateColumnType {
+            field_names: vec!["v".into(), step.into()],
+            new_data_type,
+            keep_nullability: false,
+        };
+        let table = |typ| TableSchema::new(0, &Schema::builder().column("v", typ).build().unwrap());
+        for (source, step, target) in [
+            (array(row(int.clone())), "element", array(string.clone())),
+            (
+                map(int.clone(), row(int.clone())),
+                "value",
+                map(int.clone(), string.clone()),
+            ),
+        ] {
+            let original = table(source);
+            let whole = SchemaChange::update_column_type("v".into(), target.clone());
+            assert!(original.apply_changes(vec![whole]).is_err());
+            let changed = original
+                .apply_changes(vec![change(step, string.clone())])
+                .unwrap();
+            assert_eq!(changed.fields[0].data_type(), &target);
+        }
+        let whole = SchemaChange::update_column_type("v".into(), map(string, int.clone()));
+        assert!(table(map(row(int.clone()), int.clone()))
+            .apply_changes(vec![whole])
+            .is_err());
+        let nested = table(row(map(int.clone(), int.clone())));
+        let new_map = map(DataType::BigInt(BigIntType::new()), int);
+        assert!(nested.apply_changes(vec![change("n", new_map)]).is_err());
     }
 
     fn schema_json_with_version(version: Option<i32>) -> serde_json::Value {
@@ -3682,11 +3822,16 @@ mod tests {
             .column("shapes", nested(geometry("EPSG:4326")))
             .build()
             .unwrap();
-        let change =
-            SchemaChange::update_column_type("shapes".into(), nested(geometry("epsg:4326")));
-        TableSchema::new(0, &schema)
-            .apply_changes(vec![change])
-            .unwrap();
+        // CRS normalization preserves the logical type. Java still requires a
+        // direct MAP -> MAP executor even for an equivalent replacement.
+        let target = nested(geometry("epsg:4326"));
+        let table = TableSchema::new(0, &schema);
+        assert_eq!(table.fields[0].data_type(), &target);
+        let change = SchemaChange::update_column_type("shapes".into(), target);
+        assert!(matches!(
+            table.apply_changes(vec![change]),
+            Err(crate::Error::Unsupported { .. })
+        ));
     }
 
     fn build_vector_index_test_schema(
@@ -5707,6 +5852,69 @@ mod tests {
     }
 
     #[test]
+    fn nested_alter_matches_java_scalar_cast_matrix() {
+        // SchemaManager.generateTableSchema for v.n with explicit casting
+        // enabled and disabled. Targets follow the same order as the sources.
+        // i = implicit, e = explicit only, - = no conversion.
+        let cases = [
+            ("BOOLEAN", "-eeeeeeeeee---------"),
+            ("TINYINT", "eiiiiiiieee---------"),
+            ("SMALLINT", "eeiiiiiieee---------"),
+            ("INT", "eeeiiiiieee-----eeee"),
+            ("BIGINT", "eeeeiiiieee-----eeee"),
+            ("FLOAT", "-eeeeiiieee---------"),
+            ("DOUBLE", "-eeeeeiieee---------"),
+            ("DECIMAL(12,3)", "-eeeeiiieee---------"),
+            ("STRING", "eeeeeeeeieieeeeeeeee"),
+            ("CHAR(8)", "eeeeeeeeiiieeeeeeeee"),
+            ("VARCHAR(8)", "eeeeeeeeieieeeeeeeee"),
+            ("BINARY(8)", "--------eeeiii------"),
+            ("VARBINARY(32)", "--------eeeeii------"),
+            ("BYTES", "--------eeeeii------"),
+            ("DATE", "--------eee-----eeee"),
+            ("TIME(3)", "--------eee-----eeee"),
+            ("TIMESTAMP(3)", "---ee---eee---iiiiii"),
+            ("TIMESTAMP(6)", "---ee---eee---iiiiii"),
+            ("TIMESTAMP(3) WITH LOCAL TIME ZONE", "---ee---eee---eeiiii"),
+            ("TIMESTAMP(6) WITH LOCAL TIME ZONE", "---ee---eee---eeiiii"),
+        ];
+        let types = cases
+            .map(|(name, _)| serde_json::from_value::<DataType>(serde_json::json!(name)).unwrap());
+        for (from, (_, expected)) in types.iter().zip(cases) {
+            assert_eq!(expected.len(), types.len());
+            for disabled in [false, true] {
+                let row = DataType::Row(RowType::new(vec![DataField::new(
+                    1,
+                    "n".into(),
+                    from.clone(),
+                )]));
+                let schema = Schema::builder()
+                    .column("v", row)
+                    .option(
+                        "disable-explicit-type-casting",
+                        if disabled { "TRUE" } else { "false" },
+                    )
+                    .build()
+                    .unwrap();
+                let table = TableSchema::new(0, &schema);
+                for (to, rule) in types.iter().zip(expected.bytes()) {
+                    let change = crate::spec::SchemaChange::UpdateColumnType {
+                        field_names: vec!["v".into(), "n".into()],
+                        new_data_type: to.clone(),
+                        keep_nullability: false,
+                    };
+                    let result = table.apply_changes(vec![change]);
+                    assert_eq!(
+                        result.is_ok(),
+                        rule == b'i' || !disabled && rule == b'e',
+                        "{from} -> {to}, disable-explicit-type-casting={disabled}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_apply_changes_update_column_type_cast_compatibility() {
         let mut table_schema = cast_test_schema(&[]);
         table_schema.fields[0] = table_schema.fields[0]
@@ -5795,6 +6003,13 @@ mod tests {
                     "payloads",
                     DataType::Array(ArrayType::new(DataType::Blob(BlobType::new()))),
                 )
+                .column(
+                    "by_id",
+                    DataType::Map(MapType::new(
+                        DataType::Int(IntType::new()),
+                        DataType::Blob(BlobType::new()),
+                    )),
+                )
                 .option("data-evolution.enabled", "true")
                 .option("row-tracking.enabled", "true")
                 .build()
@@ -5829,6 +6044,16 @@ mod tests {
                     if message.contains("involving BLOB") && message.contains(column)),
                 "expected BLOB type-change rejection for {column}, got {err:?}"
             );
+        }
+        for (column, step) in [("payloads", "element"), ("by_id", "value")] {
+            let change = crate::spec::SchemaChange::UpdateColumnType {
+                field_names: vec![column.into(), step.into()],
+                new_data_type: DataType::VarChar(VarCharType::string_type()),
+                keep_nullability: false,
+            };
+            assert!(matches!(table_schema.apply_changes(vec![change]),
+                Err(crate::Error::Unsupported { message }) if message.contains(&format!("{column}.{step}"))
+            ));
         }
     }
 
