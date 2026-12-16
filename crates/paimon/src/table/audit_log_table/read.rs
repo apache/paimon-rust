@@ -67,11 +67,24 @@ impl<'a> AuditLogRead<'a> {
                 "a primary-key audit log read cannot apply a row filter or column masking",
             ));
         }
-        let output_read_type = self.read.read_type.clone();
+        self.read.with_blob_view_names(|read| {
+            if has_primary_keys && read.resolves_inline_views() {
+                return read.read_inline_views(|inner| Self::read_splits(inner, data_splits));
+            }
+            Self::read_splits(read, data_splits)
+        })
+    }
+
+    fn read_splits(
+        read: &PaimonTableRead<'_>,
+        data_splits: &[DataSplit],
+    ) -> crate::Result<ArrowRecordBatchStream> {
+        let has_primary_keys = !read.table.schema().primary_keys().is_empty();
+        let output_read_type = read.read_type.clone();
         if output_read_type
             .iter()
             .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID)
-            && !audit_sequence_number_enabled(self.read.table)
+            && !audit_sequence_number_enabled(read.table)
         {
             return Err(crate::Error::DataInvalid {
                 message: "Audit read requested _SEQUENCE_NUMBER but table-read.sequence-number.enabled is false".to_string(),
@@ -97,39 +110,39 @@ impl<'a> AuditLogRead<'a> {
         }
 
         let physical_stream = if has_primary_keys {
-            let core_options = self.read.table.schema().core_options();
+            let core_options = read.table.schema().core_options();
             let merge_engine = core_options.merge_engine()?;
             let (raw_splits, merge_splits): (Vec<_>, Vec<_>) = data_splits
                 .iter()
                 .cloned()
                 .partition(|split| audit_raw_convertible(split, merge_engine));
-            let parquet_read_budget = self.read.parquet_read_budget()?;
+            let parquet_read_budget = read.parquet_read_budget()?;
             let raw_stream = DataFileReader::new(
-                self.read.table.file_io.clone(),
-                self.read.table.schema_manager().clone(),
-                self.read.table.schema().id(),
-                self.read.table.schema.fields().to_vec(),
-                self.read.table.data_fields_extractor(),
+                read.table.file_io.clone(),
+                read.table.schema_manager().clone(),
+                read.table.schema().id(),
+                read.table.schema.fields().to_vec(),
+                read.table.data_fields_extractor(),
                 read_type.clone(),
-                self.read.data_predicates.clone(),
+                read.data_predicates.clone(),
             )
             .with_file_index_read_enabled(core_options.file_index_read_enabled())
             .with_batch_size(Some(core_options.read_batch_size()?))
             .with_parquet_read_budget(Some(Arc::clone(&parquet_read_budget)))
-            .with_table_options(self.read.table.schema().options().clone())
+            .with_table_options(read.table.schema().options().clone())
             .read(&raw_splits)?;
             let merge_stream = KeyValueFileReader::new(
-                self.read.table.file_io.clone(),
+                read.table.file_io.clone(),
                 KeyValueReadConfig {
-                    table_name: self.read.table.identifier().full_name(),
-                    table_options: self.read.table.schema().options().clone(),
-                    schema_manager: self.read.table.schema_manager().clone(),
-                    table_schema_id: self.read.table.schema().id(),
-                    table_fields: self.read.table.schema.fields().to_vec(),
+                    table_name: read.table.identifier().full_name(),
+                    table_options: read.table.schema().options().clone(),
+                    schema_manager: read.table.schema_manager().clone(),
+                    table_schema_id: read.table.schema().id(),
+                    table_fields: read.table.schema.fields().to_vec(),
                     read_type,
-                    predicates: self.read.data_predicates.clone(),
-                    primary_keys: self.read.table.schema.trimmed_primary_keys(),
-                    table_primary_keys: self.read.table.schema.primary_keys().to_vec(),
+                    predicates: read.data_predicates.clone(),
+                    primary_keys: read.table.schema.trimmed_primary_keys(),
+                    table_primary_keys: read.table.schema.primary_keys().to_vec(),
                     merge_engine,
                     sequence_fields: core_options
                         .sequence_fields()
@@ -140,7 +153,7 @@ impl<'a> AuditLogRead<'a> {
                     merge_splits: false,
                     max_merge_input_streams: Some(MAX_MERGE_INPUT_STREAMS),
                     parquet_read_budget: Some(parquet_read_budget),
-                    mosaic_prefetch: configured_mosaic_prefetch(self.read.table)?,
+                    mosaic_prefetch: configured_mosaic_prefetch(read.table)?,
                 },
             )
             .read_with_merge_function(
@@ -149,7 +162,7 @@ impl<'a> AuditLogRead<'a> {
             )?;
             Box::pin(stream::select_all([raw_stream, merge_stream]))
         } else {
-            let mut read = self.read.clone();
+            let mut read = read.clone();
             read.read_type = read_type;
             read.to_arrow(data_splits)?
         };
