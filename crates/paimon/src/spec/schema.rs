@@ -1857,6 +1857,7 @@ impl Schema {
         Self::validate_deletion_vectors(options)?;
         Self::validate_bucket_keys(options, fields, partition_keys, primary_keys)?;
         Self::validate_sequence_field(options, fields, partition_keys, primary_keys)?;
+        Self::validate_pk_clustering_override(options, fields, primary_keys)?;
         Self::validate_read_batch_size(options)?;
         CoreOptions::new(options).validate_data_file_path_directory()?;
         let core_options = CoreOptions::new(options);
@@ -2385,10 +2386,7 @@ impl Schema {
                         .to_string(),
             });
         }
-        if options
-            .get("pk-clustering-override")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
+        if core.pk_clustering_override() {
             return Err(crate::Error::ConfigInvalid {
                 message: "Primary-key managed BLOB tables do not support 'pk-clustering-override'."
                     .to_string(),
@@ -2579,12 +2577,67 @@ impl Schema {
         let merge_engine = core
             .merge_engine()
             .map_err(Self::options_error_to_config_invalid)?;
-        if merge_engine == MergeEngine::FirstRow {
+        if merge_engine == MergeEngine::FirstRow && !core.pk_clustering_override() {
             return Err(crate::Error::ConfigInvalid {
                 message: "First row merge engine does not need deletion vectors because there is no deletion of old data in this merge engine.".to_string(),
             });
         }
         Ok(())
+    }
+
+    fn validate_pk_clustering_override(
+        options: &HashMap<String, String>,
+        fields: &[DataField],
+        primary_keys: &[String],
+    ) -> crate::Result<()> {
+        let core = CoreOptions::new(options);
+        core.validate_clustering_flags(!primary_keys.is_empty())?;
+        if !core.pk_clustering_override() {
+            return Ok(());
+        }
+        let columns = core.clustering_columns();
+        let geospatial: Vec<_> = fields
+            .iter()
+            .filter(|f| columns.contains(&f.name()) && f.data_type().contains_geospatial())
+            .map(DataField::name)
+            .collect();
+        if !geospatial.is_empty() {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "Geometry and geography columns cannot be clustering columns: [{}].",
+                    geospatial.join(", ")
+                ),
+            });
+        }
+        if columns.is_empty() {
+            return Err(crate::Error::ConfigInvalid {
+                message:
+                    "Cannot support 'pk-clustering-override' mode without 'clustering.columns'."
+                        .into(),
+            });
+        }
+        let engine = core
+            .merge_engine()
+            .map_err(Self::options_error_to_config_invalid)?;
+        let producer = core
+            .try_changelog_producer()
+            .map_err(Self::options_error_to_config_invalid)?;
+        let unsupported = if !core.deletion_vectors_enabled() && engine != MergeEngine::FirstRow {
+            "deletion-vectors disabled".into()
+        } else if options.contains_key("record-level.expire-time") {
+            "record level expire time enabled".into()
+        } else if !matches!(engine, MergeEngine::Deduplicate | MergeEngine::FirstRow) {
+            format!("merge engine: {engine:?}")
+        } else if !core.sequence_fields().is_empty() {
+            format!("sequence field: {:?}", core.sequence_fields())
+        } else if !matches!(producer, ChangelogProducer::None | ChangelogProducer::Input) {
+            format!("changelog producer: {producer:?}")
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::Unsupported {
+            message: format!("Cannot support {unsupported} in 'pk-clustering-override' mode."),
+        })
     }
 
     fn validate_rowkind_field(
@@ -5026,6 +5079,118 @@ mod tests {
                 .build()
                 .unwrap();
         }
+    }
+
+    fn pk_with_deletion_vectors() -> SchemaBuilder {
+        Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("deletion-vectors.enabled", "true")
+    }
+
+    #[test]
+    fn first_row_deletion_vectors_require_clustering_override() {
+        let builder = || pk_with_deletion_vectors().option("merge-engine", "first-row");
+        assert_config_invalid(builder().build(), "does not need deletion vectors");
+        let clustered = || builder().option("pk-clustering-override", "true");
+        assert_config_invalid(clustered().build(), "clustering.columns");
+        let valid = || clustered().option("clustering.columns", "value");
+        valid().build().unwrap();
+        assert_config_invalid(
+            valid().option("clustering.incremental", "true").build(),
+            "incremental clustering",
+        );
+        for key in ["clustering.incremental", "deletion-vectors.enabled"] {
+            assert_config_invalid(valid().option(key, "tru").build(), key);
+        }
+        for (key, value) in [
+            ("changelog-producer", "lookup"),
+            ("record-level.expire-time", "1 d"),
+        ] {
+            assert!(valid()
+                .option(key, value)
+                .build()
+                .unwrap_err()
+                .to_string()
+                .contains("pk-clustering-override"));
+        }
+    }
+
+    #[test]
+    fn pk_clustering_legacy_columns_survive_add_column() {
+        let builder = || {
+            pk_with_deletion_vectors()
+                .option("pk-clustering-override", "true")
+                .option("sink.clustering.by-columns", "value")
+        };
+        let schema = builder().build().unwrap();
+        let altered = TableSchema::new(0, &schema)
+            .apply_changes(vec![crate::spec::SchemaChange::add_column(
+                "extra".into(),
+                DataType::Int(IntType::new()),
+            )])
+            .unwrap();
+        assert_eq!(altered.options(), schema.options());
+
+        assert_config_invalid(
+            builder().option("pk-clustering-override", "1").build(),
+            "pk-clustering-override",
+        );
+        for value in ["", ",,"] {
+            assert_config_invalid(
+                builder().option("clustering.columns", value).build(),
+                "without 'clustering.columns'",
+            );
+        }
+    }
+
+    #[test]
+    fn pk_clustering_override_checks_bucketed_incremental_clustering() {
+        let builder = || {
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option("merge-engine", "first-row")
+                .option("pk-clustering-override", "true")
+                .option("sink.clustering.by-columns", "id")
+                .option("clustering.incremental", "true")
+                .option("bucket", "2")
+                .option("bucket-key", "id")
+        };
+        assert_config_invalid(builder().build(), "bucket-append-ordered");
+        let unordered = || builder().option("bucket-append-ordered", "false");
+        unordered().build().unwrap();
+        assert_config_invalid(
+            unordered()
+                .option("deletion-vectors.enabled", "true")
+                .build(),
+            "deletion-vectors",
+        );
+    }
+
+    #[test]
+    fn pk_clustering_rejects_geospatial_columns() {
+        use crate::spec::{GeographyType, GeometryType};
+
+        let builder = || {
+            let geography = DataType::Geography(GeographyType::default());
+            pk_with_deletion_vectors()
+                .column("g", DataType::Geometry(GeometryType::default()))
+                .column("items", DataType::Array(ArrayType::new(geography)))
+                .option("merge-engine", "first-row")
+                .option("pk-clustering-override", "true")
+        };
+        for (key, columns) in [
+            ("clustering.columns", "id, g,"),
+            ("sink.clustering.by-columns", " items "),
+        ] {
+            assert_config_invalid(builder().option(key, columns).build(), "clustering columns");
+        }
+        builder()
+            .option("clustering.columns", "id")
+            .option("sink.clustering.by-columns", "g")
+            .build()
+            .unwrap();
     }
 
     #[test]
