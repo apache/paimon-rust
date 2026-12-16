@@ -165,7 +165,8 @@ impl BlobViewStruct {
 }
 
 fn parse_identifier(full_name: &str) -> crate::Result<Identifier> {
-    let Some((database, object)) = full_name.rsplit_once('.') else {
+    // Java Identifier.fromString keeps dots in the object (including branch names).
+    let Some((database, object)) = full_name.split_once('.') else {
         return Err(Error::DataInvalid {
             message: format!(
                 "BlobViewStruct identifier must be 'database.table', got: {full_name}"

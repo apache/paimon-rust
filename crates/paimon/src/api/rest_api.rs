@@ -1267,6 +1267,23 @@ impl RESTApi {
 
     // ==================== Commit Operations ====================
 
+    pub(crate) async fn commit_lock(
+        &self,
+        identifier: &Identifier,
+        table_uuid: &str,
+        commit_user: &str,
+        suffix: &str,
+    ) -> Result<serde_json::Value> {
+        let database = identifier.database();
+        let table = identifier.object();
+        validate_resource_path(&[(database, "database name"), (table, "table name")])?;
+        let path = self.resource_paths.table(database, table);
+        let body = serde_json::json!({"tableId": table_uuid, "commitUser": commit_user});
+        self.client
+            .post(&format!("{path}/commit-lock{suffix}"), &body)
+            .await
+    }
+
     /// Commit a snapshot for a table.
     ///
     /// Java RESTApi.commitSnapshot accepts a nullable table UUID. Pass the

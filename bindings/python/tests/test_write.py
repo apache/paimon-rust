@@ -65,6 +65,75 @@ def test_write_commit_read_roundtrip():
         assert result == {"id": [1, 2, 3], "name": ["a", "b", "c"]}
 
 
+@pytest.mark.parametrize("vectors", [[[1.0, 2.0]], [[1.0, 2.0]] * 3, [None] * 3, [[1.0, 2.0], None, [3.0, 4.0]]])
+def test_vortex_vector_roundtrip(tmp_path, vectors):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, embedding VECTOR<FLOAT, 2>) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
+            "'row-tracking.enabled'='true', 'vector.file.format'='vortex')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    write = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        batch = pa.record_batch(
+            [list(range(len(vectors) + 1)), [[0.0, 0.0]] + vectors],
+            schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])).slice(1)
+        write.write_arrow(batch)
+        commit.commit(write.prepare_commit())
+    finally:
+        write.close()
+        commit.close()
+    assert list(tmp_path.rglob("*.vector.vortex"))
+    result = pa.Table.from_batches(ctx.sql("SELECT id, embedding FROM paimon.wdb.t ORDER BY id"))
+    assert result.to_pydict() == batch.to_pydict()
+
+
+def test_vortex_vector_rejects_unknown_write_edition(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, embedding VECTOR<FLOAT, 2>) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
+            "'row-tracking.enabled'='true', 'vector.file.format'='vortex', "
+            "'vortex.write.edition'='core1999.01.0')")
+    write = _get_table(str(tmp_path)).new_batch_write_builder().new_write()
+    try:
+        with pytest.raises(ValueError, match="Unknown Vortex edition: core1999.01.0"):
+            write.write_arrow(pa.record_batch(
+                [[1], [[1.0, 2.0]]],
+                schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])))
+            write.prepare_commit()
+    finally:
+        write.close()
+
+
+def test_vortex_compact_encodings(tmp_path):
+    # Same input as Java VortexWriteEditionTest.testCompactEncodings.
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    batch = _batch(list(range(10000)), [f"value-{i}" for i in range(10000)])
+    sizes = []
+    for name, option in [("normal", ""), ("compact", ", 'vortex.compact-encodings'='true'")]:
+        ctx.sql(f"CREATE TABLE paimon.wdb.{name} (id INT, name STRING) WITH ('file.format'='vortex'{option})")
+        builder = catalog.get_table(f"wdb.{name}").new_batch_write_builder()
+        write, commit = builder.new_write(), builder.new_commit()
+        try:
+            write.write_arrow(batch)
+            commit.commit(write.prepare_commit())
+        finally:
+            write.close()
+            commit.close()
+        files = (tmp_path / "wdb.db" / name).rglob("*.vortex")
+        sizes.append(sum(f.stat().st_size for f in files))
+        result = pa.Table.from_batches(ctx.sql(f"SELECT * FROM paimon.wdb.{name} ORDER BY id"))
+        assert result.to_pydict() == batch.to_pydict()
+    assert 0 < sizes[1] < sizes[0]
+
+
 @pytest.mark.parametrize("direction", [None, "ascending", "descending", "DeScEnDiNg"])
 @pytest.mark.parametrize("separate_commits", [False, True])
 @pytest.mark.parametrize("reverse_input", [False, True])

@@ -253,7 +253,7 @@ pub(crate) fn evaluate_predicate_mask(
 /// Evaluates `NOT predicate`. The `NOT` is pushed down to the leaves with
 /// De Morgan first: a leaf masks NULL as false, so negating a combined mask
 /// would turn UNKNOWN into true.
-fn evaluate_negated_mask(
+pub(crate) fn evaluate_negated_mask(
     batch: &RecordBatch,
     predicate: &Predicate,
     file_fields: &[DataField],
