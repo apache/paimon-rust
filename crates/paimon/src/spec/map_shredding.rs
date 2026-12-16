@@ -19,7 +19,7 @@
 
 use super::{CoreOptions, DataField, DataType};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // Bound both configured physical schemas and untrusted footer metadata.
 pub(crate) const MAX_SHARED_SHREDDING_NUM_COLUMNS: usize = 16 * 1024;
@@ -69,6 +69,32 @@ pub(crate) fn max_columns(options: &HashMap<String, String>, name: &str) -> Resu
 }
 
 pub(crate) fn validate(fields: &[DataField], options: &HashMap<String, String>) -> Result<()> {
+    validate_with_format(fields, options, |key, value| {
+        if !value.is_empty()
+            && !value.eq_ignore_ascii_case("parquet")
+            && !value.eq_ignore_ascii_case("orc")
+        {
+            return Err(invalid(format!(
+                "MAP shared-shredding only supports parquet/orc file formats, but {key} is {}.",
+                value.to_ascii_lowercase()
+            )));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn validate_write(
+    fields: &[DataField],
+    options: &HashMap<String, String>,
+) -> Result<()> {
+    validate_with_format(fields, options, validate_write_format)
+}
+
+fn validate_with_format(
+    fields: &[DataField],
+    options: &HashMap<String, String>,
+    validate_format: fn(&str, &str) -> Result<()>,
+) -> Result<()> {
     let mut active = false;
     for (key, value) in options {
         let Some(name) = key
@@ -130,42 +156,109 @@ pub(crate) fn validate(fields: &[DataField], options: &HashMap<String, String>) 
             )));
         }
     }
-    let core = CoreOptions::new(options);
-    if core.bucket() == -2 {
+    if CoreOptions::new(options).bucket() == -2 {
         return Err(invalid(
             "MAP shared-shredding does not support postpone bucket mode",
         ));
     }
-    validate_format("file.format", &core.file_format())?;
-    validate_format("changelog.file.format", &core.changelog_file_format())?;
-    validate_compression("file.compression", core.file_compression())?;
-    validate_compression(
-        "changelog.file.compression",
-        core.changelog_file_compression(),
-    )?;
-    // Java also validates codecs and formats configured for higher levels.
-    for (key, value) in options {
-        if key == "file.format.per.level" {
-            for entry in value.split(',') {
-                if let Some((_, format)) = entry.split_once(':') {
-                    validate_format(key, &format.trim().to_ascii_lowercase())?;
-                }
+    validate_file_options(options, "file.format", validate_format)?;
+    validate_file_options(options, "file.compression", validate_compression)
+}
+
+fn validate_file_options(
+    options: &HashMap<String, String>,
+    key: &str,
+    validate: fn(&str, &str) -> Result<()>,
+) -> Result<()> {
+    // Java compares scalar formats case-insensitively without trimming them.
+    if let Some(value) = options.get(key) {
+        // Java resolves a factory for the main format even when explicitly empty.
+        if key == "file.format" && value.is_empty() {
+            return Err(invalid("file.format must not be empty"));
+        }
+        validate(key, value)?;
+    }
+
+    let per_level = format!("{key}.per.level");
+    let mut seen = HashSet::new();
+    let mut validate_level = |level: &str, value: &str| {
+        let level = level
+            .parse::<i32>()
+            .map_err(|_| invalid(format!("Invalid level '{level}' in {per_level}")))?;
+        if !seen.insert(level) {
+            return Err(invalid(format!("Duplicate level {level} in {per_level}")));
+        }
+        validate(&format!("{per_level}.{level}"), value)
+    };
+    // Java Options gives the inline map precedence over all prefixed entries.
+    if let Some(raw) = options.get(&per_level) {
+        let malformed = || {
+            invalid(format!(
+                "Could not parse value '{raw}' for key '{per_level}'."
+            ))
+        };
+        for entry in split_escaped(raw, ',').ok_or_else(malformed)? {
+            let pair = split_escaped(&entry, ':').ok_or_else(malformed)?;
+            let [level, value] = pair.as_slice() else {
+                return Err(malformed());
+            };
+            validate_level(level, value)?;
+        }
+    } else {
+        let prefix = format!("{per_level}.");
+        for (name, value) in options {
+            if let Some(level) = name.strip_prefix(&prefix) {
+                validate_level(level, value)?;
             }
         }
-        if key == "file.compression.per.level" {
-            for entry in value.split(',') {
-                if let Some((_, codec)) = entry.split_once(':') {
-                    validate_compression(key, codec.trim())?;
-                }
-            }
-        }
+    }
+
+    let changelog = format!("changelog-{key}");
+    if let Some(value) = options.get(&changelog) {
+        validate(&changelog, value)?;
     }
     Ok(())
 }
 
-pub(crate) fn validate_format(key: &str, value: &str) -> Result<()> {
-    // Java also supports ORC, but Rust has neither its shredding writer nor
-    // its MAP assembly reader. Reject it before writing a different layout.
+// Java StructuredOptionsSplitter trims unquoted tokens and escapes quotes by doubling them.
+fn split_escaped(mut input: &str, delimiter: char) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    input = input.trim_start();
+    while let Some(first) = input.chars().next() {
+        if first == delimiter {
+            input = input[first.len_utf8()..].trim_start();
+            if input.starts_with(delimiter) {
+                tokens.push(String::new());
+            }
+        } else if matches!(first, '\'' | '"') {
+            let mut token = String::new();
+            input = &input[1..];
+            loop {
+                let (part, rest) = input.split_once(first)?;
+                token.push_str(part);
+                if let Some(tail) = rest.strip_prefix(first) {
+                    token.push(first);
+                    input = tail;
+                } else {
+                    input = rest.trim_start();
+                    break;
+                }
+            }
+            if !input.is_empty() && !input.starts_with(delimiter) {
+                return None;
+            }
+            tokens.push(token);
+        } else {
+            let (token, rest) = input.split_at(input.find(delimiter).unwrap_or(input.len()));
+            tokens.push(token.trim_end().to_owned());
+            input = rest;
+        }
+    }
+    Some(tokens)
+}
+
+// Rust can read Java's ORC layout but only writes shared-shredding MAPs to Parquet.
+pub(crate) fn validate_write_format(key: &str, value: &str) -> Result<()> {
     if !value.is_empty() && !value.eq_ignore_ascii_case("parquet") {
         return Err(invalid(format!(
             "Rust MAP shared-shredding only supports parquet file format, but {key} is {value}"
@@ -288,27 +381,30 @@ mod tests {
                 "supported maximum of 16384",
             ),
             ("bucket", "-2", "postpone"),
+            ("file.format", "", "file.format must not be empty"),
             ("file.format", "avro", "only supports parquet"),
-            ("file.format", "orc", "only supports parquet"),
-            ("changelog-file.format", "csv", "only supports parquet"),
-            ("changelog-file.format", "orc", "only supports parquet"),
+            ("changelog-file.format", "csv", "changelog-file.format"),
+            ("file.format", " ORC ", "file.format is  orc ."),
+            ("changelog-file.format", " ORC ", "only supports parquet"),
             (
                 "file.format.per.level",
                 "0:parquet,1:avro",
-                "only supports parquet",
+                "file.format.per.level.1 is avro",
             ),
-            (
-                "file.format.per.level",
-                "0:parquet,1: ORC",
-                "only supports parquet",
-            ),
+            ("file.format.per.level.1", "avro", "only supports parquet"),
+            ("file.format.per.level.0", " ORC ", "only supports parquet"),
             ("file.compression", "snappy", "none/lz4/zstd"),
-            ("changelog-file.compression", "gzip", "none/lz4/zstd"),
+            (
+                "changelog-file.compression",
+                "gzip",
+                "changelog-file.compression",
+            ),
             (
                 "file.compression.per.level",
                 "0:lz4,1:snappy",
-                "none/lz4/zstd",
+                "file.compression.per.level.1 is snappy",
             ),
+            ("file.compression.per.level.1", "gzip", "none/lz4/zstd"),
         ] {
             let mut options = options();
             options.insert(key.into(), value.into());
@@ -415,11 +511,59 @@ mod tests {
     }
 
     #[test]
-    fn schema_builder_rejects_orc_map_shredding() {
+    fn rejects_invalid_level_maps() {
+        for (key, value) in [
+            ("file.format.per.level", "hot:orc"),
+            ("file.format.per.level", "0:orc,1"),
+            ("file.format.per.level", "1:parquet,1:orc"),
+            ("file.format.per.level", "0:"),
+            ("file.format.per.level", "0:orc,,1:parquet"),
+            ("file.format.per.level", "0:'orc"),
+            ("file.format.per.level", "0:'orc'x"),
+            ("file.format.per.level", "0:' orc '"),
+            ("file.format.per.level.hot", "parquet"),
+            ("file.compression.per.level", "1:lz4,01:zstd"),
+            ("file.compression.per.level.2147483648", "zstd"),
+        ] {
+            let mut options = options();
+            options.insert(key.into(), value.into());
+            let error = validate(&fields(), &options).unwrap_err();
+            assert!(
+                error.to_string().contains("per.level"),
+                "{key}={value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_format_overrides_are_allowed() {
+        let mut options = options();
+        options.insert("changelog-file.format".into(), String::new());
+        options.insert("file.format.per.level.0".into(), String::new());
+        validate(&fields(), &options).unwrap();
+        validate_write(&fields(), &options).unwrap();
+    }
+
+    #[test]
+    fn inline_level_maps_take_precedence_over_prefixed_options() {
+        let mut options = options();
+        options.insert("file.format.per.level".into(), "0:parquet".into());
+        options.insert("file.format.per.level.1".into(), "orc".into());
+        options.insert("file.compression.per.level".into(), "1:lz4".into());
+        options.insert("file.compression.per.level.2".into(), "snappy".into());
+        validate(&fields(), &options).unwrap();
+        validate_write(&fields(), &options).unwrap();
+    }
+
+    #[test]
+    fn orc_map_shredding_is_valid_for_catalogs_but_not_writes() {
         for (key, value) in [
             ("file.format", "orc"),
             ("changelog-file.format", "orc"),
-            ("file.format.per.level", "0:parquet,1:orc"),
+            ("file.format.per.level", "0:parquet,1: ORC"),
+            ("file.format.per.level", "1:'orc'"),
+            ("file.format.per.level", "'0:''ORC''',1:\"parquet\""),
+            ("file.format.per.level.0", "ORC"),
         ] {
             let mut builder = Schema::builder();
             for field in fields() {
@@ -428,7 +572,8 @@ mod tests {
             for (option, value) in options() {
                 builder = builder.option(option, value);
             }
-            let error = builder.option(key, value).build().unwrap_err();
+            let schema = builder.option(key, value).build().unwrap();
+            let error = validate_write(schema.fields(), schema.options()).unwrap_err();
             assert!(
                 error.to_string().contains("only supports parquet"),
                 "{error}"
