@@ -154,7 +154,8 @@ impl PaimonTableScan<'_> {
                 snapshot_id: Some(snapshot.id()),
             });
         }
-        let Some(snapshot) = super::super::time_travel::resolve_snapshot(&self.table).await? else {
+        let (snapshot, since) = self.batch_snapshot().await?;
+        let Some(snapshot) = snapshot else {
             return Ok(FileScanPlan {
                 files: Vec::new(),
                 snapshot_id: None,
@@ -162,7 +163,7 @@ impl PaimonTableScan<'_> {
         };
         let files = self
             .read_file_entries(
-                ManifestListSource::Snapshot(&snapshot),
+                ManifestListSource::Snapshot(&snapshot, since),
                 skip_level0,
                 only_read_real_buckets,
             )

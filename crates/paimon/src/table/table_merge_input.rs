@@ -109,12 +109,13 @@ impl MergeInput {
             .iter()
             .map(|field| field.name().as_str())
             .collect::<Vec<_>>();
-        let incremental = table
-            .schema()
-            .core_options()
-            .incremental_timestamp_window()?
-            .is_some();
-        let snapshot = if incremental {
+        // File creation filters and incremental windows must survive until
+        // planning. Pinning a snapshot here would discard those selectors.
+        let options = table.schema().core_options();
+        let select_during_scan = options.incremental_timestamp_window()?.is_some()
+            || options.scan_file_creation_time_millis()?.is_some()
+            || options.scan_creation_time_millis()?.is_some();
+        let snapshot = if select_during_scan {
             None
         } else {
             super::time_travel::resolve_snapshot(table).await?
@@ -123,7 +124,7 @@ impl MergeInput {
         // Authorized sources keep their original catalog identity and plan the
         // selected snapshot explicitly below. Include L0 as plan_all.
         let query_auth = table.schema().core_options().query_auth_enabled();
-        let table = if incremental || query_auth {
+        let table = if select_during_scan || query_auth {
             table.clone()
         } else {
             table.copy_with_pinned_snapshot(snapshot.as_ref())
@@ -142,14 +143,14 @@ impl MergeInput {
         } else {
             builder.new_scan()
         };
-        let plan = if query_auth && !incremental {
+        let plan = if query_auth && !select_during_scan {
             if let Some(snapshot) = snapshot {
                 scan.plan_selected_snapshot(snapshot, super::table_scan::SnapshotScanMode::All)
                     .await?
             } else {
                 super::source::Plan::new(Vec::new())
             }
-        } else if incremental || snapshot.is_some() {
+        } else if select_during_scan || snapshot.is_some() {
             scan.with_scan_all_files().plan().await?
         } else {
             // Run the normal reader's policy checks even with no snapshot, but

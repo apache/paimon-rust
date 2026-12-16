@@ -451,26 +451,16 @@ impl Scan for PkVectorScan {
         options.validate_scan_options()?;
         options.validate_data_file_path_directory()?;
         self.table.ensure_read_snapshot_current()?;
-        // Point reads reuse one complete snapshot as Java PrimaryKeyVectorScan
-        // does, including tags whose original snapshot JSON has expired.
+        // Use the exact snapshot selected by the scan, including a retained
+        // tag or a creation-time window whose file filter would be lost by pinning.
         let incremental = options.incremental_timestamp_window()?.is_some();
-        let snapshot = if incremental {
-            None
-        } else {
-            self.table.resolve_read_snapshot().await?
-        };
-        let table = if incremental {
-            self.table.clone()
-        } else {
-            self.table.copy_with_pinned_snapshot(snapshot.as_ref())
-        };
         // Residual filtering prunes files at scan time and checks each
         // surviving candidate downstream.
-        let mut read_builder = table.new_read_builder();
+        let mut read_builder = self.table.new_read_builder();
         if let Some(filter) = &self.filter {
             read_builder.with_filter(filter.clone());
         }
-        let data_plan = read_builder.new_scan().with_scan_all_files().plan().await?;
+        let (data_plan, snapshot) = read_builder.new_scan().plan_all_with_snapshot().await?;
         let data_splits = data_plan.splits().to_vec();
         // Java accepts only a snapshot scan plan, or an empty incremental plan.
         // Never widen an incremental selection into a full-snapshot search.

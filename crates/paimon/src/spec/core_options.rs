@@ -147,6 +147,8 @@ const DEFAULT_COMMIT_TIMEOUT_MS: u64 = u64::MAX;
 const DEFAULT_COMMIT_MIN_RETRY_WAIT_MS: u64 = 10;
 const DEFAULT_COMMIT_MAX_RETRY_WAIT_MS: u64 = 10_000;
 pub const SCAN_TIMESTAMP_MILLIS_OPTION: &str = "scan.timestamp-millis";
+const SCAN_FILE_CREATION_TIME: &str = "scan.file-creation-time-millis";
+const SCAN_CREATION_TIME: &str = "scan.creation-time-millis";
 /// Local date/time string used for snapshot time travel, matching Java Paimon.
 pub const SCAN_TIMESTAMP_OPTION: &str = "scan.timestamp";
 pub const SCAN_VERSION_OPTION: &str = "scan.version";
@@ -599,6 +601,23 @@ impl<'a> CoreOptions<'a> {
                 });
             }
         }
+        let file_time = self.scan_file_creation_time_millis()?;
+        let creation_time = self.scan_creation_time_millis()?;
+        if file_time.is_some() || creation_time.is_some() {
+            if self.is_format_table() {
+                return Err(crate::Error::Unsupported {
+                    message: "Creation time scans require a Paimon table".into(),
+                });
+            }
+            if (file_time.is_some() && creation_time.is_some())
+                || !self.configured_time_travel_selectors().is_empty()
+            {
+                return Err(crate::Error::DataInvalid {
+                    message: "Only one creation time or time travel selector may be set".into(),
+                    source: None,
+                });
+            }
+        }
         let incremental = self.incremental_timestamp_window()?.is_some();
         if incremental {
             self.try_changelog_producer()?;
@@ -608,10 +627,7 @@ impl<'a> CoreOptions<'a> {
                 });
             }
             let selectors = self.configured_time_travel_selectors();
-            if !selectors.is_empty()
-                || self.options.contains_key("scan.file-creation-time-millis")
-                || self.options.contains_key("scan.creation-time-millis")
-            {
+            if !selectors.is_empty() || file_time.is_some() || creation_time.is_some() {
                 return Err(crate::Error::DataInvalid {
                     message: "incremental-between-timestamp cannot be used with point-in-time scan options".into(),
                     source: None,
@@ -662,6 +678,10 @@ impl<'a> CoreOptions<'a> {
                 ]
             } else if mode.eq_ignore_ascii_case("from-timestamp") {
                 &[SCAN_TIMESTAMP_MILLIS_OPTION, SCAN_TIMESTAMP_OPTION]
+            } else if mode.eq_ignore_ascii_case("from-file-creation-time") {
+                &[SCAN_FILE_CREATION_TIME]
+            } else if mode.eq_ignore_ascii_case("from-creation-timestamp") {
+                &[SCAN_CREATION_TIME]
             } else if mode.eq_ignore_ascii_case("from-snapshot-full") {
                 &[SCAN_SNAPSHOT_ID_OPTION]
             } else {
@@ -688,8 +708,8 @@ impl<'a> CoreOptions<'a> {
                 .configured_time_travel_selectors()
                 .iter()
                 .any(|key| !selector_keys.contains(key))
-                || self.options.contains_key("scan.file-creation-time-millis")
-                || self.options.contains_key("scan.creation-time-millis")
+                || (file_time.is_some() && !selector_keys.contains(&SCAN_FILE_CREATION_TIME))
+                || (creation_time.is_some() && !selector_keys.contains(&SCAN_CREATION_TIME))
             {
                 return Err(crate::Error::DataInvalid {
                     message: format!("scan.mode={mode} cannot be used with the configured point-in-time scan options"),
@@ -698,6 +718,14 @@ impl<'a> CoreOptions<'a> {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn scan_file_creation_time_millis(&self) -> crate::Result<Option<i64>> {
+        self.parse_i64_option(SCAN_FILE_CREATION_TIME)
+    }
+
+    pub(crate) fn scan_creation_time_millis(&self) -> crate::Result<Option<i64>> {
+        self.parse_i64_option(SCAN_CREATION_TIME)
     }
 
     /// The numeric timestamp window supported by PyPaimon. Snapshot resolution
@@ -1493,7 +1521,9 @@ impl<'a> CoreOptions<'a> {
     /// malformed selector counts too, so callers that cannot honor time
     /// travel reject rather than answer from the current state.
     pub fn has_time_travel_selector(&self) -> bool {
-        !matches!(self.try_time_travel_selector(), Ok(None))
+        self.options.contains_key(SCAN_FILE_CREATION_TIME)
+            || self.options.contains_key(SCAN_CREATION_TIME)
+            || !matches!(self.try_time_travel_selector(), Ok(None))
     }
 
     pub(crate) fn try_time_travel_selector(&self) -> crate::Result<Option<TimeTravelSelector<'a>>> {
@@ -4165,6 +4195,46 @@ mod tests {
         assert!(!CoreOptions::new(&options).blob_read_verify_crc().unwrap());
         options.insert(BLOB_READ_VERIFY_CRC_OPTION.into(), "typo".into());
         assert!(CoreOptions::new(&options).blob_read_verify_crc().is_err());
+    }
+
+    #[test]
+    fn creation_time_startup_rejects_invalid_and_conflicting_options() {
+        for (mode, key, other) in [
+            (
+                "from-file-creation-time",
+                SCAN_FILE_CREATION_TIME,
+                SCAN_CREATION_TIME,
+            ),
+            (
+                "from-creation-timestamp",
+                SCAN_CREATION_TIME,
+                SCAN_FILE_CREATION_TIME,
+            ),
+        ] {
+            let mut options = HashMap::from([("scan.mode".into(), mode.into())]);
+            assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+            options.insert(key.into(), "invalid".into());
+            assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+            options.insert(key.into(), "10".into());
+            assert!(CoreOptions::new(&options).validate_scan_options().is_ok());
+            for conflict in [
+                other,
+                SCAN_SNAPSHOT_ID_OPTION,
+                INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+            ] {
+                options.insert(
+                    conflict.into(),
+                    if conflict == INCREMENTAL_BETWEEN_TIMESTAMP_OPTION {
+                        "1,2"
+                    } else {
+                        "1"
+                    }
+                    .into(),
+                );
+                assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+                options.remove(conflict);
+            }
+        }
     }
 
     #[test]

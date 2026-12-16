@@ -806,6 +806,8 @@ impl Table {
                 || k == crate::spec::SCAN_WATERMARK_OPTION
                 || k == crate::spec::SCAN_SNAPSHOT_ID_OPTION
                 || k == crate::spec::SCAN_TAG_NAME_OPTION
+                || k == "scan.file-creation-time-millis"
+                || k == "scan.creation-time-millis"
                 || k == "scan.mode"
                 || k == "incremental-between-timestamp"
         });

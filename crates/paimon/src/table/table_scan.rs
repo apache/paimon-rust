@@ -228,7 +228,8 @@ enum IncrementalSplitMode {
 }
 
 enum ManifestListSource<'a> {
-    Snapshot(&'a Snapshot),
+    /// A full snapshot with an optional inclusive file creation time lower bound.
+    Snapshot(&'a Snapshot, Option<i64>),
     IncrementalLists(Vec<String>),
     IncrementalList(&'a str),
     /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
@@ -270,10 +271,14 @@ async fn read_all_manifest_entries(
     let bucket_key_fields = bucket_selector.map_or(&[][..], BucketSelector::bucket_fields);
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
-    let incremental = !matches!(&source, ManifestListSource::Snapshot(_));
+    let incremental = !matches!(&source, ManifestListSource::Snapshot(..));
+    let created_since = match &source {
+        ManifestListSource::Snapshot(_, since) => *since,
+        _ => None,
+    };
     let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
     let (mut manifest_files, delta) = match source {
-        ManifestListSource::Snapshot(snapshot) => futures::try_join!(
+        ManifestListSource::Snapshot(snapshot, _) => futures::try_join!(
             read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
             read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
         )?,
@@ -444,6 +449,22 @@ async fn read_all_manifest_entries(
     } else {
         merge_manifest_entries(all_entries)
     };
+    // Filter live files, after reconciling ADD/DELETE entries and before
+    // split packing or limit pushdown. Older manifests can lack creation time.
+    if let Some(since) = created_since {
+        let zone = jiff::tz::TimeZone::system();
+        let mut selected = Vec::with_capacity(all_entries.len());
+        for entry in all_entries {
+            if entry
+                .file()
+                .creation_time_epoch_millis_in_zone(&zone)?
+                .is_none_or(|t| t >= since)
+            {
+                selected.push(entry);
+            }
+        }
+        all_entries = selected;
+    }
     let manifest_entries_after_merge = all_entries.len();
     if let Some(index) = row_range_index {
         let before = all_entries.len();
@@ -2000,6 +2021,9 @@ impl<'a> PaimonTableScan<'a> {
     /// - `scan.timestamp` → parse in the local time zone, then resolve like `scan.timestamp-millis`
     /// - `scan.watermark` → find the earliest snapshot with watermark >= that
     ///   value (snapshots without a watermark are skipped)
+    /// - `scan.file-creation-time-millis` → filter files in the latest snapshot
+    /// - `scan.creation-time-millis` → select the first snapshot at or after the
+    ///   timestamp within retained history, or filter files outside it
     /// - otherwise → read the latest snapshot
     ///
     /// Reference: [TimeTravelUtil.tryTravelToSnapshot](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/table/source/snapshot/TimeTravelUtil.java)
@@ -2007,6 +2031,42 @@ impl<'a> PaimonTableScan<'a> {
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     pub async fn plan(&self) -> crate::Result<Plan> {
         self.plan_with_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    /// Mirror AbstractDataTableScan.createCreationTimestampStartingScanner.
+    /// A creation timestamp inside the retained history selects the first
+    /// snapshot at or after it. Outside that history it filters files at HEAD.
+    async fn batch_snapshot(&self) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        let options = self.table.schema().core_options();
+        let latest = super::time_travel::resolve_snapshot(&self.table).await?;
+        let Some(time) = options.scan_creation_time_millis()? else {
+            return Ok((latest, options.scan_file_creation_time_millis()?));
+        };
+        let Some(head) = latest else {
+            return Ok((None, None));
+        };
+        if (head.time_millis() as i64) < time {
+            return Ok((Some(head), Some(time)));
+        }
+        let manager = self.table.snapshot_manager();
+        let Some(first) = manager.earliest_snapshot_id().await? else {
+            return Ok((Some(head), Some(time)));
+        };
+        let earliest = manager.get_snapshot(first).await?;
+        if (earliest.time_millis() as i64) > time {
+            return Ok((Some(head), Some(time)));
+        }
+        if earliest.time_millis() as i64 == time {
+            return Ok((Some(earliest), None));
+        }
+        if let Some(id) = manager
+            .first_id_at_or_after_time_millis(time)
+            .await?
+            .filter(|id| *id <= head.id())
+        {
+            return Ok((Some(manager.get_snapshot(id).await?), None));
+        }
+        Ok((Some(head), Some(time)))
     }
 
     async fn plan_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
@@ -2044,11 +2104,16 @@ impl<'a> PaimonTableScan<'a> {
             return Ok((scan.plan_timestamp_window(start, end, stats).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
-        let snapshot = super::time_travel::resolve_snapshot(&scan.table).await?;
+        let (snapshot, since) = scan.batch_snapshot().await?;
         let plan = match &snapshot {
             Some(snapshot) => {
-                scan.plan_snapshot(snapshot, data_evolution_read_field_ids.as_ref(), stats)
-                    .await?
+                scan.plan_snapshot_from_lists(
+                    snapshot,
+                    ManifestListSource::Snapshot(snapshot, since),
+                    data_evolution_read_field_ids.as_ref(),
+                    stats,
+                )
+                .await?
             }
             None => Plan::new(Vec::new()),
         };
@@ -2464,7 +2529,7 @@ impl<'a> PaimonTableScan<'a> {
         snapshot: &Snapshot,
     ) -> crate::Result<Vec<ManifestEntry>> {
         self.read_filtered_manifest_entries(
-            ManifestListSource::Snapshot(snapshot),
+            ManifestListSource::Snapshot(snapshot, None),
             None,
             &mut ScanStats::default(),
         )
@@ -2905,14 +2970,14 @@ impl<'a> PaimonTableScan<'a> {
         let mut after_stats = ScanStats::default();
         let before_entries = full_state_scan
             .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(before),
+                ManifestListSource::Snapshot(before, None),
                 None,
                 &mut before_stats,
             )
             .await?;
         let after_entries = full_state_scan
             .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(after),
+                ManifestListSource::Snapshot(after, None),
                 None,
                 &mut after_stats,
             )
@@ -2985,7 +3050,7 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
             snapshot,
-            ManifestListSource::Snapshot(snapshot),
+            ManifestListSource::Snapshot(snapshot, None),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -8163,6 +8228,94 @@ mod tests {
         assert!(empty.splits().is_empty());
         assert_eq!(empty.snapshot_id(), Some(1));
     }
+    #[tokio::test]
+    async fn batch_creation_time_selects_snapshots_or_filters_live_files_in_both_plans() {
+        let table = scan_stats_test_table("memory:/creation_time");
+        setup_scan_stats_dirs(&table).await;
+        let partition = BinaryRowBuilder::new(0).build_serialized();
+        let mut old = stats_test_file("old.parquet", 1, 2);
+        let mut new = stats_test_file("new.parquet", 3, 4);
+        old.creation_time = chrono::DateTime::from_timestamp_millis(1_000_000_000_000);
+        new.creation_time = chrono::DateTime::from_timestamp_millis(1_000_000_010_000);
+        let boundary = new.creation_time_epoch_millis().unwrap().unwrap();
+        let commit = TableCommit::new(table.clone(), "creation-time".into());
+        for file in [old, new] {
+            commit
+                .commit(vec![CommitMessage::new(partition.clone(), 0, vec![file])])
+                .await
+                .unwrap();
+        }
+        let first = table
+            .snapshot_manager()
+            .get_snapshot(1)
+            .await
+            .unwrap()
+            .time_millis() as i64;
+        let last = table
+            .snapshot_manager()
+            .get_snapshot(2)
+            .await
+            .unwrap()
+            .time_millis() as i64;
+        for (mode, key, time, id, expected) in [
+            (
+                "default",
+                "scan.file-creation-time-millis",
+                boundary,
+                2,
+                vec!["new.parquet"],
+            ),
+            (
+                "from-file-creation-time",
+                "scan.file-creation-time-millis",
+                boundary + 1,
+                2,
+                vec![],
+            ),
+            (
+                "from-creation-timestamp",
+                "scan.creation-time-millis",
+                first,
+                1,
+                vec!["old.parquet"],
+            ),
+            (
+                "default",
+                "scan.creation-time-millis",
+                boundary,
+                2,
+                vec!["new.parquet"],
+            ),
+            ("default", "scan.creation-time-millis", last + 1, 2, vec![]),
+        ] {
+            let view = table.copy_with_options(HashMap::from([
+                ("scan.mode".into(), mode.into()),
+                (key.into(), time.to_string()),
+            ]));
+            let scan = view.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            assert_eq!(files.snapshot_id(), Some(id));
+            assert_eq!(
+                files
+                    .files()
+                    .iter()
+                    .map(|e| e.file().file_name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let plan = scan.plan().await.unwrap();
+            assert_eq!(plan.snapshot_id(), Some(id));
+            assert_eq!(
+                plan.splits()
+                    .iter()
+                    .flat_map(|s| s.data_files())
+                    .map(|f| f.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_file_scan_merges_files_before_limits_and_distribution() {
         let table = scan_stats_test_table("memory:/file_scan_merged");
