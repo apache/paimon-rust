@@ -144,6 +144,30 @@ impl SearchTaskExecutor for Worker {
             let task = SearchTask::deserialize_with_context(&frame, &context)?;
             let wire: serde_json::Value = serde_json::from_slice(&task.serialize()?).unwrap();
             for query in wire["payload"]["queries"]["queries"].as_array().unwrap() {
+                if query.get("distance_range").is_some() {
+                    // Old workers reject these kinds before decoding queries.
+                    let expected = if wire["payload"].get("splits").is_some() {
+                        "vector-range-rows"
+                    } else if wire["payload"].get("bitmap").is_some() {
+                        "vector-range-index-centroid-bitmap"
+                    } else {
+                        "vector-range-index"
+                    };
+                    assert_eq!(wire["kind"], expected);
+                    let mut stripped = wire.clone();
+                    stripped["payload"]["queries"]["queries"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("distance_range");
+                    let invalid: SearchTask = serde_json::from_value(stripped).unwrap();
+                    assert!(invalid
+                        .execute(&self.table)
+                        .await
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("distance bounds disagree"));
+                }
                 assert!(query.get("index_type").is_none());
                 assert_eq!(
                     query["options"],
@@ -680,4 +704,29 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
         .unwrap();
     assert_eq!(plan.snapshot_id(), None);
     assert!(plan.shards().is_empty());
+}
+
+#[tokio::test]
+async fn distance_range_survives_index_and_raw_worker_transport() {
+    use crate::table::vector_search_test_utils::append_de_vectors;
+    use crate::table::VectorDistanceRange;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    append_de_vectors(&table, vec![4, 5], &[[1.0, 0.0], [2.0, 0.0]]).await;
+    let worker = Worker {
+        table: table.clone(),
+        options: HashMap::new(),
+    };
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0])
+        .with_distance_range(VectorDistanceRange::closed(1.0, 2.0_f64.next_down()).unwrap());
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let hits = search
+        .new_read()
+        .unwrap()
+        .read_with_executor(plan, &worker)
+        .await
+        .unwrap();
+    assert_eq!(hits.row_ids().unwrap().row_ids, [2, 4]);
 }
