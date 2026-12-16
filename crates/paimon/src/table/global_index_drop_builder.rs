@@ -497,6 +497,50 @@ mod tests {
             .unwrap();
     }
 
+    async fn commit_fixture(table: &Table, mut messages: Vec<CommitMessage>) {
+        use crate::btree::{BTreeIndexWriter, BlockCompressionType};
+        use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
+
+        for file in messages
+            .iter_mut()
+            .flat_map(|message| &mut message.new_index_files)
+        {
+            if !matches!(file.index_type.as_str(), "btree" | "bitmap") {
+                continue;
+            }
+            let path = format!("{}/index/{}", table.location(), file.file_name);
+            let writer = table
+                .file_io()
+                .new_output(&path)
+                .unwrap()
+                .writer()
+                .await
+                .unwrap();
+            let bounds = if file.index_type == "btree" {
+                let mut writer = BTreeIndexWriter::new(writer, 64, BlockCompressionType::None);
+                for row in 0..file.row_count {
+                    writer.write(None, row).await.unwrap();
+                }
+                writer.finish().await.unwrap().meta
+            } else {
+                let mut writer =
+                    BitmapGlobalIndexWriter::new(writer, 64, BlockCompressionType::None, |a, b| {
+                        Ok(a.cmp(b))
+                    });
+                for row in 0..file.row_count {
+                    writer.write(None, row).unwrap();
+                }
+                writer.finish().await.unwrap().meta
+            };
+            file.file_size = table.file_io().get_status(&path).await.unwrap().size as i64;
+            file.global_index_meta.as_mut().unwrap().index_meta = Some(bounds.serialize());
+        }
+        TableCommit::new(table.clone(), "setup".into())
+            .commit(messages)
+            .await
+            .unwrap();
+    }
+
     fn global_index_file(
         index_type: &str,
         name: &str,
@@ -522,8 +566,7 @@ mod tests {
                         .unwrap()
                         .serialize()
                 }),
-                index_meta: sorted
-                    .then(|| crate::btree::BTreeIndexMeta::new(None, None, true).serialize()),
+                index_meta: None,
             }),
         }
     }
@@ -621,10 +664,7 @@ mod tests {
                 global_index_file("bitmap", "id-bitmap.index", 0, 0, 9),
                 global_index_file("btree", "name.index", 1, 0, 9),
             ];
-            TableCommit::new(table.clone(), "prepare-test".into())
-                .commit(vec![message])
-                .await
-                .unwrap();
+            commit_fixture(&table, vec![message]).await;
             let snapshot_id = table
                 .snapshot_manager()
                 .get_latest_snapshot_id()
@@ -767,10 +807,7 @@ mod tests {
             ];
             messages.push(message);
         }
-        TableCommit::new(table.clone(), "setup".into())
-            .commit(messages)
-            .await
-            .unwrap();
+        commit_fixture(&table, messages).await;
         table
     }
 
@@ -965,10 +1002,7 @@ mod tests {
                 global_index_file(index_type, "name.index", 1, 0, 19),
                 hash_index_file("hash.index"),
             ];
-            TableCommit::new(table.clone(), "test-user".into())
-                .commit(vec![message])
-                .await
-                .unwrap();
+            commit_fixture(&table, vec![message]).await;
             let before = table_files(&table).await;
 
             let mut builder = table.new_global_index_drop_builder();
@@ -1005,10 +1039,7 @@ mod tests {
             reversed,
             global_index_file("bitmap", "bitmap-id.index", 0, 0, 9),
         ];
-        TableCommit::new(table.clone(), "test-user".into())
-            .commit(vec![message])
-            .await
-            .unwrap();
+        commit_fixture(&table, vec![message]).await;
         let before = table_files(&table).await;
 
         for columns in ["id", "id,name", "name,id"] {
@@ -1042,10 +1073,7 @@ mod tests {
             if let Some(index_files) = index_files {
                 let mut message = CommitMessage::new(vec![], 0, vec![data_file("data.parquet")]);
                 message.new_index_files = index_files;
-                TableCommit::new(table.clone(), "test-user".into())
-                    .commit(vec![message])
-                    .await
-                    .unwrap();
+                commit_fixture(&table, vec![message]).await;
             }
             let before = table_files(&table).await;
             assert_eq!(
@@ -1093,10 +1121,7 @@ mod tests {
             hash_index_file("hash.index"),
             deletion_vector_index_file("dv.index"),
         ];
-        TableCommit::new(table.clone(), "test-user".to_string())
-            .commit(vec![message])
-            .await
-            .unwrap();
+        commit_fixture(&table, vec![message]).await;
 
         let dropped = table
             .new_global_index_drop_builder()
@@ -1139,10 +1164,7 @@ mod tests {
             global_index_file("full-text", "full-text-id.index", 0, 0, 9),
             global_index_file(BTREE_GLOBAL_INDEX_TYPE, "btree-name.index", 1, 0, 9),
         ];
-        TableCommit::new(table.clone(), "test-user".to_string())
-            .commit(vec![message])
-            .await
-            .unwrap();
+        commit_fixture(&table, vec![message]).await;
 
         let dropped = table
             .new_global_index_drop_builder()
@@ -1181,10 +1203,7 @@ mod tests {
             0,
             9,
         )];
-        TableCommit::new(table.clone(), "test-user".to_string())
-            .commit(vec![message])
-            .await
-            .unwrap();
+        commit_fixture(&table, vec![message]).await;
 
         let dropped = table
             .new_global_index_drop_builder()
@@ -1215,10 +1234,7 @@ mod tests {
             global_index_file("diskann", "diskann-id.index", 0, 0, 9),
             global_index_file(BTREE_GLOBAL_INDEX_TYPE, "btree-id.index", 0, 0, 9),
         ];
-        TableCommit::new(table.clone(), "test-user".to_string())
-            .commit(vec![message])
-            .await
-            .unwrap();
+        commit_fixture(&table, vec![message]).await;
 
         // Uppercase request must canonicalize and drop ONLY ivf-flat.
         let dropped = table

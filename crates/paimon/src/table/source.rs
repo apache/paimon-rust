@@ -483,6 +483,22 @@ impl DeletionFile {
 
 // ======================= PartitionBucket ===============================
 
+// Native writers and Java commit messages can encode the same empty BinaryRow
+// differently. Keep wire bytes intact and use one key for commits and scans.
+pub(super) fn partition_key(partition: &[u8]) -> &[u8] {
+    if is_empty_partition(partition) {
+        &[]
+    } else {
+        partition
+    }
+}
+
+pub(super) fn is_empty_partition(partition: &[u8]) -> bool {
+    partition.is_empty()
+        || partition == crate::spec::EMPTY_SERIALIZED_ROW.as_slice()
+        || partition == [0, 0, 0, 0]
+}
+
 /// Key for grouping splits by partition and bucket: (partition bytes, bucket id).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PartitionBucket {

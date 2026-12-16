@@ -24,9 +24,10 @@ use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
 use crate::table::global_index_scanner::sorted_file_meta;
 use crate::table::global_index_types::{sparse_sorted_runs, SortedRunKey, BTREE_GLOBAL_INDEX_TYPE};
 use crate::table::index_file_path::IndexFileLocation;
-mod deletions;
 use crate::Error;
 use roaring::RoaringTreemap;
+
+mod deletions;
 
 #[derive(Debug)]
 pub(in crate::table::table_commit) struct SortedRun<'a> {
@@ -229,7 +230,7 @@ impl TableCommit {
                     return Err(coverage_error(run.meta));
                 }
             }
-            let complete_file = run.files.len() == 1 && run.missing == 0;
+            let complete_file = run.source_id.is_some() && run.files.len() == 1 && run.missing == 0;
             for (file, bounds) in run.files {
                 let Some(rows) =
                     sorted_file_rows(&self.table, file, &bounds, complete_file).await?

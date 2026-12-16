@@ -720,7 +720,10 @@ fn build_deletion_files_map(
             Some(r) if !r.is_empty() => r,
             _ => continue,
         };
-        let key = PartitionBucket::new(entry.partition.clone(), entry.bucket);
+        let key = PartitionBucket::new(
+            super::source::partition_key(&entry.partition).to_vec(),
+            entry.bucket,
+        );
         let per_bucket = map.entry(key).or_default();
         for (data_file_name, meta) in ranges {
             per_bucket.insert(
@@ -3232,10 +3235,13 @@ impl<'a> PaimonTableScan<'a> {
                 index_file_in_data_file_dir,
             };
 
-            // Original `partition` Vec consumed by PartitionBucket for DV map lookup.
-            let per_bucket_deletion_map = deletion_files_map
-                .as_ref()
-                .and_then(|map| map.get(&PartitionBucket::new(partition, bucket)));
+            // Java and native writers may use different empty partition bytes.
+            let per_bucket_deletion_map = deletion_files_map.as_ref().and_then(|map| {
+                map.get(&PartitionBucket::new(
+                    super::source::partition_key(&partition).to_vec(),
+                    bucket,
+                ))
+            });
 
             // Data-evolution reads merge overlapping row-id groups column-wise.
             let file_groups: Vec<SplitGroup> = if self.incremental_split_mode

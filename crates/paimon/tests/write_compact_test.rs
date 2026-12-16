@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arrow_array::{Int32Array, RecordBatch};
 use common::incremental_helpers::{make_batch, persist_table_schema, setup_dirs, write_batch};
 use futures::TryStreamExt;
+use paimon::btree::{BTreeIndexWriter, BlockCompressionType};
 use paimon::catalog::Identifier;
 use paimon::io::FileIOBuilder;
 use paimon::spec::{CommitKind, DataType, IntType, Schema, Snapshot, TableSchema};
@@ -362,13 +363,20 @@ async fn modes_without_compaction_retain_write_support() {
     // discovered from the snapshot, rather than from the table options.
     let indexed = table(false, &[]).await;
     let mut messages = messages(&indexed, 10).await;
+    let file_name = "btree-id.index";
+    let path = format!("{}/index/{file_name}", indexed.location());
+    let io = indexed.file_io();
+    let output = io.new_output(&path).unwrap().writer().await.unwrap();
+    let mut writer = BTreeIndexWriter::new(output, 64, BlockCompressionType::None);
+    writer.write(Some(&1i32.to_le_bytes()), 0).await.unwrap();
+    let result = writer.finish().await.unwrap();
     messages[0]
         .new_index_files
         .push(paimon::spec::IndexFileMeta {
             index_type: "btree".into(),
-            file_name: "unused.index".into(),
-            file_size: 128,
-            row_count: 1,
+            file_name: file_name.into(),
+            file_size: io.get_status(&path).await.unwrap().size as i64,
+            row_count: result.row_count as i64,
             deletion_vectors_ranges: None,
             external_path: None,
             global_index_meta: Some(paimon::spec::GlobalIndexMeta {
@@ -381,14 +389,7 @@ async fn modes_without_compaction_retain_write_support() {
                         .unwrap()
                         .serialize(),
                 ),
-                index_meta: Some(
-                    paimon::btree::BTreeIndexMeta::new(
-                        Some(1i32.to_le_bytes().to_vec()),
-                        Some(1i32.to_le_bytes().to_vec()),
-                        false,
-                    )
-                    .serialize(),
-                ),
+                index_meta: Some(result.meta.serialize()),
             }),
         });
     indexed

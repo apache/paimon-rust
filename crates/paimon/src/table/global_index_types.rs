@@ -58,7 +58,7 @@ pub(super) fn sorted_run_key(entry: &IndexManifestEntry) -> Option<SortedRunKey>
         kind: sorted_run_type(&file.index_type)?,
         field: meta.index_field_id,
         extra_fields: meta.extra_field_ids.clone().unwrap_or_default(),
-        partition: super::table_commit::partition_key(&entry.partition).to_vec(),
+        partition: super::source::partition_key(&entry.partition).to_vec(),
         bucket: entry.bucket,
         range: (meta.row_range_start, meta.row_range_end),
     })

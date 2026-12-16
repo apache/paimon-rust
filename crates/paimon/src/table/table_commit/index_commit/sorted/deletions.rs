@@ -17,6 +17,8 @@
 
 use super::*;
 use crate::deletion_vector::DeletionVectorFactory;
+use crate::table::source::data_evolution_anchor_file;
+use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{deletion_vector_index, merge_row_ranges, RowRange};
 
 impl TableCommit {
@@ -32,7 +34,7 @@ impl TableCommit {
         let mut selected = HashMap::new();
         for key in keys {
             selected
-                .entry((key.partition.as_slice(), key.bucket))
+                .entry((key.partition.clone(), key.bucket))
                 .or_insert_with(Vec::new)
                 .push(RowRange::new(key.range.0, key.range.1));
         }
@@ -56,33 +58,50 @@ impl TableCommit {
             .scan_snapshot_entries(snapshot, filter.as_ref())
             .await?;
         entries.extend_from_slice(changes);
-        let active = merge_active_entries(entries);
-        let anchors = active
-            .iter()
-            .filter_map(|entry| {
-                let partition = partition_key(entry.partition());
-                let ranges = selected.get(&(partition, entry.bucket()))?;
-                let (start, end) = entry.file().row_id_range()?;
-                let first = ranges.partition_point(|range| range.to() < start);
-                if ranges.get(first)?.from() > end {
-                    return None;
+        // The DE reader applies only the anchor's mask. A partial-column
+        // update can share a row range without becoming its DV anchor.
+        let mut buckets = HashMap::new();
+        for entry in merge_active_entries(entries) {
+            let (mut partition, bucket, _, file) = entry.into_parts();
+            if is_empty_partition(&partition) {
+                partition.clear();
+            }
+            let key = (partition, bucket);
+            if selected.contains_key(&key) {
+                buckets.entry(key).or_insert_with(Vec::new).push(file);
+            }
+        }
+        let mut anchors = HashMap::new();
+        for (key, files) in buckets {
+            let ranges = &selected[&key];
+            let mut names = HashMap::new();
+            for group in group_by_overlapping_row_id(files) {
+                if !group.iter().any(|file| {
+                    file.row_id_range().is_some_and(|(start, end)| {
+                        let first = ranges.partition_point(|range| range.to() < start);
+                        ranges.get(first).is_some_and(|range| range.from() <= end)
+                    })
+                }) {
+                    continue;
                 }
-                Some((
-                    (partition, entry.bucket(), entry.file().file_name.as_str()),
-                    (start, end, &ranges[first..]),
-                ))
-            })
-            .collect::<HashMap<_, _>>();
+                let file = data_evolution_anchor_file(&group)?;
+                if let Some((start, end)) = file.row_id_range() {
+                    names.insert(file.file_name.clone(), (start, end, ranges.as_slice()));
+                }
+            }
+            anchors.insert(key, names);
+        }
 
         for entry in indexes
             .iter()
             .filter(|entry| entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
         {
             let partition = partition_key(&entry.partition);
+            let Some(names) = anchors.get(&(partition.to_vec(), entry.bucket)) else {
+                continue;
+            };
             for (name, meta) in entry.index_file.deletion_vectors_ranges.iter().flatten() {
-                let Some(&(start, end, mut ranges)) =
-                    anchors.get(&(partition, entry.bucket, name.as_str()))
-                else {
+                let Some(&(start, end, mut ranges)) = names.get(name) else {
                     continue;
                 };
                 let path = deletion_vector_index::file_path(

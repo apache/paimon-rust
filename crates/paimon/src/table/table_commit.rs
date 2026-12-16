@@ -38,6 +38,7 @@ use crate::table::global_index_types::global_index_identity_type;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
+use crate::table::source::{is_empty_partition, partition_key};
 use crate::table::{SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
@@ -4239,22 +4240,6 @@ fn same_index_file_entry(left: &IndexManifestEntry, right: &IndexManifestEntry) 
 
 fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
     partition_key(left) == partition_key(right)
-}
-
-// Native writers and Java commit messages can encode the same empty BinaryRow
-// differently. Keep the wire bytes intact and normalize only the comparison key.
-pub(super) fn partition_key(partition: &[u8]) -> &[u8] {
-    if is_empty_partition(partition) {
-        &[]
-    } else {
-        partition
-    }
-}
-
-fn is_empty_partition(partition: &[u8]) -> bool {
-    partition.is_empty()
-        || partition == EMPTY_SERIALIZED_ROW.as_slice()
-        || partition == [0, 0, 0, 0]
 }
 
 fn validate_expected_latest_snapshot(

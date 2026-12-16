@@ -102,6 +102,73 @@ async fn sparse_runs_cannot_hide_restored_rows() {
 }
 
 #[tokio::test]
+async fn sparse_coverage_tracks_the_readers_anchor_across_dv_replacements() {
+    let (table, mut original) = with_deletions(false).await;
+    let commit = table.new_write_builder().new_commit();
+    let updates = update_name(&table, "a").await;
+    let updated_file = updates[0].new_files[0].file_name.clone();
+    commit.commit(updates).await.unwrap();
+
+    // The same empty partition can be encoded differently by Java and Rust.
+    let mut replacement = original.remove(0);
+    replacement.check_from_snapshot = None;
+    replacement.deleted_index_files = replacement.new_index_files.clone();
+    replacement.partition.clear();
+    commit.commit(vec![replacement.clone()]).await.unwrap();
+    let b = PredicateBuilder::new(table.schema().fields())
+        .equal("name", Datum::String("b".into()))
+        .unwrap();
+    assert!(read_ids(&table, b.clone()).await.is_empty());
+    let mut sparse = rotated_index_messages(&table, "btree").await;
+    sparse.remove(1);
+    commit.commit(sparse).await.unwrap();
+
+    // The same bytes applied to a non-anchor column file no longer mask row 1.
+    let vectors = replacement.new_index_files[0]
+        .deletion_vectors_ranges
+        .as_mut()
+        .unwrap();
+    let (_, vector) = vectors.pop().unwrap();
+    vectors.insert(updated_file, vector);
+    commit.commit(vec![replacement]).await.unwrap();
+    assert_eq!(read_ids(&table, b).await, vec![2]);
+}
+
+#[tokio::test]
+async fn growing_deletions_keep_sparse_runs_usable_without_the_build_snapshot() {
+    let (table, _) = with_deletions(false).await;
+    let commit = table.new_write_builder().new_commit();
+    let mut sparse = rotated_index_messages(&table, "bitmap").await;
+    sparse.remove(1);
+    commit.commit(sparse).await.unwrap();
+    table.snapshot_manager().delete_snapshot(2).await.unwrap();
+    let delete = table.new_write_builder().new_update().unwrap();
+    commit
+        .commit(delete.delete_by_row_id(vec![0]).await.unwrap())
+        .await
+        .unwrap();
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let entries = crate::spec::IndexManifest::read(
+        table.file_io(),
+        &manager.manifest_path(snapshot.index_manifest().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.index_file.index_type == "bitmap")
+            .count(),
+        2
+    );
+    let c = PredicateBuilder::new(table.schema().fields())
+        .equal("name", Datum::String("c".into()))
+        .unwrap();
+    assert_eq!(read_ids(&table, c).await, vec![3]);
+}
+
+#[tokio::test]
 async fn sparse_run_ignores_unrelated_partition_vectors() {
     let (table, first) = with_deletions(true).await;
     append(
@@ -206,6 +273,36 @@ async fn null_flag_must_match_physical_postings() {
             assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn legacy_java_file_for_later_append_requires_physical_coverage() {
+    let table = table(false, false);
+    append(&table, vec![1], vec![Some("a")], vec![None]).await;
+    append(&table, vec![2, 3], vec![None, None], vec![None; 2]).await;
+    let commit = table.new_write_builder().new_commit();
+    for count in [1, 2] {
+        let mut messages = sorted_index_messages(&table, "btree", &[&vec![None; count]]).await;
+        let file = &mut messages[0].new_index_files[0];
+        file.row_count = 2;
+        let meta = file.global_index_meta.as_mut().unwrap();
+        meta.row_range_start = 1;
+        meta.row_range_end = 2;
+        meta.index_meta = Some(vec![0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        meta.source_meta = None;
+        if count == 1 {
+            assert!(matches!(
+                commit.commit(messages).await,
+                Err(Error::DataInvalid { .. })
+            ));
+        } else {
+            commit.commit(messages).await.unwrap();
+        }
+    }
+    let nulls = PredicateBuilder::new(table.schema().fields())
+        .is_null("name")
+        .unwrap();
+    assert_eq!(read_ids(&table, nulls).await, vec![2, 3]);
 }
 
 #[tokio::test]
