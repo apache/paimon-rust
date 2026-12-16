@@ -1245,7 +1245,7 @@ async fn test_blob_view_resolves_references_in_filesystem_catalog() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].1, "Alice");
     assert_eq!(rows[1].1, "Bob");
-    assert_eq!(rows[0].2.as_deref(), Some(b"Alice".as_slice()));
+    assert_eq!(rows[0].2.as_deref(), Some(b"alice".as_slice()));
     assert_eq!(rows[1].2.as_deref(), Some(b"bob".as_slice()));
 
     drop(tmp);
