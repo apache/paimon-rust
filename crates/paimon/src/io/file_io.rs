@@ -119,7 +119,10 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
 #[derive(Clone, Debug)]
 enum FileIOBackend {
     Storage(Arc<Storage>),
-    Provider(Arc<dyn FileIOProvider>),
+    Provider {
+        provider: Arc<dyn FileIOProvider>,
+        requires_parent_dir: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -318,9 +321,30 @@ impl FileIO {
     ///
     /// Resolution is deferred to async operations, including for file handles
     /// subsequently created by [`Self::new_input`] and [`Self::new_output`].
-    pub fn with_provider(mut self, provider: Arc<dyn FileIOProvider>) -> Self {
-        self.backend = FileIOBackend::Provider(provider);
+    pub fn with_provider(self, provider: Arc<dyn FileIOProvider>) -> Self {
+        self.with_internal_provider(provider, true)
+    }
+
+    pub(crate) fn with_internal_provider(
+        mut self,
+        provider: Arc<dyn FileIOProvider>,
+        requires_parent_dir: bool,
+    ) -> Self {
+        self.backend = FileIOBackend::Provider {
+            provider,
+            requires_parent_dir,
+        };
         self
+    }
+
+    pub(crate) fn requires_parent_dir_for_write(&self) -> bool {
+        match &self.backend {
+            FileIOBackend::Storage(storage) => storage.requires_parent_dir_for_write(),
+            FileIOBackend::Provider {
+                requires_parent_dir,
+                ..
+            } => *requires_parent_dir,
+        }
     }
 
     /// Whether both handles retain the same storage or provider instance.
@@ -329,9 +353,12 @@ impl FileIO {
             (FileIOBackend::Storage(left), FileIOBackend::Storage(right)) => {
                 Arc::ptr_eq(left, right)
             }
-            (FileIOBackend::Provider(left), FileIOBackend::Provider(right)) => {
-                Arc::ptr_eq(left, right)
-            }
+            (
+                FileIOBackend::Provider { provider: left, .. },
+                FileIOBackend::Provider {
+                    provider: right, ..
+                },
+            ) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
@@ -359,7 +386,9 @@ impl FileIO {
 
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)> {
         match &self.backend {
-            FileIOBackend::Provider(provider) => resolve_provider(provider.as_ref(), path).await,
+            FileIOBackend::Provider { provider, .. } => {
+                resolve_provider(provider.as_ref(), path).await
+            }
             FileIOBackend::Storage(_) => self.create_static(path),
         }
     }
@@ -369,7 +398,7 @@ impl FileIO {
         path: &str,
     ) -> crate::Result<(Operator, String, Option<String>)> {
         match &self.backend {
-            FileIOBackend::Provider(provider) => {
+            FileIOBackend::Provider { provider, .. } => {
                 let (op, relative_path, namespace) =
                     resolve_provider_with_cache_namespace(provider.as_ref(), path).await?;
                 Ok((op, relative_path, namespace))
@@ -397,7 +426,7 @@ impl FileIO {
 
     fn file_source(&self, path: &str) -> crate::Result<FileSource> {
         match &self.backend {
-            FileIOBackend::Provider(provider) => Ok(FileSource::Provider(provider.clone())),
+            FileIOBackend::Provider { provider, .. } => Ok(FileSource::Provider(provider.clone())),
             FileIOBackend::Storage(storage) => {
                 let (op, relative_path) = self.create_static(path)?;
                 let namespace = self.cache_namespace_for_path(path)?;
@@ -582,7 +611,7 @@ impl FileIO {
         let list_path_normalized = list_path.trim_start_matches('/');
         for entry in entries {
             let entry_path = entry.path();
-            if matches!(self.backend, FileIOBackend::Provider(_)) {
+            if matches!(self.backend, FileIOBackend::Provider { .. }) {
                 validate_provider_path(path, entry_path)?;
             }
             if entry_path.trim_start_matches('/') == list_path_normalized {
@@ -629,7 +658,7 @@ impl FileIO {
 
         let (op, relative_path) = self.create(path).await?;
         let base_path = listing_base_path(path, &relative_path)?;
-        let has_provider = matches!(self.backend, FileIOBackend::Provider(_));
+        let has_provider = matches!(self.backend, FileIOBackend::Provider { .. });
         let list_path = normalize_root(relative_path.as_ref());
 
         let entries = op
@@ -702,7 +731,7 @@ impl FileIO {
                 let (op, relative_path) = storage.create_for_file_stat(path)?;
                 (op, relative_path.into_owned())
             }
-            FileIOBackend::Provider(_) => self.create(path).await?,
+            FileIOBackend::Provider { .. } => self.create(path).await?,
         };
         match op.stat(&relative_path).await {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -792,6 +821,16 @@ impl FileIO {
         Ok(())
     }
 
+    /// Ensure the parent directory exists before writing a file, skipping
+    /// redundant directory marker operations on object stores and remote
+    /// filesystems that do not require pre-creating parent directories.
+    pub(crate) async fn mkdirs_for_write(&self, path: &str) -> Result<()> {
+        if !self.requires_parent_dir_for_write() {
+            return Ok(());
+        }
+        self.mkdirs(path).await
+    }
+
     /// Copy a file from src to dst.
     ///
     /// Overwrites dst if it already exists.
@@ -811,7 +850,7 @@ impl FileIO {
         path: &str,
         bytes: Bytes,
     ) -> Result<bool> {
-        if let FileIOBackend::Provider(provider) = &self.backend {
+        if let FileIOBackend::Provider { provider, .. } = &self.backend {
             if let Some(published) = provider
                 .write_atomic_if_not_exists(path, bytes.clone())
                 .await?
@@ -971,7 +1010,7 @@ impl FileIO {
     pub async fn rename(&self, src: &str, dst: &str) -> Result<()> {
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
-        if matches!(self.backend, FileIOBackend::Provider(_))
+        if matches!(self.backend, FileIOBackend::Provider { .. })
             && !Arc::ptr_eq(op_src.service(), op_dst.service())
         {
             return Err(Error::IoUnsupported {
@@ -1247,7 +1286,10 @@ impl FileIOBuilder {
                     message: "with_provider and with_fs_operator cannot be combined".to_string(),
                 });
             }
-            FileIOBackend::Provider(provider)
+            FileIOBackend::Provider {
+                provider,
+                requires_parent_dir: true,
+            }
         } else {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
@@ -1782,6 +1824,32 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
+    /// Read an immutable file using its exact recorded length, as for data files.
+    pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
+        // Don't let a corrupt manifest length drive an unbounded cache allocation.
+        // This limits the hint, not the size of a valid file.
+        const MAX_FULL_READ_HINT: u64 = 64 * 1024 * 1024;
+        let bytes = if size > MAX_FULL_READ_HINT {
+            self.read().await?
+        } else {
+            match self.reader_with_size_hint(Some(size)).await? {
+                InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+                InputFileReader::Cached { reader, .. } => reader.read_full().await?,
+            }
+        };
+        if bytes.len() as u64 != size {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "File '{}' has length {}, expected {size}",
+                    self.path,
+                    bytes.len()
+                ),
+                source: None,
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await
@@ -2048,8 +2116,29 @@ mod file_action_test {
         stat_response: Option<(Arc<AtomicUsize>, u64)>,
     }
 
+    struct MetadataFreeReader;
+
+    impl oio::Read for MetadataFreeReader {
+        async fn open(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            let (response, data) = self.read(range).await?;
+            Ok((response, Box::new(data)))
+        }
+
+        async fn read(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, opendal::Buffer)> {
+            let data = Bytes::from_static(b"manifest");
+            let range = range.to_content_range(data.len())?;
+            Ok((opendal::raw::RpRead::default(), data.slice(range).into()))
+        }
+    }
+
     impl Service for CountingListService {
-        type Reader = ();
+        type Reader = MetadataFreeReader;
         type Writer = ();
         type Lister = CountingLister;
         type Deleter = ();
@@ -2062,6 +2151,7 @@ mod file_action_test {
 
         fn capability(&self) -> Capability {
             Capability {
+                read: true,
                 stat: true,
                 list: true,
                 list_with_recursive: true,
@@ -2100,7 +2190,7 @@ mod file_action_test {
             _path: &str,
             _args: OpRead,
         ) -> opendal::Result<Self::Reader> {
-            Err(unsupported_test_operation())
+            Ok(MetadataFreeReader)
         }
 
         fn write(
@@ -2199,6 +2289,122 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_read_with_size_rejects_truncated_files() {
+        for mode in ["disabled", "memory", "disk", "shared"] {
+            for block_size in [4, 16] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("memory")
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_ENABLED,
+                        (mode != "disabled").to_string(),
+                    )
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_BLOCK_SIZE,
+                        block_size.to_string(),
+                    );
+                if matches!(mode, "disk" | "shared") {
+                    builder = builder.with_prop(
+                        CatalogOptions::LOCAL_CACHE_DIR,
+                        directory.path().to_str().unwrap(),
+                    );
+                }
+                if mode == "shared" {
+                    builder = builder
+                        .with_prop(CatalogOptions::LOCAL_CACHE_SHARED, "true")
+                        .with_prop(CatalogOptions::LOCAL_CACHE_MAX_SIZE, "16 mb");
+                }
+                let io = builder.build().unwrap();
+                let path = "memory:/known-size/manifest-test";
+                io.new_output(path)
+                    .unwrap()
+                    .write(Bytes::from_static(b"manifest"))
+                    .await
+                    .unwrap();
+                let input = io.new_input(path).unwrap();
+                for state in ["cold", "warm"] {
+                    assert!(input.read_with_size(9).await.is_err(), "{mode} {state}");
+                    assert_eq!(input.read().await.unwrap(), "manifest");
+                    assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_known_size_reads_without_response_metadata_skip_stat() {
+        for block_size in ["4", "16"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service: Servicer = Arc::new(CountingListService {
+                pulls: Arc::new(AtomicUsize::new(0)),
+                fork_error: None,
+                stat_response: Some((calls.clone(), 8)),
+            });
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(Operator::from_parts(OperationContext::default(), service))
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let input = io.new_input("file:///manifest-test").unwrap();
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+            assert_eq!(input.read().await.unwrap(), "manifest");
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+
+            let range_input = io.new_input("file:///manifest-range").unwrap();
+            let reader = range_input.reader_with_size(8).await.unwrap();
+            assert_eq!(reader.read(1..6).await.unwrap(), "anife");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+            // Only a full read with no recorded or cached length needs a stat.
+            assert_eq!(range_input.read().await.unwrap(), "manifest");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_known_size_range_caches_partial_tail() {
+        for block_size in ["4", "16"] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let path = "memory:/range/manifest-test";
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"abcdef"))
+                .await
+                .unwrap();
+            let input = io.new_input(path).unwrap();
+            let reader = input.reader_with_size(6).await.unwrap();
+            assert_eq!(reader.read(1..5).await.unwrap(), "bcde");
+            let (bytes, reported_size) =
+                input.read_range_with_reported_size(0..6, 6).await.unwrap();
+            assert_eq!(bytes, "abcdef");
+            assert_eq!(reported_size, None, "all blocks should be cache hits");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cached_prefix_does_not_establish_file_size() {
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
+            .build()
+            .unwrap();
+        let path = "memory:/prefix/manifest-test";
+        io.new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        let input = io.new_input(path).unwrap();
+        assert_eq!(input.read_prefix_with_cache(8, 4).await.unwrap(), "mani");
+        assert_eq!(input.read_with_size(4).await.unwrap(), "mani");
+        assert_eq!(input.read().await.unwrap(), "manifest");
     }
 
     #[tokio::test]

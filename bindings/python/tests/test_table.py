@@ -23,7 +23,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import CatalogError, PaimonCatalog, SQLContext, Table
+from pypaimon_rust import CatalogError, PaimonCatalog, Table
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture
@@ -224,6 +225,34 @@ def test_branch_tags_are_isolated(branch_tables):
     assert plan.snapshot_id() == 1
     with pytest.raises(ValueError, match="main"):
         blue.new_read_builder({"scan.tag-name": "main"}).new_scan()
+
+
+def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    for name in ("１２３", "١٢٣"):
+        with pytest.raises(CatalogError, match="pure numeric") as error:
+            blue.create_branch(name, from_tag="blue")
+        assert error.value.code == 400
+    assert catalog.list_branches("bdb.t") == ["blue", "empty"]
+    blue.create_branch("dev１２３", from_tag="blue")
+    assert catalog.get_table("bdb.t$branch_dev１２３").latest_snapshot().id() == 1
+
+
+def test_legacy_numeric_branches_remain_usable(tmp_path, branch_tables):
+    main, _, empty = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    branches = Path(main.location()) / "branch"
+    # Older Rust versions accepted non-ASCII decimal digits in numeric names.
+    for name in ("１２３", "١٢٣"):
+        shutil.copytree(branches / "branch-blue", branches / ("branch-" + name))
+    catalog.fast_forward("bdb.t$branch_empty", "１２３")
+    assert empty.latest_snapshot().id() == 1
+    with pytest.raises(CatalogError, match="pure numeric"):
+        main.rename_branch("１２３", "４５６")
+    main.rename_branch("１２３", "renamed")
+    catalog.drop_branch("bdb.t", "١٢٣")
+    assert catalog.list_branches("bdb.t") == ["blue", "empty", "renamed"]
 
 
 @pytest.mark.parametrize("suffix", [

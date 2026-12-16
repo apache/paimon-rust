@@ -30,7 +30,7 @@ pub(crate) enum AssignmentValue {
 }
 
 /// A typed column reference, literal, or function evaluated for selected rows.
-#[pyclass(name = "MergeAssignment", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "MergeAssignment", module = "pypaimon_rust", frozen)]
 pub struct PyMergeAssignment {
     pub(crate) value: AssignmentValue,
 }
@@ -85,7 +85,7 @@ fn assignments(values: &Bound<'_, PyMapping>) -> PyResult<Assignments> {
 }
 
 /// An ordered WHEN MATCHED UPDATE or DELETE branch.
-#[pyclass(name = "WhenMatched", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "WhenMatched", module = "pypaimon_rust", frozen)]
 pub struct PyWhenMatched {
     pub(crate) condition: Option<String>,
     pub(crate) delete: bool,
@@ -123,7 +123,7 @@ impl PyWhenMatched {
 }
 
 /// An ordered WHEN NOT MATCHED INSERT branch.
-#[pyclass(name = "WhenNotMatched", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "WhenNotMatched", module = "pypaimon_rust", frozen)]
 pub struct PyWhenNotMatched {
     pub(crate) condition: Option<String>,
     pub(crate) assignments: Assignments,

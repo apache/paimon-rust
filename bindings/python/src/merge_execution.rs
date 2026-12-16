@@ -34,7 +34,7 @@ use pyo3::types::PyList;
 
 use crate::error::to_py_err;
 
-#[pyclass(name = "MergeBatchExecution")]
+#[pyclass(name = "MergeBatchExecution", module = "pypaimon_rust")]
 pub struct PyMergeBatchExecution {
     input_schema: SchemaRef,
     output_schema: SchemaRef,

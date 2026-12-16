@@ -22,7 +22,8 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, Split, SQLContext
+from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust.datafusion import SQLContext
 
 
 def _make_table_with_data(warehouse):

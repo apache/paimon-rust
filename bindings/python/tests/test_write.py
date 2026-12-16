@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 # The table created by _make_empty_table is (id INT, name STRING). Paimon INT maps
 # to Arrow int32, so batches must use int32 for id — pyarrow infers Python ints as

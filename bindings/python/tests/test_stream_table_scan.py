@@ -24,7 +24,8 @@ import weakref
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, StreamTableScan, SQLContext
+from pypaimon_rust import PaimonCatalog, StreamTableScan
+from pypaimon_rust.datafusion import SQLContext
 
 
 def _create_table(tmp_path, name):
@@ -289,10 +290,11 @@ def test_read_builder_options_start_stream_scans_on_an_empty_table(tmp_path):
 
 
 def test_snapshot_reader_is_an_internal_component():
-    from pypaimon_rust import datafusion
-    assert not hasattr(datafusion, 'SnapshotReader')
-    assert not hasattr(datafusion.Table, 'new_snapshot_reader')
-    assert not hasattr(datafusion.ReadBuilder, 'new_snapshot_reader')
+    import pypaimon_rust
+    assert not hasattr(pypaimon_rust, 'SnapshotReader')
+    assert not hasattr(pypaimon_rust.datafusion, 'SnapshotReader')
+    assert not hasattr(pypaimon_rust.Table, 'new_snapshot_reader')
+    assert not hasattr(pypaimon_rust.ReadBuilder, 'new_snapshot_reader')
 
 
 @pytest.mark.parametrize('follow_up', [False, True])
