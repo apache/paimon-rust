@@ -84,7 +84,6 @@ pub struct ManifestSidecarSelection {
     header: Bytes,
     blocks: Vec<ManifestSidecarBlock>,
     manifest_size: u64,
-    complete: bool,
 }
 
 impl ManifestSidecarSelection {
@@ -112,21 +111,14 @@ impl ManifestSidecarSelection {
         )
     }
 
-    /// Return bytes and whether they contain the complete manifest.
-    pub(crate) async fn read_bytes(
-        &self,
-        file_io: &FileIO,
-        manifest_path: &str,
-    ) -> Result<(Bytes, bool)> {
+    pub(crate) async fn read_bytes(&self, file_io: &FileIO, manifest_path: &str) -> Result<Bytes> {
         if self.should_read_full()? {
-            let bytes = file_io
+            file_io
                 .new_input(manifest_path)?
                 .read_with_size(self.manifest_size)
-                .await?;
-            Ok((bytes, true))
+                .await
         } else {
-            let bytes = ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await?;
-            Ok((bytes, self.complete))
+            ManifestSidecar::read_selected_bytes(file_io, manifest_path, self).await
         }
     }
 
@@ -626,7 +618,7 @@ impl ManifestSidecar {
         }
         let reader = file_io
             .new_input(manifest_path)?
-            .manifest_range_reader(selection.manifest_size)
+            .reader_with_size(selection.manifest_size)
             .await?;
         let total_block_bytes = selection.blocks.iter().try_fold(0usize, |total, block| {
             let length = usize::try_from(block.length).map_err(|_| invalid_sidecar())?;
@@ -887,12 +879,10 @@ fn select_with_filters(
         selected.push(block);
     }
     require(input.remaining() == 0 && next_offset == manifest_size && first_record == entries)?;
-    let complete = selected.len() == block_count;
     Ok(ManifestSidecarSelection {
         header: Bytes::copy_from_slice(header),
         blocks: selected,
         manifest_size,
-        complete,
     })
 }
 
@@ -1141,7 +1131,6 @@ mod tests {
                 })
                 .collect(),
             manifest_size: 8 * MIB,
-            complete: false,
         };
 
         assert!(!selection(&[]).should_read_full().unwrap());
@@ -1342,34 +1331,34 @@ mod tests {
         assert_eq!(decoded, vec![entries[1].clone()]);
     }
 
+    #[cfg(feature = "storage-fs")]
     #[tokio::test]
-    async fn sparse_read_does_not_cache_a_manifest_prefix_as_eof() {
-        use crate::spec::avro::{from_avro_bytes_fast, ocf::parse_ocf};
+    async fn sparse_read_populates_shared_cache_for_a_full_read() {
+        use crate::spec::avro::from_avro_bytes_fast;
 
         let (entries, avro) = three_block_manifest();
-        // Both the sidecar and the recorded length describe a valid two-block prefix.
-        let (_, blocks) = parse_ocf(&avro).unwrap();
-        let prefix = &avro[..blocks[2].encoded_offset];
-        let sidecar = ManifestSidecar::build(prefix, &entries[..2], true, true).unwrap();
-        let manifest = meta(prefix.len() as u64, 2).with_extra_files(Some(vec![format!(
-            "manifest-golden{MANIFEST_SIDECAR_SUFFIX}"
-        )]));
+        let sidecar = ManifestSidecar::build(&avro, &entries, true, true).unwrap();
+        let manifest =
+            meta(avro.len() as u64, entries.len() as u64).with_extra_files(Some(vec![format!(
+                "manifest-golden{MANIFEST_SIDECAR_SUFFIX}"
+            )]));
 
         let directory = tempfile::tempdir().unwrap();
-        let io = crate::io::FileIOBuilder::new("memory")
+        let io = crate::io::FileIOBuilder::new("file")
             .with_prop("local-cache.enabled", "true")
             .with_prop("local-cache.shared", "true")
-            .with_prop("local-cache.dir", directory.path().to_str().unwrap())
+            .with_prop(
+                "local-cache.dir",
+                directory.path().join("cache").to_str().unwrap(),
+            )
             .with_prop("local-cache.max-size", "16 mb")
             .with_prop("local-cache.block-size", "64 kb")
             .build()
             .unwrap();
-        let path = "memory:/manifest/manifest-golden";
-        io.new_output(path)
-            .unwrap()
-            .write(Bytes::copy_from_slice(&avro))
-            .await
-            .unwrap();
+        let file = directory.path().join(manifest.file_name());
+        std::fs::write(&file, &avro).unwrap();
+        let url = url::Url::from_file_path(&file).unwrap();
+        let path = url.as_str();
         io.new_output(&ManifestSidecar::path(path))
             .unwrap()
             .write(Bytes::from(sidecar))
@@ -1387,8 +1376,11 @@ mod tests {
             entries[..1]
         );
 
+        // The whole manifest fits in the first cache block. A fresh input
+        // should reuse it without contacting storage again.
+        std::fs::rename(&file, directory.path().join("offline")).unwrap();
         let full = io.new_input(path).unwrap().read().await.unwrap();
-        assert_eq!(full.len(), avro.len());
+        assert_eq!(full, avro);
         assert_eq!(
             from_avro_bytes_fast::<ManifestEntry>(&full).unwrap(),
             entries

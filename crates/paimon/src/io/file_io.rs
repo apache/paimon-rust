@@ -1290,39 +1290,6 @@ impl FileRead for opendal::Reader {
     }
 }
 
-struct SizeCheckedReader {
-    reader: opendal::Reader,
-    path: String,
-    size: u64,
-    cache_source: Option<(Operator, String)>,
-}
-
-#[async_trait::async_trait]
-impl FileRead for SizeCheckedReader {
-    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
-        let bytes = FileRead::read(&self.reader, range).await?;
-        let actual = if let Some(metadata) = self.reader.metadata().filter(|m| m.is_file()) {
-            metadata.content_length()
-        } else if let Some((op, path)) = &self.cache_source {
-            // A bounded read can return a prefix without reporting EOF (e.g. Jindo).
-            // Verify the object length before publishing any blocks or file size.
-            op.stat(path).await?.content_length()
-        } else {
-            return Ok(bytes);
-        };
-        if actual != self.size {
-            return Err(Error::DataInvalid {
-                message: format!(
-                    "File '{}' has length {}, expected {}",
-                    self.path, actual, self.size
-                ),
-                source: None,
-            });
-        }
-        Ok(bytes)
-    }
-}
-
 enum InputFileReader {
     Direct {
         reader: opendal::Reader,
@@ -1815,9 +1782,7 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
-    /// Read an immutable file using its recorded length, normally without a status request.
-    ///
-    /// `size` must be exact. Cached reads verify it with stat if the read omits object metadata.
+    /// Read an immutable file using its exact recorded length, as for data files.
     pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
         // Don't let a corrupt manifest length drive an unbounded cache allocation.
         // This limits the hint, not the size of a valid file.
@@ -1825,7 +1790,10 @@ impl InputFile {
         let bytes = if size > MAX_FULL_READ_HINT {
             self.read().await?
         } else {
-            self.read_with_size_hint(size).await?
+            match self.reader_with_size_hint(Some(size)).await? {
+                InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+                InputFileReader::Cached { reader, .. } => reader.read_full().await?,
+            }
         };
         if bytes.len() as u64 != size {
             return Err(Error::DataInvalid {
@@ -1838,32 +1806,6 @@ impl InputFile {
             });
         }
         Ok(bytes)
-    }
-
-    async fn read_with_size_hint(&self, size: u64) -> crate::Result<Bytes> {
-        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let mut reader = SizeCheckedReader {
-            reader: op.reader(&relative_path).await?,
-            path: self.path.clone(),
-            size,
-            cache_source: None,
-        };
-        match (&self.cache, cache_path) {
-            (Some(cache), Some(path)) => {
-                reader.cache_source = Some((op, relative_path));
-                let read_token = cache.read_token(&path);
-                CachedFileReader::new_with_token(
-                    Arc::new(reader),
-                    path,
-                    size,
-                    cache.clone(),
-                    read_token,
-                )
-                .read_full_with_size_hint()
-                .await
-            }
-            _ => reader.read(0..size).await,
-        }
     }
 
     /// Open an immutable file using the length recorded in its manifest.
@@ -1883,21 +1825,6 @@ impl InputFile {
             InputFileReader::Direct { .. } => None,
         };
         Ok((reader, block_size))
-    }
-
-    /// A sidecar's byte ranges can be valid even if its manifest length is stale.
-    /// Keep serving those ranges without a stat, but don't cache an unverified EOF.
-    pub(crate) async fn manifest_range_reader(&self, size: u64) -> crate::Result<impl FileRead> {
-        let mut input = self.reader_with_size_hint(Some(size)).await?;
-        if let InputFileReader::Cached { reader, source, .. } = &mut input {
-            let source = source.clone();
-            reader.verify_eof_with(move || {
-                source
-                    .metadata()
-                    .is_some_and(|meta| meta.is_file() && meta.content_length() == size)
-            });
-        }
-        Ok(input)
     }
 
     /// Read up to `max_len` bytes from the start of an immutable file.
@@ -2324,26 +2251,6 @@ mod file_action_test {
 
     #[tokio::test]
     async fn test_read_with_size_rejects_truncated_files() {
-        for cached in [false, true] {
-            let io = FileIOBuilder::new("memory")
-                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, cached.to_string())
-                .build()
-                .unwrap();
-            let path = "memory:/known-size/manifest-test";
-            io.new_output(path)
-                .unwrap()
-                .write(Bytes::from_static(b"manifest"))
-                .await
-                .unwrap();
-            let input = io.new_input(path).unwrap();
-            assert_eq!(input.read_with_size(8).await.unwrap().as_ref(), b"manifest");
-            assert!(input.read_with_size(9).await.is_err());
-            assert_eq!(input.read().await.unwrap().as_ref(), b"manifest");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_reported_size_mismatch_does_not_poison_full_read_cache() {
         for mode in ["disabled", "memory", "disk", "shared"] {
             for block_size in [4, 16] {
                 let directory = tempfile::tempdir().unwrap();
@@ -2368,30 +2275,24 @@ mod file_action_test {
                         .with_prop(CatalogOptions::LOCAL_CACHE_MAX_SIZE, "16 mb");
                 }
                 let io = builder.build().unwrap();
-                let path = "memory:/wrong-size/manifest-test";
+                let path = "memory:/known-size/manifest-test";
+                io.new_output(path)
+                    .unwrap()
+                    .write(Bytes::from_static(b"manifest"))
+                    .await
+                    .unwrap();
                 let input = io.new_input(path).unwrap();
-                for size in [3, 4] {
-                    io.new_output(path)
-                        .unwrap()
-                        .write(Bytes::from_static(b"manifest"))
-                        .await
-                        .unwrap();
-                    // Repeat after warming the cache, including an exact block boundary.
-                    for state in ["cold", "warm"] {
-                        let error = input.read_with_size(size).await.unwrap_err();
-                        assert!(
-                            matches!(error, Error::DataInvalid { .. }),
-                            "{mode} {state}: {error}"
-                        );
-                        assert_eq!(input.read().await.unwrap().as_ref(), b"manifest", "{mode}");
-                    }
+                for state in ["cold", "warm"] {
+                    assert!(input.read_with_size(9).await.is_err(), "{mode} {state}");
+                    assert_eq!(input.read().await.unwrap(), "manifest");
+                    assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
                 }
             }
         }
     }
 
     #[tokio::test]
-    async fn test_manifest_read_without_response_metadata_checks_size_before_caching() {
+    async fn test_known_size_reads_without_response_metadata_skip_stat() {
         for block_size in ["4", "16"] {
             let calls = Arc::new(AtomicUsize::new(0));
             let service: Servicer = Arc::new(CountingListService {
@@ -2406,32 +2307,23 @@ mod file_action_test {
                 .build()
                 .unwrap();
             let input = io.new_input("file:///manifest-test").unwrap();
-            assert!(matches!(
-                input.read_with_size(4).await,
-                Err(Error::DataInvalid { .. })
-            ));
-            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-
-            // Exercise both single-block and coalesced fills. A range needs no
-            // stat, but its short tail cannot satisfy a subsequent full read.
-            let reader = input.manifest_range_reader(6).await.unwrap();
-            assert_eq!(reader.read(1..6).await.unwrap(), "anife");
-            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-            assert!(matches!(
-                input.read_with_size(6).await,
-                Err(Error::DataInvalid { .. })
-            ));
-            assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
-
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
             assert_eq!(input.read().await.unwrap(), "manifest");
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
-            assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+
+            let range_input = io.new_input("file:///manifest-range").unwrap();
+            let reader = range_input.reader_with_size(8).await.unwrap();
+            assert_eq!(reader.read(1..6).await.unwrap(), "anife");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+            // Only a full read with no recorded or cached length needs a stat.
+            assert_eq!(range_input.read().await.unwrap(), "manifest");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         }
     }
 
     #[tokio::test]
-    async fn test_manifest_range_caches_a_confirmed_tail() {
+    async fn test_known_size_range_caches_partial_tail() {
         for block_size in ["4", "16"] {
             let io = FileIOBuilder::new("memory")
                 .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
@@ -2445,7 +2337,7 @@ mod file_action_test {
                 .await
                 .unwrap();
             let input = io.new_input(path).unwrap();
-            let reader = input.manifest_range_reader(6).await.unwrap();
+            let reader = input.reader_with_size(6).await.unwrap();
             assert_eq!(reader.read(1..5).await.unwrap(), "bcde");
             let (bytes, reported_size) =
                 input.read_range_with_reported_size(0..6, 6).await.unwrap();
@@ -2469,10 +2361,7 @@ mod file_action_test {
             .unwrap();
         let input = io.new_input(path).unwrap();
         assert_eq!(input.read_prefix_with_cache(8, 4).await.unwrap(), "mani");
-        assert!(matches!(
-            input.read_with_size(4).await,
-            Err(Error::DataInvalid { .. })
-        ));
+        assert_eq!(input.read_with_size(4).await.unwrap(), "mani");
         assert_eq!(input.read().await.unwrap(), "manifest");
     }
 
