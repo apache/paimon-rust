@@ -283,8 +283,8 @@ impl FileSystemCatalog {
         Ok(table)
     }
 
-    // BranchManager operates on the table root, so the source tag and the
-    // scan options protecting a branch must also be resolved on main.
+    // Catalog create/drop operations target main. The table API can also
+    // use a selected branch as the source of a new sibling branch.
     async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
         let table = self.table_for_branch_change(identifier).await?;
         if !table.is_main_branch() {
@@ -753,25 +753,7 @@ impl Catalog for FileSystemCatalog {
         from_tag: Option<&str>,
     ) -> Result<()> {
         let table = self.main_table_for_branch_change(identifier).await?;
-        let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
-        BranchManager::validate_branch_name(branch_name)?;
-        if manager.branch_exists(branch_name).await? {
-            return Err(Error::BranchAlreadyExist {
-                full_name: identifier.full_name(),
-                branch_name: branch_name.to_string(),
-            });
-        }
-        match from_tag {
-            Some(tag) => {
-                if !table.tag_manager().tag_exists(tag).await? {
-                    return Err(Error::TagNotExist {
-                        tag_name: tag.to_string(),
-                    });
-                }
-                manager.create_branch_from_tag(branch_name, tag).await
-            }
-            None => manager.create_branch(branch_name).await,
-        }
+        table.create_branch(branch_name, from_tag).await
     }
 
     async fn drop_branch(&self, identifier: &Identifier, branch_name: &str) -> Result<()> {
@@ -1358,6 +1340,79 @@ mod tests {
             ));
         }
         assert_eq!(catalog.list_branches(&main).await.unwrap(), ["dev"]);
+    }
+
+    #[tokio::test]
+    async fn table_create_branch_reads_the_selected_schema_snapshot_and_tag() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog
+            .create_tag(&main, "release", Some(1), false)
+            .await
+            .unwrap();
+        catalog.create_branch(&main, "dev", None).await.unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        catalog
+            .alter_table(
+                &dev,
+                vec![SchemaChange::set_option("source".into(), "dev".into())],
+                false,
+            )
+            .await
+            .unwrap();
+        let source = catalog.get_table(&dev).await.unwrap();
+        let mut snapshot = serde_json::to_value(
+            catalog
+                .get_table(&main)
+                .await
+                .unwrap()
+                .snapshot_manager()
+                .get_snapshot(1)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // Both branches have snapshot 1 and tag "release", with different schemas.
+        snapshot["schemaId"] = 1.into();
+        let snapshot = serde_json::from_value(snapshot).unwrap();
+        assert!(source
+            .snapshot_manager()
+            .commit_snapshot(&snapshot)
+            .await
+            .unwrap());
+        catalog
+            .create_tag(&dev, "release", Some(1), false)
+            .await
+            .unwrap();
+
+        source.create_branch("empty", None).await.unwrap();
+        source.create_branch("copy", Some("release")).await.unwrap();
+        let empty = catalog
+            .get_table(&main.with_branch("empty").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(empty.schema(), source.schema());
+        assert!(empty
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .is_none());
+        let copy = catalog
+            .get_table(&main.with_branch("copy").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(copy.schema(), source.schema());
+        assert_eq!(
+            copy.snapshot_manager().get_snapshot(1).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            copy.tag_manager().get("release").await.unwrap().unwrap(),
+            snapshot
+        );
+        assert_eq!(catalog.get_table(&main).await.unwrap().schema().id(), 0);
     }
 
     #[tokio::test]

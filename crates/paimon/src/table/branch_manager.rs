@@ -22,7 +22,7 @@
 
 use crate::catalog::DEFAULT_MAIN_BRANCH;
 use crate::io::FileIO;
-use crate::table::{SchemaManager, SnapshotManager, TagManager};
+use crate::table::{SchemaManager, SnapshotManager, Table, TagManager};
 use opendal::raw::get_basename;
 use std::collections::HashMap;
 
@@ -34,6 +34,50 @@ const SCAN_PRIMARY_BRANCH: &str = "scan.primary-branch";
 const BRANCH_DIR: &str = "branch";
 const BRANCH_PREFIX: &str = "branch-";
 
+impl Table {
+    /// Create a sibling filesystem branch from the current branch's schema or tag.
+    /// Java FileSystemBranchManager uses the source table's metadata managers.
+    pub async fn create_branch(
+        &self,
+        branch_name: &str,
+        from_tag: Option<&str>,
+    ) -> crate::Result<()> {
+        if self.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Format tables do not support branches.".into(),
+            });
+        }
+        if self.rest_env().is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Create REST branches through the catalog".into(),
+            });
+        }
+        let manager = BranchManager {
+            file_io: self.file_io().clone(),
+            table_path: self.location().to_string(),
+            source_branch: self.branch().to_string(),
+        };
+        BranchManager::validate_branch_name(branch_name)?;
+        if manager.branch_exists(branch_name).await? {
+            return Err(crate::Error::BranchAlreadyExist {
+                full_name: self.identifier().full_name(),
+                branch_name: branch_name.to_string(),
+            });
+        }
+        match from_tag {
+            Some(tag) => {
+                if !self.tag_manager().tag_exists(tag).await? {
+                    return Err(crate::Error::TagNotExist {
+                        tag_name: tag.to_string(),
+                    });
+                }
+                manager.create_branch_from_tag(branch_name, tag).await
+            }
+            None => manager.create_branch(branch_name).await,
+        }
+    }
+}
+
 /// Manager for branch directories using unified FileIO.
 ///
 /// Branches are stored as sub-directories at `{table_path}/branch/branch-{name}`.
@@ -43,6 +87,7 @@ const BRANCH_PREFIX: &str = "branch-";
 pub struct BranchManager {
     file_io: FileIO,
     table_path: String,
+    source_branch: String,
 }
 
 impl BranchManager {
@@ -50,6 +95,7 @@ impl BranchManager {
         Self {
             file_io,
             table_path,
+            source_branch: DEFAULT_MAIN_BRANCH.to_string(),
         }
     }
 
@@ -184,10 +230,19 @@ impl BranchManager {
         Ok(names)
     }
 
+    fn source_schemas(&self) -> SchemaManager {
+        let schemas = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        if self.source_branch == DEFAULT_MAIN_BRANCH {
+            schemas
+        } else {
+            schemas.with_branch(&self.source_branch)
+        }
+    }
+
     /// Create a new branch by copying the latest schema to the branch directory.
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
-        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let schema_manager = self.source_schemas();
         let Some(latest) = schema_manager.latest().await? else {
             return Err(crate::Error::DataInvalid {
                 message: format!("No schema found for table '{}'.", self.table_path),
@@ -204,7 +259,8 @@ impl BranchManager {
         tag_name: &str,
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
-        let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone());
+        let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone())
+            .with_branch(&self.source_branch);
         let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {
             return Err(crate::Error::DataInvalid {
                 message: format!("Tag '{tag_name}' does not exist."),
@@ -214,16 +270,15 @@ impl BranchManager {
 
         // A retained tag can outlive a snapshot, but its schema must still be readable.
         // Check before writing any files that would make the branch visible.
-        SchemaManager::new(self.file_io.clone(), self.table_path.clone())
-            .schema(snapshot.schema_id())
-            .await?;
+        self.source_schemas().schema(snapshot.schema_id()).await?;
 
         // Reopening the source path could copy a concurrent replacement of the tag.
         let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
         self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
 
         // Copy the live snapshot, or restore an expired snapshot from the tag.
-        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone())
+            .with_branch(&self.source_branch);
         let snap_src = snapshot_manager.snapshot_path(snapshot.id());
         let snap_dst = snapshot_manager
             .with_branch(branch_name)
@@ -369,9 +424,11 @@ impl BranchManager {
 
     /// Copy all schemas with id <= schema_id to the branch directory.
     async fn copy_schemas_to_branch(&self, branch_name: &str, schema_id: i64) -> crate::Result<()> {
-        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let schema_manager = self.source_schemas();
         let ids = schema_manager.list_all_ids().await?;
-        let branch_schema_manager = schema_manager.with_branch(branch_name);
+        let branch_schema_manager =
+            SchemaManager::new(self.file_io.clone(), self.table_path.clone())
+                .with_branch(branch_name);
         for id in ids {
             if id <= schema_id {
                 let src = schema_manager.schema_path(id);
