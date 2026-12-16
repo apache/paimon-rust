@@ -763,7 +763,7 @@ impl Catalog for FileSystemCatalog {
                 source: None,
             });
         }
-        BranchManager::validate_branch_name(branch_name)?;
+        BranchManager::validate_existing_branch_name(branch_name)?;
         let table = self.main_table_for_branch_change(identifier).await?;
         let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
         BranchManager::ensure_branch_deletable(table.schema().options(), branch_name)?;
@@ -1251,6 +1251,29 @@ mod tests {
             catalog.fast_forward(&id, "dev").await,
             Err(Error::Unsupported { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn resolved_readonly_tables_reject_branch_creation() {
+        for kind in ["object-table", "lance-table", "iceberg-table"] {
+            let catalog = create_memory_catalog();
+            let options = HashMap::from([("type".into(), kind.into())]);
+            let id = create_table_for_alter(&catalog, options).await;
+            let (path, schema) = catalog.fetch_table_schema(&id).await.unwrap();
+            let table =
+                Table::from_resolved_schema(catalog.file_io.clone(), id, path, schema, "main")
+                    .unwrap();
+
+            for tag in [None, Some("missing")] {
+                let result = table.create_branch("dev", tag).await;
+                assert!(
+                    matches!(result, Err(Error::Unsupported { .. })),
+                    "{kind}: {result:?}"
+                );
+            }
+            let branches = BranchManager::new(catalog.file_io.clone(), table.location().into());
+            assert!(!branches.branch_exists("dev").await.unwrap());
+        }
     }
 
     #[tokio::test]

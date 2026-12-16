@@ -21,6 +21,7 @@
 //! and [org.apache.paimon.utils.FileSystemBranchManager](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/FileSystemBranchManager.java)
 
 use crate::catalog::DEFAULT_MAIN_BRANCH;
+use crate::common::number::java_decimal_digit;
 use crate::io::FileIO;
 use crate::table::{SchemaManager, SnapshotManager, Table, TagManager};
 use opendal::raw::get_basename;
@@ -42,6 +43,9 @@ impl Table {
         branch_name: &str,
         from_tag: Option<&str>,
     ) -> crate::Result<()> {
+        self.schema()
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier().full_name())?;
         if self.is_format_table() {
             return Err(crate::Error::Unsupported {
                 message: "Format tables do not support branches.".into(),
@@ -123,13 +127,18 @@ impl BranchManager {
         format!("{}/", self.branch_path(branch_name))
     }
 
-    /// Validate branch name format.
-    ///
-    /// Rules:
-    /// - Cannot be "main"
-    /// - Cannot be blank or whitespace only
-    /// - Cannot be a pure numeric string
+    /// Validate a new branch name as Java's BranchManager.validateBranch does.
     pub fn validate_branch_name(branch_name: &str) -> crate::Result<()> {
+        Self::validate_name(branch_name, |c| java_decimal_digit(c).is_some())
+    }
+
+    /// Older Rust writers rejected only ASCII digits. Keep their branches
+    /// addressable for rename, deletion and fast-forward.
+    pub fn validate_existing_branch_name(branch_name: &str) -> crate::Result<()> {
+        Self::validate_name(branch_name, |c| c.is_ascii_digit())
+    }
+
+    fn validate_name(branch_name: &str, is_digit: impl Fn(char) -> bool) -> crate::Result<()> {
         // Enforce the same name contract the catalog/table reader applies
         // (`copy_with_branch` and `$branch_...` resolution): reject blank,
         // `.`/`..`, path separators and control characters. A name accepted here
@@ -145,7 +154,7 @@ impl BranchManager {
                 source: None,
             });
         }
-        if branch_name.chars().all(|c| c.is_ascii_digit()) {
+        if branch_name.chars().all(is_digit) {
             return Err(crate::Error::DataInvalid {
                 message: format!(
                     "Branch name cannot be pure numeric string but is '{}'.",
@@ -366,7 +375,7 @@ impl BranchManager {
         // Validate the source name before touching the filesystem: a malformed
         // logical name like `b1/schema` would otherwise rename a branch's inner
         // directory, not the branch, orphaning its metadata.
-        Self::validate_branch_name(from)?;
+        Self::validate_existing_branch_name(from)?;
         if !self.branch_exists(from).await? {
             return Err(crate::Error::DataInvalid {
                 message: format!("Branch name '{}' doesn't exist.", from),
@@ -568,18 +577,22 @@ mod tests {
         assert!(msg.contains("empty"), "got: {msg}");
     }
 
-    #[tokio::test]
-    async fn test_validate_branch_name_rejects_numeric() {
-        let result = BranchManager::validate_branch_name("123");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("numeric"));
+    #[test]
+    fn test_validate_branch_name_rejects_numeric() {
+        for name in ["123", "１２３", "١٢٣", "1２٣"] {
+            let err = BranchManager::validate_branch_name(name).unwrap_err();
+            assert!(err.to_string().contains("numeric"), "{name}: {err}");
+        }
     }
 
     #[tokio::test]
     async fn test_validate_branch_name_accepts_valid() {
         assert!(BranchManager::validate_branch_name("my_branch").is_ok());
         assert!(BranchManager::validate_branch_name("branch-1").is_ok());
+        // Java String.chars() sees a supplementary digit as two UTF-16 surrogates.
+        for name in ["dev１２３", "²", "𝟙"] {
+            assert!(BranchManager::validate_branch_name(name).is_ok(), "{name}");
+        }
     }
 
     #[tokio::test]
