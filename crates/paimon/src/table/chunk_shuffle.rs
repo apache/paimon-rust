@@ -133,7 +133,15 @@ pub(crate) async fn chunk_shuffle_splits(
                         is_data_evolution_normal_file(&right.file)
                             .cmp(&is_data_evolution_normal_file(&left.file))
                     })
-                    .then_with(|| left.file.file_name.cmp(&right.file.file_name))
+                    // In a column delta the original order of tied files
+                    // determines which colliding BLOB field supplies metadata.
+                    .then_with(|| {
+                        if group.is_streaming {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            left.file.file_name.cmp(&right.file.file_name)
+                        }
+                    })
             });
             chunks.extend(evolution_chunks(table, group, config.chunk_size).await?);
         } else {
@@ -461,7 +469,7 @@ fn build_evolution_split(
     if deletion_files.iter().any(Option::is_some) {
         builder = builder.with_data_deletion_files(deletion_files);
     }
-    builder.build()
+    Ok(builder.build()?.with_column_update_selection(None))
 }
 
 fn base_builder(group: &InputGroup, files: Vec<DataFileMeta>, raw: bool) -> DataSplitBuilder {

@@ -1057,10 +1057,17 @@ async fn data_file_field_ids(
     Ok(field_ids)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionAnchor {
+    Normal,
+    DeletionVector,
+    ColumnUpdate,
+}
+
 async fn prune_data_evolution_group_by_read_fields(
     group: Vec<DataFileMeta>,
     read_field_ids: &HashSet<i32>,
-    deletion_vectors_enabled: bool,
+    anchor: ProjectionAnchor,
     table_schema_id: i64,
     table_fields: &[DataField],
     schema_manager: &SchemaManager,
@@ -1070,12 +1077,14 @@ async fn prune_data_evolution_group_by_read_fields(
         return Ok(group);
     }
 
-    let anchor_idx = if deletion_vectors_enabled {
+    let anchor_idx = if anchor == ProjectionAnchor::DeletionVector {
         Some(data_evolution_representative_file(&group)?)
     } else {
         None
     };
-    let sequence_idx = if read_field_ids.contains(&SEQUENCE_NUMBER_FIELD_ID) {
+    let sequence_idx = if anchor != ProjectionAnchor::ColumnUpdate
+        && read_field_ids.contains(&SEQUENCE_NUMBER_FIELD_ID)
+    {
         Some(data_evolution_sequence_file_index(&group)?)
     } else {
         None
@@ -1109,9 +1118,12 @@ async fn prune_data_evolution_group_by_read_fields(
         }
     }
 
-    // A window can select only BLOB columns. Their reader validates the
-    // common row range. Vector segments still require a normal anchor.
-    if keep.is_empty()
+    if anchor == ProjectionAnchor::ColumnUpdate {
+        // With no physical projection, keep the evidence of changed rows.
+        if keep.is_empty() {
+            return Ok(group);
+        }
+    } else if keep.is_empty()
         || (!keep.iter().any(|idx| is_normal_data_file(&group[*idx]))
             && !group
                 .iter()
@@ -3233,13 +3245,26 @@ impl<'a> PaimonTableScan<'a> {
         // ranges, before group stats, projection or DVs change visible rows.
         // Ordinary append positions are selected from completed splits below,
         // after stats pruning and packing establish their physical order.
-        let effective_row_ranges =
-            if let Some(selection) = row_position_selection.filter(|_| data_evolution_enabled) {
-                Some(selection.select(&entries, effective_row_ranges.as_deref())?)
-            } else {
-                effective_row_ranges
-            };
-        if effective_row_ranges.as_ref().is_some_and(Vec::is_empty) {
+        let positional_ranges = row_position_selection
+            .filter(|_| data_evolution_enabled)
+            .map(|selection| selection.select(&entries, effective_row_ranges.as_deref()))
+            .transpose()?;
+        let requested_row_ranges = effective_row_ranges.as_deref();
+        // The early manifest filter was deferred until positions were
+        // assigned. Now remove files outside the user selection, but keep
+        // files outside an internal slice for sequence planning.
+        if positional_ranges.is_some() && self.is_streaming() {
+            if let Some(ranges) = requested_row_ranges {
+                let before = entries.len();
+                entries = retain_manifest_entry_row_ranges(
+                    entries,
+                    &RowRangeIndex::create(ranges.to_vec()),
+                );
+                scan_stats.manifest_entries_pruned_by_row_ranges += before - entries.len();
+            }
+        }
+        let effective_row_ranges = positional_ranges.as_deref().or(requested_row_ranges);
+        if effective_row_ranges.is_some_and(<[RowRange]>::is_empty) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
@@ -3347,7 +3372,7 @@ impl<'a> PaimonTableScan<'a> {
         // Positional distribution precedes LIMIT. Building too few ordinary
         // append splits here could starve a later slice or shard.
         let can_push_down_limit = append_row_position_selection.is_none()
-            && self.can_push_down_limit_hint(effective_row_ranges.as_deref());
+            && self.can_push_down_limit_hint(effective_row_ranges);
         let mut limit_accumulator = match self.limit {
             Some(limit) if limit > 0 && can_push_down_limit => {
                 Some(LimitPushdownAccumulator::new(limit))
@@ -3391,7 +3416,7 @@ impl<'a> PaimonTableScan<'a> {
                 }]
             } else if data_evolution_enabled {
                 let (row_id_groups, groups_pruned_by_row_ranges) =
-                    data_evolution_row_range_groups(data_files, effective_row_ranges.as_deref())?;
+                    data_evolution_row_range_groups(data_files, effective_row_ranges)?;
                 scan_stats.data_evolution_groups_before_stats += row_id_groups.len();
                 scan_stats.data_evolution_groups_pruned_by_row_ranges +=
                     groups_pruned_by_row_ranges;
@@ -3424,18 +3449,25 @@ impl<'a> PaimonTableScan<'a> {
                     } else {
                         let mut pruned = Vec::with_capacity(row_id_groups.len());
                         for group in row_id_groups {
-                            // A window can contain just the updated columns. All
-                            // segments then define the row range, including rows
-                            // with no projected value. The reader prunes payloads.
-                            if !group.iter().any(is_normal_data_file) {
-                                pruned.push(group);
-                                continue;
-                            }
+                            let anchor = if !group.iter().any(is_normal_data_file) {
+                                // Java prunes each streaming commit by its read type.
+                                // A combined delta or file window retains every update.
+                                if self.incremental_split_mode != Some(IncrementalSplitMode::Streaming)
+                                {
+                                    pruned.push(group);
+                                    continue;
+                                }
+                                ProjectionAnchor::ColumnUpdate
+                            } else if deletion_vectors_enabled {
+                                ProjectionAnchor::DeletionVector
+                            } else {
+                                ProjectionAnchor::Normal
+                            };
                             pruned.push(
                                 prune_data_evolution_group_by_read_fields(
                                     group,
                                     read_field_ids,
-                                    deletion_vectors_enabled,
+                                    anchor,
                                     table_schema_id,
                                     table_fields,
                                     schema_manager,
@@ -3567,7 +3599,7 @@ impl<'a> PaimonTableScan<'a> {
                 });
 
                 let split_row_ranges =
-                    split_row_ranges_for_files(effective_row_ranges.as_deref(), &file_group)?;
+                    split_row_ranges_for_files(effective_row_ranges, &file_group)?;
                 if split_row_ranges
                     .as_deref()
                     .is_some_and(<[RowRange]>::is_empty)
@@ -3590,7 +3622,12 @@ impl<'a> PaimonTableScan<'a> {
                 if let Some(row_ranges) = split_row_ranges {
                     builder = builder.with_row_ranges(row_ranges);
                 }
-                let split = builder.build()?;
+                let mut split = builder.build()?;
+                if positional_ranges.is_some() && self.is_streaming() {
+                    let requested =
+                        split_row_ranges_for_files(requested_row_ranges, split.data_files())?;
+                    split = split.with_column_update_selection(requested);
+                }
                 if let Some(accumulator) = limit_accumulator.as_mut() {
                     if accumulator.push(split) {
                         break 'groups;
@@ -3650,7 +3687,7 @@ mod tests {
         retain_index_manifest_entry, retain_index_manifest_entry_for_scan, retain_manifest_buckets,
         retain_manifest_entry_row_ranges, retain_manifest_row_ranges, scan_predicate_field_ids,
         should_skip_level_zero_for_scan, split_row_ranges_for_files, LimitPushdownAccumulator,
-        ManifestSidecarPruning, PaimonTableScan, RowRangeIndex, TableScan,
+        ManifestSidecarPruning, PaimonTableScan, ProjectionAnchor, RowRangeIndex, TableScan,
     };
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
@@ -5807,7 +5844,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5833,7 +5870,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            true,
+            ProjectionAnchor::DeletionVector,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5864,7 +5901,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -6322,7 +6359,7 @@ mod tests {
                 file,
             ],
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -6348,7 +6385,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -6379,7 +6416,7 @@ mod tests {
         let err = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),

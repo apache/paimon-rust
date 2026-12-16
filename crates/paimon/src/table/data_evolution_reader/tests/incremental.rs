@@ -30,10 +30,17 @@ async fn table_with_updates(
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     let schema = Schema::builder()
-        .column("id", DataType::Int(IntType::new()))
+        .column(
+            "id",
+            DataType::Int(IntType::new())
+                .copy_with_nullable(false)
+                .unwrap(),
+        )
         .column("payload", DataType::Blob(BlobType::new()))
         .column("v1", vector_float_type(2))
         .column("v2", vector_float_type(2))
+        .column("v𠀀", vector_float_type(2))
+        .column("vＡ", vector_float_type(2))
         .option("data-evolution.enabled", "true")
         .option("row-tracking.enabled", "true")
         .option("vector.file.format", "parquet")
@@ -155,39 +162,405 @@ async fn combined_with_ranges(
     (splits, batches)
 }
 
+async fn read_batches(table: &Table, columns: &[&str], splits: &[DataSplit]) -> Vec<RecordBatch> {
+    let mut builder = table.new_read_builder();
+    builder.with_projection(columns).unwrap();
+    builder
+        .new_read()
+        .unwrap()
+        .to_arrow(splits)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn blob_preselection_keeps_the_original_vector_projection_and_ranges() {
+    for shared in [true, false] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            let initial = if shared {
+                // Sharing v2 with a later file forces per-range resolution.
+                let name = "both.vector.parquet";
+                write_fixed_size_list_columns_parquet(
+                    &bucket.join(name),
+                    &["v1", "v2"],
+                    2,
+                    &vec![Some(vec![1., 2.]); 3],
+                );
+                data_file(name, 0, 3, 2, Some(vec!["v1", "v2"]))
+            } else {
+                vector_segment(bucket, "v1", 2, 0, 3)
+            };
+            vec![
+                vec![initial],
+                vec![vector_segment(
+                    bucket,
+                    "v2",
+                    3,
+                    0,
+                    if shared { 3 } else { 2 },
+                )],
+                vec![blob(bucket, 4, 3, &[Value(b"Z")])],
+            ]
+        })
+        .await;
+        let columns: &[&str] = if shared {
+            &["v1", "payload", "_ROW_ID", "_SEQUENCE_NUMBER"]
+        } else {
+            &["v1", "v2", "payload", "_ROW_ID", "_SEQUENCE_NUMBER"]
+        };
+        for seq in [2, 3, 4] {
+            let mut builder = table.new_read_builder();
+            let pred = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+                .equal("_SEQUENCE_NUMBER", Datum::Long(seq))
+                .unwrap();
+            builder.with_projection(columns).unwrap().with_filter(pred);
+            let plan = builder
+                .new_incremental_scan(Delta, 1, 4)
+                .plan_combined_delta()
+                .await
+                .unwrap();
+            let batches = builder
+                .new_read()
+                .unwrap()
+                .to_arrow(plan.splits())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let expected: &[i64] = match (shared, seq) {
+                (true, 2) => &[0, 1, 2],
+                (true, 3) => &[],
+                (false, 2) => &[2],
+                (false, 3) => &[0, 1],
+                _ => &[3],
+            };
+            assert_eq!(collect_long_values(&batches, "_ROW_ID"), expected);
+            assert_eq!(
+                collect_long_values(&batches, "_SEQUENCE_NUMBER"),
+                vec![seq; expected.len()]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unprojected_rolled_vectors_use_the_files_kept_in_the_first_bunch() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![
+                vector_segment(bucket, "v1", 2, 0, 2),
+                vector_segment(bucket, "v1", 2, 2, 2),
+            ],
+            vec![vector(bucket, "v1", 3)],
+            vec![vector_segment(bucket, "v1", 4, 0, 2)],
+            vec![vector(bucket, "v2", 5)],
+        ]
+    })
+    .await;
+    // Java skips the entire older v1@3 file with the same start as v1@4.
+    let columns = ["v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, batches) = combined_with_ranges(&table, 5, &columns, ranges).await;
+        assert_eq!(
+            collect_long_values(&batches, "_SEQUENCE_NUMBER"),
+            [4, 4, 2, 2]
+        );
+    }
+    let (_, batches) = combined_with_ranges(
+        &table,
+        5,
+        &columns,
+        Some(vec![RowRange::new(0, 0), RowRange::new(3, 3)]),
+    )
+    .await;
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [4, 2]);
+
+    // Position assignment still counts all files. Afterwards the caller's
+    // [2,3] range excludes v1@4, so the complete v1@3 must now win.
+    let mut builder = table.new_read_builder();
+    builder
+        .with_projection(&columns)
+        .unwrap()
+        .with_row_ranges(vec![RowRange::new(2, 3)]);
+    let plan = builder
+        .new_incremental_scan(Delta, 1, 5)
+        .with_row_position_slice(2, 4)
+        .unwrap()
+        .plan_combined_delta()
+        .await
+        .unwrap();
+    let batches = read_batches(&table, &columns, plan.splits()).await;
+    assert_eq!(collect_long_values(&batches, "_ROW_ID"), [2, 3]);
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [3, 3]);
+}
+
+#[tokio::test]
+async fn same_start_shorter_vector_supplies_only_its_own_tracking_rows() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+        ]
+    })
+    .await;
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, metadata) =
+            combined_with_ranges(&table, 3, &["_ROW_ID", "_SEQUENCE_NUMBER"], ranges.clone()).await;
+        assert_eq!(collect_long_values(&metadata, "_ROW_ID"), [0, 1]);
+        assert_eq!(collect_long_values(&metadata, "_SEQUENCE_NUMBER"), [3, 3]);
+        // Reading the vector itself instead needs a versioned plan.
+        let (_, values) =
+            combined_with_ranges(&table, 3, &["v1", "_ROW_ID", "_SEQUENCE_NUMBER"], ranges).await;
+        assert_eq!(collect_long_values(&values, "_ROW_ID"), [0, 1, 2, 3]);
+        assert_eq!(
+            collect_long_values(&values, "_SEQUENCE_NUMBER"),
+            [3, 3, 2, 2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn sparse_tracking_bunch_falls_back_to_another_active_vector() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_segment(bucket, "v1", 2, 1, 2)],
+            vec![vector(bucket, "v2", 3)],
+        ]
+    })
+    .await;
+    let (_, batches) = combined_with_ranges(
+        &table,
+        3,
+        &["v2", "_ROW_ID", "_SEQUENCE_NUMBER"],
+        Some(vec![RowRange::new(0, 3)]),
+    )
+    .await;
+    assert_eq!(collect_long_values(&batches, "_ROW_ID"), [0, 1, 2, 3]);
+    assert_eq!(
+        collect_long_values(&batches, "_SEQUENCE_NUMBER"),
+        [3, 2, 2, 3]
+    );
+}
+
+#[tokio::test]
+async fn system_only_reads_ignore_version_conflicts_in_later_vector_bunches() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v2", 3, 2, 2)],
+            vec![vector(bucket, "v2", 4)],
+            vec![vector_segment(bucket, "v2", 5, 0, 2)],
+        ]
+    })
+    .await;
+    let (_, batches) = combined(&table, 5, &["_ROW_ID", "_SEQUENCE_NUMBER"]).await;
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn stream_prunes_dedicated_columns_but_combined_delta_keeps_changed_rows() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![
+            vector(bucket, "v1", 2),
+            vector_segment(bucket, "v2", 2, 1, 2),
+        ]]
+    })
+    .await;
+    let columns = ["v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&columns).unwrap();
+    let mut scan = builder.new_stream_scan().unwrap();
+    scan.restore(Some(2)).unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.splits()[0].data_files().len(), 1);
+    let batches = read_batches(&table, &columns, plan.splits()).await;
+    assert_eq!(collect_long_values(&batches, "_ROW_ID"), [1, 2]);
+    let (_, all) = combined(&table, 2, &columns).await;
+    assert_eq!(collect_long_values(&all, "_ROW_ID"), [0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn per_commit_projection_drops_unrequested_blob_placeholders() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![
+            blob(
+                bucket,
+                2,
+                0,
+                &[Placeholder, Value(b"A"), Value(b"B"), Value(b"C")],
+            ),
+            vector(bucket, "v1", 2),
+        ]]
+    })
+    .await;
+    let mut builder = table.new_read_builder();
+    builder
+        .with_projection(&["v1", "_SEQUENCE_NUMBER"])
+        .unwrap();
+    let plan = builder
+        .new_incremental_scan(Delta, 1, 2)
+        .plan()
+        .await
+        .unwrap();
+    let batches = builder
+        .new_read()
+        .unwrap()
+        .to_incremental_arrow(&plan)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn singleton_blob_null_fills_missing_id_without_remapping_the_payload() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![blob_column(
+            bucket,
+            "payload2",
+            2,
+            0,
+            &[Value(b"A"); 4],
+        )]]
+    })
+    .await;
+    let (_, batches) = combined(
+        &table,
+        2,
+        &["id", "payload", "payload2", "_SEQUENCE_NUMBER"],
+    )
+    .await;
+    for batch in &batches {
+        assert_eq!(
+            batch.column_by_name("id").unwrap().null_count(),
+            batch.num_rows()
+        );
+    }
+    assert_eq!(collect_binary_values(&batches, "payload"), vec![None; 4]);
+    assert_eq!(
+        collect_binary_values(&batches, "payload2"),
+        vec![Some(vec![b'A']); 4]
+    );
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn vector_column_names_follow_java_utf16_order() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v𠀀", 2)],
+            vec![vector(bucket, "vＡ", 3)],
+        ]
+    })
+    .await;
+    let (_, batches) = combined(&table, 3, &["vＡ", "v𠀀", "_SEQUENCE_NUMBER"]).await;
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn shuffled_and_positional_reads_keep_the_original_vector_sequences() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v2", 3, 0, 2)],
+        ]
+    })
+    .await;
+    let columns = ["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&columns).unwrap();
+    let scan = || builder.new_incremental_scan(Delta, 1, 3);
+    for (scan, count) in [
+        (scan().with_chunk_shuffle(0, 2).unwrap(), 4),
+        (scan().with_row_position_slice(0, 2).unwrap(), 2),
+    ] {
+        let plan = scan.plan_combined_delta().await.unwrap();
+        // Native split transport (including Python pickle) must retain the
+        // distinction between a physical slice and a requested row range.
+        let restored: Vec<DataSplit> =
+            serde_json::from_slice(&serde_json::to_vec(plan.splits()).unwrap()).unwrap();
+        let batches = read_batches(&table, &columns, &restored).await;
+        let mut rows = collect_long_values(&batches, "_ROW_ID")
+            .into_iter()
+            .zip(collect_long_values(&batches, "_SEQUENCE_NUMBER"))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(rows, [(0, 3), (1, 3), (2, 2), (3, 2)][..count]);
+    }
+}
+
+#[tokio::test]
+async fn shuffle_preserves_insertion_order_of_colliding_blob_fields() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![
+            blob_column(
+                bucket,
+                "payload2",
+                2,
+                0,
+                &[Placeholder, Value(b"B"), Value(b"B"), Value(b"B")],
+            ),
+            blob(bucket, 2, 0, &[Value(b"A"); 4]),
+        ]]
+    })
+    .await;
+    let columns = ["payload", "payload2", "_SEQUENCE_NUMBER"];
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&columns).unwrap();
+    let plan = builder
+        .new_incremental_scan(Delta, 1, 2)
+        .with_chunk_shuffle(0, 4)
+        .unwrap()
+        .plan_combined_delta()
+        .await
+        .unwrap();
+    let batches = read_batches(&table, &columns, plan.splits()).await;
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+fn first_blob_field(ids: &[i32]) -> i32 {
+    let mut sources = HashMap::new();
+    for (i, &id) in ids.iter().enumerate() {
+        sources.entry(id).or_insert(i);
+    }
+    ids[blob_order::first_source(&sources, ids.iter().copied()).unwrap()]
+}
+
+#[test]
+fn treeified_blob_bucket_visits_the_java_tree_root_first() {
+    let ids = (0..10).rev().map(|i| 1 + 64 * i).collect::<Vec<_>>();
+    assert_eq!(first_blob_field(&ids), 193);
+}
+
 #[test]
 fn first_blob_follows_java_bucket_order() {
-    // Field 16 occupies the first bucket, ahead of field 1.
-    assert_eq!(
-        first_blob_source(&HashMap::from([(1, 0), (16, 1)]), 16),
-        Some(1)
-    );
-    // computeIfAbsent prepends to a bucket, so field 1 is visited first.
-    assert_eq!(
-        first_blob_source(&HashMap::from([(17, 0), (1, 1)]), 16),
-        Some(1)
-    );
+    assert_eq!(first_blob_field(&[1, 16]), 16);
+    assert_eq!(first_blob_field(&[17, 1]), 1);
 }
 
 #[test]
 fn blob_bucket_growth_matches_compute_if_absent() {
-    let mut sources = HashMap::new();
-    let mut buckets = 16;
-    for (index, id) in [1, 17, 33, 49, 65, 81, 97, 113].into_iter().enumerate() {
-        buckets = blob_bucket_count_for_lookup(&sources, id, buckets);
-        sources.insert(id, index);
-    }
-    assert_eq!(buckets, 32);
-    assert_eq!(first_blob_source(&sources, buckets), Some(6));
-
-    let mut sources = (1..=12)
-        .map(|id| (id, id as usize))
-        .collect::<HashMap<_, _>>();
-    assert_eq!(blob_bucket_count_for_lookup(&sources, 16, 16), 16);
-    sources.insert(16, 13);
-    assert_eq!(first_blob_source(&sources, 16), Some(13));
-    assert_eq!(blob_bucket_count_for_lookup(&sources, 16, 16), 32);
-    assert_eq!(first_blob_source(&sources, 32), Some(1));
+    assert_eq!(first_blob_field(&[1, 17, 33, 49, 65, 81, 97, 113]), 97);
+    let mut ids = (1..=12).collect::<Vec<_>>();
+    ids.push(16);
+    assert_eq!(first_blob_field(&ids), 16);
+    // Even a lookup of an existing field triggers a pending resize.
+    ids.push(16);
+    assert_eq!(first_blob_field(&ids), 1);
 }
 
 #[tokio::test]
@@ -407,16 +780,18 @@ async fn unprojected_vector_versions_can_still_provide_row_tracking() {
         ]
     })
     .await;
-    let ranges = vec![RowRange::new(1, 2)];
-    let (_, selected) = combined_with_ranges(
-        &table,
-        4,
-        &["v2", "_ROW_ID", "_SEQUENCE_NUMBER"],
-        Some(ranges),
-    )
-    .await;
-    assert_eq!(collect_long_values(&selected, "_ROW_ID"), [1, 2]);
-    assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [4, 4]);
+    // With pushdown Java replaces the overlapping first file as a whole.
+    for range in [RowRange::new(1, 2), RowRange::new(0, 3)] {
+        let (_, selected) = combined_with_ranges(
+            &table,
+            4,
+            &["v2", "_ROW_ID", "_SEQUENCE_NUMBER"],
+            Some(vec![range]),
+        )
+        .await;
+        assert_eq!(collect_long_values(&selected, "_ROW_ID"), [1, 2]);
+        assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [4, 4]);
+    }
 }
 
 #[tokio::test]

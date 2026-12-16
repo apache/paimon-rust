@@ -118,6 +118,90 @@ impl VectorFileRead {
     }
 }
 
+pub(super) fn first_field<'a>(
+    files: &[DataFileMeta],
+    infos: &'a [ResolvedFileInfo],
+) -> Option<&'a i32> {
+    files
+        .iter()
+        .zip(infos)
+        .min_by(|(left, l), (right, r)| {
+            left.schema_id
+                .cmp(&right.schema_id)
+                .then_with(|| {
+                    vector_format_suffix(&left.file_name)
+                        .cmp(&vector_format_suffix(&right.file_name))
+                })
+                .then_with(|| compare_vector_columns(l, r))
+        })
+        .and_then(|(_, info)| info.field_ids.first())
+}
+
+// VectorStoreBunchKey compares each normalized column with Java String.compareTo.
+fn compare_vector_columns(left: &ResolvedFileInfo, right: &ResolvedFileInfo) -> std::cmp::Ordering {
+    let left = left.normalized_write_cols.as_deref().unwrap_or_default();
+    let right = right.normalized_write_cols.as_deref().unwrap_or_default();
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| a.encode_utf16().cmp(b.encode_utf16()))
+        .find(|order| !order.is_eq())
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
+}
+
+/// Select tracking metadata without opening a vector column that was pruned.
+/// Java's sequential VectorFileBunch keeps the first file at a given start,
+/// even if an older file at that start covers more rows.
+pub(super) fn tracking_files<'a>(
+    files: &'a [DataFileMeta],
+    infos: &[ResolvedFileInfo],
+    id: i32,
+    pushed: bool,
+) -> (Vec<(&'a DataFileMeta, bool)>, Option<Vec<RowRange>>) {
+    let mut kept: Vec<&DataFileMeta> = Vec::new();
+    let mut fallback = Vec::new();
+    let mut truncated = false;
+    for (file, info) in files.iter().zip(infos) {
+        if !info.field_ids.contains(&id) {
+            // A sparse tracking column can have no value for a selected
+            // row. Rust retains the newest other active file in those gaps.
+            if pushed {
+                fallback.push((file, false));
+            }
+            continue;
+        }
+        if let Some(previous) = kept.last() {
+            let (start, end) = previous.row_id_range().expect("validated vector range");
+            let (first, last) = file.row_id_range().expect("validated vector range");
+            if first == start
+                || (first <= end && file.max_sequence_number <= previous.max_sequence_number)
+            {
+                truncated |= last > end;
+                continue;
+            }
+            if pushed && first <= end {
+                kept.pop();
+                truncated = true;
+            }
+        }
+        kept.push(file);
+    }
+
+    // Both a same-start skip and an overlapping replacement can discard
+    // an entire file. All other columns must follow the surviving IDs.
+    let coverage = truncated.then(|| {
+        crate::table::merge_row_ranges(
+            kept.iter()
+                .map(|file| {
+                    let (first, last) = file.row_id_range().expect("validated vector range");
+                    RowRange::new(first, last)
+                })
+                .collect(),
+        )
+    });
+    fallback.extend(kept.into_iter().map(|file| (file, true)));
+    (fallback, coverage)
+}
+
 /// Retain the bundled fast path for simple rolled files. A field can otherwise
 /// have several schemas/projections, overlapping versions or missing ranges.
 pub(super) fn required(
@@ -149,8 +233,11 @@ pub(super) fn required(
     // Java checks conflicting bunch keys across all fields, but only
     // projected vector columns need to cover the selected rows.
     providers.iter().any(|(id, (_, files))| {
-        projected.is_none_or(|ids| ids.contains(id))
-            && !reads_sequentially(group, files, column_only, row_ranges)
+        let read_values = projected.is_none_or(|ids| ids.contains(id));
+        // Retain Rust's sparse-group fallback on full reads, but do not
+        // validate superseded versions of a column we never materialize.
+        (read_values || row_ranges.is_none())
+            && !reads_sequentially(group, files, column_only, row_ranges, read_values)
     })
 }
 
@@ -162,6 +249,7 @@ fn reads_sequentially(
     files: &[&DataFileMeta],
     column_only: bool,
     selected: Option<&[RowRange]>,
+    read_values: bool,
 ) -> bool {
     // Row ranges are sorted and merged before planning. A gap [start, end)
     // matters only if it contains a selected row.
@@ -183,7 +271,7 @@ fn reads_sequentially(
         if column_only && from < next && file.max_sequence_number < latest {
             // An older file may also cover later segments. Each of those
             // must be newer than it for the sequential reader to skip it.
-            if to >= next {
+            if read_values && to >= next {
                 skipped.push((file.max_sequence_number, to));
             }
             continue;
@@ -205,10 +293,13 @@ fn reads_sequentially(
         next = after;
         latest = file.max_sequence_number;
     }
+    // With a single metadata-only bunch, there is no other column whose
+    // length must match. Its last retained file defines the end of the read.
+    let tracking_only = !read_values && files.len() == group.files.len();
     group
         .first_row_id
         .checked_add(group.logical_row_count)
-        .is_some_and(|end| next <= end && !selects_gap(next, end))
+        .is_some_and(|end| next <= end && (tracking_only || !selects_gap(next, end)))
 }
 
 #[allow(clippy::too_many_arguments)]

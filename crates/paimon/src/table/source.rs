@@ -543,6 +543,13 @@ impl PartitionBucket {
 
 // ======================= DataSplit ===============================
 
+/// A chunk or a positional slice narrows physical I/O after the logical
+/// selection. None here means the user requested the entire column group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ColumnUpdateSelection {
+    ranges: Option<Arc<[RowRange]>>,
+}
+
 /// Input split for reading: partition + bucket + list of data files and optional deletion files.
 ///
 /// The metadata collections use shared storage so cloning a planned split for an
@@ -565,6 +572,8 @@ pub struct DataSplit {
     /// Primary-key IndexedSplits use file-local physical positions, independent
     /// of row tracking.
     row_ranges: Option<Arc<[RowRange]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_update_selection: Option<ColumnUpdateSelection>,
     /// Optional IndexedSplit scores, aligned to expanded row ranges.
     #[serde(default)]
     scores: Option<Arc<[f32]>>,
@@ -582,9 +591,10 @@ pub struct DataSplit {
     /// it survives serialization, so a round-tripped split fails closed.
     #[serde(default)]
     query_auth_required: bool,
+    /// Share the captured metadata across chunks, like the file lists.
     /// Transported rules are metadata, never a live catalog grant.
     #[serde(default)]
-    query_auth_response: Option<crate::api::AuthTableQueryResponse>,
+    query_auth_response: Option<Arc<crate::api::AuthTableQueryResponse>>,
 }
 
 impl DataSplit {
@@ -597,7 +607,11 @@ impl DataSplit {
     /// still refuses at the read.
     pub(crate) fn planned(mut self, grant: Option<Arc<QueryAuthGrant>>) -> Self {
         self.query_auth_required = true;
-        self.query_auth_response = grant.as_ref().and_then(|g| g.response()).cloned();
+        self.query_auth_response = grant
+            .as_ref()
+            .and_then(|g| g.response())
+            .cloned()
+            .map(Arc::new);
         self.query_auth_grant = grant;
         self
     }
@@ -611,7 +625,7 @@ impl DataSplit {
     }
 
     pub(crate) fn query_auth_response(&self) -> Option<&crate::api::AuthTableQueryResponse> {
-        self.query_auth_response.as_ref()
+        self.query_auth_response.as_deref()
     }
 
     /// Whether the server attached rules to this split's read: its row counts
@@ -728,6 +742,30 @@ impl DataSplit {
         ordered.row_ranges = Some(ordered_ranges.into());
         ordered.scores = Some(ordered_scores.into());
         Ok(Cow::Owned(ordered))
+    }
+
+    pub(super) fn with_column_update_selection(mut self, ranges: Option<Vec<RowRange>>) -> Self {
+        if self.is_streaming
+            && self
+                .data_files
+                .iter()
+                .any(|file| is_vector_store_file_name(&file.file_name))
+        {
+            self.column_update_selection = Some(ColumnUpdateSelection {
+                ranges: ranges.map(Into::into),
+            });
+        }
+        self
+    }
+
+    pub(super) fn column_update_ranges<'a>(
+        &'a self,
+        requested: Option<&'a [RowRange]>,
+    ) -> Option<&'a [RowRange]> {
+        match &self.column_update_selection {
+            Some(selection) => selection.ranges.as_deref(),
+            None => requested,
+        }
     }
 
     /// Narrow an already planned split without rebuilding or copying its file
@@ -1150,6 +1188,9 @@ impl DataSplit {
     /// `IndexedSplit` (type 3) wrapping the DataSplit body plus the ranges. Authorized metadata
     /// uses `QueryAuthSplit` (type 5), retaining the complete captured REST response. Byte-compatible with
     /// `compatibility/split-v1-data` / `split-v1-indexed`.
+    ///
+    /// V1 carries only the physical row ranges. Use native serde to retain
+    /// the original column update selection across chunk or slice boundaries.
     pub fn serialize_split_v1(&self) -> crate::Result<Vec<u8>> {
         self.serialize_split_v1_with_scores(self.scores())
     }
@@ -1162,7 +1203,7 @@ impl DataSplit {
                 .query_auth_grant
                 .as_ref()
                 .and_then(|grant| grant.response())
-                .or(self.query_auth_response.as_ref())
+                .or(self.query_auth_response.as_deref())
                 .ok_or_else(|| {
                     crate::table::query_auth::unsupported(
                         "the split has no live wire authorization",
@@ -1262,7 +1303,7 @@ impl DataSplit {
                 let split = Self::read_split_v1(cur, depth + 1)?;
                 let response = read_auth_response(cur)?;
                 let mut split = split.planned(None);
-                split.query_auth_response = Some(response);
+                split.query_auth_response = Some(Arc::new(response));
                 split
             }
             SPLIT_SER_TYPE_DATA_SPLIT => Self::read_body(cur)?,
@@ -1778,6 +1819,7 @@ impl DataSplitBuilder {
             data_files: data_files.into(),
             data_deletion_files: self.data_deletion_files.map(Into::into),
             row_ranges: self.row_ranges.map(Into::into),
+            column_update_selection: None,
             scores: None,
             raw_convertible: self.raw_convertible,
             is_streaming: self.is_streaming,
