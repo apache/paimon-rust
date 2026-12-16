@@ -30,7 +30,7 @@ use datafusion::logical_expr::{
     TypeSignatureClass, Volatility,
 };
 use datafusion::prelude::SessionContext;
-use paimon::spec::BlobDescriptor;
+use paimon::spec::{BlobDescriptor, VideoFrameDescriptor};
 
 use crate::error::to_datafusion_error;
 
@@ -142,6 +142,11 @@ fn serialize_path(path: &str) -> Vec<u8> {
 }
 
 fn descriptor_string(bytes: &[u8]) -> DFResult<String> {
+    if VideoFrameDescriptor::is_video_frame_descriptor(bytes) {
+        return VideoFrameDescriptor::deserialize(bytes)
+            .map(|descriptor| descriptor.to_string())
+            .map_err(to_datafusion_error);
+    }
     BlobDescriptor::deserialize(bytes)
         .map(|descriptor| descriptor.to_string())
         .map_err(to_datafusion_error)

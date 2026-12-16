@@ -23,13 +23,17 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Int8Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int8Array, RecordBatch};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Float32Type, Float64Type, Schema, UInt32Type, UInt64Type,
+};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, JoinType};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::{binary_expr, Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::{
+    binary_expr, create_udf, ColumnarValue, Expr, LogicalPlan, Operator, Volatility,
+};
 use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
@@ -246,13 +250,16 @@ pub(crate) async fn plan_input(
     let matched = matched.select_columns(&logical_columns)?.alias("matched")?;
     let column = |side: &str, name: &str| Expr::Column(Column::new(Some(side), name));
     // Paimon deduplicates null keys together when primary-key.nullable is set.
-    let on = keys.iter().map(|key| {
-        binary_expr(
-            column("matched", key),
+    let mut on = Vec::with_capacity(keys.len());
+    for key in keys {
+        let data_type = raw.schema().field_with_unqualified_name(key)?.data_type();
+        let key_expr = |side| mutation_key(column(side, key), data_type);
+        on.push(binary_expr(
+            key_expr("matched"),
             Operator::IsNotDistinctFrom,
-            column("refs", key),
-        )
-    });
+            key_expr("refs"),
+        ));
+    }
     matched
         .join_on(raw, JoinType::Inner, on)?
         .select(schema.fields().iter().map(|field| {
@@ -263,6 +270,44 @@ pub(crate) async fn plan_input(
             };
             column(side, field.name()).alias(field.name())
         }))
+}
+
+/// SQL equality collapses signed zeros. Paimon's row encoding orders them
+/// separately, so join floating keys by their physical bits, preserving nulls.
+fn mutation_key(column: Expr, data_type: &DataType) -> Expr {
+    let result = match data_type {
+        DataType::Float32 => DataType::UInt32,
+        DataType::Float64 => DataType::UInt64,
+        _ => return column,
+    };
+    create_udf(
+        "paimon_float_key_bits",
+        vec![data_type.clone()],
+        result,
+        Volatility::Immutable,
+        Arc::new(|args| {
+            let values = args[0].to_array(1)?;
+            let bits: ArrayRef = match values.data_type() {
+                DataType::Float32 => Arc::new(
+                    values
+                        .as_primitive::<Float32Type>()
+                        .unary::<_, UInt32Type>(f32::to_bits),
+                ),
+                DataType::Float64 => Arc::new(
+                    values
+                        .as_primitive::<Float64Type>()
+                        .unary::<_, UInt64Type>(f64::to_bits),
+                ),
+                other => {
+                    return Err(DataFusionError::Internal(format!(
+                        "Unexpected floating key type {other}"
+                    )))
+                }
+            };
+            Ok(ColumnarValue::Array(bits))
+        }),
+    )
+    .call(vec![column])
 }
 
 /// Identify passthrough view columns in the generated whole-row projection.
