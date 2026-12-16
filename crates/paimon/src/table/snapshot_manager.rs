@@ -32,11 +32,33 @@ const SNAPSHOT_PREFIX: &str = "snapshot-";
 const LATEST_HINT: &str = "LATEST";
 const EARLIEST_HINT: &str = "EARLIEST";
 
+/// Above this deduplicated ID count, `list_by_ids` lists existing snapshot IDs
+/// and intersects first so large `IN (...)` predicates full of expired IDs do
+/// not issue thousands of 404 point reads.
+const DIRECT_SNAPSHOT_LOOKUP_THRESHOLD: usize = 64;
+
 /// Bound concurrent snapshot reads to CPU count, mirroring Java `SnapshotManager`.
 fn snapshot_read_concurrency() -> usize {
     std::thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(4)
+}
+
+fn intersect_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Manager for snapshot files and REST catalog snapshot resolution.
@@ -271,7 +293,9 @@ impl SnapshotManager {
     /// Load snapshots for the given ids sorted by id ascending, skipping any
     /// snapshot that does not exist (e.g. concurrently expired).
     ///
-    /// Unlike [`Self::list_all`], this avoids listing the snapshot directory.
+    /// Small id sets are read directly without listing the snapshot directory.
+    /// Larger sets are intersected with [`Self::list_all_ids`] first so queries
+    /// containing many expired ids do not amplify object-store GET requests.
     pub async fn list_by_ids(
         &self,
         snapshot_ids: impl IntoIterator<Item = i64>,
@@ -282,6 +306,10 @@ impl SnapshotManager {
         }
         ids.sort_unstable();
         ids.dedup();
+        if ids.len() > DIRECT_SNAPSHOT_LOOKUP_THRESHOLD {
+            let existing = self.list_all_ids().await?;
+            ids = intersect_sorted(&ids, &existing);
+        }
         self.load_snapshots_sorted(ids).await
     }
 
@@ -1534,6 +1562,32 @@ mod tests {
         let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
         assert_eq!(ids, vec![1, 3, 5]);
         assert!(sm.list_by_ids(std::iter::empty()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_by_ids_large_set_intersects_with_existing_ids() {
+        let (file_io, sm) = setup("memory:/test_list_by_ids_large").await;
+        for id in [100, 200] {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+        // Unrequested corrupt snapshot must not be read.
+        file_io
+            .new_output(&sm.snapshot_path(300))
+            .unwrap()
+            .write(bytes::Bytes::from_static(b"corrupt"))
+            .await
+            .unwrap();
+
+        // Request > DIRECT_SNAPSHOT_LOOKUP_THRESHOLD ids, mostly expired/missing.
+        let mut requested: Vec<i64> = (1..=250).collect();
+        requested.push(100); // duplicate
+        let snaps = sm.list_by_ids(requested).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![100, 200]);
+
+        // All requested ids expired -> returns empty cleanly.
+        let expired: Vec<i64> = (1000..=1100).collect();
+        assert!(sm.list_by_ids(expired).await.unwrap().is_empty());
     }
 
     #[tokio::test]
