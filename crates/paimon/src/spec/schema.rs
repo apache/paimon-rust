@@ -2374,20 +2374,32 @@ impl Schema {
             return Ok(());
         }
 
+        // The combined BLOB set also includes descriptor and view columns.
+        // Validate them first so errors identify the option that declared them.
         let blob_descriptor_fields = core_options.blob_descriptor_fields();
-        let blob_view_fields = core_options.blob_view_fields();
-        let mut overlapping_fields = blob_view_fields
-            .intersection(&blob_descriptor_fields)
-            .cloned()
-            .collect::<Vec<_>>();
-        overlapping_fields.sort();
-        if let Some(field) = overlapping_fields.first() {
-            return Err(crate::Error::ConfigInvalid {
-                message: format!(
-                    "Field '{field}' in '{BLOB_VIEW_FIELD_OPTION}' can not also be in \
-                     '{BLOB_DESCRIPTOR_FIELD_OPTION}'."
-                ),
-            });
+        for (option_name, names) in [
+            (BLOB_DESCRIPTOR_FIELD_OPTION, &blob_descriptor_fields),
+            (BLOB_VIEW_FIELD_OPTION, &core_options.blob_view_fields()),
+        ] {
+            for name in names {
+                let scalar_blob = fields.iter().any(|field| {
+                    field.name() == name && matches!(field.data_type(), DataType::Blob(_))
+                });
+                if !scalar_blob {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: format!(
+                            "Field '{name}' in '{option_name}' must be a BLOB field in table schema. ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{BLOB_FIELD_OPTION}'."
+                        ),
+                    });
+                }
+                if option_name == BLOB_VIEW_FIELD_OPTION && blob_descriptor_fields.contains(name) {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: format!(
+                            "Field '{name}' in '{BLOB_VIEW_FIELD_OPTION}' can not also be in '{BLOB_DESCRIPTOR_FIELD_OPTION}'."
+                        ),
+                    });
+                }
+            }
         }
 
         for name in configured {
@@ -2397,23 +2409,6 @@ impl Schema {
                         "Field '{name}' in '{BLOB_FIELD_OPTION}' must be a BLOB, ARRAY<BLOB> or MAP<X, BLOB> field in table schema."
                     ),
                 });
-            }
-        }
-        for (option_name, names) in [
-            (BLOB_DESCRIPTOR_FIELD_OPTION, &blob_descriptor_fields),
-            (BLOB_VIEW_FIELD_OPTION, &blob_view_fields),
-        ] {
-            for name in names {
-                let scalar_blob = fields.iter().any(|field| {
-                    field.name() == name && matches!(field.data_type(), DataType::Blob(_))
-                });
-                if !scalar_blob {
-                    return Err(crate::Error::ConfigInvalid {
-                        message: format!(
-                            "Field '{name}' in '{option_name}' must be a scalar BLOB field in table schema. ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{BLOB_FIELD_OPTION}'."
-                        ),
-                    });
-                }
             }
         }
 
@@ -4427,9 +4422,23 @@ mod tests {
                 .build();
             assert!(
                 matches!(result, Err(crate::Error::ConfigInvalid { ref message })
-                if message.contains("scalar BLOB")),
+                if message.contains("must be a BLOB field in table schema")),
                 "{option} is scalar-only in Java: {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn missing_inline_blob_column_reports_the_declaring_option() {
+        for option in ["blob-descriptor-field", "blob-view-field"] {
+            let error = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option(option, "missing")
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains(&format!(
+                "Field 'missing' in '{option}' must be a BLOB field in table schema"
+            )));
         }
     }
 
