@@ -2318,6 +2318,16 @@ impl TableCommit {
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let base_data_files = if detect_conflicts {
+                    // A fast-forward can replace an earlier snapshot in the retry
+                    // history. Check retained index coverage against the same
+                    // snapshot as the index manifest, even after a lost commit.
+                    let retry_state = retry_state.filter(|_| {
+                        latest_snapshot
+                            .as_ref()
+                            .and_then(Snapshot::index_manifest)
+                            .is_none()
+                            || !entries.iter().any(deletes_tracked_rows)
+                    });
                     self.detect_commit_conflicts(
                         latest_snapshot,
                         retry_state,
@@ -2341,6 +2351,7 @@ impl TableCommit {
                         latest_snapshot,
                         entries,
                         IndexChanges::Direct {
+                            base: base_data_files.as_deref().unwrap_or_default(),
                             entries: new_index_entries,
                             check_from_snapshot: *check_from_snapshot,
                         },
@@ -4019,6 +4030,10 @@ impl CommitEntriesPlan {
             CommitEntriesPlan::Overwrite { .. } => CommitKind::OVERWRITE,
         }
     }
+}
+
+fn deletes_tracked_rows(entry: &ManifestEntry) -> bool {
+    *entry.kind() == FileKind::Delete && entry.file().first_row_id.is_some()
 }
 
 fn direct_commit_kind(

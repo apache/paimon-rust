@@ -35,11 +35,16 @@ pub(crate) fn is_data_evolution_normal_file(file: &DataFileMeta) -> bool {
         && !is_vector_store_file_name(&file.file_name)
 }
 
+/// Java DataEvolutionUtils.retrieveAnchorFile orders normal files by sequence and name.
+pub(crate) fn data_evolution_anchor_key(file: &DataFileMeta) -> (i64, &str) {
+    (file.max_sequence_number, file.file_name.as_str())
+}
+
 pub(crate) fn data_evolution_anchor_file(files: &[DataFileMeta]) -> crate::Result<&DataFileMeta> {
     files
         .iter()
         .filter(|file| is_data_evolution_normal_file(file))
-        .min_by_key(|file| (file.max_sequence_number, file.file_name.as_str()))
+        .min_by_key(|file| data_evolution_anchor_key(file))
         .ok_or_else(|| crate::Error::DataInvalid {
             message: "Data-evolution deletion vectors require a normal anchor file in each row range group.".to_string(),
             source: None,
