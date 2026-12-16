@@ -286,6 +286,23 @@ struct FailingSnapshotProvider {
 
 #[async_trait::async_trait]
 impl FileIOProvider for FailingSnapshotProvider {
+    async fn write_atomic_if_not_exists(
+        &self,
+        path: &str,
+        bytes: bytes::Bytes,
+    ) -> paimon::Result<Option<bool>> {
+        use std::io::Write;
+        let parent = Path::new(path).parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let mut staging = tempfile::NamedTempFile::new_in(parent).unwrap();
+        staging.write_all(&bytes).unwrap();
+        match staging.persist_noclobber(path) {
+            Ok(_) => Ok(Some(true)),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some(false)),
+            Err(e) => panic!("failed to publish test marker: {e}"),
+        }
+    }
+
     async fn create(&self, path: &str) -> paimon::Result<(opendal::Operator, String)> {
         if path == self.path {
             let calls = self.matching_calls.fetch_add(1, Ordering::SeqCst);
@@ -306,16 +323,54 @@ impl FileIOProvider for FailingSnapshotProvider {
 }
 
 #[tokio::test]
+async fn branch_uses_the_same_tag_read_for_the_copy_and_snapshot_selection() {
+    let (dir, table) = tagged_table().await;
+    let mut config = opendal_service_fs::FsConfig::default();
+    config.root = Some(table.location().into());
+    let provider = Arc::new(FailingSnapshotProvider {
+        operator: opendal::Operator::from_config(config).unwrap(),
+        kind: opendal::ErrorKind::Unexpected,
+        table_path: table.location().into(),
+        path: table.tag_manager().tag_path("base"),
+        allowed_calls: 1,
+        matching_calls: AtomicUsize::new(0),
+    });
+    let io = FileIOBuilder::new("file")
+        .with_provider(provider.clone())
+        .build()
+        .unwrap();
+    BranchManager::new(io, table.location().into())
+        .create_branch_from_tag("dev", "base")
+        .await
+        .unwrap();
+    assert_eq!(provider.matching_calls.load(Ordering::SeqCst), 1);
+    let root = dir.path().join("table");
+    assert_eq!(
+        std::fs::read(root.join("branch/branch-dev/tag/tag-base")).unwrap(),
+        std::fs::read(root.join("tag/tag-base")).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn tag_with_a_missing_schema_leaves_no_unreadable_branch() {
+    let (dir, table) = tagged_table().await;
+    std::fs::remove_file(dir.path().join("table/schema/schema-0")).unwrap();
+    let manager = BranchManager::new(table.file_io().clone(), table.location().into());
+    assert!(manager.create_branch_from_tag("dev", "base").await.is_err());
+    assert!(!manager.branch_exists("dev").await.unwrap());
+}
+
+#[tokio::test]
 async fn snapshot_storage_errors_are_propagated_without_fallback() {
     for kind in [
         opendal::ErrorKind::PermissionDenied,
         opendal::ErrorKind::Unexpected,
     ] {
-        // Fail existence checking, copying, reading the copied tag, or fallback writing.
+        // Fail existence checking, copying, tag writing, or fallback writing.
         for (missing_snapshot, path, allowed_calls) in [
             (false, "snapshot/snapshot-1", 0),
             (false, "snapshot/snapshot-1", 1),
-            (true, "branch/branch-dev/tag/tag-base", 1),
+            (true, "branch/branch-dev/tag/tag-base", 0),
             (true, "branch/branch-dev/snapshot/snapshot-1", 0),
         ] {
             let (dir, table) = tagged_table().await;
@@ -351,8 +406,7 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
                 if source.kind() == kind && source.to_string().contains("injected snapshot storage failure"))
             );
             assert!(provider.matching_calls.load(Ordering::SeqCst) > allowed_calls);
-            assert!(root.join("branch/branch-dev/tag/tag-base").is_file());
-            assert!(!root.join("branch/branch-dev/snapshot/snapshot-1").exists());
+            assert!(!root.join("branch/branch-dev").exists());
             assert_eq!(source_files(&root), before);
             assert_eq!(rows(&table).await, vec![(1, 10), (2, 20), (3, 30)]);
         }

@@ -926,9 +926,15 @@ async fn proc_create_branch(
         ));
     }
 
-    // The REST catalog owns branch metadata and must handle the mutation.
-    if let Some(rest_env) = table.rest_env() {
-        let identifier = rest_env.identifier();
+    // Let the owning catalog handle concurrent creates, including the
+    // filesystem catalog's conditional publication of a complete branch.
+    let identifier = table.rest_env().map(|env| env.identifier()).or_else(|| {
+        catalog
+            .as_any()
+            .is_some_and(|c| c.is::<paimon::FileSystemCatalog>())
+            .then(|| table.identifier())
+    });
+    if let Some(identifier) = identifier {
         // Check existence first, as the filesystem path does, so an existing
         // branch is a no-op without resolving the tag.
         if ignore_if_exists
@@ -946,6 +952,9 @@ async fn proc_create_branch(
             Ok(()) => ok_result(ctx),
             // The branch may have been created concurrently after the check.
             Err(paimon::Error::BranchAlreadyExist { .. }) if ignore_if_exists => ok_result(ctx),
+            Err(paimon::Error::TagNotExist { tag_name }) => Err(DataFusionError::Execution(
+                format!("Tag '{tag_name}' does not exist."),
+            )),
             Err(error) => Err(to_datafusion_error(error)),
         };
     }
@@ -989,6 +998,18 @@ async fn proc_rename_branch(
         ));
     }
 
+    if !table.is_main_branch() {
+        return Err(DataFusionError::NotImplemented(
+            "rename_branch requires a main-branch source table".to_string(),
+        ));
+    }
+    if to_branch.contains('$') {
+        return Err(DataFusionError::Plan(format!(
+            "Branch name '{to_branch}' cannot contain the SQL suffix delimiter '$'"
+        )));
+    }
+    BranchManager::ensure_branch_deletable(table.schema().options(), from_branch)
+        .map_err(to_datafusion_error)?;
     let bm = BranchManager::new(table.file_io().clone(), table.location().to_string());
     bm.rename_branch(from_branch, to_branch)
         .await
@@ -1005,14 +1026,14 @@ async fn proc_delete_branch(
     let table = get_table(catalog, catalog_name, args).await?;
     let branch_str = require_arg(args, "branch")?;
 
-    // REST branch endpoints address branches through the main table.
-    let rest_identifier = table.rest_env().map(|env| env.identifier());
-    if rest_identifier.is_some() && !table.is_main_branch() {
+    // Deletion affects the whole table and must use the main schema's scan options.
+    if !table.is_main_branch() {
         return Err(DataFusionError::NotImplemented(
             "delete_branch requires a main-branch source table".to_string(),
         ));
     }
 
+    let rest_identifier = table.rest_env().map(|env| env.identifier());
     let bm = BranchManager::new(table.file_io().clone(), table.location().to_string());
     let options = table.schema().options();
     // Java `Table.deleteBranches` splits on comma and passes each token through

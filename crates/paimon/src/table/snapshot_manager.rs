@@ -323,11 +323,51 @@ impl SnapshotManager {
             source: Some(Box::new(e)),
         })?;
 
-        if !self
-            .file_io
-            .write_atomic_if_not_exists(&target_path, bytes::Bytes::from(json))
-            .await?
-        {
+        let file_io = self.file_io.clone();
+        let initial = snapshot.id() == 1 && file_io.create_static(&target_path).is_ok();
+        let publish = async move {
+            file_io
+                .write_atomic_if_not_exists(&target_path, bytes::Bytes::from(json))
+                .await
+        };
+        let published = if initial {
+            let mut schemas =
+                super::SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+            if self.branch != DEFAULT_MAIN_BRANCH {
+                schemas = schemas.with_branch(&self.branch);
+            }
+            // Standalone snapshot managers can be used without schema files.
+            if self
+                .file_io
+                .exists(&schemas.schema_path(snapshot.schema_id()))
+                .await?
+            {
+                let schema_id = snapshot.schema_id();
+                schemas
+                    .clone()
+                    .with_initial_layout_lock(async move {
+                        if let Some(latest) = schemas.latest().await? {
+                            if latest.id() != schema_id {
+                                let prepared = schemas.schema(schema_id).await?;
+                                if latest.partition_keys() != prepared.partition_keys()
+                                    || latest.primary_keys().is_empty()
+                                        != prepared.primary_keys().is_empty()
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        publish.await
+                    })
+                    .await?
+                    .unwrap_or(false)
+            } else {
+                publish.await?
+            }
+        } else {
+            publish.await?
+        };
+        if !published {
             return Ok(false);
         }
 

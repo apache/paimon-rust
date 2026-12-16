@@ -787,6 +787,16 @@ impl FileIO {
         Ok(())
     }
 
+    /// Evict cached bytes and lengths when metadata paths can be reused.
+    pub(crate) async fn invalidate_cached_prefix(&self, path: &str) -> Result<()> {
+        if let Some(cache) = &self.cache {
+            if let Some(key) = self.create_with_cache_path(path).await?.2 {
+                cache.invalidate_prefix(&key).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Make the given file and all non-existent parents into directories.
     ///
     /// Has the semantics of Unix 'mkdir -p'. Existence of the directory hierarchy is not an error.
