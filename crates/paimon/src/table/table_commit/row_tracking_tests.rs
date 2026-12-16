@@ -393,10 +393,26 @@ async fn preassigned_appends_fill_gaps_below_next_row_id() {
     }
 }
 
-fn global_index_message(first: i64) -> CommitMessage {
+async fn global_index_message(commit: &TableCommit, first: i64, rows: i64) -> CommitMessage {
+    use crate::btree::{BTreeIndexWriter, BlockCompressionType};
+    use crate::spec::DataEvolutionIndexSourceMeta;
+
     let mut message = CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![]);
-    let mut index = test_global_index_file("id.index", 0, first, first + 1);
+    let name = format!("id-{first}.index");
+    let mut index = test_global_index_file(&name, 0, first, first + rows - 1);
+    let io = commit.table.file_io();
+    let path = format!("{}/index/{name}", commit.table.location());
+    let output = io.new_output(&path).unwrap().writer().await.unwrap();
+    let mut writer = BTreeIndexWriter::new(output, 64, BlockCompressionType::None);
+    for row in 0..rows {
+        writer.write(Some(&(row as i32).to_le_bytes()), row).await.unwrap();
+    }
+    let bounds = writer.finish().await.unwrap().meta;
     index.index_type = "btree".into();
+    index.file_size = io.get_status(&path).await.unwrap().size as i64;
+    let meta = index.global_index_meta.as_mut().unwrap();
+    meta.source_meta = Some(DataEvolutionIndexSourceMeta::new(1).unwrap().serialize());
+    meta.index_meta = Some(bounds.serialize());
     message.new_index_files.push(index);
     message
 }
@@ -416,7 +432,7 @@ async fn adding_a_global_index_checks_preassigned_appends_for_missing_rows() {
     let result = commit
         .commit(vec![
             preassigned_append("gap.parquet", 0),
-            global_index_message(5),
+            global_index_message(&commit, 5, 2).await,
         ])
         .await;
     assert!(matches!(
@@ -442,7 +458,7 @@ async fn global_index_requires_rows_in_the_previous_snapshot() {
 
     let append = preassigned_append("next.parquet", 7);
     let error = commit
-        .commit(vec![append.clone(), global_index_message(7)])
+        .commit(vec![append.clone(), global_index_message(&commit, 7, 2).await])
         .await
         .unwrap_err();
     assert!(
@@ -454,7 +470,7 @@ async fn global_index_requires_rows_in_the_previous_snapshot() {
     assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
 
     commit
-        .commit(vec![append, global_index_message(5)])
+        .commit(vec![append, global_index_message(&commit, 5, 2).await])
         .await
         .unwrap();
     let latest = latest_snapshot(&io, path).await.unwrap();
@@ -520,10 +536,7 @@ async fn preassigned_appends_preserve_indexes_on_existing_rows() {
         base.file_source = Some(0);
         base.first_row_id = Some(2);
         commit.commit(vec![message(vec![base])]).await.unwrap();
-        let mut indexes = message(vec![]);
-        let mut index = test_global_index_file("id.index", 0, 2, 11);
-        index.index_type = "btree".into();
-        indexes.new_index_files.push(index);
+        let indexes = global_index_message(&commit, 2, 10).await;
         commit.commit(vec![indexes]).await.unwrap();
         let indexed = latest_snapshot(&io, &path).await.unwrap();
         assert!(indexed.index_manifest().is_some());
