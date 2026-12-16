@@ -59,7 +59,7 @@ use crate::table::{datafusion_read_fields, PaimonTableProvider};
 use crate::table_function_args::{
     extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
 };
-use crate::table_loader::load_data_table_for_read;
+use crate::table_loader::load_search_table;
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "vector_search";
@@ -259,16 +259,7 @@ impl TableFunctionImpl for VectorSearchFunction {
         let dynamic_options = self.dynamic_options.read().unwrap().clone();
         let table = block_on_with_runtime(
             async move {
-                let table = load_data_table_for_read(&catalog, &identifier, FUNCTION_NAME).await?;
-                let table = if dynamic_options.is_empty() {
-                    table
-                } else {
-                    table
-                        .copy_with_time_travel(dynamic_options)
-                        .await
-                        .map_err(to_datafusion_error)?
-                };
-                Ok::<_, DataFusionError>(table)
+                load_search_table(&catalog, &identifier, FUNCTION_NAME, dynamic_options).await
             },
             "vector_search: catalog access thread panicked",
         )?;

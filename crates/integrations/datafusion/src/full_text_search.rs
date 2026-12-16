@@ -46,7 +46,7 @@ use crate::table::{PaimonScanBuilder, PaimonTableProvider};
 use crate::table_function_args::{
     extract_int_literal, extract_string_literal, parse_table_identifier,
 };
-use crate::table_loader::load_data_table_for_read;
+use crate::table_loader::load_search_table;
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "full_text_search";
@@ -57,9 +57,27 @@ pub fn register_full_text_search(
     catalog: Arc<dyn Catalog>,
     default_database: &str,
 ) {
+    register_full_text_search_with_dynamic_options(
+        ctx,
+        catalog,
+        default_database,
+        Default::default(),
+    );
+}
+
+pub(crate) fn register_full_text_search_with_dynamic_options(
+    ctx: &SessionContext,
+    catalog: Arc<dyn Catalog>,
+    default_database: &str,
+    dynamic_options: DynamicOptions,
+) {
     ctx.register_udtf(
         "full_text_search",
-        Arc::new(FullTextSearchFunction::new(catalog, default_database)),
+        Arc::new(FullTextSearchFunction::new_with_dynamic_options(
+            catalog,
+            default_database,
+            dynamic_options,
+        )),
     );
 }
 
@@ -124,15 +142,7 @@ impl TableFunctionImpl for FullTextSearchFunction {
         let dynamic_options = self.dynamic_options.read().unwrap().clone();
         let table = block_on_with_runtime(
             async move {
-                let table = load_data_table_for_read(&catalog, &identifier, FUNCTION_NAME).await?;
-                if dynamic_options.is_empty() {
-                    Ok(table)
-                } else {
-                    table
-                        .copy_with_time_travel(dynamic_options)
-                        .await
-                        .map_err(to_datafusion_error)
-                }
+                load_search_table(&catalog, &identifier, FUNCTION_NAME, dynamic_options).await
             },
             "full_text_search: catalog access thread panicked",
         )?;
