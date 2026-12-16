@@ -3410,7 +3410,7 @@ impl TableCommit {
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
                     return Err(crate::Error::DataInvalid {
-                        message: "For Data Evolution table, multiple MERGE INTO operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
+                        message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
                         source: None,
                     });
                 }
@@ -6807,7 +6807,7 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("multiple MERGE INTO operations have encountered conflicts"),
+            err_msg.contains("multiple 'MERGE INTO' operations have encountered conflicts"),
             "expected row-id/column conflict, got: {err_msg}"
         );
         assert_eq!(latest_snapshot(&file_io, table_path).await.unwrap().id(), 2);

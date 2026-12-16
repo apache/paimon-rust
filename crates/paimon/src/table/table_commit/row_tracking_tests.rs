@@ -511,7 +511,7 @@ async fn row_tracking_historical_partial_delete_checks_updated_columns() {
             assert!(
                 error
                     .to_string()
-                    .contains("multiple MERGE INTO operations have encountered conflicts"),
+                    .contains("multiple 'MERGE INTO' operations have encountered conflicts"),
                 "{error}"
             );
             3
@@ -548,7 +548,7 @@ async fn row_tracking_partial_delete_checks_concurrent_updated_columns() {
             assert!(
                 error
                     .to_string()
-                    .contains("multiple MERGE INTO operations have encountered conflicts"),
+                    .contains("multiple 'MERGE INTO' operations have encountered conflicts"),
                 "{error}"
             );
             3
