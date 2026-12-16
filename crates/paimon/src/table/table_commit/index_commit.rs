@@ -34,6 +34,7 @@ pub(super) enum IndexChanges<'a> {
     Direct {
         base: &'a [ManifestEntry],
         entries: &'a [IndexManifestEntry],
+        row_id_updates: &'a [&'a ManifestEntry],
         check_from_snapshot: Option<i64>,
     },
     Overwrite {
@@ -132,9 +133,9 @@ impl TableCommit {
         )
         .await?;
         let mut updates = Cow::Borrowed(explicit);
-        if !overwrite {
+        if let IndexChanges::Direct { row_id_updates, .. } = changes {
             let invalidated = self
-                .global_index_update_entries(&previous, data_entries, explicit)
+                .global_index_update_entries(&previous, row_id_updates, explicit)
                 .await?;
             if !invalidated.is_empty() {
                 updates.to_mut().extend(invalidated);
