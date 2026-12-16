@@ -30,6 +30,7 @@ use super::global_index_types::normalize_queryable_global_index_type;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
+use super::source::is_data_evolution_normal_file as is_normal_data_file;
 use super::stats_filter::{
     data_evolution_group_matches_predicates_for_table, data_file_matches_predicates_for_table,
     data_file_matches_predicates_with_key_stats, group_by_overlapping_row_id, ResolvedStatsSchema,
@@ -965,14 +966,6 @@ fn is_system_field_name(name: &str) -> bool {
         name,
         ROW_ID_FIELD_NAME | SEQUENCE_NUMBER_FIELD_NAME | VALUE_KIND_FIELD_NAME
     )
-}
-
-fn is_vector_store_file_name(file_name: &str) -> bool {
-    file_name.to_ascii_lowercase().contains(".vector.")
-}
-
-pub(super) fn is_normal_data_file(file: &DataFileMeta) -> bool {
-    !is_blob_or_video_file_name(&file.file_name) && !is_vector_store_file_name(&file.file_name)
 }
 
 type DataFileFieldIdsCache = HashMap<(i64, Option<Vec<String>>), HashSet<i32>>;

@@ -35,6 +35,35 @@ pub(crate) fn is_data_evolution_normal_file(file: &DataFileMeta) -> bool {
         && !is_vector_store_file_name(&file.file_name)
 }
 
+/// A group from `group_by_overlapping_row_id` has no holes. Without a
+/// normal file, differently rolled column files can each cover only part of it.
+pub(crate) fn column_update_range(files: &[DataFileMeta]) -> crate::Result<RowRange> {
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    for file in files {
+        let (start, end) = file
+            .row_id_range()
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("Invalid update row range for {}", file.file_name),
+                source: None,
+            })?;
+        first = first.min(start);
+        last = last.max(end);
+    }
+    if first > last
+        || last
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(1))
+            .is_none()
+    {
+        return Err(crate::Error::DataInvalid {
+            message: "Invalid column update row range".into(),
+            source: None,
+        });
+    }
+    Ok(RowRange::new(first, last))
+}
+
 /// Java DataEvolutionUtils.retrieveAnchorFile orders normal files by sequence and name.
 pub(crate) fn data_evolution_anchor_key(file: &DataFileMeta) -> (i64, &str) {
     (file.max_sequence_number, file.file_name.as_str())
@@ -899,8 +928,8 @@ impl DataSplit {
     /// Available when all files have `first_row_id` set. This is used for
     /// data evolution mode where files may have overlapping row ID ranges.
     ///
-    /// The algorithm merges overlapping ranges and takes the max row count
-    /// from each group (since overlapping files share some rows).
+    /// Normally the longest file anchors a group. A streaming column-only
+    /// group instead spans the union of its overlapping row-ID ranges.
     ///
     /// Reference: [DataSplit.dataEvolutionMergedRowCount()](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java#L174)
     fn data_evolution_merged_row_count(&self) -> Option<i64> {
@@ -913,12 +942,16 @@ impl DataSplit {
             return Some(0);
         }
 
-        // Merge overlapping row ID ranges and compute max row_count per group
         let groups = group_by_overlapping_row_id(self.data_files.to_vec());
-        let mut sum: i64 = groups
-            .iter()
-            .map(|group| group.iter().map(|f| f.row_count).max().unwrap_or(0))
-            .sum();
+        let mut sum = 0i64;
+        for group in &groups {
+            let count = if self.is_streaming && !group.iter().any(is_data_evolution_normal_file) {
+                column_update_range(group).ok()?.count()
+            } else {
+                group.iter().map(|f| f.row_count).max()?
+            };
+            sum = sum.checked_add(count)?;
+        }
         if let Some(deletion_files) = &self.data_deletion_files {
             for deletion_file in deletion_files.iter().flatten() {
                 sum -= deletion_file.cardinality()?;

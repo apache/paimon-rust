@@ -25,7 +25,6 @@ use super::data_file_reader::{
     DataFileReadTiming, DataFileReader,
 };
 use super::read_limit::take_limited_batch;
-use super::table_scan::is_normal_data_file;
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::FilePredicates;
 use crate::arrow::format::MosaicPrefetchOptions;
@@ -36,11 +35,13 @@ use crate::file_index::file_index_result::FileIndexResult;
 use crate::io::FileIO;
 use crate::spec::{
     BlobDescriptor, BlobViewStruct, CoreOptions, DataField, DataFileMeta, DataType, Predicate,
-    VideoFrameDescriptor, ROW_ID_FIELD_NAME,
+    VideoFrameDescriptor, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID,
 };
 use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
 use crate::table::schema_manager::SchemaManager;
-use crate::table::source::any_range_overlaps_file;
+use crate::table::source::{
+    any_range_overlaps_file, column_update_range, is_data_evolution_normal_file,
+};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{ArrowRecordBatchStream, RESTEnv, RowRange, Table};
 use crate::{DataSplit, Error};
@@ -606,7 +607,7 @@ impl DataEvolutionReader {
                     if remaining == Some(0) {
                         break 'splits;
                     }
-                    let column_updates = split.is_streaming() && !files.iter().any(is_normal_data_file);
+                    let column_updates = split.is_streaming() && !files.iter().any(is_data_evolution_normal_file);
                     if !column_updates && is_raw_convertible(&files) {
                         for file_meta in files {
                             if remaining == Some(0) {
@@ -759,7 +760,7 @@ impl DataEvolutionReader {
                     } else {
                         let prepared_group = if column_updates {
                             PreparedMergeGroup::column_updates(files)?
-                        } else if !files.iter().any(is_normal_data_file) &&
+                        } else if !files.iter().any(is_data_evolution_normal_file) &&
                             CoreOptions::new(&self.table_options).incremental_or_creation_time_option().is_some() {
                             PreparedMergeGroup::from_column_files(normalize_merge_group(files)?)?
                         } else {
@@ -1193,28 +1194,7 @@ impl DataEvolutionReader {
         // resolution is intentionally deferred to `finish_wide_batch`, where
         // the reader can filter first when predicates do not depend on fields
         // whose values would be transformed by resolution.
-        let mut read_type = self.wide_file_read_type.clone();
-        // A column-only delta has no stored sequence column. Its version
-        // comes from the latest update covering each selected row ID.
-        let sequence =
-            if split.is_streaming() && !prepared_group.files.iter().any(is_normal_data_file) {
-                read_type
-                    .iter()
-                    .position(|f| f.id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID)
-            } else {
-                None
-            };
-        let sequence = if let Some(index) = sequence {
-            let schema = crate::arrow::build_read_arrow_schema(&read_type)?;
-            read_type.remove(index);
-            Some((
-                index,
-                schema,
-                prepared_group.update_sequences(row_ranges.clone()),
-            ))
-        } else {
-            None
-        };
+        let read_type = self.wide_file_read_type.clone();
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
         let mut blob_inline_fields = self.blob_descriptor_fields.clone();
@@ -1232,7 +1212,7 @@ impl DataEvolutionReader {
         let merge_batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
         let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
 
-        let stream: ArrowRecordBatchStream = try_stream! {
+        Ok(try_stream! {
             let (file_infos, file_schema_nested_enabled) = load_file_infos(
                 &schema_manager,
                 table_schema_id,
@@ -1469,22 +1449,7 @@ impl DataEvolutionReader {
                 yield merged;
             }
         }
-        .boxed();
-        let Some((index, schema, mut values)) = sequence else {
-            return Ok(stream);
-        };
-        Ok(stream
-            .map(move |batch| {
-                let batch = batch?;
-                let column = Int64Array::from(
-                    values
-                        .by_ref()
-                        .take(batch.num_rows())
-                        .collect::<crate::Result<Vec<_>>>()?,
-                );
-                insert_column_at(batch, Arc::new(column), index, &schema)
-            })
-            .boxed())
+        .boxed())
     }
 }
 
@@ -2100,44 +2065,34 @@ fn open_source_stream(
             row_ranges.as_deref(),
             anchor_deletion_vector.map(|context| context.deletion_vector.as_ref()),
         )?;
-        // The normal file owns the logical rows. A compacted normal file can
-        // span rows appended without this BLOB column, even on a full scan.
+        // A compacted file or column-only delta can span rows that do not
+        // have a BLOB value. The sequence itself is never NULL.
         let expected_range = bunch.expected_range()?;
+        let selected = selected_ranges
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&expected_range));
+        let uncovered_ranges =
+            crate::table::source::exclude_row_ranges(selected, bunch.logical_ranges());
+        if !uncovered_ranges.is_empty()
+            && read_fields.iter().any(|field| {
+                field.id() != SEQUENCE_NUMBER_FIELD_ID && !field.data_type().is_nullable()
+            })
         {
-            let selected_ranges = selected_ranges
-                .as_deref()
-                .unwrap_or(std::slice::from_ref(&expected_range));
-            let uncovered_ranges =
-                crate::table::source::exclude_row_ranges(selected_ranges, bunch.logical_ranges());
-            if !uncovered_ranges.is_empty() {
-                if read_fields
-                    .iter()
-                    .any(|field| !field.data_type().is_nullable())
-                {
-                    return Err(Error::DataInvalid {
-                        message: format!(
-                            "Cannot NULL-fill uncovered ranges {uncovered_ranges:?} for non-nullable BLOB field"
-                        ),
-                        source: None,
-                    });
-                }
-                return blob_fallback::read(
-                    split,
-                    bunch.clone(),
-                    read_fields.clone(),
-                    row_ranges,
-                    batch_size,
-                    file_io,
-                    blob_as_descriptor,
-                    blob_parallelism,
-                    CoreOptions::new(&table_options).blob_read_verify_crc()?,
-                    anchor_deletion_vector.cloned(),
-                );
-            }
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "Cannot NULL-fill uncovered ranges {uncovered_ranges:?} for non-nullable BLOB field"
+                ),
+                source: None,
+            });
         }
-
-        // A single sequence group has no fallback work, so keep per-file lazy streaming.
-        if !bunch.can_read_sequentially() {
+        // Even a single version can contain placeholders. The fallback
+        // reader must resolve them when this bunch provides row tracking.
+        if !uncovered_ranges.is_empty()
+            || !bunch.can_read_sequentially()
+            || read_fields
+                .iter()
+                .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID)
+        {
             return blob_fallback::read(
                 split,
                 bunch.clone(),
@@ -2173,6 +2128,28 @@ fn open_source_stream(
     .with_read_timing(read_timing);
 
     match source {
+        FieldSource::UpdateSequence {
+            updates,
+            range,
+            read_fields,
+        } => {
+            let schema = crate::arrow::build_read_arrow_schema(read_fields)?;
+            let mut values = update_sequences(updates.clone(), range.clone(), row_ranges);
+            let batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
+            Ok(try_stream! {
+                loop {
+                    let batch = values.by_ref().take(batch_size).collect::<crate::Result<Vec<_>>>()?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    yield RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(batch))])
+                        .map_err(|e| Error::UnexpectedError {
+                            message: format!("Failed to build sequence number batch: {e}"),
+                            source: Some(Box::new(e)),
+                        })?;
+                }
+            }.boxed())
+        }
         FieldSource::VectorVersions {
             files,
             first,
@@ -2434,9 +2411,12 @@ async fn read_anchor_deletion_vector(
     split: &DataSplit,
     files: &[DataFileMeta],
 ) -> crate::Result<Option<DeletionVectorContext>> {
-    if split
-        .data_deletion_files()
-        .is_none_or(|files| files.iter().all(Option::is_none))
+    if split.data_deletion_files().is_none()
+        || (split.is_streaming()
+            && !files.iter().any(is_data_evolution_normal_file)
+            && files
+                .iter()
+                .all(|file| split.deletion_file_for_data_file(file).is_none()))
     {
         return Ok(None);
     }
@@ -2625,72 +2605,12 @@ impl PreparedMergeGroup {
     /// only column updates spans their union, even for a metadata-only read.
     fn column_updates(files: Vec<DataFileMeta>) -> crate::Result<Self> {
         let files = normalize_merge_group(files)?;
-        let mut first = i64::MAX;
-        let mut last = i64::MIN;
-        for file in &files {
-            let (start, end) = file.row_id_range().ok_or_else(|| Error::DataInvalid {
-                message: format!("Invalid update row range for {}", file.file_name),
-                source: None,
-            })?;
-            first = first.min(start);
-            last = last.max(end);
-        }
-        let logical_row_count = last
-            .checked_sub(first)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Error::DataInvalid {
-                message: "Invalid column update row range".into(),
-                source: None,
-            })?;
+        let range = column_update_range(&files)?;
         Ok(Self {
             files,
-            first_row_id: first,
-            logical_row_count,
+            first_row_id: range.from(),
+            logical_row_count: range.count(),
         })
-    }
-
-    fn update_sequences(
-        &self,
-        selection: Option<Vec<RowRange>>,
-    ) -> impl Iterator<Item = crate::Result<i64>> + 'static {
-        let mut updates: Vec<_> = self
-            .files
-            .iter()
-            .filter_map(|file| {
-                file.row_id_range()
-                    .map(|(first, last)| (first, file.max_sequence_number, last))
-            })
-            .collect();
-        updates.sort_unstable();
-        let mut updates = updates.into_iter().peekable();
-        let mut active = std::collections::BinaryHeap::new();
-        let group = RowRange::new(
-            self.first_row_id,
-            self.first_row_id + (self.logical_row_count - 1),
-        );
-        let ranges = match selection {
-            Some(ranges) => intersect_local_ranges(&ranges, &[group]),
-            None => vec![group],
-        };
-        ranges
-            .into_iter()
-            .flat_map(|range| range.from()..=range.to())
-            .map(move |id| {
-                while let Some((_, sequence, last)) = updates.next_if(|(first, _, _)| *first <= id)
-                {
-                    active.push((sequence, last));
-                }
-                while active.peek().is_some_and(|(_, last)| *last < id) {
-                    active.pop();
-                }
-                active
-                    .peek()
-                    .map(|(sequence, _)| *sequence)
-                    .ok_or_else(|| Error::DataInvalid {
-                        message: format!("Missing column update for row ID {id}"),
-                        source: None,
-                    })
-            })
     }
 
     fn new(files: &[DataFileMeta]) -> crate::Result<Self> {
@@ -2923,7 +2843,11 @@ fn build_source_plan_with_row_id_pushdown(
         nested_enabled,
     } = context;
     let mut sources = Vec::new();
-    let versioned_vectors = vector_versions::required(prepared_group, file_infos);
+    let column_only = !prepared_group
+        .files
+        .iter()
+        .any(is_data_evolution_normal_file);
+    let versioned_vectors = vector_versions::required(prepared_group, file_infos, column_only);
     let mut normal_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
@@ -3047,6 +2971,13 @@ fn build_source_plan_with_row_id_pushdown(
                 data_fields: info.data_fields.clone(),
                 read_fields: Vec::new(),
             });
+            // Java rowTypeWithRowTracking adds this metadata provider even
+            // when write_cols omits the physical sequence column. The newest
+            // normal file supplies the group version, independently of the
+            // requested data columns.
+            normal_providers
+                .entry(SEQUENCE_NUMBER_FIELD_ID)
+                .or_insert(source_idx);
             for &field_id in &info.field_ids {
                 // first normal file that carries the id wins (preserve existing semantics)
                 normal_providers.entry(field_id).or_insert(source_idx);
@@ -3054,20 +2985,46 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
-    // Java adds row tracking to every bunch. The first normal file is
-    // newest. A column-only window falls back to the first BLOB or vector.
-    if !sources.is_empty() {
-        let index = sources
+    // Java adds row tracking to every field bunch. Without a normal file,
+    // the first BLOB bunch precedes the vectors, whose keys are sorted by
+    // schema, format and normalized write columns. A BLOB fallback must
+    // resolve the sequence and the value together, including explicit NULLs.
+    if column_only
+        && read_type
             .iter()
-            .position(|source| {
-                matches!(
-                    source,
-                    FieldSource::DataFile { .. } | FieldSource::BlobBunch { .. }
-                )
-            })
-            .unwrap_or(0);
-        normal_providers.insert(crate::spec::SEQUENCE_NUMBER_FIELD_ID, index);
+            .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID)
+    {
+        let first_blob = first_blob_source(&blob_source_indices);
+        let first_vector = vector_bunch_indices.iter().min_by_key(|(key, _)| *key);
+        let provider = match (first_blob, first_vector) {
+            (Some(index), _) if prepared_group.files.len() > 1 => index,
+            (None, Some((_, &index))) => index,
+            _ => {
+                // A single dedicated file provides its own file sequence. For
+                // versioned vectors the first provider can change per row range.
+                let range = column_update_range(&prepared_group.files)?;
+                let updates = prepared_group
+                    .files
+                    .iter()
+                    .zip(file_infos)
+                    .map(|(file, info)| {
+                        let projected = read_type.iter().any(|f| info.field_ids.contains(&f.id()));
+                        let (first, last) = file.row_id_range().expect("validated column update");
+                        (first, projected, file.max_sequence_number, last)
+                    })
+                    .collect();
+                let index = sources.len();
+                sources.push(FieldSource::UpdateSequence {
+                    updates,
+                    range,
+                    read_fields: Vec::new(),
+                });
+                index
+            }
+        };
+        normal_providers.insert(SEQUENCE_NUMBER_FIELD_ID, provider);
     }
+
     let mut column_plan = Vec::with_capacity(read_type.len());
     let mut nested_plan = Vec::with_capacity(read_type.len());
     for field in read_type {
@@ -3172,30 +3129,14 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
-    for (index, source) in sources.iter_mut().enumerate() {
+    for source in &mut sources {
         if let FieldSource::BlobBunch {
             bunch, read_fields, ..
         } = source
         {
             bunch.finalize()?;
-            // With overlapping versions, even a sequence-only projection
-            // must resolve placeholders to find the winning physical file.
-            if !bunch.can_read_sequentially()
-                && matches!(read_fields.as_slice(), [f] if f.id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID)
-            {
-                if let Some(field) = table_fields
-                    .iter()
-                    .find(|field| blob_source_indices.get(&field.id()) == Some(&index))
-                {
-                    read_fields.push(field.clone());
-                }
-            }
             if !read_fields.is_empty() && !row_id_pushdown {
-                if is_blob_or_video_file_name(&prepared_group.files[0].file_name) {
-                    bunch.validate_logical_range()?;
-                } else {
-                    bunch.validate_anchor_bounds()?;
-                }
+                bunch.validate_anchor_bounds()?;
             }
         }
     }
@@ -3243,8 +3184,64 @@ fn resolve_blob_field_id(file: &DataFileMeta, info: &ResolvedFileInfo) -> crate:
     Ok(info.field_ids[0])
 }
 
+/// Java `splitFieldBunches` iterates a default `HashMap<Integer, BlobFileBunch>`.
+/// Match the JDK bucket order for field IDs, preserving insertion order on ties.
+fn first_blob_source(sources: &HashMap<i32, usize>) -> Option<usize> {
+    let capacity = (sources.len() * 4).div_ceil(3).next_power_of_two().max(16);
+    sources
+        .iter()
+        .map(|(&id, &source)| {
+            let hash = id as u32;
+            let bucket = (hash ^ (hash >> 16)) as usize & (capacity - 1);
+            (bucket, source)
+        })
+        .min()
+        .map(|(_, source)| source)
+}
+
+// The first active projected vector provider wins in each range. Where
+// no projected vector is populated, Java retains the newest active file.
+fn update_sequences(
+    mut updates: Vec<(i64, bool, i64, i64)>,
+    range: RowRange,
+    selection: Option<Vec<RowRange>>,
+) -> impl Iterator<Item = crate::Result<i64>> {
+    updates.sort_unstable();
+    let mut updates = updates.into_iter().peekable();
+    let mut active = std::collections::BinaryHeap::new();
+    let ranges = match selection {
+        Some(ranges) => intersect_local_ranges(&ranges, &[range]),
+        None => vec![range],
+    };
+    ranges
+        .into_iter()
+        .flat_map(|range| range.from()..=range.to())
+        .map(move |id| {
+            while let Some((_, preferred, sequence, last)) =
+                updates.next_if(|(first, ..)| *first <= id)
+            {
+                active.push((preferred, sequence, last));
+            }
+            while active.peek().is_some_and(|(_, _, last)| *last < id) {
+                active.pop();
+            }
+            active
+                .peek()
+                .map(|(_, sequence, _)| *sequence)
+                .ok_or_else(|| Error::DataInvalid {
+                    message: format!("Missing column update for row ID {id}"),
+                    source: None,
+                })
+        })
+}
+
 #[derive(Debug, Clone)]
 enum FieldSource {
+    UpdateSequence {
+        updates: Vec<(i64, bool, i64, i64)>,
+        range: RowRange,
+        read_fields: Vec<DataField>,
+    },
     VectorVersions {
         files: Vec<DataFileMeta>,
         first: i64,
@@ -3270,7 +3267,8 @@ enum FieldSource {
 impl FieldSource {
     fn read_fields(&self) -> &[DataField] {
         match self {
-            FieldSource::VectorVersions { read_fields, .. }
+            FieldSource::UpdateSequence { read_fields, .. }
+            | FieldSource::VectorVersions { read_fields, .. }
             | FieldSource::DataFile { read_fields, .. }
             | FieldSource::VectorBunch { read_fields, .. }
             | FieldSource::BlobBunch { read_fields, .. } => read_fields,
@@ -3279,7 +3277,8 @@ impl FieldSource {
 
     fn add_read_field(&mut self, field: DataField) -> usize {
         let read_fields = match self {
-            FieldSource::VectorVersions { read_fields, .. }
+            FieldSource::UpdateSequence { read_fields, .. }
+            | FieldSource::VectorVersions { read_fields, .. }
             | FieldSource::DataFile { read_fields, .. }
             | FieldSource::VectorBunch { read_fields, .. }
             | FieldSource::BlobBunch { read_fields, .. } => read_fields,
@@ -3298,7 +3297,8 @@ impl FieldSource {
     fn blob_bunch_mut(&mut self) -> Option<&mut BlobBunch> {
         match self {
             FieldSource::BlobBunch { bunch, .. } => Some(bunch),
-            FieldSource::VectorVersions { .. }
+            FieldSource::UpdateSequence { .. }
+            | FieldSource::VectorVersions { .. }
             | FieldSource::DataFile { .. }
             | FieldSource::VectorBunch { .. } => None,
         }
@@ -3307,7 +3307,8 @@ impl FieldSource {
     fn vector_bunch_mut(&mut self) -> Option<&mut VectorBunch> {
         match self {
             FieldSource::VectorBunch { bunch, .. } => Some(bunch),
-            FieldSource::VectorVersions { .. }
+            FieldSource::UpdateSequence { .. }
+            | FieldSource::VectorVersions { .. }
             | FieldSource::DataFile { .. }
             | FieldSource::BlobBunch { .. } => None,
         }
@@ -3806,6 +3807,8 @@ fn normalize_merge_group(files: Vec<DataFileMeta>) -> crate::Result<Vec<DataFile
 
 #[cfg(test)]
 mod tests {
+    mod incremental;
+
     use super::*;
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
@@ -4565,16 +4568,9 @@ mod tests {
 
     #[test]
     fn test_column_update_sequences_follow_row_ranges_and_projection() {
-        let group = PreparedMergeGroup::column_updates(vec![
-            data_file("v1.vector.parquet", 1, 4, 3, Some(vec!["emb"])),
-            data_file("new.blob", 2, 2, 7, Some(vec!["b"])),
-        ])
-        .unwrap();
-        assert_eq!(group.first_row_id, 1);
-        assert_eq!(group.logical_row_count, 4);
+        let updates = vec![(1, true, 3, 4), (2, true, 7, 3), (1, false, 9, 4)];
         let sequences = |ranges| {
-            group
-                .update_sequences(ranges)
+            update_sequences(updates.clone(), RowRange::new(1, 4), ranges)
                 .collect::<crate::Result<Vec<_>>>()
                 .unwrap()
         };
@@ -5016,7 +5012,8 @@ mod tests {
                     ]
                 );
             }
-            FieldSource::VectorVersions { .. }
+            FieldSource::UpdateSequence { .. }
+            | FieldSource::VectorVersions { .. }
             | FieldSource::DataFile { .. }
             | FieldSource::VectorBunch { .. } => {
                 panic!("expected blob bunch source")
@@ -5267,7 +5264,8 @@ mod tests {
                     ]
                 );
             }
-            FieldSource::VectorVersions { .. }
+            FieldSource::UpdateSequence { .. }
+            | FieldSource::VectorVersions { .. }
             | FieldSource::DataFile { .. }
             | FieldSource::VectorBunch { .. } => {
                 panic!("expected blob bunch source")
@@ -5284,7 +5282,8 @@ mod tests {
                     ]
                 );
             }
-            FieldSource::VectorVersions { .. }
+            FieldSource::UpdateSequence { .. }
+            | FieldSource::VectorVersions { .. }
             | FieldSource::DataFile { .. }
             | FieldSource::VectorBunch { .. } => {
                 panic!("expected blob bunch source")

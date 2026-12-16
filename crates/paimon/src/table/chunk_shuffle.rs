@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
 use crate::spec::{BinaryRow, DataField, DataFileMeta, Datum};
-use crate::table::source::{data_evolution_anchor_file, is_data_evolution_normal_file};
+use crate::table::source::{
+    column_update_range, data_evolution_anchor_file, is_data_evolution_normal_file,
+};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile, RowRange, Table};
 
@@ -349,27 +351,27 @@ async fn evolution_chunks(
     let mut current_rows = 0;
 
     for files in aligned_groups {
-        let from = files
-            .iter()
-            .filter_map(|file| file.first_row_id)
-            .min()
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: "data evolution chunk group has no first_row_id".to_string(),
-                source: None,
-            })?;
-        let to = files
-            .iter()
-            .filter_map(DataFileMeta::row_id_range)
-            .map(|(_, to)| to)
-            .max()
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: "data evolution chunk group has no row range".to_string(),
-                source: None,
-            })?;
-        let anchor = data_evolution_anchor_file(&files)?;
-        let anchor_deletion = deletion_by_name.get(&anchor.file_name).cloned().flatten();
-        let (first_row_id, physical_count) = if anchor_deletion.is_some() {
-            let (anchor_from, anchor_to) = anchor.row_id_range().unwrap();
+        let range = column_update_range(&files)?;
+        let (from, to) = (range.from(), range.to());
+        // Only deletion vectors need an anchor in a streaming column update.
+        // A materialized split must still have a normal file.
+        let anchor_input = if group.is_streaming
+            && files
+                .iter()
+                .all(|file| deletion_by_name[&file.file_name].is_none())
+        {
+            None
+        } else {
+            let anchor = data_evolution_anchor_file(&files)?;
+            deletion_by_name[&anchor.file_name]
+                .as_ref()
+                .map(|deletion| InputFile {
+                    file: anchor.clone(),
+                    deletion_file: Some(deletion.clone()),
+                })
+        };
+        let (first_row_id, physical_count, slicer) = if let Some(input) = anchor_input {
+            let (anchor_from, anchor_to) = input.file.row_id_range().unwrap();
             if anchor_from > from || anchor_to < to {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -378,18 +380,17 @@ async fn evolution_chunks(
                     source: None,
                 });
             }
-            (anchor_from, anchor.row_count)
+            (
+                anchor_from,
+                input.file.row_count,
+                live_row_slicer(table, &input).await?,
+            )
         } else {
-            (from, to - from + 1)
-        };
-        let anchor_input = InputFile {
-            file: anchor.clone(),
-            deletion_file: anchor_deletion.clone(),
-        };
-        let slicer = if anchor_deletion.is_some() {
-            live_row_slicer(table, &anchor_input).await?
-        } else {
-            LiveRowSlicer::new(physical_count, Vec::new())?
+            (
+                from,
+                range.count(),
+                LiveRowSlicer::new(range.count(), Vec::new())?,
+            )
         };
         let mut slicer = match slicer {
             Some(slicer) => slicer,

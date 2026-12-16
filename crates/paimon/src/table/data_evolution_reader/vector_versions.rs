@@ -120,9 +120,13 @@ impl VectorFileRead {
 
 /// Retain the bundled fast path for simple rolled files. A field can otherwise
 /// have several schemas/projections, overlapping versions or missing ranges.
-pub(super) fn required(group: &PreparedMergeGroup, infos: &[ResolvedFileInfo]) -> bool {
+pub(super) fn required(
+    group: &PreparedMergeGroup,
+    infos: &[ResolvedFileInfo],
+    column_only: bool,
+) -> bool {
     let files = &group.files;
-    let mut providers = HashMap::<i32, (usize, Vec<(i64, i64)>)>::new();
+    let mut providers = HashMap::<i32, (usize, Vec<&DataFileMeta>)>::new();
     for (index, (file, info)) in files.iter().zip(infos).enumerate() {
         if !is_vector_store_file_name(&file.file_name) {
             continue;
@@ -137,23 +141,55 @@ pub(super) fn required(group: &PreparedMergeGroup, infos: &[ResolvedFileInfo]) -
             {
                 return true;
             }
-            if let Some(range) = file.row_id_range() {
-                ranges.push(range);
-            }
+            ranges.push(file);
         }
     }
-    providers.values_mut().any(|(_, ranges)| {
-        ranges.sort_unstable();
-        ranges
-            .first()
-            .is_none_or(|range| range.0 != group.first_row_id)
-            || ranges
-                .last()
-                .is_none_or(|range| range.1 != group.first_row_id + group.logical_row_count - 1)
-            || ranges
-                .windows(2)
-                .any(|pair| pair[0].1.checked_add(1) != Some(pair[1].0))
-    })
+    providers
+        .values()
+        .any(|(_, files)| !reads_sequentially(group, files, column_only))
+}
+
+// As in Java's DataEvolutionVectorReadPlanner, a completely superseded
+// file does not force the range-based plan. The distinction also determines
+// which vector bunch supplies row tracking in a column-only delta.
+fn reads_sequentially(
+    group: &PreparedMergeGroup,
+    files: &[&DataFileMeta],
+    column_only: bool,
+) -> bool {
+    // normalize_merge_group already orders files by start, newest first.
+    let mut next = group.first_row_id;
+    let mut latest = i64::MIN;
+    let mut skipped = std::collections::BinaryHeap::new();
+    for file in files {
+        let Some((from, to)) = file.row_id_range() else {
+            return false;
+        };
+        if column_only && from < next && file.max_sequence_number < latest {
+            // An older file may also cover later segments. Each of those
+            // must be newer than it for the sequential reader to skip it.
+            if to >= next {
+                skipped.push((file.max_sequence_number, to));
+            }
+            continue;
+        }
+        while skipped.peek().is_some_and(|(_, end)| *end < from) {
+            skipped.pop();
+        }
+        if from != next
+            || skipped
+                .peek()
+                .is_some_and(|(seq, _)| *seq >= file.max_sequence_number)
+        {
+            return false;
+        }
+        let Some(after) = to.checked_add(1) else {
+            return false;
+        };
+        next = after;
+        latest = file.max_sequence_number;
+    }
+    next.checked_sub(group.first_row_id) == Some(group.logical_row_count)
 }
 
 #[allow(clippy::too_many_arguments)]
