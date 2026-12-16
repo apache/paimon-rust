@@ -49,6 +49,8 @@ const BATCH_COMMIT_IDENTIFIER: i64 = i64::MAX;
 /// Java RollingFileWriter.CHECK_ROLLING_RECORD_CNT.
 const CHECK_ROLLING_RECORD_COUNT: usize = 1000;
 
+#[cfg(test)]
+mod auto_compaction_tests;
 mod auto_index;
 #[cfg(test)]
 mod auto_index_tests;
@@ -472,6 +474,7 @@ impl TableCommit {
                     schema_id: prepared.schema_id,
                     read_snapshot: prepared.read_snapshot,
                     planned_snapshot_id: prepared.snapshot_id,
+                    automatic: None,
                 },
                 None,
                 BATCH_COMMIT_IDENTIFIER,
@@ -1230,6 +1233,32 @@ impl TableCommit {
                     }
                 }
                 validate_expected_latest_snapshot(expected_snapshot_id, &latest_snapshot)?;
+                // Resolve duplicates before checking inputs that a successful
+                // publication may itself have removed. A replacement plan uses
+                // this attempt's head and the same CAS retry budget.
+                if let (
+                    CommitEntriesPlan::Compact {
+                        automatic: Some(automatic),
+                        entries,
+                        ..
+                    },
+                    Some(latest),
+                ) = (&mut plan, &latest_snapshot)
+                {
+                    if let Some(buckets) = automatic
+                        .check_inputs(self, entries, latest, publication_uncertain)
+                        .await?
+                    {
+                        let table = self.table.copy_with_pinned_snapshot(Some(latest));
+                        let Some(replanned) =
+                            self.prepare_auto_compaction(&table, buckets, None).await?
+                        else {
+                            break CommitOutcome::Empty;
+                        };
+                        plan = replanned;
+                        retry_state = None;
+                    }
+                }
                 let resolved = self
                     .resolve_commit(
                         &mut plan,
@@ -2039,6 +2068,7 @@ impl TableCommit {
                 schema_id,
                 read_snapshot,
                 planned_snapshot_id,
+                ..
             } => {
                 if latest_snapshot
                     .as_ref()
@@ -3929,6 +3959,7 @@ enum CommitEntriesPlan {
         schema_id: i64,
         read_snapshot: Option<Box<Snapshot>>,
         planned_snapshot_id: i64,
+        automatic: Option<auto_maintenance::AutomaticCompaction>,
     },
     /// Caller-provided entries. May contain `FileKind::Delete` entries from CoW
     /// rewrites, in which case `resolve_commit` auto-promotes to `CommitKind::OVERWRITE`.
