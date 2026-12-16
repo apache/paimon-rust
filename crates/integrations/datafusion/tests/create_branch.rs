@@ -495,7 +495,7 @@ async fn unsupported_table_types_are_rejected_even_when_target_exists() {
 }
 
 #[tokio::test]
-async fn branch_suffixes_are_not_resolved_and_non_main_tables_are_rejected() {
+async fn create_branch_resolves_suffixes_and_requires_a_main_source() {
     let (tmp, catalog, context, table) = setup().await;
     assert_ok(
         &context,
@@ -504,11 +504,27 @@ async fn branch_suffixes_are_not_resolved_and_non_main_tables_are_rejected() {
     .await;
     let root = tmp.path().join("test_db.db/events");
     let before = table_files(&root);
-    for suffix in ["$branch_dev", "$branch_main", "$branches"] {
+    for suffix in ["$branch_missing", "$branches", "$branch_dev$branches"] {
         assert_sql_error(&context, &format!("CALL sys.create_branch(table => 'test_db.events{suffix}', branch => 'new', ignore_if_exists => true)"),
             "does not exist").await;
         assert_eq!(table_files(&root), before);
     }
+    assert_sql_error(
+        &context,
+        "CALL sys.create_branch(table => 'test_db.events$branch_dev', branch => 'new')",
+        "requires a main-branch source table",
+    )
+    .await;
+    assert_eq!(table_files(&root), before);
+
+    assert_ok(
+        &context,
+        "table => 'test_db.events$branch_main', branch => 'from_main'",
+    )
+    .await;
+    let from_main = table.copy_with_branch("from_main").await.unwrap();
+    assert_eq!(from_main.schema().id(), table.schema().id());
+    let before = table_files(&root);
     let branch = table.copy_with_branch("dev").await.unwrap();
     let context = support::context_with_table(catalog, branch).await;
     for branch in ["new", "dev"] {
