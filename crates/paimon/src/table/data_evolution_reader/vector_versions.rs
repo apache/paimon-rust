@@ -17,7 +17,7 @@
 
 //! Range-wise Vector column providers across projections, formats and schemas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
 use async_stream::try_stream;
@@ -124,6 +124,8 @@ pub(super) fn required(
     group: &PreparedMergeGroup,
     infos: &[ResolvedFileInfo],
     column_only: bool,
+    projected: Option<&HashSet<i32>>,
+    row_ranges: Option<&[RowRange]>,
 ) -> bool {
     let files = &group.files;
     let mut providers = HashMap::<i32, (usize, Vec<&DataFileMeta>)>::new();
@@ -144,9 +146,12 @@ pub(super) fn required(
             ranges.push(file);
         }
     }
-    providers
-        .values()
-        .any(|(_, files)| !reads_sequentially(group, files, column_only))
+    // Java checks conflicting bunch keys across all fields, but only
+    // projected vector columns need to cover the selected rows.
+    providers.iter().any(|(id, (_, files))| {
+        projected.is_none_or(|ids| ids.contains(id))
+            && !reads_sequentially(group, files, column_only, row_ranges)
+    })
 }
 
 // As in Java's DataEvolutionVectorReadPlanner, a completely superseded
@@ -156,7 +161,17 @@ fn reads_sequentially(
     group: &PreparedMergeGroup,
     files: &[&DataFileMeta],
     column_only: bool,
+    selected: Option<&[RowRange]>,
 ) -> bool {
+    // Row ranges are sorted and merged before planning. A gap [start, end)
+    // matters only if it contains a selected row.
+    let selects_gap = |start: i64, end: i64| {
+        start < end
+            && selected.is_none_or(|ranges| {
+                let index = ranges.partition_point(|range| range.to() < start);
+                ranges.get(index).is_some_and(|range| range.from() < end)
+            })
+    };
     // normalize_merge_group already orders files by start, newest first.
     let mut next = group.first_row_id;
     let mut latest = i64::MIN;
@@ -176,7 +191,8 @@ fn reads_sequentially(
         while skipped.peek().is_some_and(|(_, end)| *end < from) {
             skipped.pop();
         }
-        if from != next
+        if from < next
+            || selects_gap(next, from)
             || skipped
                 .peek()
                 .is_some_and(|(seq, _)| *seq >= file.max_sequence_number)
@@ -189,7 +205,10 @@ fn reads_sequentially(
         next = after;
         latest = file.max_sequence_number;
     }
-    next.checked_sub(group.first_row_id) == Some(group.logical_row_count)
+    group
+        .first_row_id
+        .checked_add(group.logical_row_count)
+        .is_some_and(|end| next <= end && !selects_gap(next, end))
 }
 
 #[allow(clippy::too_many_arguments)]

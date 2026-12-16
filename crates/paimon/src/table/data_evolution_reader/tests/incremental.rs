@@ -29,19 +29,24 @@ async fn table_with_updates(
     for dir in ["bucket-0", "snapshot", "manifest"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let schema = TableSchema::new(
-        0,
-        &Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .column("v1", vector_float_type(2))
-            .column("v2", vector_float_type(2))
-            .column("payload", DataType::Blob(BlobType::new()))
-            .option("data-evolution.enabled", "true")
-            .option("row-tracking.enabled", "true")
-            .option("vector.file.format", "parquet")
-            .build()
-            .unwrap(),
-    );
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .column("v1", vector_float_type(2))
+        .column("v2", vector_float_type(2))
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("vector.file.format", "parquet")
+        .build()
+        .unwrap();
+    // Field IDs 1 and 17 share the same bucket in Java's default HashMap.
+    let mut fields = schema.fields().to_vec();
+    fields.push(DataField::new(
+        17,
+        "payload2".into(),
+        DataType::Blob(BlobType::new()),
+    ));
+    let schema = TableSchema::new(0, &schema.copy(crate::spec::RowType::new(fields)).unwrap());
     let table = Table::new(
         FileIOBuilder::new("file").build().unwrap(),
         Identifier::new("default", "column_updates"),
@@ -76,26 +81,63 @@ async fn table_with_updates(
 }
 
 fn vector(bucket: &Path, column: &str, sequence: i64) -> DataFileMeta {
-    let name = format!("{column}-{sequence}.vector.parquet");
-    write_fixed_size_list_parquet(&bucket.join(&name), column, 2, &vec![Some(vec![1., 2.]); 4]);
-    data_file(&name, 0, 4, sequence, Some(vec![column]))
+    vector_segment(bucket, column, sequence, 0, 4)
+}
+
+fn vector_segment(
+    bucket: &Path,
+    column: &str,
+    sequence: i64,
+    first: i64,
+    rows: usize,
+) -> DataFileMeta {
+    let name = format!("{column}-{sequence}-{first}.vector.parquet");
+    write_fixed_size_list_parquet(
+        &bucket.join(&name),
+        column,
+        2,
+        &vec![Some(vec![1., 2.]); rows],
+    );
+    data_file(&name, first, rows as i64, sequence, Some(vec![column]))
 }
 
 fn blob(bucket: &Path, sequence: i64, first: i64, values: &[BlobFixtureValue<'_>]) -> DataFileMeta {
-    let name = format!("payload-{sequence}-{first}.blob");
+    blob_column(bucket, "payload", sequence, first, values)
+}
+
+fn blob_column(
+    bucket: &Path,
+    column: &str,
+    sequence: i64,
+    first: i64,
+    values: &[BlobFixtureValue<'_>],
+) -> DataFileMeta {
+    let name = format!("{column}-{sequence}-{first}.blob");
     write_blob_file_with_values(&bucket.join(&name), values);
     data_file(
         &name,
         first,
         values.len() as i64,
         sequence,
-        Some(vec!["payload"]),
+        Some(vec![column]),
     )
 }
 
 async fn combined(table: &Table, end: i64, columns: &[&str]) -> (Vec<DataSplit>, Vec<RecordBatch>) {
+    combined_with_ranges(table, end, columns, None).await
+}
+
+async fn combined_with_ranges(
+    table: &Table,
+    end: i64,
+    columns: &[&str],
+    ranges: Option<Vec<RowRange>>,
+) -> (Vec<DataSplit>, Vec<RecordBatch>) {
     let mut builder = table.new_read_builder();
     builder.with_projection(columns).unwrap();
+    if let Some(ranges) = ranges {
+        builder.with_row_ranges(ranges);
+    }
     let splits = builder
         .new_incremental_scan(Delta, 1, end)
         .plan_combined_delta()
@@ -117,13 +159,59 @@ async fn combined(table: &Table, end: i64, columns: &[&str]) -> (Vec<DataSplit>,
 fn first_blob_follows_java_bucket_order() {
     // Field 16 occupies the first bucket, ahead of field 1.
     assert_eq!(
-        first_blob_source(&HashMap::from([(1, 0), (16, 1)])),
+        first_blob_source(&HashMap::from([(1, 0), (16, 1)]), 16),
         Some(1)
     );
+    // computeIfAbsent prepends to a bucket, so field 1 is visited first.
     assert_eq!(
-        first_blob_source(&HashMap::from([(17, 0), (1, 1)])),
-        Some(0)
+        first_blob_source(&HashMap::from([(17, 0), (1, 1)]), 16),
+        Some(1)
     );
+}
+
+#[test]
+fn blob_bucket_growth_matches_compute_if_absent() {
+    let mut sources = HashMap::new();
+    let mut buckets = 16;
+    for (index, id) in [1, 17, 33, 49, 65, 81, 97, 113].into_iter().enumerate() {
+        buckets = blob_bucket_count_for_lookup(&sources, id, buckets);
+        sources.insert(id, index);
+    }
+    assert_eq!(buckets, 32);
+    assert_eq!(first_blob_source(&sources, buckets), Some(6));
+
+    let mut sources = (1..=12)
+        .map(|id| (id, id as usize))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(blob_bucket_count_for_lookup(&sources, 16, 16), 16);
+    sources.insert(16, 13);
+    assert_eq!(first_blob_source(&sources, 16), Some(13));
+    assert_eq!(blob_bucket_count_for_lookup(&sources, 16, 16), 32);
+    assert_eq!(first_blob_source(&sources, 32), Some(1));
+}
+
+#[tokio::test]
+async fn colliding_blob_fields_use_java_sequence_provider() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![blob(bucket, 2, 0, &[Value(b"A"); 4])],
+            vec![blob_column(bucket, "payload2", 3, 0, &[Value(b"B"); 4])],
+        ]
+    })
+    .await;
+    // Files are ordered newest first. Java visits the second insertion
+    // (field 1, sequence 2) first when both keys hash to the same bucket.
+    let (_, batches) = combined(&table, 3, &["payload2", "payload", "_SEQUENCE_NUMBER"]).await;
+    assert_eq!(
+        collect_binary_values(&batches, "payload"),
+        vec![Some(vec![b'A']); 4]
+    );
+    assert_eq!(
+        collect_binary_values(&batches, "payload2"),
+        vec![Some(vec![b'B']); 4]
+    );
+    assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [2; 4]);
 }
 
 #[tokio::test]
@@ -233,6 +321,102 @@ async fn vector_sequence_uses_first_bunch_in_java_key_order() {
     // Bunch order is independent of which vector columns are projected.
     let (_, metadata) = combined(&table, 3, &["_SEQUENCE_NUMBER"]).await;
     assert_eq!(collect_long_values(&metadata, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn pruning_rolled_vectors_preserves_the_first_bunch_sequence() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![
+                vector_segment(bucket, "v2", 3, 0, 2),
+                vector_segment(bucket, "v2", 3, 2, 2),
+            ],
+        ]
+    })
+    .await;
+    let columns = ["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    let (_, all) = combined(&table, 3, &columns).await;
+    assert_eq!(collect_long_values(&all, "_SEQUENCE_NUMBER"), [2; 4]);
+    for first in [0, 2] {
+        let ranges = vec![RowRange::new(first, first + 1)];
+        let (splits, selected) = combined_with_ranges(&table, 3, &columns, Some(ranges)).await;
+        assert_eq!(splits[0].data_files().len(), 2);
+        assert_eq!(
+            collect_long_values(&selected, "_ROW_ID"),
+            [first, first + 1]
+        );
+        assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [2; 2]);
+    }
+}
+
+#[tokio::test]
+async fn only_selected_vector_gaps_require_range_planning() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v2", 3, 1, 2)],
+        ]
+    })
+    .await;
+    let columns = ["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    let (_, all) = combined(&table, 3, &columns).await;
+    assert_eq!(collect_long_values(&all, "_SEQUENCE_NUMBER"), [2, 3, 3, 2]);
+    let (_, selected) =
+        combined_with_ranges(&table, 3, &columns, Some(vec![RowRange::new(1, 2)])).await;
+    assert_eq!(collect_long_values(&selected, "_ROW_ID"), [1, 2]);
+    assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [2, 2]);
+}
+
+#[tokio::test]
+async fn vector_limit_does_not_change_the_sequence_provider() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v2", 3, 0, 2)],
+        ]
+    })
+    .await;
+    let columns = ["v1", "v2", "_SEQUENCE_NUMBER"];
+    let (splits, all) = combined(&table, 3, &columns).await;
+    assert_eq!(collect_long_values(&all, "_SEQUENCE_NUMBER"), [3, 3, 2, 2]);
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&columns).unwrap().with_limit(2);
+    let limited = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(&splits)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_long_values(&limited, "_SEQUENCE_NUMBER"), [3, 3]);
+}
+
+#[tokio::test]
+async fn unprojected_vector_versions_can_still_provide_row_tracking() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector(bucket, "v2", 3)],
+            vec![vector_segment(bucket, "v1", 4, 1, 2)],
+        ]
+    })
+    .await;
+    let ranges = vec![RowRange::new(1, 2)];
+    let (_, selected) = combined_with_ranges(
+        &table,
+        4,
+        &["v2", "_ROW_ID", "_SEQUENCE_NUMBER"],
+        Some(ranges),
+    )
+    .await;
+    assert_eq!(collect_long_values(&selected, "_ROW_ID"), [1, 2]);
+    assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [4, 4]);
 }
 
 #[tokio::test]

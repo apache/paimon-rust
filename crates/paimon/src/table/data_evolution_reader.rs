@@ -1231,7 +1231,9 @@ impl DataEvolutionReader {
                 SourcePlanReadContext {
                     table_fields: &table_fields,
                     partition_fields: &partition_fields,
-                    row_id_pushdown: row_ranges.is_some(),
+                    // LIMIT bounds physical I/O, but it must not change the
+                    // sequence provider chosen for the requested rows.
+                    row_ranges: requested_row_ranges.as_deref(),
                     nested_enabled,
                 },
             )?;
@@ -2804,7 +2806,7 @@ struct SourcePlan {
 struct SourcePlanReadContext<'a> {
     table_fields: &'a [DataField],
     partition_fields: &'a [DataField],
-    row_id_pushdown: bool,
+    row_ranges: Option<&'a [RowRange]>,
     nested_enabled: bool,
 }
 
@@ -2823,7 +2825,7 @@ fn build_source_plan(
         SourcePlanReadContext {
             table_fields: read_type,
             partition_fields: &[],
-            row_id_pushdown: false,
+            row_ranges: None,
             nested_enabled: false,
         },
     )
@@ -2839,25 +2841,43 @@ fn build_source_plan_with_row_id_pushdown(
     let SourcePlanReadContext {
         table_fields,
         partition_fields,
-        row_id_pushdown,
+        row_ranges,
         nested_enabled,
     } = context;
+    let row_id_pushdown = row_ranges.is_some();
     let mut sources = Vec::new();
     let column_only = !prepared_group
         .files
         .iter()
         .any(is_data_evolution_normal_file);
-    let versioned_vectors = vector_versions::required(prepared_group, file_infos, column_only);
+    let column_sequence = column_only
+        && read_type
+            .iter()
+            .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID);
+    let selected = row_ranges.filter(|_| column_only);
+    let projected = selected.map(|_| read_type.iter().map(DataField::id).collect::<HashSet<_>>());
+    let versioned_vectors = vector_versions::required(
+        prepared_group,
+        file_infos,
+        column_only,
+        projected.as_ref(),
+        selected,
+    );
     let mut normal_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
     let mut blob_source_indices: HashMap<i32, usize> = HashMap::new();
+    let mut blob_bucket_count = 16;
     let mut normal_sources: Vec<(usize, Vec<DataField>)> = Vec::new();
 
     for (file_idx, file) in prepared_group.files.iter().enumerate() {
         let info = &file_infos[file_idx];
         if is_blob_or_video_file_name(&file.file_name) {
             let field_id = resolve_blob_field_id(file, info)?;
+            if column_sequence {
+                blob_bucket_count =
+                    blob_bucket_count_for_lookup(&blob_source_indices, field_id, blob_bucket_count);
+            }
             let source_idx = if let Some(&existing_idx) = blob_source_indices.get(&field_id) {
                 existing_idx
             } else {
@@ -2894,6 +2914,14 @@ fn build_source_plan_with_row_id_pushdown(
                         files.push(file.clone());
                     }
                 }
+                continue;
+            }
+            // Do not validate or open unused vector bunches. They can have
+            // overlaps even when every projected column reads sequentially.
+            if projected
+                .as_ref()
+                .is_some_and(|ids| !info.field_ids.iter().any(|id| ids.contains(id)))
+            {
                 continue;
             }
             // Segments with the same schema, format and write columns form one bunch.
@@ -2989,16 +3017,32 @@ fn build_source_plan_with_row_id_pushdown(
     // the first BLOB bunch precedes the vectors, whose keys are sorted by
     // schema, format and normalized write columns. A BLOB fallback must
     // resolve the sequence and the value together, including explicit NULLs.
-    if column_only
-        && read_type
-            .iter()
-            .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID)
-    {
-        let first_blob = first_blob_source(&blob_source_indices);
-        let first_vector = vector_bunch_indices.iter().min_by_key(|(key, _)| *key);
-        let provider = match (first_blob, first_vector) {
+    if column_sequence {
+        let first_blob = first_blob_source(&blob_source_indices, blob_bucket_count);
+        // Include unprojected keys when choosing Java's first vector bunch.
+        // If only its metadata is needed, use file sequences without opening it.
+        let first_vector = if first_blob.is_none() && !versioned_vectors {
+            prepared_group
+                .files
+                .iter()
+                .zip(file_infos)
+                .min_by_key(|(file, info)| {
+                    (
+                        file.schema_id,
+                        vector_format_suffix(&file.file_name),
+                        &info.normalized_write_cols,
+                    )
+                })
+                .and_then(|(_, info)| info.field_ids.first())
+        } else {
+            None
+        };
+        let provider = match (
+            first_blob,
+            first_vector.and_then(|id| vector_field_providers.get(id)),
+        ) {
             (Some(index), _) if prepared_group.files.len() > 1 => index,
-            (None, Some((_, &index))) => index,
+            (None, Some(&index)) => index,
             _ => {
                 // A single dedicated file provides its own file sequence. For
                 // versioned vectors the first provider can change per row range.
@@ -3008,9 +3052,12 @@ fn build_source_plan_with_row_id_pushdown(
                     .iter()
                     .zip(file_infos)
                     .map(|(file, info)| {
-                        let projected = read_type.iter().any(|f| info.field_ids.contains(&f.id()));
+                        let preferred = match first_vector {
+                            Some(id) => info.field_ids.contains(id),
+                            None => read_type.iter().any(|f| info.field_ids.contains(&f.id())),
+                        };
                         let (first, last) = file.row_id_range().expect("validated column update");
-                        (first, projected, file.max_sequence_number, last)
+                        (first, preferred, file.max_sequence_number, last)
                     })
                     .collect();
                 let index = sources.len();
@@ -3184,19 +3231,39 @@ fn resolve_blob_field_id(file: &DataFileMeta, info: &ResolvedFileInfo) -> crate:
     Ok(info.field_ids[0])
 }
 
+fn blob_bucket(id: i32, bucket_count: usize) -> usize {
+    let hash = id as u32;
+    (hash ^ (hash >> 16)) as usize & (bucket_count - 1)
+}
+
+/// Java's `HashMap.computeIfAbsent` checks the load threshold before each
+/// lookup. A chain reaching eight entries also grows tables below 64 buckets.
+fn blob_bucket_count_for_lookup(sources: &HashMap<i32, usize>, id: i32, mut count: usize) -> usize {
+    if sources.len() > count * 3 / 4 {
+        count *= 2;
+    }
+    if count < 64 && sources.len() >= 7 && !sources.contains_key(&id) {
+        let bucket = blob_bucket(id, count);
+        if sources
+            .keys()
+            .filter(|&&key| blob_bucket(key, count) == bucket)
+            .count()
+            >= 7
+        {
+            count *= 2;
+        }
+    }
+    count
+}
+
 /// Java `splitFieldBunches` iterates a default `HashMap<Integer, BlobFileBunch>`.
-/// Match the JDK bucket order for field IDs, preserving insertion order on ties.
-fn first_blob_source(sources: &HashMap<i32, usize>) -> Option<usize> {
-    let capacity = (sources.len() * 4).div_ceil(3).next_power_of_two().max(16);
+/// JDK computeIfAbsent prepends new entries to a bucket. Source indices
+/// are assigned in insertion order, so the largest wins a bucket tie.
+fn first_blob_source(sources: &HashMap<i32, usize>, bucket_count: usize) -> Option<usize> {
     sources
         .iter()
-        .map(|(&id, &source)| {
-            let hash = id as u32;
-            let bucket = (hash ^ (hash >> 16)) as usize & (capacity - 1);
-            (bucket, source)
-        })
-        .min()
-        .map(|(_, source)| source)
+        .min_by_key(|&(&id, &source)| (blob_bucket(id, bucket_count), std::cmp::Reverse(source)))
+        .map(|(_, &source)| source)
 }
 
 // The first active projected vector provider wins in each range. Where
@@ -5067,7 +5134,7 @@ mod tests {
             SourcePlanReadContext {
                 table_fields: &read_type,
                 partition_fields: &[],
-                row_id_pushdown: true,
+                row_ranges: Some(&[RowRange::new(0, 0)]),
                 nested_enabled: false,
             },
         )
@@ -5204,7 +5271,7 @@ mod tests {
             SourcePlanReadContext {
                 table_fields: std::slice::from_ref(&map),
                 partition_fields: &[],
-                row_id_pushdown: false,
+                row_ranges: None,
                 nested_enabled: false,
             },
         )
