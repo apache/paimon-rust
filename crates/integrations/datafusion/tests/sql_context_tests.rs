@@ -2135,29 +2135,23 @@ async fn test_alter_sequence_field_rename_preserves_nbsp_bindings() {
     .await;
 
     let identifier = Identifier::new("db", "events");
-    // Java uses the NBSP-prefixed column, and Rust uses the plain column.
-    for name in [nbsp_ts, "ts"] {
-        assert_sql_error_contains(
-            &ctx,
-            &format!("ALTER TABLE paimon.db.events RENAME COLUMN \"{name}\" TO stamp"),
-            "Cannot preserve 'sequence.field' bindings",
-        )
-        .await;
-        let table = catalog.get_table(&identifier).await.unwrap();
-        assert_eq!(table.schema().id(), 0);
-        assert_eq!(table.schema().options()["sequence.field"], sequence_fields);
-    }
-
+    // Java String.trim keeps NBSP, so renaming the plain column cannot change the binding.
     common::exec(
         &ctx,
-        &format!(
-            "ALTER TABLE paimon.db.events RENAME COLUMN \"{nbsp_ts}\" TO \"{nbsp_stamp}\",
-             RENAME COLUMN ts TO stamp"
-        ),
+        "ALTER TABLE paimon.db.events RENAME COLUMN ts TO stamp",
     )
     .await;
     let table = catalog.get_table(&identifier).await.unwrap();
     assert_eq!(table.schema().id(), 1);
+    assert_eq!(table.schema().options()["sequence.field"], sequence_fields);
+
+    common::exec(
+        &ctx,
+        &format!("ALTER TABLE paimon.db.events RENAME COLUMN \"{nbsp_ts}\" TO \"{nbsp_stamp}\""),
+    )
+    .await;
+    let table = catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.schema().id(), 2);
     assert_eq!(
         table.schema().options()["sequence.field"],
         format!("t0,{nbsp_stamp}")
@@ -2165,7 +2159,9 @@ async fn test_alter_sequence_field_rename_preserves_nbsp_bindings() {
 
     let reopened = create_sql_context(catalog).await;
     let batches = reopened
-        .sql("SELECT amount FROM paimon.db.events")
+        .sql(&format!(
+            "SELECT \"{nbsp_stamp}\" AS seq, stamp, amount FROM paimon.db.events"
+        ))
         .await
         .unwrap()
         .collect()
@@ -2173,11 +2169,11 @@ async fn test_alter_sequence_field_rename_preserves_nbsp_bindings() {
         .unwrap();
     datafusion::assert_batches_eq!(
         [
-            "+--------+",
-            "| amount |",
-            "+--------+",
-            "| 900    |",
-            "+--------+"
+            "+-----+-------+--------+",
+            "| seq | stamp | amount |",
+            "+-----+-------+--------+",
+            "| 10  | 1     | 100    |",
+            "+-----+-------+--------+"
         ],
         &batches
     );
@@ -2195,7 +2191,7 @@ async fn test_alter_sequence_field_rename_rejects_java_control_character() {
         assert_sql_error_contains(
             &ctx,
             "ALTER TABLE paimon.db.events RENAME COLUMN ts TO \"\u{1c}stamp\"",
-            "Cannot preserve 'sequence.field' bindings",
+            "Cannot represent column '\u{1c}stamp' in 'sequence.field'",
         )
         .await;
         let table = catalog
