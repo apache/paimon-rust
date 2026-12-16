@@ -1214,7 +1214,7 @@ mod tests {
             .commit(messages.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("different total bucket counts"));
+        assert!(error.to_string().contains("Total buckets of partition"));
         builder.new_commit().abort(&messages).await.unwrap();
     }
 
