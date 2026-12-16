@@ -34,12 +34,17 @@ pip install pypaimon-rust pyarrow
 
 The pre-built native library is embedded in the package and automatically loaded at runtime — no manual build step is needed. [PyArrow](https://arrow.apache.org/docs/python/) is a required peer dependency and must be installed separately.
 
+Import native APIs such as `PaimonCatalog`, `Table`, and `Split` from
+`pypaimon_rust`. Use `pypaimon_rust.datafusion` for `SQLContext`, `SQLOptions`,
+and Python UDFs. Older imports of native types from `pypaimon_rust.datafusion`
+remain supported.
+
 ## Creating a Catalog
 
 Use `PaimonCatalog` with a dictionary of options to create a catalog. The catalog type is determined by the `metastore` option (default: `filesystem`).
 
 ```python
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 # Local filesystem
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
@@ -176,7 +181,7 @@ Paimon Python uses a **scan-then-read** pattern: first scan the table to produce
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
 table = catalog.get_table("default.my_table")
@@ -329,7 +334,7 @@ Paimon Python uses a **write-then-commit** pattern: write PyArrow RecordBatches 
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
 table = catalog.get_table("default.my_table")
@@ -665,7 +670,7 @@ REST Catalog also supports paged listing and rollback. These require
 before deleting it:
 
 ```python
-from pypaimon_rust.datafusion import Instant, PaimonCatalog
+from pypaimon_rust import Instant, PaimonCatalog
 
 catalog = PaimonCatalog({
     "metastore": "rest",
@@ -850,7 +855,8 @@ for batch in batches:
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 # 1. Write data via SQL
 ctx = SQLContext()

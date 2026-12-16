@@ -18,7 +18,8 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import GlobalIndexResult, PaimonCatalog, SQLContext
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture

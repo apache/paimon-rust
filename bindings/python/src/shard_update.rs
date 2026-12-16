@@ -27,7 +27,7 @@ use crate::error::to_py_err;
 use crate::read::PyRecordBatchReader;
 use crate::write::{wrap_messages, PyCommitMessage};
 
-#[pyclass(name = "ShardTableUpdator", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "ShardTableUpdator", module = "pypaimon_rust")]
 pub struct PyShardTableUpdator {
     inner: ShardTableUpdater,
     table_location: String,

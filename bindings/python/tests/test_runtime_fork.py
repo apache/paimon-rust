@@ -19,8 +19,8 @@ import multiprocessing
 
 import pytest
 
-from pypaimon_rust import ForkSafetyError
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import ForkSafetyError, PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 def test_fork_safety_error_is_runtime_error():
