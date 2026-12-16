@@ -449,8 +449,8 @@ impl Table {
         let base_path = manifest_sm.manifest_path(snapshot.base_manifest_list());
         let delta_path = manifest_sm.manifest_path(snapshot.delta_manifest_list());
         let (mut manifests, delta) = futures::try_join!(
-            ManifestList::read(file_io, &base_path),
-            ManifestList::read(file_io, &delta_path),
+            ManifestList::read_with_size(file_io, &base_path, snapshot.base_manifest_list_size()),
+            ManifestList::read_with_size(file_io, &delta_path, snapshot.delta_manifest_list_size()),
         )?;
         manifests.extend(delta);
         if let Some(filter) = &partition_filter {

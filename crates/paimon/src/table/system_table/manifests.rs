@@ -129,11 +129,16 @@ async fn collect_manifests(table: &Table) -> crate::Result<Vec<ManifestFileMeta>
     let changelog_path = snapshot
         .changelog_manifest_list()
         .map(|c| manifest_sm.manifest_path(c));
-    let base_fut = ManifestList::read(file_io, &base_path);
-    let delta_fut = ManifestList::read(file_io, &delta_path);
+    let base_fut =
+        ManifestList::read_with_size(file_io, &base_path, snapshot.base_manifest_list_size());
+    let delta_fut =
+        ManifestList::read_with_size(file_io, &delta_path, snapshot.delta_manifest_list_size());
     let changelog_fut = async {
         match &changelog_path {
-            Some(p) => ManifestList::read(file_io, p).await,
+            Some(p) => {
+                ManifestList::read_with_size(file_io, p, snapshot.changelog_manifest_list_size())
+                    .await
+            }
             None => Ok(Vec::new()),
         }
     };

@@ -31,8 +31,16 @@ pub struct ManifestList;
 impl ManifestList {
     /// Read manifest file metas from a manifest list file.
     pub async fn read(file_io: &FileIO, path: &str) -> Result<Vec<ManifestFileMeta>> {
+        Self::read_with_size(file_io, path, None).await
+    }
+
+    pub(crate) async fn read_with_size(
+        file_io: &FileIO,
+        path: &str,
+        length: Option<i64>,
+    ) -> Result<Vec<ManifestFileMeta>> {
         let input = file_io.new_input(path)?;
-        let content = input.read().await?;
+        let content = input.read_with_size_hint(length).await?;
         crate::spec::avro::from_avro_bytes_fast(&content)
     }
 
@@ -49,13 +57,26 @@ impl ManifestList {
         metas: &[ManifestFileMeta],
         compression: &str,
     ) -> Result<()> {
+        Self::write_with_size(file_io, path, metas, compression)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn write_with_size(
+        file_io: &FileIO,
+        path: &str,
+        metas: &[ManifestFileMeta],
+        compression: &str,
+    ) -> Result<i64> {
         let bytes = crate::spec::to_avro_bytes_with_compression(
             MANIFEST_FILE_META_SCHEMA,
             metas,
             compression,
         )?;
         let output = file_io.new_output(path)?;
-        output.write(bytes::Bytes::from(bytes)).await
+        let length = bytes.len() as i64;
+        output.write(bytes::Bytes::from(bytes)).await?;
+        Ok(length)
     }
 }
 

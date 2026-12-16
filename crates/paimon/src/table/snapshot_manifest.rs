@@ -28,13 +28,25 @@ pub(super) async fn read_snapshot_entries(
 ) -> crate::Result<Vec<ManifestEntry>> {
     let file_io = manager.file_io();
     let mut entries = Vec::new();
-    for list in [
-        snapshot.base_manifest_list(),
-        snapshot.delta_manifest_list(),
+    for (list, size) in [
+        (
+            snapshot.base_manifest_list(),
+            snapshot.base_manifest_list_size(),
+        ),
+        (
+            snapshot.delta_manifest_list(),
+            snapshot.delta_manifest_list_size(),
+        ),
     ] {
-        for manifest in ManifestList::read(file_io, &manager.manifest_path(list)).await? {
-            for entry in
-                Manifest::read(file_io, &manager.manifest_path(manifest.file_name())).await?
+        for manifest in
+            ManifestList::read_with_size(file_io, &manager.manifest_path(list), size).await?
+        {
+            for entry in Manifest::read_with_size(
+                file_io,
+                &manager.manifest_path(manifest.file_name()),
+                Some(manifest.file_size()),
+            )
+            .await?
             {
                 if let Some(filter) = partition_filter {
                     if !filter.matches_entry(entry.partition())? {

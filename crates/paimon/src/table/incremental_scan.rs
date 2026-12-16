@@ -434,7 +434,7 @@ impl<'a> IncrementalScan<'a> {
     /// the snapshot range. File metadata scans use the same AUTO selection as rows.
     pub(crate) async fn selected_event_manifest_lists(
         &self,
-    ) -> crate::Result<(crate::spec::Snapshot, Vec<String>)> {
+    ) -> crate::Result<(crate::spec::Snapshot, Vec<(String, Option<i64>)>)> {
         let mode = self.resolve_mode();
         if !matches!(
             mode,
@@ -469,11 +469,15 @@ impl<'a> IncrementalScan<'a> {
         let manifest_lists = snapshots
             .iter()
             .filter_map(|snapshot| match mode {
-                IncrementalScanMode::Delta => Some(snapshot.delta_manifest_list()),
-                IncrementalScanMode::Changelog => snapshot.changelog_manifest_list(),
+                IncrementalScanMode::Delta => Some((
+                    snapshot.delta_manifest_list().to_owned(),
+                    snapshot.delta_manifest_list_size(),
+                )),
+                IncrementalScanMode::Changelog => snapshot
+                    .changelog_manifest_list()
+                    .map(|name| (name.to_owned(), snapshot.changelog_manifest_list_size())),
                 _ => unreachable!("combined event planning only accepts Delta or Changelog"),
             })
-            .map(str::to_owned)
             .collect();
         Ok((end_snapshot, manifest_lists))
     }
