@@ -477,6 +477,10 @@ impl RESTEnv {
 
         let mut table = table.copy_with_resolved_schema(table.schema().clone(), &branch)?;
         table.branch_reference = branch_reference;
+        table
+            .schema_manager
+            .load_row_maps(&mut table.schema, None)
+            .await;
         // Cache the catalog definition before any caller applies dynamic
         // overrides. Historical DV checks must see the stored schema options.
         table

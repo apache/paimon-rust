@@ -131,14 +131,31 @@ impl TableSchema {
         .with_map_layouts()
     }
 
-    // Carry the physical MAP layout through projections, including projections
-    // built by engines from fields() alone. It is never stored in schema JSON.
+    // Only a MAP containing a NULL key needs a list of pairs in Arrow.
+    // The physical layout never enters schema JSON.
     fn with_map_layouts(mut self) -> Self {
-        let row = self.core_options().file_format() == "row";
-        for field in &mut self.fields {
-            field.row_map_entries = row && crate::table::has_null_map_key_default(field);
+        if self.core_options().file_format() == "row" {
+            for field in self.fields.iter_mut().filter(|f| any_map(&f.typ, |_| true)) {
+                if let Some(value) = crate::table::row_map_default(field) {
+                    let source = field.typ.clone();
+                    bind_row_maps(&mut field.typ, &source, Some(&value.to_data()));
+                }
+            }
         }
         self
+    }
+
+    pub(crate) fn inherit_row_maps(&mut self, schema: &TableSchema) {
+        DataField::bind_row_maps(&schema.fields, &mut self.fields);
+    }
+
+    pub(crate) fn needs_row_map_history(&self) -> bool {
+        self.id > 0
+            && self.core_options().file_format() == "row"
+            && self
+                .fields
+                .iter()
+                .any(|f| any_map(&f.typ, |m| !m.row_nullable_key))
     }
 
     /// Convert this `TableSchema` into a [`Schema`], preserving field IDs,
@@ -1787,9 +1804,58 @@ pub(crate) fn is_row_tracking_column(name: &str) -> bool {
 /// Must match Java Paimon's `SpecialFields.ROW_KIND` (Integer.MAX_VALUE - 4).
 pub const ROW_KIND_FIELD_ID: i32 = i32::MAX - 4;
 
+fn any_map(ty: &DataType, predicate: fn(&MapType) -> bool) -> bool {
+    match ty {
+        DataType::Map(m) => {
+            predicate(m) || any_map(m.key_type(), predicate) || any_map(m.value_type(), predicate)
+        }
+        DataType::Array(a) => any_map(a.element_type(), predicate),
+        DataType::Row(r) => r.fields().iter().any(|f| any_map(&f.typ, predicate)),
+        _ => false,
+    }
+}
+
+// Bind the same MAP nodes when a projected or historical schema has
+// reordered, renamed or dropped fields. ROW children match by field ID.
+fn bind_row_maps(target: &mut DataType, source: &DataType, value: Option<&arrow_data::ArrayData>) {
+    match (target, source) {
+        (DataType::Map(to), DataType::Map(from)) => {
+            let entries = value.map(|v| v.child_data()[0].child_data());
+            to.row_nullable_key |=
+                from.row_nullable_key || entries.is_some_and(|e| e[0].null_count() > 0);
+            bind_row_maps(&mut to.key_type, from.key_type(), entries.map(|e| &e[0]));
+            bind_row_maps(
+                &mut to.value_type,
+                from.value_type(),
+                entries.map(|e| &e[1]),
+            );
+        }
+        (DataType::Array(to), DataType::Array(from)) => {
+            bind_row_maps(
+                &mut to.element_type,
+                from.element_type(),
+                value.map(|v| &v.child_data()[0]),
+            );
+        }
+        (DataType::Row(to), DataType::Row(from)) => {
+            for field in &mut to.fields {
+                if let Some((i, old)) = from
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.id == field.id)
+                {
+                    bind_row_maps(&mut field.typ, &old.typ, value.map(|v| &v.child_data()[i]));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A field in a Paimon table schema.
 #[serde_as]
-#[derive(Debug, Clone, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct DataField {
     id: i32,
     name: String,
@@ -1799,8 +1865,6 @@ pub struct DataField {
     description: Option<String>,
     #[serde(rename = "defaultValue", skip_serializing_if = "Option::is_none")]
     default_value: Option<String>,
-    #[serde(skip)]
-    pub(crate) row_map_entries: bool,
     #[serde(
         rename = "generationExpression",
         skip_serializing_if = "Option::is_none"
@@ -1808,31 +1872,18 @@ pub struct DataField {
     generation_expression: Option<String>,
 }
 
-// A physical layout hint must not affect the logical field identity. In
-// particular, unbound fields and fields loaded from schema JSON compare alike.
-impl PartialEq for DataField {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.name == other.name
-            && self.typ == other.typ
-            && self.description == other.description
-            && self.default_value == other.default_value
-            && self.generation_expression == other.generation_expression
-    }
-}
-
-impl std::hash::Hash for DataField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.name.hash(state);
-        self.typ.hash(state);
-        self.description.hash(state);
-        self.default_value.hash(state);
-        self.generation_expression.hash(state);
-    }
-}
-
 impl DataField {
+    pub(crate) fn bind_row_maps(sources: &[DataField], fields: &mut [DataField]) {
+        for old in sources
+            .iter()
+            .filter(|f| any_map(&f.typ, |m| m.row_nullable_key))
+        {
+            if let Some(field) = fields.iter_mut().find(|f| f.id == old.id) {
+                bind_row_maps(&mut field.typ, &old.typ, None);
+            }
+        }
+    }
+
     pub fn new(id: i32, name: String, typ: DataType) -> Self {
         Self {
             id,
@@ -1840,7 +1891,6 @@ impl DataField {
             typ,
             description: None,
             default_value: None,
-            row_map_entries: false,
             generation_expression: None,
         }
     }
@@ -1892,8 +1942,6 @@ impl DataField {
 
     pub fn with_default_value(mut self, default_value: Option<String>) -> Self {
         self.default_value = default_value;
-        self.row_map_entries =
-            self.row_map_entries && crate::table::has_null_map_key_default(&self);
         self
     }
 

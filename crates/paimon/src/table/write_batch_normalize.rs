@@ -442,7 +442,12 @@ fn normalize_visible_array(
             .map_err(normalization_error)?;
             Ok(Arc::new(normalized))
         }
-        (DataType::Map(_, _), DataType::Map(expected_entries, expected_ordered)) => {
+        // A .row MAP with nullable keys is a list of pairs. Its declared
+        // Arrow input is still a MapArray, including inside other collections.
+        (DataType::Map(_, _), DataType::Map(expected_entries, _))
+        | (DataType::Map(_, _), DataType::List(expected_entries))
+            if matches!(expected, DataType::Map(..)) || expected_entries.name() == "item" =>
+        {
             let map = array.as_any().downcast_ref::<MapArray>().unwrap();
             let nulls = NullBuffer::union(map.nulls(), parent_nulls);
             let entries: ArrayRef = Arc::new(map.entries().clone());
@@ -464,6 +469,12 @@ fn normalize_visible_array(
                 .collect::<Result<Vec<_>>>()?;
             let entries =
                 StructArray::try_new(fields.clone(), columns, None).map_err(normalization_error)?;
+            let DataType::Map(_, expected_ordered) = expected else {
+                return Ok(Arc::new(
+                    ListArray::try_new(expected_entries.clone(), offsets, Arc::new(entries), nulls)
+                        .map_err(normalization_error)?,
+                ));
+            };
             let normalized = MapArray::try_new(
                 expected_entries.clone(),
                 offsets,

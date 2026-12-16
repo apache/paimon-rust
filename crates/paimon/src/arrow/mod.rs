@@ -79,9 +79,19 @@ enum ArrowLayout {
     Storage,
     /// Evolved reads also allow missing or overflowed fields to be NULL.
     Read,
+    /// Probe Java .row defaults before we know which MAP nodes contain NULL keys.
+    RowDefault,
+    /// Java TableWriteImpl checks top-level columns. Nested .row values
+    /// carry their own NULL bits, just as they do on read.
+    RowWrite,
 }
 
 fn paimon_arrow_type(dt: &PaimonDataType, layout: ArrowLayout) -> crate::Result<ArrowDataType> {
+    let layout = if layout == ArrowLayout::RowWrite {
+        ArrowLayout::Read
+    } else {
+        layout
+    };
     let field = |name: &str, ty: &PaimonDataType| paimon_arrow_field(name, ty, layout);
     Ok(match dt {
         PaimonDataType::Boolean(_) => ArrowDataType::Boolean,
@@ -119,20 +129,26 @@ fn paimon_arrow_type(dt: &PaimonDataType, layout: ArrowLayout) -> crate::Result<
         PaimonDataType::Array(a) => {
             ArrowDataType::List(Arc::new(field("element", a.element_type())?))
         }
-        PaimonDataType::Map(m) => ArrowDataType::Map(
-            Arc::new(ArrowField::new(
-                "entries",
+        PaimonDataType::Map(m) => {
+            let pairs = layout == ArrowLayout::RowDefault
+                || (m.row_nullable_key && layout == ArrowLayout::Read);
+            let entries = Arc::new(ArrowField::new(
+                if pairs { "item" } else { "entries" },
                 ArrowDataType::Struct(
                     vec![
-                        field("key", m.key_type())?.with_nullable(false),
+                        field("key", m.key_type())?.with_nullable(pairs),
                         field("value", m.value_type())?,
                     ]
                     .into(),
                 ),
                 false,
-            )),
-            false,
-        ),
+            ));
+            if pairs {
+                ArrowDataType::List(entries)
+            } else {
+                ArrowDataType::Map(entries, false)
+            }
+        }
         PaimonDataType::Multiset(m) => ArrowDataType::Map(
             Arc::new(ArrowField::new(
                 "entries",
@@ -413,8 +429,26 @@ pub(crate) fn build_storage_arrow_schema(fields: &[DataField]) -> crate::Result<
     build_arrow_schema(fields, ArrowLayout::Storage)
 }
 
-fn storage_arrow_type(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
+pub(crate) fn storage_arrow_type(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
     paimon_arrow_type(dt, ArrowLayout::Storage)
+}
+
+pub(crate) fn row_default_type(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
+    paimon_arrow_type(dt, ArrowLayout::RowDefault)
+}
+
+pub(crate) fn build_write_arrow_schema(
+    fields: &[DataField],
+    format: &str,
+) -> crate::Result<Arc<ArrowSchema>> {
+    build_arrow_schema(
+        fields,
+        if format == "row" {
+            ArrowLayout::RowWrite
+        } else {
+            ArrowLayout::Storage
+        },
+    )
 }
 
 /// Read results can contain NULL after a Java cast overflows or a historical
@@ -440,11 +474,6 @@ fn build_arrow_schema(
         .iter()
         .map(|f| {
             let mut field = paimon_arrow_field(f.name(), f.data_type(), layout)?;
-            if layout == ArrowLayout::Read {
-                if let Some(entries) = crate::table::map_default_entries(f, &field) {
-                    field = entries;
-                }
-            }
             field
                 .metadata_mut()
                 .insert(PARQUET_FIELD_ID_META_KEY.into(), f.id().to_string());
@@ -483,7 +512,7 @@ fn paimon_arrow_field(
     let mut field = ArrowField::new(
         name,
         paimon_arrow_type(ty, layout)?,
-        layout == ArrowLayout::Read || ty.is_nullable(),
+        matches!(layout, ArrowLayout::Read | ArrowLayout::RowDefault) || ty.is_nullable(),
     );
     let (crs, edges) = match ty {
         PaimonDataType::Geometry(g) => (g.crs(), None),

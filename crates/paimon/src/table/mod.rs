@@ -223,9 +223,7 @@ pub use blob_resolver::{BlobReader, BlobStream};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub use column_defaults::column_default_value;
-pub(crate) use column_defaults::{
-    has_null_map_key_default, map_default_entries, validate_default_value,
-};
+pub(crate) use column_defaults::{row_map_default, validate_default_value};
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
 pub use commit_message::{CommitMessage, COMMIT_MESSAGE_SERIALIZER_VERSION};
 pub use compact::{
@@ -906,9 +904,7 @@ impl Table {
     pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
         let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
         if snapshot.schema_id() != self.schema.id() {
-            let schema = self.schema_manager.schema(snapshot.schema_id()).await?;
-            let options = table.historical_field_options(&schema);
-            table.schema = schema.copy_with_replaced_options(options);
+            table.use_snapshot_schema(snapshot.schema_id()).await?;
         }
         Ok(table)
     }
@@ -1100,9 +1096,7 @@ impl Table {
         };
         if let Some(snapshot) = snapshot {
             if snapshot.schema_id() != table.schema.id() {
-                let snapshot_schema = table.schema_manager.schema(snapshot.schema_id()).await?;
-                let options = table.historical_field_options(&snapshot_schema);
-                table.schema = snapshot_schema.copy_with_replaced_options(options);
+                table.use_snapshot_schema(snapshot.schema_id()).await?;
                 table.time_traveled = true;
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
@@ -1113,6 +1107,15 @@ impl Table {
             ));
         }
         Ok(table)
+    }
+
+    async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
+        let schema = self.schema_manager.schema(id).await?;
+        self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
+        self.schema_manager
+            .load_row_maps(&mut self.schema, None)
+            .await;
+        Ok(())
     }
 
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {

@@ -187,21 +187,15 @@ impl DataEvolutionWriter {
             let Some(field) = self.write_fields.iter().find(|field| field.name() == name) else {
                 continue;
             };
-            let target_type = crate::arrow::paimon_type_to_arrow(field.data_type())?;
+            let target_type = crate::arrow::storage_arrow_type(field.data_type())?;
             let values = self
                 .matched_batches
                 .iter()
-                .map(|batch| {
-                    super::update_input::cast_update_value(
-                        &matched_column(batch, name)?,
-                        &target_type,
-                        super::update_input::CastMode::RowUpdate,
-                    )
-                })
+                .map(|batch| cast_row_update(&matched_column(batch, name)?, field, &target_type))
                 .collect::<Result<Vec<_>>>()?;
             for (&file_pos, rows) in matches {
                 let partition = BinaryRow::from_serialized_bytes(&files[file_pos].partition)?;
-                let expected = crate::arrow::partition::partition_array(
+                let expected = crate::arrow::partition::storage_partition_array(
                     &partition,
                     partition_index,
                     field.data_type(),
@@ -248,6 +242,7 @@ impl DataEvolutionWriter {
         matched: Vec<RecordBatch>,
         assignments: Vec<(String, super::UpdateAssignment)>,
     ) -> Result<()> {
+        // Assignments still interpret untyped integers in the public schema's units.
         let schema = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let matched = matched
             .into_iter()
@@ -466,7 +461,7 @@ impl DataEvolutionWriter {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let write_schema = crate::arrow::build_target_arrow_schema(&normal_fields)?;
+                let write_schema = crate::arrow::build_storage_arrow_schema(&normal_fields)?;
                 let updated_batch =
                     RecordBatch::try_new(write_schema, new_columns).map_err(|e| {
                         crate::Error::DataInvalid {
@@ -918,6 +913,28 @@ fn matched_column(batch: &RecordBatch, col: &str) -> Result<ArrayRef> {
     Ok(batch.column(idx).clone())
 }
 
+fn cast_row_update(
+    input: &ArrayRef,
+    field: &DataField,
+    target: &ArrowDataType,
+) -> Result<ArrayRef> {
+    use super::update_input::{cast_update_value, decode_dictionary, CastMode};
+    use arrow_schema::TimeUnit;
+    // Int64 encodes ticks in the declared unit. A typed timestamp already
+    // carries its own unit, including milliseconds preserved by an evolved read.
+    if matches!(target, ArrowDataType::Timestamp(TimeUnit::Millisecond, _)) {
+        let declared = crate::arrow::paimon_type_to_arrow(field.data_type())?;
+        if matches!(declared, ArrowDataType::Timestamp(TimeUnit::Second, _)) {
+            let decoded = decode_dictionary(input)?;
+            if decoded.data_type() == &ArrowDataType::Int64 {
+                let seconds = cast_update_value(&decoded, &declared, CastMode::RowUpdate)?;
+                return cast_update_value(&seconds, target, CastMode::Assignment);
+            }
+        }
+    }
+    cast_update_value(input, target, CastMode::RowUpdate)
+}
+
 /// Apply matched values to one projected field. The projection may be a ROW
 /// containing only the leaves named in `update_columns`; its untouched sibling
 /// leaves remain available from the read batch but are absent from this file.
@@ -930,11 +947,12 @@ fn apply_field_updates(
     matches: &[(usize, usize, usize)],
 ) -> Result<ArrayRef> {
     if update_columns.iter().any(|column| column == path) {
-        let updated = interleave_updated_leaf(path, original, matched_batches, matches)?;
+        let updated =
+            interleave_updated_leaf(write_field, path, original, matched_batches, matches)?;
         // Readers allow runtime NULLs and relax nested field nullability.
-        // Restore the declared write layout, validating only visible children,
+        // Restore the storage layout, validating only visible children,
         // before constructing a partial-column file with the table schema.
-        let target = crate::arrow::paimon_type_to_arrow(write_field.data_type())?;
+        let target = crate::arrow::storage_arrow_type(write_field.data_type())?;
         return super::write_batch_normalize::normalize_write_array(&updated, &target);
     }
 
@@ -972,8 +990,7 @@ fn apply_field_updates(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-    let ArrowDataType::Struct(fields) =
-        crate::arrow::paimon_type_to_arrow(write_field.data_type())?
+    let ArrowDataType::Struct(fields) = crate::arrow::storage_arrow_type(write_field.data_type())?
     else {
         unreachable!("ROW type must map to Arrow Struct")
     };
@@ -995,6 +1012,7 @@ fn apply_field_updates(
 /// the file's physical row positions. Casts follow the existing top-level
 /// MERGE update behavior.
 fn interleave_updated_leaf(
+    field: &DataField,
     path: &str,
     original: &ArrayRef,
     matched_batches: &[RecordBatch],
@@ -1008,11 +1026,7 @@ fn interleave_updated_leaf(
             *index
         } else {
             let value = matched_column(&matched_batches[batch_idx], path)?;
-            let value = super::update_input::cast_update_value(
-                &value,
-                original.data_type(),
-                super::update_input::CastMode::RowUpdate,
-            )?;
+            let value = cast_row_update(&value, field, original.data_type())?;
             let index = batch_arrays.len();
             batch_arrays.push(value);
             batch_id_map.insert(batch_idx, index);
@@ -1521,7 +1535,7 @@ impl DataEvolutionPartialWriter {
 
         let mut write_sets = Vec::new();
         if !normal_fields.is_empty() {
-            let schema = crate::arrow::build_target_arrow_schema(&normal_fields)?;
+            let schema = crate::arrow::build_storage_arrow_schema(&normal_fields)?;
             write_sets.push(PartialWriteSet {
                 kind: PartialFileKind::Normal,
                 target_file_size: core_options.target_file_size(),

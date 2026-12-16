@@ -17,7 +17,7 @@
 
 //! Expand a serialized partition field into an Arrow column.
 
-use crate::arrow::paimon_type_to_arrow;
+use super::{paimon_arrow_type, ArrowLayout};
 use crate::spec::{extract_datum, BinaryRow, DataType, Datum};
 use crate::Error;
 use arrow_array::{
@@ -34,7 +34,40 @@ pub(crate) fn partition_array(
     data_type: &DataType,
     num_rows: usize,
 ) -> crate::Result<ArrayRef> {
-    let arrow_type = paimon_type_to_arrow(data_type)?;
+    partition_array_with_layout(
+        partition,
+        partition_index,
+        data_type,
+        num_rows,
+        ArrowLayout::Declared,
+    )
+}
+
+/// Restore the values encoded in the BinaryRow without rounding to the public
+/// input precision. In particular TIMESTAMP(0) may contain millis after ALTER.
+pub(crate) fn storage_partition_array(
+    partition: &BinaryRow,
+    partition_index: usize,
+    data_type: &DataType,
+    num_rows: usize,
+) -> crate::Result<ArrayRef> {
+    partition_array_with_layout(
+        partition,
+        partition_index,
+        data_type,
+        num_rows,
+        ArrowLayout::Storage,
+    )
+}
+
+fn partition_array_with_layout(
+    partition: &BinaryRow,
+    partition_index: usize,
+    data_type: &DataType,
+    num_rows: usize,
+    layout: ArrowLayout,
+) -> crate::Result<ArrayRef> {
+    let arrow_type = paimon_arrow_type(data_type, layout)?;
     if partition.arity() <= partition_index as i32 || partition.is_null_at(partition_index) {
         return Ok(new_null_array(&arrow_type, num_rows));
     }
@@ -97,11 +130,12 @@ pub(crate) fn partition_array(
         (Datum::Time(value), DataType::Time(_)) => {
             Arc::new(Time32MillisecondArray::from(vec![Some(value); num_rows]))
         }
-        (Datum::Timestamp { millis, nanos }, DataType::Timestamp(ts)) => {
-            timestamp_array(millis, nanos, ts.precision(), None, num_rows)?
-        }
-        (Datum::LocalZonedTimestamp { millis, nanos }, DataType::LocalZonedTimestamp(ts)) => {
-            timestamp_array(millis, nanos, ts.precision(), Some("UTC"), num_rows)?
+        (Datum::Timestamp { millis, nanos }, DataType::Timestamp(_))
+        | (Datum::LocalZonedTimestamp { millis, nanos }, DataType::LocalZonedTimestamp(_)) => {
+            let arrow_schema::DataType::Timestamp(unit, zone) = arrow_type else {
+                unreachable!("timestamp must map to an Arrow timestamp")
+            };
+            timestamp_array(millis, nanos, unit, zone, num_rows)?
         }
         (_, other) => {
             return Err(Error::Unsupported {
@@ -116,27 +150,22 @@ pub(crate) fn partition_array(
 fn timestamp_array(
     millis: i64,
     nanos: i32,
-    precision: u32,
-    timezone: Option<&'static str>,
+    unit: arrow_schema::TimeUnit,
+    timezone: Option<Arc<str>>,
     num_rows: usize,
 ) -> crate::Result<ArrayRef> {
-    let array: ArrayRef = match precision {
-        0 => {
+    use arrow_schema::TimeUnit;
+    let array: ArrayRef = match unit {
+        TimeUnit::Second => {
             let value = millis.div_euclid(1_000);
             let array = TimestampSecondArray::from(vec![Some(value); num_rows]);
-            match timezone {
-                Some(tz) => Arc::new(array.with_timezone(tz)),
-                None => Arc::new(array),
-            }
+            Arc::new(array.with_timezone_opt(timezone))
         }
-        1..=3 => {
+        TimeUnit::Millisecond => {
             let array = TimestampMillisecondArray::from(vec![Some(millis); num_rows]);
-            match timezone {
-                Some(tz) => Arc::new(array.with_timezone(tz)),
-                None => Arc::new(array),
-            }
+            Arc::new(array.with_timezone_opt(timezone))
         }
-        4..=6 => {
+        TimeUnit::Microsecond => {
             let ticks = i128::from(millis) * 1_000 + i128::from(nanos) / 1_000;
             let value = i64::try_from(ticks).map_err(|_| Error::DataInvalid {
                 message: format!(
@@ -145,12 +174,9 @@ fn timestamp_array(
                 source: None,
             })?;
             let array = TimestampMicrosecondArray::from(vec![Some(value); num_rows]);
-            match timezone {
-                Some(tz) => Arc::new(array.with_timezone(tz)),
-                None => Arc::new(array),
-            }
+            Arc::new(array.with_timezone_opt(timezone))
         }
-        7..=9 => {
+        TimeUnit::Nanosecond => {
             // Paimon timestamps span years 0001-9999, which needs more than 64
             // bits once scaled to nanoseconds.
             let ticks = i128::from(millis) * 1_000_000 + i128::from(nanos);
@@ -161,15 +187,7 @@ fn timestamp_array(
                 source: None,
             })?;
             let array = TimestampNanosecondArray::from(vec![Some(value); num_rows]);
-            match timezone {
-                Some(tz) => Arc::new(array.with_timezone(tz)),
-                None => Arc::new(array),
-            }
-        }
-        _ => {
-            return Err(Error::Unsupported {
-                message: format!("Unsupported timestamp precision for partition: {precision}"),
-            });
+            Arc::new(array.with_timezone_opt(timezone))
         }
     };
     Ok(array)
@@ -217,7 +235,10 @@ mod tests {
         for (index, (value, ty)) in values.iter().enumerate() {
             let column = partition_array(&partition, index, ty, 3).unwrap();
             assert_eq!(column.len(), 3);
-            assert_eq!(column.data_type(), &paimon_type_to_arrow(ty).unwrap());
+            assert_eq!(
+                column.data_type(),
+                &crate::arrow::paimon_type_to_arrow(ty).unwrap()
+            );
             for row in 0..3 {
                 assert_eq!(
                     extract_datum_from_array(&column, row, index, ty).unwrap(),
@@ -225,6 +246,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn storage_partitions_preserve_pre_epoch_millis_and_typed_nulls() {
+        let ty = DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(0).unwrap());
+        let value = Datum::LocalZonedTimestamp {
+            millis: -123,
+            nanos: 0,
+        };
+        let row = BinaryRow::from_datums(&[(Some(&value), &ty), (None, &ty)]);
+        let timestamp = storage_partition_array(&row, 0, &ty, 2).unwrap();
+        let nulls = storage_partition_array(&row, 1, &ty, 2).unwrap();
+        let expected = TimestampMillisecondArray::from(vec![-123, -123]).with_timezone("UTC");
+        assert_eq!(timestamp.as_ref(), &expected);
+        assert_eq!(nulls.data_type(), timestamp.data_type());
+        assert_eq!(nulls.null_count(), 2);
+        // Public BinaryRow access still exposes the declared second unit.
+        assert_eq!(
+            row.field_to_arrow(0, &ty).unwrap().as_ref(),
+            &TimestampSecondArray::from(vec![-1]).with_timezone("UTC")
+        );
     }
 
     #[test]

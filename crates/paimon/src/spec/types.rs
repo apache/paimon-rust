@@ -369,11 +369,10 @@ impl DataType {
                 nullable,
                 v.element_type.as_ref().clone(),
             )),
-            DataType::Map(v) => DataType::Map(MapType::with_nullable(
+            DataType::Map(v) => DataType::Map(MapType {
                 nullable,
-                v.key_type.as_ref().clone(),
-                v.value_type.as_ref().clone(),
-            )),
+                ..v.clone()
+            }),
             DataType::Multiset(v) => DataType::Multiset(MultisetType::with_nullable(
                 nullable,
                 v.element_type.as_ref().clone(),
@@ -1932,15 +1931,34 @@ impl VarCharType {
 ///
 /// Impl Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/types/MapType.java>.
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Hash)]
+#[derive(Debug, Clone, Eq, Deserialize, Serialize)]
 pub struct MapType {
     #[serde(rename = "type")]
     #[serde_as(as = "FromInto<serde_utils::NullableType<serde_utils::MAP>>")]
     nullable: bool,
     #[serde(rename = "key")]
-    key_type: Box<DataType>,
+    pub(super) key_type: Box<DataType>,
     #[serde(rename = "value")]
     pub(super) value_type: Box<DataType>,
+    // Physical .row representation, independent of logical schema identity.
+    #[serde(skip)]
+    pub(crate) row_nullable_key: bool,
+}
+
+impl PartialEq for MapType {
+    fn eq(&self, other: &Self) -> bool {
+        self.nullable == other.nullable
+            && self.key_type == other.key_type
+            && self.value_type == other.value_type
+    }
+}
+
+impl std::hash::Hash for MapType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.nullable.hash(state);
+        self.key_type.hash(state);
+        self.value_type.hash(state);
+    }
 }
 
 impl Display for MapType {
@@ -1963,6 +1981,7 @@ impl MapType {
         Self {
             nullable,
             key_type: Box::new(key_type),
+            row_nullable_key: false,
             value_type: Box::new(value_type),
         }
     }
@@ -2506,6 +2525,7 @@ mod tests {
             (
                 "map_type",
                 DataType::Map(MapType {
+                    row_nullable_key: false,
                     nullable: false,
                     key_type: DataType::VarChar(VarCharType {
                         nullable: true,
@@ -2518,6 +2538,7 @@ mod tests {
             (
                 "map_type_nullable",
                 DataType::Map(MapType {
+                    row_nullable_key: false,
                     nullable: true,
                     key_type: DataType::VarChar(VarCharType {
                         nullable: true,

@@ -103,16 +103,6 @@ pub(crate) fn evolve_field(
     ) {
         return selected_map_to_row(source, map_type, row_type, &keys);
     }
-    if let (DataType::Map(from), DataType::Map(to), true) = (
-        source_field.data_type(),
-        target.data_type(),
-        target.row_map_entries,
-    ) {
-        if from == to && matches!(source.data_type(), ArrowDataType::List(_)) {
-            return Ok(source.clone());
-        }
-        return evolve_map(source, from, to, true);
-    }
     if matches!(source_field.data_type(), DataType::Variant(_)) {
         if let DataType::Row(row) = target.data_type() {
             if is_variant_extraction_row_type(target.data_type()) {
@@ -350,7 +340,7 @@ pub(crate) fn evolve_column(
             )
         }
         (DataType::Map(target_map), DataType::Map(source_map)) => {
-            return evolve_map(source, source_map, target_map, false)
+            return evolve_map(source, source_map, target_map)
         }
         (DataType::Multiset(target_multiset), DataType::Multiset(source_multiset)) => {
             return evolve_multiset(
@@ -862,7 +852,6 @@ fn evolve_map(
     source: &ArrayRef,
     source_map: &MapType,
     target_map: &MapType,
-    nullable_keys: bool,
 ) -> crate::Result<ArrayRef> {
     // The read schema may project a subset of a ROW key. Compare the
     // projected file type so pruning is allowed but key casts are not.
@@ -885,7 +874,7 @@ fn evolve_map(
         keys,
         values,
         super::paimon_arrow_field("key", target_map.key_type(), ArrowLayout::Read)?
-            .with_nullable(nullable_keys),
+            .with_nullable(target_map.row_nullable_key),
         super::paimon_arrow_field("value", target_map.value_type(), ArrowLayout::Read)?,
     )
 }

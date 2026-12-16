@@ -94,7 +94,7 @@ impl TableWrite {
                 })
                 .collect()
         };
-        let transport_schema = build_storage_arrow_schema(&transport_fields)?;
+        let transport_schema = build_write_arrow_schema(&transport_fields, &self.file_format)?;
         self.normalize_batch_schema(&input.slice(0, 0), &transport_schema)?;
         let indices = self
             .write_fields
@@ -145,7 +145,7 @@ impl TableWrite {
                 message: format!("Cannot project routing columns: {error}"),
                 source: None,
             })?;
-        let schema = build_storage_arrow_schema(&fields)?;
+        let schema = build_write_arrow_schema(&fields, &self.file_format)?;
         // Nullability checks apply to the selected physical write type, as in
         // Java TableWriteImpl. An unwritten routing column may carry NULL.
         let schema = Arc::new(arrow_schema::Schema::new(

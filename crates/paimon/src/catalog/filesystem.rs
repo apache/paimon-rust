@@ -276,12 +276,12 @@ impl FileSystemCatalog {
 
         let (table_path, manager) = self.schema_manager(identifier)?;
         let schema = manager
-            .latest()
+            .latest_for_table()
             .await?
             .ok_or_else(|| Error::TableNotExist {
                 full_name: identifier.full_name(),
             })?;
-        Ok((table_path, (*schema).clone()))
+        Ok((table_path, schema))
     }
 
     fn schema_manager(&self, identifier: &Identifier) -> Result<(String, SchemaManager)> {

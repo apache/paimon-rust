@@ -65,9 +65,6 @@ pub(super) struct ColumnDefaults {
     // A present entry without an array is a valid Java literal which Arrow
     // cannot represent. Only fail a write if it needs that default.
     values: HashMap<String, Option<ArrayRef>>,
-    // Java .row files have independent validity bits for every nested value.
-    // Apply this layout only after validating ordinary input against the table.
-    row_fields: HashMap<String, ArrowField>,
 }
 
 impl ColumnDefaults {
@@ -105,99 +102,7 @@ impl ColumnDefaults {
             };
             values.insert(field.name().to_owned(), value);
         }
-        Ok(Self {
-            values,
-            ..Default::default()
-        })
-    }
-
-    pub(super) fn with_row_defaults(mut self, fields: &[DataField]) -> Result<Self> {
-        for field in fields {
-            let Some(slot @ None) = self.values.get_mut(field.name()) else {
-                continue;
-            };
-            let Some(text) = field.default_value() else {
-                continue;
-            };
-            let ty = crate::arrow::paimon_type_to_arrow_for_read(field.data_type())?;
-            let physical = ArrowField::new(field.name(), ty, true);
-            let physical = map_default_entries(field, &physical).unwrap_or(physical);
-            let value = parse_default(field, text, &physical, DefaultParsing::Java)?;
-            if value.is_some() {
-                self.row_fields.insert(field.name().to_owned(), physical);
-                *slot = value;
-            }
-        }
-        Ok(self)
-    }
-
-    pub(super) fn physical_field(&self, field: &ArrowField) -> ArrowField {
-        match self.row_fields.get(field.name()) {
-            Some(physical) => field.clone().with_data_type(physical.data_type().clone()),
-            None => field.clone(),
-        }
-    }
-
-    // A .row read may already contain the Java default. Only that exact
-    // value is exempt from the nested NOT NULL checks on ordinary input.
-    pub(super) fn validate_row_input(&self, input: &ArrayRef, field: &ArrowField) -> Result<bool> {
-        let Some(physical) = self.row_fields.get(field.name()) else {
-            return Ok(false);
-        };
-        if physical.data_type() != input.data_type() {
-            return Ok(false);
-        }
-        let Some(default) = self.value(field.name())? else {
-            return Ok(false);
-        };
-        let declared = match (field.data_type(), input.data_type()) {
-            (ArrowDataType::Map(entries, _), ArrowDataType::List(_)) => {
-                ArrowDataType::List(entries.clone())
-            }
-            (declared, _) => declared.clone(),
-        };
-        let default = default.to_data();
-        let data = input.to_data();
-        let explicit = arrow_array::BooleanArray::from_iter(
-            (0..input.len()).map(|i| input.is_valid(i) && data.slice(i, 1) != default),
-        );
-        let supplied =
-            arrow_select::filter::filter(input.as_ref(), &explicit).map_err(|source| {
-                Error::DataInvalid {
-                    message: "Cannot validate explicit .row values".into(),
-                    source: Some(Box::new(source)),
-                }
-            })?;
-        super::write_batch_normalize::normalize_write_array(&supplied, &declared)?;
-        Ok(true)
-    }
-
-    pub(super) fn row_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        if self.row_fields.is_empty() {
-            return Ok(batch.clone());
-        }
-        let mut schema = arrow_schema::SchemaBuilder::from(batch.schema_ref().as_ref());
-        let mut columns = batch.columns().to_vec();
-        for (index, column) in columns.iter_mut().enumerate() {
-            let field = schema.field_mut(index);
-            let Some(physical) = self.row_fields.get(field.name()) else {
-                continue;
-            };
-            if let (Some(map), ArrowDataType::List(_)) = (
-                column.as_any().downcast_ref::<MapArray>(),
-                physical.data_type(),
-            ) {
-                *column = Arc::new(ListArray::from(map.clone()));
-            }
-            *column = super::write_batch_normalize::normalize_write_field(column, physical, None)?;
-            *field = Arc::new(self.physical_field(field));
-        }
-        RecordBatch::try_new(Arc::new(schema.finish()), columns).map_err(|source| {
-            Error::DataInvalid {
-                message: "Cannot prepare .row default values".into(),
-                source: Some(Box::new(source)),
-            }
-        })
+        Ok(Self { values })
     }
 
     pub(super) fn string_value(&self, name: &str) -> Option<&str> {
@@ -225,13 +130,6 @@ impl ColumnDefaults {
         batch: &RecordBatch,
         should_fill: impl Fn(usize) -> bool,
     ) -> Result<RecordBatch> {
-        let prepared;
-        let batch = if self.row_fields.is_empty() {
-            batch
-        } else {
-            prepared = self.row_batch(batch)?;
-            &prepared
-        };
         let fields = batch.schema_ref().fields();
         if self.values.is_empty()
             || !fields.iter().zip(batch.columns()).any(|(field, input)| {
@@ -284,41 +182,18 @@ impl ColumnDefaults {
     }
 }
 
-// Probe the top-level MAP using the nullable layout. A typed NULL map,
-// a NULL value, or a quoted "null" key must keep the ordinary MAP layout.
-pub(crate) fn has_null_map_key_default(field: &DataField) -> bool {
-    let (DataType::Map(_), Some(text)) = (field.data_type(), field.default_value()) else {
-        return false;
-    };
-    let Ok(ty) = crate::arrow::paimon_type_to_arrow_for_read(field.data_type()) else {
-        return false;
-    };
-    let Some(entries) = super::write_batch_normalize::map_entries_type(&ty) else {
-        return false;
-    };
-    let read_field = ArrowField::new(field.name(), entries, true);
-    let Ok(Some(value)) = parse_default(field, text, &read_field, DefaultParsing::Java) else {
-        return false;
-    };
-    use arrow_array::cast::AsArray;
-    value
-        .as_list::<i32>()
-        .values()
-        .as_struct()
-        .column(0)
-        .null_count()
-        != 0
-}
-
-pub(crate) fn map_default_entries(
-    field: &DataField,
-    read_field: &ArrowField,
-) -> Option<ArrowField> {
-    if !field.row_map_entries {
-        return None;
-    }
-    let entries = super::write_batch_normalize::map_entries_type(read_field.data_type())?;
-    Some(read_field.clone().with_data_type(entries))
+// Probe all MAPs as lists. A NULL MAP, a NULL value and the string "null"
+// as a key must not change the public representation of an ordinary map.
+pub(crate) fn row_map_default(field: &DataField) -> Option<ArrayRef> {
+    let text = field.default_value()?;
+    let ty = crate::arrow::row_default_type(field.data_type()).ok()?;
+    parse_default(
+        field,
+        text,
+        &ArrowField::new(field.name(), ty, true),
+        DefaultParsing::Java,
+    )
+    .ok()?
 }
 
 pub(crate) fn validate_default_value(field: &DataField) -> Result<()> {

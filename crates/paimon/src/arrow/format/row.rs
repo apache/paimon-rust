@@ -1319,16 +1319,7 @@ fn decode_row_block_projected(
             })?;
     let mut builders = output_fields
         .iter()
-        .zip(schema.fields())
-        .map(|(f, output)| {
-            let mut builder = ColumnBuilder::new(f.data_type(), positions.len())?;
-            if let (ColumnBuilder::Map { entries_field, .. }, ArrowDataType::List(entries)) =
-                (&mut builder, output.data_type())
-            {
-                *entries_field = entries.clone();
-            }
-            Ok(builder)
-        })
+        .map(|f| ColumnBuilder::new(f.data_type(), positions.len()))
         .collect::<crate::Result<Vec<_>>>()?;
     let header_size = fields.len().div_ceil(8);
 
@@ -1624,7 +1615,12 @@ impl ColumnBuilder {
                 values: Box::new(ColumnBuilder::new(a.element_type(), capacity)?),
             },
             DataType::Map(m) => Self::Map {
-                entries_field: map_entries_field(m.key_type(), m.value_type(), false, true)?,
+                entries_field: map_entries_field(
+                    m.key_type(),
+                    m.value_type(),
+                    m.row_nullable_key,
+                    true,
+                )?,
                 offsets: vec![0],
                 validities: Vec::with_capacity(capacity),
                 keys: Box::new(ColumnBuilder::new(m.key_type(), capacity)?),
@@ -2172,7 +2168,7 @@ fn map_entries_field(
     ]
     .into();
     Ok(Arc::new(Field::new(
-        "entries",
+        if key_nullable { "item" } else { "entries" },
         ArrowDataType::Struct(fields),
         false,
     )))
@@ -3991,6 +3987,56 @@ mod tests {
         // Invalid primitive tag in the unrequested child, not its object offset.
         corrupted[key - 1] = 0xfc;
         assert!(decode(&corrupted, &mut projection).is_err());
+    }
+
+    #[test]
+    fn nested_null_key_defaults_match_java_row_blocks() {
+        use crate::spec::{Schema, TableSchema};
+        // Uncompressed blocks from Java BatchTableWrite for (42, NULL).
+        // Only the inner MAP has a NULL key and needs list-of-pairs storage.
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(int.clone(), int.clone()));
+        for (ty, literal, hex) in [
+            (
+                DataType::Array(ArrayType::new(map.clone())),
+                "[{null -> 7}]",
+                "002a000000010001010100070000000000000001000000",
+            ),
+            (
+                DataType::Row(RowType::new(vec![DataField::new(
+                    2,
+                    "m".into(),
+                    map.clone(),
+                )])),
+                "{{null -> 7}}",
+                "002a0000000001010100070000000000000001000000",
+            ),
+            (
+                DataType::Map(MapType::new(int.clone(), map)),
+                "{1 -> {null -> 7}}",
+                "002a000000010001000000010001010100070000000000000001000000",
+            ),
+        ] {
+            let schema = Schema::builder()
+                .column("id", int.clone())
+                .field(DataField::new(1, "v".into(), ty).with_default_value(Some(literal.into())))
+                .option("file.format", "row")
+                .build()
+                .unwrap();
+            let table = TableSchema::new(0, &schema);
+            let fields = table.fields();
+            let block = decode_hex(hex);
+            let decoded = decode_row_block(
+                &block,
+                fields,
+                build_read_arrow_schema(fields).unwrap(),
+                &[0],
+            )
+            .unwrap();
+            let mut writer = RowBlockWriter::new();
+            writer.write_row(&decoded, 0, fields).unwrap();
+            assert_eq!(writer.finish(), block);
+        }
     }
 
     #[test]

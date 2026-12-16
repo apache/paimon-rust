@@ -22,7 +22,7 @@ use super::read_builder::split_scan_predicates;
 use super::table_read::{configured_mosaic_prefetch, configured_parquet_read_budget};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
-use crate::arrow::partition::partition_array;
+use crate::arrow::partition::storage_partition_array;
 use crate::arrow::ReadBudget;
 use crate::resource::ResourceContext;
 use crate::spec::{DataField, Predicate};
@@ -47,10 +47,11 @@ pub(crate) struct FormatTableRead<'a> {
 impl<'a> FormatTableRead<'a> {
     pub(crate) fn new(
         table: &'a Table,
-        read_type: Vec<DataField>,
+        mut read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
         limit: Option<usize>,
     ) -> Self {
+        DataField::bind_row_maps(table.schema().fields(), &mut read_type);
         Self {
             table,
             read_type,
@@ -285,7 +286,7 @@ fn project_format_batch(
                 source: None,
             });
         };
-        let partition = partition_array(
+        let partition = storage_partition_array(
             split.partition(),
             partition_index,
             partition_field.data_type(),

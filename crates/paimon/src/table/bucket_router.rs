@@ -103,7 +103,7 @@ impl FixedBucketRouter {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             partition_fields,
-            arrow_schema: crate::arrow::build_target_arrow_schema(&bucket_fields)?,
+            arrow_schema: crate::arrow::build_storage_arrow_schema(&bucket_fields)?,
             bucket_indices: (0..bucket_fields.len()).collect(),
             bucket_fields,
             bucket_function,
@@ -169,7 +169,7 @@ impl PostponeBucketRouter {
             .map(PostponeBucketPlan::with_default_bucket_num)
             .unwrap_or_default();
         Ok(Self {
-            arrow_schema: crate::arrow::build_target_arrow_schema(&fields)?,
+            arrow_schema: crate::arrow::build_storage_arrow_schema(&fields)?,
             fields,
             partition_indices,
             bucket_indices,
@@ -288,7 +288,9 @@ impl BucketRouter {
                 }
                 crate::arrow::build_target_arrow_schema(&fields)
             }
-            BucketRouterInner::Postpone(router) => Ok(router.arrow_schema.clone()),
+            BucketRouterInner::Postpone(router) => {
+                crate::arrow::build_target_arrow_schema(&router.fields)
+            }
         }
     }
 
@@ -317,7 +319,7 @@ impl BucketRouter {
                 }
             }
         }
-        let schema = crate::arrow::build_target_arrow_schema(&router.partition_fields)?;
+        let schema = crate::arrow::build_storage_arrow_schema(&router.partition_fields)?;
         let partitions = project_routing_input(batch, &router.partition_fields, &schema)?;
         let indices = (0..router.partition_fields.len()).collect::<Vec<_>>();
         let keys = batch_to_serialized_bytes(&partitions, &indices, &router.partition_fields)?;

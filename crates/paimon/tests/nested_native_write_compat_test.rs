@@ -335,7 +335,8 @@ async fn row_files_keep_java_defaults_with_null_children() {
     ));
     assert_eq!(batch.column(3).null_count(), 2);
     write_batch(&table, batch).await;
-    // A different NULL-bearing array is not the default and remains invalid.
+    // Java checks top-level nullability and preserves nested .row NULLs
+    // even when the caller supplies a value different from the default.
     let mut columns = batch.columns().to_vec();
     let ArrowDataType::List(child) = a.data_type() else {
         unreachable!()
@@ -346,9 +347,8 @@ async fn row_files_keep_java_defaults_with_null_children() {
         Arc::new(Int32Array::from(vec![Some(9), None, Some(5)])),
         None,
     ));
-    let invalid = RecordBatch::try_new(batch.schema(), columns).unwrap();
-    let mut writer = table.new_write_builder().new_write().unwrap();
-    assert!(writer.write_arrow_batch(&invalid).await.is_err());
+    let explicit = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    write_batch(&table, &explicit).await;
 }
 
 #[tokio::test]

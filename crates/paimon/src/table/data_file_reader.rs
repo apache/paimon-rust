@@ -196,12 +196,18 @@ impl DataFileReader {
         file_fields: &[DataField],
         supplied_fields: Option<&[DataField]>,
     ) -> crate::Result<Vec<DataField>> {
-        data_schema_fields_for_file(
+        let mut fields = data_schema_fields_for_file(
             file_fields,
             file_meta.write_cols.as_deref(),
             supplied_fields,
             self.fields_extractor.as_ref(),
-        )
+        )?;
+        if file_meta.file_name.ends_with(".row") {
+            // Compaction may have copied an older default into a file whose
+            // own schema no longer declares it.
+            DataField::bind_row_maps(&self.table_fields, &mut fields);
+        }
+        Ok(fields)
     }
 
     pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
@@ -1170,7 +1176,7 @@ pub(super) fn missing_file_column(
         .enumerate()
         .find(|(_, field)| field.id() == target.id())
     {
-        let column = crate::arrow::partition::partition_array(
+        let column = crate::arrow::partition::storage_partition_array(
             partition,
             index,
             source.data_type(),
@@ -1368,11 +1374,10 @@ fn prune_data_type(
                 nested_field_enabled,
             )?;
             Ok(key.zip(value).map(|(key, value)| {
-                DataType::Map(crate::spec::MapType::with_nullable(
-                    data_type.is_nullable(),
-                    key,
-                    value,
-                ))
+                let mut map =
+                    crate::spec::MapType::with_nullable(data_type.is_nullable(), key, value);
+                map.row_nullable_key = data_map.row_nullable_key;
+                DataType::Map(map)
             }))
         }
         DataType::Row(read_row) if is_variant_extraction_row_type(read_type) => {

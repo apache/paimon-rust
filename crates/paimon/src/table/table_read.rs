@@ -546,9 +546,10 @@ impl<'a> PaimonTableRead<'a> {
     /// Create a new TableRead with a specific read type (projected fields).
     pub fn new(
         table: &'a Table,
-        read_type: Vec<DataField>,
+        mut read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
     ) -> Self {
+        DataField::bind_row_maps(table.schema().fields(), &mut read_type);
         Self {
             table,
             read_type,

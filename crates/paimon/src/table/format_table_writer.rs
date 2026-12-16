@@ -105,17 +105,15 @@ impl FormatTableWriter {
                 });
             }
         }
-        let full_schema = if matches!(format.as_str(), "row" | "avro" | "parquet" | "mosaic") {
-            crate::arrow::build_storage_arrow_schema(schema.fields())?
+        let full_schema = if matches!(
+            format.as_str(),
+            "row" | "avro" | "parquet" | "mosaic" | "csv" | "json"
+        ) {
+            crate::arrow::build_write_arrow_schema(schema.fields(), &format)?
         } else {
             build_target_arrow_schema(schema.fields())?
         };
         let defaults = ColumnDefaults::new(schema.fields(), &full_schema, true)?;
-        let defaults = if format == "row" {
-            defaults.with_row_defaults(schema.fields())?
-        } else {
-            defaults
-        };
         let partition_indices = schema
             .partition_keys()
             .iter()
@@ -140,7 +138,7 @@ impl FormatTableWriter {
         let file_schema = Arc::new(ArrowSchema::new(
             data_indices
                 .iter()
-                .map(|&index| Arc::new(defaults.physical_field(full_schema.field(index))))
+                .map(|&index| full_schema.fields()[index].clone())
                 .collect::<Vec<_>>(),
         ));
         let target_file_rows = schema
@@ -317,12 +315,6 @@ impl FormatTableWriter {
         for (index, field) in expected.iter().enumerate() {
             let given = actual.field(index);
             if field.name() == given.name() && field.data_type() != given.data_type() {
-                if self
-                    .defaults
-                    .validate_row_input(batch.column(index), field)?
-                {
-                    continue;
-                }
                 let logical = self.table.schema().fields()[index].data_type();
                 if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical)? {
                     let columns = normalized.get_or_insert_with(|| batch.columns().to_vec());
@@ -350,14 +342,9 @@ impl FormatTableWriter {
         }
         normalized
             .map(|columns| {
-                let mut schema = arrow_schema::SchemaBuilder::from(self.full_schema.as_ref());
-                for (index, column) in columns.iter().enumerate() {
-                    Arc::make_mut(schema.field_mut(index))
-                        .set_data_type(column.data_type().clone());
-                }
-                RecordBatch::try_new(Arc::new(schema.finish()), columns).map_err(|error| {
+                RecordBatch::try_new(self.full_schema.clone(), columns).map_err(|error| {
                     crate::Error::DataInvalid {
-                        message: format!("Cannot normalize Format Table timestamps: {error}"),
+                        message: format!("Cannot normalize Format Table columns: {error}"),
                         source: Some(Box::new(error)),
                     }
                 })
