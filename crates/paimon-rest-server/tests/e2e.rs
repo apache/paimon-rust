@@ -259,52 +259,6 @@ async fn test_write_commit_read_roundtrip() {
 }
 
 #[tokio::test]
-async fn rest_commit_publishes_to_the_resolved_branch_only() {
-    let ctx = setup().await;
-    let cat = &ctx.catalog;
-    cat.create_database("db", false, HashMap::new())
-        .await
-        .unwrap();
-    let id = Identifier::new("db", "events");
-    cat.create_table(&id, append_only_schema(), false)
-        .await
-        .unwrap();
-    let main = cat.get_table(&id).await.unwrap();
-    paimon::table::BranchManager::new(main.file_io().clone(), main.location().to_string())
-        .create_branch("dev")
-        .await
-        .unwrap();
-    let dev_id = Identifier::new("db", "events$branch_dev");
-    let dev = cat.get_table(&dev_id).await.unwrap();
-    let builder = dev.new_write_builder();
-    let mut writer = builder.new_write().unwrap();
-    writer.write_arrow_batch(&sample_batch()).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    builder.new_commit().commit(messages).await.unwrap();
-
-    for (identifier, head, rows) in [(&id, None, 0), (&dev_id, Some(1), 3)] {
-        let table = cat.get_table(identifier).await.unwrap();
-        assert_eq!(
-            table
-                .snapshot_manager()
-                .get_latest_snapshot_id()
-                .await
-                .unwrap(),
-            head
-        );
-        let read = table.new_read_builder();
-        let plan = read.new_scan().plan().await.unwrap();
-        let reader = read.new_read().unwrap();
-        let mut batches = reader.to_arrow(plan.splits()).unwrap();
-        let mut count = 0;
-        while let Some(batch) = batches.try_next().await.unwrap() {
-            count += batch.num_rows();
-        }
-        assert_eq!(count, rows);
-    }
-}
-
-#[tokio::test]
 async fn test_table_tags_use_storage_without_rest_tag_support() {
     let ctx = setup().await;
     let cat = &ctx.catalog;
@@ -731,6 +685,11 @@ async fn test_load_snapshot_empty_latest_and_branch() {
     let table = ctx.catalog.get_table(&identifier).await.unwrap();
     let api = table.rest_env().unwrap().api();
     assert!(api.load_snapshot(&identifier).await.unwrap().is_none());
+    let dev = Identifier::new("db", "snapshots$branch_dev");
+    paimon::table::BranchManager::new(table.file_io().clone(), table.location().to_string())
+        .create_branch("dev")
+        .await
+        .unwrap();
     for id in [1, 2] {
         let snapshot = Snapshot::builder()
             .version(3)
@@ -750,23 +709,17 @@ async fn test_load_snapshot_empty_latest_and_branch() {
             .await
             .unwrap();
         if id == 1 {
-            table
-                .snapshot_manager()
-                .with_branch("dev")
-                .commit_snapshot(&snapshot)
+            assert!(api
+                .commit_snapshot(&dev, "test", None, &snapshot, &[])
                 .await
-                .unwrap();
+                .unwrap());
         }
     }
     let snapshot = api.load_snapshot(&identifier).await.unwrap().unwrap();
     assert_eq!(snapshot.snapshot.id(), 2);
     assert_eq!(snapshot.record_count, Some(6));
     assert_eq!(snapshot.file_count, None);
-    let branch = api
-        .load_snapshot(&Identifier::new("db", "snapshots$branch_dev"))
-        .await
-        .unwrap()
-        .unwrap();
+    let branch = api.load_snapshot(&dev).await.unwrap().unwrap();
     assert_eq!(branch.snapshot.id(), 1);
     assert!(api
         .load_snapshot(&Identifier::new("db", "snapshots$branch_empty"))

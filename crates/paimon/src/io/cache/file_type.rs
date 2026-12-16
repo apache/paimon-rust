@@ -94,22 +94,7 @@ impl FileType {
     }
 
     pub(super) fn is_mutable(path: &str) -> bool {
-        let mut parts = reverse_path_segments(path);
-        let name = parts.next().unwrap_or(path);
-        // A different catalog can drop and recreate a table or branch at
-        // the same path, reusing every schema id. Only the per-table
-        // SchemaManager can safely retain these definitions.
-        if name.starts_with("schema-") && parts.next() == Some("schema") {
-            return true;
-        }
-        // Dropping and recreating a branch can also reuse its snapshot ids.
-        if name.starts_with("snapshot-")
-            && parts.next() == Some("snapshot")
-            && parts.next().is_some_and(|name| name.starts_with("branch-"))
-            && parts.next() == Some("branch")
-        {
-            return true;
-        }
+        let name = reverse_path_segments(path).next().unwrap_or(path);
         // Iceberg-compatible `version-hint.text`, `retire-pending` and `v{N}.metadata.json`
         // (on tag changes) are rewritten in place.
         matches!(
@@ -267,9 +252,6 @@ mod tests {
     #[test]
     fn test_file_type_bypasses_mutable_paths() {
         for path in [
-            "s3://bucket/table/schema/schema-0",
-            "s3://bucket/table/branch/branch-dev/schema/schema-1",
-            "s3://bucket/table/branch/branch-dev/snapshot/snapshot-1",
             "s3://bucket/table/snapshot/LATEST",
             "s3://bucket/table/snapshot/EARLIEST",
             "s3://bucket/table/tag/tag-production",
