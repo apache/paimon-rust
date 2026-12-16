@@ -276,6 +276,172 @@ async fn rtree_refreshes_only_shards_with_changed_geometry_under_ignore() {
 }
 
 #[tokio::test]
+async fn duplicate_sorted_index_builds_cannot_be_published_as_one_run() {
+    for kind in ["btree", "bitmap"] {
+        let table = table(false, false);
+        append(
+            &table,
+            vec![1, 2],
+            vec![Some("a"), Some("b")],
+            vec![None; 2],
+        )
+        .await;
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("id").with_index_type(kind);
+        let messages = builder.build().await.unwrap();
+        let mut duplicates = messages.clone();
+        duplicates.extend(builder.build().await.unwrap());
+        let commit = TableCommit::new(table.clone(), "publish".into());
+        let error = commit.commit(duplicates).await.unwrap_err();
+        assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+        commit.commit(messages).await.unwrap();
+    }
+}
+
+// Java emits one commit message per rotated file. Row IDs in each file
+// are relative to the start of the entire run.
+async fn rotated_index_messages(table: &Table, kind: &str) -> Vec<CommitMessage> {
+    use crate::btree::{BTreeIndexWriter, BlockCompressionType};
+    use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
+    use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
+    use crate::table::index_file_path::new_global_index_file_name;
+
+    let mut messages = Vec::new();
+    for (id, key) in ["a", "b", "c"].into_iter().enumerate() {
+        let file_name = new_global_index_file_name(kind);
+        let path = format!("{}/index/{file_name}", table.location());
+        let output = table.file_io().new_output(&path).unwrap();
+        let writer = output.writer().await.unwrap();
+        let meta = if kind == "btree" {
+            let mut writer = BTreeIndexWriter::new(writer, 64, BlockCompressionType::None);
+            writer.write(Some(key.as_bytes()), id as i64).await.unwrap();
+            writer.finish().await.unwrap().meta
+        } else {
+            let mut writer =
+                BitmapGlobalIndexWriter::new(writer, 64, BlockCompressionType::None, |a, b| {
+                    Ok(a.cmp(b))
+                });
+            writer.write(Some(key.as_bytes()), id as i64).unwrap();
+            writer.finish().await.unwrap().meta
+        };
+        let mut message = CommitMessage::new(crate::spec::EMPTY_SERIALIZED_ROW.to_vec(), 0, vec![]);
+        message.new_index_files.push(IndexFileMeta {
+            index_type: kind.into(),
+            file_name,
+            file_size: table.file_io().get_status(&path).await.unwrap().size as i64,
+            row_count: 1,
+            deletion_vectors_ranges: None,
+            external_path: None,
+            global_index_meta: Some(GlobalIndexMeta {
+                row_range_start: 0,
+                row_range_end: 2,
+                index_field_id: table.schema().fields()[1].id(),
+                index_meta: Some(meta.serialize()),
+                extra_field_ids: None,
+                source_meta: Some(
+                    DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                        .unwrap()
+                        .serialize(),
+                ),
+            }),
+        });
+        messages.push(message);
+    }
+    messages
+}
+
+#[tokio::test]
+async fn rotated_sorted_index_requires_all_physical_rows_before_publication() {
+    for kind in ["btree", "bitmap"] {
+        let table = table(false, false).copy_with_options(HashMap::from([(
+            "deletion-vectors.enabled".into(),
+            "true".into(),
+        )]));
+        append(
+            &table,
+            vec![1, 2, 3],
+            vec![Some("a"), Some("b"), Some("c")],
+            vec![None; 3],
+        )
+        .await;
+        let messages = rotated_index_messages(&table, kind).await;
+        let commit = TableCommit::new(table.clone(), "publish".into());
+        let delete = table.new_write_builder().new_update().unwrap();
+        commit
+            .commit(delete.delete_by_row_id(vec![1]).await.unwrap())
+            .await
+            .unwrap();
+        for count in [1, 2] {
+            let error = commit.commit(messages[..count].to_vec()).await.unwrap_err();
+            assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+        }
+        commit.commit(messages).await.unwrap();
+        let predicates = PredicateBuilder::new(table.schema().fields());
+        for (key, expected) in [("a", vec![1]), ("b", vec![]), ("c", vec![3])] {
+            let predicate = predicates.equal("name", Datum::String(key.into())).unwrap();
+            assert_eq!(read_ids(&table, predicate).await, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rotated_index_without_source_cannot_hide_a_concurrent_update() {
+    for kind in ["btree", "bitmap"] {
+        let table = table(false, false);
+        append(
+            &table,
+            vec![1, 2, 3],
+            vec![Some("a"), Some("b"), Some("c")],
+            vec![None; 3],
+        )
+        .await;
+        let mut messages = rotated_index_messages(&table, kind).await;
+        for message in &mut messages {
+            message.new_index_files[0]
+                .global_index_meta
+                .as_mut()
+                .unwrap()
+                .source_meta = None;
+        }
+        let commit = TableCommit::new(table.clone(), "publish".into());
+        commit
+            .commit(update_name(&table, "changed").await)
+            .await
+            .unwrap();
+        let error = commit.commit(messages).await.unwrap_err();
+        assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("name", Datum::String("changed".into()))
+            .unwrap();
+        assert_eq!(read_ids(&table, predicate).await, vec![1]);
+    }
+}
+
+#[tokio::test]
+async fn missing_index_source_or_intermediate_snapshot_is_a_commit_conflict() {
+    for missing in [1, 2] {
+        let table = table(false, false);
+        append(&table, vec![1], vec![Some("a")], vec![None]).await;
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("id").with_index_type("btree");
+        let messages = builder.build().await.unwrap();
+        append(&table, vec![2], vec![Some("b")], vec![None]).await;
+        append(&table, vec![3], vec![Some("c")], vec![None]).await;
+        table
+            .snapshot_manager()
+            .delete_snapshot(missing)
+            .await
+            .unwrap();
+        let commit = TableCommit::new(table.clone(), "publish".into());
+        let error = commit.commit(messages).await.unwrap_err();
+        assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+        assert!(error
+            .to_string()
+            .contains(&format!("snapshot {missing} is missing")));
+    }
+}
+
+#[tokio::test]
 async fn staged_indexes_reject_target_column_changes_and_preserve_files() {
     for kind in ["btree", "bitmap"] {
         for same_commit in [false, true] {

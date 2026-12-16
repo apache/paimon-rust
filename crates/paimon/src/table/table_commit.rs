@@ -2849,13 +2849,15 @@ impl TableCommit {
         self.check_delete_entries_against_base(base_entries, delta_entries)?;
         validate_file_entries(base_entries.iter().chain(delta_entries))?;
 
-        // Validate delta entries before duplicate files are merged.
-        self.check_total_bucket_conflicts(delta_entries)?;
-        // Check the final layout so overwrite migration and rescaling remain valid.
         let mut all_entries = base_entries.to_vec();
         all_entries.extend(delta_entries.iter().cloned());
         let merged_entries = merge_active_entries(all_entries);
-        self.check_total_bucket_conflicts(&merged_entries)?;
+        self.check_total_bucket_conflicts(
+            base_entries,
+            delta_entries,
+            &merged_entries,
+            commit_kind,
+        )?;
         self.check_fixed_bucket_ownership_conflicts(
             latest_snapshot,
             delta_entries,
@@ -2947,15 +2949,31 @@ impl TableCommit {
         Ok(())
     }
 
-    fn check_total_bucket_conflicts(&self, entries: &[ManifestEntry]) -> Result<()> {
-        let mut bucket_counts: HashMap<Vec<u8>, i32> = HashMap::new();
-        for entry in entries {
-            if *entry.kind() != FileKind::Add || entry.bucket() < 0 || entry.total_buckets() <= 0 {
+    fn check_total_bucket_conflicts(
+        &self,
+        base: &[ManifestEntry],
+        delta: &[ManifestEntry],
+        merged: &[ManifestEntry],
+        commit_kind: &CommitKind,
+    ) -> Result<()> {
+        // Java checks the committed layout before the proposed counts. The
+        // merged manifest is unordered and cannot tell us which count is new.
+        let overwrite = commit_kind == &CommitKind::OVERWRITE;
+        let previous = if overwrite { &[][..] } else { base };
+        let mut bucket_counts = HashMap::new();
+        for entry in previous.iter().chain(delta) {
+            if entry.total_buckets() <= 0 || (overwrite && *entry.kind() != FileKind::Add) {
                 continue;
             }
-            let partition = entry.partition().to_vec();
-            if let Some(previous) = bucket_counts.insert(partition, entry.total_buckets()) {
+            if let Some(previous) = bucket_counts.insert(entry.partition(), entry.total_buckets()) {
                 if previous != entry.total_buckets() {
+                    if overwrite {
+                        return Err(self.bucket_num_mismatch(
+                            entry.partition(),
+                            previous,
+                            entry.total_buckets(),
+                        ));
+                    }
                     return Err(crate::Error::CommitConflict {
                         message: format!(
                             "Total buckets of partition {} changed from {previous} to {} without overwrite. Give up committing.",
@@ -2965,7 +2983,36 @@ impl TableCommit {
                 }
             }
         }
+        // Full overwrites may rescale. A partial overwrite must still match
+        // the buckets of every surviving file in the affected partition.
+        if overwrite {
+            for entry in merged {
+                if let Some(&added) = bucket_counts.get(entry.partition()) {
+                    if entry.total_buckets() > 0 && entry.total_buckets() != added {
+                        return Err(self.bucket_num_mismatch(
+                            entry.partition(),
+                            entry.total_buckets(),
+                            added,
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn bucket_num_mismatch(&self, partition: &[u8], previous: i32, added: i32) -> crate::Error {
+        let target = if self.table.schema().partition_keys().is_empty() {
+            "table".to_string()
+        } else {
+            format!("partition {{{}}}", self.partition_to_string(partition))
+        };
+        crate::Error::CommitConflict {
+            message: format!(
+                "Try to write {target} with a new bucket num {added}, but the previous bucket num is {previous}. \
+                 Please switch to batch mode, and perform INSERT OVERWRITE to rescale current data layout first."
+            ),
+        }
     }
 
     /// Validate DV references against the state this attempt will publish. Index
@@ -4537,6 +4584,41 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_can_rescale_only_when_no_old_buckets_survive() {
+        let commit = setup_commit(&test_file_io(), "memory:/overwrite_bucket_counts");
+        let entry = |name, buckets| {
+            ManifestEntry::new(
+                FileKind::Add,
+                vec![],
+                0,
+                buckets,
+                test_data_file(name, 1),
+                2,
+            )
+        };
+        let base = [entry("old.parquet", 5)];
+        let delta = [entry("new.parquet", 3)];
+        commit
+            .check_total_bucket_conflicts(&base, &delta, &delta, &CommitKind::OVERWRITE)
+            .unwrap();
+        for merged in [
+            [base[0].clone(), delta[0].clone()],
+            [delta[0].clone(), base[0].clone()],
+        ] {
+            let error = commit
+                .check_total_bucket_conflicts(&base, &delta, &merged, &CommitKind::OVERWRITE)
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::CommitConflict { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("new bucket num 3, but the previous bucket num is 5"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn partition_creation_time_uses_java_local_zone_and_keeps_millis() {
         const CHILD: &str = "PAIMON_CREATION_TIME_ZONE_CHILD";
         if let Ok(zone) = std::env::var(CHILD) {
@@ -5634,32 +5716,68 @@ mod tests {
 
     #[test]
     fn test_sorted_index_run_can_span_multiple_files_in_one_commit() {
+        use crate::btree::BTreeIndexMeta;
+        use crate::spec::DataEvolutionIndexSourceMeta;
+
         for index_type in ["btree", "bitmap"] {
             let mut left = test_global_index_file("part-0.index", 0, 0, 9);
             left.index_type = index_type.to_string();
             left.row_count = 5;
-            left.global_index_meta.as_mut().unwrap().index_meta = Some(vec![1]);
+            let left_meta = left.global_index_meta.as_mut().unwrap();
+            left_meta.source_meta = Some(
+                DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                    .unwrap()
+                    .serialize(),
+            );
+            // Java may rotate in the middle of a repeated key.
+            left_meta.index_meta =
+                Some(BTreeIndexMeta::new(Some(vec![1]), Some(vec![1]), false).serialize());
             let mut right = left.clone();
             right.file_name = "part-1.index".into();
-            right.global_index_meta.as_mut().unwrap().index_meta = Some(vec![2]);
+            right.global_index_meta.as_mut().unwrap().extra_field_ids = Some(vec![]);
             let left = add_index_entry(left);
-            let right = add_index_entry(right);
+            let mut right = add_index_entry(right);
+            right.partition = EMPTY_SERIALIZED_ROW.to_vec();
             let additions = [left, right];
             TableCommit::validate_added_global_index_overlap(&additions).unwrap();
             assert!(
                 TableCommit::validate_global_index_overlap(&additions[..1], &additions[1..])
                     .is_err()
             );
-            let mut distinct = additions.clone();
-            distinct[1]
-                .index_file
-                .global_index_meta
-                .as_mut()
-                .unwrap()
-                .row_range_start = 5;
-            assert!(TableCommit::validate_added_global_index_overlap(&distinct).is_err());
-            let same = [additions[0].clone(), additions[0].clone()];
-            assert!(TableCommit::validate_added_global_index_overlap(&same).is_err());
+            fn meta(entry: &mut IndexManifestEntry) -> &mut GlobalIndexMeta {
+                entry.index_file.global_index_meta.as_mut().unwrap()
+            }
+
+            let mut nulls = additions.clone();
+            for entry in &mut nulls {
+                meta(entry).index_meta = Some(BTreeIndexMeta::new(None, None, true).serialize());
+            }
+            TableCommit::validate_added_global_index_overlap(&nulls).unwrap();
+
+            let reject = |change: fn(&mut IndexManifestEntry, &mut IndexManifestEntry)| {
+                let [mut left, mut right] = additions.clone();
+                change(&mut left, &mut right);
+                TableCommit::validate_added_global_index_overlap(&[left, right]).unwrap_err();
+            };
+            reject(|a, b| b.index_file.file_name.clone_from(&a.index_file.file_name));
+            reject(|_, b| meta(b).row_range_start = 5);
+            reject(|_, b| b.partition = partition_bytes("other"));
+            reject(|_, b| b.bucket = 1);
+            reject(|_, b| b.index_file.row_count = i64::MAX);
+            reject(|a, b| {
+                a.index_file.row_count = 10;
+                b.index_file.row_count = 0;
+            });
+            reject(|_, b| meta(b).index_meta = None);
+            reject(|_, b| meta(b).index_meta = Some(vec![1]));
+            reject(|_, b| {
+                meta(b).source_meta =
+                    Some(DataEvolutionIndexSourceMeta::new(2).unwrap().serialize())
+            });
+            reject(|a, b| {
+                meta(a).source_meta = Some(vec![1]);
+                meta(b).source_meta = Some(vec![1]);
+            });
         }
     }
 

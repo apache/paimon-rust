@@ -137,7 +137,7 @@ impl TableCommit {
                 // The centroid guard uses the complete delta history after its baseline.
                 // Retention can remove the baseline snapshot while keeping those deltas.
                 if !router && source_id != latest.id() {
-                    self.snapshot_manager.get_snapshot(source_id).await?;
+                    self.index_history_snapshot(source_id).await?;
                 }
                 sources.push((source_id, entry));
             }
@@ -158,7 +158,7 @@ impl TableCommit {
             let snapshot = if id == latest.id() {
                 latest.clone()
             } else {
-                self.snapshot_manager.get_snapshot(id).await?
+                self.index_history_snapshot(id).await?
             };
             // Java checks compaction deltas for centroid routes as well as writes.
             let active = if snapshot.commit_kind() == &CommitKind::COMPACT {
@@ -174,6 +174,20 @@ impl TableCommit {
                 .await?;
         }
         Ok(())
+    }
+
+    // A gap in the history makes the staged index unverifiable. Leave other
+    // snapshot consumers and transient storage failures unchanged.
+    async fn index_history_snapshot(&self, id: i64) -> Result<Snapshot> {
+        self.snapshot_manager
+            .get_snapshot(id)
+            .await
+            .map_err(|error| match error {
+                crate::Error::SnapshotNotExist { snapshot_id } => index_conflict(format!(
+                    "Global index source conflict: snapshot {snapshot_id} is missing."
+                )),
+                other => other,
+            })
     }
 
     async fn check_index_column_changes(

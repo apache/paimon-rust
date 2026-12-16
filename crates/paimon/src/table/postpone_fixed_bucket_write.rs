@@ -485,7 +485,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, crate::Error::CommitConflict { .. }));
-        assert!(error.to_string().contains("Total buckets of partition"));
+        assert!(
+            error
+                .to_string()
+                .contains("changed from 2 to 1 without overwrite"),
+            "{error}"
+        );
         assert_eq!(
             read_id_value_rows(&table).await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40)]
@@ -1214,7 +1219,13 @@ mod tests {
             .commit(messages.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Total buckets of partition"));
+        assert!(matches!(error, crate::Error::CommitConflict { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("changed from 5 to 3 without overwrite"),
+            "{error}"
+        );
         builder.new_commit().abort(&messages).await.unwrap();
     }
 

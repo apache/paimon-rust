@@ -21,6 +21,7 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
+use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta};
 use crate::table::centroid_index::{self, Descriptor};
 use std::borrow::Cow;
 
@@ -375,57 +376,93 @@ impl TableCommit {
             .collect::<Vec<_>>();
         added_entries.retain(|entry| !Descriptor::is_wrapped(&entry.index_file));
         added_entries.extend(routers);
-        for (left_index, left) in added_entries.iter().enumerate() {
-            if left.kind == FileKind::Delete {
-                continue;
-            }
-            let Some(left_meta) = left.index_file.global_index_meta.as_ref() else {
+        let mut by_index = HashMap::new();
+        for entry in added_entries {
+            let file = &entry.index_file;
+            let Some(meta) = &file.global_index_meta else {
                 continue;
             };
-            for right in added_entries.iter().skip(left_index + 1) {
-                if right.kind == FileKind::Delete {
-                    continue;
+            let identity = (
+                file.index_type.as_str(),
+                meta.index_field_id,
+                centroid_index::index_identity_extra_fields(file).unwrap_or_default(),
+            );
+            by_index
+                .entry(identity)
+                .or_insert_with(Vec::new)
+                .push((entry, meta));
+        }
+
+        for mut files in by_index.into_values() {
+            files.sort_unstable_by_key(|(_, meta)| (meta.row_range_start, meta.row_range_end));
+            let mut previous: Option<(&IndexManifestEntry, &GlobalIndexMeta)> = None;
+            for run in files.chunk_by(|(_, a), (_, b)| {
+                a.row_range_start == b.row_range_start && a.row_range_end == b.row_range_end
+            }) {
+                let (first, meta) = run[0];
+                if let Some((left, left_meta)) = previous {
+                    if left_meta.row_range_end >= meta.row_range_start {
+                        return Err(global_index_overlap_error(left, left_meta, first, meta));
+                    }
                 }
-                let Some(right_meta) = right.index_file.global_index_meta.as_ref() else {
-                    continue;
-                };
-                // A sorted index can rotate output files by key or size. All
-                // pieces of one run describe the same source row-ID range.
-                // Only co-published pieces may share it. Retained entries
-                // have already been checked independently above.
-                if matches!(left.index_file.index_type.as_str(), "btree" | "bitmap")
-                    && left.index_file.file_name != right.index_file.file_name
-                    && left_meta.index_meta.is_some()
-                    && right_meta.index_meta.is_some()
-                    && left_meta.row_range_start == right_meta.row_range_start
-                    && left_meta.row_range_end == right_meta.row_range_end
-                    && left_meta.source_meta == right_meta.source_meta
-                {
-                    continue;
+                if matches!(first.index_file.index_type.as_str(), "btree" | "bitmap") {
+                    validate_sorted_run(run)?;
+                } else if let Some(&(other, other_meta)) = run.get(1) {
+                    return Err(global_index_overlap_error(first, meta, other, other_meta));
                 }
-                if left_meta.index_field_id == right_meta.index_field_id
-                    && left.index_file.index_type == right.index_file.index_type
-                    && same_extra_field_ids(
-                        crate::table::centroid_index::index_identity_extra_fields(&left.index_file),
-                        crate::table::centroid_index::index_identity_extra_fields(
-                            &right.index_file,
-                        ),
-                    )
-                    && ranges_overlap(
-                        left_meta.row_range_start,
-                        left_meta.row_range_end,
-                        right_meta.row_range_start,
-                        right_meta.row_range_end,
-                    )
-                {
-                    return Err(global_index_overlap_error(
-                        left, left_meta, right, right_meta,
-                    ));
-                }
+                previous = Some((first, meta));
             }
         }
         Ok(())
     }
+}
+
+// Java rotates sorted files by key or size. Each describes the entire source
+// range, but its row count includes only the physical rows in that file.
+// Equal keys (including nulls) can straddle a file boundary.
+fn validate_sorted_run(run: &[(&IndexManifestEntry, &GlobalIndexMeta)]) -> Result<()> {
+    let (first, meta) = run[0];
+    if let Some(&(other, other_meta)) = run.get(1) {
+        let Some(source) = meta.source_meta.as_deref() else {
+            return Err(global_index_overlap_error(first, meta, other, other_meta));
+        };
+        DataEvolutionIndexSourceMeta::deserialize(source)?;
+    }
+    let mut names = HashSet::new();
+    let mut remaining = meta
+        .row_range_end
+        .checked_sub(meta.row_range_start)
+        .and_then(|n| n.checked_add(1));
+    for &(entry, piece) in run {
+        let file = &entry.index_file;
+        if run.len() > 1
+            && (!same_index_partition(&first.partition, &entry.partition)
+                || first.bucket != entry.bucket
+                || meta.source_meta != piece.source_meta
+                || !names.insert(file.file_name.as_str()))
+        {
+            return Err(global_index_overlap_error(first, meta, entry, piece));
+        }
+        if run.len() > 1 || piece.index_meta.is_some() || piece.source_meta.is_some() {
+            crate::table::global_index_scanner::sorted_file_meta(
+                &file.file_name,
+                piece.index_meta.as_deref().unwrap_or_default(),
+            )?;
+        }
+        remaining = remaining
+            .filter(|n| file.row_count > 0 && *n >= file.row_count)
+            .map(|n| n - file.row_count);
+    }
+    if remaining != Some(0) {
+        return Err(crate::Error::DataInvalid {
+            message: format!(
+                "Sorted index files for field {} must cover row range [{}, {}] exactly once.",
+                meta.index_field_id, meta.row_range_start, meta.row_range_end
+            ),
+            source: None,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
