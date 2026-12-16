@@ -554,7 +554,7 @@ impl PaimonCatalog {
         &self,
         py: Python<'_>,
         identifier: &Bound<'_, PyAny>,
-        table_uuid: &str,
+        table_uuid: Option<&str>,
         base_snapshot_uuid: Option<&str>,
         snapshot_json: &str,
         statistics_json: &str,
