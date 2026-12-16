@@ -96,6 +96,12 @@ impl CommitLock {
             .ok_or_else(timed_out)
     }
 
+    pub(super) async fn wait(&self, commit: &TableCommit, retry: u32) -> Result<()> {
+        timeout(self.remaining()?, commit.commit_retry_wait(retry))
+            .await
+            .map_err(|_| timed_out())
+    }
+
     async fn request(&self, renew: bool) -> Result<Option<Instant>> {
         let start = Instant::now();
         let suffix = if renew { "/renew" } else { "" };
@@ -136,9 +142,7 @@ impl CommitLock {
                     if *retries >= commit.commit_max_retries {
                         return Err(invalid("Retry limit reached acquiring REST commit lease"));
                     }
-                    timeout(self.remaining()?, commit.commit_retry_wait(*retries))
-                        .await
-                        .map_err(|_| timed_out())?;
+                    self.wait(commit, *retries).await?;
                     *retries += 1;
                     continue;
                 }
@@ -251,7 +255,7 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut options = Options::new();
-        options.set("uri", &format!("http://{}", listener.local_addr().unwrap()));
+        options.set("uri", format!("http://{}", listener.local_addr().unwrap()));
         options.set("token.provider", "bear");
         options.set("token", "test_token");
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

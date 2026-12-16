@@ -226,8 +226,12 @@ impl TableCommit {
                 }
             }
             Lease::close(lease).await;
-            self.commit_retry_wait(retries.min(u64::from(u32::MAX)) as u32)
-                .await;
+            let attempt = retries.min(u64::from(u32::MAX)) as u32;
+            if let Some(lock) = &lock {
+                lock.wait(self, attempt).await?;
+            } else {
+                self.commit_retry_wait(attempt).await;
+            }
             retries += 1;
         }
     }

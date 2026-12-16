@@ -1291,7 +1291,11 @@ impl TableCommit {
                     });
                 }
 
-                self.commit_retry_wait(retry_count).await;
+                if let Some(lock) = &lock {
+                    lock.wait(self, retry_count).await?;
+                } else {
+                    self.commit_retry_wait(retry_count).await;
+                }
                 retry_count += 1;
             };
 
