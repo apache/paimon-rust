@@ -99,9 +99,8 @@ async fn test_retry_limits_and_non_conflict_errors() {
         assert!(
             matches!(result, Err(DataFusionError::Execution(message)) if message == "unrelated failure")
         );
-        let overlapping_update = to_datafusion_error(paimon::Error::DataInvalid {
-            message: "For Data Evolution table, multiple MERGE INTO operations have encountered conflicts, updating the same file".into(),
-            source: None,
+        let overlapping_update = to_datafusion_error(paimon::Error::CommitConflict {
+            message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file".into(),
         });
         assert!(!classify(&overlapping_update));
     }
