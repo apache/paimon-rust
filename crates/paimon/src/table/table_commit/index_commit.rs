@@ -397,6 +397,8 @@ impl TableCommit {
                 // have already been checked independently above.
                 if matches!(left.index_file.index_type.as_str(), "btree" | "bitmap")
                     && left.index_file.file_name != right.index_file.file_name
+                    && left_meta.index_meta.is_some()
+                    && right_meta.index_meta.is_some()
                     && left_meta.row_range_start == right_meta.row_range_start
                     && left_meta.row_range_end == right_meta.row_range_end
                     && left_meta.source_meta == right_meta.source_meta

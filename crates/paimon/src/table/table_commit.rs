@@ -5640,8 +5640,11 @@ mod tests {
         for index_type in ["btree", "bitmap"] {
             let mut left = test_global_index_file("part-0.index", 0, 0, 9);
             left.index_type = index_type.to_string();
+            left.row_count = 5;
+            left.global_index_meta.as_mut().unwrap().index_meta = Some(vec![1]);
             let mut right = left.clone();
             right.file_name = "part-1.index".into();
+            right.global_index_meta.as_mut().unwrap().index_meta = Some(vec![2]);
             let left = add_index_entry(left);
             let right = add_index_entry(right);
             let additions = [left, right];
