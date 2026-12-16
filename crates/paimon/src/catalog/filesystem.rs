@@ -21,17 +21,17 @@
 
 use std::collections::HashMap;
 
-use crate::api::GetTagResponse;
+use crate::api::{GetTagResponse, PagedList};
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
 use crate::common::{CatalogOptions, Options};
 use crate::error::{ConfigInvalidSnafu, Error, Result};
 use crate::io::cache::{create_local_cache, LocalCache};
 use crate::io::FileIO;
 use crate::spec::{
-    CoreOptions, Schema, Snapshot, TableSchema, TableType, INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
-    PRIMARY_KEY_NULLABLE_OPTION, TABLE_TYPE_OPTION,
+    CoreOptions, Schema, SchemaChange, Snapshot, TableSchema, TableType,
+    INDEX_FILE_IN_DATA_FILE_DIR_OPTION, PRIMARY_KEY_NULLABLE_OPTION, TABLE_TYPE_OPTION,
 };
-use crate::table::{ObjectTable, SchemaManager, Table};
+use crate::table::{BranchManager, ObjectTable, SchemaManager, Table};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::TimeZone;
@@ -201,22 +201,38 @@ impl FileSystemCatalog {
     ) -> Result<(String, TableSchema)> {
         identifier.validate()?;
 
-        let table_path = self.table_path(identifier);
-
-        if !self.table_exists(identifier).await? {
-            return Err(Error::TableNotExist {
-                full_name: identifier.full_name(),
-            });
-        }
-
-        let schema = self
-            .load_latest_table_schema(&table_path)
+        let (table_path, manager) = self.schema_manager(identifier)?;
+        let schema = manager
+            .latest()
             .await?
             .ok_or_else(|| Error::TableNotExist {
                 full_name: identifier.full_name(),
             })?;
+        Ok((table_path, (*schema).clone()))
+    }
 
-        Ok((table_path, schema))
+    fn schema_manager(&self, identifier: &Identifier) -> Result<(String, SchemaManager)> {
+        let parsed = identifier.parsed_object_name()?;
+        // Only a branch selector redirects to the base table. Keep literal
+        // paths for legacy physical tables named e.g. "events$history".
+        let path = match (parsed.branch(), parsed.system_table()) {
+            (None, _) => self.table_path(identifier),
+            (Some(_), None) => {
+                let base = Identifier::new(identifier.database(), parsed.table());
+                base.validate()?;
+                self.table_path(&base)
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::TableNotExist {
+                    full_name: identifier.full_name(),
+                });
+            }
+        };
+        let mut manager = SchemaManager::new(self.file_io.clone(), path.clone());
+        if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
+            manager = manager.with_branch(parsed.branch_or_default());
+        }
+        Ok((path, manager))
     }
 
     fn build_table(
@@ -238,6 +254,16 @@ impl FileSystemCatalog {
             });
         }
 
+        let parsed = identifier.parsed_object_name()?;
+        if let Some(branch) = parsed.branch() {
+            return Table::from_resolved_schema(
+                self.file_io.clone(),
+                Identifier::new(identifier.database(), parsed.table()),
+                table_path,
+                schema,
+                branch,
+            );
+        }
         Ok(Table::new(
             self.file_io.clone(),
             identifier.clone(),
@@ -247,27 +273,43 @@ impl FileSystemCatalog {
         ))
     }
 
-    /// Load the latest schema for a table (highest schema-{version} file under table_path/schema).
-    async fn load_latest_table_schema(&self, table_path: &str) -> Result<Option<TableSchema>> {
-        let manager = SchemaManager::new(self.file_io.clone(), table_path.to_string());
-        Ok(manager.latest().await?.map(|arc| (*arc).clone()))
+    // BranchManager operates on the table root, so the source tag and the
+    // scan options protecting a branch must also be resolved on main.
+    async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
+        let table = self.get_table(identifier).await?;
+        if table.schema().core_options().is_format_table() {
+            return Err(Error::Unsupported {
+                message: "Format tables do not support branches.".into(),
+            });
+        }
+        if !table.is_main_branch() {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "Creating or dropping a branch requires the main table, got '{}'",
+                    identifier.full_name()
+                ),
+            });
+        }
+        Ok(table)
     }
 
-    /// Save a table schema to a file.
-    async fn save_table_schema(&self, table_path: &str, schema: &TableSchema) -> Result<()> {
-        let schema_dir = self.schema_dir_path(table_path);
-        self.file_io.mkdirs(&schema_dir).await?;
-        let schema_path = self.schema_file_path(table_path, schema.id());
-        let output_file = self.file_io.new_output(&schema_path)?;
-        let content =
-            Bytes::from(
-                serde_json::to_string(schema).map_err(|e| Error::DataInvalid {
-                    message: format!("Failed to serialize schema: {e}"),
-                    source: Some(Box::new(e)),
-                })?,
-            );
-        output_file.write(content).await?;
-        Ok(())
+    /// Publish a complete schema only if another writer hasn't claimed its id.
+    async fn save_table_schema(&self, table_path: &str, schema: &TableSchema) -> Result<bool> {
+        self.file_io
+            .mkdirs(&self.schema_dir_path(table_path))
+            .await?;
+        self.publish_schema(&self.schema_file_path(table_path, schema.id()), schema)
+            .await
+    }
+
+    async fn publish_schema(&self, path: &str, schema: &TableSchema) -> Result<bool> {
+        let content = serde_json::to_vec(schema).map_err(|e| Error::DataInvalid {
+            message: format!("Failed to serialize schema: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        self.file_io
+            .write_atomic_if_not_exists(path, Bytes::from(content))
+            .await
     }
 
     /// Check if a database exists.
@@ -312,6 +354,16 @@ impl Catalog for FileSystemCatalog {
     ) -> Result<()> {
         Identifier::validate_database_name(name)?;
 
+        if self.database_exists(name).await? {
+            return if ignore_if_exists {
+                Ok(())
+            } else {
+                Err(Error::DatabaseAlreadyExist {
+                    database: name.to_string(),
+                })
+            };
+        }
+
         if properties.contains_key(DB_LOCATION_PROP) {
             return Err(Error::ConfigInvalid {
                 message: "Cannot specify location for a database when using fileSystem catalog."
@@ -319,20 +371,7 @@ impl Catalog for FileSystemCatalog {
             });
         }
 
-        let path = self.database_path(name);
-        let database_exists = self.database_exists(name).await?;
-
-        if !ignore_if_exists && database_exists {
-            return Err(Error::DatabaseAlreadyExist {
-                database: name.to_string(),
-            });
-        }
-
-        if !database_exists {
-            self.file_io.mkdirs(&path).await?;
-        }
-
-        Ok(())
+        self.file_io.mkdirs(&self.database_path(name)).await
     }
 
     async fn get_database(&self, name: &str) -> Result<Database> {
@@ -368,8 +407,7 @@ impl Catalog for FileSystemCatalog {
             return Ok(());
         }
 
-        let tables = self.list_tables(name).await?;
-        if !tables.is_empty() && !cascade {
+        if !cascade && !self.list_tables(name).await?.is_empty() {
             return Err(Error::DatabaseNotEmpty {
                 database: name.to_string(),
             });
@@ -442,39 +480,39 @@ impl Catalog for FileSystemCatalog {
     ) -> Result<()> {
         identifier.validate()?;
         identifier.validate_new_table_name()?;
-        // Never persist a type nothing can load.
-        let declared = CoreOptions::new(creation.options()).table_type()?;
-
-        let table_path = self.table_path(identifier);
-        let object_schema = if declared == TableType::ObjectTable {
-            Some(ObjectTable::normalize_creation(&creation, &table_path)?)
-        } else {
-            None
-        };
-        let table_exists = self.table_exists(identifier).await?;
-
-        if !ignore_if_exists && table_exists {
-            return Err(Error::TableAlreadyExist {
-                full_name: identifier.full_name(),
-            });
-        }
-
         if !self.database_exists(identifier.database()).await? {
             return Err(Error::DatabaseNotExist {
                 database: identifier.database().to_string(),
             });
         }
 
-        // todo: consider with lock
-        if !table_exists {
+        let table_path = self.table_path(identifier);
+        if !self.table_exists(identifier).await? {
             creation.validate_fields_for_create()?;
+            let creation = creation.into_validated()?;
+            let creation =
+                if CoreOptions::new(creation.options()).table_type()? == TableType::ObjectTable {
+                    ObjectTable::normalize_creation(&creation, &table_path)?
+                } else {
+                    creation
+                };
             Schema::validate_merge_engine(creation.options())?;
+            // A branch reopens the persisted field IDs through from_resolved_schema.
+            // Reject collisions and reserved IDs before publishing the main schema.
+            let schema = TableSchema::new(0, &creation);
+            schema.validate_resolved_structure()?;
             self.file_io.mkdirs(&table_path).await?;
-            let table_schema = TableSchema::new(0, object_schema.as_ref().unwrap_or(&creation));
-            self.save_table_schema(&table_path, &table_schema).await?;
+            if self.save_table_schema(&table_path, &schema).await? {
+                return Ok(());
+            }
         }
-
-        Ok(())
+        if ignore_if_exists {
+            Ok(())
+        } else {
+            Err(Error::TableAlreadyExist {
+                full_name: identifier.full_name(),
+            })
+        }
     }
 
     async fn drop_table(&self, identifier: &Identifier, ignore_if_not_exists: bool) -> Result<()> {
@@ -540,50 +578,59 @@ impl Catalog for FileSystemCatalog {
         ignore_if_not_exists: bool,
     ) -> Result<()> {
         identifier.validate()?;
-
-        let table_path = self.table_path(identifier);
-        if !self.table_exists(identifier).await? {
-            if ignore_if_not_exists {
+        let (path, manager) = self.schema_manager(identifier)?;
+        // Match FileSystemSchemaManager.commitChanges. A concurrent change
+        // wins the version, so re-apply against its result before publishing.
+        loop {
+            let Some(current) = manager.latest().await? else {
+                return if ignore_if_not_exists {
+                    Ok(())
+                } else {
+                    Err(Error::TableNotExist {
+                        full_name: identifier.full_name(),
+                    })
+                };
+            };
+            // SchemaManagerUtils compares every SET with the pre-alter schema,
+            // even after a SET or RESET of the same key in this batch.
+            let mut has_option_changes = false;
+            let mut batch = Vec::with_capacity(changes.len());
+            for change in &changes {
+                if let Some((key, value)) = option_change(change) {
+                    if value.is_some_and(|v| unchanged_option(&current, key, v)) {
+                        continue;
+                    }
+                    has_option_changes = true;
+                }
+                batch.push(change.clone());
+            }
+            if batch.is_empty() {
                 return Ok(());
             }
-            return Err(Error::TableNotExist {
-                full_name: identifier.full_name(),
-            });
-        }
-
-        let current = self
-            .load_latest_table_schema(&table_path)
-            .await?
-            .ok_or_else(|| Error::TableNotExist {
-                full_name: identifier.full_name(),
-            })?;
-
-        reject_immutable_option_changes(current.options(), &changes)?;
-        // Java permits changing the key policy before the first snapshot and
-        // normalizes the fields again. Once data exists the option is immutable.
-        // Avoid snapshot IO for unrelated schema changes or exact SET no-ops.
-        let changes_key_nullability = changes.iter().any(|change| match change {
-            crate::spec::SchemaChange::SetOption { key, value } => {
-                key == PRIMARY_KEY_NULLABLE_OPTION && current.options().get(key) != Some(value)
+            if has_option_changes {
+                let mut snapshots =
+                    crate::table::SnapshotManager::new(self.file_io.clone(), path.clone());
+                let parsed = identifier.parsed_object_name()?;
+                if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
+                    snapshots = snapshots.with_branch(parsed.branch_or_default());
+                }
+                let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
+                for (key, value) in batch.iter().filter_map(option_change) {
+                    check_alter_option(current.options(), key, value, has_snapshots)?;
+                }
             }
-            crate::spec::SchemaChange::RemoveOption { key } => key == PRIMARY_KEY_NULLABLE_OPTION,
-            _ => false,
-        });
-        if changes_key_nullability
-            && crate::table::SnapshotManager::new(self.file_io.clone(), table_path.clone())
-                .get_latest_snapshot()
-                .await?
-                .is_some()
-        {
-            return Err(Error::Unsupported {
-                message: format!("Change '{PRIMARY_KEY_NULLABLE_OPTION}' is not supported yet."),
-            });
+            let next = current
+                .apply_changes(batch)
+                .map_err(|e| fill_table_name(e, identifier))?;
+            if (current.highest_field_id() == next.highest_field_id()
+                && current.to_schema() == next.to_schema())
+                || self
+                    .publish_schema(&manager.schema_path(next.id()), &next)
+                    .await?
+            {
+                return Ok(());
+            }
         }
-
-        let new_schema = current
-            .apply_changes(changes)
-            .map_err(|e| fill_table_name(e, identifier))?;
-        self.save_table_schema(&table_path, &new_schema).await
     }
 
     async fn create_tag(
@@ -664,6 +711,90 @@ impl Catalog for FileSystemCatalog {
         }
         manager.delete(tag_name).await
     }
+
+    async fn list_tags_paged(
+        &self,
+        identifier: &Identifier,
+        max_results: Option<i32>,
+        page_token: Option<&str>,
+        tag_name_prefix: Option<&str>,
+    ) -> Result<PagedList<String>> {
+        let mut tags = self
+            .get_table(identifier)
+            .await?
+            .tag_manager()
+            .list_all_names()
+            .await?;
+        tags.retain(|name| {
+            name.starts_with(tag_name_prefix.unwrap_or_default())
+                && name.as_str() > page_token.unwrap_or_default()
+        });
+        // list_all_names is sorted. The last name remains a valid exclusive
+        // cursor even if that tag is removed between page requests.
+        let token = if let Some(size) = max_results.filter(|n| *n > 0 && (*n as usize) < tags.len())
+        {
+            tags.truncate(size as usize);
+            tags.last().cloned()
+        } else {
+            None
+        };
+        Ok(PagedList::new(tags, token))
+    }
+
+    async fn create_branch(
+        &self,
+        identifier: &Identifier,
+        branch_name: &str,
+        from_tag: Option<&str>,
+    ) -> Result<()> {
+        let table = self.main_table_for_branch_change(identifier).await?;
+        let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
+        BranchManager::validate_branch_name(branch_name)?;
+        if manager.branch_exists(branch_name).await? {
+            return Err(Error::BranchAlreadyExist {
+                full_name: identifier.full_name(),
+                branch_name: branch_name.to_string(),
+            });
+        }
+        match from_tag {
+            Some(tag) => {
+                if !table.tag_manager().tag_exists(tag).await? {
+                    return Err(Error::TagNotExist {
+                        tag_name: tag.to_string(),
+                    });
+                }
+                manager.create_branch_from_tag(branch_name, tag).await
+            }
+            None => manager.create_branch(branch_name).await,
+        }
+    }
+
+    async fn drop_branch(&self, identifier: &Identifier, branch_name: &str) -> Result<()> {
+        if branch_name == crate::catalog::DEFAULT_MAIN_BRANCH {
+            return Err(Error::DataInvalid {
+                message: "The main branch cannot be deleted.".to_string(),
+                source: None,
+            });
+        }
+        BranchManager::validate_branch_name(branch_name)?;
+        let table = self.main_table_for_branch_change(identifier).await?;
+        let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
+        BranchManager::ensure_branch_deletable(table.schema().options(), branch_name)?;
+        if !manager.branch_exists(branch_name).await? {
+            return Err(Error::BranchNotExist {
+                full_name: identifier.full_name(),
+                branch_name: branch_name.to_string(),
+            });
+        }
+        manager.drop_branch(branch_name).await
+    }
+
+    async fn list_branches(&self, identifier: &Identifier) -> Result<Vec<String>> {
+        let table = self.get_table(identifier).await?;
+        BranchManager::new(self.file_io.clone(), table.location().to_string())
+            .list_all()
+            .await
+    }
 }
 
 async fn resolve_tag_snapshot(table: &Table, snapshot_id: Option<i64>) -> Result<Snapshot> {
@@ -735,88 +866,125 @@ fn local_datetime_to_millis<Tz: TimeZone>(
         .map(|value| value.timestamp_millis())
 }
 
-/// Options whose value is baked into the on-disk layout, so changing one on a
-/// populated table strands the files already written under the old value.
-///
-/// Java rejects any alteration of an option annotated `@Immutable`
-/// (`SchemaManager.checkAlterTableOption` against `CoreOptions.IMMUTABLE_OPTIONS`);
-/// this mirrors the subset this crate acts on:
-///
-/// * `type` picks the reader, so flipping it strands a populated table behind a
-///   reader that cannot see its data. Only case-insensitive no-ops pass, and a
-///   snapshot is not required: a format table holds data without ever writing
-///   one, so a snapshot check would not catch it. Java special-cases `type` the
-///   same way (`SchemaManager.generateTableSchema`).
-/// * `index-file-in-data-file-dir` and `data-file.path-directory` pick the directories
-///   files are written to and read from, so flipping them hides files the
-///   table already has. A change is rejected once the table exists, and a
-///   `SetOption` repeating the stored value or a `RemoveOption` for an option that
-///   is not set is let through, since neither moves anything.
-///
-/// Java is more permissive on the second one: it reaches `checkAlterTableOption`
-/// only under `hasSnapshots && !unchanged`, so it allows the layout to be changed
-/// until the first snapshot exists. That window is not safe here, and closing it
-/// properly is not an index-path change: a writer created before the alter has
-/// already cached the old layout, and a commit stamps the schema id it was built
-/// with without checking whether the latest schema moved
-/// (`TableCommit`), so it can publish the first snapshot after the layout was
-/// flipped under it. Ordering schema publication against snapshot commit would fix
-/// that for every option at once; until it exists, the layout is chosen at creation
-/// and not afterwards.
-fn reject_immutable_option_changes(
-    current_options: &HashMap<String, String>,
-    changes: &[crate::spec::SchemaChange],
+fn option_change(change: &SchemaChange) -> Option<(&str, Option<&str>)> {
+    match change {
+        SchemaChange::SetOption { key, value } => Some((key, Some(value))),
+        SchemaChange::RemoveOption { key } => Some((key, None)),
+        _ => None,
+    }
+}
+
+// Primary/partition keys are stored in dedicated fields. Replaying those or
+// the default table type must not add an option or publish a new schema.
+fn unchanged_option(schema: &TableSchema, key: &str, value: &str) -> bool {
+    let old = schema.options().get(key).map(String::as_str);
+    if key == TABLE_TYPE_OPTION {
+        return value.eq_ignore_ascii_case(old.unwrap_or(TableType::default().as_str()));
+    }
+    if let Some(old) = old {
+        return value == old;
+    }
+    let keys = match key {
+        "primary-key" => schema.primary_keys(),
+        "partition" => schema.partition_keys(),
+        _ => return false,
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .eq(keys.iter().map(String::as_str))
+}
+
+/// Mirror SchemaManagerUtils.checkAlterTableOption and checkResetTableOption.
+/// Type and physical file locations can already be in use without a snapshot.
+fn check_alter_option(
+    options: &HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+    has_snapshots: bool,
 ) -> Result<()> {
-    let current_type = current_options
-        .get(TABLE_TYPE_OPTION)
-        .map(String::as_str)
-        .unwrap_or_else(|| TableType::default().as_str());
-    for change in changes {
-        match change {
-            crate::spec::SchemaChange::SetOption { key, value }
-                if key == TABLE_TYPE_OPTION && !value.eq_ignore_ascii_case(current_type) =>
-            {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "changing '{TABLE_TYPE_OPTION}' from '{current_type}' to '{value}' is not supported"
-                    ),
-                });
-            }
-            crate::spec::SchemaChange::RemoveOption { key } if key == TABLE_TYPE_OPTION => {
-                return Err(Error::Unsupported {
-                    message: format!("removing '{TABLE_TYPE_OPTION}' is not supported"),
-                });
-            }
-            crate::spec::SchemaChange::SetOption { key, value }
-                if (key == INDEX_FILE_IN_DATA_FILE_DIR_OPTION
-                    || key == "data-file.path-directory")
-                    && current_options.get(key.as_str()) != Some(value) =>
-            {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "changing '{key}' after the table exists \
-                         is not supported: it selects the directory files are written to, \
-                         so the files already written would no longer be found"
-                    ),
-                });
-            }
-            crate::spec::SchemaChange::RemoveOption { key }
-                if (key == INDEX_FILE_IN_DATA_FILE_DIR_OPTION
-                    || key == "data-file.path-directory")
-                    && current_options.contains_key(key.as_str()) =>
-            {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "removing '{key}' is not supported: \
-                         it selects the directory files are written to, so the files \
-                         already written would no longer be found"
-                    ),
-                });
-            }
-            _ => {}
+    let old = options.get(key).map(String::as_str);
+    let unsupported = |message: String| Err(Error::Unsupported { message });
+    // Java's template strategy changes how external paths are interpreted.
+    // Switching to or from it is forbidden even before the first snapshot.
+    if key == "data-file.external-paths.strategy" {
+        let template = |strategy: Option<&str>| {
+            strategy.is_some_and(|s| s.eq_ignore_ascii_case("entropy-inject-template"))
+        };
+        if template(old) != template(value) {
+            return unsupported(
+                "Switching to or from entropy-inject-template is not supported.".into(),
+            );
         }
     }
-    Ok(())
+    if key == TABLE_TYPE_OPTION
+        || (matches!(
+            key,
+            INDEX_FILE_IN_DATA_FILE_DIR_OPTION | "data-file.path-directory"
+        ) && (value.is_some() || old.is_some()))
+    {
+        return unsupported(format!("Change '{key}' is not supported yet."));
+    }
+    if !has_snapshots {
+        return Ok(());
+    }
+    let enabled = |s: Option<&str>| s.is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    match key {
+        "bucket-key"
+        | "bucket-function.type"
+        | "bucket-function.provider"
+        | "merge-engine"
+        | "sequence.snapshot-ordering"
+        | "aggregation.remove-record-on-delete"
+        | "partial-update.remove-record-on-sequence-group"
+        | "rowkind.field"
+        | "primary-key"
+        | PRIMARY_KEY_NULLABLE_OPTION
+        | "partition"
+        | "dynamic-bucket.initial-buckets"
+        | "force-lookup"
+        | "row-tracking.enabled"
+        | "data-evolution.enabled"
+        | "blob-field"
+        | "video-frame-field"
+        | "blob-descriptor-field"
+        | "blob-view-field"
+        | "pk-clustering-override" => unsupported(format!("Change '{key}' is not supported yet.")),
+        "bucket" if value.is_none() => unsupported("Cannot reset bucket.".into()),
+        "bucket" if CoreOptions::new(options).bucket() == -1 => {
+            unsupported("Cannot change bucket when it is -1.".into())
+        }
+        "bucket" if value.and_then(|v| v.parse::<i32>().ok()) == Some(-1) => {
+            unsupported("Cannot change bucket to -1.".into())
+        }
+        "deletion-vectors.enabled"
+            if enabled(old) != enabled(value)
+                && !enabled(
+                    options
+                        .get("deletion-vectors.modifiable")
+                        .map(String::as_str),
+                ) =>
+        {
+            unsupported(format!(
+                "Cannot change deletion vectors mode from {} to {}.",
+                enabled(old),
+                enabled(value)
+            ))
+        }
+        "data-evolution.nested-field.enabled" if enabled(old) && !enabled(value) => {
+            unsupported(format!("Cannot disable table option '{key}'."))
+        }
+        "ignore-delete" | "ignore-update-before" | "partial-update.remove-record-on-delete"
+            if enabled(old) && !enabled(value) =>
+        {
+            unsupported(format!("Cannot change {key} from true to false."))
+        }
+        "clustering.columns" if options.contains_key("pk-clustering-override") => unsupported(
+            "Cannot change clustering.columns when pk-clustering-override enabled.".into(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// `TableSchema::apply_changes` returns column errors without a table name;
@@ -1033,6 +1201,177 @@ mod tests {
         let mut tables = catalog.list_tables("db1").await.unwrap();
         tables.sort();
         assert_eq!(tables, ["orders2024", "orders_bak"]);
+    }
+
+    #[tokio::test]
+    async fn branch_ddl_uses_its_own_schema_history() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, two_column_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog.create_branch(&main, "dev", None).await.unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        let set = |key: &str, value: &str| SchemaChange::set_option(key.into(), value.into());
+        let keys = vec![set("primary-key", "id,name"), set("partition", "name")];
+        assert!(matches!(
+            catalog.alter_table(&main, keys.clone(), false).await,
+            Err(Error::Unsupported { .. })
+        ));
+        catalog.alter_table(&dev, keys, false).await.unwrap();
+        let branch = catalog.get_table(&dev).await.unwrap();
+        assert_eq!(branch.branch(), "dev");
+        let schema = branch.schema();
+        assert_eq!(schema.primary_keys(), &["id", "name"]);
+        assert_eq!(schema.partition_keys(), &["name"]);
+        assert!(!schema.fields()[0].data_type().is_nullable());
+        for key in ["branch", "primary-key", "partition"] {
+            assert!(!schema.options().contains_key(key));
+        }
+        assert_eq!(catalog.get_table(&main).await.unwrap().schema().id(), 0);
+        catalog.drop_branch(&main, "dev").await.unwrap();
+        assert!(matches!(
+            catalog.get_table(&dev).await,
+            Err(Error::TableNotExist { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn format_tables_do_not_support_branch_changes() {
+        let catalog = create_memory_catalog();
+        let id = create_table_for_alter(
+            &catalog,
+            HashMap::from([("type".into(), "format-table".into())]),
+        )
+        .await;
+        assert!(matches!(
+            catalog.create_branch(&id, "dev", None).await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.drop_branch(&id, "dev").await,
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_branch_requires_main_even_when_the_tag_exists_on_both_branches() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog
+            .create_tag(&main, "release", Some(1), false)
+            .await
+            .unwrap();
+        let explicit_main = Identifier::new("db", "t$branch_main");
+        catalog
+            .create_branch(&explicit_main, "dev", Some("release"))
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        for tag in [None, Some("release")] {
+            assert!(matches!(
+                catalog.create_branch(&dev, "child", tag).await,
+                Err(Error::Unsupported { .. })
+            ));
+        }
+        assert_eq!(catalog.list_branches(&main).await.unwrap(), ["dev"]);
+    }
+
+    #[tokio::test]
+    async fn drop_branch_cannot_use_a_branch_schema_to_skip_main_scan_options() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        for name in ["dev", "prod"] {
+            catalog.create_branch(&main, name, None).await.unwrap();
+        }
+        let fallback = SchemaChange::set_option("scan.fallback-branch".into(), "prod".into());
+        catalog
+            .alter_table(&main, vec![fallback], false)
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        assert!(matches!(
+            catalog.drop_branch(&dev, "prod").await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.drop_branch(&main, "prod").await,
+            Err(Error::DataInvalid { .. })
+        ));
+        let explicit_main = Identifier::new("db", "t$branch_main");
+        catalog.drop_branch(&explicit_main, "dev").await.unwrap();
+        assert_eq!(catalog.list_branches(&main).await.unwrap(), ["prod"]);
+    }
+
+    #[tokio::test]
+    async fn system_table_suffixes_do_not_resolve_to_the_base_table() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("d", false, HashMap::new())
+            .await
+            .unwrap();
+        let main = Identifier::new("d", "t");
+        catalog
+            .create_table(&main, testing_schema(), false)
+            .await
+            .unwrap();
+        catalog.create_branch(&main, "dev", None).await.unwrap();
+        for name in ["t", "t$branch_dev"] {
+            let system = Identifier::new("d", format!("{name}$snapshots"));
+            assert!(matches!(
+                catalog.get_table(&system).await,
+                Err(Error::TableNotExist { .. })
+            ));
+            let change = SchemaChange::set_option("x".into(), "y".into());
+            assert!(matches!(
+                catalog.alter_table(&system, vec![change], false).await,
+                Err(Error::TableNotExist { .. })
+            ));
+            let table = catalog
+                .get_table(&Identifier::new("d", name))
+                .await
+                .unwrap();
+            assert_eq!(table.schema().id(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_publications_do_not_overwrite_each_other() {
+        let (_dir, catalog) = create_test_catalog();
+        catalog
+            .create_database("d", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("d", "t");
+        let schema = Schema::builder()
+            .column(
+                "id",
+                crate::spec::DataType::Int(crate::spec::IntType::new()),
+            )
+            .build()
+            .unwrap();
+
+        let (a, b) = tokio::join!(
+            catalog.create_table(&id, schema.clone(), false),
+            catalog.create_table(&id, schema, false),
+        );
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(Error::TableAlreadyExist { .. }))
+                | (Err(Error::TableAlreadyExist { .. }), Ok(()))
+        ));
+
+        let set = |key: &str| vec![SchemaChange::set_option(key.to_string(), "yes".to_string())];
+        let (a, b) = tokio::join!(
+            catalog.alter_table(&id, set("a"), false),
+            catalog.alter_table(&id, set("b"), false),
+        );
+        a.unwrap();
+        b.unwrap();
+        catalog.alter_table(&id, set("a"), false).await.unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert_eq!(table.schema().id(), 2);
+        assert_eq!(table.schema().options()["a"], "yes");
+        assert_eq!(table.schema().options()["b"], "yes");
     }
 
     #[tokio::test]
@@ -1398,6 +1737,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tag_pages_stay_on_the_branch_after_the_cursor_tag_is_deleted() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        for tag in ["base", "v2"] {
+            catalog
+                .create_tag(&main, tag, Some(1), false)
+                .await
+                .unwrap();
+        }
+        catalog
+            .create_branch(&main, "dev", Some("base"))
+            .await
+            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        for tag in ["v3", "v1", "z"] {
+            catalog.create_tag(&dev, tag, Some(1), false).await.unwrap();
+        }
+        let first = catalog
+            .list_tags_paged(&dev, Some(1), None, Some("v"))
+            .await
+            .unwrap();
+        assert_eq!(first.elements, ["v1"]);
+        assert_eq!(first.next_page_token.as_deref(), Some("v1"));
+        catalog.delete_tag(&dev, "v1", false).await.unwrap();
+        let last = catalog
+            .list_tags_paged(&dev, Some(1), first.next_page_token.as_deref(), Some("v"))
+            .await
+            .unwrap();
+        assert_eq!(last.elements, ["v3"]);
+        assert!(last.next_page_token.is_none());
+    }
+
+    #[tokio::test]
     async fn test_tag_operations() {
         let (_temp_dir, catalog) = create_test_catalog();
         catalog
@@ -1678,6 +2051,67 @@ mod tests {
         identifier
     }
 
+    #[test]
+    fn alter_bucket_compares_parsed_counts() {
+        for (old, new) in [("4", "-01"), ("-01", "4")] {
+            let options = HashMap::from([("bucket".into(), old.into())]);
+            assert!(matches!(
+                check_alter_option(&options, "bucket", Some(new), true),
+                Err(Error::Unsupported { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn alter_table_compares_each_set_with_the_original_options() {
+        let catalog = create_memory_catalog();
+        let id = create_table_for_alter(&catalog, HashMap::from([("x".into(), "a".into())])).await;
+        let set = |value: &str| SchemaChange::set_option("x".into(), value.into());
+        catalog
+            .alter_table(&id, vec![set("b"), set("a")], false)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert_eq!(table.schema().options()["x"], "b");
+        assert_eq!(table.schema().id(), 1);
+
+        catalog
+            .alter_table(
+                &id,
+                vec![SchemaChange::remove_option("x".into()), set("b")],
+                false,
+            )
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert!(!table.schema().options().contains_key("x"));
+        assert_eq!(table.schema().id(), 2);
+    }
+
+    #[tokio::test]
+    async fn alter_table_cannot_switch_external_path_template_mode() {
+        let key = "data-file.external-paths.strategy";
+        let template = "entropy-inject-template";
+        let set = |value: &str| SchemaChange::set_option(key.into(), value.into());
+        for (old, change) in [
+            ("none", set(template)),
+            (template, set("round-robin")),
+            (
+                "ENTROPY-INJECT-TEMPLATE",
+                SchemaChange::remove_option(key.into()),
+            ),
+        ] {
+            let catalog = create_memory_catalog();
+            let id =
+                create_table_for_alter(&catalog, HashMap::from([(key.into(), old.into())])).await;
+            assert!(matches!(
+                catalog.alter_table(&id, vec![change], false).await,
+                Err(Error::Unsupported { .. })
+            ));
+            assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn test_alter_table_cannot_change_where_index_files_live() {
         use crate::spec::SchemaChange;
@@ -1911,6 +2345,36 @@ mod tests {
                 .unwrap(),
             "and not in the table index directory"
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_field_ids_that_branches_cannot_load() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "t");
+        let mut payload = serde_json::to_value(two_column_schema()).unwrap();
+        for invalid in [0, i32::MAX / 2] {
+            payload["fields"][1]["id"] = invalid.into();
+            let schema = serde_json::from_value(payload.clone()).unwrap();
+            assert!(matches!(
+                catalog.create_table(&id, schema, false).await,
+                Err(Error::DataInvalid { .. })
+            ));
+            assert!(!catalog.table_exists(&id).await.unwrap());
+        }
+
+        payload["fields"][1]["id"] = 42.into();
+        let schema = serde_json::from_value(payload).unwrap();
+        catalog.create_table(&id, schema, false).await.unwrap();
+        catalog.create_branch(&id, "dev", None).await.unwrap();
+        let dev = catalog
+            .get_table(&id.with_branch("dev").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dev.schema().fields()[1].id(), 42);
     }
 
     #[tokio::test]
@@ -3597,6 +4061,33 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn alter_table_rejects_rebinding_a_primary_key_to_a_reused_alias() {
+        let catalog = create_memory_catalog();
+        let schema = Schema::builder()
+            .column("k", DataType::Int(IntType::new()))
+            .column("v", DataType::Int(IntType::new()))
+            .primary_key(["k"])
+            .option("bucket", "1")
+            .build()
+            .unwrap();
+        let id = setup_table(&catalog, schema).await;
+        let before = catalog.get_table(&id).await.unwrap();
+        let changes = vec![
+            SchemaChange::rename_column("k".into(), "tmp".into()),
+            SchemaChange::rename_column("tmp".into(), "renamed_k".into()),
+            SchemaChange::rename_column("v".into(), "tmp".into()),
+        ];
+        assert!(matches!(
+            catalog.alter_table(&id, changes, false).await,
+            Err(Error::ConfigInvalid { .. })
+        ));
+        assert_eq!(
+            catalog.get_table(&id).await.unwrap().schema(),
+            before.schema()
+        );
     }
 
     #[tokio::test]

@@ -1501,11 +1501,9 @@ mod tests {
 
         // Create branches out of order to verify stable output ordering.
         let bm = BranchManager::new(file_io.clone(), table_path.to_string());
-        file_io
-            .mkdirs(&format!("{}/", bm.branch_path("b2")))
-            .await
-            .unwrap();
-        bm.create_branch("b1").await.unwrap();
+        for name in ["b2", "b1"] {
+            file_io.mkdirs(&bm.branch_dir(name)).await.unwrap();
+        }
 
         // Create a tag under branch b1 that references the readable manifest lists
         let branch_tm = TagManager::new(file_io.clone(), table_path.to_string()).with_branch("b1");

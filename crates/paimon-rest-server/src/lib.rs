@@ -21,7 +21,7 @@
 //! Paimon REST protocol onto a real [`FileSystemCatalog`], so the client-side
 //! [`RESTCatalog`](paimon::catalog::RESTCatalog) can be exercised end to end:
 //! metadata CRUD, plus append write + commit + read back (the commit endpoint
-//! persists the posted snapshot via [`SnapshotManager`]).
+//! persists the posted snapshot via [`paimon::table::SnapshotManager`]).
 //!
 //! Because both the server and the client point at the *same* local warehouse,
 //! the client writes data files directly while the server only persists the
@@ -59,7 +59,6 @@ use paimon::api::{
 use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
 use paimon::common::{CatalogOptions, Options};
 use paimon::spec::Snapshot;
-use paimon::table::SnapshotManager;
 use paimon::{Error, FileSystemCatalog};
 
 /// Convenience boxed error type for server construction (covers both
@@ -534,8 +533,11 @@ async fn commit(
         Ok(t) => t,
         Err(e) => return error_response(e),
     };
-    let manager = SnapshotManager::new(resolved.file_io().clone(), resolved.location().to_string());
-    match manager.commit_snapshot(&request.snapshot).await {
+    match resolved
+        .snapshot_manager()
+        .commit_snapshot(&request.snapshot)
+        .await
+    {
         Ok(success) => (StatusCode::OK, Json(json!({ "success": success }))).into_response(),
         Err(e) => error_response(e),
     }

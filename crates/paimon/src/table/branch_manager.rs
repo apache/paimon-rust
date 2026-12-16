@@ -73,7 +73,7 @@ impl BranchManager {
     /// OpenDAL trims whitespace from both ends of a path, and a recursive delete
     /// the backend cannot do natively lists by key prefix. The trailing `/` keeps
     /// `prod ` from resolving to `prod`, and `b1` from also matching `b10/`.
-    fn branch_dir(&self, branch_name: &str) -> String {
+    pub(super) fn branch_dir(&self, branch_name: &str) -> String {
         format!("{}/", self.branch_path(branch_name))
     }
 
@@ -132,6 +132,35 @@ impl BranchManager {
     /// branch directory does not exist.
     pub async fn list_all(&self) -> crate::Result<Vec<String>> {
         let branch_dir = self.branch_directory();
+        // OpenDAL's local lister calls normalize_path before appending the
+        // directory slash. It turns two distinct branch names, "dev" and
+        // "dev ", into "dev". Preserve the directory entries verbatim.
+        #[cfg(feature = "storage-fs")]
+        if let Ok((op, relative)) = self.file_io.create_static(&branch_dir) {
+            if op.info().scheme() == "fs" {
+                use opendal::raw::{new_std_io_error, normalize_path};
+                let path = std::path::Path::new(&op.info().root()).join(normalize_path(&relative));
+                let mut entries = match tokio::fs::read_dir(path).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(new_std_io_error(e).into()),
+                };
+                let mut names = Vec::new();
+                while let Some(entry) = entries.next_entry().await.map_err(new_std_io_error)? {
+                    if let Some(name) = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix(BRANCH_PREFIX)
+                    {
+                        if entry.file_type().await.map_err(new_std_io_error)?.is_dir() {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                names.sort_unstable();
+                return Ok(names);
+            }
+        }
         let statuses = match self.file_io.list_status(&branch_dir).await {
             Ok(s) => s,
             Err(crate::Error::IoUnexpected { ref source, .. })
@@ -159,11 +188,13 @@ impl BranchManager {
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
         let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
-        if let Some(latest) = schema_manager.latest().await? {
-            self.copy_schemas_to_branch(branch_name, latest.id())
-                .await?;
-        }
-        Ok(())
+        let Some(latest) = schema_manager.latest().await? else {
+            return Err(crate::Error::DataInvalid {
+                message: format!("No schema found for table '{}'.", self.table_path),
+                source: None,
+            });
+        };
+        self.copy_schemas_to_branch(branch_name, latest.id()).await
     }
 
     /// Create a new branch from a tag by copying the tag, snapshot and schemas.
@@ -174,23 +205,25 @@ impl BranchManager {
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
         let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone());
-        let snapshot =
-            tag_manager
-                .get(tag_name)
-                .await?
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!("Tag '{}' does not exist.", tag_name),
-                    source: None,
-                })?;
+        let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Tag '{tag_name}' does not exist."),
+                source: None,
+            });
+        };
 
-        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+        // A retained tag can outlive a snapshot, but its schema must still be readable.
+        // Check before writing any files that would make the branch visible.
+        SchemaManager::new(self.file_io.clone(), self.table_path.clone())
+            .schema(snapshot.schema_id())
+            .await?;
 
-        // Copy tag file to branch
-        let tag_src = tag_manager.tag_path(tag_name);
+        // Reopening the source path could copy a concurrent replacement of the tag.
         let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
-        self.file_io.copy_file(&tag_src, &tag_dst).await?;
+        self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
 
         // Copy the live snapshot, or restore an expired snapshot from the tag.
+        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
         let snap_src = snapshot_manager.snapshot_path(snapshot.id());
         let snap_dst = snapshot_manager
             .with_branch(branch_name)
@@ -294,17 +327,19 @@ impl BranchManager {
         }
         let src = self.branch_path(from);
         let dst = self.branch_path(to);
-        match self.file_io.rename(&src, &dst).await {
-            Ok(()) => Ok(()),
-            Err(crate::Error::IoUnexpected { ref source, .. })
-                if source.kind() == opendal::ErrorKind::Unsupported =>
-            {
-                self.copy_dir_recursive(&src, &dst).await?;
-                self.file_io.delete_dir(&src).await?;
-                Ok(())
+        // OpenDAL rename trims both paths and rejects directory suffixes.
+        // Use the directory copy fallback if trimming would select another branch.
+        if src.trim_end() == src && dst.trim_end() == dst {
+            match self.file_io.rename(&src, &dst).await {
+                Err(crate::Error::IoUnexpected { ref source, .. })
+                    if source.kind() == opendal::ErrorKind::Unsupported => {}
+                result => return result,
             }
-            Err(e) => Err(e),
         }
+        let src_dir = self.branch_dir(from);
+        self.copy_dir_recursive(&src_dir, &self.branch_dir(to))
+            .await?;
+        self.file_io.delete_dir(&src_dir).await
     }
 
     /// Recursively copy a directory tree from src to dst.
@@ -413,6 +448,19 @@ mod tests {
         let file_io = test_file_io();
         let bm = BranchManager::new(file_io, "memory:/test_branch_missing".to_string());
         assert!(bm.list_all().await.unwrap().is_empty());
+    }
+
+    #[cfg(all(feature = "storage-fs", not(windows)))]
+    #[tokio::test]
+    async fn list_local_branches_preserves_trailing_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let io = FileIO::from_path(&path).unwrap().build().unwrap();
+        let manager = BranchManager::new(io, path);
+        for name in ["dev", "dev "] {
+            std::fs::create_dir_all(manager.branch_path(name)).unwrap();
+        }
+        assert_eq!(manager.list_all().await.unwrap(), vec!["dev", "dev "]);
     }
 
     #[tokio::test]
@@ -653,6 +701,30 @@ mod tests {
         let branches = bm.list_all().await.unwrap();
         assert!(branches.contains(&"new_branch".to_string()));
         assert!(!branches.contains(&"old_branch".to_string()));
+    }
+
+    #[tokio::test]
+    async fn rename_preserves_distinct_branch_names_with_trailing_spaces() {
+        async fn check(io: FileIO, path: String) {
+            let schemas = SchemaManager::new(io.clone(), path.clone());
+            write_schema(&io, &schemas, &test_schema()).await;
+            let manager = BranchManager::new(io, path);
+            for name in ["dev", "dev "] {
+                manager.create_branch(name).await.unwrap();
+            }
+            manager.rename_branch("dev ", "renamed ").await.unwrap();
+            assert_eq!(manager.list_all().await.unwrap(), ["dev", "renamed "]);
+            for name in ["dev", "renamed "] {
+                assert!(schemas.with_branch(name).latest().await.unwrap().is_some());
+            }
+        }
+        check(test_file_io(), "memory:/rename_spaces".into()).await;
+        #[cfg(all(feature = "storage-fs", not(windows)))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_string_lossy().into_owned();
+            check(FileIO::from_path(&path).unwrap().build().unwrap(), path).await;
+        }
     }
 
     #[tokio::test]
