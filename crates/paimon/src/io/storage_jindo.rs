@@ -1947,13 +1947,17 @@ mod tests {
         method: Method,
         uri: Uri,
     ) -> Response<Body> {
+        // Jindo can percent-encode the slashes inside an OSS object key.
+        let path = percent_encoding::percent_decode_str(uri.path())
+            .decode_utf8()
+            .unwrap();
         state
             .0
             .lock()
             .unwrap()
-            .push((method.to_string(), uri.path().to_string()));
+            .push((method.to_string(), path.to_string()));
         if method == Method::HEAD {
-            let name = uri.path().rsplit('/').next().unwrap_or_default();
+            let name = path.rsplit('/').next().unwrap_or_default();
             let status = match name {
                 "data.bin" | "empty.bin" => StatusCode::OK,
                 "denied.bin" => StatusCode::FORBIDDEN,
