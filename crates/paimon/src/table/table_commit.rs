@@ -3501,10 +3501,20 @@ impl TableCommit {
         commit_entries: &[ManifestEntry],
         latest_snapshot: &Option<Snapshot>,
     ) -> Result<()> {
-        // Collect files that already have first_row_id assigned (pre-set by writer).
+        // As in Java's checkNonCompactRowIdExistence, only Data Evolution
+        // ranges below nextRowId refer to existing rows. The rest are new.
+        let next_row_id = latest_snapshot
+            .as_ref()
+            .and_then(Snapshot::next_row_id)
+            .unwrap_or(0);
         let files_to_check: Vec<_> = commit_entries
             .iter()
-            .filter(|e| *e.kind() == FileKind::Add && e.file().first_row_id.is_some())
+            .filter(|e| {
+                *e.kind() == FileKind::Add
+                    && e.file()
+                        .first_row_id
+                        .is_some_and(|id| !self.data_evolution_enabled || id < next_row_id)
+            })
             .collect();
 
         if files_to_check.is_empty() {

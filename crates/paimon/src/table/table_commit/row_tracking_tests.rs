@@ -325,6 +325,55 @@ async fn row_tracking_retry_reassigns_unpublished_ids_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn data_evolution_reserves_new_row_ranges_before_assigning_appends() {
+    let io = test_file_io();
+    let path = "memory:/reserved-row-ids";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    let file = |name: &str, column: &str, first, count| {
+        let mut file = test_data_file(name, count);
+        file.file_source = Some(0);
+        file.first_row_id = first;
+        file.write_cols = Some(vec![column.into()]);
+        file
+    };
+    let message = |files| CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, files);
+    commit
+        .commit(vec![message(vec![
+            file("id.parquet", "id", Some(0), 2),
+            file("name.parquet", "name", Some(0), 2),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!(
+        latest_snapshot(&io, path).await.unwrap().next_row_id(),
+        Some(2)
+    );
+    commit
+        .commit(vec![message(vec![
+            file("auto.parquet", "id", None, 3),
+            file("reserved.parquet", "id", Some(2), 2),
+        ])])
+        .await
+        .unwrap();
+    let latest = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(latest.next_row_id(), Some(7));
+    let entries = commit.read_delta_entries(None, &latest).await.unwrap();
+    let auto = entries
+        .iter()
+        .find(|e| e.file().file_name == "auto.parquet")
+        .unwrap();
+    assert_eq!(auto.file().first_row_id, Some(4));
+    let stale = message(vec![file("stale.parquet", "name", Some(1), 2)]);
+    assert!(commit
+        .commit(vec![stale])
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Row ID conflict"));
+}
+
+#[tokio::test]
 async fn row_tracking_dedicated_updates_require_one_complete_normal_range() {
     // The latest snapshot may contain two adjacent normal ranges after another
     // engine rewrites a former [0, 9] file. A stale Blob must not span both.
