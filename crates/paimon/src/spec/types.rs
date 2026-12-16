@@ -1716,7 +1716,11 @@ pub struct VarBinaryType {
 
 impl Display for VarBinaryType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "VARBINARY({})", self.length)?;
+        if self.length == Self::MAX_LENGTH {
+            f.write_str("BYTES")?;
+        } else {
+            write!(f, "VARBINARY({})", self.length)?;
+        }
         if !self.nullable {
             write!(f, " NOT NULL")?;
         }
@@ -3022,8 +3026,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&bounded).unwrap(), r#""VARCHAR(42)""#);
     }
 
-    /// Regression: `MAX_LENGTH` must match Java's `Integer.MAX_VALUE` even though
-    /// an unbounded `VarCharType` is serialized through Java's `STRING` alias.
+    /// Unbounded string and binary types use Java's Integer.MAX_VALUE.
     #[test]
     fn test_max_length_matches_java_integer() {
         const JAVA_INTEGER_MAX_VALUE: u32 = i32::MAX as u32;
@@ -3033,16 +3036,29 @@ mod tests {
 
         assert_eq!(VarCharType::string_type().to_string(), STRING_TYPE_NAME);
 
-        let varbinary = VarBinaryType::try_new(true, VarBinaryType::MAX_LENGTH)
-            .unwrap()
-            .to_string();
-        let length_token = varbinary
-            .strip_prefix("VARBINARY(")
-            .and_then(|s| s.split(')').next())
-            .expect("VARBINARY display format");
-        length_token
-            .parse::<i32>()
-            .expect("VARBINARY length must parse as Java int");
+        assert_eq!(
+            VarBinaryType::new(VarBinaryType::MAX_LENGTH)
+                .unwrap()
+                .to_string(),
+            "BYTES"
+        );
+    }
+
+    #[test]
+    fn test_varbinary_serializes_with_java_bytes_alias() {
+        for (input, expected) in [
+            ("BYTES", "BYTES"),
+            ("VARBINARY(2147483647)", "BYTES"),
+            ("VARBINARY(2147483647) NOT NULL", "BYTES NOT NULL"),
+            ("VARBINARY(16) NOT NULL", "VARBINARY(16) NOT NULL"),
+        ] {
+            let ty: DataType = serde_json::from_value(serde_json::json!(input)).unwrap();
+            assert_eq!(serde_json::to_value(&ty).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<DataType>(serde_json::json!(expected)).unwrap(),
+                ty
+            );
+        }
     }
 
     #[test]
