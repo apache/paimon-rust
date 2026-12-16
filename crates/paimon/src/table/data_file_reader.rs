@@ -21,6 +21,7 @@ use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::{
     create_format_reader_with_budget, FormatReadFields, MosaicPrefetchOptions,
 };
+use crate::arrow::nested_evolution::projected_source_fields;
 use crate::arrow::schema_evolution::{create_index_mapping, NULL_FIELD_INDEX};
 use crate::arrow::ReadBudget;
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
@@ -1278,51 +1279,6 @@ fn row_tracking_sequence_column(
                 .map_or(max_sequence_number, |array| array.value(index))
         },
     ))))
-}
-
-/// Fallback formats decode complete roots. Keep the decoder's actual types,
-/// but do not resurrect descendants omitted by Java-compatible schema pruning.
-fn projected_source_fields(decoded: &[DataField], projected: &[DataField]) -> Vec<DataField> {
-    decoded
-        .iter()
-        .filter_map(|source| {
-            let projected = projected.iter().find(|field| field.id() == source.id())?;
-            Some(source.clone().with_data_type(projected_source_type(
-                source.data_type(),
-                projected.data_type(),
-            )))
-        })
-        .collect()
-}
-
-fn projected_source_type(decoded: &DataType, projected: &DataType) -> DataType {
-    // Synthetic ROW children describe extraction instructions, not physical
-    // field IDs. Reconciliation must see the decoder's VARIANT/MAP context.
-    if is_variant_extraction_row_type(projected) {
-        return decoded.clone();
-    }
-    match (decoded, projected) {
-        (DataType::Row(source), DataType::Row(target)) => {
-            DataType::Row(crate::spec::RowType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_fields(source.fields(), target.fields()),
-            ))
-        }
-        (DataType::Array(source), DataType::Array(target)) => {
-            DataType::Array(crate::spec::ArrayType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_type(source.element_type(), target.element_type()),
-            ))
-        }
-        (DataType::Map(source), DataType::Map(target)) => {
-            DataType::Map(crate::spec::MapType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_type(source.key_type(), target.key_type()),
-                projected_source_type(source.value_type(), target.value_type()),
-            ))
-        }
-        _ => decoded.clone(),
-    }
 }
 
 fn read_data_fields(

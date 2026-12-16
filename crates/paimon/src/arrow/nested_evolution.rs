@@ -34,17 +34,61 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    new_null_array, Array, ArrayRef, BooleanArray, GenericListArray, ListArray, MapArray,
-    OffsetSizeTrait, StringArray, StructArray, UInt32Array,
+    cast::AsArray, new_null_array, Array, ArrayRef, BooleanArray, GenericListArray, ListArray,
+    MapArray, OffsetSizeTrait, StringArray, StructArray, Time32MillisecondArray, UInt32Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_cast::cast;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Fields};
 
-use crate::arrow::paimon_type_to_arrow_for_read;
+use crate::arrow::{paimon_type_to_arrow_for_read, CastExecutor};
 use crate::spec::{
     is_variant_extraction_row_type, map_selected_keys, DataField, DataType, MapType, RowType,
 };
+
+/// Fallback formats decode complete roots. Keep the decoder's actual types,
+/// but do not resurrect descendants omitted by Java-compatible schema pruning.
+pub(crate) fn projected_source_fields(
+    decoded: &[DataField],
+    projected: &[DataField],
+) -> Vec<DataField> {
+    decoded
+        .iter()
+        .filter_map(|source| {
+            let projected = projected.iter().find(|field| field.id() == source.id())?;
+            Some(source.clone().with_data_type(projected_source_type(
+                source.data_type(),
+                projected.data_type(),
+            )))
+        })
+        .collect()
+}
+
+fn projected_source_type(decoded: &DataType, projected: &DataType) -> DataType {
+    // Synthetic ROW children describe extraction instructions, not physical
+    // field IDs. Reconciliation must see the decoder's VARIANT/MAP context.
+    if is_variant_extraction_row_type(projected) {
+        return decoded.clone();
+    }
+    match (decoded, projected) {
+        (DataType::Row(source), DataType::Row(target)) => DataType::Row(RowType::with_nullable(
+            decoded.is_nullable(),
+            projected_source_fields(source.fields(), target.fields()),
+        )),
+        (DataType::Array(source), DataType::Array(target)) => {
+            DataType::Array(crate::spec::ArrayType::with_nullable(
+                decoded.is_nullable(),
+                projected_source_type(source.element_type(), target.element_type()),
+            ))
+        }
+        (DataType::Map(source), DataType::Map(target)) => DataType::Map(MapType::with_nullable(
+            decoded.is_nullable(),
+            projected_source_type(source.key_type(), target.key_type()),
+            projected_source_type(source.value_type(), target.value_type()),
+        )),
+        _ => decoded.clone(),
+    }
+}
 
 /// Field-aware projection for synthetic read types and nested schema evolution.
 pub(crate) fn evolve_field(
@@ -165,6 +209,46 @@ pub(crate) fn selected_map_to_row(
     ))
 }
 
+/// Direct conversions at the field selected by ALTER. Rebuilding a collection
+/// after an element change is a separate read operation, not a MAP -> MAP or
+/// ARRAY -> ARRAY cast in Java CastExecutors.
+enum ColumnCast {
+    ConstructedToString,
+    TimestampToInteger,
+    StringToTime,
+    TimeToTimestamp,
+    BooleanToDecimal,
+    Scalar,
+}
+
+impl ColumnCast {
+    fn resolve(from: &DataType, to: &DataType) -> Option<Self> {
+        match (from, to) {
+            (
+                DataType::Row(_) | DataType::Array(_) | DataType::Map(_),
+                DataType::Char(_) | DataType::VarChar(_),
+            ) => Some(Self::ConstructedToString),
+            (
+                DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_),
+                DataType::Int(_) | DataType::BigInt(_),
+            ) => Some(Self::TimestampToInteger),
+            (DataType::Char(_) | DataType::VarChar(_), DataType::Time(_)) => {
+                Some(Self::StringToTime)
+            }
+            (DataType::Time(_), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
+                Some(Self::TimeToTimestamp)
+            }
+            (DataType::Boolean(_), DataType::Decimal(_)) => Some(Self::BooleanToDecimal),
+            _ if CastExecutor::supports(from, to) => Some(Self::Scalar),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn supports_column_cast(from: &DataType, to: &DataType) -> bool {
+    ColumnCast::resolve(from, to).is_some()
+}
+
 /// Reconcile `source` (as described by `source_type`, the type the data file
 /// actually holds) with `target_type` (the type the read schema wants).
 ///
@@ -227,18 +311,6 @@ pub(crate) fn evolve_column(
             message: format!("failed to normalize schema-evolution storage: {error}"),
             source: None,
         });
-    }
-
-    if matches!(target_type, DataType::VarChar(_) | DataType::Char(_))
-        && matches!(
-            source_type,
-            DataType::Row(_) | DataType::Array(_) | DataType::Map(_)
-        )
-    {
-        return Ok(Arc::new(StringArray::from(render_string_values(
-            source,
-            source_type,
-        )?)));
     }
 
     match (target_type, source_type) {
@@ -309,40 +381,61 @@ pub(crate) fn evolve_column(
     {
         return super::evolution_cast::numeric_epoch_seconds_to_timestamp(source, &target_arrow);
     }
-    if matches!(target_type, DataType::BigInt(_))
-        && matches!(
-            source_type,
-            DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
-        )
-    {
-        return super::evolution_cast::timestamp_to_bigint(
-            source,
-            matches!(source_type, DataType::LocalZonedTimestamp(_)),
-        );
-    }
-
     if let Some(result) =
         super::evolution_cast::timestamp_precision(source, source_type, target_type, &target_arrow)?
     {
         return Ok(result);
     }
 
-    // Old-file reads and authorization use the same Java executor for lexical
-    // parsing, numeric text and character/binary widths. Arrow's default cast
-    // can otherwise silently replace invalid strings with NULL.
-    if super::CastExecutor::supports(source_type, target_type) {
-        return super::CastExecutor::new(
+    match ColumnCast::resolve(source_type, target_type) {
+        Some(ColumnCast::ConstructedToString) => Ok(Arc::new(StringArray::from(
+            render_string_values(source, source_type)?,
+        ))),
+        Some(ColumnCast::TimestampToInteger) => {
+            let seconds = super::evolution_cast::timestamp_to_bigint(
+                source,
+                matches!(source_type, DataType::LocalZonedTimestamp(_)),
+            )?;
+            if matches!(target_type, DataType::Int(_)) {
+                super::evolution_cast::numeric_to_integer(&seconds, &target_arrow)
+            } else {
+                Ok(seconds)
+            }
+        }
+        Some(ColumnCast::StringToTime) => {
+            let strings = super::cast_executor::strict_cast(source, &ArrowDataType::Utf8)?;
+            let values = strings
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(super::parse_java_time).transpose())
+                .collect::<crate::Result<Vec<_>>>()?;
+            Ok(Arc::new(Time32MillisecondArray::from(values)))
+        }
+        Some(ColumnCast::TimeToTimestamp) => super::evolution_temporal::time_to_timestamp(
+            source,
+            target_type,
+            &jiff::tz::TimeZone::system(),
+        ),
+        Some(ColumnCast::BooleanToDecimal) => {
+            let integers = super::cast_executor::strict_cast(source, &ArrowDataType::Int32)?;
+            evolve_column(
+                &integers,
+                &DataType::Int(crate::spec::IntType::new()),
+                target_type,
+            )
+        }
+        Some(ColumnCast::Scalar) => CastExecutor::new(
             source_type.clone(),
             source_type.clone(),
             target_type.clone(),
         )?
-        .cast(source);
+        .cast(source),
+        None => Err(crate::Error::Unsupported {
+            message: format!(
+                "Cannot cast from type {source_type} to type {target_type} during schema evolution"
+            ),
+        }),
     }
-    Err(crate::Error::Unsupported {
-        message: format!(
-            "Cannot cast from type {source_type} to type {target_type} during schema evolution"
-        ),
-    })
 }
 
 /// Match Paimon's constructed-value string form, including nested values and
@@ -351,6 +444,11 @@ fn render_string_values(
     source: &ArrayRef,
     source_type: &DataType,
 ) -> crate::Result<Vec<Option<String>>> {
+    // Java's null-checking getters skip the child executor for NULLs, even
+    // when the leaf (e.g. VARIANT) has no standalone conversion to STRING.
+    if source.null_count() == source.len() {
+        return Ok(vec![None; source.len()]);
+    }
     match source_type {
         DataType::Row(row_type) => {
             let rows = source
@@ -438,14 +536,7 @@ fn render_string_values(
                 source,
                 source_type,
                 &DataType::VarChar(crate::spec::VarCharType::string_type()),
-            )
-            .map_err(|error| crate::Error::UnexpectedError {
-                message: format!(
-                    "failed to render {:?} as string during schema evolution",
-                    source.data_type()
-                ),
-                source: Some(Box::new(error)),
-            })?;
+            )?;
             let strings = casted
                 .as_any()
                 .downcast_ref::<StringArray>()
@@ -721,15 +812,23 @@ pub fn visible_map(map: &MapArray) -> crate::Result<MapArray> {
     })
 }
 
-/// Rebuild a MAP whose key or value type evolved, reusing the source offsets and
+/// Rebuild a MAP whose value type evolved, reusing the source offsets and
 /// validity. Mirrors Java `SchemaEvolutionUtil.createMapCastExecutor`.
 fn evolve_map(
     source: &ArrayRef,
     source_map: &MapType,
     target_map: &MapType,
 ) -> crate::Result<ArrayRef> {
+    // The read schema may project a subset of a ROW key. Compare the
+    // projected file type so pruning is allowed but key casts are not.
+    let (from, to) = (source_map.key_type(), target_map.key_type());
+    if from != to && &projected_source_type(from, to) != to {
+        return Err(crate::Error::Unsupported {
+            message: format!("Cannot cast MAP with different key types: {from} and {to}"),
+        });
+    }
     let map = visible_map(as_map_array(source, "MAP")?)?;
-    let keys = evolve_column(map.keys(), source_map.key_type(), target_map.key_type())?;
+    let keys = evolve_column(map.keys(), from, to)?;
     let values = evolve_column(
         map.values(),
         source_map.value_type(),
@@ -1177,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn evolves_timestamp_to_bigint_as_floored_epoch_seconds() {
+    fn evolves_timestamp_to_integers_as_floored_epoch_seconds() {
         for (precision, ticks) in [(0, 1_i64), (3, 1_000), (6, 1_000_000), (9, 1_000_000_000)] {
             for local in [false, true] {
                 let source_type = if local {
@@ -1221,8 +1320,48 @@ mod tests {
                     ],
                     "precision={precision} local={local}"
                 );
+                let ints =
+                    evolve_column(&source, &source_type, &DataType::Int(IntType::new())).unwrap();
+                assert_eq!(
+                    ints.as_any().downcast_ref::<Int32Array>().unwrap(),
+                    &Int32Array::from_iter(values.into_iter().map(|v| v.map(|s| s as i32)))
+                );
             }
         }
+    }
+
+    #[test]
+    fn evolves_time_and_decimal_using_java_cast_rules() {
+        use crate::spec::{BooleanType, TimeType};
+
+        let time = DataType::Time(TimeType::new(0).unwrap());
+        let bad: ArrayRef = Arc::new(StringArray::from(vec!["not a time"]));
+        assert!(evolve_column(&bad, &string_type(), &time).is_err());
+        let strings: ArrayRef = Arc::new(arrow_array::LargeStringArray::from(vec![
+            Some("12:34:56"),
+            None,
+        ]));
+        let times = evolve_column(&strings, &string_type(), &time).unwrap();
+        let timestamp = DataType::Timestamp(TimestampType::new(3).unwrap());
+        let result = evolve_column(&times, &time, &timestamp).unwrap();
+        assert_eq!(
+            result
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap(),
+            &TimestampMillisecondArray::from(vec![Some(45_296_000), None])
+        );
+
+        let bools: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), Some(false), None]));
+        let decimal = DataType::Decimal(DecimalType::new(5, 1).unwrap());
+        let result =
+            evolve_column(&bools, &DataType::Boolean(BooleanType::new()), &decimal).unwrap();
+        assert_eq!(
+            result.as_any().downcast_ref::<Decimal128Array>().unwrap(),
+            &Decimal128Array::from(vec![Some(10), Some(0), None])
+                .with_precision_and_scale(5, 1)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2116,11 +2255,20 @@ mod tests {
                 "text"
             );
         }
-        let variant = crate::variant::GenericVariant::parse_json(r#"{"x":7,"s":"text"}"#).unwrap();
+        let raw = variant_array(r#"{"x":7,"s":"text"}"#);
+        let fresh = evolve_field(&raw, &source_field, &target).unwrap();
+        assert_eq!(
+            fresh.data_type(),
+            &paimon_type_to_arrow_for_read(target.data_type()).unwrap()
+        );
+    }
+
+    fn variant_array(json: &str) -> ArrayRef {
+        let variant = crate::variant::GenericVariant::parse_json(json).unwrap();
         let ArrowDataType::Struct(fields) = crate::arrow::variant_arrow_type() else {
             panic!()
         };
-        let raw: ArrayRef = Arc::new(
+        Arc::new(
             StructArray::try_new(
                 fields,
                 vec![
@@ -2132,12 +2280,32 @@ mod tests {
                 None,
             )
             .unwrap(),
-        );
-        let fresh = evolve_field(&raw, &source_field, &target).unwrap();
-        assert_eq!(
-            fresh.data_type(),
-            &paimon_type_to_arrow_for_read(target.data_type()).unwrap()
-        );
+        )
+    }
+
+    #[test]
+    fn string_rendering_skips_only_null_variant_children() {
+        let typ = DataType::Variant(crate::spec::VariantType::new());
+        let null = new_null_array(&crate::arrow::variant_arrow_type(), 1);
+        assert_eq!(render_string_values(&null, &typ).unwrap(), [None]);
+        assert!(matches!(
+            render_string_values(&variant_array("123"), &typ),
+            Err(crate::Error::Unsupported { message }) if message.contains("VARIANT")
+        ));
+    }
+
+    #[test]
+    fn map_key_evolution_is_rejected_even_for_widening_casts() {
+        let from = DataType::Map(MapType::new(DataType::Int(IntType::new()), string_type()));
+        let to = DataType::Map(MapType::new(
+            DataType::BigInt(BigIntType::new()),
+            string_type(),
+        ));
+        let array = new_null_array(&paimon_type_to_arrow_for_read(&from).unwrap(), 1);
+        assert!(matches!(
+            evolve_column(&array, &from, &to),
+            Err(crate::Error::Unsupported { message }) if message.contains("key types")
+        ));
     }
 
     #[test]
