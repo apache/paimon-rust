@@ -615,7 +615,7 @@ fn instant_nanos(text: &str) -> Option<u32> {
     });
     let parts = INSTANT.captures(text)?;
     let year = parts[1].parse::<i32>().ok()?;
-    if !(-1_000_000_000..=1_000_000_000).contains(&year) || (year == 0 && text.starts_with('-')) {
+    if year == 0 && text.starts_with('-') {
         return None;
     }
     let number = |index: usize| parts[index].parse::<u32>().ok();
@@ -625,11 +625,16 @@ fn instant_nanos(text: &str) -> Option<u32> {
     let time = (number(4)?, number(5)?, number(6)?);
     let fraction = parts.get(7).map_or("", |v| v.as_str());
     let nanos = format!("{fraction:0<9}").parse().ok()?;
-    match time {
-        (0..=23, 0..=59, 0..=59) | (23, 59, 60) => Some(nanos),
-        (24, 0, 0) if nanos == 0 && (year, month, day) != (1_000_000_000, 12, 31) => Some(0),
-        _ => None,
-    }
+    // Java resolves 24:00:00 to the next day before checking the Instant range.
+    let rolls_to_next_year = match time {
+        (0..=23, 0..=59, 0..=59) | (23, 59, 60) => false,
+        (24, 0, 0) if nanos == 0 => (month, day) == (12, 31),
+        _ => return None,
+    };
+    let instant_year = year.checked_add(i32::from(rolls_to_next_year))?;
+    (-1_000_000_000..=1_000_000_000)
+        .contains(&instant_year)
+        .then_some(nanos)
 }
 
 pub(crate) fn validate_max_results(max_results: u32) -> Result<()> {
@@ -1333,7 +1338,10 @@ mod tests {
             "+12001-02-29T00:00:00Z",
             "2027-01-01T24:00:00.001Z",
             "2027-01-01T12:59:60Z",
+            "-1000000001-12-30T24:00:00Z",
+            "-1000000001-12-31T23:59:59.999Z",
             "+1000000000-12-31T24:00:00Z",
+            "+2147483647-12-31T24:00:00Z",
             "2027-01-01T00:00:00.0000000000Z",
         ] {
             assert!(message(invalid).contains("ISO-8601"));
@@ -1343,6 +1351,9 @@ mod tests {
             "2027-01-01T00:00:00.123Z",
             "-0001-01-01T00:00:00.999Z",
             "+12000-02-29T24:00:00.000000000Z",
+            "-1000000001-12-31T24:00:00Z",
+            "-1000000001-12-31T24:00:00.000Z",
+            "+1000000000-12-31T23:59:59.999Z",
             "2016-12-31t23:59:60z",
         ] {
             assert!(
