@@ -99,7 +99,7 @@ impl IndexFileWriter {
         )?;
         let path = location.resolve(&file_name, external_path.as_deref());
         if let Some((directory, _)) = path.rsplit_once('/') {
-            table.file_io().mkdirs(directory).await?;
+            table.file_io().mkdirs_for_write(directory).await?;
         }
         Ok(Self {
             path,

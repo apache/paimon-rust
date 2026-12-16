@@ -313,7 +313,7 @@ impl TagManager {
         }
         .map_err(serialize_error)?;
         let _invalidate = self.invalidate_on_write();
-        self.file_io.mkdirs(&self.tag_directory()).await?;
+        self.file_io.mkdirs_for_write(&self.tag_directory()).await?;
         let output = self.file_io.new_output(&path)?;
         output.write(bytes::Bytes::from(json)).await
     }

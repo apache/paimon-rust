@@ -201,7 +201,7 @@ impl<'a> KeyValueFileOptions<'a> {
         );
         let location = self.paths.new_path(&name)?;
         self.file_io
-            .mkdirs(&format!("{}/", location.parent()))
+            .mkdirs_for_write(&format!("{}/", location.parent()))
             .await?;
         let output = self.file_io.new_output(&location.path)?;
         let writer = match factory.create_writer(&output, self.file_compression).await {

@@ -301,7 +301,7 @@ impl FileSystemCatalog {
     /// Publish a complete schema only if another writer hasn't claimed its id.
     async fn save_table_schema(&self, table_path: &str, schema: &TableSchema) -> Result<bool> {
         self.file_io
-            .mkdirs(&self.schema_dir_path(table_path))
+            .mkdirs_for_write(&self.schema_dir_path(table_path))
             .await?;
         self.publish_schema(&self.schema_file_path(table_path, schema.id()), schema)
             .await
