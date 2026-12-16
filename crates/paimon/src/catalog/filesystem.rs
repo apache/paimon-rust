@@ -20,6 +20,7 @@
 //! Reference: [org.apache.paimon.catalog.FileSystemCatalog](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/FileSystemCatalog.java)
 
 use std::collections::HashMap;
+use std::path::{Component, Path};
 
 use crate::api::{GetTagResponse, PagedList};
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
@@ -45,6 +46,48 @@ const SCHEMA_PREFIX: &str = "schema-";
 
 fn make_path(parent: &str, child: &str) -> String {
     format!("{parent}/{child}")
+}
+
+fn resolve_warehouse(warehouse: &str) -> Result<String> {
+    let path = Path::new(warehouse);
+    if warehouse.is_empty() || path.is_absolute() {
+        return Ok(warehouse.to_owned());
+    }
+
+    // Java Path(String) treats a colon before the first slash as a scheme
+    // delimiter. Check the original spelling too, since URL parsing strips
+    // leading spaces and embedded tabs.
+    if let Some((scheme, _)) = warehouse
+        .split_once(':')
+        .filter(|(prefix, _)| !prefix.contains('/'))
+    {
+        if !url::Url::parse(warehouse).is_ok_and(|url| url.scheme().eq_ignore_ascii_case(scheme)) {
+            return Err(Error::ConfigInvalid {
+                message: format!("Invalid warehouse URI: {warehouse}"),
+            });
+        }
+        return Ok(warehouse.to_owned());
+    }
+
+    // Normalize dot segments like Java Path. The warehouse may not exist
+    // yet, and OpenDAL rejects paths that still contain `..`.
+    let mut root = std::env::current_dir().map_err(|err| Error::ConfigInvalid {
+        message: format!("Cannot resolve warehouse {warehouse}: {err}"),
+    })?;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                root.pop();
+            }
+            _ => root.push(component),
+        }
+    }
+    root.into_os_string()
+        .into_string()
+        .map_err(|_| Error::ConfigInvalid {
+            message: "Absolute warehouse path is not valid UTF-8".into(),
+        })
 }
 
 /// Filesystem catalog implementation.
@@ -102,34 +145,12 @@ impl FileSystemCatalog {
     /// let catalog = FileSystemCatalog::new(options)?;
     /// ```
     pub fn new(options: Options) -> crate::Result<Self> {
-        let warehouse =
-            options
-                .get(CatalogOptions::WAREHOUSE)
-                .cloned()
-                .context(ConfigInvalidSnafu {
-                    message: format!("Missing required option: {}", CatalogOptions::WAREHOUSE),
-                })?;
-
-        // Like Java LocalFileIO, allow a local warehouse that does not yet
-        // exist. Resolve it once so all derived tables use the same root.
-        let warehouse = if !warehouse.is_empty()
-            && std::path::Path::new(&warehouse).is_relative()
-            && matches!(
-                url::Url::parse(&warehouse),
-                Err(url::ParseError::RelativeUrlWithoutBase)
-            ) {
-            std::path::absolute(&warehouse)
-                .map_err(|err| Error::ConfigInvalid {
-                    message: format!("Cannot resolve warehouse {warehouse}: {err}"),
-                })?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| Error::ConfigInvalid {
-                    message: "Absolute warehouse path is not valid UTF-8".into(),
-                })?
-        } else {
-            warehouse
-        };
+        let warehouse = options
+            .get(CatalogOptions::WAREHOUSE)
+            .context(ConfigInvalidSnafu {
+                message: format!("Missing required option: {}", CatalogOptions::WAREHOUSE),
+            })?;
+        let warehouse = resolve_warehouse(warehouse)?;
 
         let local_cache = create_local_cache(&options)?;
         let mut file_io_builder =
@@ -1069,20 +1090,67 @@ mod tests {
 
     #[tokio::test]
     async fn relative_warehouse_resolves_before_creating_tables() {
-        let dir = TempDir::new_in(".").unwrap();
-        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        for (input, expected) in [
+            ("local warehouse", "local warehouse"),
+            ("missing/../local:warehouse/", "local:warehouse"),
+        ] {
+            let dir = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, format!("./{name}/{input}"));
+            let catalog = FileSystemCatalog::new(options).unwrap();
+            let id = setup_table(&catalog, testing_schema()).await;
+            let table = catalog.get_table(&id).await.unwrap();
+            let root = dir.path().join(expected);
+            assert_eq!(catalog.warehouse(), root.to_str().unwrap());
+            assert_eq!(Path::new(table.location()), root.join("db.db/t"));
+            assert!(root.join("db.db/t/schema/schema-0").is_file());
+        }
+    }
+
+    #[test]
+    fn relative_warehouse_resolves_leading_parent() {
         let mut options = Options::new();
-        options.set(
-            CatalogOptions::WAREHOUSE,
-            format!("./{name}/local warehouse"),
-        );
+        options.set(CatalogOptions::WAREHOUSE, "../warehouse");
         let catalog = FileSystemCatalog::new(options).unwrap();
-        let id = setup_table(&catalog, testing_schema()).await;
-        let table = catalog.get_table(&id).await.unwrap();
-        let root = dir.path().join("local warehouse");
-        assert_eq!(std::path::Path::new(catalog.warehouse()), root);
-        assert_eq!(std::path::Path::new(table.location()), root.join("db.db/t"));
-        assert!(root.join("db.db/t/schema/schema-0").is_file());
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            Path::new(catalog.warehouse()),
+            cwd.parent().unwrap().join("warehouse")
+        );
+    }
+
+    #[test]
+    fn malformed_warehouse_schemes_are_rejected() {
+        for warehouse in [
+            "s3 ://bucket/wh",
+            "s3_storage://bucket/wh",
+            "://bucket/wh",
+            " file:///wh",
+            "fi\tle:///wh",
+        ] {
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, warehouse);
+            assert!(
+                matches!(
+                    FileSystemCatalog::new(options),
+                    Err(Error::ConfigInvalid { .. })
+                ),
+                "expected an invalid warehouse scheme for {warehouse}"
+            );
+        }
+    }
+
+    #[test]
+    fn warehouse_preserves_absolute_paths_and_uris() {
+        for warehouse in [
+            "/tmp/local warehouse",
+            "file:///tmp/local warehouse",
+            "memory:/warehouse",
+            "s3://bucket/a/../warehouse",
+        ] {
+            assert_eq!(resolve_warehouse(warehouse).unwrap(), warehouse);
+        }
     }
 
     #[test]
