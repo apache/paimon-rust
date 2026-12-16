@@ -82,7 +82,8 @@ impl FileSystemCatalog {
     /// * `options` - Configuration options containing warehouse path and storage configs (S3, OSS, etc.)
     ///
     /// # Required Options
-    /// * `warehouse` - The root warehouse path (e.g., `/path/to/warehouse`, `s3://bucket/warehouse`)
+    /// * `warehouse` - The root warehouse path (e.g., `./warehouse`, `s3://bucket/warehouse`).
+    ///   Relative local paths are resolved when the catalog is created.
     ///
     /// # Example
     /// ```ignore
@@ -108,6 +109,27 @@ impl FileSystemCatalog {
                 .context(ConfigInvalidSnafu {
                     message: format!("Missing required option: {}", CatalogOptions::WAREHOUSE),
                 })?;
+
+        // Like Java LocalFileIO, allow a local warehouse that does not yet
+        // exist. Resolve it once so all derived tables use the same root.
+        let warehouse = if !warehouse.is_empty()
+            && std::path::Path::new(&warehouse).is_relative()
+            && matches!(
+                url::Url::parse(&warehouse),
+                Err(url::ParseError::RelativeUrlWithoutBase)
+            ) {
+            std::path::absolute(&warehouse)
+                .map_err(|err| Error::ConfigInvalid {
+                    message: format!("Cannot resolve warehouse {warehouse}: {err}"),
+                })?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Error::ConfigInvalid {
+                    message: "Absolute warehouse path is not valid UTF-8".into(),
+                })?
+        } else {
+            warehouse
+        };
 
         let local_cache = create_local_cache(&options)?;
         let mut file_io_builder =
@@ -1043,6 +1065,24 @@ mod tests {
         let mut options = Options::new();
         options.set(CatalogOptions::WAREHOUSE, "memory:/warehouse");
         FileSystemCatalog::new(options).unwrap()
+    }
+
+    #[tokio::test]
+    async fn relative_warehouse_resolves_before_creating_tables() {
+        let dir = TempDir::new_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let mut options = Options::new();
+        options.set(
+            CatalogOptions::WAREHOUSE,
+            format!("./{name}/local warehouse"),
+        );
+        let catalog = FileSystemCatalog::new(options).unwrap();
+        let id = setup_table(&catalog, testing_schema()).await;
+        let table = catalog.get_table(&id).await.unwrap();
+        let root = dir.path().join("local warehouse");
+        assert_eq!(std::path::Path::new(catalog.warehouse()), root);
+        assert_eq!(std::path::Path::new(table.location()), root.join("db.db/t"));
+        assert!(root.join("db.db/t/schema/schema-0").is_file());
     }
 
     #[test]
