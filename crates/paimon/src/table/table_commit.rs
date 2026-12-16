@@ -49,15 +49,19 @@ const BATCH_COMMIT_IDENTIFIER: i64 = i64::MAX;
 /// Java RollingFileWriter.CHECK_ROLLING_RECORD_CNT.
 const CHECK_ROLLING_RECORD_COUNT: usize = 1000;
 
+#[cfg(test)]
+mod auto_compaction_tests;
 mod auto_index;
 #[cfg(test)]
 mod auto_index_tests;
 mod auto_maintenance;
 mod global_index_source_check;
 mod index_commit;
+mod rest_lease;
 mod row_id_fields;
 
 use index_commit::IndexChanges;
+use rest_lease::{CommitLock, Lease};
 mod row_tracking;
 
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
@@ -472,6 +476,7 @@ impl TableCommit {
                     schema_id: prepared.schema_id,
                     read_snapshot: prepared.read_snapshot,
                     planned_snapshot_id: prepared.snapshot_id,
+                    automatic: None,
                 },
                 None,
                 BATCH_COMMIT_IDENTIFIER,
@@ -1186,7 +1191,9 @@ impl TableCommit {
         let mut filter_committed = filter_committed;
 
         let mut publication_uncertain = false;
-        let mut last_publication_error = None;
+        let mut last_error = None;
+        let lock = CommitLock::new(self, &self.commit_user)?;
+        let mut lease = None;
         let result = async {
             let outcome = loop {
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
@@ -1221,6 +1228,7 @@ impl TableCommit {
                         )
                         .await?
                     {
+                        Lease::close(&mut lease).await;
                         if !self.commit_callbacks.is_empty() {
                             let entries = self.read_delta_entries(None, &snapshot).await?;
                             self.notify_commit_callbacks(snapshot.clone(), entries)
@@ -1230,6 +1238,32 @@ impl TableCommit {
                     }
                 }
                 validate_expected_latest_snapshot(expected_snapshot_id, &latest_snapshot)?;
+                // Resolve duplicates before checking inputs that a successful
+                // publication may itself have removed. A replacement plan uses
+                // this attempt's head and the same CAS retry budget.
+                if let (
+                    CommitEntriesPlan::Compact {
+                        automatic: Some(automatic),
+                        entries,
+                        ..
+                    },
+                    Some(latest),
+                ) = (&mut plan, &latest_snapshot)
+                {
+                    if let Some(buckets) = automatic
+                        .check_inputs(self, entries, latest, publication_uncertain)
+                        .await?
+                    {
+                        let table = self.table.copy_with_pinned_snapshot(Some(latest));
+                        let Some(replanned) =
+                            self.prepare_auto_compaction(&table, buckets, None).await?
+                        else {
+                            break CommitOutcome::Empty;
+                        };
+                        plan = replanned;
+                        retry_state = None;
+                    }
+                }
                 let resolved = self
                     .resolve_commit(
                         &mut plan,
@@ -1249,17 +1283,22 @@ impl TableCommit {
                 }
 
                 let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier)
+                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
                     .await?;
 
                 match result {
                     CommitAttemptResult::Success(snapshot) => {
                         break CommitOutcome::Published(snapshot)
                     }
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // Nothing was published. Retain the previous conflict
+                        // scan and any uncertain publication for duplicate checks.
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(mut state) => {
                         if let Some(error) = state.publication_error.take() {
                             publication_uncertain = true;
-                            last_publication_error = Some(error);
+                            last_error = Some(error);
                         }
                         duplicate_check_start_snapshot_id.get_or_insert_with(|| {
                             latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
@@ -1277,17 +1316,19 @@ impl TableCommit {
                          there may exist commit conflicts between multiple jobs.",
                             snap_id, elapsed_ms, retry_count
                         ),
-                        source: last_publication_error.map(|error| Box::new(error) as _),
+                        source: last_error.map(|error| Box::new(error) as _),
                     });
                 }
 
-                self.commit_retry_wait(retry_count).await;
-                retry_count += 1;
+                lease = self
+                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .await?;
             };
 
             Ok(outcome)
         }
         .await;
+        Lease::close(&mut lease).await;
         match result {
             Err(error) if publication_uncertain => Err(crate::Error::UnexpectedError {
                 message: "Commit outcome may be unknown; retain prepared files and retry with the same commit identifier".into(),
@@ -1373,12 +1414,19 @@ impl TableCommit {
         Ok(())
     }
 
+    async fn clean_unpublished_files(&self, created_files: Vec<String>) {
+        for path in created_files {
+            let _ = self.snapshot_manager.file_io().delete_file(&path).await;
+        }
+    }
+
     /// Single commit attempt.
     async fn try_commit_once(
         &self,
         mut resolved: ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
         commit_identifier: i64,
+        lease: &mut Option<Lease>,
     ) -> Result<CommitAttemptResult> {
         let mut created_files = Vec::new();
         let prepared = self
@@ -1392,16 +1440,21 @@ impl TableCommit {
         let (snapshot, statistics) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                for path in created_files {
-                    let _ = self.snapshot_manager.file_io().delete_file(&path).await;
-                }
+                self.clean_unpublished_files(created_files).await;
                 return Err(error);
             }
         };
+        if let Some(held) = lease.as_ref() {
+            if let Err(error) = held.check() {
+                Lease::close(lease).await;
+                self.clean_unpublished_files(created_files).await;
+                return Ok(CommitAttemptResult::LeaseLost(error));
+            }
+        }
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
-        let publication_error = match self
+        let published = self
             .snapshot_commit
             .commit(
                 base_snapshot_uuid,
@@ -1409,8 +1462,9 @@ impl TableCommit {
                 self.table.branch(),
                 &statistics,
             )
-            .await
-        {
+            .await;
+        Lease::close(lease).await;
+        let publication_error = match published {
             Ok(true) => {
                 if !self.commit_callbacks.is_empty() {
                     self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
@@ -1565,7 +1619,7 @@ impl TableCommit {
 
         // Write delta manifest list
         created_files.push(delta_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let delta_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &delta_manifest_list_path,
             &new_manifest_file_metas,
@@ -1587,14 +1641,13 @@ impl TableCommit {
                     )
                     .await?;
                 created_files.push(changelog_manifest_list_path.clone());
-                ManifestList::write_with_compression(
+                let size = ManifestList::write_with_size(
                     file_io,
                     &changelog_manifest_list_path,
                     &changelog_manifest_file_metas,
                     &self.manifest_compression,
                 )
                 .await?;
-                let status = file_io.get_status(&changelog_manifest_list_path).await?;
                 (
                     Some(
                         resolved
@@ -1603,29 +1656,23 @@ impl TableCommit {
                             .map(|entry| entry.file().row_count)
                             .sum(),
                     ),
-                    Some(status.size as i64),
+                    Some(size),
                 )
             };
 
         // Read existing manifests (base + delta from previous snapshot) and write base manifest list
         let mut total_record_count: i64 = 0;
         let existing_manifest_files = if let Some(snap) = latest_snapshot {
-            let base_path = format!("{manifest_dir}/{}", snap.base_manifest_list());
-            let delta_path = format!("{manifest_dir}/{}", snap.delta_manifest_list());
-            let base_files = ManifestList::read(file_io, &base_path).await?;
-            let delta_files = ManifestList::read(file_io, &delta_path).await?;
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
-            let mut all = base_files;
-            all.extend(delta_files);
-            all
+            self.snapshot_manager.read_data_manifests(snap).await?
         } else {
             vec![]
         };
 
         created_files.push(base_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let base_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &base_manifest_list_path,
             &existing_manifest_files,
@@ -1667,7 +1714,9 @@ impl TableCommit {
             .id(new_snapshot_id)
             .schema_id(schema_id)
             .base_manifest_list(base_manifest_list_name)
+            .base_manifest_list_size(Some(base_manifest_list_size))
             .delta_manifest_list(delta_manifest_list_name)
+            .delta_manifest_list_size(Some(delta_manifest_list_size))
             .commit_user(self.commit_user.clone())
             .commit_identifier(commit_identifier)
             .commit_kind(resolved.kind.clone())
@@ -2039,6 +2088,7 @@ impl TableCommit {
                 schema_id,
                 read_snapshot,
                 planned_snapshot_id,
+                ..
             } => {
                 if latest_snapshot
                     .as_ref()
@@ -2263,6 +2313,16 @@ impl TableCommit {
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let base_data_files = if detect_conflicts {
+                    // A fast-forward can replace an earlier snapshot in the retry
+                    // history. Check retained index coverage against the same
+                    // snapshot as the index manifest, even after a lost commit.
+                    let retry_state = retry_state.filter(|_| {
+                        latest_snapshot
+                            .as_ref()
+                            .and_then(Snapshot::index_manifest)
+                            .is_none()
+                            || !entries.iter().any(deletes_tracked_rows)
+                    });
                     self.detect_commit_conflicts(
                         latest_snapshot,
                         retry_state,
@@ -2286,6 +2346,7 @@ impl TableCommit {
                         latest_snapshot,
                         entries,
                         IndexChanges::Direct {
+                            base: base_data_files.as_deref().unwrap_or_default(),
                             entries: new_index_entries,
                             check_from_snapshot: *check_from_snapshot,
                         },
@@ -2696,11 +2757,15 @@ impl TableCommit {
         let file_io = self.snapshot_manager.file_io();
         let manifest_dir = self.snapshot_manager.manifest_dir();
         let delta_path = format!("{manifest_dir}/{}", snapshot.delta_manifest_list());
-        let manifest_files = ManifestList::read(file_io, &delta_path).await?;
+        let manifest_files =
+            ManifestList::read_with_size(file_io, &delta_path, snapshot.delta_manifest_list_size())
+                .await?;
         let mut entries = Vec::new();
         for manifest in manifest_files {
             let path = format!("{manifest_dir}/{}", manifest.file_name());
-            for entry in Manifest::read(file_io, &path).await? {
+            for entry in
+                Manifest::read_with_size(file_io, &path, Some(manifest.file_size())).await?
+            {
                 if let Some(filter) = partition_filter {
                     if !filter.matches_entry(entry.partition())? {
                         continue;
@@ -3410,7 +3475,7 @@ impl TableCommit {
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
                     return Err(crate::Error::DataInvalid {
-                        message: "For Data Evolution table, multiple MERGE INTO operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
+                        message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
                         source: None,
                     });
                 }
@@ -3929,6 +3994,7 @@ enum CommitEntriesPlan {
         schema_id: i64,
         read_snapshot: Option<Box<Snapshot>>,
         planned_snapshot_id: i64,
+        automatic: Option<auto_maintenance::AutomaticCompaction>,
     },
     /// Caller-provided entries. May contain `FileKind::Delete` entries from CoW
     /// rewrites, in which case `resolve_commit` auto-promotes to `CommitKind::OVERWRITE`.
@@ -3963,6 +4029,10 @@ impl CommitEntriesPlan {
             CommitEntriesPlan::Overwrite { .. } => CommitKind::OVERWRITE,
         }
     }
+}
+
+fn deletes_tracked_rows(entry: &ManifestEntry) -> bool {
+    *entry.kind() == FileKind::Delete && entry.file().first_row_id.is_some()
 }
 
 fn direct_commit_kind(
@@ -4003,6 +4073,7 @@ enum CommitOutcome {
 enum CommitAttemptResult {
     Success(Box<Snapshot>),
     Retry(Box<RetryState>),
+    LeaseLost(crate::Error),
 }
 
 struct RetryState {
@@ -6807,7 +6878,7 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("multiple MERGE INTO operations have encountered conflicts"),
+            err_msg.contains("multiple 'MERGE INTO' operations have encountered conflicts"),
             "expected row-id/column conflict, got: {err_msg}"
         );
         assert_eq!(latest_snapshot(&file_io, table_path).await.unwrap().id(), 2);
@@ -7052,7 +7123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_commit_writes_changelog_manifest_list_size() {
+    async fn test_commit_records_encoded_manifest_list_sizes() {
         let file_io = test_file_io();
         let table_path = "memory:/test_changelog_manifest_list_size";
         setup_dirs(&file_io, table_path).await;
@@ -7066,7 +7137,28 @@ mod tests {
         let snapshot = snap_manager.get_latest_snapshot().await.unwrap().unwrap();
         assert_eq!(snapshot.changelog_record_count(), Some(3));
         assert!(snapshot.changelog_manifest_list().is_some());
-        assert!(snapshot.changelog_manifest_list_size().unwrap() > 0);
+        for (list, size) in [
+            (
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size(),
+            ),
+            (
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size(),
+            ),
+            (
+                snapshot.changelog_manifest_list().unwrap(),
+                snapshot.changelog_manifest_list_size(),
+            ),
+        ] {
+            let length = file_io
+                .get_status(&snap_manager.manifest_path(list))
+                .await
+                .unwrap()
+                .size;
+            assert!(length > 0);
+            assert_eq!(size, Some(length as i64));
+        }
 
         let manifest_dir = format!("{table_path}/manifest");
         let changelog_manifest_list = snapshot.changelog_manifest_list().unwrap();

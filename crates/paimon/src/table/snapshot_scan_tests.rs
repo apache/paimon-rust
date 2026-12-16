@@ -291,6 +291,7 @@ async fn changelog_reads_overwrite_while_batch_range_still_skips_it() {
     let overwrite = table.snapshot_manager().get_snapshot(2).await.unwrap();
     let mut json = serde_json::to_value(overwrite).unwrap();
     json["changelogManifestList"] = first.changelog_manifest_list().unwrap().into();
+    json["changelogManifestListSize"] = serde_json::json!(first.changelog_manifest_list_size());
     table
         .file_io()
         .new_output(&table.snapshot_manager().snapshot_path(2))

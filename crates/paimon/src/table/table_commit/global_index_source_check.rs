@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Validate unpublished global indexes against their source data on every commit attempt.
+//! Validate new and retained global indexes against their source data on every commit attempt.
 
 use super::*;
 use crate::spec::DataEvolutionIndexSourceMeta;
 use crate::table::centroid_index::Descriptor;
+use crate::table::source::{data_evolution_anchor_key, is_data_evolution_normal_file};
 use crate::table::{merge_row_ranges, RowRange};
 
 impl TableCommit {
@@ -54,24 +55,10 @@ impl TableCommit {
                 &partition_fields,
             )?)
         };
-        let mut current = self
+        let current = self
             .scan_snapshot_entries(latest_snapshot, filter.as_ref())
             .await?;
-        current.extend_from_slice(data_entries);
-        let current = merge_active_entries(current);
-        let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
-        for entry in current {
-            if let Some((start, end)) = entry.file().row_id_range() {
-                ranges
-                    .entry((partition_key(entry.partition()), entry.bucket()))
-                    .or_default()
-                    .push(RowRange::new(start, end));
-            }
-        }
-        let ranges = ranges
-            .into_iter()
-            .map(|(key, ranges)| (key, merge_row_ranges(ranges)))
-            .collect::<HashMap<_, _>>();
+        let ranges = IndexSourceRanges::new(current, data_entries);
         let mut sources = Vec::new();
         let removed_routers: HashMap<_, _> = if check_from_snapshot.is_some() {
             index_entries
@@ -89,15 +76,7 @@ impl TableCommit {
         };
         for &entry in &additions {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-            if !ranges
-                .get(&(partition_key(&entry.partition), entry.bucket))
-                .is_some_and(|ranges| {
-                    let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
-                    ranges.get(first).is_some_and(|range| {
-                        range.from() <= meta.row_range_start && meta.row_range_end <= range.to()
-                    })
-                })
-            {
+            if !ranges.covers(entry) {
                 return Err(index_conflict(format!(
                     "Global index row ID existence conflict: index file '{}' is not fully covered by current data files.",
                     entry.index_file.file_name
@@ -183,39 +162,158 @@ impl TableCommit {
         snapshot_id: Option<i64>,
     ) -> Result<()> {
         for change in changes {
-            let Some((start, end)) = change.file().row_id_range() else {
-                continue;
-            };
-            let overlapping = sources
-                .iter()
-                .filter(|(source_id, index)| {
-                    let meta = index.index_file.global_index_meta.as_ref().unwrap();
-                    snapshot_id.is_none_or(|id| id > *source_id)
-                        && same_index_partition(&index.partition, change.partition())
-                        && index.bucket == change.bucket()
-                        && ranges_overlap(start, end, meta.row_range_start, meta.row_range_end)
-                })
-                .map(|(_, index)| index)
-                .collect::<Vec<_>>();
-            if overlapping.is_empty() {
-                continue;
-            }
-            let written_fields = self.write_field_ids(change.file()).await?;
-            for index in overlapping {
-                let meta = index.index_file.global_index_meta.as_ref().unwrap();
-                if std::iter::once(&meta.index_field_id)
-                    .chain(meta.extra_field_ids.iter().flatten())
-                    .any(|id| written_fields.contains(id))
-                {
-                    return Err(index_conflict(format!(
-                        "Global index source conflict: indexed values changed after building index file '{}'.",
-                        index.index_file.file_name
-                    )));
-                }
+            let active = sources.iter().filter_map(|(source_id, index)| {
+                snapshot_id
+                    .is_none_or(|id| id > *source_id)
+                    .then_some(*index)
+            });
+            let overlapping = overlapping_indexes(change, active);
+            if let Some(index) = self.changed_index(change, overlapping).await? {
+                return Err(index_conflict(format!(
+                    "Global index source conflict: indexed values changed after building index file '{}'.",
+                    index.index_file.file_name
+                )));
             }
         }
         Ok(())
     }
+
+    pub(super) async fn check_retained_centroid_deletes(
+        &self,
+        base: &[ManifestEntry],
+        changes: &[ManifestEntry],
+        retained: &[IndexManifestEntry],
+    ) -> Result<()> {
+        if !changes.iter().any(deletes_tracked_rows) {
+            return Ok(());
+        }
+        let mut routers = HashMap::<PartitionBucketKey, Vec<_>>::new();
+        for entry in retained {
+            if Descriptor::is_router(&entry.index_file) {
+                routers
+                    .entry((partition_key(&entry.partition), entry.bucket))
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        if routers.is_empty() {
+            return Ok(());
+        }
+        let mut coverage = None;
+        for change in changes {
+            if !deletes_tracked_rows(change) {
+                continue;
+            }
+            let Some(candidates) =
+                routers.get(&(partition_key(change.partition()), change.bucket()))
+            else {
+                continue;
+            };
+            let overlapping = overlapping_indexes(change, candidates.iter().copied());
+            if overlapping.is_empty() {
+                continue;
+            }
+            // Deleting a non-anchor column file can still expose an older indexed value.
+            let ranges = coverage
+                .get_or_insert_with(|| IndexSourceRanges::for_retained_centroids(base, changes));
+            if overlapping.iter().any(|index| !ranges.covers(index))
+                || self.changed_index(change, overlapping).await?.is_some()
+            {
+                return Err(index_conflict(
+                    "Delete affects an active centroid index. Prepare the delete again or drop the index.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn changed_index<'a>(
+        &self,
+        change: &ManifestEntry,
+        overlapping: Vec<&'a IndexManifestEntry>,
+    ) -> Result<Option<&'a IndexManifestEntry>> {
+        if overlapping.is_empty() {
+            return Ok(None);
+        }
+        let written_fields = self.write_field_ids(change.file()).await?;
+        Ok(overlapping.into_iter().find(|index| {
+            let meta = index.index_file.global_index_meta.as_ref().unwrap();
+            std::iter::once(&meta.index_field_id)
+                .chain(meta.extra_field_ids.iter().flatten())
+                .any(|id| written_fields.contains(id))
+        }))
+    }
+}
+
+struct IndexSourceRanges(HashMap<PartitionBucketKey, Vec<RowRange>>);
+
+impl IndexSourceRanges {
+    fn for_retained_centroids(base: &[ManifestEntry], changes: &[ManifestEntry]) -> Self {
+        // Select each row group's anchor before applying the delete. A concurrent
+        // column update shares the same row IDs but cannot replace a deleted anchor,
+        // even when the anchor omitted the vector column.
+        let mut anchors = HashMap::new();
+        for entry in base {
+            let Some(range) = entry.file().row_id_range() else {
+                continue;
+            };
+            if !is_data_evolution_normal_file(entry.file()) {
+                continue;
+            }
+            let key = (partition_key(entry.partition()), entry.bucket(), range);
+            let anchor = anchors.entry(key).or_insert(entry);
+            if data_evolution_anchor_key(entry.file()) < data_evolution_anchor_key(anchor.file()) {
+                *anchor = entry;
+            }
+        }
+        Self::new(anchors.into_values().cloned().collect(), changes)
+    }
+
+    fn new(mut base: Vec<ManifestEntry>, changes: &[ManifestEntry]) -> Self {
+        base.extend_from_slice(changes);
+        let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
+        for entry in merge_active_entries(base) {
+            if let Some((start, end)) = entry.file().row_id_range() {
+                ranges
+                    .entry((partition_key(entry.partition()), entry.bucket()))
+                    .or_default()
+                    .push(RowRange::new(start, end));
+            }
+        }
+        for group in ranges.values_mut() {
+            *group = merge_row_ranges(std::mem::take(group));
+        }
+        Self(ranges)
+    }
+
+    fn covers(&self, entry: &IndexManifestEntry) -> bool {
+        let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+        self.0
+            .get(&(partition_key(&entry.partition), entry.bucket))
+            .is_some_and(|ranges| {
+                let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
+                ranges.get(first).is_some_and(|range| {
+                    range.from() <= meta.row_range_start && meta.row_range_end <= range.to()
+                })
+            })
+    }
+}
+
+fn overlapping_indexes<'a>(
+    change: &ManifestEntry,
+    indexes: impl Iterator<Item = &'a IndexManifestEntry>,
+) -> Vec<&'a IndexManifestEntry> {
+    let Some((start, end)) = change.file().row_id_range() else {
+        return Vec::new();
+    };
+    indexes
+        .filter(|index| {
+            let meta = index.index_file.global_index_meta.as_ref().unwrap();
+            same_index_partition(&index.partition, change.partition())
+                && index.bucket == change.bucket()
+                && ranges_overlap(start, end, meta.row_range_start, meta.row_range_end)
+        })
+        .collect()
 }
 
 fn router_key<'a>(

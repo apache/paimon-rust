@@ -365,6 +365,13 @@ async fn changelog_follow_up_consumes_overwrite_physical_events() {
         first.changelog_manifest_list().unwrap().into(),
     )
     .await;
+    patch_snapshot(
+        &table,
+        2,
+        "changelogManifestListSize",
+        serde_json::json!(first.changelog_manifest_list_size()),
+    )
+    .await;
     let mut scan = table.new_stream_scan().unwrap();
     scan.restore(Some(2)).unwrap();
     let plan = scan.plan().await.unwrap().unwrap();
@@ -519,10 +526,10 @@ async fn initial_lookup_and_full_compaction_select_java_levels_only_once() {
             table.location(),
             snapshot.delta_manifest_list()
         );
-        for meta in ManifestList::read(table.file_io(), &list_path)
+        let mut metas = ManifestList::read(table.file_io(), &list_path)
             .await
-            .unwrap()
-        {
+            .unwrap();
+        for meta in &mut metas {
             let path = format!("{}/manifest/{}", table.location(), meta.file_name());
             let entries = Manifest::read(table.file_io(), &path).await.unwrap();
             let entries: Vec<ManifestEntry> = entries
@@ -536,7 +543,23 @@ async fn initial_lookup_and_full_compaction_select_java_levels_only_once() {
             Manifest::write(table.file_io(), &path, &entries)
                 .await
                 .unwrap();
+            let size = table
+                .file_io()
+                .new_input(&path)
+                .unwrap()
+                .metadata()
+                .await
+                .unwrap()
+                .size;
+            let mut value = serde_json::to_value(&*meta).unwrap();
+            value["_FILE_SIZE"] = size.into();
+            *meta = serde_json::from_value(value).unwrap();
         }
+        ManifestList::write(table.file_io(), &list_path, &metas)
+            .await
+            .unwrap();
+        let size = table.file_io().get_status(&list_path).await.unwrap().size;
+        patch_snapshot(&table, snapshot.id(), "deltaManifestListSize", size.into()).await;
     }
     for (producer, levels, expected) in [
         ("lookup", None, vec![(1, 10), (2, 20)]),

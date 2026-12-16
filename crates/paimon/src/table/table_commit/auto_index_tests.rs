@@ -905,6 +905,59 @@ async fn exhausted_index_retries_preserve_data_and_recover_with_the_same_identif
 }
 
 #[tokio::test]
+async fn competing_automatic_compactions_keep_both_writers_and_their_indexes() {
+    struct Race {
+        table: Table,
+        fired: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotCommit for Race {
+        async fn commit(
+            &self,
+            _: Option<&str>,
+            snapshot: &Snapshot,
+            _: &str,
+            _: &[PartitionStatistics],
+        ) -> Result<bool> {
+            if snapshot.commit_kind() == &CommitKind::COMPACT
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                // The other writer appends and compacts the original inputs
+                // after this writer has prepared its output but before CAS.
+                TableCommit::new(self.table.clone(), "competing".into())
+                    .commit(messages(&self.table, vec![3]).await)
+                    .await?;
+                return Ok(false);
+            }
+            self.table
+                .snapshot_manager()
+                .commit_snapshot(snapshot)
+                .await
+        }
+    }
+
+    let table = table(Some(true), true).await;
+    TableCommit::new(table.clone(), "seed".into())
+        .commit(messages(&table, vec![1]).await)
+        .await
+        .unwrap();
+    let race = Arc::new(Race {
+        table: table.clone(),
+        fired: AtomicBool::new(false),
+    });
+    let mut commit = TableCommit::new(table.clone(), "writer".into());
+    commit.snapshot_commit = race.clone();
+    commit
+        .commit(messages(&table, vec![2]).await)
+        .await
+        .unwrap();
+    assert!(race.fired.load(Ordering::SeqCst));
+    assert_eq!(latest(&table).await.total_record_count(), Some(3));
+    assert_complete(&table).await;
+}
+
+#[tokio::test]
 async fn recovery_resumes_indexing_after_compaction_already_completed() {
     let table = table(Some(true), true)
         .await

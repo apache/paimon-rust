@@ -30,7 +30,7 @@ from urllib.parse import unquote_plus
 
 import pytest
 
-from pypaimon_rust.datafusion import CatalogError, PaimonCatalog
+from pypaimon_rust import CatalogError, PaimonCatalog
 
 
 @pytest.fixture

@@ -355,7 +355,10 @@ async fn branch_write_row_ids_and_conflicts_use_branch_snapshot_history() {
         .commit(stale)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("multiple MERGE INTO"), "{error}");
+    assert!(
+        error.to_string().contains("multiple 'MERGE INTO'"),
+        "{error}"
+    );
     assert_eq!(latest(&branch).await.id(), 3);
     assert_eq!(latest(&branch).await.next_row_id(), Some(1));
     assert_eq!(latest(&main).await.id(), 2);

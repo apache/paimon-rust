@@ -305,7 +305,7 @@ pub use vector_scan::{VectorScan, VectorScanPlan};
 pub use vector_search_builder::VectorSearchBuilder;
 pub use write_builder::WriteBuilder;
 
-use crate::catalog::{validate_branch_name, Identifier, DEFAULT_MAIN_BRANCH};
+use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
@@ -345,6 +345,9 @@ pub struct Table {
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    // Retain the issuing catalog for BLOB view dependencies. A standalone
+    // resolved table has no catalog and keeps the serialized view values.
+    filesystem_catalog: Option<Arc<FileSystemCatalog>>,
     external_rest_uuid: Option<String>,
     /// True for a time-traveled or captured read view. Scans and row matching
     /// use its selected snapshot. Writers retain its schema; commits publish
@@ -379,11 +382,21 @@ impl Table {
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_filesystem_catalog(mut self, catalog: &FileSystemCatalog) -> Self {
+        self.filesystem_catalog = Some(Arc::new(catalog.clone()));
+        self
+    }
+
+    fn has_blob_view_catalog(&self) -> bool {
+        self.rest_env.is_some() || self.filesystem_catalog.is_some()
     }
 
     /// Create a table from an already resolved schema without loading a catalog.
@@ -424,6 +437,7 @@ impl Table {
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
@@ -810,6 +824,7 @@ impl Table {
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
             applied_dynamic_option_keys,
@@ -1200,6 +1215,7 @@ impl Table {
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,

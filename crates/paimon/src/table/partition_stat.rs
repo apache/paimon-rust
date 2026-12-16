@@ -221,28 +221,36 @@ mod tests {
                         .count() as i64;
                     metas.push(ManifestFileMeta::new(
                         manifest_name,
-                        1,
+                        file_io.get_status(&manifest_path).await.unwrap().size as i64,
                         entries.len() as i64 - deleted,
                         deleted,
                         BinaryTableStats::empty(),
                         0,
                     ));
                 }
-                ManifestList::write(&file_io, &list_path, &metas)
-                    .await
-                    .unwrap();
+                ManifestList::write_with_size(
+                    &file_io,
+                    &list_path,
+                    &metas,
+                    crate::spec::DEFAULT_AVRO_COMPRESSION,
+                )
+                .await
+                .unwrap()
             }
         };
 
-        write_list("manifest-base-0", "manifest-list-base-1", base_entries).await;
-        write_list("manifest-delta-0", "manifest-list-delta-1", delta_entries).await;
+        let base_size = write_list("manifest-base-0", "manifest-list-base-1", base_entries).await;
+        let delta_size =
+            write_list("manifest-delta-0", "manifest-list-delta-1", delta_entries).await;
 
         let snapshot = Snapshot::builder()
             .version(3)
             .id(1)
             .schema_id(0)
             .base_manifest_list("manifest-list-base-1".to_string())
+            .base_manifest_list_size(Some(base_size))
             .delta_manifest_list("manifest-list-delta-1".to_string())
+            .delta_manifest_list_size(Some(delta_size))
             .commit_user("test".to_string())
             .commit_identifier(1)
             .commit_kind(CommitKind::APPEND)

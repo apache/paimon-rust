@@ -39,9 +39,9 @@ use crate::io::FileIO;
 use crate::spec::{
     avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
     DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
-    ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot,
-    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
-    VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
+    Manifest, ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate,
+    Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID,
+    SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bin_pack::{pack_for_ordered, split_for_batch};
 use crate::table::index_file_path::IndexFileLocation;
@@ -105,6 +105,7 @@ async fn read_manifest_list(
     file_io: &FileIO,
     table_path: &str,
     list_name: &str,
+    size: Option<i64>,
 ) -> crate::Result<Vec<crate::spec::ManifestFileMeta>> {
     if list_name.is_empty() {
         return Ok(Vec::new());
@@ -115,9 +116,7 @@ async fn read_manifest_list(
         MANIFEST_DIR,
         list_name
     );
-    let input = file_io.new_input(&path)?;
-    let bytes = input.read().await?;
-    crate::spec::avro::from_avro_bytes_fast::<crate::spec::ManifestFileMeta>(&bytes)
+    crate::spec::ManifestList::read_with_size(file_io, &path, size).await
 }
 
 struct ManifestSidecarPruning<'a> {
@@ -148,8 +147,9 @@ async fn read_manifest_bytes_with_sidecar(
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
 ) -> crate::Result<bytes::Bytes> {
+    let read_full = || Manifest::read_bytes(file_io, path, Some(manifest.file_size()));
     if !enabled || !pruning.has_filter() {
-        return file_io.new_input(path)?.read().await;
+        return read_full().await;
     }
 
     let ManifestSidecarPruning {
@@ -202,7 +202,7 @@ async fn read_manifest_bytes_with_sidecar(
 
     match selection.as_ref() {
         Some(selection) => selection.read_bytes(file_io, path).await,
-        None => file_io.new_input(path)?.read().await,
+        None => read_full().await,
     }
 }
 
@@ -231,12 +231,12 @@ enum IncrementalSplitMode {
 enum ManifestListSource<'a> {
     /// A full snapshot with an optional inclusive file creation time lower bound.
     Snapshot(&'a Snapshot, Option<i64>),
-    IncrementalLists(Vec<String>),
-    IncrementalList(&'a str),
+    IncrementalLists(Vec<(String, Option<i64>)>),
+    IncrementalList(&'a str, Option<i64>),
     /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
     /// DELTA mode, its DELETE entries are netted and the remaining ADD files
     /// are read.
-    OverwriteList(&'a str),
+    OverwriteList(&'a str, Option<i64>),
 }
 
 /// Reads all manifest entries for a snapshot (base + delta manifest lists, then each manifest file).
@@ -278,19 +278,32 @@ async fn read_all_manifest_entries(
         ManifestListSource::Snapshot(_, since) => *since,
         _ => None,
     };
-    let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
+    let overwrite = matches!(&source, ManifestListSource::OverwriteList(..));
     let (mut manifest_files, delta) = match source {
         ManifestListSource::Snapshot(snapshot, _) => futures::try_join!(
-            read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
-            read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size()
+            ),
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size()
+            ),
         )?,
-        ManifestListSource::IncrementalList(name) | ManifestListSource::OverwriteList(name) => (
+        ManifestListSource::IncrementalList(name, size)
+        | ManifestListSource::OverwriteList(name, size) => (
             Vec::new(),
-            read_manifest_list(file_io, table_path, name).await?,
+            read_manifest_list(file_io, table_path, name, size).await?,
         ),
         ManifestListSource::IncrementalLists(names) => {
             let delta = futures::stream::iter(names)
-                .map(|name| async move { read_manifest_list(file_io, table_path, &name).await })
+                .map(|(name, size)| async move {
+                    read_manifest_list(file_io, table_path, &name, size).await
+                })
                 .buffered(manifest_parallelism)
                 .try_fold(Vec::new(), |mut files, next| async move {
                     files.extend(next);
@@ -1737,7 +1750,7 @@ impl<'a> TableScan<'a> {
     pub(crate) async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         match &self.0 {
@@ -2920,9 +2933,9 @@ impl<'a> PaimonTableScan<'a> {
         let source = if snapshot.commit_kind() == &CommitKind::OVERWRITE
             && streams_append_overwrite(self.table.schema())
         {
-            ManifestListSource::OverwriteList(list)
+            ManifestListSource::OverwriteList(list, snapshot.delta_manifest_list_size())
         } else {
-            ManifestListSource::IncrementalList(list)
+            ManifestListSource::IncrementalList(list, snapshot.delta_manifest_list_size())
         };
         scan.plan_snapshot_from_lists(
             snapshot,
@@ -2939,7 +2952,7 @@ impl<'a> PaimonTableScan<'a> {
     async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         self.validate_read_options()?;
@@ -2990,7 +3003,10 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
             snapshot,
-            ManifestListSource::IncrementalList(manifest_list_name),
+            ManifestListSource::IncrementalList(
+                manifest_list_name,
+                snapshot.changelog_manifest_list_size(),
+            ),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -5246,6 +5262,230 @@ mod tests {
             .map(|file| file.file_name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(delta_files, vec!["a-new", "a-old"]);
+    }
+
+    #[cfg(all(feature = "storage-oss", feature = "storage-fs"))]
+    #[tokio::test]
+    async fn test_full_manifest_reads_use_recorded_size_without_head() {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, Method, Response, Uri};
+        use axum::Router;
+        use opendal::Configurator;
+        use std::sync::{Arc, Mutex};
+
+        const LARGE_SIZE: usize = 64 * 1024 * 1024 + 1;
+        type Requests = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+        async fn read_manifest(
+            State((requests, list)): State<(Requests, Bytes)>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Response<Body> {
+            let range = headers
+                .get(header::RANGE)
+                .map(|value| value.to_str().unwrap().to_string());
+            let ranged = range.is_some();
+            requests.lock().unwrap().push((method.clone(), range));
+            let bytes = if uri.path().contains("manifest-list-") {
+                list
+            } else if uri.path().ends_with("manifest-large") {
+                Bytes::from(vec![0; LARGE_SIZE])
+            } else {
+                Bytes::from_static(b"manifest")
+            };
+            let len = bytes.len();
+            let response =
+                Response::builder().header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT");
+            if method == Method::HEAD {
+                response
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::empty())
+                    .unwrap()
+            } else if ranged {
+                response
+                    .status(206)
+                    .header(header::CONTENT_RANGE, format!("bytes 0-{}/{len}", len - 1))
+                    .body(Body::from(bytes))
+                    .unwrap()
+            } else {
+                // A gateway may stream full GETs without Content-Length.
+                let stream = futures::stream::iter([Ok::<_, std::io::Error>(bytes)]);
+                response.body(Body::from_stream(stream)).unwrap()
+            }
+        }
+
+        let manifest = ManifestFileMeta::new(
+            "manifest-test".to_string(),
+            8,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        );
+        let list = crate::spec::to_avro_bytes(
+            crate::spec::MANIFEST_FILE_META_SCHEMA,
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        let list_size = list.len();
+        let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(read_manifest)
+            .with_state((requests.clone(), Bytes::from(list)));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = opendal_service_oss::OssConfig::default();
+        config.endpoint = Some(format!("http://{address}"));
+        config.bucket = "bucket".to_string();
+        config.addressing_style = Some("path".to_string());
+        config.skip_signature = true;
+        let operator = opendal::Operator::new(config.into_builder())
+            .unwrap()
+            .with_context(opendal::OperationContext::new().with_http_transport(
+                opendal::HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                ),
+            ));
+        let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
+        for (cached, disk_cache) in [(false, false), (true, false), (true, true)] {
+            for block_size in [4, 16] {
+                requests.lock().unwrap().clear();
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("file")
+                    .with_fs_operator(operator.clone())
+                    .with_prop("local-cache.enabled", cached.to_string())
+                    .with_prop("local-cache.block-size", block_size.to_string());
+                if disk_cache {
+                    builder =
+                        builder.with_prop("local-cache.dir", directory.path().to_str().unwrap());
+                }
+                let file_io = builder.build().unwrap();
+                for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))]
+                {
+                    let bytes = read_manifest_bytes_with_sidecar(
+                        &file_io,
+                        "file:///manifest-test",
+                        &manifest,
+                        enabled,
+                        ManifestSidecarPruning {
+                            row_range_index,
+                            partition_filter: None,
+                            partition_arity: 0,
+                            bucket_predicate: None,
+                            bucket_key_fields: &[],
+                            bucket_function_type: BucketFunctionType::Default,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                if cached {
+                    let bytes = file_io
+                        .new_input("file:///manifest-test")
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                {
+                    let mut requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), if cached { 1 } else { 3 });
+                    assert!(requests.iter().all(|(method, range)| {
+                        *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                    }));
+                    requests.clear();
+                }
+            }
+        }
+
+        let io = FileIOBuilder::new("file")
+            .with_fs_operator(operator.clone())
+            .with_prop("local-cache.enabled", "true")
+            .build()
+            .unwrap();
+        let large = io.new_input("file:///manifest-large").unwrap();
+        let bytes = large.read_with_size(LARGE_SIZE as u64).await.unwrap();
+        assert_eq!(bytes.len(), LARGE_SIZE);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(Method::GET, Some(format!("bytes=0-{}", LARGE_SIZE - 1)))]
+        );
+
+        // Check aligned and multi-block lists, including snapshots without a size.
+        for block_size in [list_size, 512] {
+            let directory = tempfile::tempdir().unwrap();
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(operator.clone())
+                .with_prop("local-cache.enabled", "true")
+                .with_prop("local-cache.shared", "true")
+                .with_prop("local-cache.max-size", "16 mb")
+                .with_prop("local-cache.dir", directory.path().to_str().unwrap())
+                .with_prop("local-cache.block-size", block_size.to_string())
+                .build()
+                .unwrap();
+            for (name, size) in [
+                ("manifest-list-new", Some(list_size as i64)),
+                ("manifest-list-legacy", None),
+            ] {
+                requests.lock().unwrap().clear();
+                for _ in 0..2 {
+                    let files = super::read_manifest_list(&io, "file:///table", name, size)
+                        .await
+                        .unwrap();
+                    assert_eq!(files, std::slice::from_ref(&manifest));
+                }
+                let mut expected = Vec::new();
+                if size.is_none() {
+                    expected.push((Method::HEAD, None));
+                }
+                expected.push((Method::GET, Some(format!("bytes=0-{}", list_size - 1))));
+                assert_eq!(*requests.lock().unwrap(), expected);
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_full_manifest_reads_fall_back_when_recorded_size_is_unknown() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/unknown_manifest_size/manifest-test";
+        file_io
+            .new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        for size in [-1, 0] {
+            let manifest = ManifestFileMeta::new(
+                "manifest-test".to_string(),
+                size,
+                1,
+                0,
+                BinaryTableStats::empty(),
+                0,
+            );
+            let bytes = read_manifest_bytes_with_sidecar(
+                &file_io,
+                path,
+                &manifest,
+                false,
+                ManifestSidecarPruning {
+                    row_range_index: None,
+                    partition_filter: None,
+                    partition_arity: 0,
+                    bucket_predicate: None,
+                    bucket_key_fields: &[],
+                    bucket_function_type: BucketFunctionType::Default,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes.as_ref(), b"manifest");
+        }
     }
 
     #[tokio::test]

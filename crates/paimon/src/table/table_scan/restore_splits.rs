@@ -32,7 +32,7 @@ fn same_path(a: &str, b: &str) -> bool {
 /// the files required by the reader's projection.
 enum RestoreSource {
     Snapshot(Option<i64>),
-    BatchEvents(Vec<String>),
+    BatchEvents(Vec<(String, Option<i64>)>),
     Stream,
 }
 
@@ -102,7 +102,7 @@ impl RestoreSource {
         scan: &PaimonTableScan<'_>,
         snapshot: &Snapshot,
         splits: &[DataSplit],
-    ) -> crate::Result<Vec<String>> {
+    ) -> crate::Result<Vec<(String, Option<i64>)>> {
         let mismatch = || {
             super::super::query_auth::unsupported(
                 "transported splits do not match the incremental window",
@@ -148,11 +148,10 @@ impl RestoreSource {
             {
                 break;
             }
-            if let Some(name) = window.event_manifest_list(event)? {
-                lists.push(name.to_owned());
+            if let Some((name, size)) = window.event_manifest_list(event)? {
                 let entries = probe
                     .read_filtered_manifest_entries(
-                        ManifestListSource::IncrementalList(name),
+                        ManifestListSource::IncrementalList(&name, size),
                         None,
                         &mut ScanStats::default(),
                     )
@@ -160,6 +159,7 @@ impl RestoreSource {
                 for entry in entries {
                     pending.remove(entry.file().file_name.as_str());
                 }
+                lists.push((name, size));
             }
         }
         if !pending.is_empty() {

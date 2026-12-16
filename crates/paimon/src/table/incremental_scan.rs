@@ -563,7 +563,7 @@ impl<'a> IncrementalScan<'a> {
     /// the snapshot range. File metadata scans use the same AUTO selection as rows.
     pub(crate) async fn selected_event_manifest_lists(
         &self,
-    ) -> crate::Result<(Snapshot, Vec<String>)> {
+    ) -> crate::Result<(Snapshot, Vec<(String, Option<i64>)>)> {
         let end = self
             .snapshot_manager
             .get_snapshot(self.end_inclusive)
@@ -630,16 +630,23 @@ impl<'a> IncrementalScan<'a> {
         (self.start_exclusive + 1)..=self.end_inclusive
     }
 
-    pub(super) fn event_manifest_list<'s>(
+    pub(super) fn event_manifest_list(
         &self,
-        snapshot: &'s Snapshot,
-    ) -> crate::Result<Option<&'s str>> {
+        snapshot: &Snapshot,
+    ) -> crate::Result<Option<(String, Option<i64>)>> {
         match self.resolve_mode() {
-            IncrementalScanMode::Delta => Ok((snapshot.commit_kind() == &CommitKind::APPEND)
-                .then(|| snapshot.delta_manifest_list())),
+            IncrementalScanMode::Delta => {
+                Ok((snapshot.commit_kind() == &CommitKind::APPEND).then(|| {
+                    (
+                        snapshot.delta_manifest_list().to_owned(),
+                        snapshot.delta_manifest_list_size(),
+                    )
+                }))
+            }
             IncrementalScanMode::Changelog => Ok(snapshot
                 .changelog_manifest_list()
-                .filter(|_| snapshot.commit_kind() != &CommitKind::OVERWRITE)),
+                .filter(|_| snapshot.commit_kind() != &CommitKind::OVERWRITE)
+                .map(|name| (name.to_owned(), snapshot.changelog_manifest_list_size()))),
             _ => Err(crate::Error::Unsupported {
                 message: "File event sources require Delta or Changelog mode".into(),
             }),
@@ -649,17 +656,17 @@ impl<'a> IncrementalScan<'a> {
     pub(super) async fn event_manifest_lists(
         &self,
         end_snapshot: &Snapshot,
-    ) -> crate::Result<Vec<String>> {
+    ) -> crate::Result<Vec<(String, Option<i64>)>> {
         let mut lists = Vec::new();
         for id in (self.start_exclusive + 1)..self.end_inclusive {
             let snapshot = self.snapshot_manager.get_snapshot(id).await?;
-            if let Some(name) = self.event_manifest_list(&snapshot)? {
-                lists.push(name.to_owned());
+            if let Some(list) = self.event_manifest_list(&snapshot)? {
+                lists.push(list);
             }
         }
         if self.start_exclusive < self.end_inclusive {
-            if let Some(name) = self.event_manifest_list(end_snapshot)? {
-                lists.push(name.to_owned());
+            if let Some(list) = self.event_manifest_list(end_snapshot)? {
+                lists.push(list);
             }
         }
         Ok(lists)

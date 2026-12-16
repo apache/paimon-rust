@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::io::FileIO;
 use crate::spec::avro::{visit_slim_index_manifest_entries, SharedSchemaCache, SlimManifestEntry};
-use crate::spec::{BinaryRow, CoreOptions, FileKind, ManifestFileMeta, ManifestList, Predicate};
+use crate::spec::{BinaryRow, CoreOptions, FileKind, ManifestFileMeta, Predicate};
 use crate::table::manifest_aggregate::{
     aggregate_manifests as aggregate_slim_manifests, PartitionMatcher, SlimPartitionAggregator,
     RETAINED_ADD_BUDGET,
@@ -446,13 +446,7 @@ impl Table {
             return Ok(None);
         }
 
-        let base_path = manifest_sm.manifest_path(snapshot.base_manifest_list());
-        let delta_path = manifest_sm.manifest_path(snapshot.delta_manifest_list());
-        let (mut manifests, delta) = futures::try_join!(
-            ManifestList::read(file_io, &base_path),
-            ManifestList::read(file_io, &delta_path),
-        )?;
-        manifests.extend(delta);
+        let mut manifests = manifest_sm.read_data_manifests(&snapshot).await?;
         if let Some(filter) = &partition_filter {
             manifests.retain(|meta| filter.matches_manifest(meta, &partition_fields));
         }
@@ -544,16 +538,15 @@ mod tests {
         name: &str,
         entries: &[ManifestEntry],
     ) -> ManifestFileMeta {
-        Manifest::write(file_io, &format!("{MANIFEST_DIR}/{name}"), entries)
-            .await
-            .unwrap();
+        let path = format!("{MANIFEST_DIR}/{name}");
+        Manifest::write(file_io, &path, entries).await.unwrap();
         let deleted = entries
             .iter()
             .filter(|e| *e.kind() == FileKind::Delete)
             .count() as i64;
         ManifestFileMeta::new(
             name.to_string(),
-            1,
+            file_io.get_status(&path).await.unwrap().size as i64,
             entries.len() as i64 - deleted,
             deleted,
             BinaryTableStats::empty(),
