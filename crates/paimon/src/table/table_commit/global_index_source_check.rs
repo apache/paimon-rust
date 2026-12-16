@@ -232,7 +232,7 @@ fn router_key<'a>(
 }
 
 fn index_conflict(message: impl Into<String>) -> crate::Error {
-    crate::Error::GlobalIndexConflict {
+    crate::Error::CommitConflict {
         message: message.into(),
     }
 }

@@ -232,7 +232,7 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
-        paimon::Error::GlobalIndexConflict { .. } => PyRuntimeError::new_err(err.to_string()),
+        paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
     };
     with_diagnostic_code(exception, diagnostic_code)
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn global_index_conflicts_are_not_retryable_row_id_rewrites() {
         Python::attach(|py| {
-            let error = to_py_err(paimon::Error::GlobalIndexConflict {
+            let error = to_py_err(paimon::Error::CommitConflict {
                 message: "stale index source".into(),
             });
             assert!(error.is_instance_of::<PyRuntimeError>(py));
