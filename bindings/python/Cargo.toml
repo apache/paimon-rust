@@ -27,6 +27,9 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 doc = false
 
+[features]
+vortex = ["paimon-datafusion/vortex"]
+
 [dependencies]
 arrow = { workspace = true, features = ["pyarrow"] }
 arrow-row = { workspace = true }
