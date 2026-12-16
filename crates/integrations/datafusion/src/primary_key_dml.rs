@@ -20,14 +20,16 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int8Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, JoinType};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{binary_expr, Expr, LogicalPlan, Operator};
 use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
@@ -183,6 +185,13 @@ pub(crate) async fn plan_input(
         return Err(target_changed());
     }
     validate_read_options(provider.table(), table, operation)?;
+    let (preserved, needs_values) = mutation_views(provider.table(), matched.logical_plan())?;
+    let raw_only = !preserved.is_empty() && !needs_values;
+    let references = (!preserved.is_empty() && needs_values).then(|| {
+        provider
+            .clone()
+            .with_primary_key_mutation_snapshot(snapshot.as_ref(), true)
+    });
     // Pin live self-references; preserve explicit historical and incremental reads.
     let plan = matched
         .into_unoptimized_plan()
@@ -199,7 +208,7 @@ pub(crate) async fn plan_input(
                     scan.source = provider_as_source(Arc::new(
                         provider
                             .clone()
-                            .with_primary_key_mutation_snapshot(snapshot.as_ref()),
+                            .with_primary_key_mutation_snapshot(snapshot.as_ref(), raw_only),
                     ));
                     return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
                 }
@@ -207,7 +216,95 @@ pub(crate) async fn plan_input(
             Ok(Transformed::no(LogicalPlan::TableScan(scan)))
         })?
         .data;
-    Ok(DataFrame::new(ctx.ctx().state(), plan))
+    let matched = DataFrame::new(ctx.ctx().state(), plan);
+    let Some(references) = references else {
+        return Ok(matched);
+    };
+
+    // SQL expressions must see logical values, while the writer must retain
+    // the original reference even when that value is null. Fetch only the
+    // keys and untouched references from the same deduplicated snapshot.
+    let schema = table.schema();
+    let keys = schema.primary_keys();
+    let raw_columns = schema
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .filter(|name| preserved.contains(*name) || keys.iter().any(|key| key == name))
+        .collect::<Vec<_>>();
+    let raw = ctx
+        .ctx()
+        .read_table(Arc::new(references))?
+        .select_columns(&raw_columns)?
+        .alias("refs")?;
+    let logical_columns = schema
+        .fields()
+        .iter()
+        .map(|f| f.name())
+        .filter(|name| !preserved.contains(*name))
+        .collect::<Vec<_>>();
+    let matched = matched.select_columns(&logical_columns)?.alias("matched")?;
+    let column = |side: &str, name: &str| Expr::Column(Column::new(Some(side), name));
+    // Paimon deduplicates null keys together when primary-key.nullable is set.
+    let on = keys.iter().map(|key| {
+        binary_expr(
+            column("matched", key),
+            Operator::IsNotDistinctFrom,
+            column("refs", key),
+        )
+    });
+    matched
+        .join_on(raw, JoinType::Inner, on)?
+        .select(schema.fields().iter().map(|field| {
+            let side = if preserved.contains(field.name()) {
+                "refs"
+            } else {
+                "matched"
+            };
+            column(side, field.name()).alias(field.name())
+        }))
+}
+
+/// Identify passthrough view columns in the generated whole-row projection.
+/// A single raw scan suffices unless a predicate or assignment needs a value.
+fn mutation_views(table: &Table, plan: &LogicalPlan) -> DFResult<(HashSet<String>, bool)> {
+    let options = table.schema().core_options();
+    let views = options.blob_view_fields();
+    if views.is_empty() || !options.blob_view_resolve_enabled() {
+        return Ok((HashSet::new(), false));
+    }
+    let needs_value = |expr: &Expr| {
+        expr.exists(|expr| {
+            Ok(match expr {
+                Expr::Column(column) => views.contains(&column.name),
+                // Keep self-references and correlated subqueries on logical reads.
+                Expr::ScalarSubquery(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_) => true,
+                _ => false,
+            })
+        })
+    };
+    let mut preserved = views.clone();
+    let mut needs_values = false;
+    let source = if let LogicalPlan::Projection(projection) = plan {
+        for (expr, field) in projection.expr.iter().zip(projection.schema.fields()) {
+            if matches!(expr.clone().unalias(), Expr::Column(column) if column.name == *field.name())
+            {
+                continue;
+            }
+            preserved.remove(field.name());
+            needs_values |= needs_value(expr)?;
+        }
+        projection.input.as_ref()
+    } else {
+        plan
+    };
+    if let LogicalPlan::Filter(filter) = source {
+        needs_values |= needs_value(&filter.predicate)?;
+    }
+    Ok((preserved, needs_values))
 }
 
 fn validate_read_options(source: &Table, target: &Table, operation: &str) -> DFResult<()> {
