@@ -39,7 +39,9 @@ async fn postpone_writer_forwards_vortex_edition() {
         .write_arrow_batch(&make_batch_with_kinds(vec![1], vec![10], vec![0]))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("Unknown Vortex edition: unknown"));
+    assert!(error
+        .to_string()
+        .contains("Unknown Vortex edition: unknown"));
 }
 
 #[tokio::test]

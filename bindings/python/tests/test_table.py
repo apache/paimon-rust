@@ -72,6 +72,7 @@ def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
     root = Path(main.location())
     schema = root / "schema" / "schema-0"
     os.utime(schema, (1700000000, 1700000000))
+    assert main.rest_table_uuid() is None
     assert main.uuid() == "bdb.t.1700000000000"
     branch = root / "branch" / "branch-blue" / "schema"
     schema = branch / "schema-0"
