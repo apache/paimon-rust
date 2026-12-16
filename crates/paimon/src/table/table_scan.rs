@@ -971,7 +971,7 @@ fn is_vector_store_file_name(file_name: &str) -> bool {
     file_name.to_ascii_lowercase().contains(".vector.")
 }
 
-fn is_normal_data_file(file: &DataFileMeta) -> bool {
+pub(super) fn is_normal_data_file(file: &DataFileMeta) -> bool {
     !is_blob_or_video_file_name(&file.file_name) && !is_vector_store_file_name(&file.file_name)
 }
 
@@ -3457,8 +3457,8 @@ impl<'a> PaimonTableScan<'a> {
                     row_id_groups
                 };
 
-                if self.row_position_selection().is_some() {
-                    // Positional scans promise row-id order across groups. A
+                if self.row_position_selection().is_some() || self.is_streaming() {
+                    // Java packs incremental ranges in row-ID order too. A
                     // projected group can become a singleton, so moving all
                     // multi-file groups first would change which rows a limit
                     // returns after slicing. Pack complete groups in order.
