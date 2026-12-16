@@ -2190,7 +2190,9 @@ impl<'a> PaimonTableScan<'a> {
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }
-            return Ok((incremental.plan_combined_inner(stats).await?, None));
+            let (end, lists) = incremental.selected_event_manifest_lists().await?;
+            let plan = scan.plan_incremental_lists(&end, lists, stats).await?;
+            return Ok((scan.finish_plan(plan).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
         let (snapshot, since) = scan.batch_snapshot().await?;
@@ -2350,8 +2352,6 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn authorized_scan(&self) -> crate::Result<Cow<'_, Self>> {
         self.validate_global_index_result()?;
-        // Timestamp-window planning delegates to combined incremental planning
-        // within the same operation. Reuse its scope, not another REST request.
         if self.query_auth_grant.is_some() {
             self.validate_read_options()?;
             return Ok(Cow::Borrowed(self));

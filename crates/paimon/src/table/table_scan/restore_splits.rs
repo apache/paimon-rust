@@ -108,47 +108,81 @@ impl RestoreSource {
                 "transported splits do not match the incremental window",
             )
         };
-        use super::super::incremental_scan::RestoredStart;
-        let (window, bound) = super::super::IncrementalScan::restored_events(&base.table, snapshot)
-            .await?
-            .ok_or_else(mismatch)?;
-        let range = window.event_ids();
+        // SPLIT_V1 already pins the end. Only tags and equal timestamps can
+        // leave a choice of starting commit after a tag change or expiration.
+        let options = base.table.schema().core_options();
         let manager = base.table.snapshot_manager();
-        let start_time = match bound {
-            RestoredStart::Fixed => return window.event_manifest_lists(snapshot).await,
-            RestoredStart::Timestamp(time) => {
-                if manager.get_snapshot(*range.start()).await?.time_millis() as i64 > time {
-                    return window.event_manifest_lists(snapshot).await;
+        let end_id = snapshot.id();
+        let earliest = manager.earliest_snapshot_id().await?.ok_or_else(mismatch)?;
+        let mut first = earliest;
+        let mut by_tag = false;
+        let mut tied_start = None;
+        if let Some((start, end)) = options.incremental_between()? {
+            // Only a pair of numeric tags overrides matching IDs. If a tag
+            // disappeared, a surviving tag can explain a different end ID.
+            let tags = base.table.tag_manager();
+            let ids = start.parse::<i64>().ok().zip(end.parse::<i64>().ok());
+            by_tag = match ids {
+                Some((_, to)) if to == end_id => {
+                    tags.tag_exists(start).await? && tags.tag_exists(end).await?
                 }
-                Some(time)
+                Some(_) => tags.tag_exists(start).await? || tags.tag_exists(end).await?,
+                None => true,
+            };
+            if by_tag && options.incremental_between_tag_to_snapshot()? {
+                first = first.max(2);
+            } else if let Some((from, _)) =
+                ids.filter(|(from, to)| !by_tag && (0..end_id).contains(from) && *to == end_id)
+            {
+                first = first.max(from + 1);
+            } else {
+                return Err(mismatch());
             }
-            RestoredStart::Tag => None,
-        };
+        } else if let Some((start, end)) = options.incremental_timestamp_window()? {
+            if start >= end || snapshot.time_millis() as i64 > end {
+                return Err(mismatch());
+            }
+            let ids = manager.retained_ids(earliest, end_id).await?;
+            first = manager
+                .first_id_at_or_after_in(&ids, start)
+                .await?
+                .ok_or_else(mismatch)?;
+            if first <= end_id && manager.get_snapshot(first).await?.time_millis() as i64 == start {
+                // The first match is excluded unless an older tie could have expired.
+                if first > earliest || first == 1 {
+                    first += 1;
+                }
+                tied_start = Some(start);
+            }
+        }
+        let mode = options.incremental_event_mode()?.resolve(&base.table);
         // Walk backwards to the oldest supplied event. All commits strictly
         // after the lower timestamp must still participate in PK merging.
+        let infer_start = by_tag || tied_start.is_some();
         let mut pending: HashSet<_> = splits
             .iter()
-            .filter(|s| s.is_streaming() && s.snapshot_id() == snapshot.id())
+            .filter(|s| infer_start && s.is_streaming() && s.snapshot_id() == end_id)
             .flat_map(DataSplit::data_files)
             .map(|file| file.file_name.as_str())
             .collect();
         let mut lists = Vec::new();
         let mut probe = scan.clone();
         probe.incremental_split_mode = Some(IncrementalSplitMode::Batch);
-        for id in range.rev() {
+        for id in (first..=end_id).rev() {
             let prior;
-            let event = if id == snapshot.id() {
+            let event = if id == end_id {
                 snapshot
             } else {
                 prior = manager.get_snapshot(id).await?;
                 &prior
             };
-            if pending.is_empty()
-                && start_time.is_none_or(|time| event.time_millis() as i64 <= time)
-            {
+            if pending.is_empty() && (by_tag || tied_start == Some(event.time_millis() as i64)) {
                 break;
             }
-            if let Some((name, size)) = window.event_manifest_list(event)? {
+            let Some((name, size)) = mode.event_manifest_list(event) else {
+                continue;
+            };
+            if !pending.is_empty() {
                 let entries = probe
                     .read_filtered_manifest_entries(
                         ManifestListSource::IncrementalList(&name, size),
@@ -159,11 +193,8 @@ impl RestoreSource {
                 for entry in entries {
                     pending.remove(entry.file().file_name.as_str());
                 }
-                lists.push((name, size));
             }
-        }
-        if !pending.is_empty() {
-            return Err(mismatch());
+            lists.push((name, size));
         }
         lists.reverse();
         Ok(lists)
