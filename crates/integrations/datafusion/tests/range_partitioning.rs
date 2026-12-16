@@ -204,7 +204,7 @@ async fn partial_update_of_non_primary_partition_keys_keeps_unknown_distribution
 
 #[tokio::test]
 async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distribution() {
-    let (_tmp, ctx) = common::setup_sql_context().await;
+    let (tmp, ctx) = common::setup_sql_context().await;
     common::exec(&ctx, "SET datafusion.execution.target_partitions = 2").await;
     common::exec(&ctx, "CREATE TABLE paimon.test_db.historical_ranges (id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'merge-engine' = 'aggregation', 'fields.pt.aggregate-function' = 'sum', 'fields.value.aggregate-function' = 'sum')").await;
     // Writer-side aggregation persists pt=2 in a file assigned to partition 1.
@@ -213,11 +213,17 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
         "INSERT INTO paimon.test_db.historical_ranges VALUES (1, 1, 10), (1, 1, 20), (2, 2, 30)",
     )
     .await;
-    common::exec(
-        &ctx,
-        "ALTER TABLE paimon.test_db.historical_ranges SET ('merge-engine' = 'deduplicate')",
+    // Reproduce a legacy change in merge engine. Current catalogs reject this ALTER.
+    let schemas = tmp.path().join("test_db.db/historical_ranges/schema");
+    let mut schema: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(schemas.join("schema-0")).unwrap()).unwrap();
+    schema["id"] = 1.into();
+    schema["options"]["merge-engine"] = "deduplicate".into();
+    std::fs::write(
+        schemas.join("schema-1"),
+        serde_json::to_vec(&schema).unwrap(),
     )
-    .await;
+    .unwrap();
     let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges GROUP BY pt";
     assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 60)]);
     let physical = plan(
