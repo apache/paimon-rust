@@ -15,20 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::cache::FileCache;
 use super::format::{
     get_box, int, long, page_bytes, tree_shape, verify, Metadata, CRC_SIZE, ENTRY_SIZE, FOOTER_SIZE,
 };
-use super::{invalid, BoundingBox, RTreeFileMeta};
+use super::{invalid, BoundingBox, RTreeFileMeta, RTreePageCache};
+use crate::io::index_cache::IndexReadContext;
 use crate::io::FileRead;
 use bytes::Bytes;
 use futures::stream::FuturesUnordered;
 use futures::{stream, StreamExt, TryStreamExt};
-use lru::LruCache;
 use roaring::RoaringTreemap;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::{OnceCell, Semaphore};
 
 /// An immutable index file and the storage reader authorized to access it.
@@ -37,135 +38,26 @@ pub struct RTreeFileSource {
     pub reader: Arc<dyn FileRead>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct FileIdentity {
-    name: String,
-    footer: [u8; FOOTER_SIZE],
-    size: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Block {
-    Footer,
-    Page(u64),
-    Bitmap(bool),
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct BlockKey {
-    file: Arc<FileIdentity>,
-    block: Block,
-}
-
-struct CachePool {
-    blocks: LruCache<BlockKey, Bytes>,
-    capacity: usize,
-    bytes: usize,
-}
-
-impl CachePool {
-    fn new(capacity: usize) -> Self {
-        Self {
-            blocks: LruCache::unbounded(),
-            capacity,
-            bytes: 0,
-        }
-    }
-
-    fn put(&mut self, key: BlockKey, bytes: Bytes) {
-        if bytes.len() > self.capacity || self.blocks.contains(&key) {
-            return;
-        }
-        while self.bytes > self.capacity - bytes.len() {
-            let (_, removed) = self.blocks.pop_lru().expect("cached blocks");
-            self.bytes -= removed.len();
-        }
-        self.bytes += bytes.len();
-        self.blocks.put(key, bytes);
-    }
-}
-
-struct CacheState {
-    regular: CachePool,
-    priority: Option<CachePool>,
-}
-
-impl CacheState {
-    fn pool(&mut self, high_priority: bool) -> &mut CachePool {
-        match (&mut self.priority, high_priority) {
-            (Some(priority), true) => priority,
-            _ => &mut self.regular,
-        }
-    }
-}
-
-/// Byte-bounded cache shared by readers in one storage/authorization context.
-/// Names must identify immutable files uniquely within this cache's context.
-/// The budget accounts for file blocks, excluding map/key overhead.
-pub struct RTreePageCache {
-    state: Mutex<CacheState>,
-}
-
-impl RTreePageCache {
-    pub fn new(capacity: usize) -> Self {
-        Self::with_priority_pool(capacity, 0.0)
-    }
-
-    pub(super) fn with_priority_pool(capacity: usize, ratio: f64) -> Self {
-        let priority_capacity = (capacity as f64 * ratio) as usize;
-        Self {
-            state: Mutex::new(CacheState {
-                regular: CachePool::new(capacity - priority_capacity),
-                priority: (ratio != 0.0).then(|| CachePool::new(priority_capacity)),
-            }),
-        }
-    }
-
-    fn get(&self, key: &BlockKey, high_priority: bool) -> Option<Bytes> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pool(high_priority)
-            .blocks
-            .get(key)
-            .cloned()
-    }
-
-    fn cache_block(&self, key: BlockKey, bytes: Bytes, high_priority: bool) -> Bytes {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pool = state.pool(high_priority);
-            if bytes.len() > pool.capacity {
-                return bytes;
-            }
-            if let Some(cached) = pool.blocks.get(&key) {
-                return cached.clone();
-            }
-        }
-        // A range read may be a slice of a much larger allocation. Copy only
-        // cacheable blocks so retained bytes match the cache's accounting.
-        let bytes = Bytes::copy_from_slice(&bytes);
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pool(high_priority)
-            .put(key, bytes.clone());
-        bytes
-    }
-
-    pub fn cached_page_bytes(&self) -> usize {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.regular.bytes + state.priority.as_ref().map_or(0, |pool| pool.bytes)
-    }
-}
+const MAX_BATCH_BYTES: u64 = 512 << 10;
+const MAX_BATCH_PAGES: usize = 64;
 
 struct File {
     metadata: Metadata,
-    identity: Arc<FileIdentity>,
+    footer: [u8; FOOTER_SIZE],
+    size: u64,
+    cache: FileCache,
+    block_size: Option<u64>,
     reader: Arc<dyn FileRead>,
     verified_footer: OnceCell<()>,
     null_bitmap: OnceCell<RoaringTreemap>,
     non_null_bitmap: OnceCell<RoaringTreemap>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Metadata,
+    Leaf,
+    Bitmap,
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +81,6 @@ impl Predicate {
 pub struct RTreeIndexReader {
     files: Vec<File>,
     total_rows: u64,
-    cache: Arc<RTreePageCache>,
     batch_bytes: usize,
     file_concurrency: usize,
     permits: Semaphore,
@@ -198,7 +89,7 @@ pub struct RTreeIndexReader {
 impl RTreeIndexReader {
     /// Default maximum simultaneously visited files across queries on this reader.
     pub const DEFAULT_FILE_CONCURRENCY: usize = 4;
-    pub(crate) const DEFAULT_BATCH_BYTES: usize = 1 << 20;
+    const DEFAULT_BATCH_BYTES: usize = 1 << 20;
 
     /// Set the maximum number of file traversals in flight across queries on this reader.
     pub fn with_file_concurrency(mut self, limit: usize) -> io::Result<Self> {
@@ -218,6 +109,36 @@ impl RTreeIndexReader {
         cache: Arc<RTreePageCache>,
         batch_bytes: usize,
     ) -> io::Result<Self> {
+        Self::build(files, total_rows, batch_bytes, None, |source| {
+            FileCache::Standalone {
+                key: format!("{}:{}", source.meta.file_size, source.meta.name).into(),
+                cache: Arc::clone(&cache),
+            }
+        })
+    }
+
+    pub(crate) fn with_context(
+        source: RTreeFileSource,
+        total_rows: u64,
+        context: &IndexReadContext,
+        block_size: Option<u64>,
+    ) -> io::Result<Self> {
+        Self::build(
+            vec![source],
+            total_rows,
+            Self::DEFAULT_BATCH_BYTES,
+            block_size,
+            |source| FileCache::catalog(context, source.reader.as_ref(), source.meta.file_size),
+        )
+    }
+
+    fn build(
+        files: Vec<RTreeFileSource>,
+        total_rows: u64,
+        batch_bytes: usize,
+        block_size: Option<u64>,
+        file_cache: impl Fn(&RTreeFileSource) -> FileCache,
+    ) -> io::Result<Self> {
         if !(4096..=16 * 1024 * 1024).contains(&batch_bytes) {
             return Err(invalid("R-tree read batch size must be in [4 KiB, 16 MiB]"));
         }
@@ -228,14 +149,12 @@ impl RTreeIndexReader {
             .into_iter()
             .map(|source| {
                 let metadata = Metadata::parse(&source.meta, total_rows)?;
-                let identity = Arc::new(FileIdentity {
-                    name: source.meta.name,
-                    footer: source.meta.footer,
-                    size: source.meta.file_size,
-                });
                 Ok(File {
                     metadata,
-                    identity,
+                    cache: file_cache(&source),
+                    footer: source.meta.footer,
+                    size: source.meta.file_size,
+                    block_size,
                     reader: source.reader,
                     verified_footer: OnceCell::new(),
                     null_bitmap: OnceCell::new(),
@@ -246,7 +165,6 @@ impl RTreeIndexReader {
         Ok(Self {
             files,
             total_rows,
-            cache,
             batch_bytes,
             file_concurrency: Self::DEFAULT_FILE_CONCURRENCY,
             permits: Semaphore::new(Self::DEFAULT_FILE_CONCURRENCY),
@@ -313,23 +231,20 @@ impl RTreeIndexReader {
                         if count == 0 || count > meta.page_size || level != expected_level {
                             return Err(invalid("Invalid R-tree page header"));
                         }
-                        for index in 0..count {
-                            // Push children in reverse so the stack follows their entry order.
-                            let index = if level == 0 { index } else { count - 1 - index };
-                            let at = 8 + index * ENTRY_SIZE;
-                            let bounds = get_box(&bytes[at..at + 32])?;
-                            let id = long(bytes, at + 32);
-                            if level == 0 {
-                                self.validate_row(meta, id)?;
-                            } else if id >= page_id || !children.insert(id) {
+                        let entries = &bytes[8..8 + count * ENTRY_SIZE];
+                        if level == 0 {
+                            self.scan_leaf(meta, entries, &query, &mut result)?;
+                            continue;
+                        }
+                        // Push children in reverse so the stack follows their entry order.
+                        for entry in entries.as_chunks::<ENTRY_SIZE>().0.iter().rev() {
+                            let bounds = get_box(&entry[..32])?;
+                            let id = long(entry, 32);
+                            if id >= page_id || !children.insert(id) {
                                 return Err(invalid("Invalid R-tree child page"));
                             }
                             if bounds.intersects(&query) {
-                                if level == 0 {
-                                    result.insert(id);
-                                } else {
-                                    pending.push((id, level - 1));
-                                }
+                                pending.push((id, level - 1));
                             }
                         }
                     }
@@ -340,20 +255,57 @@ impl RTreeIndexReader {
         }
     }
 
+    fn scan_leaf(
+        &self,
+        meta: &Metadata,
+        entries: &[u8],
+        query: &BoundingBox,
+        result: &mut RoaringTreemap,
+    ) -> io::Result<()> {
+        // Each leaf entry contains four big-endian coordinates and one row ID.
+        // Validate even entries outside the query, as in the branch decoder.
+        let (fields, _) = entries.as_chunks::<8>();
+        for entry in fields.as_chunks::<{ ENTRY_SIZE / 8 }>().0 {
+            let min_x = f64::from_be_bytes(entry[0]);
+            let min_y = f64::from_be_bytes(entry[1]);
+            let max_x = f64::from_be_bytes(entry[2]);
+            let max_y = f64::from_be_bytes(entry[3]);
+            if !(min_x <= max_x
+                && min_y <= max_y
+                && min_x.is_finite()
+                && min_y.is_finite()
+                && max_x.is_finite()
+                && max_y.is_finite())
+            {
+                return Err(invalid("Invalid R-tree bounding box"));
+            }
+            let row = u64::from_be_bytes(entry[4]);
+            self.validate_row(meta, row)?;
+            if min_x <= query.max_x()
+                && max_x >= query.min_x()
+                && min_y <= query.max_y()
+                && max_y >= query.min_y()
+            {
+                result.insert(row);
+            }
+        }
+        Ok(())
+    }
+
     async fn verify_footer(&self, file: &File) -> io::Result<()> {
         file.verified_footer
             .get_or_try_init(|| async {
-                let key = file.key(Block::Footer);
-                if self.cache.get(&key, true).is_none() {
-                    let bytes = file
-                        .read(file.identity.size - FOOTER_SIZE as u64, FOOTER_SIZE)
-                        .await?;
-                    if bytes[..] != file.identity.footer {
-                        return Err(invalid(
-                            "R-tree file footer disagrees with container metadata",
-                        ));
-                    }
-                    self.cache.cache_block(key, bytes, true);
+                let offset = file.size - FOOTER_SIZE as u64;
+                let key = file.cache.key(offset, FOOTER_SIZE);
+                let footer = match file.cache.get(&key, FOOTER_SIZE, true) {
+                    Some(hit) => hit,
+                    None => file.block(offset, FOOTER_SIZE, BlockKind::Metadata).await?,
+                };
+                // The cache holds the physical footer. Each scan has its own manifest.
+                if footer[..] != file.footer {
+                    return Err(invalid(
+                        "R-tree file footer disagrees with container metadata",
+                    ));
                 }
                 Ok(())
             })
@@ -380,14 +332,10 @@ impl RTreeIndexReader {
         };
         bitmap
             .get_or_try_init(|| async {
-                let key = file.key(Block::Bitmap(nulls));
-                let (bytes, was_cached) = match self.cache.get(&key, false) {
-                    Some(bytes) => (bytes, true),
-                    None => {
-                        let bytes = file.read(offset, size).await?;
-                        verify(&bytes)?;
-                        (bytes, false)
-                    }
+                let key = file.cache.key(offset, size);
+                let (bytes, cached) = match file.cache.get(&key, size, false) {
+                    Some(hit) => (hit, true),
+                    None => (file.block(offset, size, BlockKind::Bitmap).await?, false),
                 };
                 let mut payload = &bytes[..size - CRC_SIZE];
                 let rows = RoaringTreemap::deserialize_from(&mut payload)?;
@@ -396,8 +344,9 @@ impl RTreeIndexReader {
                 }
                 self.validate_row(meta, rows.min().expect("non-empty bitmap selected"))?;
                 self.validate_row(meta, rows.max().expect("non-empty bitmap selected"))?;
-                if !was_cached {
-                    self.cache.cache_block(key, bytes, false);
+                // A valid checksum alone does not establish that the bitmap is decodable.
+                if !cached {
+                    file.cache.put(&key, bytes, false);
                 }
                 Ok(rows)
             })
@@ -420,8 +369,8 @@ impl RTreeIndexReader {
             if page >= meta.pages {
                 return Err(invalid("Invalid R-tree page ID"));
             }
-            let key = file.key(Block::Page(page));
-            if let Some(bytes) = self.cache.get(&key, level > 0) {
+            let key = file.cache.key(page * page_size as u64, page_size);
+            if let Some(bytes) = file.cache.get(&key, page_size, level > 0) {
                 pages.insert(page, bytes);
             } else {
                 missing.push((page, level));
@@ -434,46 +383,136 @@ impl RTreeIndexReader {
         let mut ranges = Vec::new();
         let mut at = 0;
         while at < missing.len() {
+            let (first, level) = missing[at];
             let mut end = at + 1;
-            while end < missing.len() && missing[end].0 == missing[end - 1].0 + 1 {
+            while end < missing.len()
+                && missing[end].1 == level
+                && missing[end].0 == missing[end - 1].0 + 1
+            {
                 end += 1;
             }
-            ranges.push((at, end));
-            at = end;
-        }
-        // FileRead uses immutable positioned ranges, so concurrent queries never share a cursor.
-        let missing_pages = &missing;
-        let mut fetched = stream::iter(ranges)
-            .map(|(first, end)| async move {
-                let offset = missing_pages[first].0 * page_size as u64;
-                let bytes = file.read(offset, (end - first) * page_size).await?;
-                Ok::<_, io::Error>((first, end, bytes))
-            })
-            .buffer_unordered(4)
-            .try_collect::<Vec<_>>()
-            .await?;
-        fetched.sort_unstable_by_key(|(first, _, _)| *first);
-        for (first, end, merged) in fetched {
-            for (index, &(page, level)) in missing.iter().enumerate().take(end).skip(first) {
-                let at = (index - first) * page_size;
-                let bytes = merged.slice(at..at + page_size);
-                verify(&bytes)?;
-                let bytes = self
-                    .cache
-                    .cache_block(file.key(Block::Page(page)), bytes, level > 0);
-                pages.insert(page, bytes);
+            let offset = first * page_size as u64;
+            let window = file
+                .block_size
+                .filter(|&block| {
+                    page_size as u64 <= block
+                        && end - at > file.batch_limit(offset, page_size)
+                        && !file.cache.overlaps_load(offset, page_size, end - at)
+                })
+                .map(|block| Arc::new(ReadWindow::new(offset, (end - at) * page_size, block)));
+            while at < end {
+                let page = missing[at].0;
+                let count = file
+                    .batch_limit(page * page_size as u64, page_size)
+                    .min(end - at);
+                ranges.push((page, count, level > 0, window.clone()));
+                at += count;
             }
+        }
+        // Reserve only when a worker is ready to issue its IO. Sparse branches
+        // retain the reader's bounded parallelism for disjoint ranges.
+        let mut fetched = stream::iter(ranges)
+            .map(|(page, count, metadata, window)| async move {
+                let offset = page * page_size as u64;
+                let kind = if metadata {
+                    BlockKind::Metadata
+                } else {
+                    BlockKind::Leaf
+                };
+                let blocks = file
+                    .blocks(offset, page_size, count, kind, window.as_deref())
+                    .await?;
+                Ok::<_, io::Error>((page, blocks))
+            })
+            .buffer_unordered(4);
+        while let Some((first, blocks)) = fetched.try_next().await? {
+            pages.extend((first..).zip(blocks));
         }
         Ok(pages)
     }
 }
 
 impl File {
-    fn key(&self, block: Block) -> BlockKey {
-        BlockKey {
-            file: Arc::clone(&self.identity),
-            block,
+    fn batch_limit(&self, offset: u64, size: usize) -> usize {
+        let mut remaining = MAX_BATCH_BYTES - offset % MAX_BATCH_BYTES;
+        if let Some(block) = self.block_size {
+            remaining = remaining.min(block - offset % block);
         }
+        // Pages straddling either boundary are read on their own.
+        (remaining as usize / size).clamp(1, MAX_BATCH_PAGES)
+    }
+
+    async fn block(&self, offset: u64, length: usize, kind: BlockKind) -> io::Result<Bytes> {
+        Ok(self
+            .blocks(offset, length, 1, kind, None)
+            .await?
+            .pop()
+            .unwrap())
+    }
+
+    async fn blocks(
+        &self,
+        offset: u64,
+        size: usize,
+        count: usize,
+        kind: BlockKind,
+        window: Option<&ReadWindow>,
+    ) -> io::Result<Vec<Bytes>> {
+        let metadata = kind == BlockKind::Metadata;
+        let mut blocks = vec![Bytes::new(); count];
+        let mut next = 0;
+        let mut retry = Vec::new();
+        while next < count || !retry.is_empty() {
+            // Complete all subscriptions in order, even if an earlier owner was cancelled.
+            // A failed range cannot identify a bad page. Retry just the missing pages singly.
+            let (mut index, remaining, shared) = match retry.pop() {
+                Some(index) => (index, 1, None),
+                None => (next, count - next, window),
+            };
+            let start = offset + (index * size) as u64;
+            let batch = self.cache.reserve(start, size, remaining, metadata);
+            if !batch.reads.is_empty() {
+                let length = batch.reads.len() * size;
+                let merged = match shared {
+                    Some(window) if batch.reads.len() == remaining => {
+                        window.read(self, start, length).await?
+                    }
+                    _ => self.read(start, length).await?,
+                };
+                for (i, load) in batch.reads.into_iter().enumerate() {
+                    let page = merged.slice(i * size..(i + 1) * size);
+                    if let Err(err) = verify(&page) {
+                        // A checksum failure belongs to this page, not to its siblings.
+                        let err = Arc::new(err);
+                        load.publish(Err(Arc::clone(&err)));
+                        return Err(io::Error::new(err.kind(), err));
+                    }
+                    let page = if kind == BlockKind::Bitmap {
+                        page
+                    } else {
+                        self.cache.put(&load.key, page, metadata)
+                    };
+                    load.publish(Ok(page.clone()));
+                    blocks[index] = page;
+                    index += 1;
+                }
+            }
+            if let Some(hit) = batch.hit {
+                blocks[index] = hit;
+                index += 1;
+            }
+            // All our reservations have been released before we await another read.
+            for mut waiter in batch.waiters {
+                match waiter.recv().await {
+                    Ok(Ok(page)) => blocks[index] = page,
+                    Ok(Err(err)) => return Err(io::Error::new(err.kind(), err)),
+                    Err(_) => retry.push(index),
+                }
+                index += 1;
+            }
+            next = next.max(index);
+        }
+        Ok(blocks)
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Bytes> {
@@ -486,5 +525,55 @@ impl File {
             return Err(invalid("Truncated R-tree read"));
         }
         Ok(bytes)
+    }
+}
+
+/// Adjacent page batches can use the same local cache block. Read the selected
+/// portion once and share slices only within this run of consecutive misses.
+/// The enclosing traversal already bounds the run by the reader's byte budget.
+struct ReadWindow {
+    start: u64,
+    end: u64,
+    block: u64,
+    parts: Vec<OnceCell<Bytes>>,
+}
+
+impl ReadWindow {
+    fn new(start: u64, length: usize, block: u64) -> Self {
+        let end = start + length as u64;
+        let parts = (start / block..end.div_ceil(block))
+            .map(|_| OnceCell::new())
+            .collect();
+        Self {
+            start,
+            end,
+            block,
+            parts,
+        }
+    }
+
+    async fn part(&self, file: &File, start: u64, end: u64) -> io::Result<Bytes> {
+        let index = start / self.block;
+        let from = self.start.max(index * self.block);
+        let to = self.end.min((index + 1) * self.block);
+        let bytes = self.parts[(index - self.start / self.block) as usize]
+            .get_or_try_init(|| file.read(from, (to - from) as usize))
+            .await?;
+        Ok(bytes.slice((start - from) as usize..(end - from) as usize))
+    }
+
+    async fn read(&self, file: &File, start: u64, length: usize) -> io::Result<Bytes> {
+        let end = start + length as u64;
+        let boundary = start + (self.block - start % self.block);
+        if end <= boundary {
+            return self.part(file, start, end).await;
+        }
+        // Only a single page can cross a block boundary.
+        let left = self.part(file, start, boundary).await?;
+        let right = self.part(file, boundary, end).await?;
+        let mut page = Vec::with_capacity(length);
+        page.extend_from_slice(&left);
+        page.extend_from_slice(&right);
+        Ok(page.into())
     }
 }

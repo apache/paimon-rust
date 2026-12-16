@@ -305,6 +305,7 @@ let catalog = CatalogFactory::create(options).await?;
 // Alibaba Cloud OSS
 let mut options = Options::new();
 options.set(CatalogOptions::WAREHOUSE, "oss://bucket/warehouse");
+// Omit both key options to use OpenDAL's credential chain, for example an ECS RAM role.
 options.set("fs.oss.accessKeyId", "your-access-key-id");
 options.set("fs.oss.accessKeySecret", "your-access-key-secret");
 options.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
@@ -422,6 +423,11 @@ backend supports stat, reads and listings, with 8 concurrent requests per
 operator by default. OpenDAL remains the default backend.
 See the [build instructions and options](https://github.com/apache/paimon-rust/tree/main/integrations/oss-cpp).
 
+For OSS writes, set `fs.oss.impl=legacy` on the catalog to select OpenDAL
+explicitly. REST data tokens can still supply and refresh the OSS credentials
+and endpoint. A `jindo` or `cpp` setting in a token cannot replace this explicit
+choice with a read-only backend.
+
 Supported metastore types:
 
 | Metastore Type | Description                      |
@@ -486,20 +492,33 @@ unsupported. After failed invalidation or rename, verify storage state and use
 a fresh cache directory before resuming sharing. Allow disk headroom for up to
 eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
-### Parsed Parquet Metadata Cache
+### In-memory metadata and global index caches
 
-Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only equal budgets share
-a pool; this is not a process-wide memory limit. Shared hits perform an uncached
-one-byte storage-access check; readers without that check reload metadata.
-ROW metadata and BLOB indexes remain context-local. This is independent of
-`local-cache.shared`, which shares disk blocks across processes.
+Each catalog owns three in-memory caches that serve all its tables. Each
+cache has its own byte limit and LRU eviction order. Set the limits when
+creating a catalog. A limit of `0` disables that cache.
 
-### BLOB Index Cache
+| Catalog option | Default | Behavior |
+| --- | --- | --- |
+| `cache.global-index-metadata.max-size` | `32 MiB` | Limit global index footers and directories, FM partition metadata and R-tree branch pages. |
+| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks, Bitmap/multivalue dictionary blocks and Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
 
-Decoded `.blob` indexes are cached per catalog. Set
-`cache.blob-index.max-size` to control the budget (default `64 MiB`; `0`
-disables caching). BLOB payloads are not cached.
+The caches grow on demand. The default budgets add up to 224 MiB per
+catalog. Any index family can use the full capacity of either index cache.
+Reading many distinct data blocks cannot evict the index directories.
+Bitmap and multivalue queries load matching Roaring bitmaps on demand.
+These bitmaps share the content LRU with their dictionary blocks.
+BLOB payloads are read on demand and stay outside the metadata cache.
+
+Entries match by storage location, immutable file path and file size.
+When a provider supplies no storage namespace, the in-memory caches use
+the full path and size of each immutable data or index file. The local
+block cache stays disabled for that provider. Parquet entries also
+include the page index policies. Cache hits can skip a storage request,
+so use a separate catalog for readers with different access permissions.
+
+The separate `local-cache.shared` option controls disk block sharing across processes.
 
 ### Manage Databases
 

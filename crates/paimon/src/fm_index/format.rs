@@ -179,6 +179,27 @@ pub(crate) struct Directory {
     pub(crate) row_boundaries: BitVectorMeta,
 }
 
+impl Directory {
+    pub(super) fn heap_bytes(&self) -> usize {
+        fn bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+        bytes(&self.cumulative_counts)
+            + bytes(&self.wavelet_starts)
+            + bytes(&self.digit_starts)
+            + bytes(&self.wavelets)
+            + self
+                .wavelets
+                .iter()
+                .map(|v| bytes(&v.blocks))
+                .sum::<usize>()
+            + bytes(&self.sampled_rows.blocks)
+            + bytes(&self.sample_values.blocks)
+            + bytes(&self.null_rows.blocks)
+            + bytes(&self.row_boundaries.blocks)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Footer {
     pub(crate) directory: BlockInfo,
@@ -193,7 +214,7 @@ pub(crate) struct Footer {
 #[derive(Debug)]
 pub(crate) struct QuadBlock {
     words: Vec<u64>,
-    prefixes: Vec<usize>,
+    prefixes: Vec<u32>,
     value_count: usize,
 }
 
@@ -211,7 +232,7 @@ impl QuadBlock {
         }
         let full_words = end >> 5;
         let group = full_words >> 6;
-        let mut count = self.prefixes[group * 4 + digit];
+        let mut count = self.prefixes[group * 4 + digit] as usize;
         for word in &self.words[(group << 6)..full_words] {
             count += count_digit(*word, digit, QUAD_VALUES_PER_WORD);
         }
@@ -223,14 +244,15 @@ impl QuadBlock {
     }
 
     pub(crate) fn retained_size(&self) -> usize {
-        self.words.len() * 8 + self.prefixes.len() * 4
+        std::mem::size_of_val(self.words.as_slice())
+            + std::mem::size_of_val(self.prefixes.as_slice())
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct BitBlock {
     words: Vec<u64>,
-    prefixes: Vec<usize>,
+    prefixes: Vec<u32>,
     bit_count: usize,
 }
 
@@ -248,7 +270,7 @@ impl BitBlock {
         }
         let full_words = end >> 6;
         let group = full_words >> 6;
-        let mut ones = self.prefixes[group];
+        let mut ones = self.prefixes[group] as usize;
         for word in &self.words[(group << 6)..full_words] {
             ones += word.count_ones() as usize;
         }
@@ -260,7 +282,8 @@ impl BitBlock {
     }
 
     pub(crate) fn retained_size(&self) -> usize {
-        self.words.len() * 8 + self.prefixes.len() * 4
+        std::mem::size_of_val(self.words.as_slice())
+            + std::mem::size_of_val(self.prefixes.as_slice())
     }
 }
 
@@ -973,10 +996,10 @@ pub(crate) fn decode_quad_block(bytes: &[u8], meta: &QuadBlockMeta) -> io::Resul
     }
     let mut prefixes = Vec::with_capacity(prefix_count * 4);
     for _ in 0..prefix_count * 4 {
-        prefixes.push(input.usize32("FM quad prefix")?);
+        prefixes.push(input.u32()?);
     }
     let mut words = Vec::with_capacity(word_count);
-    let mut counts = [0usize; 4];
+    let mut counts = [0u32; 4];
     for i in 0..word_count {
         if i & 63 == 0 {
             let prefix = (i / 64) * 4;
@@ -988,10 +1011,12 @@ pub(crate) fn decode_quad_block(bytes: &[u8], meta: &QuadBlockMeta) -> io::Resul
         words.push(word);
         let valid = QUAD_VALUES_PER_WORD.min(meta.value_count - i * QUAD_VALUES_PER_WORD);
         for (digit, count) in counts.iter_mut().enumerate() {
-            *count += count_digit(word, digit, valid);
+            *count += count_digit(word, digit, valid) as u32;
         }
     }
-    if prefixes[(prefix_count - 1) * 4..prefix_count * 4] != counts || counts != meta.counts {
+    if prefixes[(prefix_count - 1) * 4..prefix_count * 4] != counts
+        || counts.map(|count| count as usize) != meta.counts
+    {
         return Err(invalid("FM quaternary rank cardinality mismatch"));
     }
     input.finish()?;
@@ -1020,19 +1045,19 @@ pub(crate) fn decode_bit_block(bytes: &[u8], meta: &BitBlockMeta) -> io::Result<
     }
     let mut prefixes = Vec::with_capacity(prefix_count);
     for _ in 0..prefix_count {
-        prefixes.push(input.usize32("FM bit prefix")?);
+        prefixes.push(input.u32()?);
     }
     let mut words = Vec::with_capacity(word_count);
     let mut ones = 0usize;
     for i in 0..word_count {
-        if i & 63 == 0 && prefixes[i / 64] != ones {
+        if i & 63 == 0 && prefixes[i / 64] as usize != ones {
             return Err(invalid("Invalid FM rank block prefix counts"));
         }
         let word = input.u64()?;
         words.push(word);
         ones += word.count_ones() as usize;
     }
-    if prefixes[prefix_count - 1] != ones || ones != meta.ones_count {
+    if prefixes[prefix_count - 1] as usize != ones || ones != meta.ones_count {
         return Err(invalid("FM rank block cardinality mismatch"));
     }
     input.finish()?;
@@ -1051,14 +1076,14 @@ pub(crate) fn decode_bit_block(bytes: &[u8], meta: &BitBlockMeta) -> io::Result<
     })
 }
 
-pub(crate) fn decode_int_block(bytes: &[u8], meta: &IntBlockMeta) -> io::Result<Vec<usize>> {
+pub(crate) fn decode_int_block(bytes: &[u8], meta: &IntBlockMeta) -> io::Result<Vec<u32>> {
     if bytes.len() != meta.value_count * 4 {
         return Err(invalid("Invalid FM sample block length"));
     }
     let mut input = Decoder::new(bytes);
     let mut values = Vec::with_capacity(meta.value_count);
     for _ in 0..meta.value_count {
-        values.push(input.usize32("FM sample value")?);
+        values.push(input.u32()?);
     }
     input.finish()?;
     Ok(values)

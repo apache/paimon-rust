@@ -407,7 +407,7 @@ fn with_memory_cache(mut io: FileIO) -> FileIO {
 }
 
 #[tokio::test]
-async fn provider_without_namespace_bypasses_caches() {
+async fn provider_without_namespace_bypasses_raw_file_cache() {
     let op = memory_operator();
     let (io, _) = provider_io(vec![("s3://bucket/".to_string(), op.clone())]);
     let io = with_memory_cache(io);
@@ -418,6 +418,55 @@ async fn provider_without_namespace_bypasses_caches() {
     assert_eq!(input.read().await.unwrap(), "first");
     op.write("table/schema/schema-1", "later").await.unwrap();
     assert_eq!(input.read().await.unwrap(), "later");
+}
+
+#[tokio::test]
+async fn immutable_provider_files_use_the_full_path_without_a_namespace() {
+    let (io, _) = provider_io(vec![("s3://bucket/".to_string(), memory_operator())]);
+    let path = "s3://bucket/table/index/a.index";
+    let input = io.new_input(path).unwrap();
+    let first = input.reader_with_size(42).await.unwrap();
+    let second = input.reader_with_size(42).await.unwrap();
+    let other = io
+        .new_input("s3://bucket/other/index/a.index")
+        .unwrap()
+        .reader_with_size(42)
+        .await
+        .unwrap();
+
+    let formats = io.file_format_metadata_cache.metadata_cache().unwrap();
+    let key = formats.format_file_key(&first).unwrap();
+    assert_eq!(key, formats.format_file_key(&second).unwrap());
+    assert_ne!(key, formats.format_file_key(&other).unwrap());
+
+    let catalog = &io.global_index_cache;
+    let cache = catalog.context().for_file(&first, 42);
+    assert!(Arc::ptr_eq(&cache.metadata, &catalog.metadata));
+    assert!(Arc::ptr_eq(&cache.content, &catalog.content));
+    assert_eq!(cache.key, catalog.context().for_file(&second, 42).key);
+    assert_ne!(cache.key, catalog.context().for_file(&second, 43).key);
+    assert_ne!(cache.key, catalog.context().for_file(&other, 42).key);
+}
+
+#[tokio::test]
+async fn provider_without_namespace_caches_row_sidecar_sizes_until_deletion() {
+    let op = memory_operator();
+    let (io, _) = provider_io(vec![("s3://bucket/".to_string(), op.clone())]);
+    let path = "s3://bucket/table/data.row";
+    for directory in [false, true] {
+        op.write("table/data.row", "data").await.unwrap();
+        assert_eq!(io.immutable_row_sidecar_size(path).await.unwrap(), 4);
+        assert_eq!(
+            io.file_format_metadata_cache.row_sidecar_size(path),
+            Some(4)
+        );
+        if directory {
+            io.delete_dir("s3://bucket/table").await.unwrap();
+        } else {
+            io.delete_file(path).await.unwrap();
+        }
+        assert!(io.immutable_row_sidecar_size(path).await.is_err());
+    }
 }
 
 #[tokio::test]

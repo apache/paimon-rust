@@ -20,10 +20,12 @@ use super::delta_varint::{
 };
 #[cfg(test)]
 use super::delta_varint::{decode_varint, encode_varint};
-use super::metadata_cache::FileMetadataCache;
 use super::{FilePredicates, FormatFileReader};
 use crate::arrow::build_target_arrow_schema;
-use crate::io::{BlobIndexCacheContext, FileRead};
+#[cfg(test)]
+use crate::io::metadata_cache::FileMetadataCache;
+use crate::io::metadata_cache::FormatKey;
+use crate::io::{FileFormatMetadataCacheContext, FileRead};
 use crate::spec::{BlobDescriptor, DataField, DataType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
@@ -1759,51 +1761,36 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
     Ok(bytes)
 }
 
-type BlobIndexLoadResult = Result<Arc<BlobFileIndex>, Arc<Error>>;
-
-struct BlobIndexCache {
-    entries: FileMetadataCache<String, BlobIndexLoadResult>,
-}
-
-impl BlobIndexCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            entries: FileMetadataCache::new(max_bytes, usize::MAX),
-        }
-    }
-}
-
 impl BlobFileIndex {
     async fn load_cached(reader: &dyn FileRead, file_size: u64) -> crate::Result<Arc<Self>> {
-        let Some(context) = reader
-            .blob_index_cache()
-            .and_then(|cache| cache.downcast_ref::<BlobIndexCacheContext>())
+        let Some(cache) = reader
+            .file_format_metadata_cache()
+            .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
+            .and_then(FileFormatMetadataCacheContext::metadata_cache)
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        if !context.belongs_to_current_process() {
-            return Ok(Arc::new(Self::load(reader, file_size).await?));
-        }
-        let cache = context.get_or_init(BlobIndexCache::new);
-        let cache_key = reader.cache_key().map(ToOwned::to_owned);
-        let key_heap_bytes = cache_key.as_ref().map_or(0, String::capacity);
+        let file = cache.format_file_key(reader);
+        let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+        let key = file.map(|file| FormatKey::Blob {
+            file,
+            size: file_size,
+        });
+        // Concurrent readers see the same result, but only successful loads enter the LRU.
         let load = cache
-            .entries
             .get_or_try_insert_with_admission(
-                cache_key,
+                key,
                 key_heap_bytes,
                 || async {
-                    Ok::<_, std::convert::Infallible>(Arc::new(
-                        Self::load(reader, file_size)
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new),
-                    ))
+                    let index = Self::load(reader, file_size).await.map(Arc::new);
+                    Ok::<_, std::convert::Infallible>(Arc::new(index.map_err(Arc::new)))
                 },
                 |load| {
-                    load.as_ref()
-                        .ok()
-                        .map(|index| index.estimated_cache_bytes())
+                    let index = load.as_ref().ok()?;
+                    // The cached Result has its own Arc with strong and weak counts.
+                    let result_bytes =
+                        std::mem::size_of_val(load) + 2 * std::mem::size_of::<usize>();
+                    Some(index.estimated_cache_bytes().saturating_add(result_bytes))
                 },
             )
             .await
@@ -2154,7 +2141,7 @@ mod tests {
     use crate::io::FileIOCacheContext;
     #[cfg(feature = "storage-oss")]
     use crate::io::FileIOProvider;
-    use crate::io::{BlobIndexCacheContext, FileIO, FileIOBuilder};
+    use crate::io::{FileFormatMetadataCacheContext, FileIO, FileIOBuilder};
     use crate::spec::{ArrayType, BlobType, MapType, VarCharType};
     use arrow_array::Array;
     #[cfg(feature = "storage-oss")]
@@ -2230,7 +2217,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct ForkBoundBlobRead {
         parent_pid: u32,
-        cache: Arc<BlobIndexCacheContext>,
+        cache: Arc<FileFormatMetadataCacheContext>,
         started: Arc<tokio::sync::Notify>,
     }
 
@@ -2251,7 +2238,7 @@ mod tests {
             Some("fork-pending-blob")
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             Some(self.cache.as_ref())
         }
     }
@@ -2842,6 +2829,7 @@ mod tests {
         let file_bytes = blob_test_utils::build_blob_file_bytes(&[None, None]);
         let max_bytes = blob_index_cache_entry_weight(first_key, 2);
         let cache = blob_index_cache(&max_bytes.to_string());
+        let entries = cache.metadata_cache().unwrap();
         let first = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
@@ -2862,6 +2850,7 @@ mod tests {
             )
             .await
             .unwrap();
+            assert_eq!(entries.retained_bytes(), max_bytes);
         }
 
         assert_eq!(first.ranges().len(), 1);
@@ -2940,8 +2929,8 @@ mod tests {
             .unwrap();
 
         assert!(!Arc::ptr_eq(
-            &first_io.blob_index_cache(),
-            &second_io.blob_index_cache()
+            &first_io.file_format_metadata_cache(),
+            &second_io.file_format_metadata_cache()
         ));
 
         assert_eq!(
@@ -3106,7 +3095,7 @@ mod tests {
         let first_bytes = blob_test_utils::build_blob_file_bytes(&[None, Some(value)]);
         let second_bytes = blob_test_utils::build_blob_file_bytes(&[Some(value), None]);
         assert_eq!(first_bytes.len(), second_bytes.len());
-        let cache = first_io.blob_index_cache();
+        let cache = first_io.file_format_metadata_cache();
         let first = TrackingFileRead::new(Bytes::from(first_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(second_bytes.clone()))
@@ -4877,9 +4866,9 @@ mod tests {
         std::fs::read(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"))
     }
 
-    fn blob_index_cache(max_size: &str) -> Arc<BlobIndexCacheContext> {
-        BlobIndexCacheContext::from_props(&std::collections::HashMap::from([(
-            CatalogOptions::BLOB_INDEX_CACHE_MAX_SIZE.to_string(),
+    fn blob_index_cache(max_size: &str) -> Arc<FileFormatMetadataCacheContext> {
+        FileFormatMetadataCacheContext::from_props(&std::collections::HashMap::from([(
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
             max_size.to_string(),
         )]))
         .unwrap()
@@ -4889,9 +4878,11 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<String, BlobFileIndex>::entry_weight(
+        let result_bytes = std::mem::size_of::<Result<Arc<BlobFileIndex>, Arc<Error>>>()
+            + 2 * std::mem::size_of::<usize>();
+        FileMetadataCache::<FormatKey>::entry_weight(
             key.len(),
-            index.estimated_cache_bytes(),
+            index.estimated_cache_bytes() + result_bytes,
         )
     }
 
@@ -4960,7 +4951,7 @@ mod tests {
     struct TrackingFileRead {
         bytes: Bytes,
         cache_key: Option<String>,
-        blob_index_cache: Option<Arc<BlobIndexCacheContext>>,
+        blob_index_cache: Option<Arc<FileFormatMetadataCacheContext>>,
         fail: bool,
         io_fail: bool,
         in_flight: Arc<AtomicUsize>,
@@ -4985,7 +4976,7 @@ mod tests {
         fn with_blob_index_cache(
             mut self,
             cache_key: impl Into<String>,
-            cache: Arc<BlobIndexCacheContext>,
+            cache: Arc<FileFormatMetadataCacheContext>,
         ) -> Self {
             self.cache_key = Some(cache_key.into());
             self.blob_index_cache = Some(cache);
@@ -5041,7 +5032,7 @@ mod tests {
             self.cache_key.as_deref()
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             self.blob_index_cache
                 .as_deref()
                 .map(|cache| cache as &(dyn std::any::Any + Send + Sync))

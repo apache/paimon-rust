@@ -20,17 +20,32 @@
 //! Used as the catalog-side fallback when a backend doesn't track partitions
 //! (e.g. `FileSystemCatalog`, or `RESTCatalog` against a non-metastore server).
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
+
+use crate::io::FileIO;
+use crate::spec::avro::SlimManifestEntry;
 use crate::spec::{
-    merge_active_entries, BinaryRow, CoreOptions, Manifest, ManifestEntry, ManifestList, Partition,
-    PartitionComputer,
+    creation_time_epoch_millis_in_zone, BinaryRow, CoreOptions, ManifestFileMeta, ManifestList,
+    Partition, PartitionComputer,
+};
+use crate::table::manifest_aggregate::{
+    aggregate_manifests, SlimPartitionAggregator, RETAINED_ADD_BUDGET,
 };
 use crate::table::Table;
 use crate::Result;
 
 /// Scan a table's manifest entries and aggregate them into [`Partition`] rows,
 /// matching the shape catalogs would otherwise return from a metastore.
+///
+/// Streams slim manifest entries in two phases without decoding column-level
+/// statistics. Like Java `AbstractFileStoreScan.readPartitionEntries`,
+/// [`crate::TableScan`], and [`Table::partition_row_counts`], this assumes
+/// Paimon's manifest invariant that each file [`crate::spec::Identifier`] is
+/// added at most once and deleted at most once across a snapshot's base and
+/// delta manifests; duplicate `ADD` entries for the same identifier are
+/// unsupported and are not deduplicated.
 pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Partition>> {
     let schema = table.schema();
     let core = CoreOptions::new(schema.options());
@@ -91,6 +106,120 @@ impl Default for FileSystemPartitionEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct PartitionEntryAccum {
+    record_count: i64,
+    file_size_in_bytes: i64,
+    file_count: i64,
+    last_file_creation_time: Option<i64>,
+    total_buckets: i32,
+}
+
+impl PartitionEntryAccum {
+    fn add(
+        &mut self,
+        row_count: i64,
+        file_size: i64,
+        total_buckets: i32,
+        creation_time: Option<DateTime<Utc>>,
+        zone: &jiff::tz::TimeZone,
+    ) -> Result<()> {
+        self.record_count = self.record_count.wrapping_add(row_count);
+        self.file_size_in_bytes = self.file_size_in_bytes.wrapping_add(file_size);
+        self.file_count += 1;
+        self.total_buckets = total_buckets;
+        if let Some(time) = creation_time_epoch_millis_in_zone(creation_time, zone)? {
+            self.last_file_creation_time = Some(
+                self.last_file_creation_time
+                    .map_or(time, |old| old.max(time)),
+            );
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        if self.file_count == 0 {
+            *self = other;
+            return;
+        }
+        if other.file_count == 0 {
+            return;
+        }
+        self.record_count = self.record_count.wrapping_add(other.record_count);
+        self.file_size_in_bytes = self
+            .file_size_in_bytes
+            .wrapping_add(other.file_size_in_bytes);
+        self.file_count += other.file_count;
+        self.total_buckets = other.total_buckets;
+        if let Some(time) = other.last_file_creation_time {
+            self.last_file_creation_time = Some(
+                self.last_file_creation_time
+                    .map_or(time, |old| old.max(time)),
+            );
+        }
+    }
+}
+
+struct RetainedPartitionFile {
+    row_count: i64,
+    file_size: i64,
+    total_buckets: i32,
+    creation_time: Option<DateTime<Utc>>,
+}
+
+struct PartitionListingAggregator {
+    zone: jiff::tz::TimeZone,
+}
+
+impl SlimPartitionAggregator for PartitionListingAggregator {
+    type Accum = PartitionEntryAccum;
+    type RetainedPayload = RetainedPartitionFile;
+
+    fn retain(&self, entry: &SlimManifestEntry<'_>) -> Self::RetainedPayload {
+        RetainedPartitionFile {
+            row_count: entry.row_count,
+            file_size: entry.file_size,
+            total_buckets: entry.total_buckets,
+            creation_time: entry.creation_time,
+        }
+    }
+
+    fn accumulate_entry(
+        &self,
+        accum: &mut Self::Accum,
+        entry: &SlimManifestEntry<'_>,
+    ) -> Result<()> {
+        accum.add(
+            entry.row_count,
+            entry.file_size,
+            entry.total_buckets,
+            entry.creation_time,
+            &self.zone,
+        )
+    }
+
+    fn accumulate_retained(
+        &self,
+        accum: &mut Self::Accum,
+        _partition: &[u8],
+        _bucket: i32,
+        _file_name: &str,
+        payload: Self::RetainedPayload,
+    ) -> Result<()> {
+        accum.add(
+            payload.row_count,
+            payload.file_size,
+            payload.total_buckets,
+            payload.creation_time,
+            &self.zone,
+        )
+    }
+
+    fn merge(&self, target: &mut Self::Accum, other: Self::Accum) {
+        target.merge(other);
+    }
+}
+
 pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSystemPartitionEntry>> {
     CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
     let Some(snapshot) = table.resolve_read_snapshot().await? else {
@@ -100,51 +229,53 @@ pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSyst
     let manager = table.snapshot_manager();
     let base_path = manager.manifest_path(snapshot.base_manifest_list());
     let delta_path = manager.manifest_path(snapshot.delta_manifest_list());
-    let (base, delta) = futures::try_join!(
+    let (mut manifests, delta) = futures::try_join!(
         ManifestList::read(file_io, &base_path),
         ManifestList::read(file_io, &delta_path),
     )?;
-    let mut entries = Vec::new();
-    for meta in base.into_iter().chain(delta) {
-        entries.extend(Manifest::read(file_io, &manager.manifest_path(meta.file_name())).await?);
-    }
-    aggregate_partition_entries(entries)
+    manifests.extend(delta);
+    aggregate_partition_manifests(
+        file_io,
+        &manager.manifest_dir(),
+        manifests,
+        jiff::tz::TimeZone::system(),
+        RETAINED_ADD_BUDGET,
+    )
+    .await
 }
 
-pub(crate) fn aggregate_partition_entries(
-    entries: Vec<ManifestEntry>,
+async fn aggregate_partition_manifests(
+    file_io: &FileIO,
+    manifest_dir: &str,
+    manifests: Vec<ManifestFileMeta>,
+    zone: jiff::tz::TimeZone,
+    retained_add_budget: i64,
 ) -> Result<Vec<FileSystemPartitionEntry>> {
-    aggregate_partition_entries_in_zone(entries, &jiff::tz::TimeZone::system())
-}
-
-fn aggregate_partition_entries_in_zone(
-    entries: Vec<ManifestEntry>,
-    zone: &jiff::tz::TimeZone,
-) -> Result<Vec<FileSystemPartitionEntry>> {
-    let mut grouped: BTreeMap<Vec<u8>, FileSystemPartitionEntry> = BTreeMap::new();
-    for entry in merge_active_entries(entries) {
-        let file = entry.file();
-        let agg = grouped.entry(entry.partition().to_vec()).or_default();
-        agg.record_count = agg.record_count.wrapping_add(file.row_count);
-        agg.file_size_in_bytes = agg.file_size_in_bytes.wrapping_add(file.file_size);
-        agg.file_count += 1;
-        agg.total_buckets = entry.total_buckets();
-        if let Some(time) = file.creation_time_epoch_millis_in_zone(zone)? {
-            agg.last_file_creation_time = Some(
-                agg.last_file_creation_time
-                    .map_or(time, |old| old.max(time)),
-            );
-        }
-    }
-    grouped
+    let totals = aggregate_manifests(
+        file_io,
+        manifest_dir,
+        manifests,
+        None,
+        Arc::new(PartitionListingAggregator { zone }),
+        retained_add_budget,
+    )
+    .await?;
+    totals
         .into_iter()
-        .map(|(bytes, mut entry)| {
-            entry.partition = if bytes.is_empty() {
+        .map(|(bytes, accum)| {
+            let partition = if bytes.is_empty() {
                 BinaryRow::from_datums(&[])
             } else {
                 BinaryRow::from_serialized_bytes(&bytes)?
             };
-            Ok(entry)
+            Ok(FileSystemPartitionEntry {
+                partition,
+                record_count: accum.record_count,
+                file_size_in_bytes: accum.file_size_in_bytes,
+                file_count: accum.file_count,
+                last_file_creation_time: accum.last_file_creation_time,
+                total_buckets: accum.total_buckets,
+            })
         })
         .collect()
 }
@@ -152,56 +283,379 @@ fn aggregate_partition_entries_in_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::FileIOBuilder;
+    use crate::spec::stats::BinaryTableStats;
+    use crate::spec::{DataFileMeta, DataType, Datum, FileKind, IntType, Manifest, ManifestEntry};
 
-    #[test]
-    fn creation_times_are_compared_as_instants_across_dst_gaps() {
-        use crate::spec::{stats::BinaryTableStats, DataFileMeta, FileKind};
-        let entries = ["2024-03-10T02:55:00Z", "2024-03-10T03:10:00Z"]
+    const MANIFEST_DIR: &str = "memory:/partition_listing/manifest";
+
+    fn int_partition(value: i32) -> Vec<u8> {
+        let datum = Datum::Int(value);
+        let typ = DataType::Int(IntType::new());
+        BinaryRow::from_datums(&[(Some(&datum), &typ)]).to_serialized_bytes()
+    }
+
+    fn make_file(
+        name: &str,
+        file_size: i64,
+        row_count: i64,
+        level: i32,
+        creation_time: Option<&str>,
+    ) -> DataFileMeta {
+        // Populate wide column-level stats to ensure slim decoding skips them cleanly.
+        let stats = BinaryTableStats::new(vec![1; 64], vec![2; 64], vec![Some(0), None, Some(3)]);
+        DataFileMeta {
+            file_name: name.into(),
+            file_size,
+            row_count,
+            min_key: vec![0xaa; 32],
+            max_key: vec![0xbb; 32],
+            key_stats: stats.clone(),
+            value_stats: stats,
+            min_sequence_number: 1,
+            max_sequence_number: 10,
+            schema_id: 0,
+            level,
+            extra_files: vec![],
+            creation_time: creation_time.map(|t| t.parse().unwrap()),
+            delete_row_count: Some(0),
+            embedded_index: None,
+            file_source: Some(0),
+            value_stats_cols: Some(vec!["a".into(), "b".into(), "c".into()]),
+            external_path: None,
+            first_row_id: Some(0),
+            write_cols: Some(vec!["a".into(), "b".into(), "c".into()]),
+            column_max_sequence_numbers: Some(vec![1, 2, 3]),
+        }
+    }
+
+    async fn write_manifest(
+        file_io: &FileIO,
+        name: &str,
+        entries: &[ManifestEntry],
+    ) -> ManifestFileMeta {
+        Manifest::write(file_io, &format!("{MANIFEST_DIR}/{name}"), entries)
+            .await
+            .unwrap();
+        let deleted = entries
+            .iter()
+            .filter(|e| *e.kind() == FileKind::Delete)
+            .count() as i64;
+        ManifestFileMeta::new(
+            name.to_string(),
+            1,
+            entries.len() as i64 - deleted,
+            deleted,
+            BinaryTableStats::empty(),
+            0,
+        )
+    }
+
+    #[tokio::test]
+    async fn creation_times_are_compared_as_instants_across_dst_gaps() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        file_io.mkdirs(&format!("{MANIFEST_DIR}/")).await.unwrap();
+        let entries: Vec<_> = ["2024-03-10T02:55:00Z", "2024-03-10T03:10:00Z"]
             .into_iter()
             .map(|time| {
-                let file = DataFileMeta {
-                    file_name: time.into(),
-                    file_size: 10,
-                    row_count: 1,
-                    min_key: vec![],
-                    max_key: vec![],
-                    key_stats: BinaryTableStats::empty(),
-                    value_stats: BinaryTableStats::empty(),
-                    min_sequence_number: 0,
-                    max_sequence_number: 0,
-                    schema_id: 0,
-                    level: 0,
-                    extra_files: vec![],
-                    creation_time: Some(time.parse().unwrap()),
-                    delete_row_count: None,
-                    embedded_index: None,
-                    file_source: None,
-                    value_stats_cols: None,
-                    external_path: None,
-                    first_row_id: None,
-                    write_cols: None,
-                    column_max_sequence_numbers: None,
-                };
                 ManifestEntry::new(
                     FileKind::Add,
                     BinaryRow::from_datums(&[]).to_serialized_bytes(),
                     0,
                     8,
-                    file,
+                    make_file(time, 10, 1, 0, Some(time)),
                     2,
                 )
             })
             .collect();
-        let rows = aggregate_partition_entries_in_zone(
-            entries,
-            &jiff::tz::TimeZone::get("America/New_York").unwrap(),
+        let meta = write_manifest(&file_io, "dst-0", &entries).await;
+        let rows = aggregate_partition_manifests(
+            &file_io,
+            MANIFEST_DIR,
+            vec![meta],
+            jiff::tz::TimeZone::get("America/New_York").unwrap(),
+            RETAINED_ADD_BUDGET,
         )
+        .await
         .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record_count, 2);
+        assert_eq!(rows[0].file_size_in_bytes, 20);
+        assert_eq!(rows[0].file_count, 2);
         assert_eq!(rows[0].total_buckets, 8);
         // 02:55 is shifted through the gap to 03:55 EDT (07:55 UTC), later than 03:10 EDT.
         assert_eq!(rows[0].last_file_creation_time, Some(1_710_057_300_000));
+    }
+
+    #[tokio::test]
+    async fn two_phase_netting_matches_full_identifier_and_budgets() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        file_io.mkdirs(&format!("{MANIFEST_DIR}/")).await.unwrap();
+
+        let p1 = int_partition(1);
+        let p2 = int_partition(2);
+        let p3 = int_partition(3);
+
+        let mut ext_add = make_file("ext.parquet", 30, 3, 0, Some("2024-01-01T00:00:05Z"));
+        ext_add.external_path = Some("file:///a".into());
+        let mut ext_del = ext_add.clone();
+        ext_del.external_path = Some("file:///b".into());
+
+        let mut extra_add = make_file("extra.parquet", 40, 4, 0, Some("2024-01-01T00:00:06Z"));
+        extra_add.extra_files = vec!["a.idx".into()];
+        let mut extra_del = extra_add.clone();
+        extra_del.extra_files = vec!["b.idx".into()];
+
+        let mut emb_add = make_file("emb.parquet", 50, 5, 0, Some("2024-01-01T00:00:07Z"));
+        emb_add.embedded_index = Some(vec![1]);
+        let mut emb_del = emb_add.clone();
+        emb_del.embedded_index = Some(vec![2]);
+
+        let mut emb_match = make_file("emb-del.parquet", 999, 99, 0, Some("2025-01-01T00:00:00Z"));
+        emb_match.embedded_index = Some(vec![3]);
+        let emb_match_del = emb_match.clone();
+
+        let metas = vec![
+            // Base ADD-only manifest
+            write_manifest(
+                &file_io,
+                "m-base",
+                &[
+                    ManifestEntry::new(
+                        FileKind::Add,
+                        p1.clone(),
+                        0,
+                        4,
+                        make_file("a.parquet", 100, 10, 0, Some("2024-01-01T00:00:01Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(
+                        FileKind::Add,
+                        p1.clone(),
+                        1,
+                        4,
+                        make_file("upgrade.parquet", 200, 20, 0, Some("2024-01-01T00:00:02Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(
+                        FileKind::Add,
+                        p2.clone(),
+                        0,
+                        8,
+                        make_file("gone.parquet", 500, 50, 0, Some("2024-01-01T00:00:03Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(
+                        FileKind::Add,
+                        p3.clone(),
+                        0,
+                        2,
+                        make_file("no-ts.parquet", 75, 7, 0, None),
+                        2,
+                    ),
+                ],
+            )
+            .await,
+            // Mixed ADD + DELETE manifest (in-place level upgrade + non-matching identity deletes)
+            write_manifest(
+                &file_io,
+                "m-delta-1",
+                &[
+                    ManifestEntry::new(
+                        FileKind::Delete,
+                        p1.clone(),
+                        0,
+                        4,
+                        make_file("a.parquet", 100, 10, 0, Some("2024-01-01T00:00:01Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(
+                        FileKind::Delete,
+                        p1.clone(),
+                        1,
+                        4,
+                        make_file("upgrade.parquet", 200, 20, 0, Some("2024-01-01T00:00:02Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(
+                        FileKind::Add,
+                        p1.clone(),
+                        1,
+                        4,
+                        make_file("upgrade.parquet", 200, 20, 5, Some("2024-01-01T00:00:10Z")),
+                        2,
+                    ),
+                    ManifestEntry::new(FileKind::Delete, p1.clone(), 0, 4, ext_del, 2),
+                    ManifestEntry::new(FileKind::Delete, p1.clone(), 0, 4, extra_del, 2),
+                    ManifestEntry::new(FileKind::Delete, p1.clone(), 0, 4, emb_del, 2),
+                    ManifestEntry::new(FileKind::Delete, p1.clone(), 0, 4, emb_match_del, 2),
+                    ManifestEntry::new(FileKind::Add, p1.clone(), 0, 4, ext_add, 2),
+                    ManifestEntry::new(FileKind::Add, p1.clone(), 0, 4, extra_add, 2),
+                    ManifestEntry::new(FileKind::Add, p1.clone(), 0, 4, emb_add, 2),
+                    ManifestEntry::new(FileKind::Add, p1.clone(), 0, 4, emb_match, 2),
+                ],
+            )
+            .await,
+            // Pure-DELETE manifest removing p2 completely
+            write_manifest(
+                &file_io,
+                "m-delta-2",
+                &[ManifestEntry::new(
+                    FileKind::Delete,
+                    p2.clone(),
+                    0,
+                    8,
+                    make_file("gone.parquet", 500, 50, 0, Some("2024-01-01T00:00:03Z")),
+                    2,
+                )],
+            )
+            .await,
+            // Empty manifest metadata (0 adds, 0 deletes) must be skipped without I/O.
+            ManifestFileMeta::new(
+                "missing-empty-manifest".into(),
+                0,
+                0,
+                0,
+                BinaryTableStats::empty(),
+                0,
+            ),
+        ];
+
+        for budget in [RETAINED_ADD_BUDGET, 0, 1] {
+            let rows = aggregate_partition_manifests(
+                &file_io,
+                MANIFEST_DIR,
+                metas.clone(),
+                jiff::tz::TimeZone::UTC,
+                budget,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(rows.len(), 2, "budget {budget}");
+
+            assert_eq!(rows[0].partition.to_serialized_bytes(), p1);
+            assert_eq!(rows[0].record_count, 20 + 3 + 4 + 5, "budget {budget}");
+            assert_eq!(
+                rows[0].file_size_in_bytes,
+                200 + 30 + 40 + 50,
+                "budget {budget}"
+            );
+            assert_eq!(rows[0].file_count, 4, "budget {budget}");
+            assert_eq!(rows[0].total_buckets, 4, "budget {budget}");
+            // emb-del.parquet had a 2025 timestamp but was deleted, so 2024-01-01T00:00:10Z wins.
+            assert_eq!(
+                rows[0].last_file_creation_time,
+                Some(1_704_067_210_000),
+                "budget {budget}"
+            );
+
+            assert_eq!(rows[1].partition.to_serialized_bytes(), p3);
+            assert_eq!(rows[1].record_count, 7, "budget {budget}");
+            assert_eq!(rows[1].file_size_in_bytes, 75, "budget {budget}");
+            assert_eq!(rows[1].file_count, 1, "budget {budget}");
+            assert_eq!(rows[1].total_buckets, 2, "budget {budget}");
+            assert_eq!(rows[1].last_file_creation_time, None, "budget {budget}");
+        }
+    }
+
+    #[tokio::test]
+    async fn many_manifests_merge_concurrently_and_handle_understated_counts() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        file_io.mkdirs(&format!("{MANIFEST_DIR}/")).await.unwrap();
+
+        let p1 = int_partition(1);
+        let p2 = int_partition(2);
+
+        // Exceed MANIFEST_READ_CONCURRENCY (32) to exercise bounded concurrent I/O and decoding.
+        let mut metas = Vec::new();
+        for i in 0..40_i64 {
+            let partition = if i % 2 == 0 { p1.clone() } else { p2.clone() };
+            let entry = ManifestEntry::new(
+                FileKind::Add,
+                partition,
+                (i % 4) as i32,
+                4,
+                make_file(&format!("f-{i}.parquet"), 100 + i, 10 + i, 0, None),
+                2,
+            );
+            metas.push(write_manifest(&file_io, &format!("many-{i}"), &[entry]).await);
+        }
+
+        // Delete f-0 and add two replacement files, while understating num_added_files = 0
+        // so phase 1 must fall back to re-reading this manifest in phase 2.
+        let understated_entries = [
+            ManifestEntry::new(
+                FileKind::Delete,
+                p1.clone(),
+                0,
+                4,
+                make_file("f-0.parquet", 100, 10, 0, None),
+                2,
+            ),
+            ManifestEntry::new(
+                FileKind::Add,
+                p1.clone(),
+                0,
+                4,
+                make_file("f-new-1.parquet", 50, 5, 0, None),
+                2,
+            ),
+            ManifestEntry::new(
+                FileKind::Add,
+                p1.clone(),
+                1,
+                4,
+                make_file("f-new-2.parquet", 60, 6, 0, None),
+                2,
+            ),
+        ];
+        Manifest::write(
+            &file_io,
+            &format!("{MANIFEST_DIR}/many-understated"),
+            &understated_entries,
+        )
+        .await
+        .unwrap();
+        metas.push(ManifestFileMeta::new(
+            "many-understated".into(),
+            1,
+            0, // understated!
+            1,
+            BinaryTableStats::empty(),
+            0,
+        ));
+
+        let rows = aggregate_partition_manifests(
+            &file_io,
+            MANIFEST_DIR,
+            metas,
+            jiff::tz::TimeZone::UTC,
+            RETAINED_ADD_BUDGET,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rows.len(), 2);
+
+        // p1 had even i in 0..40 (20 files), minus f-0 (rows=10, size=100), plus f-new-1 & f-new-2
+        let expected_p1_rows: i64 =
+            (0..40).filter(|i| i % 2 == 0).map(|i| 10 + i).sum::<i64>() - 10 + 5 + 6;
+        let expected_p1_size: i64 =
+            (0..40).filter(|i| i % 2 == 0).map(|i| 100 + i).sum::<i64>() - 100 + 50 + 60;
+        assert_eq!(rows[0].partition.to_serialized_bytes(), p1);
+        assert_eq!(rows[0].file_count, 21);
+        assert_eq!(rows[0].record_count, expected_p1_rows);
+        assert_eq!(rows[0].file_size_in_bytes, expected_p1_size);
+        assert_eq!(rows[0].total_buckets, 4);
+
+        let expected_p2_rows: i64 = (0..40).filter(|i| i % 2 == 1).map(|i| 10 + i).sum();
+        let expected_p2_size: i64 = (0..40).filter(|i| i % 2 == 1).map(|i| 100 + i).sum();
+        assert_eq!(rows[1].partition.to_serialized_bytes(), p2);
+        assert_eq!(rows[1].file_count, 20);
+        assert_eq!(rows[1].record_count, expected_p2_rows);
+        assert_eq!(rows[1].file_size_in_bytes, expected_p2_size);
+        assert_eq!(rows[1].total_buckets, 4);
     }
 
     #[tokio::test]

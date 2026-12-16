@@ -24,7 +24,7 @@ mod suffix_array;
 mod writer;
 
 pub(crate) use options::FMOptions;
-pub(crate) use reader::{FMGlobalIndexReader, FMReadContext, FMReadOptions};
+pub(crate) use reader::{CacheKey as FMCacheKey, FMGlobalIndexReader, FMPageLoads, FMReadOptions};
 pub(crate) use writer::{FMGlobalIndexWriter, FMWriteOptions};
 
 pub(crate) fn manifest_row_range(bytes: &[u8]) -> std::io::Result<(u64, u64)> {
@@ -41,11 +41,94 @@ mod tests {
     use super::*;
     use crate::btree::test_util::{BytesFileRead, VecFileWrite};
     use crate::btree::BlockCompressionType;
+    use crate::io::index_cache::GlobalIndexCacheContext;
     use bytes::Bytes;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn disabled_content_cache_does_not_serialize_independent_scans() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/nulls"),
+        };
+        for same_catalog in [false, true] {
+            let one = Arc::new(GlobalIndexCacheContext::new(1 << 20, 0));
+            let two = if same_catalog {
+                one.clone()
+            } else {
+                Arc::new(GlobalIndexCacheContext::new(1 << 20, 0))
+            };
+            let a = file
+                .open(&one, &meta, FMReadOptions::default())
+                .await
+                .unwrap();
+            let b = file
+                .open(&two, &meta, FMReadOptions::default())
+                .await
+                .unwrap();
+            file.take_reads();
+            let mut left = Box::pin(a.is_null());
+            let mut right = Box::pin(b.is_null());
+            assert!(futures::poll!(left.as_mut()).is_pending());
+            assert!(futures::poll!(right.as_mut()).is_pending());
+            let started = file.reads.load(Ordering::SeqCst);
+            let (rows_a, rows_b) = futures::join!(left, right);
+            assert_eq!(rows_a.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+            assert_eq!(rows_b.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+            let total = file.take_reads();
+            assert!(
+                started == 2 || total == 1,
+                "two reads serialized without reusing the result"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingFileRead {
+        bytes: Bytes,
+        reads: Arc<AtomicUsize>,
+        key: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::FileRead for CountingFileRead {
+        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(self.bytes.slice(range.start as usize..range.end as usize))
+        }
+
+        fn cache_key(&self) -> Option<&str> {
+            self.key
+        }
+    }
+
+    impl CountingFileRead {
+        async fn open(
+            &self,
+            cache: &Arc<GlobalIndexCacheContext>,
+            meta: &[u8],
+            options: FMReadOptions,
+        ) -> std::io::Result<FMGlobalIndexReader> {
+            FMGlobalIndexReader::open_with_context(
+                Box::new(self.clone()),
+                self.bytes.len() as u64,
+                meta,
+                options,
+                Arc::new(cache.context()),
+            )
+            .await
+        }
+
+        fn take_reads(&self) -> usize {
+            self.reads.swap(0, Ordering::Relaxed)
+        }
+    }
 
     struct ConcurrentTrackingFileRead {
         bytes: Bytes,
@@ -108,6 +191,227 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_scans_reuse_validated_partitions_and_blocks_but_not_query_options() {
+        let (bytes, meta) = build(
+            &[Some(b"banana".to_vec()), None, Some(b"cabana".to_vec())],
+            FMWriteOptions {
+                partition_row_count: 2,
+                sample_rate: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/index"),
+        };
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let options = FMReadOptions {
+            locate_cost_ratio: 1.0,
+            ..Default::default()
+        };
+        // Failed validation must not populate the shared cache.
+        let mut corrupt = file.bytes.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let bad = CountingFileRead {
+            bytes: corrupt.into(),
+            ..file.clone()
+        };
+        assert!(bad.open(&cache, &meta, options).await.is_err());
+        assert!(file.take_reads() > 0);
+        for cold in [true, false] {
+            let reader = file.open(&cache, &meta, options).await.unwrap();
+            let rows = reader.contains(b"ana").await.unwrap().unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 2]);
+            assert_eq!(
+                reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                vec![1]
+            );
+            assert_eq!(file.take_reads() > 0, cold);
+        }
+        let strict = file
+            .open(&cache, &meta, FMReadOptions::default())
+            .await
+            .unwrap();
+        assert!(strict.contains(b"ana").await.unwrap().is_none());
+        assert_eq!(file.take_reads(), 0);
+        assert!(file.open(&cache, &meta[1..], options).await.is_err());
+        let short = CountingFileRead {
+            bytes: file.bytes.slice(..file.bytes.len() - 1),
+            ..file.clone()
+        };
+        assert!(short.open(&cache, &meta, options).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unkeyed_readers_reuse_blocks_without_retaining_directories() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: None,
+        };
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let scan = Arc::new(cache.context());
+        let size = file.bytes.len() as u64;
+        for _ in 0..2 {
+            let reader = FMGlobalIndexReader::open_with_context(
+                Box::new(file.clone()),
+                size,
+                &meta,
+                FMReadOptions::default(),
+                Arc::clone(&scan),
+            )
+            .await
+            .unwrap();
+            assert!(file.take_reads() > 0);
+            let nulls = reader.is_null().await.unwrap();
+            assert_eq!(nulls.iter().collect::<Vec<_>>(), vec![0]);
+            assert_eq!(file.take_reads(), 1);
+            assert_eq!(reader.is_null().await.unwrap(), nulls);
+            assert_eq!(file.take_reads(), 0);
+        }
+        assert_eq!(scan.for_file(&file, size).metadata.retained_bytes(), 0);
+        assert_eq!(cache.metadata.retained_bytes(), 0);
+        assert!(cache.content.entries.retained_bytes() > 0);
+    }
+
+    #[tokio::test]
+    async fn locate_requires_room_for_one_full_rank_block_entry() {
+        // The row separator and terminator fill the last two positions.
+        let value = vec![b'a'; format::QUAD_BLOCK_VALUES - 2];
+        let (bytes, meta) = build(&[Some(value)], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/full-rank-block"),
+        };
+        // Backward search revisits the same block before ruling out 'b'.
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let options = FMReadOptions::default();
+        let reader = file.open(&cache, &meta, options).await.unwrap();
+        assert!(reader.contains(b"baaa").await.unwrap().unwrap().is_empty());
+        let weight = cache.content.entries.retained_bytes();
+        assert!(weight > 0);
+
+        for (budget, fits) in [(weight - 1, false), (weight, true)] {
+            let cache = Arc::new(GlobalIndexCacheContext::new(0, budget));
+            let reader = file.open(&cache, &meta, options).await.unwrap();
+            file.take_reads();
+            let result = reader.contains(b"baaa").await.unwrap();
+            assert_eq!(file.take_reads(), usize::from(fits));
+            assert_eq!(result, fits.then(roaring::RoaringTreemap::new));
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_scans_share_cold_metadata_and_demand_reads() {
+        let (bytes, meta) = build(
+            &[Some(b"banana".to_vec()), None, Some(b"cabana".to_vec())],
+            FMWriteOptions {
+                sample_rate: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/concurrent"),
+        };
+        let options = FMReadOptions {
+            locate_cost_ratio: 1.0,
+            ..Default::default()
+        };
+        let mut counts = Vec::new();
+        for scans in [1, 8] {
+            let cache = Arc::<GlobalIndexCacheContext>::default();
+            let readers = futures::future::try_join_all(
+                (0..scans).map(|_| file.open(&cache, &meta, options)),
+            )
+            .await
+            .unwrap();
+            let metadata_reads = file.take_reads();
+            futures::future::join_all(readers.iter().map(|reader| async move {
+                let rows = reader.contains(b"ana").await.unwrap().unwrap();
+                assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 2]);
+                assert_eq!(
+                    reader.is_null().await.unwrap().iter().collect::<Vec<_>>(),
+                    vec![1]
+                );
+            }))
+            .await;
+            counts.push((metadata_reads, file.take_reads()));
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_cold_load_allows_waiters_to_retry() {
+        let (bytes, meta) = build(&[None, Some(b"hello".to_vec())], Default::default()).await;
+        let file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/cancel"),
+        };
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let open = || file.open(&cache, &meta, FMReadOptions::default());
+        let mut leader = Box::pin(open());
+        let mut waiter = Box::pin(open());
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(file.take_reads(), 1);
+        drop(leader);
+        let reader = waiter.await.unwrap();
+        let second = open().await.unwrap();
+        file.take_reads();
+        let mut leader = Box::pin(reader.is_null());
+        let mut waiter = Box::pin(second.is_null());
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(file.take_reads(), 1);
+        drop(leader);
+        assert_eq!(waiter.await.unwrap().iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(file.take_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn decoded_cache_requires_matching_storage_context_key_and_budget() {
+        let (bytes, meta) = build(&[Some(b"hello".to_vec())], Default::default()).await;
+        let mut file = CountingFileRead {
+            bytes: bytes.into(),
+            reads: Arc::default(),
+            key: Some("store/index"),
+        };
+        let cache = Arc::<GlobalIndexCacheContext>::default();
+        let options = FMReadOptions::default();
+        let first = file.open(&cache, &meta, options).await.unwrap();
+        first.is_null().await.unwrap();
+        assert!(file.take_reads() > 0);
+        file.open(&Arc::<GlobalIndexCacheContext>::default(), &meta, options)
+            .await
+            .unwrap();
+        assert!(file.take_reads() > 0);
+        for key in [Some("other/index"), None, None, Some("")] {
+            file.key = key;
+            file.open(&cache, &meta, options).await.unwrap();
+            assert!(file.take_reads() > 0);
+        }
+        file.key = Some("store/index");
+        for budget in [0, 1] {
+            let tiny = Arc::new(GlobalIndexCacheContext::new(budget, budget));
+            for _ in 0..2 {
+                file.open(&tiny, &meta, options).await.unwrap();
+                assert!(file.take_reads() > 0);
+            }
+        }
+        file.open(&cache, &meta, options).await.unwrap();
+        first.is_null().await.unwrap();
+        assert_eq!(file.take_reads(), 0);
     }
 
     #[tokio::test]
@@ -301,9 +605,9 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let options = FMReadOptions::default();
-        let context = Arc::new(FMReadContext::new(options.cache_size));
+        let context = Arc::new(Arc::<GlobalIndexCacheContext>::default().context());
 
-        futures::future::try_join_all((0..16).map(|index| {
+        futures::future::try_join_all((0..16).map(|_| {
             FMGlobalIndexReader::open_with_context(
                 Box::new(ConcurrentTrackingFileRead {
                     bytes: bytes.clone(),
@@ -314,7 +618,6 @@ mod tests {
                 &meta,
                 options,
                 Arc::clone(&context),
-                format!("index-{index}"),
             )
         }))
         .await

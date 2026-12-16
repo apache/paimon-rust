@@ -593,18 +593,48 @@ impl PermissionAssignment {
 }
 
 fn validate_expire_time(expire_time: &str) -> Result<()> {
-    // Java parses with `Instant.parse` (ISO_INSTANT, case-insensitive), which takes the `Z`
-    // offset and no other, so an offset RFC-3339 allows here the server would still refuse.
-    let instant = chrono::DateTime::parse_from_rfc3339(expire_time)
-        .ok()
-        .filter(|_| expire_time.ends_with(['Z', 'z']))
+    let nanos = instant_nanos(expire_time)
         .ok_or_else(|| bad_request("expireTime must be an ISO-8601 UTC instant."))?;
-    if instant.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if nanos % 1_000_000 != 0 {
         return Err(bad_request(
             "expireTime must have at most millisecond precision.",
         ));
     }
     Ok(())
+}
+
+/// JDK 8 ISO_INSTANT accepts extended years, end-of-day midnight and leap seconds.
+/// Only the fractional part is needed for PermissionAssignment's precision check.
+fn instant_nanos(text: &str) -> Option<u32> {
+    static INSTANT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^([0-9]{4}|-[0-9]{4,10}|\+[0-9]{5,10})-([0-9]{2})-([0-9]{2})",
+            r"[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{0,9}))?[Zz]$"
+        ))
+        .unwrap()
+    });
+    let parts = INSTANT.captures(text)?;
+    let year = parts[1].parse::<i32>().ok()?;
+    if year == 0 && text.starts_with('-') {
+        return None;
+    }
+    let number = |index: usize| parts[index].parse::<u32>().ok();
+    let (month, day) = (number(2)?, number(3)?);
+    // A Gregorian 400-year cycle covers dates outside chrono's year range.
+    chrono::NaiveDate::from_ymd_opt(year.rem_euclid(400), month, day)?;
+    let time = (number(4)?, number(5)?, number(6)?);
+    let fraction = parts.get(7).map_or("", |v| v.as_str());
+    let nanos = format!("{fraction:0<9}").parse().ok()?;
+    // Java resolves 24:00:00 to the next day before checking the Instant range.
+    let rolls_to_next_year = match time {
+        (0..=23, 0..=59, 0..=59) | (23, 59, 60) => false,
+        (24, 0, 0) if nanos == 0 => (month, day) == (12, 31),
+        _ => return None,
+    };
+    let instant_year = year.checked_add(i32::from(rolls_to_next_year))?;
+    (-1_000_000_000..=1_000_000_000)
+        .contains(&instant_year)
+        .then_some(nanos)
 }
 
 pub(crate) fn validate_max_results(max_results: u32) -> Result<()> {
@@ -1303,7 +1333,29 @@ mod tests {
         assert!(message("2027-01-01T00:00:00.000001Z").contains("millisecond"));
         assert!(message("tomorrow").contains("ISO-8601"));
         assert!(message("2027-01-01T00:00:00+08:00").contains("ISO-8601"));
-        for expire_time in ["2027-01-01T00:00:00Z", "2027-01-01T00:00:00.123Z"] {
+        for invalid in [
+            "-0000-01-01T00:00:00Z",
+            "+12001-02-29T00:00:00Z",
+            "2027-01-01T24:00:00.001Z",
+            "2027-01-01T12:59:60Z",
+            "-1000000001-12-30T24:00:00Z",
+            "-1000000001-12-31T23:59:59.999Z",
+            "+1000000000-12-31T24:00:00Z",
+            "+2147483647-12-31T24:00:00Z",
+            "2027-01-01T00:00:00.0000000000Z",
+        ] {
+            assert!(message(invalid).contains("ISO-8601"));
+        }
+        for expire_time in [
+            "2027-01-01T00:00:00Z",
+            "2027-01-01T00:00:00.123Z",
+            "-0001-01-01T00:00:00.999Z",
+            "+12000-02-29T24:00:00.000000000Z",
+            "-1000000001-12-31T24:00:00Z",
+            "-1000000001-12-31T24:00:00.000Z",
+            "+1000000000-12-31T23:59:59.999Z",
+            "2016-12-31t23:59:60z",
+        ] {
             assert!(
                 PermissionAssignment::new(
                     table_resource(),

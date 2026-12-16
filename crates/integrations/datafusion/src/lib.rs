@@ -44,6 +44,7 @@ mod blob_reader;
 mod blob_view;
 mod catalog;
 mod compat_functions;
+mod cow_target;
 mod datetime_compat;
 mod delete;
 mod error;

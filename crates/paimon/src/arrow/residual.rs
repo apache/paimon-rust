@@ -1441,7 +1441,13 @@ fn timestamp_scalar(
             }
         }
         4..=6 => {
-            let value = millis * 1_000 + (nanos as i64) / 1_000;
+            let ticks = i128::from(millis) * 1_000 + i128::from(nanos) / 1_000;
+            let value = i64::try_from(ticks).map_err(|_| Error::DataInvalid {
+                message: format!(
+                    "Timestamp {millis} ms + {nanos} ns is outside the Arrow microsecond range"
+                ),
+                source: None,
+            })?;
             let array = TimestampMicrosecondArray::new_scalar(value).into_inner();
             match timezone {
                 Some(tz) => Arc::new(array.with_timezone(tz)),
@@ -1449,7 +1455,15 @@ fn timestamp_scalar(
             }
         }
         7..=9 => {
-            let value = millis * 1_000_000 + (nanos as i64);
+            // Paimon timestamps span years 0001-9999, which needs more than 64
+            // bits once scaled to nanoseconds.
+            let ticks = i128::from(millis) * 1_000_000 + i128::from(nanos);
+            let value = i64::try_from(ticks).map_err(|_| Error::DataInvalid {
+                message: format!(
+                    "Timestamp {millis} ms + {nanos} ns is outside the Arrow nanosecond range"
+                ),
+                source: None,
+            })?;
             let array = TimestampNanosecondArray::new_scalar(value).into_inner();
             match timezone {
                 Some(tz) => Arc::new(array.with_timezone(tz)),
@@ -1975,6 +1989,18 @@ mod tests {
             scalar.get().0.data_type(),
             &arrow_schema::DataType::LargeBinary
         );
+    }
+
+    #[test]
+    fn test_nanosecond_timestamp_literal_outside_i64_reports_an_error() {
+        // Year 9999 needs more than 64 bits once scaled to nanoseconds.
+        let data_type = DataType::Timestamp(TimestampType::new(9).unwrap());
+        let literal = Datum::Timestamp {
+            millis: 253_402_300_799_999,
+            nanos: 999_999,
+        };
+
+        assert!(literal_scalar_for_arrow_filter(&literal, &data_type).is_err());
     }
 
     #[test]

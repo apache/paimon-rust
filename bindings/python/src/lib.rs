@@ -61,6 +61,7 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
     context::register_module(py, m)?;
     m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
+    m.add("PK_VECTOR_PRUNED_SOURCES_SUPPORTED", true)?;
     variant::register_module(py, m)?;
     evolution::register_module(m)?;
     video::register_module(m)?;
