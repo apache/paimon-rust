@@ -186,7 +186,14 @@ fn pk_level_ordinals_can_overlap_while_global_row_id_ranges_cannot() {
     .unwrap();
     assert_eq!(merged, vec![first, second]);
     let first = entry(IndexDomain::GlobalRowIds, "global-1.index", 0, 1);
-    let second = entry(IndexDomain::GlobalRowIds, "global-2.index", 0, 2);
+    let mut second = entry(IndexDomain::GlobalRowIds, "global-2.index", 0, 2);
+    let meta = second.index_file.global_index_meta.as_mut().unwrap();
+    meta.source_meta = Some(
+        crate::spec::DataEvolutionIndexSourceMeta::new(1)
+            .unwrap()
+            .serialize(),
+    );
+    meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
     for retained in [true, false] {
         let (previous, additions) = if retained {
             (vec![first.clone()], vec![second.clone()])

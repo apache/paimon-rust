@@ -19,15 +19,39 @@
 
 use super::*;
 use crate::btree::{make_key_comparator, BTreeIndexMeta, BTreeIndexReader};
-use crate::spec::{DataEvolutionIndexSourceMeta, IndexFileMeta, PredicateOperator, RowType};
+use crate::spec::{DataEvolutionIndexSourceMeta, PredicateOperator, RowType};
 use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
 use crate::table::global_index_scanner::sorted_file_meta;
+use crate::table::global_index_types::BTREE_GLOBAL_INDEX_TYPE;
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::search_scan_split::deleted_row_ranges_for_search_sources;
 use crate::table::RowRange;
 use crate::Error;
 use roaring::RoaringTreemap;
 use std::collections::hash_map::Entry;
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct RunKey<'a> {
+    kind: &'static str,
+    field: i32,
+    extra_fields: &'a [i32],
+    partition: &'a [u8],
+    bucket: i32,
+    range: (i64, i64),
+}
+
+pub(super) fn run_key(entry: &IndexManifestEntry) -> Option<RunKey<'_>> {
+    let file = &entry.index_file;
+    let meta = file.global_index_meta.as_ref()?;
+    Some(RunKey {
+        kind: sorted_run_type(&file.index_type)?,
+        field: meta.index_field_id,
+        extra_fields: meta.extra_field_ids.as_deref().unwrap_or_default(),
+        partition: partition_key(&entry.partition),
+        bucket: entry.bucket,
+        range: (meta.row_range_start, meta.row_range_end),
+    })
+}
 
 #[derive(Debug)]
 pub(in crate::table::table_commit) struct SortedRun<'a> {
@@ -53,24 +77,44 @@ impl<'a> SortedRun<'a> {
             .and_then(|n| n.checked_add(1))
             .filter(|n| *n > 0 && meta.row_range_start >= 0)
             .ok_or_else(invalid)?;
-        if run.len() == 1 && first.index_file.row_count == width {
-            // A normal native build writes one complete file per range.
-            if meta.index_meta.is_some() || meta.source_meta.is_some() {
-                sorted_file_meta(
-                    &first.index_file.file_name,
-                    meta.index_meta.as_deref().unwrap_or_default(),
-                )?;
-            }
-            return Ok(None);
-        }
-
         let Some(source) = meta.source_meta.as_deref() else {
             if let Some(&(other, other_meta)) = run.get(1) {
                 return Err(global_index_overlap_error(first, meta, other, other_meta));
             }
-            return Err(invalid());
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "Missing source metadata for sorted index file '{}'",
+                    first.index_file.file_name
+                ),
+                source: None,
+            });
         };
         let source_id = DataEvolutionIndexSourceMeta::deserialize(source)?.scan_snapshot_id();
+        let file_bounds = |file: &IndexFileMeta, piece: &GlobalIndexMeta| {
+            let bounds = sorted_file_meta(
+                &file.file_name,
+                piece.index_meta.as_deref().unwrap_or_default(),
+            )?;
+            if bounds.first_key.is_some() != bounds.last_key.is_some()
+                || (bounds.only_nulls() && !bounds.has_nulls)
+            {
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "Invalid bounds for nonempty sorted index file '{}'",
+                        file.file_name
+                    ),
+                    source: None,
+                });
+            }
+            Ok(bounds)
+        };
+        if run.len() == 1 && first.index_file.row_count == width {
+            // A complete native file can skip the row-ID scan, but still
+            // needs a verifiable source snapshot and readable bounds.
+            file_bounds(&first.index_file, meta)?;
+            return Ok(None);
+        }
+
         let mut names = HashSet::new();
         let mut files = Vec::with_capacity(run.len());
         let mut missing = width;
@@ -87,14 +131,7 @@ impl<'a> SortedRun<'a> {
                 return Err(invalid());
             }
             missing -= file.row_count;
-            let bounds = sorted_file_meta(
-                &file.file_name,
-                piece.index_meta.as_deref().unwrap_or_default(),
-            )?;
-            if bounds.first_key.is_some() != bounds.last_key.is_some() {
-                return Err(invalid());
-            }
-            files.push((file, bounds));
+            files.push((file, file_bounds(file, piece)?));
         }
         Ok(Some(Self {
             meta,
@@ -200,7 +237,7 @@ async fn sorted_file_rows(
         ),
         source: Some(Box::new(error)),
     };
-    if file.index_type == "btree" {
+    if sorted_run_type(&file.index_type) == Some(BTREE_GLOBAL_INDEX_TYPE) {
         let reader = BTreeIndexReader::open(reader, size, bounds, make_key_comparator(key_type))
             .await
             .map_err(invalid)?;

@@ -29,6 +29,7 @@ use crate::spec::{
     DataField, FileKind, GlobalIndexMeta, IndexManifest, IndexManifestEntry, ManifestEntry,
     Predicate, Snapshot,
 };
+use crate::table::global_index_types::global_index_identity_type;
 use crate::table::{merge_row_ranges, RowRange, Table};
 use crate::{Error, Result};
 use std::sync::Arc;
@@ -284,7 +285,10 @@ pub(super) fn matching_index_meta<'a>(
     index_field_id: i32,
     extra_field_ids: Option<&[i32]>,
 ) -> Option<&'a GlobalIndexMeta> {
-    if entry.kind != FileKind::Add || entry.index_file.index_type != index_type {
+    if entry.kind != FileKind::Add
+        || global_index_identity_type(&entry.index_file.index_type)
+            != global_index_identity_type(index_type)
+    {
         return None;
     }
     entry.index_file.global_index_meta.as_ref().filter(|meta| {

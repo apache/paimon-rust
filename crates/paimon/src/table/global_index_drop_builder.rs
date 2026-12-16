@@ -504,6 +504,7 @@ mod tests {
         row_range_start: i64,
         row_range_end: i64,
     ) -> IndexFileMeta {
+        let sorted = matches!(index_type, "btree" | "bitmap");
         IndexFileMeta {
             index_type: index_type.to_string(),
             file_name: name.to_string(),
@@ -516,8 +517,13 @@ mod tests {
                 row_range_end,
                 index_field_id,
                 extra_field_ids: None,
-                source_meta: None,
-                index_meta: None,
+                source_meta: sorted.then(|| {
+                    crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                        .unwrap()
+                        .serialize()
+                }),
+                index_meta: sorted
+                    .then(|| crate::btree::BTreeIndexMeta::new(None, None, true).serialize()),
             }),
         }
     }

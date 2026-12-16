@@ -28,16 +28,29 @@ pub(crate) const FM_GLOBAL_INDEX_TYPE: &str = "fm";
 /// Java `NativeFullTextGlobalIndexerFactory.IDENTIFIER`.
 pub(crate) const FULL_TEXT_GLOBAL_INDEX_TYPE: &str = "full-text";
 
-pub(crate) fn normalize_sorted_global_index_type(index_type: &str) -> Option<&'static str> {
+/// The sorted indexes in which each source row has exactly one key (possibly null).
+pub(super) fn sorted_run_type(index_type: &str) -> Option<&'static str> {
     if index_type.eq_ignore_ascii_case(BTREE_GLOBAL_INDEX_TYPE) {
         Some(BTREE_GLOBAL_INDEX_TYPE)
     } else if index_type.eq_ignore_ascii_case(BITMAP_GLOBAL_INDEX_TYPE) {
         Some(BITMAP_GLOBAL_INDEX_TYPE)
-    } else if index_type.eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE) {
-        Some(MULTIVALUE_GLOBAL_INDEX_TYPE)
     } else {
         None
     }
+}
+
+/// Use the same identity as the scanner for rotated BTree and Bitmap files.
+/// Other index layouts keep their own identifiers.
+pub(super) fn global_index_identity_type(index_type: &str) -> &str {
+    sorted_run_type(index_type).unwrap_or(index_type)
+}
+
+pub(crate) fn normalize_sorted_global_index_type(index_type: &str) -> Option<&'static str> {
+    sorted_run_type(index_type).or_else(|| {
+        index_type
+            .eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE)
+            .then_some(MULTIVALUE_GLOBAL_INDEX_TYPE)
+    })
 }
 
 pub(crate) fn normalize_queryable_global_index_type(index_type: &str) -> Option<&'static str> {

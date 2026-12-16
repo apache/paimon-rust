@@ -34,6 +34,7 @@ use crate::table::commit_callback::{CommitCallback, CommitCallbackContext};
 use crate::table::commit_message::CommitMessage;
 use crate::table::format_table_commit::FormatTableCommit;
 use crate::table::global_index_build_common::same_extra_field_ids;
+use crate::table::global_index_types::global_index_identity_type;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
@@ -149,7 +150,7 @@ fn validate_bucket_ownership(messages: &[CommitMessage]) -> Result<()> {
         if message.new_files.is_empty() {
             continue;
         }
-        if !owners.insert((message.partition.as_slice(), message.bucket)) {
+        if !owners.insert((partition_key(&message.partition), message.bucket)) {
             return Err(crate::Error::DataInvalid {
                 message: format!(
                     "Postpone fixed-bucket writer ownership conflict for bucket {}: route all rows for one partition and bucket to a single writer",
@@ -2908,11 +2909,11 @@ impl TableCommit {
         }
         let owned_buckets = fixed_entries
             .iter()
-            .map(|entry| (entry.partition(), entry.bucket()))
+            .map(|entry| (partition_key(entry.partition()), entry.bucket()))
             .collect::<HashSet<_>>();
         let owned_partitions = fixed_entries
             .iter()
-            .map(|entry| entry.partition())
+            .map(|entry| partition_key(entry.partition()))
             .collect::<HashSet<_>>();
         let partition_filter = self.build_entries_partition_filter(&fixed_entries)?;
 
@@ -2923,7 +2924,7 @@ impl TableCommit {
                 .await?;
             for entry in concurrent_entries {
                 if commit_kind == &CommitKind::OVERWRITE
-                    && owned_partitions.contains(entry.partition())
+                    && owned_partitions.contains(partition_key(entry.partition()))
                 {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -2935,7 +2936,7 @@ impl TableCommit {
                 if *entry.kind() != FileKind::Add {
                     continue;
                 }
-                if owned_buckets.contains(&(entry.partition(), entry.bucket())) {
+                if owned_buckets.contains(&(partition_key(entry.partition()), entry.bucket())) {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
                             "Postpone fixed-bucket writer ownership conflict for bucket {}: another commit wrote the same partition and bucket after snapshot {check_from_snapshot}",
@@ -2965,7 +2966,9 @@ impl TableCommit {
             if entry.total_buckets() <= 0 || (overwrite && *entry.kind() != FileKind::Add) {
                 continue;
             }
-            if let Some(previous) = bucket_counts.insert(entry.partition(), entry.total_buckets()) {
+            if let Some(previous) =
+                bucket_counts.insert(partition_key(entry.partition()), entry.total_buckets())
+            {
                 if previous != entry.total_buckets() {
                     if overwrite {
                         return Err(self.bucket_num_mismatch(
@@ -2987,7 +2990,7 @@ impl TableCommit {
         // the buckets of every surviving file in the affected partition.
         if overwrite {
             for entry in merged {
-                if let Some(&added) = bucket_counts.get(entry.partition()) {
+                if let Some(&added) = bucket_counts.get(partition_key(entry.partition())) {
                     if entry.total_buckets() > 0 && entry.total_buckets() != added {
                         return Err(self.bucket_num_mismatch(
                             entry.partition(),
@@ -4146,12 +4149,23 @@ fn normalize_index_entries(entries: Vec<IndexManifestEntry>) -> Vec<IndexManifes
 fn same_index_file_entry(left: &IndexManifestEntry, right: &IndexManifestEntry) -> bool {
     same_index_partition(&left.partition, &right.partition)
         && left.bucket == right.bucket
-        && left.index_file.index_type == right.index_file.index_type
         && left.index_file.file_name == right.index_file.file_name
+        && global_index_identity_type(&left.index_file.index_type)
+            == global_index_identity_type(&right.index_file.index_type)
 }
 
 fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
-    left == right || (is_empty_partition(left) && is_empty_partition(right))
+    partition_key(left) == partition_key(right)
+}
+
+// Native writers and Java commit messages can encode the same empty BinaryRow
+// differently. Keep the wire bytes intact and normalize only the comparison key.
+fn partition_key(partition: &[u8]) -> &[u8] {
+    if is_empty_partition(partition) {
+        &[]
+    } else {
+        partition
+    }
 }
 
 fn is_empty_partition(partition: &[u8]) -> bool {
@@ -4586,18 +4600,18 @@ mod tests {
     #[test]
     fn overwrite_can_rescale_only_when_no_old_buckets_survive() {
         let commit = setup_commit(&test_file_io(), "memory:/overwrite_bucket_counts");
-        let entry = |name, buckets| {
+        let entry = |name, buckets, partition| {
             ManifestEntry::new(
                 FileKind::Add,
-                vec![],
+                partition,
                 0,
                 buckets,
                 test_data_file(name, 1),
                 2,
             )
         };
-        let base = [entry("old.parquet", 5)];
-        let delta = [entry("new.parquet", 3)];
+        let base = [entry("old.parquet", 5, EMPTY_SERIALIZED_ROW.to_vec())];
+        let delta = [entry("new.parquet", 3, vec![])];
         commit
             .check_total_bucket_conflicts(&base, &delta, &delta, &CommitKind::OVERWRITE)
             .unwrap();
@@ -5794,6 +5808,13 @@ mod tests {
         let diskann = test_global_index_file("diskann-0.index", 0, 0, 9);
         let mut btree = test_global_index_file("btree-0.index", 0, 5, 14);
         btree.index_type = "btree".to_string();
+        let meta = btree.global_index_meta.as_mut().unwrap();
+        meta.source_meta = Some(
+            crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                .unwrap()
+                .serialize(),
+        );
+        meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
         let added = vec![add_index_entry(diskann), add_index_entry(btree)];
         TableCommit::validate_added_global_index_overlap(&added)
             .expect("different index types on the same field must coexist within a commit");

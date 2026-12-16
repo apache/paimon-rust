@@ -63,7 +63,7 @@ impl TableCommit {
         for entry in current {
             if let Some((start, end)) = entry.file().row_id_range() {
                 ranges
-                    .entry((partition_key(entry.partition()), entry.bucket()))
+                    .entry((partition_key(entry.partition()).to_vec(), entry.bucket()))
                     .or_default()
                     .push(RowRange::new(start, end));
             }
@@ -90,7 +90,7 @@ impl TableCommit {
         for &entry in &additions {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
             if !ranges
-                .get(&(partition_key(&entry.partition), entry.bucket))
+                .get(&(partition_key(&entry.partition).to_vec(), entry.bucket))
                 .is_some_and(|ranges| {
                     let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
                     ranges.get(first).is_some_and(|range| {
@@ -237,7 +237,7 @@ fn router_key<'a>(
     meta: &crate::spec::GlobalIndexMeta,
 ) -> (Vec<u8>, i32, &'a str, i32, i64) {
     (
-        partition_key(&entry.partition),
+        partition_key(&entry.partition).to_vec(),
         entry.bucket,
         &entry.index_file.index_type,
         meta.index_field_id,
@@ -248,13 +248,5 @@ fn router_key<'a>(
 fn index_conflict(message: impl Into<String>) -> crate::Error {
     crate::Error::CommitConflict {
         message: message.into(),
-    }
-}
-
-fn partition_key(partition: &[u8]) -> Vec<u8> {
-    if is_empty_partition(partition) {
-        Vec::new()
-    } else {
-        partition.to_vec()
     }
 }

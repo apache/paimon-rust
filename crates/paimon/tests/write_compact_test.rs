@@ -376,8 +376,19 @@ async fn modes_without_compaction_retain_write_support() {
                 row_range_end: 0,
                 index_field_id: 0,
                 extra_field_ids: None,
-                source_meta: None,
-                index_meta: None,
+                source_meta: Some(
+                    paimon::spec::DataEvolutionIndexSourceMeta::new(1)
+                        .unwrap()
+                        .serialize(),
+                ),
+                index_meta: Some(
+                    paimon::btree::BTreeIndexMeta::new(
+                        Some(1i32.to_le_bytes().to_vec()),
+                        Some(1i32.to_le_bytes().to_vec()),
+                        false,
+                    )
+                    .serialize(),
+                ),
             }),
         });
     indexed

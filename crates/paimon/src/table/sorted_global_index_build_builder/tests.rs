@@ -3035,8 +3035,14 @@ async fn incremental_build_splits_gap_around_mid_coverage_indexed_hole() {
             row_range_end: hole_end,
             index_field_id: name_field_id,
             extra_field_ids: None,
-            source_meta: None,
-            index_meta: None,
+            source_meta: Some(
+                crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                    .unwrap()
+                    .serialize(),
+            ),
+            index_meta: Some(
+                BTreeIndexMeta::new(Some(b"e".to_vec()), Some(b"g".to_vec()), false).serialize(),
+            ),
         }),
     };
     let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);

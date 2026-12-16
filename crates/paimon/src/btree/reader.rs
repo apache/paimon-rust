@@ -130,12 +130,20 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 handle,
                 filter: OnceCell::new(),
             });
+        // Nulls live in a separate bitmap. A data block in a legacy file
+        // with two zero-length bounds proves the empty key is present.
+        let (min_key, max_key) = if meta.has_ambiguous_null_bounds() {
+            let key = (index.sst_reader.index_block().record_count() > 0).then(Vec::new);
+            (key.clone(), key)
+        } else {
+            (meta.first_key.clone(), meta.last_key.clone())
+        };
         Ok(Self {
             reader,
             index,
             null_bitmap: Box::new(OnceCell::new()),
-            min_key: meta.first_key.clone(),
-            max_key: meta.last_key.clone(),
+            min_key,
+            max_key,
             key_comparator,
             bloom_filter,
             cache: cache.content,

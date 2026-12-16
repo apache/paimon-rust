@@ -21,8 +21,9 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
-use crate::spec::GlobalIndexMeta;
+use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
+use crate::table::global_index_types::sorted_run_type;
 use std::borrow::Cow;
 
 mod sorted;
@@ -50,6 +51,27 @@ pub(super) enum IndexChanges<'a> {
 pub(super) enum IndexDomain {
     GlobalRowIds,
     PrimaryKeyLevel,
+}
+
+impl IndexDomain {
+    fn index_type(self, entry: &IndexManifestEntry) -> &str {
+        let kind = &entry.index_file.index_type;
+        match self {
+            Self::GlobalRowIds => global_index_identity_type(kind),
+            Self::PrimaryKeyLevel => kind,
+        }
+    }
+
+    // Java looks up factories by their lowercase identifiers. Also accept
+    // older mixed-case entries when comparing a retirement with the manifest.
+    fn canonical_file(self, entry: &IndexManifestEntry) -> Cow<'_, IndexFileMeta> {
+        let file = &entry.index_file;
+        let mut result = Cow::Borrowed(file);
+        if self.index_type(entry) != file.index_type {
+            result.to_mut().index_type.make_ascii_lowercase();
+        }
+        result
+    }
 }
 
 pub(super) struct ResolvedIndexes {
@@ -203,6 +225,7 @@ impl TableCommit {
             .filter(|entry| entry.kind == FileKind::Delete)
             .collect::<Vec<_>>();
         let mut retired_centroids = Vec::new();
+        let mut retired_runs = HashSet::new();
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -213,8 +236,8 @@ impl TableCommit {
             // removal must not discard metadata-only row-id reassignment.
             let position = all.iter().position(|entry| {
                 if global_index {
-                    entry.index_file.index_type == deletion.index_file.index_type
-                        && entry.index_file.file_name == deletion.index_file.file_name
+                    entry.index_file.file_name == deletion.index_file.file_name
+                        && domain.index_type(entry) == domain.index_type(deletion)
                 } else {
                     same_index_file_entry(entry, deletion)
                 }
@@ -224,7 +247,7 @@ impl TableCommit {
                 if global_index
                     && (!same_index_partition(&previous.partition, &deletion.partition)
                         || previous.bucket != deletion.bucket
-                        || previous.index_file != deletion.index_file)
+                        || domain.canonical_file(previous) != domain.canonical_file(deletion))
                 {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -235,10 +258,12 @@ impl TableCommit {
                     });
                 }
                 let retired = all.remove(position);
-                if domain == IndexDomain::GlobalRowIds
-                    && Descriptor::is_wrapped(&retired.index_file)
-                {
-                    retired_centroids.push(retired);
+                if domain == IndexDomain::GlobalRowIds {
+                    if Descriptor::is_wrapped(&retired.index_file) {
+                        retired_centroids.push(retired);
+                    } else if let Some(key) = sorted::run_key(deletion) {
+                        retired_runs.insert(key);
+                    }
                 }
             } else if global_index {
                 return Err(crate::Error::DataInvalid {
@@ -259,11 +284,30 @@ impl TableCommit {
         if !retired_centroids.is_empty() {
             centroid_index::check_complete_retirement(&retired_centroids, &all)?;
         }
+        // Every rotated file advertises the whole row range. Leaving one
+        // behind would hide the missing rows from both scans and rebuilds.
+        if !retired_runs.is_empty() {
+            for entry in &all {
+                if sorted::run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Cannot partially delete a sorted global index run. File '{}' would remain.",
+                            entry.index_file.file_name
+                        ),
+                        source: None,
+                    });
+                }
+            }
+        }
 
         let additions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
-            .cloned()
+            .map(|entry| IndexManifestEntry {
+                index_file: domain.canonical_file(entry).into_owned(),
+                partition: entry.partition.clone(),
+                ..*entry
+            })
             .collect::<Vec<_>>();
         let new_hash_keys: HashSet<(Vec<u8>, i32)> = additions
             .iter()
@@ -287,11 +331,7 @@ impl TableCommit {
             .chain(&additions)
             .filter(|entry| entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
         {
-            let partition = if is_empty_partition(&entry.partition) {
-                &[][..]
-            } else {
-                entry.partition.as_slice()
-            };
+            let partition = partition_key(&entry.partition);
             if !dv_names.insert((partition, entry.bucket, entry.index_file.file_name.as_str())) {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -334,7 +374,8 @@ impl TableCommit {
                     continue;
                 };
                 if retained_meta.index_field_id == added_meta.index_field_id
-                    && retained.index_file.index_type == added.index_file.index_type
+                    && global_index_identity_type(&retained.index_file.index_type)
+                        == global_index_identity_type(&added.index_file.index_type)
                     && same_extra_field_ids(
                         crate::table::centroid_index::index_identity_extra_fields(
                             &retained.index_file,
@@ -384,10 +425,19 @@ impl TableCommit {
         for entry in added_entries {
             let file = &entry.index_file;
             let Some(meta) = &file.global_index_meta else {
+                if sorted_run_type(&file.index_type).is_some() {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Missing global index metadata for sorted index file '{}'",
+                            file.file_name
+                        ),
+                        source: None,
+                    });
+                }
                 continue;
             };
             let identity = (
-                file.index_type.as_str(),
+                global_index_identity_type(&file.index_type),
                 meta.index_field_id,
                 centroid_index::index_identity_extra_fields(file).unwrap_or_default(),
             );
@@ -410,7 +460,7 @@ impl TableCommit {
                         return Err(global_index_overlap_error(left, left_meta, first, meta));
                     }
                 }
-                if matches!(first.index_file.index_type.as_str(), "btree" | "bitmap") {
+                if sorted_run_type(&first.index_file.index_type).is_some() {
                     if let Some(run) = SortedRun::prepare(run)? {
                         sorted_runs.push(run);
                     }
