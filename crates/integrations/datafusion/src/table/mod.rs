@@ -45,7 +45,9 @@ use crate::BlobReaderRegistry;
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 #[cfg(test)]
 use crate::filter_pushdown::build_pushed_predicate;
-use crate::filter_pushdown::{analyze_filters, classify_filter_pushdown};
+use crate::filter_pushdown::{
+    analyze_filters_with_spatial_envelope, classify_filter_pushdown_with_spatial_envelope,
+};
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 
@@ -53,6 +55,11 @@ mod object;
 pub(crate) use object::ObjectTableProvider;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+
+pub(crate) fn allows_spatial_envelope(table: &Table) -> bool {
+    let options = table.schema().core_options();
+    options.data_evolution_enabled() && !options.query_auth_enabled()
+}
 
 pub(crate) fn datafusion_read_fields(table: &Table) -> Vec<DataField> {
     let mut fields = table.schema().fields().to_vec();
@@ -565,9 +572,10 @@ impl TableProvider for PaimonTableProvider {
         let case_sensitive = true;
         // Plan splits eagerly so we know partition count upfront.
         let read_fields = datafusion_read_fields(&self.table);
+        let core_options = self.table.schema().core_options();
         // Row ID lookups use range pruning. Mixed predicates keep the regular
         // scan path and DataFusion evaluates the row ID filter on its results.
-        let filter_fields = if self.table.schema().core_options().data_evolution_enabled()
+        let filter_fields = if core_options.data_evolution_enabled()
             && filters.iter().all(|filter| {
                 filter
                     .column_refs()
@@ -578,7 +586,12 @@ impl TableProvider for PaimonTableProvider {
         } else {
             self.table.schema().fields()
         };
-        let filter_analysis = analyze_filters(filters, filter_fields, case_sensitive);
+        let filter_analysis = analyze_filters_with_spatial_envelope(
+            filters,
+            filter_fields,
+            case_sensitive,
+            allows_spatial_envelope(&self.table),
+        );
         let mut read_builder = self.table.new_read_builder();
         read_builder.with_case_sensitive(case_sensitive);
         if let Some(indices) = projection {
@@ -588,7 +601,7 @@ impl TableProvider for PaimonTableProvider {
                 .collect::<Vec<_>>();
             read_builder.with_read_type(read_type);
         }
-        if let Some(filter) = filter_analysis.pushed_predicate.clone() {
+        if let Some(filter) = filter_analysis.scan_predicate {
             read_builder.with_filter(filter);
         }
         let pushed_limit = limit.filter(|_| !filter_analysis.requires_residual);
@@ -680,12 +693,18 @@ impl TableProvider for PaimonTableProvider {
         // SQL reads resolve columns case-sensitively (see `scan`), so classify
         // pushdown the same way.
         let case_sensitive = true;
+        let allow_spatial_envelope = allows_spatial_envelope(&self.table);
+
         Ok(filters
             .iter()
             .map(|filter| {
-                classify_filter_pushdown(filter, &fields, case_sensitive, |predicate| {
-                    is_exact_read_filter(&self.table, predicate)
-                })
+                classify_filter_pushdown_with_spatial_envelope(
+                    filter,
+                    &fields,
+                    case_sensitive,
+                    allow_spatial_envelope,
+                    |predicate| is_exact_read_filter(&self.table, predicate),
+                )
             })
             .collect())
     }
