@@ -121,7 +121,13 @@ pub(crate) fn plan_merge(
             "Cannot execute MERGE INTO on a time-travel table".into(),
         ));
     }
-    let de = CoreOptions::new(table.schema().options()).data_evolution_enabled();
+    let options = CoreOptions::new(table.schema().options());
+    if let Some(key) = options.batch_window_option() {
+        return Err(DataFusionError::Plan(format!(
+            "MERGE INTO requires a full target snapshot and cannot use '{key}'"
+        )));
+    }
+    let de = options.data_evolution_enabled();
     if !table.schema().trimmed_primary_keys().is_empty() {
         return Err(DataFusionError::Plan(
             "MERGE INTO on primary-key tables without data-evolution is not supported".into(),

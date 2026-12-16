@@ -436,7 +436,7 @@ async fn primary_key_update_rejects_unsupported_targets_and_syntax() {
     assert_sql_error(
         &ctx,
         "UPDATE paimon.test_db.t SET v = 1",
-        "historical/incremental read options",
+        "incremental-between-timestamp",
     )
     .await;
     exec(&ctx, "RESET 'paimon.incremental-between-timestamp'").await;

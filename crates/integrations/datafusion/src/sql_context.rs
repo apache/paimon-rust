@@ -2141,7 +2141,7 @@ impl SQLContext {
     }
 
     /// Reject latest-table statement executors while a session-level
-    /// time-travel selector is active.
+    /// time-travel selector or batch window is active.
     ///
     /// These executors load the latest catalog table, while session reads
     /// resolve the selected snapshot schema. Silently ignoring the selector
@@ -2161,7 +2161,10 @@ impl SQLContext {
             SCAN_SNAPSHOT_ID_OPTION,
             SCAN_TAG_NAME_OPTION,
             SCAN_WATERMARK_OPTION,
-        ] {
+        ]
+        .into_iter()
+        .chain(CoreOptions::new(&options).batch_window_option())
+        {
             if options.contains_key(key) {
                 return Err(DataFusionError::Plan(format!(
                     "Cannot execute {operation} while time-travel option '{key}' is set; \
@@ -2694,6 +2697,7 @@ impl SQLContext {
             if options.table_type().map_err(to_datafusion_error)? != TableType::Table
                 || !table_schema.primary_keys().is_empty()
                 || options.has_time_travel_selector()
+                || options.batch_window_option().is_some()
                 || options.query_auth_enabled()
             {
                 return Err(DataFusionError::Plan(format!(

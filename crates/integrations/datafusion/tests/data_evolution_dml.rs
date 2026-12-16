@@ -22,6 +22,55 @@ use paimon_datafusion::SQLContext;
 
 const ALL_ROWS: &str = "SELECT id, value FROM paimon.test_db.t";
 
+#[tokio::test]
+async fn session_windows_cannot_widen_mutation_targets() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t (id INT, value INT) WITH (
+        'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+        'deletion-vectors.enabled'='true')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t (id, value) VALUES (1, 10)",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t (id, value) VALUES (2, 20)",
+    )
+    .await;
+    for (key, value) in [
+        ("incremental-between", "1,2"),
+        ("scan.file-creation-time-millis", "9999999999999"),
+        ("scan.creation-time-millis", "9999999999999"),
+    ] {
+        exec(&ctx, &format!("SET 'paimon.{key}' = '{value}'")).await;
+        for sql in [
+            "DELETE FROM paimon.test_db.t WHERE id = 1",
+            "UPDATE paimon.test_db.t SET value = 0 WHERE id = 1",
+            "MERGE INTO paimon.test_db.t t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN DELETE",
+        ] {
+            common::assert_sql_error(&ctx, sql, key).await;
+        }
+        exec(&ctx, &format!("RESET 'paimon.{key}'")).await;
+        assert_eq!(collect_id_value(&ctx, ALL_ROWS).await, [(1, 10), (2, 20)]);
+    }
+    // A stored option reaches the native table provider without a session override.
+    exec(
+        &ctx,
+        "ALTER TABLE paimon.test_db.t SET TBLPROPERTIES ('incremental-between' = '1,2')",
+    )
+    .await;
+    common::assert_sql_error(
+        &ctx,
+        "MERGE INTO paimon.test_db.t t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "incremental-between",
+    ).await;
+}
+
 async fn setup(index: &str) -> (tempfile::TempDir, SQLContext, &'static str) {
     let (tmp, ctx) = setup_sql_context().await;
     let (key_type, hit, miss, predicate) = match index {
