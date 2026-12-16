@@ -213,16 +213,21 @@ impl FileSystemCatalog {
 
     fn schema_manager(&self, identifier: &Identifier) -> Result<(String, SchemaManager)> {
         let parsed = identifier.parsed_object_name()?;
-        // System tables are resolved by the engine. A physical table operation
-        // must never turn a system-table suffix into a mutation of its base.
-        if parsed.system_table().is_some() {
-            return Err(Error::TableNotExist {
-                full_name: identifier.full_name(),
-            });
-        }
-        let base = Identifier::new(identifier.database(), parsed.table());
-        base.validate()?;
-        let path = self.table_path(&base);
+        // Only a branch selector redirects to the base table. Keep literal
+        // paths for legacy physical tables named e.g. "events$history".
+        let path = match (parsed.branch(), parsed.system_table()) {
+            (None, _) => self.table_path(identifier),
+            (Some(_), None) => {
+                let base = Identifier::new(identifier.database(), parsed.table());
+                base.validate()?;
+                self.table_path(&base)
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::TableNotExist {
+                    full_name: identifier.full_name(),
+                });
+            }
+        };
         let mut manager = SchemaManager::new(self.file_io.clone(), path.clone());
         if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
             manager = manager.with_branch(parsed.branch_or_default());
@@ -1193,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_table_suffixes_do_not_resolve_to_physical_tables() {
+    async fn system_table_suffixes_do_not_resolve_to_the_base_table() {
         let catalog = create_memory_catalog();
         catalog
             .create_database("d", false, HashMap::new())
