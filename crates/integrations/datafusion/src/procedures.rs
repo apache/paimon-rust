@@ -1028,7 +1028,7 @@ async fn proc_delete_branch(
         // separator-bearing name like `prod/schema` would otherwise slip past the
         // configured-branch guard (it is not literally `prod`) and recursively
         // delete the inner directory of a protected branch.
-        BranchManager::validate_branch_name(branch_name).map_err(to_datafusion_error)?;
+        BranchManager::validate_existing_branch_name(branch_name).map_err(to_datafusion_error)?;
         BranchManager::ensure_branch_deletable(options, branch_name)
             .map_err(to_datafusion_error)?;
         if let Some(identifier) = rest_identifier {
@@ -1057,7 +1057,7 @@ async fn proc_fast_forward(
     args: &HashMap<String, String>,
 ) -> DFResult<DataFrame> {
     let branch = require_arg(args, "branch")?;
-    BranchManager::validate_branch_name(branch).map_err(to_datafusion_error)?;
+    BranchManager::validate_existing_branch_name(branch).map_err(to_datafusion_error)?;
     let table = get_table(catalog, catalog_name, args).await?;
     // Fast-forwarding requires coordinated snapshot, schema and tag changes;
     // REST tables delegate those changes to the server.

@@ -309,14 +309,9 @@ impl PaimonCatalog {
     ) -> PyResult<PyTable> {
         let catalog = self.filesystem()?;
         let (id, branch) = resolved_table_identifier(&catalog_identifier(identifier)?, branch)?;
-        let table = paimon::table::Table::from_resolved_schema(
-            catalog.file_io().clone(),
-            id,
-            location,
-            decode(schema_json)?,
-            branch,
-        )
-        .map_err(to_catalog_py_err)?;
+        let table = catalog
+            .table_from_resolved_schema(id, location, decode(schema_json)?, branch)
+            .map_err(to_catalog_py_err)?;
         Ok(PyTable::new(Arc::new(table)))
     }
 
@@ -554,7 +549,7 @@ impl PaimonCatalog {
         &self,
         py: Python<'_>,
         identifier: &Bound<'_, PyAny>,
-        table_uuid: &str,
+        table_uuid: Option<&str>,
         base_snapshot_uuid: Option<&str>,
         snapshot_json: &str,
         statistics_json: &str,

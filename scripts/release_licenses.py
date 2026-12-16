@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -287,7 +288,17 @@ def verify_cargo_about(root: Path) -> None:
         )
 
 
+def cargo_features(root: Path, report: Report) -> list[str]:
+    """Use the same feature set for the wheel, its license texts and its NOTICE."""
+    if report.component != "python":
+        return []
+    with (root / report.manifest).with_name("pyproject.toml").open("rb") as source:
+        features = tomllib.load(source)["tool"]["maturin"].get("features", [])
+    return ["--features", " ".join(features)] if features else []
+
+
 def cargo_metadata(root: Path, report: Report) -> dict:
+    features = cargo_features(root, report)
     output = subprocess.check_output(
         [
             "cargo",
@@ -299,6 +310,7 @@ def cargo_metadata(root: Path, report: Report) -> dict:
             report.manifest,
             "--filter-platform",
             report.target,
+            *features,
         ],
         cwd=root,
         text=True,
@@ -313,6 +325,7 @@ def cargo_metadata(root: Path, report: Report) -> dict:
             report.manifest,
             "--target",
             report.target,
+            *features,
             "--edges",
             "normal",
             "--prefix",
@@ -347,6 +360,7 @@ def generate_base_report(root: Path, report: Report, output: Path) -> str:
             report.manifest,
             "--target",
             report.target,
+            *cargo_features(root, report),
             "--output-file",
             str(output),
             str(root / "about.hbs"),

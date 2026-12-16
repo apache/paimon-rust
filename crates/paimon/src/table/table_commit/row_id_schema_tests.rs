@@ -134,7 +134,7 @@ mod row_id_schema {
                 assert!(result
                     .unwrap_err()
                     .to_string()
-                    .contains("multiple MERGE INTO"));
+                    .contains("multiple 'MERGE INTO'"));
             } else {
                 result.unwrap();
             }

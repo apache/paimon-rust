@@ -39,6 +39,14 @@ Import native APIs such as `PaimonCatalog`, `Table`, and `Split` from
 and Python UDFs. Older imports of native types from `pypaimon_rust.datafusion`
 remain supported.
 
+## Vortex compatibility
+
+The wheels include Vortex for regular data files and dedicated vector files.
+As in Java, `vortex.write.edition` defaults to `core2025.10.0` for
+compatibility with Paimon 2.0 and 2.1. Select a newer edition only after all
+readers have been upgraded. Set `vortex.compact-encodings` to `true` to favor
+smaller files over read throughput.
+
 ## Creating a Catalog
 
 Use `PaimonCatalog` with a dictionary of options to create a catalog. The catalog type is determined by the `metastore` option (default: `filesystem`).

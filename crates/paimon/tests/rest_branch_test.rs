@@ -42,6 +42,32 @@ fn version_snapshot(id: i64) -> Value {
 }
 
 #[tokio::test]
+async fn commit_forwards_optional_table_and_base_snapshot_uuids_once() {
+    let id = Identifier::new("db", "t$branch_dev");
+    let snapshot = serde_json::from_value(version_snapshot(8)).unwrap();
+    for table_id in [None, Some("table-uuid")] {
+        for base in [None, Some("base-uuid")] {
+            let ctx = TestCatalog::new(vec![(StatusCode::OK, json!({"success": false}))]).await;
+            assert!(!ctx
+                .api
+                .commit_snapshot(&id, table_id, base, &snapshot, &[])
+                .await
+                .unwrap());
+            let requests = ctx.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::POST);
+            assert_eq!(
+                requests[0].body,
+                Some(json!({
+                    "tableId": table_id, "baseSnapshotUuid": base,
+                    "snapshot": snapshot, "statistics": [],
+                }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn rollback_instants_and_optional_guards_match_java() {
     use paimon::table::Instant;
     for instant in [Instant::snapshot(7), Instant::tag("release /一")] {

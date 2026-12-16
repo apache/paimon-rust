@@ -17,6 +17,7 @@
 
 //! Mirrors Java [SnapshotsTable](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/system/SnapshotsTable.java).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use crate::table::Table;
@@ -57,10 +58,15 @@ pub(super) fn snapshots_schema() -> SchemaRef {
 pub(super) async fn read(
     table: &Table,
     _projection: Option<&[usize]>,
-    _predicate: Option<&crate::spec::Predicate>,
+    predicate: Option<&crate::spec::Predicate>,
 ) -> Result<RecordBatch> {
     let sm = table.snapshot_manager();
-    let snapshots = sm.list_all().await?;
+    let snapshots = match predicate.and_then(extract_snapshot_id_filter) {
+        Some(SnapshotIdFilter::Empty) => Vec::new(),
+        Some(SnapshotIdFilter::Exact(ids)) => sm.list_by_ids(ids).await?,
+        Some(SnapshotIdFilter::Range { min, max }) => sm.list_in_range(min, max).await?,
+        None => sm.list_all().await?,
+    };
 
     let n = snapshots.len();
     let mut snapshot_ids = Vec::with_capacity(n);
@@ -120,4 +126,500 @@ pub(super) async fn read(
     )?;
 
     Ok(batch)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotIdFilter {
+    Empty,
+    Exact(BTreeSet<i64>),
+    Range { min: Option<i64>, max: Option<i64> },
+}
+
+impl SnapshotIdFilter {
+    fn from_range(min: Option<i64>, max: Option<i64>) -> Option<Self> {
+        match (min, max) {
+            (None, None) => None,
+            (Some(lo), Some(hi)) if lo > hi => Some(Self::Empty),
+            (Some(lo), Some(hi)) if lo == hi => {
+                let mut ids = BTreeSet::new();
+                ids.insert(lo);
+                Some(Self::Exact(ids))
+            }
+            (min, max) => Some(Self::Range { min, max }),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => Some(Self::Empty),
+            (Self::Exact(a), Self::Exact(b)) => {
+                let ids: BTreeSet<i64> = a.intersection(&b).copied().collect();
+                if ids.is_empty() {
+                    Some(Self::Empty)
+                } else {
+                    Some(Self::Exact(ids))
+                }
+            }
+            (Self::Exact(ids), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::Exact(ids)) => {
+                let filtered: BTreeSet<i64> = ids
+                    .into_iter()
+                    .filter(|&id| min.is_none_or(|lo| id >= lo) && max.is_none_or(|hi| id <= hi))
+                    .collect();
+                if filtered.is_empty() {
+                    Some(Self::Empty)
+                } else {
+                    Some(Self::Exact(filtered))
+                }
+            }
+            (
+                Self::Range {
+                    min: min_a,
+                    max: max_a,
+                },
+                Self::Range {
+                    min: min_b,
+                    max: max_b,
+                },
+            ) => {
+                let min = match (min_a, min_b) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let max = match (max_a, max_b) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                Self::from_range(min, max)
+            }
+        }
+    }
+
+    fn union(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Empty, other) | (other, Self::Empty) => Some(other),
+            (Self::Exact(mut a), Self::Exact(b)) => {
+                a.extend(b);
+                Some(Self::Exact(a))
+            }
+            (Self::Exact(ids), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::Exact(ids)) => {
+                let Some(&first) = ids.first() else {
+                    return Self::from_range(min, max);
+                };
+                let last = *ids.last().unwrap();
+                let new_min = min.map(|lo| lo.min(first));
+                let new_max = max.map(|hi| hi.max(last));
+                Self::from_range(new_min, new_max)
+            }
+            (
+                Self::Range {
+                    min: min_a,
+                    max: max_a,
+                },
+                Self::Range {
+                    min: min_b,
+                    max: max_b,
+                },
+            ) => {
+                let min = min_a.zip(min_b).map(|(a, b)| a.min(b));
+                let max = max_a.zip(max_b).map(|(a, b)| a.max(b));
+                Self::from_range(min, max)
+            }
+        }
+    }
+}
+
+fn datum_to_i64(datum: &crate::spec::Datum) -> Option<i64> {
+    use crate::spec::Datum;
+    match datum {
+        Datum::Long(v) => Some(*v),
+        Datum::Int(v) => Some(i64::from(*v)),
+        Datum::SmallInt(v) => Some(i64::from(*v)),
+        Datum::TinyInt(v) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+fn extract_snapshot_id_filter(predicate: &crate::spec::Predicate) -> Option<SnapshotIdFilter> {
+    use crate::spec::{Predicate, PredicateOperator};
+    match predicate {
+        Predicate::AlwaysFalse => Some(SnapshotIdFilter::Empty),
+        Predicate::AlwaysTrue => None,
+        Predicate::Leaf {
+            column,
+            op,
+            literals,
+            ..
+        } if column == "snapshot_id" => match op {
+            PredicateOperator::IsNull => Some(SnapshotIdFilter::Empty),
+            PredicateOperator::Eq => {
+                if literals.len() != 1 {
+                    return None;
+                }
+                let id = datum_to_i64(&literals[0])?;
+                let mut ids = BTreeSet::new();
+                ids.insert(id);
+                Some(SnapshotIdFilter::Exact(ids))
+            }
+            PredicateOperator::In => {
+                if literals.is_empty() {
+                    return Some(SnapshotIdFilter::Empty);
+                }
+                let ids: BTreeSet<i64> =
+                    literals.iter().map(datum_to_i64).collect::<Option<_>>()?;
+                if ids.is_empty() {
+                    Some(SnapshotIdFilter::Empty)
+                } else {
+                    Some(SnapshotIdFilter::Exact(ids))
+                }
+            }
+            PredicateOperator::Gt => {
+                if literals.len() != 1 {
+                    return None;
+                }
+                let v = datum_to_i64(&literals[0])?;
+                match v.checked_add(1) {
+                    Some(min) => Some(SnapshotIdFilter::Range {
+                        min: Some(min),
+                        max: None,
+                    }),
+                    None => Some(SnapshotIdFilter::Empty),
+                }
+            }
+            PredicateOperator::GtEq => {
+                if literals.len() != 1 {
+                    return None;
+                }
+                let v = datum_to_i64(&literals[0])?;
+                Some(SnapshotIdFilter::Range {
+                    min: Some(v),
+                    max: None,
+                })
+            }
+            PredicateOperator::Lt => {
+                if literals.len() != 1 {
+                    return None;
+                }
+                let v = datum_to_i64(&literals[0])?;
+                match v.checked_sub(1) {
+                    Some(max) => Some(SnapshotIdFilter::Range {
+                        min: None,
+                        max: Some(max),
+                    }),
+                    None => Some(SnapshotIdFilter::Empty),
+                }
+            }
+            PredicateOperator::LtEq => {
+                if literals.len() != 1 {
+                    return None;
+                }
+                let v = datum_to_i64(&literals[0])?;
+                Some(SnapshotIdFilter::Range {
+                    min: None,
+                    max: Some(v),
+                })
+            }
+            PredicateOperator::Between => {
+                if literals.len() != 2 {
+                    return None;
+                }
+                let lo = datum_to_i64(&literals[0])?;
+                let hi = datum_to_i64(&literals[1])?;
+                SnapshotIdFilter::from_range(Some(lo), Some(hi))
+            }
+            _ => None,
+        },
+        Predicate::And(children) => {
+            let mut acc: Option<SnapshotIdFilter> = None;
+            for child in children {
+                if let Some(child_filter) = extract_snapshot_id_filter(child) {
+                    acc = match acc {
+                        None => Some(child_filter),
+                        Some(existing) => existing.intersect(child_filter),
+                    };
+                    if matches!(acc, Some(SnapshotIdFilter::Empty)) {
+                        return acc;
+                    }
+                }
+            }
+            acc
+        }
+        Predicate::Or(children) => {
+            if children.is_empty() {
+                return Some(SnapshotIdFilter::Empty);
+            }
+            let mut acc: Option<SnapshotIdFilter> = None;
+            for child in children {
+                let child_filter = extract_snapshot_id_filter(child)?;
+                acc = match acc {
+                    None => Some(child_filter),
+                    Some(existing) => Some(existing.union(child_filter)?),
+                };
+            }
+            acc
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{
+        BigIntType, DataType as PaimonDataType, Datum, IntType, Predicate, PredicateOperator,
+        Schema as PaimonSchema, Snapshot, TableSchema,
+    };
+
+    fn snap_leaf(op: PredicateOperator, literals: Vec<Datum>) -> Predicate {
+        Predicate::Leaf {
+            column: "snapshot_id".into(),
+            index: 0,
+            data_type: PaimonDataType::BigInt(BigIntType::new()),
+            op,
+            literals,
+        }
+    }
+
+    fn other_leaf() -> Predicate {
+        Predicate::Leaf {
+            column: "commit_kind".into(),
+            index: 4,
+            data_type: PaimonDataType::Int(IntType::new()),
+            op: PredicateOperator::Eq,
+            literals: vec![Datum::String("APPEND".into())],
+        }
+    }
+
+    #[test]
+    fn extract_filter_eq_in_range_and_compound() {
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(PredicateOperator::Eq, vec![Datum::Long(5)])),
+            Some(SnapshotIdFilter::Exact(BTreeSet::from([5])))
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::In,
+                vec![Datum::Long(3), Datum::Long(1), Datum::Long(3)]
+            )),
+            Some(SnapshotIdFilter::Exact(BTreeSet::from([1, 3])))
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(PredicateOperator::In, vec![])),
+            Some(SnapshotIdFilter::Empty)
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(PredicateOperator::Gt, vec![Datum::Long(5)])),
+            Some(SnapshotIdFilter::Range {
+                min: Some(6),
+                max: None,
+            })
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::Gt,
+                vec![Datum::Long(i64::MAX)]
+            )),
+            Some(SnapshotIdFilter::Empty)
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(PredicateOperator::Lt, vec![Datum::Long(5)])),
+            Some(SnapshotIdFilter::Range {
+                min: None,
+                max: Some(4),
+            })
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::Lt,
+                vec![Datum::Long(i64::MIN)]
+            )),
+            Some(SnapshotIdFilter::Empty)
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::Between,
+                vec![Datum::Long(2), Datum::Long(4)]
+            )),
+            Some(SnapshotIdFilter::Range {
+                min: Some(2),
+                max: Some(4),
+            })
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::Between,
+                vec![Datum::Long(5), Datum::Long(5)]
+            )),
+            Some(SnapshotIdFilter::Exact(BTreeSet::from([5])))
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(
+                PredicateOperator::Between,
+                vec![Datum::Long(6), Datum::Long(4)]
+            )),
+            Some(SnapshotIdFilter::Empty)
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&snap_leaf(PredicateOperator::IsNull, vec![])),
+            Some(SnapshotIdFilter::Empty)
+        );
+        assert_eq!(
+            extract_snapshot_id_filter(&Predicate::AlwaysFalse),
+            Some(SnapshotIdFilter::Empty)
+        );
+
+        // AND: range + range + unrelated column
+        let and_pred = Predicate::And(vec![
+            snap_leaf(PredicateOperator::GtEq, vec![Datum::Long(2)]),
+            snap_leaf(PredicateOperator::LtEq, vec![Datum::Long(5)]),
+            other_leaf(),
+        ]);
+        assert_eq!(
+            extract_snapshot_id_filter(&and_pred),
+            Some(SnapshotIdFilter::Range {
+                min: Some(2),
+                max: Some(5),
+            })
+        );
+
+        // AND: contradictory range -> Empty
+        let empty_and = Predicate::And(vec![
+            snap_leaf(PredicateOperator::Gt, vec![Datum::Long(10)]),
+            snap_leaf(PredicateOperator::Lt, vec![Datum::Long(5)]),
+        ]);
+        assert_eq!(
+            extract_snapshot_id_filter(&empty_and),
+            Some(SnapshotIdFilter::Empty)
+        );
+
+        // OR: exact + exact -> union
+        let or_exact = Predicate::Or(vec![
+            snap_leaf(PredicateOperator::Eq, vec![Datum::Long(2)]),
+            snap_leaf(PredicateOperator::Eq, vec![Datum::Long(7)]),
+        ]);
+        assert_eq!(
+            extract_snapshot_id_filter(&or_exact),
+            Some(SnapshotIdFilter::Exact(BTreeSet::from([2, 7])))
+        );
+
+        // OR with unconstrained branch -> None (must scan all)
+        let or_unconstrained = Predicate::Or(vec![
+            snap_leaf(PredicateOperator::Eq, vec![Datum::Long(2)]),
+            other_leaf(),
+        ]);
+        assert_eq!(extract_snapshot_id_filter(&or_unconstrained), None);
+    }
+
+    async fn table_with_snapshots(table_name: &str, ids: &[i64], corrupt_ids: &[i64]) -> Table {
+        let file_io = crate::io::FileIO::from_path("memory:///")
+            .unwrap()
+            .build()
+            .unwrap();
+        let location = format!("memory:///{table_name}");
+        let schema = PaimonSchema::builder()
+            .column("id", PaimonDataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let schema = TableSchema::new(0, &schema);
+        file_io
+            .new_output(&format!("{location}/schema/schema-0"))
+            .unwrap()
+            .write(serde_json::to_vec(&schema).unwrap().into())
+            .await
+            .unwrap();
+        let table = Table::from_resolved_schema(
+            file_io.clone(),
+            crate::catalog::Identifier::new("default", table_name),
+            location,
+            schema,
+            "main",
+        )
+        .unwrap();
+        let sm = table.snapshot_manager();
+        for &id in ids {
+            let snap = Snapshot::builder()
+                .version(3)
+                .id(id)
+                .schema_id(0)
+                .base_manifest_list(format!("manifest-list-base-{id}"))
+                .delta_manifest_list(format!("manifest-list-delta-{id}"))
+                .commit_user("test-user".to_string())
+                .commit_identifier(id)
+                .commit_kind(crate::spec::CommitKind::APPEND)
+                .time_millis(1_700_000_000_000 + (id as u64) * 1000)
+                .build();
+            sm.commit_snapshot(&snap).await.unwrap();
+        }
+        for &id in corrupt_ids {
+            file_io
+                .new_output(&sm.snapshot_path(id))
+                .unwrap()
+                .write(bytes::Bytes::from_static(b"corrupt-json"))
+                .await
+                .unwrap();
+        }
+        table
+    }
+
+    fn batch_snapshot_ids(batch: &RecordBatch) -> Vec<i64> {
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        (0..col.len()).map(|i| col.value(i)).collect()
+    }
+
+    #[tokio::test]
+    async fn snapshots_system_table_pushes_down_snapshot_id_predicates() {
+        // Snapshot 1 and 5 are intentionally corrupt: if predicate pushdown did
+        // not prune them before reading, reading those files would fail.
+        let table = table_with_snapshots("snapshots_pushdown", &[2, 3, 4], &[1, 5]).await;
+
+        // Eq pushdown: reads only snapshot 3 (no list_all_ids, never touches 1 or 5)
+        let mut read = table.new_system_read("snapshots").unwrap();
+        read.with_filter(snap_leaf(PredicateOperator::Eq, vec![Datum::Long(3)]))
+            .unwrap();
+        assert_eq!(batch_snapshot_ids(&read.read().await.unwrap()), vec![3]);
+
+        // In pushdown including non-existent snapshot id 99
+        let mut read = table.new_system_read("snapshots").unwrap();
+        read.with_filter(snap_leaf(
+            PredicateOperator::In,
+            vec![Datum::Long(4), Datum::Long(2), Datum::Long(99)],
+        ))
+        .unwrap();
+        assert_eq!(batch_snapshot_ids(&read.read().await.unwrap()), vec![2, 4]);
+
+        // Range pushdown (BETWEEN 2 AND 4): skips corrupt 1 and 5
+        let mut read = table.new_system_read("snapshots").unwrap();
+        read.with_filter(snap_leaf(
+            PredicateOperator::Between,
+            vec![Datum::Long(2), Datum::Long(4)],
+        ))
+        .unwrap();
+        assert_eq!(
+            batch_snapshot_ids(&read.read().await.unwrap()),
+            vec![2, 3, 4]
+        );
+
+        // Compound AND pushdown (snapshot_id >= 3 AND snapshot_id < 5)
+        let mut read = table.new_system_read("snapshots").unwrap();
+        read.with_filter(Predicate::And(vec![
+            snap_leaf(PredicateOperator::GtEq, vec![Datum::Long(3)]),
+            snap_leaf(PredicateOperator::Lt, vec![Datum::Long(5)]),
+        ]))
+        .unwrap();
+        assert_eq!(batch_snapshot_ids(&read.read().await.unwrap()), vec![3, 4]);
+
+        // Contradictory predicate -> Empty (0 I/O, skips corrupt 1 and 5)
+        let mut read = table.new_system_read("snapshots").unwrap();
+        read.with_filter(Predicate::And(vec![
+            snap_leaf(PredicateOperator::Gt, vec![Datum::Long(4)]),
+            snap_leaf(PredicateOperator::Lt, vec![Datum::Long(2)]),
+        ]))
+        .unwrap();
+        assert!(batch_snapshot_ids(&read.read().await.unwrap()).is_empty());
+    }
 }

@@ -1267,13 +1267,31 @@ impl RESTApi {
 
     // ==================== Commit Operations ====================
 
-    /// Commit a snapshot for a table.
-    ///
-    /// Corresponds to Python `RESTApi.commit_snapshot`.
-    pub async fn commit_snapshot(
+    pub(crate) async fn commit_lock(
         &self,
         identifier: &Identifier,
         table_uuid: &str,
+        commit_user: &str,
+        suffix: &str,
+    ) -> Result<serde_json::Value> {
+        let database = identifier.database();
+        let table = identifier.object();
+        validate_resource_path(&[(database, "database name"), (table, "table name")])?;
+        let path = self.resource_paths.table(database, table);
+        let body = serde_json::json!({"tableId": table_uuid, "commitUser": commit_user});
+        self.client
+            .post(&format!("{path}/commit-lock{suffix}"), &body)
+            .await
+    }
+
+    /// Commit a snapshot for a table.
+    ///
+    /// Java RESTApi.commitSnapshot accepts a nullable table UUID. Pass the
+    /// UUID from the loaded table whenever available to guard against recreation.
+    pub async fn commit_snapshot<'a>(
+        &self,
+        identifier: &Identifier,
+        table_uuid: impl Into<Option<&'a str>>,
         base_snapshot_uuid: Option<&str>,
         snapshot: &Snapshot,
         statistics: &[PartitionStatistics],
@@ -1283,7 +1301,7 @@ impl RESTApi {
         validate_non_empty_multi(&[(database, "database name"), (table, "table name")])?;
         let path = self.resource_paths.commit_table(database, table);
         let request = serde_json::json!({
-            "tableId": table_uuid,
+            "tableId": table_uuid.into(),
             "baseSnapshotUuid": base_snapshot_uuid,
             "snapshot": snapshot,
             "statistics": statistics,

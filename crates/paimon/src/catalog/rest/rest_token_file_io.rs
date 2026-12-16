@@ -100,7 +100,8 @@ impl RESTTokenFileIO {
 
     pub(crate) async fn build_file_io(self: &Arc<Self>) -> Result<FileIO> {
         let file_io = self.current_file_io().await?;
-        Ok(file_io.with_provider(self.clone()))
+        let requires_parent_dir = file_io.requires_parent_dir_for_write();
+        Ok(file_io.with_internal_provider(self.clone(), requires_parent_dir))
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
@@ -311,6 +312,52 @@ mod tests {
             provider.merge_token_with_catalog_options(token.clone()),
             token
         );
+        server.abort();
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn test_rest_token_file_io_propagates_parent_dir_requirement() {
+        let (options, api, _, server) = token_api().await;
+        let oss_provider = Arc::new(
+            RESTTokenFileIO::new(
+                Identifier::new("database", "table"),
+                "oss://bucket/table".into(),
+                options.clone(),
+                api.clone(),
+                None,
+                file_io_cache(&options),
+            )
+            .with_initial_token(RESTToken::new(
+                HashMap::from([
+                    (OSS_ENDPOINT.into(), "https://oss.example.com".into()),
+                    ("fs.oss.accessKeyId".into(), "test-id".into()),
+                    ("fs.oss.accessKeySecret".into(), "test-key".into()),
+                ]),
+                i64::MAX,
+            )),
+        );
+        let oss_io = oss_provider.build_file_io().await.unwrap();
+        assert!(!oss_io.requires_parent_dir_for_write());
+
+        #[cfg(feature = "storage-fs")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fs_provider = Arc::new(
+                RESTTokenFileIO::new(
+                    Identifier::new("database", "table"),
+                    dir.path().to_string_lossy().into_owned(),
+                    options.clone(),
+                    api,
+                    None,
+                    file_io_cache(&options),
+                )
+                .with_initial_token(RESTToken::new(HashMap::new(), i64::MAX)),
+            );
+            let fs_io = fs_provider.build_file_io().await.unwrap();
+            assert!(fs_io.requires_parent_dir_for_write());
+        }
+
         server.abort();
     }
 

@@ -20,6 +20,7 @@
 //! Reference: [org.apache.paimon.catalog.FileSystemCatalog](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/FileSystemCatalog.java)
 
 use std::collections::HashMap;
+use std::path::{Component, Path};
 
 use crate::api::{GetTagResponse, PagedList};
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
@@ -45,6 +46,77 @@ const SCHEMA_PREFIX: &str = "schema-";
 
 fn make_path(parent: &str, child: &str) -> String {
     format!("{parent}/{child}")
+}
+
+fn is_local_file_warehouse(warehouse: &str) -> bool {
+    // Check the raw URI: URL parsing turns file:relative into file:///relative.
+    // Keep localhost for PyPaimon, but reject other authorities like Java FileIO.
+    match warehouse.strip_prefix("file://") {
+        Some(rest) => {
+            rest.is_empty()
+                || rest.starts_with('/')
+                || crate::io::localhost_file_uri_path(warehouse).is_some()
+        }
+        None => warehouse.starts_with("file:/"),
+    }
+}
+
+fn resolve_warehouse(warehouse: &str) -> Result<String> {
+    let path = Path::new(warehouse);
+    if path.is_absolute() {
+        return Ok(warehouse.to_owned());
+    }
+
+    // Java Path(String) treats a colon before the first slash as a scheme
+    // delimiter. Check the original spelling too, since URL parsing strips
+    // leading spaces and embedded tabs.
+    if let Some((scheme, _)) = warehouse
+        .split_once(':')
+        .filter(|(prefix, _)| !prefix.contains('/'))
+    {
+        if !url::Url::parse(warehouse).is_ok_and(|url| url.scheme().eq_ignore_ascii_case(scheme))
+            || (scheme.eq_ignore_ascii_case("file") && !is_local_file_warehouse(warehouse))
+        {
+            return Err(Error::ConfigInvalid {
+                message: format!("Invalid warehouse URI: {warehouse}"),
+            });
+        }
+        return Ok(warehouse.to_owned());
+    }
+
+    // Java CatalogFactory rejects an empty normalized path (e.g. a/..).
+    // Keep leading parents separate until we resolve against the working directory.
+    let mut parents = 0;
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    parents += 1;
+                }
+            }
+            _ => parts.push(component),
+        }
+    }
+    if parents == 0 && parts.is_empty() {
+        return Err(Error::ConfigInvalid {
+            message: "Warehouse path is empty after normalization".into(),
+        });
+    }
+
+    let mut root = std::env::current_dir().map_err(|err| Error::ConfigInvalid {
+        message: format!("Cannot resolve warehouse {warehouse}: {err}"),
+    })?;
+    for _ in 0..parents {
+        root.pop();
+    }
+    root.extend(parts);
+    root.into_os_string()
+        .into_string()
+        .map_err(|_| Error::ConfigInvalid {
+            message: "Absolute warehouse path is not valid UTF-8".into(),
+        })
 }
 
 /// Filesystem catalog implementation.
@@ -82,7 +154,9 @@ impl FileSystemCatalog {
     /// * `options` - Configuration options containing warehouse path and storage configs (S3, OSS, etc.)
     ///
     /// # Required Options
-    /// * `warehouse` - The root warehouse path (e.g., `/path/to/warehouse`, `s3://bucket/warehouse`)
+    /// * `warehouse` - The root warehouse path (e.g., `./warehouse`, `s3://bucket/warehouse`).
+    ///   Relative local paths are resolved when the catalog is created and must not
+    ///   normalize to an empty path. File URIs must be absolute and may use `localhost`.
     ///
     /// # Example
     /// ```ignore
@@ -101,13 +175,12 @@ impl FileSystemCatalog {
     /// let catalog = FileSystemCatalog::new(options)?;
     /// ```
     pub fn new(options: Options) -> crate::Result<Self> {
-        let warehouse =
-            options
-                .get(CatalogOptions::WAREHOUSE)
-                .cloned()
-                .context(ConfigInvalidSnafu {
-                    message: format!("Missing required option: {}", CatalogOptions::WAREHOUSE),
-                })?;
+        let warehouse = options
+            .get(CatalogOptions::WAREHOUSE)
+            .context(ConfigInvalidSnafu {
+                message: format!("Missing required option: {}", CatalogOptions::WAREHOUSE),
+            })?;
+        let warehouse = resolve_warehouse(warehouse)?;
 
         let local_cache = create_local_cache(&options)?;
         let mut file_io_builder =
@@ -256,8 +329,7 @@ impl FileSystemCatalog {
 
         let parsed = identifier.parsed_object_name()?;
         if let Some(branch) = parsed.branch() {
-            return Table::from_resolved_schema(
-                self.file_io.clone(),
+            return self.table_from_resolved_schema(
                 Identifier::new(identifier.database(), parsed.table()),
                 table_path,
                 schema,
@@ -270,7 +342,29 @@ impl FileSystemCatalog {
             table_path,
             schema,
             None,
-        ))
+        )
+        .with_filesystem_catalog(self))
+    }
+
+    /// Restore a resolved view without reloading the latest schema. Keep this
+    /// catalog's FileIO and allow BLOB views to look up their upstream tables.
+    pub fn table_from_resolved_schema(
+        &self,
+        identifier: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: impl Into<String>,
+    ) -> Result<Table> {
+        Ok(
+            Table::from_resolved_schema(
+                self.file_io.clone(),
+                identifier,
+                location,
+                schema,
+                branch,
+            )?
+            .with_filesystem_catalog(self),
+        )
     }
 
     async fn table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
@@ -283,8 +377,8 @@ impl FileSystemCatalog {
         Ok(table)
     }
 
-    // BranchManager operates on the table root, so the source tag and the
-    // scan options protecting a branch must also be resolved on main.
+    // Catalog create/drop operations target main. The table API can also
+    // use a selected branch as the source of a new sibling branch.
     async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
         let table = self.table_for_branch_change(identifier).await?;
         if !table.is_main_branch() {
@@ -301,7 +395,7 @@ impl FileSystemCatalog {
     /// Publish a complete schema only if another writer hasn't claimed its id.
     async fn save_table_schema(&self, table_path: &str, schema: &TableSchema) -> Result<bool> {
         self.file_io
-            .mkdirs(&self.schema_dir_path(table_path))
+            .mkdirs_for_write(&self.schema_dir_path(table_path))
             .await?;
         self.publish_schema(&self.schema_file_path(table_path, schema.id()), schema)
             .await
@@ -753,25 +847,7 @@ impl Catalog for FileSystemCatalog {
         from_tag: Option<&str>,
     ) -> Result<()> {
         let table = self.main_table_for_branch_change(identifier).await?;
-        let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
-        BranchManager::validate_branch_name(branch_name)?;
-        if manager.branch_exists(branch_name).await? {
-            return Err(Error::BranchAlreadyExist {
-                full_name: identifier.full_name(),
-                branch_name: branch_name.to_string(),
-            });
-        }
-        match from_tag {
-            Some(tag) => {
-                if !table.tag_manager().tag_exists(tag).await? {
-                    return Err(Error::TagNotExist {
-                        tag_name: tag.to_string(),
-                    });
-                }
-                manager.create_branch_from_tag(branch_name, tag).await
-            }
-            None => manager.create_branch(branch_name).await,
-        }
+        table.create_branch(branch_name, from_tag).await
     }
 
     async fn drop_branch(&self, identifier: &Identifier, branch_name: &str) -> Result<()> {
@@ -781,7 +857,7 @@ impl Catalog for FileSystemCatalog {
                 source: None,
             });
         }
-        BranchManager::validate_branch_name(branch_name)?;
+        BranchManager::validate_existing_branch_name(branch_name)?;
         let table = self.main_table_for_branch_change(identifier).await?;
         let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
         BranchManager::ensure_branch_deletable(table.schema().options(), branch_name)?;
@@ -1045,6 +1121,108 @@ mod tests {
         FileSystemCatalog::new(options).unwrap()
     }
 
+    #[tokio::test]
+    async fn relative_warehouse_resolves_before_creating_tables() {
+        for (input, expected) in [
+            ("local warehouse", "local warehouse"),
+            ("missing/../local:warehouse/", "local:warehouse"),
+        ] {
+            let dir = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, format!("./{name}/{input}"));
+            let catalog = FileSystemCatalog::new(options).unwrap();
+            let id = setup_table(&catalog, testing_schema()).await;
+            let table = catalog.get_table(&id).await.unwrap();
+            let root = dir.path().join(expected);
+            assert_eq!(catalog.warehouse(), root.to_str().unwrap());
+            assert_eq!(Path::new(table.location()), root.join("db.db/t"));
+            assert!(root.join("db.db/t/schema/schema-0").is_file());
+        }
+    }
+
+    #[test]
+    fn relative_warehouse_resolves_leading_parent() {
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.parent().unwrap();
+        let name = cwd.file_name().unwrap().to_str().unwrap();
+        for (warehouse, expected) in [
+            ("../warehouse".to_owned(), parent.join("warehouse")),
+            ("../missing/..".to_owned(), parent.to_path_buf()),
+            (format!("../{name}"), cwd.clone()),
+        ] {
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, warehouse);
+            let catalog = FileSystemCatalog::new(options).unwrap();
+            assert_eq!(Path::new(catalog.warehouse()), expected);
+        }
+    }
+
+    fn assert_invalid_warehouse(warehouse: &str) {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, warehouse);
+        assert!(
+            matches!(
+                FileSystemCatalog::new(options),
+                Err(Error::ConfigInvalid { .. })
+            ),
+            "expected an invalid warehouse for {warehouse:?}"
+        );
+    }
+
+    #[test]
+    fn warehouse_must_not_normalize_to_an_empty_path() {
+        for warehouse in ["", ".", "./", "a/..", "./a/b/../.."] {
+            assert_invalid_warehouse(warehouse);
+        }
+    }
+
+    #[test]
+    fn malformed_warehouse_schemes_are_rejected() {
+        for warehouse in [
+            "s3 ://bucket/wh",
+            "s3_storage://bucket/wh",
+            "://bucket/wh",
+            " file:///wh",
+            "fi\tle:///wh",
+        ] {
+            assert_invalid_warehouse(warehouse);
+        }
+    }
+
+    #[test]
+    fn file_warehouse_requires_an_absolute_local_path() {
+        for warehouse in [
+            "file:",
+            "file:warehouse",
+            "file:./warehouse",
+            "file:../warehouse",
+            "FILE:relative",
+            "file://myhost/path",
+            "file://myhost",
+            "file://localhost.example/warehouse",
+            "file://localhost:1234/warehouse",
+            "file://user@localhost/warehouse",
+        ] {
+            assert_invalid_warehouse(warehouse);
+        }
+    }
+
+    #[test]
+    fn warehouse_preserves_absolute_paths_and_uris() {
+        for warehouse in [
+            "/tmp/local warehouse",
+            "file:/tmp/local warehouse",
+            "file:///tmp/local warehouse",
+            "file://localhost/tmp/warehouse",
+            "file://LocalHost/tmp/warehouse",
+            "memory:/warehouse",
+            "s3://bucket/a/../warehouse",
+        ] {
+            assert_eq!(resolve_warehouse(warehouse).unwrap(), warehouse);
+        }
+    }
+
     #[test]
     fn test_filesystem_catalog_builds_local_cache_from_catalog_options() {
         let warehouse = TempDir::new().unwrap();
@@ -1272,6 +1450,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolved_readonly_tables_reject_branch_creation() {
+        for kind in ["object-table", "lance-table", "iceberg-table"] {
+            let catalog = create_memory_catalog();
+            let options = HashMap::from([("type".into(), kind.into())]);
+            let id = create_table_for_alter(&catalog, options).await;
+            let (path, schema) = catalog.fetch_table_schema(&id).await.unwrap();
+            let table =
+                Table::from_resolved_schema(catalog.file_io.clone(), id, path, schema, "main")
+                    .unwrap();
+
+            for tag in [None, Some("missing")] {
+                let result = table.create_branch("dev", tag).await;
+                assert!(
+                    matches!(result, Err(Error::Unsupported { .. })),
+                    "{kind}: {result:?}"
+                );
+            }
+            let branches = BranchManager::new(catalog.file_io.clone(), table.location().into());
+            assert!(!branches.branch_exists("dev").await.unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn fast_forward_publishes_schemas_and_snapshots_to_the_selected_branch() {
         let catalog = create_memory_catalog();
         let main = setup_table(&catalog, testing_schema()).await;
@@ -1358,6 +1559,79 @@ mod tests {
             ));
         }
         assert_eq!(catalog.list_branches(&main).await.unwrap(), ["dev"]);
+    }
+
+    #[tokio::test]
+    async fn table_create_branch_reads_the_selected_schema_snapshot_and_tag() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog
+            .create_tag(&main, "release", Some(1), false)
+            .await
+            .unwrap();
+        catalog.create_branch(&main, "dev", None).await.unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        catalog
+            .alter_table(
+                &dev,
+                vec![SchemaChange::set_option("source".into(), "dev".into())],
+                false,
+            )
+            .await
+            .unwrap();
+        let source = catalog.get_table(&dev).await.unwrap();
+        let mut snapshot = serde_json::to_value(
+            catalog
+                .get_table(&main)
+                .await
+                .unwrap()
+                .snapshot_manager()
+                .get_snapshot(1)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // Both branches have snapshot 1 and tag "release", with different schemas.
+        snapshot["schemaId"] = 1.into();
+        let snapshot = serde_json::from_value(snapshot).unwrap();
+        assert!(source
+            .snapshot_manager()
+            .commit_snapshot(&snapshot)
+            .await
+            .unwrap());
+        catalog
+            .create_tag(&dev, "release", Some(1), false)
+            .await
+            .unwrap();
+
+        source.create_branch("empty", None).await.unwrap();
+        source.create_branch("copy", Some("release")).await.unwrap();
+        let empty = catalog
+            .get_table(&main.with_branch("empty").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(empty.schema(), source.schema());
+        assert!(empty
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .is_none());
+        let copy = catalog
+            .get_table(&main.with_branch("copy").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(copy.schema(), source.schema());
+        assert_eq!(
+            copy.snapshot_manager().get_snapshot(1).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            copy.tag_manager().get("release").await.unwrap().unwrap(),
+            snapshot
+        );
+        assert_eq!(catalog.get_table(&main).await.unwrap().schema().id(), 0);
     }
 
     #[tokio::test]
