@@ -32,6 +32,7 @@ pub(super) enum IndexChanges<'a> {
         prepared: Option<&'a [IndexManifestEntry]>,
     },
     Direct {
+        base: &'a [ManifestEntry],
         entries: &'a [IndexManifestEntry],
         check_from_snapshot: Option<i64>,
     },
@@ -114,6 +115,7 @@ impl TableCommit {
             IndexChanges::Direct {
                 entries,
                 check_from_snapshot,
+                ..
             } => (entries, false, None, check_from_snapshot),
             IndexChanges::Overwrite {
                 entries,
@@ -154,6 +156,12 @@ impl TableCommit {
             }
         }
         let merged = Self::merge_index_entries(retained, &updates, IndexDomain::GlobalRowIds)?;
+        // Direct deletes capture index removals at planning time. A fast-forward
+        // can replace the index manifest without advancing the snapshot ID.
+        if let IndexChanges::Direct { base, .. } = changes {
+            self.check_retained_centroid_deletes(base, data_entries, &merged)
+                .await?;
+        }
         self.check_deletion_vector_references(latest_snapshot, data_entries, &updates, &merged)
             .await?;
         Ok(ResolvedIndexes {
