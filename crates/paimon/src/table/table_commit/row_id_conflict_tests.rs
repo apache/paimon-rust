@@ -240,7 +240,7 @@ async fn standalone_row_id_check_rejects_logical_changes_without_deleting_staged
         .await
         .unwrap_err();
     assert!(matches!(error, crate::Error::DataInvalid { .. }));
-    assert!(error.to_string().contains("multiple MERGE INTO"));
+    assert!(error.to_string().contains("multiple 'MERGE INTO'"));
     assert!(
         io.exists(path).await.unwrap(),
         "a failed check must retain prepared files"
@@ -312,11 +312,29 @@ async fn standalone_row_id_check_validates_baselines_and_accepts_compatible_sche
         .check_row_id_conflicts(&[message], 2, 1)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("multiple MERGE INTO"));
+    assert!(error.to_string().contains("multiple 'MERGE INTO'"));
     commit
         .check_row_id_conflicts(&[row_id_check_message("id-only.parquet", "id")], 2, 1)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn standalone_row_id_check_requires_every_intermediate_snapshot() {
+    let commit = row_id_check_history("memory:/standalone_missing_intermediate").await;
+    commit
+        .commit_with_identifier(vec![row_id_check_message("other.parquet", "id")], 3)
+        .await
+        .unwrap();
+    commit.snapshot_manager.delete_snapshot(2).await.unwrap();
+    let error = commit
+        .check_row_id_conflicts(&[row_id_check_message("staged.parquet", "name")], 3, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::Error::SnapshotNotExist { snapshot_id: 2 }
+    ));
 }
 
 #[tokio::test]
