@@ -77,7 +77,6 @@ impl StartupMode {
     /// Options a stream cannot honor fail instead of reading the latest state.
     fn resolve(options: &HashMap<String, String>) -> Result<Self> {
         let core = CoreOptions::new(options);
-        core.validate_scan_options()?;
         // A stream supports neither option, even next to a selector.
         for key in [
             "scan.file-creation-time-millis",
@@ -89,6 +88,7 @@ impl StartupMode {
                 });
             }
         }
+        core.validate_scan_options()?;
         let selector = core.try_time_travel_selector()?;
         let mode = options
             .get("scan.mode")
