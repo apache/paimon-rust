@@ -21,7 +21,8 @@
 use crate::catalog::DEFAULT_MAIN_BRANCH;
 use crate::io::FileIO;
 use crate::spec::Snapshot;
-use futures::future::try_join_all;
+use futures::{stream, StreamExt, TryStreamExt};
+use std::num::NonZeroUsize;
 use std::str;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -30,6 +31,13 @@ const SNAPSHOT_DIR: &str = "snapshot";
 const SNAPSHOT_PREFIX: &str = "snapshot-";
 const LATEST_HINT: &str = "LATEST";
 const EARLIEST_HINT: &str = "EARLIEST";
+
+/// Bound concurrent snapshot reads to CPU count, mirroring Java `SnapshotManager`.
+fn snapshot_read_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+}
 
 /// Manager for snapshot files and REST catalog snapshot resolution.
 ///
@@ -252,9 +260,80 @@ impl SnapshotManager {
     }
 
     /// List all snapshots sorted by id ascending.
+    ///
+    /// Reads snapshot files with bounded concurrency and skips snapshots that
+    /// disappear concurrently (e.g. due to snapshot expiration).
     pub async fn list_all(&self) -> crate::Result<Vec<Snapshot>> {
         let ids = self.list_all_ids().await?;
-        try_join_all(ids.into_iter().map(|id| self.get_snapshot(id))).await
+        self.load_snapshots_sorted(ids).await
+    }
+
+    /// Load snapshots for the given ids sorted by id ascending, skipping any
+    /// snapshot that does not exist (e.g. concurrently expired).
+    ///
+    /// Unlike [`Self::list_all`], this avoids listing the snapshot directory.
+    pub async fn list_by_ids(
+        &self,
+        snapshot_ids: impl IntoIterator<Item = i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
+        let mut ids: Vec<i64> = snapshot_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.load_snapshots_sorted(ids).await
+    }
+
+    /// List snapshots whose id falls within the inclusive `[min_id, max_id]`
+    /// bounds, sorted by id ascending.
+    ///
+    /// Reads matching snapshot files with bounded concurrency and skips
+    /// snapshots that disappear concurrently.
+    pub async fn list_in_range(
+        &self,
+        min_id: Option<i64>,
+        max_id: Option<i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
+        if let (Some(min), Some(max)) = (min_id, max_id) {
+            if min > max {
+                return Ok(Vec::new());
+            }
+        }
+        let ids: Vec<i64> = self
+            .list_all_ids()
+            .await?
+            .into_iter()
+            .filter(|&id| min_id.is_none_or(|min| id >= min) && max_id.is_none_or(|max| id <= max))
+            .collect();
+        self.load_snapshots_sorted(ids).await
+    }
+
+    async fn load_snapshots_sorted(&self, ids: Vec<i64>) -> crate::Result<Vec<Snapshot>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concurrency = snapshot_read_concurrency();
+        let results: Vec<Option<Snapshot>> = stream::iter(ids)
+            .map(|id| self.try_get_snapshot(id))
+            .buffered(concurrency)
+            .try_collect()
+            .await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Get a snapshot by id, returning `Ok(None)` if the snapshot does not exist.
+    pub async fn try_get_snapshot(&self, snapshot_id: i64) -> crate::Result<Option<Snapshot>> {
+        match self.get_snapshot(snapshot_id).await {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(crate::Error::SnapshotNotExist { .. }) => Ok(None),
+            Err(crate::Error::IoUnexpected { ref source, .. })
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Get a snapshot by id.
@@ -1433,6 +1512,85 @@ mod tests {
         let snaps = sm.list_all().await.unwrap();
         let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
         assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_try_get_snapshot_missing_returns_none() {
+        let (_, sm) = setup("memory:/test_try_get_snapshot").await;
+        sm.commit_snapshot(&test_snapshot(1)).await.unwrap();
+
+        assert_eq!(sm.try_get_snapshot(1).await.unwrap().unwrap().id(), 1);
+        assert!(sm.try_get_snapshot(99).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_by_ids_sorted_deduped_and_skips_missing() {
+        let (_, sm) = setup("memory:/test_list_by_ids").await;
+        for id in [1, 3, 5] {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+
+        let snaps = sm.list_by_ids([5, 2, 1, 5, 99, 3]).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![1, 3, 5]);
+        assert!(sm.list_by_ids(std::iter::empty()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_in_range_filters_bounds() {
+        let (_, sm) = setup("memory:/test_list_in_range").await;
+        for id in 1..=5 {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+
+        let ids = |snaps: Vec<Snapshot>| snaps.into_iter().map(|s| s.id()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(sm.list_in_range(Some(2), Some(4)).await.unwrap()),
+            vec![2, 3, 4]
+        );
+        assert_eq!(
+            ids(sm.list_in_range(Some(4), None).await.unwrap()),
+            vec![4, 5]
+        );
+        assert_eq!(
+            ids(sm.list_in_range(None, Some(2)).await.unwrap()),
+            vec![1, 2]
+        );
+        assert!(sm.list_in_range(Some(5), Some(2)).await.unwrap().is_empty());
+        assert_eq!(
+            ids(sm.list_in_range(None, None).await.unwrap()),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_snapshots_sorted_skips_deleted_snapshots() {
+        let (_, sm) = setup("memory:/test_skip_deleted").await;
+        for id in 1..=4 {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+        // Simulate snapshot 2 expiring after list_all_ids returned [1, 2, 3, 4].
+        sm.delete_snapshot(2).await.unwrap();
+
+        let snaps = sm.load_snapshots_sorted(vec![1, 2, 3, 4]).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_load_snapshots_sorted_propagates_corrupt_snapshot_error() {
+        let (file_io, sm) = setup("memory:/test_corrupt_snapshot").await;
+        sm.commit_snapshot(&test_snapshot(1)).await.unwrap();
+        let corrupt_path = sm.snapshot_path(2);
+        file_io
+            .new_output(&corrupt_path)
+            .unwrap()
+            .write(bytes::Bytes::from_static(b"not-valid-json"))
+            .await
+            .unwrap();
+
+        let err = sm.list_all().await.unwrap_err();
+        assert!(matches!(err, crate::Error::DataInvalid { .. }));
     }
 
     #[test]
