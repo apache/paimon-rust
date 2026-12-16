@@ -897,29 +897,6 @@ async fn test_delete_branch_preserves_scan_configured_branch() {
         bm.create_branch("prod").await.unwrap();
         bm.create_branch("tmp").await.unwrap();
 
-        for (source, from, to, message) in [
-            (table_name.to_string(), "prod", "archive", "configured as"),
-            (
-                format!("{table_name}$branch_tmp"),
-                "prod",
-                "archive",
-                "requires a main-branch source table",
-            ),
-            (table_name.to_string(), "tmp", "a$b", "SQL suffix delimiter"),
-        ] {
-            assert_sql_error(&sql_context, &format!(
-                "CALL sys.rename_branch(table => 'test_db.{source}', from_branch => '{from}', to_branch => '{to}')"
-            ), message).await;
-        }
-
-        assert_sql_error(
-            &sql_context,
-            &format!("CALL sys.delete_branch(table => 'test_db.{table_name}$branch_tmp', branch => 'prod')"),
-            "requires a main-branch source table",
-        )
-        .await;
-        assert!(bm.branch_exists("prod").await.unwrap());
-
         // The configured branch cannot be deleted, and the error names the option.
         assert_sql_error(
             &sql_context,

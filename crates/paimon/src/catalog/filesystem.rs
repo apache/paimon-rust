@@ -277,6 +277,11 @@ impl FileSystemCatalog {
     // scan options protecting a branch must also be resolved on main.
     async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
         let table = self.get_table(identifier).await?;
+        if table.schema().core_options().is_format_table() {
+            return Err(Error::Unsupported {
+                message: "Format tables do not support branches.".into(),
+            });
+        }
         if !table.is_main_branch() {
             return Err(Error::Unsupported {
                 message: format!(
@@ -293,11 +298,8 @@ impl FileSystemCatalog {
         self.file_io
             .mkdirs(&self.schema_dir_path(table_path))
             .await?;
-        let path = self.schema_file_path(table_path, schema.id());
-        // Recreating a dropped table reuses its entire metadata namespace.
-        let published = self.publish_schema(&path, schema).await?;
-        self.file_io.invalidate_cached_prefix(table_path).await?;
-        Ok(published)
+        self.publish_schema(&self.schema_file_path(table_path, schema.id()), schema)
+            .await
     }
 
     async fn publish_schema(&self, path: &str, schema: &TableSchema) -> Result<bool> {
@@ -486,8 +488,8 @@ impl Catalog for FileSystemCatalog {
 
         let table_path = self.table_path(identifier);
         if !self.table_exists(identifier).await? {
-            let creation = creation.into_validated()?;
             creation.validate_fields_for_create()?;
+            let creation = creation.into_validated()?;
             let creation =
                 if CoreOptions::new(creation.options()).table_type()? == TableType::ObjectTable {
                     ObjectTable::normalize_creation(&creation, &table_path)?
@@ -577,8 +579,6 @@ impl Catalog for FileSystemCatalog {
     ) -> Result<()> {
         identifier.validate()?;
         let (path, manager) = self.schema_manager(identifier)?;
-        let snapshots = crate::table::SnapshotManager::new(self.file_io.clone(), path)
-            .with_branch(&identifier.branch_name_or_default()?);
         // Match FileSystemSchemaManager.commitChanges. A concurrent change
         // wins the version, so re-apply against its result before publishing.
         loop {
@@ -591,37 +591,32 @@ impl Catalog for FileSystemCatalog {
                     })
                 };
             };
-            // RESET and column changes can rewrite options. In those cases
-            // preserve the explicit SET and compare the final schema below.
+            // Once a key changes, a SET matching the original value can undo
+            // an earlier SET or RESET and must stay in the batch.
             let mut changed_keys = HashSet::new();
-            let mut changed_columns = false;
             let mut batch = Vec::with_capacity(changes.len());
             for change in &changes {
                 if let Some((key, value)) = option_change(change) {
                     if !changed_keys.contains(key)
-                        && (!changed_columns
-                            || matches!(key, TABLE_TYPE_OPTION | "partition" | "primary-key"))
                         && value.is_some_and(|v| unchanged_option(&current, key, v))
                     {
                         continue;
                     }
                     changed_keys.insert(key);
-                } else if matches!(
-                    change,
-                    SchemaChange::RenameColumn { .. }
-                        | SchemaChange::AddColumn { .. }
-                        | SchemaChange::DropColumn { .. }
-                ) {
-                    changed_columns = true;
                 }
                 batch.push(change.clone());
             }
             if batch.is_empty() {
                 return Ok(());
             }
-            let mut has_snapshots = false;
             if !changed_keys.is_empty() {
-                has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
+                let mut snapshots =
+                    crate::table::SnapshotManager::new(self.file_io.clone(), path.clone());
+                let parsed = identifier.parsed_object_name()?;
+                if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
+                    snapshots = snapshots.with_branch(parsed.branch_or_default());
+                }
+                let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
                 for (key, value) in batch.iter().filter_map(option_change) {
                     check_alter_option(current.options(), key, value, has_snapshots)?;
                 }
@@ -629,46 +624,12 @@ impl Catalog for FileSystemCatalog {
             let next = current
                 .apply_changes(batch)
                 .map_err(|e| fill_table_name(e, identifier))?;
-            // Fallback keys and the canonical spelling must enforce the
-            // same transition on the effective option value.
-            if has_snapshots
-                && current.core_options().ignore_delete()
-                && !next.core_options().ignore_delete()
-            {
-                return Err(Error::Unsupported {
-                    message: "Cannot change ignore-delete from true to false.".into(),
-                });
-            }
-            if current.highest_field_id() == next.highest_field_id()
-                && current.to_schema() == next.to_schema()
-            {
-                return Ok(());
-            }
-            next.validate_resolved_structure()?;
-            let target = manager.schema_path(next.id());
-            let published = if current.partition_keys() != next.partition_keys()
-                || current.primary_keys().is_empty() != next.primary_keys().is_empty()
-            {
-                let catalog = self.clone();
-                let snapshots = snapshots.clone();
-                manager
-                    .with_initial_layout_lock(async move {
-                        if snapshots.get_latest_snapshot_id().await?.is_some() {
-                            return Err(Error::Unsupported {
-                                message: "Cannot change table keys after the first snapshot."
-                                    .into(),
-                            });
-                        }
-                        catalog.publish_schema(&target, &next).await
-                    })
+            if (current.highest_field_id() == next.highest_field_id()
+                && current.to_schema() == next.to_schema())
+                || self
+                    .publish_schema(&manager.schema_path(next.id()), &next)
                     .await?
-                    .ok_or_else(|| Error::Unsupported {
-                        message: "Concurrent first commit or key change. Retry ALTER TABLE.".into(),
-                    })?
-            } else {
-                self.publish_schema(&target, &next).await?
-            };
-            if published {
+            {
                 return Ok(());
             }
         }
@@ -789,26 +750,25 @@ impl Catalog for FileSystemCatalog {
         from_tag: Option<&str>,
     ) -> Result<()> {
         let table = self.main_table_for_branch_change(identifier).await?;
-        if table.schema().core_options().is_format_table() {
-            return Err(Error::Unsupported {
-                message: "Creating a branch requires a main-branch FileStoreTable".into(),
-            });
-        }
-        if branch_name.contains(crate::catalog::SYSTEM_TABLE_SPLITTER) {
-            return Err(Error::IdentifierInvalid {
-                message: format!(
-                    "Branch name '{branch_name}' cannot contain the SQL suffix delimiter '$'"
-                ),
-            });
-        }
         let manager = BranchManager::new(self.file_io.clone(), table.location().to_string());
-        if !manager.try_create_branch(branch_name, from_tag).await? {
+        BranchManager::validate_branch_name(branch_name)?;
+        if manager.branch_exists(branch_name).await? {
             return Err(Error::BranchAlreadyExist {
                 full_name: identifier.full_name(),
                 branch_name: branch_name.to_string(),
             });
         }
-        Ok(())
+        match from_tag {
+            Some(tag) => {
+                if !table.tag_manager().tag_exists(tag).await? {
+                    return Err(Error::TagNotExist {
+                        tag_name: tag.to_string(),
+                    });
+                }
+                manager.create_branch_from_tag(branch_name, tag).await
+            }
+            None => manager.create_branch(branch_name).await,
+        }
     }
 
     async fn drop_branch(&self, identifier: &Identifier, branch_name: &str) -> Result<()> {
@@ -960,14 +920,6 @@ fn check_alter_option(
             );
         }
     }
-    if value.is_some() && value == old {
-        return Ok(());
-    }
-    // Format tables can already have data without ever having a snapshot.
-    // Reinterpreting the directory layout would hide existing files.
-    if matches!(key, "partition" | "primary-key") && CoreOptions::new(options).is_format_table() {
-        return unsupported(format!("Cannot change '{key}' on a format table."));
-    }
     if key == TABLE_TYPE_OPTION
         || (matches!(
             key,
@@ -999,7 +951,6 @@ fn check_alter_option(
         | "blob-field"
         | "video-frame-field"
         | "blob-descriptor-field"
-        | crate::spec::BLOB_DESCRIPTOR_FIELD_FALLBACK
         | "blob-view-field"
         | "pk-clustering-override" => unsupported(format!("Change '{key}' is not supported yet.")),
         "bucket" if value.is_none() => unsupported("Cannot reset bucket.".into()),
@@ -1257,38 +1208,49 @@ mod tests {
     #[tokio::test]
     async fn branch_ddl_uses_its_own_schema_history() {
         let catalog = create_memory_catalog();
-        catalog
-            .create_database("d", false, HashMap::new())
-            .await
-            .unwrap();
-        let main = Identifier::new("d", "t");
-        let dev = Identifier::new("d", "t$branch_dev");
-        let schema = Schema::builder()
-            .column(
-                "id",
-                crate::spec::DataType::Int(crate::spec::IntType::new()),
-            )
-            .build()
-            .unwrap();
-        catalog.create_table(&main, schema, false).await.unwrap();
+        let main = setup_table(&catalog, two_column_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
         catalog.create_branch(&main, "dev", None).await.unwrap();
-        catalog
-            .alter_table(
-                &dev,
-                vec![SchemaChange::set_option("x".into(), "y".into())],
-                false,
-            )
-            .await
-            .unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        let set = |key: &str, value: &str| SchemaChange::set_option(key.into(), value.into());
+        let keys = vec![set("primary-key", "id,name"), set("partition", "name")];
+        assert!(matches!(
+            catalog.alter_table(&main, keys.clone(), false).await,
+            Err(Error::Unsupported { .. })
+        ));
+        catalog.alter_table(&dev, keys, false).await.unwrap();
         let branch = catalog.get_table(&dev).await.unwrap();
         assert_eq!(branch.branch(), "dev");
-        assert_eq!(branch.schema().options()["x"], "y");
-        assert!(!branch.schema().options().contains_key("branch"));
+        let schema = branch.schema();
+        assert_eq!(schema.primary_keys(), &["id", "name"]);
+        assert_eq!(schema.partition_keys(), &["name"]);
+        assert!(!schema.fields()[0].data_type().is_nullable());
+        for key in ["branch", "primary-key", "partition"] {
+            assert!(!schema.options().contains_key(key));
+        }
         assert_eq!(catalog.get_table(&main).await.unwrap().schema().id(), 0);
         catalog.drop_branch(&main, "dev").await.unwrap();
         assert!(matches!(
             catalog.get_table(&dev).await,
             Err(Error::TableNotExist { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn format_tables_do_not_support_branch_changes() {
+        let catalog = create_memory_catalog();
+        let id = create_table_for_alter(
+            &catalog,
+            HashMap::from([("type".into(), "format-table".into())]),
+        )
+        .await;
+        assert!(matches!(
+            catalog.create_branch(&id, "dev", None).await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.drop_branch(&id, "dev").await,
+            Err(Error::Unsupported { .. })
         ));
     }
 
@@ -1372,283 +1334,6 @@ mod tests {
                 .unwrap();
             assert_eq!(table.schema().id(), 0);
         }
-    }
-
-    #[tokio::test]
-    async fn recreating_a_table_evicts_cached_schema_history() {
-        let (_dir, other) = create_test_catalog();
-        let id = setup_table(&other, testing_schema()).await;
-        let mut options = other.options.clone();
-        options.set(CatalogOptions::LOCAL_CACHE_ENABLED, "true");
-        let cached = FileSystemCatalog::new(options).unwrap();
-        let change = || vec![SchemaChange::set_option("x".into(), "1".into())];
-        for version in 0..=1 {
-            if version == 1 {
-                other.alter_table(&id, change(), false).await.unwrap();
-            }
-            let old = cached.get_table(&id).await.unwrap();
-            assert_eq!(old.schema().id(), version);
-            assert_eq!(old.schema().fields()[0].name(), "id");
-        }
-        other.drop_table(&id, false).await.unwrap();
-        let new_schema = Schema::builder()
-            .column("new_id", DataType::Int(IntType::new()))
-            .build()
-            .unwrap();
-        other.create_table(&id, new_schema, false).await.unwrap();
-        assert_eq!(
-            cached.get_table(&id).await.unwrap().schema().fields()[0].name(),
-            "new_id"
-        );
-        other.alter_table(&id, change(), false).await.unwrap();
-        let set = SchemaChange::set_option("y".into(), "2".into());
-        cached.alter_table(&id, vec![set], false).await.unwrap();
-        let live = other.get_table(&id).await.unwrap();
-        assert_eq!(live.schema().id(), 2);
-        assert_eq!(live.schema().fields()[0].name(), "new_id");
-    }
-
-    #[tokio::test]
-    async fn concurrent_branch_creators_publish_one_tag_and_its_snapshot() {
-        let (_dir, catalog) = create_test_catalog();
-        let other = FileSystemCatalog::new(catalog.options.clone()).unwrap();
-        let main = setup_table(&catalog, testing_schema()).await;
-        for (id, tag) in [(1, "first"), (2, "second")] {
-            commit_test_snapshot(&catalog, &main, id).await;
-            catalog
-                .create_tag(&main, tag, Some(id), false)
-                .await
-                .unwrap();
-        }
-        let (a, b) = tokio::join!(
-            catalog.create_branch(&main, "dev", Some("first")),
-            other.create_branch(&main, "dev", Some("second")),
-        );
-        let (name, id) = match (a, b) {
-            (Ok(()), Err(Error::BranchAlreadyExist { .. })) => ("first", 1),
-            (Err(Error::BranchAlreadyExist { .. }), Ok(())) => ("second", 2),
-            result => panic!("expected a single creator, got {result:?}"),
-        };
-        let dev = catalog
-            .get_table(&Identifier::new("db", "t$branch_dev"))
-            .await
-            .unwrap();
-        assert_eq!(dev.tag_manager().list_all_names().await.unwrap(), [name]);
-        assert_eq!(dev.snapshot_manager().list_all_ids().await.unwrap(), [id]);
-        catalog.drop_branch(&main, "dev").await.unwrap();
-        other.create_branch(&main, "dev", None).await.unwrap();
-        assert_eq!(catalog.list_branches(&main).await.unwrap(), ["dev"]);
-    }
-
-    #[tokio::test]
-    async fn reject_unaddressable_branches_and_format_tables() {
-        let catalog = create_memory_catalog();
-        let main = setup_table(&catalog, testing_schema()).await;
-        assert!(matches!(
-            catalog.create_branch(&main, "v$1", None).await,
-            Err(Error::IdentifierInvalid { .. })
-        ));
-        assert!(catalog.list_branches(&main).await.unwrap().is_empty());
-
-        let format = Identifier::new("db", "format");
-        let schema = Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .option("type", "format-table")
-            .option("file.format", "parquet")
-            .build()
-            .unwrap();
-        catalog.create_table(&format, schema, false).await.unwrap();
-        assert!(matches!(
-            catalog.create_branch(&format, "dev", None).await,
-            Err(Error::Unsupported { .. })
-        ));
-        assert!(catalog.list_branches(&format).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn alter_on_empty_branch_normalizes_primary_and_partition_keys() {
-        let catalog = create_memory_catalog();
-        let main = setup_table(&catalog, two_column_schema()).await;
-        let dev = Identifier::new("db", "t$branch_dev");
-        catalog.create_branch(&main, "dev", None).await.unwrap();
-        let set = |k: &str, v: &str| SchemaChange::set_option(k.into(), v.into());
-        for bad in [set("primary-key", "unknown"), set("partition", "id,id")] {
-            assert!(matches!(
-                catalog.alter_table(&dev, vec![bad], false).await,
-                Err(Error::ConfigInvalid { .. })
-            ));
-        }
-        catalog
-            .alter_table(
-                &dev,
-                vec![
-                    set("primary-key", "id,name"),
-                    set("partition", "name"),
-                    set("bucket", "2"),
-                ],
-                false,
-            )
-            .await
-            .unwrap();
-        let table = catalog.get_table(&dev).await.unwrap();
-        let schema = table.schema();
-        assert_eq!(schema.id(), 1);
-        assert_eq!(schema.primary_keys(), &["id", "name"]);
-        assert_eq!(schema.partition_keys(), &["name"]);
-        assert!(!schema.options().contains_key("primary-key"));
-        assert!(!schema.options().contains_key("partition"));
-        assert!(schema
-            .fields()
-            .iter()
-            .all(|field| !field.data_type().is_nullable()));
-        assert_eq!(catalog.get_table(&main).await.unwrap().schema().id(), 0);
-    }
-
-    #[tokio::test]
-    async fn altering_bucket_mode_compares_parsed_counts() {
-        for (initial, next) in [("4", "-01"), ("-01", "4")] {
-            let catalog = create_memory_catalog();
-            let schema = Schema::builder()
-                .column("id", DataType::Int(IntType::new()))
-                .primary_key(["id"])
-                .option("bucket", initial)
-                .build()
-                .unwrap();
-            let id = setup_table(&catalog, schema).await;
-            give_the_table_a_snapshot(&catalog, &id).await;
-            let set = SchemaChange::set_option("bucket".into(), next.into());
-            assert!(matches!(
-                catalog.alter_table(&id, vec![set], false).await,
-                Err(Error::Unsupported { .. })
-            ));
-            assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn first_snapshot_and_partition_alter_cannot_both_win() {
-        let (_dir, catalog) = create_test_catalog();
-        let main = setup_table(&catalog, testing_schema()).await;
-        let other = FileSystemCatalog::new(catalog.options.clone()).unwrap();
-        for i in 0..4 {
-            let name = format!("race{i}");
-            catalog.create_branch(&main, &name, None).await.unwrap();
-            let id = main.with_branch(&name).unwrap();
-            let table = other.get_table(&id).await.unwrap();
-            let snapshots = table.snapshot_manager();
-            let snapshot = test_snapshot(1);
-            let change = SchemaChange::set_option("partition".into(), "id".into());
-            let (write, alter) = tokio::join!(
-                snapshots.commit_snapshot(&snapshot),
-                catalog.alter_table(&id, vec![change], false),
-            );
-            let committed = write.unwrap();
-            assert_ne!(committed, alter.is_ok(), "{alter:?}");
-            let current = catalog.get_table(&id).await.unwrap();
-            assert_eq!(current.schema().partition_keys().is_empty(), committed);
-            assert_eq!(
-                snapshots.get_latest_snapshot_id().await.unwrap().is_some(),
-                committed
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn first_write_prepared_before_a_key_change_is_rejected() {
-        use arrow_array::{Int32Array, RecordBatch};
-        for key in ["partition", "primary-key"] {
-            let catalog = create_memory_catalog();
-            let id = setup_table(&catalog, testing_schema()).await;
-            let table = catalog.get_table(&id).await.unwrap();
-            let builder = table.new_write_builder();
-            let mut writer = builder.new_write().unwrap();
-            let batch = RecordBatch::try_new(
-                crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
-                vec![Arc::new(Int32Array::from(vec![1]))],
-            )
-            .unwrap();
-            writer.write_arrow_batch(&batch).await.unwrap();
-            let messages = writer.prepare_commit().await.unwrap();
-            let change = SchemaChange::set_option(key.into(), "id".into());
-            catalog.alter_table(&id, vec![change], false).await.unwrap();
-            let err = builder.new_commit().commit(messages).await.unwrap_err();
-            assert!(err.to_string().contains("keys changed"), "{err}");
-            assert_eq!(
-                table
-                    .snapshot_manager()
-                    .get_latest_snapshot_id()
-                    .await
-                    .unwrap(),
-                None
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn format_table_layout_cannot_change_without_snapshots() {
-        let catalog = create_memory_catalog();
-        let schema = Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .option("type", "format-table")
-            .option("file.format", "parquet")
-            .build()
-            .unwrap();
-        let id = setup_table(&catalog, schema).await;
-        for key in ["partition", "primary-key"] {
-            let change = SchemaChange::set_option(key.into(), "id".into());
-            assert!(matches!(
-                catalog.alter_table(&id, vec![change], false).await,
-                Err(Error::Unsupported { .. })
-            ));
-        }
-        assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
-    }
-
-    #[tokio::test]
-    async fn fallback_options_cannot_bypass_immutable_options() {
-        let catalog = create_memory_catalog();
-        let schema = Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .primary_key(["id"])
-            .option("bucket", "2")
-            .option("deduplicate.ignore-delete", "true")
-            .build()
-            .unwrap();
-        let id = setup_table(&catalog, schema).await;
-        give_the_table_a_snapshot(&catalog, &id).await;
-        for change in [
-            SchemaChange::remove_option("deduplicate.ignore-delete".into()),
-            SchemaChange::set_option("ignore-delete".into(), "false".into()),
-            SchemaChange::set_option("blob.stored-descriptor-fields".into(), "id".into()),
-        ] {
-            assert!(matches!(
-                catalog.alter_table(&id, vec![change], false).await,
-                Err(Error::Unsupported { .. })
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_sequence_field_after_column_renames_is_preserved() {
-        let catalog = create_memory_catalog();
-        let schema = Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .column("seq", DataType::Int(IntType::new()))
-            .column("replacement", DataType::Int(IntType::new()))
-            .primary_key(["id"])
-            .option("bucket", "2")
-            .option("sequence.field", "seq")
-            .build()
-            .unwrap();
-        let id = setup_table(&catalog, schema).await;
-        let changes = vec![
-            SchemaChange::rename_column("seq".into(), "old_seq".into()),
-            SchemaChange::rename_column("replacement".into(), "seq".into()),
-            SchemaChange::set_option("sequence.field".into(), "seq".into()),
-        ];
-        catalog.alter_table(&id, changes, false).await.unwrap();
-        let table = catalog.get_table(&id).await.unwrap();
-        assert_eq!(table.schema().options()["sequence.field"], "seq");
     }
 
     #[tokio::test]
@@ -2030,26 +1715,12 @@ mod tests {
     /// Give the table a first snapshot, so a test can assert that a rejection does
     /// not depend on whether one exists.
     async fn give_the_table_a_snapshot(catalog: &FileSystemCatalog, identifier: &Identifier) {
-        commit_test_snapshot(catalog, identifier, 1).await;
-    }
-
-    async fn commit_test_snapshot(catalog: &FileSystemCatalog, identifier: &Identifier, id: i64) {
+        use crate::spec::{CommitKind, Snapshot};
         use crate::table::SnapshotManager;
         let table_path = catalog.table_path(identifier);
-        assert!(
-            SnapshotManager::new(catalog.file_io.clone(), table_path)
-                .commit_snapshot(&test_snapshot(id))
-                .await
-                .unwrap(),
-            "the fixture snapshot must win its version"
-        );
-    }
-
-    fn test_snapshot(id: i64) -> Snapshot {
-        use crate::spec::CommitKind;
-        Snapshot::builder()
+        let snapshot = Snapshot::builder()
             .version(3)
-            .id(id)
+            .id(1)
             .schema_id(0)
             .base_manifest_list("base-list".to_string())
             .delta_manifest_list("delta-list".to_string())
@@ -2057,7 +1728,14 @@ mod tests {
             .commit_identifier(0)
             .commit_kind(CommitKind::APPEND)
             .time_millis(1000)
-            .build()
+            .build();
+        assert!(
+            SnapshotManager::new(catalog.file_io.clone(), table_path)
+                .commit_snapshot(&snapshot)
+                .await
+                .unwrap(),
+            "the fixture snapshot must be the table's first"
+        );
     }
 
     #[tokio::test]
@@ -2373,6 +2051,17 @@ mod tests {
             .await
             .unwrap();
         identifier
+    }
+
+    #[test]
+    fn alter_bucket_compares_parsed_counts() {
+        for (old, new) in [("4", "-01"), ("-01", "4")] {
+            let options = HashMap::from([("bucket".into(), old.into())]);
+            assert!(matches!(
+                check_alter_option(&options, "bucket", Some(new), true),
+                Err(Error::Unsupported { .. })
+            ));
+        }
     }
 
     #[tokio::test]
@@ -3477,30 +3166,6 @@ mod tests {
         assert_eq!(field.data_type(), &non_nullable_type);
         assert_eq!(field.default_value(), Some(default));
         changed.new_write_builder().new_write().unwrap();
-    }
-
-    #[tokio::test]
-    async fn wire_schema_defaults_are_checked_after_vector_promotion() {
-        use crate::spec::{ArrayType, FloatType};
-        let catalog = create_memory_catalog();
-        catalog
-            .create_database("db", false, HashMap::new())
-            .await
-            .unwrap();
-        let id = Identifier::new("db", "v");
-        let array = DataType::Array(ArrayType::new(DataType::Float(FloatType::new())));
-        let field = DataField::new(0, "v".into(), array)
-            .with_description(Some("__VECTOR_FIELD;3".into()))
-            .with_default_value(Some("[1,2,3]".into()));
-        let schema = serde_json::from_value(serde_json::json!({
-            "fields": [field], "partitionKeys": [], "primaryKeys": [], "options": {}
-        }))
-        .unwrap();
-        let result = catalog.create_table(&id, schema, false).await;
-        assert!(
-            matches!(result, Err(Error::DataInvalid { message, .. }) if message.contains("Unsupported default value"))
-        );
-        assert!(!catalog.table_exists(&id).await.unwrap());
     }
 
     #[tokio::test]

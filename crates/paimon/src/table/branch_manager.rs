@@ -34,11 +34,6 @@ const SCAN_PRIMARY_BRANCH: &str = "scan.primary-branch";
 const BRANCH_DIR: &str = "branch";
 const BRANCH_PREFIX: &str = "branch-";
 
-enum BranchSource<'a> {
-    Main { tag: Option<&'a str> },
-    Rename(&'a str),
-}
-
 /// Manager for branch directories using unified FileIO.
 ///
 /// Branches are stored as sub-directories at `{table_path}/branch/branch-{name}`.
@@ -82,14 +77,6 @@ impl BranchManager {
         format!("{}/", self.branch_path(branch_name))
     }
 
-    #[cfg(feature = "storage-fs")]
-    fn local_branch_directory(&self) -> Option<std::path::PathBuf> {
-        let (op, relative) = self.file_io.create_static(&self.branch_directory()).ok()?;
-        (op.info().scheme() == "fs").then(|| {
-            std::path::Path::new(&op.info().root()).join(opendal::raw::normalize_path(&relative))
-        })
-    }
-
     /// Validate branch name format.
     ///
     /// Rules:
@@ -127,7 +114,7 @@ impl BranchManager {
     /// Validate branch name and ensure it does not already exist.
     pub async fn validate_branch(&self, branch_name: &str) -> crate::Result<()> {
         Self::validate_branch_name(branch_name)?;
-        if self.file_io.exists(&self.branch_dir(branch_name)).await? {
+        if self.branch_exists(branch_name).await? {
             return Err(crate::Error::DataInvalid {
                 message: format!("Branch name '{}' already exists.", branch_name),
                 source: None,
@@ -138,24 +125,7 @@ impl BranchManager {
 
     /// Check if a branch exists.
     pub async fn branch_exists(&self, branch_name: &str) -> crate::Result<bool> {
-        Ok(self.file_io.exists(&self.branch_dir(branch_name)).await?
-            && !self.is_creating(branch_name).await?)
-    }
-
-    async fn is_creating(&self, branch_name: &str) -> crate::Result<bool> {
-        let schema = SchemaManager::new(self.file_io.clone(), self.branch_path(branch_name));
-        self.file_io.exists(&schema.branch_creation_marker()).await
-    }
-
-    async fn published_branches(&self, names: Vec<String>) -> crate::Result<Vec<String>> {
-        let mut published = Vec::new();
-        for name in names {
-            if !self.is_creating(&name).await? {
-                published.push(name);
-            }
-        }
-        published.sort_unstable();
-        Ok(published)
+        self.file_io.exists(&self.branch_dir(branch_name)).await
     }
 
     /// List all branch names sorted ascending. Returns an empty vector when the
@@ -166,32 +136,30 @@ impl BranchManager {
         // directory slash. It turns two distinct branch names, "dev" and
         // "dev ", into "dev". Preserve the directory entries verbatim.
         #[cfg(feature = "storage-fs")]
-        if let Some(path) = self.local_branch_directory() {
-            use opendal::raw::new_std_io_error;
-            let mut entries = match tokio::fs::read_dir(path).await {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(new_std_io_error(e).into()),
-            };
-            let mut names = Vec::new();
-            while let Some(entry) = entries.next_entry().await.map_err(new_std_io_error)? {
-                if let Some(name) = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .strip_prefix(BRANCH_PREFIX)
-                {
-                    if entry.file_type().await.map_err(new_std_io_error)?.is_dir() {
-                        names.push(name.to_string());
+        if let Ok((op, relative)) = self.file_io.create_static(&branch_dir) {
+            if op.info().scheme() == "fs" {
+                use opendal::raw::{new_std_io_error, normalize_path};
+                let path = std::path::Path::new(&op.info().root()).join(normalize_path(&relative));
+                let mut entries = match tokio::fs::read_dir(path).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(new_std_io_error(e).into()),
+                };
+                let mut names = Vec::new();
+                while let Some(entry) = entries.next_entry().await.map_err(new_std_io_error)? {
+                    if let Some(name) = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix(BRANCH_PREFIX)
+                    {
+                        if entry.file_type().await.map_err(new_std_io_error)?.is_dir() {
+                            names.push(name.to_string());
+                        }
                     }
                 }
-            }
-            #[cfg(unix)]
-            {
                 names.sort_unstable();
                 return Ok(names);
             }
-            #[cfg(not(unix))]
-            return self.published_branches(names).await;
         }
         let statuses = match self.file_io.list_status(&branch_dir).await {
             Ok(s) => s,
@@ -202,7 +170,7 @@ impl BranchManager {
             }
             Err(e) => return Err(e),
         };
-        let names: Vec<String> = statuses
+        let mut names: Vec<String> = statuses
             .into_iter()
             .filter(|s| s.is_dir)
             .filter_map(|s| {
@@ -212,12 +180,21 @@ impl BranchManager {
                     .map(str::to_string)
             })
             .collect();
-        self.published_branches(names).await
+        names.sort_unstable();
+        Ok(names)
     }
 
-    /// Create a branch containing the main table's schema history.
+    /// Create a new branch by copying the latest schema to the branch directory.
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
-        self.create(branch_name, None).await
+        self.validate_branch(branch_name).await?;
+        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let Some(latest) = schema_manager.latest().await? else {
+            return Err(crate::Error::DataInvalid {
+                message: format!("No schema found for table '{}'.", self.table_path),
+                source: None,
+            });
+        };
+        self.copy_schemas_to_branch(branch_name, latest.id()).await
     }
 
     /// Create a new branch from a tag by copying the tag, snapshot and schemas.
@@ -226,184 +203,36 @@ impl BranchManager {
         branch_name: &str,
         tag_name: &str,
     ) -> crate::Result<()> {
-        self.create(branch_name, Some(tag_name)).await
-    }
-
-    async fn create(&self, name: &str, tag: Option<&str>) -> crate::Result<()> {
-        match self.try_create_branch(name, tag).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(crate::Error::DataInvalid {
-                message: format!("Branch name '{name}' already exists."),
-                source: None,
-            }),
-            Err(crate::Error::TagNotExist { tag_name }) => Err(crate::Error::DataInvalid {
+        self.validate_branch(branch_name).await?;
+        let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone());
+        let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {
+            return Err(crate::Error::DataInvalid {
                 message: format!("Tag '{tag_name}' does not exist."),
                 source: None,
-            }),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Return false for a definite conflict so the catalog can attach its
-    /// table identifier. All creators use the same storage-side exclusion.
-    pub(crate) async fn try_create_branch(
-        &self,
-        name: &str,
-        tag: Option<&str>,
-    ) -> crate::Result<bool> {
-        Self::validate_branch_name(name)?;
-        if self.file_io.exists(&self.branch_dir(name)).await? {
-            return Ok(false);
-        }
-
-        // Local rename publishes the complete, non-empty directory in one
-        // step. A cancelled copy leaves no reservation at the final name.
-        #[cfg(feature = "storage-fs")]
-        if let Some(parent) = self.local_branch_directory() {
-            use opendal::raw::new_std_io_error;
-            tokio::fs::create_dir_all(&parent)
-                .await
-                .map_err(new_std_io_error)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".branch-")
-                .tempdir_in(&parent)
-                .map_err(new_std_io_error)?;
-            let target = format!(
-                "{}/{}",
-                self.branch_directory(),
-                staging.path().file_name().unwrap().to_string_lossy()
-            );
-            self.copy_metadata(&target, tag).await?;
-            let destination = parent.join(format!("{BRANCH_PREFIX}{name}"));
-            match tokio::fs::rename(staging.path(), destination).await {
-                Ok(()) => {
-                    self.file_io
-                        .invalidate_cached_prefix(&self.branch_path(name))
-                        .await?;
-                    return Ok(true);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    return Ok(false)
-                }
-                Err(e) => return Err(new_std_io_error(e).into()),
-            }
-        }
-        let manager = self.clone();
-        let name = name.to_string();
-        let tag = tag.map(str::to_owned);
-        super::schema_manager::finish_publication(async move {
-            manager
-                .publish_remote(
-                    &name,
-                    BranchSource::Main {
-                        tag: tag.as_deref(),
-                    },
-                )
-                .await
-        })
-        .await
-    }
-
-    async fn publish_remote(&self, name: &str, source: BranchSource<'_>) -> crate::Result<bool> {
-        // Object stores cannot atomically rename a directory. Claim the
-        // name before writing and hide the history until the copy completes.
-        let path = self.branch_path(name);
-        let schema = SchemaManager::new(self.file_io.clone(), path.clone());
-        let marker = schema.branch_creation_marker();
-        if !self
-            .file_io
-            .write_atomic_if_not_exists(&marker, bytes::Bytes::from_static(b"1"))
-            .await?
-        {
-            return Ok(false);
-        }
-        // A previous creator may have completed between our existence check
-        // and claim. Never clean up another creator's metadata.
-        let result = match schema.stored_schema_ids().await {
-            Ok((_, ids)) if ids.is_empty() => {
-                let result = match source {
-                    BranchSource::Main { tag } => self.copy_metadata(&path, tag).await,
-                    BranchSource::Rename(from) => {
-                        self.copy_dir_recursive(&self.branch_dir(from), &self.branch_dir(name))
-                            .await
-                    }
-                };
-                if let Err(error) = result {
-                    self.file_io.delete_dir(&self.branch_dir(name)).await?;
-                    return Err(error);
-                }
-                Ok(true)
-            }
-            Ok(_) => Ok(false),
-            Err(error) => Err(error),
-        };
-        self.file_io.delete_file(&marker).await?;
-        result
-    }
-
-    async fn copy_metadata(&self, target: &str, tag: Option<&str>) -> crate::Result<()> {
-        let source = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
-        let schema_id = if let Some(tag_name) = tag {
-            self.copy_tag_and_snapshot(target, tag_name).await?
-        } else {
-            source
-                .latest()
-                .await?
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: "Cannot create a branch without a table schema".into(),
-                    source: None,
-                })?
-                .id()
-        };
-        let ids = source.list_all_ids().await?;
-        if !ids.contains(&schema_id) {
-            return Err(crate::Error::DataInvalid {
-                message: format!("Cannot create branch with missing schema {schema_id}"),
-                source: None,
             });
-        }
-        let dest = SchemaManager::new(self.file_io.clone(), target.to_string());
-        for id in ids.into_iter().take_while(|id| *id <= schema_id) {
-            self.file_io
-                .copy_file(&source.schema_path(id), &dest.schema_path(id))
-                .await?;
-        }
-        Ok(())
-    }
+        };
 
-    async fn copy_tag_and_snapshot(&self, target: &str, tag_name: &str) -> crate::Result<i64> {
-        // A concurrent REPLACE TAG must not mix a tag from one version with
-        // the snapshot or schema from another. Read the source exactly once.
-        let tags = TagManager::new(self.file_io.clone(), self.table_path.clone());
-        let (snapshot, tag_bytes) =
-            tags.get_with_bytes(tag_name)
-                .await?
-                .ok_or_else(|| crate::Error::TagNotExist {
-                    tag_name: tag_name.to_string(),
-                })?;
         // A retained tag can outlive a snapshot, but its schema must still be readable.
+        // Check before writing any files that would make the branch visible.
         SchemaManager::new(self.file_io.clone(), self.table_path.clone())
             .schema(snapshot.schema_id())
             .await?;
-        let dest = TagManager::new(self.file_io.clone(), target.to_string());
-        self.file_io
-            .new_output(&dest.tag_path(tag_name))?
-            .write(tag_bytes.clone())
-            .await?;
 
-        let snap_src = SnapshotManager::new(self.file_io.clone(), self.table_path.clone())
-            .snapshot_path(snapshot.id());
-        let snap_dst = SnapshotManager::new(self.file_io.clone(), target.to_string())
+        // Reopening the source path could copy a concurrent replacement of the tag.
+        let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
+        self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
+
+        // Copy the live snapshot, or restore an expired snapshot from the tag.
+        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+        let snap_src = snapshot_manager.snapshot_path(snapshot.id());
+        let snap_dst = snapshot_manager
+            .with_branch(branch_name)
             .snapshot_path(snapshot.id());
         if self.file_io.exists(&snap_src).await? {
             self.file_io.copy_file(&snap_src, &snap_dst).await?;
         } else {
             // Keep snapshot fields unknown to Rust, excluding Java's tag-only metadata.
+            let tag_bytes = self.file_io.new_input(&tag_dst)?.read().await?;
             let mut snapshot_json: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_slice(&tag_bytes).map_err(|e| crate::Error::DataInvalid {
                     message: format!("tag '{tag_name}' JSON invalid: {e}"),
@@ -421,7 +250,12 @@ impl BranchManager {
                 .write(bytes::Bytes::from(json))
                 .await?;
         }
-        Ok(snapshot.schema_id())
+
+        // Copy schemas to branch
+        self.copy_schemas_to_branch(branch_name, snapshot.schema_id())
+            .await?;
+
+        Ok(())
     }
 
     /// Drop an existing branch.
@@ -484,47 +318,28 @@ impl BranchManager {
                 source: None,
             });
         }
-        self.validate_branch(to).await?;
-        let manager = self.clone();
-        let schemas = SchemaManager::new(self.file_io.clone(), self.branch_path(from));
-        let (from, to) = (from.to_string(), to.to_string());
-        schemas
-            .with_initial_layout_lock(async move { manager.move_branch(&from, &to).await })
-            .await?
-            .ok_or_else(|| crate::Error::Unsupported {
-                message: "Cannot rename a branch during an initial commit or key change.".into(),
-            })?;
-        Ok(())
-    }
-
-    async fn move_branch(&self, from: &str, to: &str) -> crate::Result<()> {
-        // Only the Unix directory lock moves safely with a native rename.
-        // Other backends must leave the source's layout marker behind.
-        #[cfg(all(feature = "storage-fs", unix))]
-        if let Some(parent) = self.local_branch_directory() {
-            // Preserve trailing spaces on both sides. OpenDAL's file rename
-            // trims them and rejects the directory form.
-            tokio::fs::rename(
-                parent.join(format!("{BRANCH_PREFIX}{from}")),
-                parent.join(format!("{BRANCH_PREFIX}{to}")),
-            )
-            .await
-            .map_err(opendal::raw::new_std_io_error)?;
-            self.file_io
-                .invalidate_cached_prefix(&self.branch_path(from))
-                .await?;
-            return self
-                .file_io
-                .invalidate_cached_prefix(&self.branch_path(to))
-                .await;
-        }
-        if !self.publish_remote(to, BranchSource::Rename(from)).await? {
+        Self::validate_branch_name(to)?;
+        if self.branch_exists(to).await? {
             return Err(crate::Error::DataInvalid {
-                message: format!("Branch name '{to}' already exists."),
+                message: format!("Branch name '{}' already exists.", to),
                 source: None,
             });
         }
-        self.file_io.delete_dir(&self.branch_dir(from)).await
+        let src = self.branch_path(from);
+        let dst = self.branch_path(to);
+        // OpenDAL rename trims both paths and rejects directory suffixes.
+        // Use the directory copy fallback if trimming would select another branch.
+        if src.trim_end() == src && dst.trim_end() == dst {
+            match self.file_io.rename(&src, &dst).await {
+                Err(crate::Error::IoUnexpected { ref source, .. })
+                    if source.kind() == opendal::ErrorKind::Unsupported => {}
+                result => return result,
+            }
+        }
+        let src_dir = self.branch_dir(from);
+        self.copy_dir_recursive(&src_dir, &self.branch_dir(to))
+            .await?;
+        self.file_io.delete_dir(&src_dir).await
     }
 
     /// Recursively copy a directory tree from src to dst.
@@ -540,9 +355,6 @@ impl BranchManager {
             let statuses = self.file_io.list_status(&current_src).await?;
             for status in statuses {
                 let name = get_basename(&status.path).trim_end_matches('/');
-                if name == super::schema_manager::INITIAL_LAYOUT_MARKER {
-                    continue;
-                }
                 let src_path = format!("{}/{}", current_src.trim_end_matches('/'), name);
                 let dst_path = format!("{}/{}", current_dst.trim_end_matches('/'), name);
                 if status.is_dir {
@@ -550,6 +362,21 @@ impl BranchManager {
                 } else {
                     self.file_io.copy_file(&src_path, &dst_path).await?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy all schemas with id <= schema_id to the branch directory.
+    async fn copy_schemas_to_branch(&self, branch_name: &str, schema_id: i64) -> crate::Result<()> {
+        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let ids = schema_manager.list_all_ids().await?;
+        let branch_schema_manager = schema_manager.with_branch(branch_name);
+        for id in ids {
+            if id <= schema_id {
+                let src = schema_manager.schema_path(id);
+                let dst = branch_schema_manager.schema_path(id);
+                self.file_io.copy_file(&src, &dst).await?;
             }
         }
         Ok(())
@@ -634,52 +461,6 @@ mod tests {
             std::fs::create_dir_all(manager.branch_path(name)).unwrap();
         }
         assert_eq!(manager.list_all().await.unwrap(), vec!["dev", "dev "]);
-    }
-
-    #[tokio::test]
-    async fn incomplete_branch_is_hidden_and_blocks_another_creator_or_rename() {
-        let io = test_file_io();
-        let path = "memory:/staging".to_string();
-        let main = SchemaManager::new(io.clone(), path.clone());
-        write_schema(&io, &main, &test_schema()).await;
-        let bm = BranchManager::new(io.clone(), path);
-        bm.create_branch("other").await.unwrap();
-        let dev = main.with_branch("dev");
-        let marker = dev.branch_creation_marker();
-        assert!(io
-            .write_atomic_if_not_exists(&marker, Bytes::from_static(b"1"))
-            .await
-            .unwrap());
-        write_schema(&io, &dev, &test_schema()).await;
-        assert!(dev.latest().await.unwrap().is_none());
-        assert_eq!(bm.list_all().await.unwrap(), ["other"]);
-        assert!(!bm.branch_exists("dev").await.unwrap());
-        assert!(bm.create_branch("dev").await.is_err());
-        assert!(bm.rename_branch("other", "dev").await.is_err());
-        assert!(bm.drop_branch("dev").await.is_err());
-        io.delete_file(&marker).await.unwrap();
-        assert_eq!(dev.latest().await.unwrap().unwrap().id(), 0);
-        assert_eq!(bm.list_all().await.unwrap(), ["dev", "other"]);
-    }
-
-    #[tokio::test]
-    async fn failed_tag_copy_releases_the_branch_name() {
-        let io = test_file_io();
-        let path = "memory:/failed".to_string();
-        let tags = TagManager::new(io.clone(), path.clone());
-        write_tag(&io, &tags, "first", &test_snapshot(1)).await;
-        let bm = BranchManager::new(io.clone(), path.clone());
-        // The referenced schema is missing. Abort after claiming the name.
-        assert!(bm.create_branch_from_tag("dev", "first").await.is_err());
-        assert!(!io.exists(&bm.branch_dir("dev")).await.unwrap());
-        write_schema(&io, &SchemaManager::new(io.clone(), path), &test_schema()).await;
-        bm.create_branch("dev").await.unwrap();
-        assert!(tags
-            .with_branch("dev")
-            .list_all_names()
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -1012,24 +793,8 @@ mod tests {
         let bm = BranchManager::new(file_io, table_path);
         bm.create_branch("b1").await.unwrap();
         bm.create_branch("b10").await.unwrap();
-        let source = schema_manager.with_branch("b1");
-        let concurrent = bm.clone();
-        source
-            .with_initial_layout_lock(async move {
-                assert!(concurrent.rename_branch("b1", "renamed").await.is_err());
-                Ok(())
-            })
-            .await
-            .unwrap()
-            .unwrap();
         bm.rename_branch("b1", "renamed").await.unwrap();
 
         assert_eq!(bm.list_all().await.unwrap(), vec!["b10", "renamed"]);
-        let renamed = schema_manager.with_branch("renamed");
-        assert!(renamed
-            .with_initial_layout_lock(async { Ok(()) })
-            .await
-            .unwrap()
-            .is_some());
     }
 }
