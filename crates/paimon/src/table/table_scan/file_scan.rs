@@ -92,7 +92,7 @@ impl TableScan<'_> {
         scan.projected_read_field_ids = None;
         scan.row_ranges = None;
         // File plans ignore split distribution, but a physical bucket restricts the file set.
-        scan.split_selection = scan.selected_bucket().map(|bucket| {
+        scan.split_selection = scan.selected_bucket()?.map(|bucket| {
             Box::new(ScanSplitSelection {
                 selected_bucket: Some(bucket),
                 ..Default::default()
@@ -124,7 +124,7 @@ impl PaimonTableScan<'_> {
     ) -> crate::Result<FileScanPlan> {
         let options = self.table.schema().core_options();
         if options.has_incremental_scan() {
-            let Some(incremental) = self.configured_incremental_scan(None).await? else {
+            let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok(FileScanPlan {
                     files: Vec::new(),
                     snapshot_id: None,
@@ -203,7 +203,8 @@ impl PaimonTableScan<'_> {
             self.table.schema().fields(),
             &self.table.schema().trimmed_primary_keys(),
             bucket_selector.as_ref(),
-            self.split_selection.as_deref(),
+            self.selected_bucket()?,
+            None,
             None,
             options.manifest_sidecar_enabled(),
             options.scan_manifest_parallelism()?,

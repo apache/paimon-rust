@@ -29,7 +29,7 @@ use crate::io::FileIO;
 use crate::spec::avro::SlimManifestEntry;
 use crate::spec::{
     creation_time_epoch_millis_in_zone, BinaryRow, CoreOptions, ManifestFileMeta, ManifestList,
-    Partition, PartitionComputer,
+    Partition, PartitionComputer, POSTPONE_BUCKET,
 };
 use crate::table::manifest_aggregate::{
     aggregate_manifests, SlimPartitionAggregator, RETAINED_ADD_BUDGET,
@@ -224,8 +224,14 @@ impl SlimPartitionAggregator for PartitionListingAggregator {
 pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSystemPartitionEntry>> {
     let options = table.schema().core_options();
     options.ensure_read_authorized()?;
-    if options.incremental_or_creation_time_option().is_some() {
-        let plan = table.new_read_builder().new_scan().plan_files().await?;
+    if options.incremental_or_creation_time_option().is_some() || options.scan_bucket()?.is_some() {
+        // CatalogUtils keeps level 0 visible but skips postponed buckets.
+        let plan = table
+            .new_read_builder()
+            .new_scan()
+            .with_file_filters(false, options.bucket() == POSTPONE_BUCKET)?
+            .plan_files()
+            .await?;
         let mut totals = BTreeMap::<_, PartitionEntryAccum>::new();
         let zone = jiff::tz::TimeZone::system();
         for entry in plan.files() {

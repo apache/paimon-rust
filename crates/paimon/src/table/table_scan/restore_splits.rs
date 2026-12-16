@@ -108,29 +108,22 @@ impl RestoreSource {
                 "transported splits do not match the incremental window",
             )
         };
-        let window = base
-            .configured_incremental_scan(Some(snapshot))
+        use super::super::incremental_scan::RestoredStart;
+        let (window, bound) = super::super::IncrementalScan::restored_events(&base.table, snapshot)
             .await?
             .ok_or_else(mismatch)?;
-        let range = window.restored_event_ids(snapshot).ok_or_else(mismatch)?;
-        let options = base.table.schema().core_options();
+        let range = window.event_ids();
         let manager = base.table.snapshot_manager();
-        // Only tags and equal start times have an ambiguous lower bound.
-        // For a fixed range, read the event manifests just once.
-        let start_time = options
-            .incremental_timestamp_window()?
-            .map(|(start, _)| start);
-        let fixed_start = if let Some(time) = start_time {
-            manager.get_snapshot(*range.start()).await?.time_millis() as i64 > time
-        } else {
-            options.incremental_between()?.is_some_and(|(start, end)| {
-                start.parse::<i64>().ok() == Some(range.start() - 1)
-                    && end.parse::<i64>().ok() == Some(snapshot.id())
-            })
+        let start_time = match bound {
+            RestoredStart::Fixed => return window.event_manifest_lists(snapshot).await,
+            RestoredStart::Timestamp(time) => {
+                if manager.get_snapshot(*range.start()).await?.time_millis() as i64 > time {
+                    return window.event_manifest_lists(snapshot).await;
+                }
+                Some(time)
+            }
+            RestoredStart::Tag => None,
         };
-        if fixed_start {
-            return window.event_manifest_lists(snapshot).await;
-        }
         // Walk backwards to the oldest supplied event. All commits strictly
         // after the lower timestamp must still participate in PK merging.
         let mut pending: HashSet<_> = splits
@@ -342,9 +335,9 @@ pub(super) async fn validate(
                     &fields,
                 )?);
             }
-            scan.split_selection
-                .get_or_insert_with(Default::default)
-                .restored_buckets = Some(Arc::new(buckets));
+            let selection = scan.split_selection.get_or_insert_with(Default::default);
+            selection.selected_bucket = base.selected_bucket()?;
+            selection.restored_buckets = Some(Arc::new(buckets));
             // A reader can consume a broader plan. Keep its complete inventory
             // separate from the groups required after safe key pruning.
             let projected = scan.clone();

@@ -1529,3 +1529,190 @@ async fn transported_first_row_events_allow_file_shards() {
     assert_eq!(plan.splits()[0].data_files(), &[files[0].clone()]);
     assert_restored_ids(&builder, &plan, &[1, 2]).await;
 }
+
+#[tokio::test]
+async fn transported_pk_events_resolve_numeric_tags_before_snapshot_ids() {
+    let g = written(
+        "numeric_pk",
+        pk_people,
+        (1..=4).map(|_| people_rows(1..=1)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let tags = writer.tag_manager();
+    for (name, id) in [("1", 2), ("4", 4)] {
+        tags.create(
+            name,
+            &writer.snapshot_manager().get_snapshot(id).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let table = g.table.copy_with_options(HashMap::from([
+        ("incremental-between".into(), "1,4".into()),
+        ("incremental-between-tag-to-snapshot".into(), "true".into()),
+    ]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits()[0].data_files().len(), 2);
+    assert_restored_ids(&builder, &plan, &[1, 1]).await;
+}
+
+#[tokio::test]
+async fn transported_numeric_tag_window_survives_end_tag_deletion() {
+    let g = written(
+        "numeric_tag",
+        people,
+        (1..=3).map(|i| people_rows(i..=i)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let tags = writer.tag_manager();
+    for (name, id) in [("20261201", 1), ("20261202", 3)] {
+        tags.create(
+            name,
+            &writer.snapshot_manager().get_snapshot(id).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let table = g.table.copy_with_options(HashMap::from([
+        ("incremental-between".into(), "20261201,20261202".into()),
+        ("incremental-between-tag-to-snapshot".into(), "true".into()),
+    ]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    tags.delete("20261202").await.unwrap();
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+
+    // Only one numeric tag exists. Java treats both bounds as IDs and
+    // does not consult the tag-to-snapshot boolean in that case.
+    tags.create(
+        "3",
+        &writer.snapshot_manager().get_snapshot(2).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    for flag in ["true", "invalid"] {
+        let literal = g.table.copy_with_options(HashMap::from([
+            ("incremental-between".into(), "0,3".into()),
+            ("incremental-between-tag-to-snapshot".into(), flag.into()),
+        ]));
+        let scan = literal.new_read_builder();
+        let ids = scan.new_scan().plan().await.unwrap();
+        assert_restored_ids(&scan, &ids, &[1, 2, 3]).await;
+    }
+}
+
+#[tokio::test]
+async fn transported_tied_start_survives_expiration_of_excluded_commits() {
+    let g = written(
+        "tied_expire",
+        people,
+        (1..=4).map(|i| people_rows(i..=i)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    for (id, time) in (1..).zip([100, 100, 100, 200]) {
+        set_snapshot_time(&writer, id, time).await;
+    }
+    let table = g.table.copy_with_options(HashMap::from([(
+        "incremental-between-timestamp".into(),
+        "100,200".into(),
+    )]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_restored_ids(&builder, &plan, &[3, 4]).await;
+    writer
+        .snapshot_manager()
+        .write_earliest_hint(3)
+        .await
+        .unwrap();
+    writer.snapshot_manager().delete_snapshot(1).await.unwrap();
+    writer.snapshot_manager().delete_snapshot(2).await.unwrap();
+    let fresh = builder.new_scan().plan().await.unwrap();
+    assert_restored_ids(&builder, &fresh, &[4]).await;
+    assert_restored_ids(&builder, &plan, &[3, 4]).await;
+}
+
+#[tokio::test]
+async fn transported_partial_update_singleton_matches_java_raw_flag() {
+    let g = written(
+        "partial_events",
+        |opts| {
+            let mut options = opts.to_vec();
+            options.push(("merge-engine", "partial-update"));
+            pk_people(&options)
+        },
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    let table = g.table.copy_with_options(HashMap::from([
+        ("incremental-between".into(), "0,2".into()),
+        ("source.split.target-size".into(), "1b".into()),
+    ]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 2);
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+    let mut events = transport(&plan);
+    events.sort_by_key(|s| s.data_files()[0].min_sequence_number);
+    let first = &events[0];
+    assert_eq!(first.data_files().len(), 1);
+    assert_eq!(
+        first.data_files()[0].delete_row_count.unwrap_or_default(),
+        0
+    );
+    // Java MergeTreeSplitGenerator marks this singleton as raw even for
+    // partial-update. Also verify it can be restored independently.
+    assert!(first.raw_convertible());
+    let read = builder.new_read().unwrap();
+    let restored = read
+        .authorize_splits(std::slice::from_ref(first))
+        .await
+        .unwrap();
+    let batches = read
+        .to_arrow(&restored)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), [1]);
+}
+
+#[tokio::test]
+async fn transported_events_survive_expiration_of_pruned_snapshot_prefix() {
+    let g = written(
+        "static_pruned",
+        people,
+        (1..=3).map(|i| people_rows(i..=i)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let table = g
+        .table
+        .copy_with_options([("incremental-between".into(), "0,3".into())].into());
+    let mut builder = table.new_read_builder();
+    builder.with_filter(
+        PredicateBuilder::new(table.schema().fields())
+            .greater_or_equal("id", Datum::Int(2))
+            .unwrap(),
+    );
+    let plan = builder.new_scan().plan().await.unwrap();
+    let files = plan
+        .splits()
+        .iter()
+        .map(|s| s.data_files().len())
+        .sum::<usize>();
+    assert_eq!(files, 2);
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    writer
+        .snapshot_manager()
+        .write_earliest_hint(2)
+        .await
+        .unwrap();
+    writer.snapshot_manager().delete_snapshot(1).await.unwrap();
+    assert!(builder.new_scan().plan().await.is_err());
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+}

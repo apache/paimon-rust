@@ -160,6 +160,7 @@ const INCREMENTAL_TO_AUTO_TAG_OPTION: &str = "incremental-to-auto-tag";
 const INCREMENTAL_BETWEEN_SCAN_MODE_OPTION: &str = "incremental-between-scan-mode";
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
+pub(crate) const SCAN_BUCKET_OPTION: &str = "scan.bucket";
 /// Options that must be replaced together when changing a captured read view.
 pub(crate) const SCAN_SELECTORS: &[&str] = &[
     SCAN_TIMESTAMP_MILLIS_OPTION,
@@ -607,6 +608,7 @@ impl<'a> CoreOptions<'a> {
     /// `SchemaValidation`. Incremental timestamp windows reuse the batch
     /// Delta/Changelog scanner, as do snapshot and tag windows.
     pub fn validate_scan_options(&self) -> crate::Result<()> {
+        self.scan_bucket()?;
         let between = self.incremental_between()?;
         let timestamps = self.incremental_timestamp_window()?;
         let auto_tag = self.options.contains_key(INCREMENTAL_TO_AUTO_TAG_OPTION);
@@ -667,6 +669,12 @@ impl<'a> CoreOptions<'a> {
             }
         }
         if let Some(mode) = self.options.get(SCAN_MODE_OPTION) {
+            // Java CoreOptions.startupMode maps the deprecated FULL alias.
+            let mode = if mode.eq_ignore_ascii_case("full") {
+                "latest-full"
+            } else {
+                mode
+            };
             if self.is_format_table()
                 && ["latest", "latest-full", "from-snapshot-full"]
                     .iter()
@@ -785,7 +793,11 @@ impl<'a> CoreOptions<'a> {
     }
 
     pub(crate) fn ensure_snapshot_update_target(&self) -> crate::Result<()> {
-        if let Some(key) = self.incremental_or_creation_time_option() {
+        if let Some(key) = self.incremental_or_creation_time_option().or_else(|| {
+            self.options
+                .contains_key(SCAN_BUCKET_OPTION)
+                .then_some(SCAN_BUCKET_OPTION)
+        }) {
             return Err(crate::Error::Unsupported {
                 message: format!(
                     "Row-level mutations require a full snapshot and cannot target '{key}'"
@@ -802,10 +814,10 @@ impl<'a> CoreOptions<'a> {
         let Some(mode) = self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) else {
             return Ok(IncrementalScanMode::Auto);
         };
+        if mode.eq_ignore_ascii_case("auto") {
+            return Ok(IncrementalScanMode::Auto);
+        }
         if self.has_incremental_scan() {
-            if mode.eq_ignore_ascii_case("auto") {
-                return Ok(IncrementalScanMode::Auto);
-            }
             if mode.eq_ignore_ascii_case("delta") {
                 return Ok(IncrementalScanMode::Delta);
             }
@@ -818,6 +830,21 @@ impl<'a> CoreOptions<'a> {
                 "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
             ),
         })
+    }
+
+    // As in Java's BucketFilter, an unmatched bucket selects no entries.
+    pub(crate) fn scan_bucket(&self) -> crate::Result<Option<i32>> {
+        self.options
+            .get(SCAN_BUCKET_OPTION)
+            .map(|raw| {
+                raw.parse().map_err(|error| crate::Error::DataInvalid {
+                    message: format!(
+                        "Option '{SCAN_BUCKET_OPTION}' must be an integer, got '{raw}'"
+                    ),
+                    source: Some(Box::new(error)),
+                })
+            })
+            .transpose()
     }
 
     /// Java reads this boolean only after both bounds resolve to tags.
@@ -4496,7 +4523,7 @@ mod tests {
 
     #[test]
     fn test_full_startup_modes_validate_batch_options() {
-        for mode in ["latest", "latest-full", "LATEST-FULL"] {
+        for mode in ["latest", "latest-full", "LATEST-FULL", "full"] {
             let options = HashMap::from([("scan.mode".into(), mode.into())]);
             assert!(
                 CoreOptions::new(&options).validate_scan_options().is_ok(),

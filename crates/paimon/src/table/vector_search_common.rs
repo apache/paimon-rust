@@ -743,7 +743,7 @@ pub(super) fn validate_range_scan_options(
     if let Some(key) = core.incremental_or_creation_time_option() {
         return Err(unsupported(key));
     }
-    for key in ["scan.bounded.watermark", "scan.bucket"] {
+    for key in ["scan.bounded.watermark", crate::spec::SCAN_BUCKET_OPTION] {
         if effective.contains_key(key) {
             return Err(unsupported(key));
         }

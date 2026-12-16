@@ -752,7 +752,14 @@ impl DataEvolutionReader {
                             }
                         }
                     } else {
-                        let prepared_group = PreparedMergeGroup::new(&files)?;
+                        let window = split.is_streaming()
+                            || CoreOptions::new(&self.table_options)
+                                .incremental_or_creation_time_option().is_some();
+                        let prepared_group = if window && !files.iter().any(super::source::is_data_evolution_normal_file) {
+                            PreparedMergeGroup::from_column_files(normalize_merge_group(files)?)?
+                        } else {
+                            PreparedMergeGroup::new(&files)?
+                        };
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
                         if read_file_index {
@@ -2476,20 +2483,7 @@ impl PreparedMergeGroup {
         // normalize_merge_group puts normal files first and validates their
         // common row range. A window may select only rolled BLOB columns.
         let (first_row_id, logical_row_count) = if is_blob_or_video_file_name(&files[0].file_name) {
-            let ranges = crate::table::merge_row_ranges(
-                files
-                    .iter()
-                    .map(blob_file_row_range)
-                    .collect::<crate::Result<_>>()?,
-            );
-            let [range] = ranges.as_slice() else {
-                return Err(Error::DataInvalid {
-                    message: "BLOB files without a normal file must cover one contiguous row range"
-                        .into(),
-                    source: None,
-                });
-            };
-            (range.from(), range.count())
+            return Self::from_column_files(files);
         } else if is_vector_store_file_name(&files[0].file_name) {
             return Err(Error::DataInvalid {
                 message:
@@ -2510,6 +2504,35 @@ impl PreparedMergeGroup {
             files,
             logical_row_count,
             first_row_id,
+        })
+    }
+
+    // Window files can be rolled or overlap across column versions. Take the
+    // union of their validated row IDs before selecting individual providers.
+    fn from_column_files(files: Vec<DataFileMeta>) -> crate::Result<Self> {
+        let ranges = crate::table::merge_row_ranges(
+            files
+                .iter()
+                .map(|file| {
+                    if is_vector_store_file_name(&file.file_name) {
+                        vector_file_row_range(file)
+                    } else {
+                        blob_file_row_range(file)
+                    }
+                })
+                .collect::<crate::Result<_>>()?,
+        );
+        let [range] = ranges.as_slice() else {
+            return Err(Error::DataInvalid {
+                message: "Column files without a normal file must cover one contiguous row range"
+                    .into(),
+                source: None,
+            });
+        };
+        Ok(Self {
+            files,
+            first_row_id: range.from(),
+            logical_row_count: range.count(),
         })
     }
 }
@@ -2801,13 +2824,6 @@ fn build_source_plan_with_row_id_pushdown(
                 data_fields: info.data_fields.clone(),
                 read_fields: Vec::new(),
             });
-            // Java rowTypeWithRowTracking adds this metadata provider even
-            // when write_cols omits the physical sequence column. The newest
-            // normal file supplies the group version, independently of the
-            // requested data columns.
-            normal_providers
-                .entry(crate::spec::SEQUENCE_NUMBER_FIELD_ID)
-                .or_insert(source_idx);
             for &field_id in &info.field_ids {
                 // first normal file that carries the id wins (preserve existing semantics)
                 normal_providers.entry(field_id).or_insert(source_idx);
@@ -2815,6 +2831,20 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
+    // Java adds row tracking to every bunch. The first normal file is
+    // newest. A column-only window falls back to the first BLOB or vector.
+    if !sources.is_empty() {
+        let index = sources
+            .iter()
+            .position(|source| {
+                matches!(
+                    source,
+                    FieldSource::DataFile { .. } | FieldSource::BlobBunch { .. }
+                )
+            })
+            .unwrap_or(0);
+        normal_providers.insert(crate::spec::SEQUENCE_NUMBER_FIELD_ID, index);
+    }
     let mut column_plan = Vec::with_capacity(read_type.len());
     let mut nested_plan = Vec::with_capacity(read_type.len());
     for field in read_type {
@@ -2919,12 +2949,24 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
-    for source in &mut sources {
+    for (index, source) in sources.iter_mut().enumerate() {
         if let FieldSource::BlobBunch {
             bunch, read_fields, ..
         } = source
         {
             bunch.finalize()?;
+            // With overlapping versions, even a sequence-only projection
+            // must resolve placeholders to find the winning physical file.
+            if !bunch.can_read_sequentially()
+                && matches!(read_fields.as_slice(), [f] if f.id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID)
+            {
+                if let Some(field) = table_fields
+                    .iter()
+                    .find(|field| blob_source_indices.get(&field.id()) == Some(&index))
+                {
+                    read_fields.push(field.clone());
+                }
+            }
             if !read_fields.is_empty() && !row_id_pushdown {
                 if is_blob_or_video_file_name(&prepared_group.files[0].file_name) {
                     bunch.validate_logical_range()?;

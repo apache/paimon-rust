@@ -694,8 +694,16 @@ impl DataFileReader {
 
         let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
         // What the reader is asked for.
-        let projected_read_fields =
+        let mut projected_read_fields =
             read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
+        if row_tracking_enabled
+            && super::dedicated_format_file_writer::is_blob_or_video_file_name(&file_meta.file_name)
+        {
+            // Dedicated BLOB and video files contain one payload column. Their
+            // sequence is supplied from file metadata during reconciliation.
+            projected_read_fields
+                .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
+        }
         let path_to_read = split.data_file_path(&file_meta);
         let configured_reader = create_format_reader_with_budget(
             &path_to_read,

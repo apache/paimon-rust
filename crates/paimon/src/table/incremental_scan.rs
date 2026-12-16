@@ -55,7 +55,7 @@ async fn timestamp_snapshot_range(
     if captured_end.is_some() {
         // SPLIT_V1 has the resolved end, but not the history length that
         // determined Java's exact binary-search hit. The first equal commit
-        // is always excluded. Later ties may contain transported events.
+        // is excluded unless an earlier tie could have expired.
         let Some(first) = manager.first_id_at_or_after_in(&ids, start).await? else {
             return Ok(None);
         };
@@ -63,7 +63,13 @@ async fn timestamp_snapshot_range(
             return Ok(None);
         }
         let equal = manager.get_snapshot(first).await?.time_millis() as i64 == start;
-        return Ok(Some((if equal { first } else { first - 1 }, last.id())));
+        let possibly_truncated = first == earliest_id && earliest_id > 1;
+        let lower = if equal && !possibly_truncated {
+            first
+        } else {
+            first - 1
+        };
+        return Ok(Some((lower, last.id())));
     }
     let start_id = manager
         .earlier_or_equal_in(&ids, start)
@@ -82,36 +88,16 @@ async fn snapshot_or_tag_range(
     table: &Table,
     start: &str,
     end: &str,
-    captured_end: Option<&Snapshot>,
 ) -> crate::Result<Option<(i64, i64)>> {
     let tags = table.tag_manager();
     let invalid = |message| crate::Error::DataInvalid {
         message,
         source: None,
     };
-    // Numeric names can be tags. Resolve that ambiguity once. A named
-    // tag pair on an existing plan may already have been moved or deleted.
-    let numeric = start.parse::<i64>().is_ok() && end.parse::<i64>().is_ok();
-    let tag_pair = if captured_end.is_some() && !numeric {
-        None
-    } else {
-        tags.get_for_scan(start)
-            .await?
-            .zip(tags.get_for_scan(end).await?)
-    };
-    if let Some(snapshot) = captured_end.filter(|_| !numeric || tag_pair.is_some()) {
-        if table
-            .schema()
-            .core_options()
-            .incremental_between_tag_to_snapshot()?
-        {
-            let Some(first) = table.snapshot_manager().earliest_snapshot_id().await? else {
-                return Ok(None);
-            };
-            // The exclusive start originally referred to an existing snapshot.
-            return Ok(Some(((first - 1).max(1), snapshot.id())));
-        }
-    }
+    let tag_pair = tags
+        .get_for_scan(start)
+        .await?
+        .zip(tags.get_for_scan(end).await?);
     let (start_id, end_id) = match tag_pair {
         Some((from, to)) => {
             if !table
@@ -346,6 +332,12 @@ pub(crate) fn validate_diff_pair(before: &[DataSplit], after: &[DataSplit]) -> c
     Ok(())
 }
 
+pub(super) enum RestoredStart {
+    Fixed,
+    Tag,
+    Timestamp(i64),
+}
+
 /// Batch incremental scan over a snapshot id range.
 pub struct IncrementalScan<'a> {
     table: &'a Table,
@@ -362,14 +354,13 @@ impl<'a> IncrementalScan<'a> {
     pub(super) async fn from_options(
         table: &'a Table,
         scan: TableScan<'a>,
-        captured_end: Option<&Snapshot>,
     ) -> crate::Result<Option<Self>> {
         let options = table.schema().core_options();
         let manager = table.snapshot_manager();
         let range = if let Some((start, end)) = options.incremental_between()? {
-            snapshot_or_tag_range(table, start, end, captured_end).await?
+            snapshot_or_tag_range(table, start, end).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
-            timestamp_snapshot_range(&manager, start, end, captured_end).await?
+            timestamp_snapshot_range(&manager, start, end, None).await?
         } else {
             None
         };
@@ -581,15 +572,62 @@ impl<'a> IncrementalScan<'a> {
         Ok((end, lists))
     }
 
-    /// Bounds within which the transported batch's events must be found.
-    pub(super) fn restored_event_ids(
-        &self,
+    /// SPLIT_V1 carries the end ID, but no tag names or resolved lower bound.
+    /// Preserve the kind of bound so numeric tags never enter the fixed-ID path.
+    pub(super) async fn restored_events(
+        table: &'a Table,
         snapshot: &Snapshot,
-    ) -> Option<std::ops::RangeInclusive<i64>> {
-        if snapshot.id() != self.end_inclusive || self.empty_event_end().is_some() {
-            return None;
+    ) -> crate::Result<Option<(Self, RestoredStart)>> {
+        let options = table.schema().core_options();
+        let manager = table.snapshot_manager();
+        let end_id = snapshot.id();
+        let (start_id, bound) = if let Some((start, end)) = options.incremental_between()? {
+            let Some(earliest) = manager.earliest_snapshot_id().await? else {
+                return Ok(None);
+            };
+            let ids = start.parse::<i64>().ok().zip(end.parse::<i64>().ok());
+            let tags = table.tag_manager();
+            // Match Java's precedence. With only one tag and the original
+            // numeric end, a literal ID window still wins. A surviving tag
+            // can also identify an old plan whose end tag has disappeared.
+            let tag_window = if let Some((_, to)) = ids {
+                let start_tag = tags.get_for_scan(start).await?.is_some();
+                let end_tag = tags.get_for_scan(end).await?.is_some();
+                (start_tag && end_tag) || (to != end_id && (start_tag || end_tag))
+            } else {
+                true
+            };
+            if tag_window {
+                if !options.incremental_between_tag_to_snapshot()? {
+                    return Ok(None);
+                }
+                ((earliest - 1).max(1), RestoredStart::Tag)
+            } else if let Some((from, _)) = ids.filter(|(from, to)| *from >= 0 && *to == end_id) {
+                // A pruned prefix can expire without invalidating the supplied
+                // files. Every file must still be found in the retained events.
+                (from.max(earliest - 1), RestoredStart::Fixed)
+            } else {
+                return Ok(None);
+            }
+        } else if let Some((start, end)) = options.incremental_timestamp_window()? {
+            let Some((lower, _)) =
+                timestamp_snapshot_range(&manager, start, end, Some(snapshot)).await?
+            else {
+                return Ok(None);
+            };
+            (lower, RestoredStart::Timestamp(start))
+        } else {
+            return Ok(None);
+        };
+        if start_id >= end_id {
+            return Ok(None);
         }
-        Some((self.start_exclusive + 1)..=self.end_inclusive)
+        let window = Self::for_table(table, options.incremental_event_mode()?, start_id, end_id);
+        Ok(Some((window, bound)))
+    }
+
+    pub(super) fn event_ids(&self) -> std::ops::RangeInclusive<i64> {
+        (self.start_exclusive + 1)..=self.end_inclusive
     }
 
     pub(super) fn event_manifest_list<'s>(

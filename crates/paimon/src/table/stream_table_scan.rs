@@ -96,7 +96,7 @@ impl StartupMode {
         // Validation guarantees each remaining mode's selector; in particular,
         // from-snapshot-full has only scan.snapshot-id.
         let snapshot_id_mode: fn(i64) -> Self = match mode.as_deref().unwrap_or("default") {
-            "latest-full" => return Ok(Self::LatestFull),
+            "latest-full" | "full" => return Ok(Self::LatestFull),
             "latest" => return Ok(Self::Latest),
             "incremental" => return Err(incremental_in_streaming()),
             "from-snapshot-full" => Self::FromSnapshotFull,

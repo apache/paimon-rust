@@ -671,8 +671,7 @@ async fn file_creation_time_is_checked_before_file_statistics() {
     }
 }
 
-#[tokio::test]
-async fn window_can_read_two_blob_columns_without_the_normal_file() {
+async fn table_with_separate_blob_commit() -> Table {
     use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray};
     use paimon::spec::BlobType;
     let schema = Schema::builder()
@@ -719,6 +718,14 @@ async fn window_can_read_two_blob_columns_without_the_normal_file() {
     }
     builder.new_commit().commit(msgs).await.unwrap();
     builder.new_commit().commit(second).await.unwrap();
+    t
+}
+
+#[tokio::test]
+async fn window_can_read_two_blob_columns_without_the_normal_file() {
+    use arrow_array::LargeBinaryArray;
+
+    let t = table_with_separate_blob_commit().await;
     for (key, value, count) in [
         ("scan.file-creation-time-millis", "0", 3),
         ("incremental-between", "1,2", 2),
@@ -823,4 +830,225 @@ async fn creation_time_retries_when_earliest_expires_before_open() {
     assert!(provider.step.load(Ordering::SeqCst) >= 3);
     assert_eq!(scan.plan().await.unwrap().snapshot_id(), Some(2));
     assert_eq!(result.unwrap().snapshot_id(), Some(2));
+}
+
+async fn blob_only_window() -> Table {
+    let t = table_with_separate_blob_commit().await;
+    t.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]))
+}
+
+async fn project_blob_window(t: &Table, fields: &[&str]) -> Vec<RecordBatch> {
+    let mut rb = t.new_read_builder();
+    rb.with_projection(fields).unwrap();
+    let plan = rb.new_scan().plan().await.unwrap();
+    let batches = rb
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2,
+        "{fields:?}"
+    );
+    batches
+}
+
+#[tokio::test]
+async fn blob_only_window_preserves_rows_when_projected_column_is_absent() {
+    let t = blob_only_window().await;
+    let single = project_blob_window(&t, &["left_blob"]).await;
+    assert!(single.iter().all(|b| b.column(0).null_count() == 0));
+    let wide = project_blob_window(&t, &["id", "left_blob", "right_blob"]).await;
+    assert_eq!(
+        wide.iter().map(|b| b.column(0).null_count()).sum::<usize>(),
+        2
+    );
+    let just_id = project_blob_window(&t, &["id"]).await;
+    assert_eq!(
+        just_id
+            .iter()
+            .map(|b| b.column(0).null_count())
+            .sum::<usize>(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn blob_only_window_supplies_row_tracking_metadata() {
+    let t = blob_only_window().await;
+    let row_ids = project_blob_window(&t, &["_ROW_ID"]).await;
+    assert!(row_ids.iter().all(|b| b.column(0).null_count() == 0));
+    let rows = project_blob_window(&t, &["left_blob", "right_blob", "_SEQUENCE_NUMBER"]).await;
+    let files = t.new_read_builder().new_scan().plan_files().await.unwrap();
+    let sequence = files.files()[0].file().max_sequence_number;
+    for batch in rows {
+        let numbers = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert!(numbers.iter().all(|value| value == Some(sequence)));
+    }
+}
+
+#[tokio::test]
+async fn window_partitions_exclude_postponed_buckets() {
+    let path = "memory:/pending_window";
+    let (io, t) = memory_table(
+        path,
+        common::incremental_helpers::pk_schema(&[("bucket", "-2")]),
+    );
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, t.schema()).await;
+    write_batch(&t, &make_batch(vec![1], vec![10])).await;
+    for (key, value) in [
+        ("incremental-between", "0,1"),
+        ("scan.file-creation-time-millis", "1"),
+    ] {
+        let w = t.copy_with_options([(key.into(), value.into())].into());
+        let scan = w.new_read_builder().new_scan();
+        assert!(scan.plan().await.unwrap().splits().is_empty());
+        assert!(scan
+            .with_file_filters(false, true)
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .files()
+            .is_empty());
+        let catalog = w.partition_stats().await.unwrap().len();
+        let system = w
+            .new_system_read("partitions")
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .num_rows();
+        assert_eq!((catalog, system), (0, 0), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn window_partitions_ignore_missing_creation_time_in_postponed_bucket() {
+    let path = "memory:/pending_without_time";
+    let (io, t) = memory_table(
+        path,
+        common::incremental_helpers::pk_schema(&[("bucket", "-2")]),
+    );
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, t.schema()).await;
+    let builder = t.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    write
+        .write_arrow_batch(&make_batch(vec![1], vec![10]))
+        .await
+        .unwrap();
+    let mut msgs = write.prepare_commit().await.unwrap();
+    assert_eq!(msgs[0].bucket, -2);
+    msgs[0].new_files[0].creation_time = None;
+    builder.new_commit().commit(msgs).await.unwrap();
+    let w = t.copy_with_options([("scan.file-creation-time-millis".into(), "1".into())].into());
+    assert!(w
+        .new_read_builder()
+        .new_scan()
+        .plan()
+        .await
+        .unwrap()
+        .splits()
+        .is_empty());
+    assert!(w.partition_stats().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn incremental_row_and_file_plans_respect_scan_bucket() {
+    let path = "memory:/window_fixed";
+    let (io, t) = memory_table(
+        path,
+        common::incremental_helpers::pk_schema(&[("bucket", "2")]),
+    );
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, t.schema()).await;
+    let ids = (1..=10).collect::<Vec<i32>>();
+    write_batch(&t, &make_batch(ids.clone(), ids)).await;
+    let window = t.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "0,1".into(),
+    )]));
+    let w = window.copy_with_options(HashMap::from([("scan.bucket".into(), "0".into())]));
+    let builder = w.new_read_builder();
+    let control = window
+        .new_read_builder()
+        .new_scan()
+        .with_bucket(0)
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    let scan = builder.new_scan();
+    let actual = scan.plan().await.unwrap();
+    let files = scan.plan_files().await.unwrap();
+    assert_eq!(actual.splits().len(), 1);
+    assert_eq!(actual.splits()[0].bucket(), 0);
+    assert_eq!(files.files().len(), 1);
+    assert_eq!(files.files()[0].bucket(), 0);
+    assert_eq!(
+        actual.splits()[0].data_files(),
+        control.splits()[0].data_files()
+    );
+    let rows = read(&w, false).await.1;
+    let selected = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(control.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let selected_count = selected.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert!(selected_count > 0 && selected_count < 10);
+    assert_eq!(rows.len(), selected_count);
+
+    let bucket = t.copy_with_options(HashMap::from([("scan.bucket".into(), "0".into())]));
+    let events = bucket.new_read_builder().new_incremental_scan(
+        paimon::table::IncrementalScanMode::Delta,
+        0,
+        1,
+    );
+    let per_commit = events.plan().await.unwrap().data_splits();
+    assert_eq!(per_commit.len(), 1);
+    assert_eq!(per_commit[0].bucket(), 0);
+    assert_eq!(
+        bucket
+            .new_system_read("files")
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .num_rows(),
+        1
+    );
+    assert!(bucket
+        .new_read_builder()
+        .new_scan()
+        .with_shard(0, 2)
+        .is_err());
+    assert!(matches!(bucket.new_write_builder().new_update(),
+        Err(paimon::Error::Unsupported { message }) if message.contains("scan.bucket")));
+
+    let unmatched = window.copy_with_options(HashMap::from([("scan.bucket".into(), "2".into())]));
+    assert!(read(&unmatched, false).await.1.is_empty());
+    let malformed = window.copy_with_options(HashMap::from([("scan.bucket".into(), "bad".into())]));
+    assert!(malformed
+        .new_read_builder()
+        .new_scan()
+        .plan()
+        .await
+        .is_err());
 }

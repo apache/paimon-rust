@@ -260,7 +260,8 @@ async fn read_all_manifest_entries(
     schema_fields: &[DataField],
     key_fields: &[String],
     bucket_selector: Option<&BucketSelector>,
-    selection: Option<&ScanSplitSelection>,
+    selected_bucket: Option<i32>,
+    restored_buckets: Option<&HashMap<Vec<u8>, HashSet<i32>>>,
     row_range_index: Option<&RowRangeIndex>,
     manifest_sidecar_enabled: bool,
     manifest_parallelism: usize,
@@ -312,10 +313,7 @@ async fn read_all_manifest_entries(
     scan_stats.manifest_files_after_partition_pruning = manifest_files.len();
 
     // Incremental validation must see DELETE entries before physical bucket selection.
-    let selected_bucket = selection.and_then(|s| s.selected_bucket);
-    let restored_buckets = selection
-        .filter(|_| created_since.is_some())
-        .and_then(|s| s.restored_buckets.as_deref());
+    let restored_buckets = restored_buckets.filter(|_| created_since.is_some());
     let manifest_bucket = selected_bucket.filter(|_| !incremental);
     retain_manifest_buckets(
         &mut manifest_files,
@@ -1432,7 +1430,7 @@ impl<'a> TableScan<'a> {
                     mode: Some(ScanSplitMode::ChunkShuffle(config)),
                     shard: scan.shard(),
                     bucket_filter: scan.bucket_filter().cloned(),
-                    selected_bucket: scan.selected_bucket(),
+                    selected_bucket: scan.selected_bucket()?,
                     restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
@@ -1484,7 +1482,7 @@ impl<'a> TableScan<'a> {
         }
         match &mut self.0 {
             TableScanKind::Paimon(scan) => {
-                if scan.selected_bucket().is_some() {
+                if scan.selected_bucket()?.is_some() {
                     return Err(bucket_shard_conflict());
                 }
                 if scan.row_position_selection().is_some() {
@@ -1578,7 +1576,7 @@ impl<'a> TableScan<'a> {
                     mode: Some(ScanSplitMode::RowPosition(selection)),
                     shard: None,
                     bucket_filter: scan.bucket_filter().cloned(),
-                    selected_bucket: scan.selected_bucket(),
+                    selected_bucket: scan.selected_bucket()?,
                     restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
@@ -1624,6 +1622,11 @@ impl<'a> TableScan<'a> {
         let mut source = self.clone();
         if let TableScanKind::Paimon(scan) = &mut source.0 {
             scan.projected_read_field_ids = None;
+            if let Some(bucket) = scan.selected_bucket()? {
+                scan.split_selection
+                    .get_or_insert_with(Default::default)
+                    .selected_bucket = Some(bucket);
+            }
         }
         let source = source.authorize_all_files().await?.with_scan_all_files();
         match &source.0 {
@@ -1919,13 +1922,13 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    fn supplied_split_plan(&self) -> Option<Plan> {
+    fn supplied_split_plan(&self, selected_bucket: Option<i32>) -> Option<Plan> {
         if self.table.schema().core_options().query_auth_enabled() {
             return None;
         }
         let result = self.global_index_result()?;
         let mut splits = result.splits().ok()?.to_vec();
-        if let Some(bucket) = self.selected_bucket() {
+        if let Some(bucket) = selected_bucket {
             splits.retain(|split| split.bucket() == bucket);
         }
         let mut plan = Plan::new(splits);
@@ -1956,10 +1959,18 @@ impl<'a> PaimonTableScan<'a> {
             .is_some_and(|selection| selection.only_real_buckets)
     }
 
-    fn selected_bucket(&self) -> Option<i32> {
-        self.split_selection
+    fn selected_bucket(&self) -> crate::Result<Option<i32>> {
+        // Explicit with_bucket takes precedence. Internal scans used for
+        // overwrite, compaction and writer restore must see all buckets.
+        let explicit = self
+            .split_selection
             .as_deref()
-            .and_then(|s| s.selected_bucket)
+            .and_then(|s| s.selected_bucket);
+        if explicit.is_some() || self.scan_all_files {
+            Ok(explicit)
+        } else {
+            self.table.schema().core_options().scan_bucket()
+        }
     }
 
     fn bucket_filter(&self) -> Option<&BucketFilter> {
@@ -2155,12 +2166,12 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<(Plan, Option<Snapshot>)> {
         let scan = self.authorized_scan().await?;
         stats.limit = scan.limit;
-        if let Some(plan) = scan.supplied_split_plan() {
+        if let Some(plan) = scan.supplied_split_plan(scan.selected_bucket()?) {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
         if scan.table.schema().core_options().has_incremental_scan() {
-            let Some(incremental) = scan.configured_incremental_scan(None).await? else {
+            let Some(incremental) = scan.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
             if let Some(end) = incremental.empty_event_end() {
@@ -2296,12 +2307,10 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn configured_incremental_scan(
         &self,
-        captured_end: Option<&Snapshot>,
     ) -> crate::Result<Option<super::IncrementalScan<'_>>> {
         super::IncrementalScan::from_options(
             &self.table,
             TableScan(TableScanKind::Paimon(self.clone())),
-            captured_end,
         )
         .await
     }
@@ -2646,7 +2655,10 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().fields(),
             &key_fields,
             bucket_selector.as_ref(),
-            self.split_selection.as_deref(),
+            self.selected_bucket()?,
+            self.split_selection
+                .as_deref()
+                .and_then(|s| s.restored_buckets.as_deref()),
             row_range_index,
             core_options.manifest_sidecar_enabled(),
             core_options.scan_manifest_parallelism()?,
@@ -3395,6 +3407,13 @@ impl<'a> PaimonTableScan<'a> {
                     } else {
                         let mut pruned = Vec::with_capacity(row_id_groups.len());
                         for group in row_id_groups {
+                            // A window can contain just the updated columns. All
+                            // segments then define the row range, including rows
+                            // with no projected value. The reader prunes payloads.
+                            if !group.iter().any(is_normal_data_file) {
+                                pruned.push(group);
+                                continue;
+                            }
                             pruned.push(
                                 prune_data_evolution_group_by_read_fields(
                                     group,
@@ -3489,23 +3508,20 @@ impl<'a> PaimonTableScan<'a> {
                     })
                     .collect()
             } else if let Some(ref comparator) = pk_comparator {
-                // Merge-tree path: keep key-overlapping files in one split and
-                // mark which splits the sort-merge reader can skip (mirrors
-                // Java MergeTreeSplitGenerator#splitForBatch). Only engines
-                // whose writer deduplicates at flush guarantee a file never
-                // holds two rows of one key, so only they may mark groups raw
-                // convertible; see merge_tree_split_for_batch.
-                let file_keys_unique = matches!(
-                    core_options.merge_engine(),
-                    Ok(crate::spec::MergeEngine::Deduplicate)
-                        | Ok(crate::spec::MergeEngine::FirstRow)
-                );
+                // Batch events preserve every change, including repeated keys.
+                // Only snapshot reads need the writer's key uniqueness guarantee.
+                let allow_raw = self.incremental_split_mode == Some(IncrementalSplitMode::Batch)
+                    || matches!(
+                        core_options.merge_engine(),
+                        Ok(crate::spec::MergeEngine::Deduplicate)
+                            | Ok(crate::spec::MergeEngine::FirstRow)
+                    );
                 merge_tree_split_for_batch(
                     data_files,
                     comparator,
                     target_split_size,
                     open_file_cost,
-                    file_keys_unique,
+                    allow_raw,
                 )
             } else {
                 split_for_batch(data_files, target_split_size, open_file_cost)
