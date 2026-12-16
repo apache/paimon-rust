@@ -2319,6 +2319,10 @@ mod file_action_test {
             assert_eq!(input.read().await.unwrap(), "manifest");
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
 
+            let list = io.new_input("file:///manifest-list").unwrap();
+            assert_eq!(list.read_with_size_hint(Some(8)).await.unwrap(), "manifest");
+            assert_eq!(list.read_with_size_hint(None).await.unwrap(), "manifest");
+
             let range_input = io.new_input("file:///manifest-range").unwrap();
             let reader = range_input.reader_with_size(8).await.unwrap();
             assert_eq!(reader.read(1..6).await.unwrap(), "anife");
@@ -2327,6 +2331,12 @@ mod file_action_test {
             // Only a full read with no recorded or cached length needs a stat.
             assert_eq!(range_input.read().await.unwrap(), "manifest");
             assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+            for (i, size) in [None, Some(0), Some(-1)].into_iter().enumerate() {
+                let legacy = io.new_input(&format!("file:///manifest-list-legacy-{i}")).unwrap();
+                assert_eq!(legacy.read_with_size_hint(size).await.unwrap(), "manifest");
+                assert_eq!(calls.load(AtomicOrdering::SeqCst), i + 2);
+            }
         }
     }
 
@@ -2424,31 +2434,6 @@ mod file_action_test {
             assert_eq!(exact, prefix);
             assert_eq!(reported_size, Some(8));
         }
-    }
-
-    #[tokio::test]
-    async fn manifest_length_skips_stat_without_populating_the_size_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let io = FileIOBuilder::new("file")
-            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
-            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
-            .build()
-            .unwrap();
-        let path = dir.path().join("manifest-list-1");
-        std::fs::write(&path, b"12345678").unwrap();
-        let input = io.new_input(&local_file_path(&path)).unwrap();
-        assert!(input.cache.is_some());
-        assert_eq!(
-            input.read_with_size_hint(Some(8)).await.unwrap().as_ref(),
-            b"12345678"
-        );
-        // A stat during the first read would have cached the file length.
-        std::fs::rename(&path, dir.path().join("offline")).unwrap();
-        assert!(input.reader().await.is_err());
-        assert_eq!(
-            input.read_with_size_hint(Some(8)).await.unwrap().as_ref(),
-            b"12345678"
-        );
     }
 
     #[tokio::test]
