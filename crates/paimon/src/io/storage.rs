@@ -590,12 +590,14 @@ impl Storage {
     /// Whether writing a new file requires calling `create_dir` on its parent
     /// directory beforehand.
     ///
-    /// Built-in object stores accept object keys directly without directory
-    /// marker objects, and built-in remote filesystems (`Azdls`, `Hdfs`) create
-    /// missing parent directories in their write path. Keep parent directory
+    /// Built-in flat object stores accept object keys directly without directory
+    /// marker objects, and `Hdfs` (`hdfs-native`) creates missing parent
+    /// directories by default (`create_parent = true`). Keep parent directory
     /// creation enabled for `LocalFs` and `Memory` (which have no remote PUT
-    /// cost and preserve fail-fast / directory semantics) and for `CustomFs`
-    /// (which wraps an unclassified caller-supplied operator).
+    /// cost and preserve fail-fast / directory semantics), for `Azdls` (a
+    /// hierarchical namespace whose auto-parent behavior is kept conservative
+    /// until verified), and for `CustomFs` (which wraps an unclassified
+    /// caller-supplied operator).
     pub(crate) fn requires_parent_dir_for_write(&self) -> bool {
         match self {
             Storage::CustomFs { .. } => true,
@@ -614,7 +616,7 @@ impl Storage {
             #[cfg(feature = "storage-cos")]
             Storage::Cos { .. } => false,
             #[cfg(feature = "storage-azdls")]
-            Storage::Azdls { .. } => false,
+            Storage::Azdls { .. } => true,
             #[cfg(feature = "storage-obs")]
             Storage::Obs { .. } => false,
             #[cfg(feature = "storage-gcs")]
@@ -908,6 +910,12 @@ mod tests {
             ]))
             .unwrap();
             assert!(!s3.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-azdls")]
+        {
+            let azdls = Storage::build(FileIOBuilder::new("abfs")).unwrap();
+            assert!(azdls.requires_parent_dir_for_write());
         }
     }
 }
