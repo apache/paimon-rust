@@ -142,6 +142,37 @@ impl RESTCatalog {
             .await
     }
 
+    /// List a partition page with Java's optional name pattern. A server that
+    /// lacks this endpoint can still serve a file store table through manifests.
+    pub async fn list_partitions_by_pattern(
+        &self,
+        identifier: &Identifier,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        pattern: Option<&str>,
+    ) -> Result<PagedList<Partition>> {
+        match self
+            .api
+            .list_partitions_paged(identifier, max_results, page_token, pattern)
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(
+                error @ Error::RestApi {
+                    source: RestError::NotImplemented { .. },
+                },
+            ) => {
+                let table = self.get_table(identifier).await?;
+                if table.has_catalog_managed_partitions() {
+                    return Err(error);
+                }
+                let parts = list_partitions_from_file_system(&table).await?;
+                Ok(PagedList::new(parts, None))
+            }
+            Err(e) => Err(map_rest_error_for_table(e, identifier)),
+        }
+    }
+
     // ======================= permission management ==========================
     //
     // Like Java's `RESTCatalog.permissionManagement()`, these live on the REST catalog only
@@ -246,6 +277,7 @@ impl Catalog for RESTCatalog {
         if let Some(location) = response.location {
             options.insert(DB_LOCATION_PROP.to_string(), location);
         }
+        response.audit.put_audit_options_to(&mut options);
 
         Ok(Database::new(name.to_string(), options, None))
     }
@@ -872,26 +904,8 @@ impl Catalog for RESTCatalog {
         max_results: Option<u32>,
         page_token: Option<&str>,
     ) -> Result<PagedList<Partition>> {
-        match self
-            .api
-            .list_partitions_paged(identifier, max_results, page_token, None)
+        self.list_partitions_by_pattern(identifier, max_results, page_token, None)
             .await
-        {
-            Ok(page) => Ok(page),
-            Err(
-                error @ Error::RestApi {
-                    source: RestError::NotImplemented { .. },
-                },
-            ) => {
-                let table = self.get_table(identifier).await?;
-                if table.has_catalog_managed_partitions() {
-                    return Err(error);
-                }
-                let parts = list_partitions_from_file_system(&table).await?;
-                Ok(PagedList::new(parts, None))
-            }
-            Err(e) => Err(map_rest_error_for_table(e, identifier)),
-        }
     }
 }
 // ============================================================================

@@ -102,7 +102,7 @@ impl SnapshotManager {
     }
 
     /// Path to the LATEST hint file.
-    fn latest_hint_path(&self) -> String {
+    pub(super) fn latest_hint_path(&self) -> String {
         format!("{}/{}", self.snapshot_dir(), LATEST_HINT)
     }
 

@@ -273,15 +273,20 @@ impl FileSystemCatalog {
         ))
     }
 
-    // BranchManager operates on the table root, so the source tag and the
-    // scan options protecting a branch must also be resolved on main.
-    async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
+    async fn table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
         let table = self.get_table(identifier).await?;
-        if table.schema().core_options().is_format_table() {
+        if table.is_format_table() {
             return Err(Error::Unsupported {
                 message: "Format tables do not support branches.".into(),
             });
         }
+        Ok(table)
+    }
+
+    // BranchManager operates on the table root, so the source tag and the
+    // scan options protecting a branch must also be resolved on main.
+    async fn main_table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
+        let table = self.table_for_branch_change(identifier).await?;
         if !table.is_main_branch() {
             return Err(Error::Unsupported {
                 message: format!(
@@ -789,6 +794,13 @@ impl Catalog for FileSystemCatalog {
         manager.drop_branch(branch_name).await
     }
 
+    async fn fast_forward(&self, identifier: &Identifier, branch_name: &str) -> Result<()> {
+        self.table_for_branch_change(identifier)
+            .await?
+            .fast_forward_from_filesystem(branch_name)
+            .await
+    }
+
     async fn list_branches(&self, identifier: &Identifier) -> Result<Vec<String>> {
         let table = self.get_table(identifier).await?;
         BranchManager::new(self.file_io.clone(), table.location().to_string())
@@ -1253,6 +1265,75 @@ mod tests {
             catalog.drop_branch(&id, "dev").await,
             Err(Error::Unsupported { .. })
         ));
+        assert!(matches!(
+            catalog.fast_forward(&id, "dev").await,
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn fast_forward_publishes_schemas_and_snapshots_to_the_selected_branch() {
+        let catalog = create_memory_catalog();
+        let main = setup_table(&catalog, testing_schema()).await;
+        give_the_table_a_snapshot(&catalog, &main).await;
+        catalog
+            .create_tag(&main, "base", Some(1), false)
+            .await
+            .unwrap();
+        catalog
+            .create_branch(&main, "dev", Some("base"))
+            .await
+            .unwrap();
+        catalog.create_branch(&main, "staging", None).await.unwrap();
+        let dev = main.with_branch("dev").unwrap();
+        let staging = main.with_branch("staging").unwrap();
+        catalog
+            .alter_table(
+                &dev,
+                vec![SchemaChange::set_option("source".into(), "dev".into())],
+                false,
+            )
+            .await
+            .unwrap();
+        let source = catalog.get_table(&dev).await.unwrap().snapshot_manager();
+        let mut snapshot = serde_json::to_value(source.get_snapshot(1).await.unwrap()).unwrap();
+        snapshot["schemaId"] = 1.into();
+        snapshot["futureField"] = "kept".into();
+        // Cross the Java snapshot batch boundary without updating LATEST.
+        for id in 2..=1001 {
+            snapshot["id"] = id.into();
+            catalog
+                .file_io
+                .new_output(&source.snapshot_path(id))
+                .unwrap()
+                .write(Bytes::from(serde_json::to_vec(&snapshot).unwrap()))
+                .await
+                .unwrap();
+        }
+
+        catalog.fast_forward(&staging, "dev").await.unwrap();
+        let table = catalog.get_table(&staging).await.unwrap();
+        assert_eq!(table.schema().id(), 1);
+        let copied = table.snapshot_manager();
+        assert_eq!(copied.get_latest_snapshot_id().await.unwrap(), Some(1001));
+        assert_eq!(copied.list_all_ids().await.unwrap().len(), 1001);
+        assert_eq!(
+            catalog
+                .file_io
+                .new_input(&copied.snapshot_path(1001))
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            Bytes::from(serde_json::to_vec(&snapshot).unwrap())
+        );
+        assert!(table.tag_manager().tag_exists("base").await.unwrap());
+        let unchanged = catalog.get_table(&main).await.unwrap();
+        assert_eq!(unchanged.schema().id(), 0);
+        assert_eq!(
+            unchanged.snapshot_manager().list_all_ids().await.unwrap(),
+            [1]
+        );
     }
 
     #[tokio::test]
