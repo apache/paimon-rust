@@ -329,7 +329,7 @@ impl TableCommit {
                 source: None,
             });
         }
-        if Self::check_from_snapshot(messages)? != Some(check_from_snapshot) {
+        if self.check_from_snapshot(messages)? != Some(check_from_snapshot) {
             return Err(crate::Error::DataInvalid {
                 message: "Row-ID conflict check baseline must match the commit messages".into(),
                 source: None,
@@ -384,6 +384,11 @@ impl TableCommit {
         &self,
         mut commits: Vec<(i64, Vec<CommitMessage>)>,
     ) -> Result<usize> {
+        if self.table.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Format Table commits have no checkpoint identifiers".into(),
+            });
+        }
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         commits.sort_by_key(|(id, _)| *id);
         for pair in commits.windows(2) {
@@ -418,15 +423,19 @@ impl TableCommit {
         }
         // Java checks every pending checkpoint before publishing any snapshot.
         // Filtered checkpoints may reference files already expired by retention.
-        for (_, messages) in &pending {
-            self.check_recovery_files(messages).await?;
+        // A lone checkpoint checks its files in try_commit if no maintenance
+        // can publish a snapshot before it.
+        if pending.len() > 1 || !recovered.is_empty() {
+            for (_, messages) in &pending {
+                self.check_recovery_files(messages).await?;
+            }
         }
         let count = pending.len();
         for (id, kind) in recovered {
             self.recover_maintenance_after_write(id, &kind).await?;
         }
         for (id, messages) in pending {
-            self.filter_and_commit_with_identifier(messages, id).await?;
+            self.commit_with_identifier_impl(messages, id, true).await?;
         }
         Ok(count)
     }
@@ -559,8 +568,11 @@ impl TableCommit {
         commit_messages: Vec<CommitMessage>,
         commit_identifier: i64,
     ) -> Result<()> {
-        self.commit_with_identifier_impl(commit_messages, commit_identifier, true)
+        // Filter before inspecting row-id baselines. Older checkpoints may
+        // already have been published with different snapshots per writer.
+        self.filter_and_commit(vec![(commit_identifier, commit_messages)])
             .await
+            .map(|_| ())
     }
 
     async fn commit_with_identifier_impl(
@@ -569,11 +581,6 @@ impl TableCommit {
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<()> {
-        if self.table.is_format_table() {
-            return Err(crate::Error::Unsupported {
-                message: "Format Table commits have no checkpoint identifiers".into(),
-            });
-        }
         // A commit validates against the existing snapshot.
         // A refusal here must not clean up: a retry with an identifier that
         // already committed names files a snapshot references.
@@ -589,7 +596,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         // Never delete CommitMessage files on failure. A previous attempt may
         // have published them even when the caller received an exception.
         self.commit_with_maintenance(
@@ -638,7 +645,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         self.commit_with_maintenance(
             CommitEntriesPlan::Direct {
                 entries,
@@ -746,7 +753,7 @@ impl TableCommit {
             }
         }
 
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
 
         self.commit_with_maintenance(
             CommitEntriesPlan::Overwrite {
@@ -3850,8 +3857,10 @@ impl TableCommit {
         Ok(stats_map.into_values().collect())
     }
 
-    /// Check conflicts from the earliest writer snapshot, validating row-id baselines.
-    fn check_from_snapshot(messages: &[CommitMessage]) -> Result<Option<i64>> {
+    /// Java's configureRowIdCheckFromMessages requires one Data Evolution
+    /// baseline. An earlier snapshot's nextRowId would hide concurrent writes
+    /// to rows first seen by a later writer.
+    fn check_from_snapshot(&self, messages: &[CommitMessage]) -> Result<Option<i64>> {
         let mut check_from_snapshot: Option<i64> = None;
         for message in messages {
             let Some(snapshot) = message.check_from_snapshot else {
@@ -3863,10 +3872,21 @@ impl TableCommit {
                     source: None,
                 });
             }
-            check_from_snapshot =
-                Some(check_from_snapshot.map_or(snapshot, |previous| previous.min(snapshot)));
+            if let Some(previous) = check_from_snapshot {
+                if self.data_evolution_enabled && previous != snapshot {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Commit messages have different row-id check snapshots: {previous} and {snapshot}"
+                        ),
+                        source: None,
+                    });
+                }
+                check_from_snapshot = Some(previous.min(snapshot));
+            } else {
+                check_from_snapshot = Some(snapshot);
+            }
         }
-        if check_from_snapshot.is_some() {
+        if self.data_evolution_enabled && check_from_snapshot.is_some() {
             for message in messages {
                 if message.check_from_snapshot.is_some() {
                     continue;
@@ -4266,40 +4286,48 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     #[test]
-    fn check_from_snapshot_uses_minimum_baseline() {
+    fn check_from_snapshot_uses_minimum_baseline_without_data_evolution() {
+        let commit = setup_row_tracking_commit(&test_file_io(), "memory:/minimum-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         assert_eq!(
-            TableCommit::check_from_snapshot(&[tagged.clone()]).unwrap(),
+            commit.check_from_snapshot(&[tagged.clone()]).unwrap(),
             Some(7)
         );
-        assert_eq!(TableCommit::check_from_snapshot(&[]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[]).unwrap(), None);
 
         let mut different = tagged.clone();
         different.check_from_snapshot = Some(8);
-        let untagged = CommitMessage::new(Vec::new(), 0, Vec::new());
+        let mut copied = test_data_file("copied.parquet", 2);
+        copied.first_row_id = Some(10);
+        let untagged = CommitMessage::new(Vec::new(), 0, vec![copied]);
         for messages in [
             vec![tagged.clone(), different.clone(), untagged.clone()],
             vec![different, untagged.clone(), tagged.clone()],
         ] {
-            assert_eq!(
-                TableCommit::check_from_snapshot(&messages).unwrap(),
-                Some(7)
-            );
+            assert_eq!(commit.check_from_snapshot(&messages).unwrap(), Some(7));
         }
-        assert_eq!(TableCommit::check_from_snapshot(&[untagged]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[untagged]).unwrap(), None);
     }
 
     #[test]
     fn check_from_snapshot_rejects_invalid_or_missing_baselines() {
+        let commit = setup_data_evolution_commit(&test_file_io(), "memory:/row-id-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         let mut negative = tagged.clone();
         negative.check_from_snapshot = Some(-1);
-        assert!(TableCommit::check_from_snapshot(&[negative]).is_err());
+        assert!(commit.check_from_snapshot(&[negative]).is_err());
+        let append = CommitMessage::new(Vec::new(), 0, vec![test_data_file("append", 1)]);
+        assert_eq!(
+            commit
+                .check_from_snapshot(&[tagged.clone(), append])
+                .unwrap(),
+            Some(7)
+        );
         let mut missing = CommitMessage::new(Vec::new(), 0, vec![test_data_file("x", 1)]);
         missing.new_files[0].first_row_id = Some(1);
-        assert!(TableCommit::check_from_snapshot(&[tagged, missing]).is_err());
+        assert!(commit.check_from_snapshot(&[tagged, missing]).is_err());
     }
 
     #[test]
@@ -6867,12 +6895,23 @@ mod tests {
         second_partial.write_cols = Some(vec!["name".to_string()]);
         let mut second_message = CommitMessage::new(partition.clone(), 0, vec![second_partial]);
         second_message.check_from_snapshot = Some(1);
-        // A newer writer in the same commit must not hide the stale update.
+        // Even a plain append must agree with the update if it supplies a baseline.
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
         fresh_message.check_from_snapshot = Some(2);
         fresh_message.new_files[0].file_source = Some(0);
-
+        let error = commit
+            .commit(vec![fresh_message.clone(), second_message.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different row-id check snapshots"),
+            "{error}"
+        );
+        // An untagged append must not hide the stale same-column update.
+        fresh_message.check_from_snapshot = None;
         let result = commit.commit(vec![fresh_message, second_message]).await;
 
         assert!(result.is_err());
@@ -6922,7 +6961,7 @@ mod tests {
         id_message.check_from_snapshot = Some(1);
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
-        fresh_message.check_from_snapshot = Some(2);
+        fresh_message.check_from_snapshot = Some(1);
         fresh_message.new_files[0].file_source = Some(0);
 
         commit
