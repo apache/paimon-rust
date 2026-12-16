@@ -72,8 +72,8 @@ mod row_id_schema {
             EMPTY_SERIALIZED_ROW.clone(),
             0,
             vec![
-                column_file("id.parquet", "id", Some(10), 2),
-                column_file("name.parquet", "name", Some(10), 2),
+                column_file("id.parquet", "id", Some(12), 2),
+                column_file("name.parquet", "name", Some(12), 2),
             ],
         );
 
@@ -89,9 +89,19 @@ mod row_id_schema {
             .unwrap();
         append.check_from_snapshot = None;
         commit.commit(vec![append]).await.unwrap();
+        // A second copied group fills the gap below the new nextRowId.
+        let gap = CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.clone(),
+            0,
+            vec![
+                column_file("gap-id.parquet", "id", Some(10), 2),
+                column_file("gap-name.parquet", "name", Some(10), 2),
+            ],
+        );
+        commit.commit(vec![gap]).await.unwrap();
         let latest = latest_snapshot(commit.table.file_io(), path).await.unwrap();
         assert_eq!(latest.schema_id(), 1);
-        assert_eq!(latest.next_row_id(), Some(12));
+        assert_eq!(latest.next_row_id(), Some(14));
 
         let update = row_id_check_message("update.parquet", "name");
         let err = commit.commit(vec![update]).await.unwrap_err();

@@ -148,6 +148,9 @@ pub(super) fn assign_row_tracking(
                 entry = entry.with_first_row_id(start);
                 blob_start_default = start;
                 blob_starts.clear();
+                // Normal files can omit vector columns. Skip their rows before
+                // assigning the vector files belonging to this normal file.
+                vector_store_start = vector_store_start.max(start);
                 start += entry.file().row_count;
             }
         }
