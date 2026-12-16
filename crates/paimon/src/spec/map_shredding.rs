@@ -69,6 +69,31 @@ pub(crate) fn max_columns(options: &HashMap<String, String>, name: &str) -> Resu
 }
 
 pub(crate) fn validate(fields: &[DataField], options: &HashMap<String, String>) -> Result<()> {
+    validate_with_format(fields, options, |key, value| {
+        if !value.is_empty()
+            && !value.eq_ignore_ascii_case("parquet")
+            && !value.eq_ignore_ascii_case("orc")
+        {
+            return Err(invalid(format!(
+                "MAP shared-shredding only supports parquet/orc file formats, but {key} is {value}."
+            )));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn validate_write(
+    fields: &[DataField],
+    options: &HashMap<String, String>,
+) -> Result<()> {
+    validate_with_format(fields, options, validate_write_format)
+}
+
+fn validate_with_format(
+    fields: &[DataField],
+    options: &HashMap<String, String>,
+    validate_format: fn(&str, &str) -> Result<()>,
+) -> Result<()> {
     let mut active = false;
     for (key, value) in options {
         let Some(name) = key
@@ -163,9 +188,8 @@ pub(crate) fn validate(fields: &[DataField], options: &HashMap<String, String>) 
     Ok(())
 }
 
-pub(crate) fn validate_format(key: &str, value: &str) -> Result<()> {
-    // Java also supports ORC, but Rust has neither its shredding writer nor
-    // its MAP assembly reader. Reject it before writing a different layout.
+// Rust can read Java's ORC layout but only writes shared-shredding MAPs to Parquet.
+pub(crate) fn validate_write_format(key: &str, value: &str) -> Result<()> {
     if !value.is_empty() && !value.eq_ignore_ascii_case("parquet") {
         return Err(invalid(format!(
             "Rust MAP shared-shredding only supports parquet file format, but {key} is {value}"
@@ -289,17 +313,10 @@ mod tests {
             ),
             ("bucket", "-2", "postpone"),
             ("file.format", "avro", "only supports parquet"),
-            ("file.format", "orc", "only supports parquet"),
             ("changelog-file.format", "csv", "only supports parquet"),
-            ("changelog-file.format", "orc", "only supports parquet"),
             (
                 "file.format.per.level",
                 "0:parquet,1:avro",
-                "only supports parquet",
-            ),
-            (
-                "file.format.per.level",
-                "0:parquet,1: ORC",
                 "only supports parquet",
             ),
             ("file.compression", "snappy", "none/lz4/zstd"),
@@ -415,11 +432,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_builder_rejects_orc_map_shredding() {
+    fn orc_map_shredding_is_valid_for_catalogs_but_not_writes() {
         for (key, value) in [
             ("file.format", "orc"),
             ("changelog-file.format", "orc"),
-            ("file.format.per.level", "0:parquet,1:orc"),
+            ("file.format.per.level", "0:parquet,1: ORC"),
         ] {
             let mut builder = Schema::builder();
             for field in fields() {
@@ -428,7 +445,8 @@ mod tests {
             for (option, value) in options() {
                 builder = builder.option(option, value);
             }
-            let error = builder.option(key, value).build().unwrap_err();
+            let schema = builder.option(key, value).build().unwrap();
+            let error = validate_write(schema.fields(), schema.options()).unwrap_err();
             assert!(
                 error.to_string().contains("only supports parquet"),
                 "{error}"
