@@ -26,7 +26,9 @@ use datafusion_ffi::catalog_provider::FFI_CatalogProvider;
 use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use paimon::api::rest_api::RESTApi;
 use paimon::api::{CreateFunctionRequest, ListPermissionsRequest, ListPoliciesRequest, PagedList};
-use paimon::catalog::{FileSystemCatalog, Function, Identifier, RESTCatalog, RESTToken};
+use paimon::catalog::{
+    FileSystemCatalog, Function, Identifier, ParsedObjectName, RESTCatalog, RESTToken,
+};
 use paimon::spec::{Schema, SchemaChange};
 use paimon::{Catalog, CatalogFactory, Options};
 use paimon_datafusion::runtime::runtime;
@@ -150,17 +152,37 @@ fn catalog_identifier(identifier: &Bound<'_, PyAny>) -> PyResult<Identifier> {
 
 fn catalog_table_identifier(identifier: &Bound<'_, PyAny>) -> PyResult<Identifier> {
     let identifier = catalog_identifier(identifier)?;
-    if identifier
-        .parsed_object_name()
-        .map_err(to_py_err)?
-        .system_table()
-        .is_some()
-    {
+    parse_table_name(&identifier)?;
+    Ok(identifier)
+}
+
+fn parse_table_name(identifier: &Identifier) -> PyResult<ParsedObjectName> {
+    let parsed = identifier.parsed_object_name().map_err(to_py_err)?;
+    if parsed.system_table().is_some() {
         return Err(PyValueError::new_err(
             "Catalog table operations do not support system-table identifiers",
         ));
     }
-    Ok(identifier)
+    Ok(parsed)
+}
+
+// Resolved tables take a physical identifier and a separate metadata branch.
+pub(crate) fn resolved_table_identifier(
+    identifier: &Identifier,
+    branch: Option<&str>,
+) -> PyResult<(Identifier, String)> {
+    let parsed = parse_table_name(identifier)?;
+    if let (Some(suffix), Some(explicit)) = (parsed.branch(), branch) {
+        if suffix != explicit {
+            return Err(PyValueError::new_err(format!(
+                "Branch '{explicit}' conflicts with identifier branch '{suffix}'"
+            )));
+        }
+    }
+    Ok((
+        Identifier::new(identifier.database(), parsed.table()),
+        branch.unwrap_or(parsed.branch_or_default()).to_owned(),
+    ))
 }
 
 #[pymethods]
@@ -274,16 +296,16 @@ impl PaimonCatalog {
     }
 
     /// Restore a filesystem table in a worker without loading a newer schema.
-    #[pyo3(signature = (identifier, location, schema_json, *, branch="main"))]
+    #[pyo3(signature = (identifier, location, schema_json, *, branch=None))]
     fn table_from_resolved_schema(
         &self,
         identifier: &Bound<'_, PyAny>,
         location: String,
         schema_json: &str,
-        branch: &str,
+        branch: Option<&str>,
     ) -> PyResult<PyTable> {
         let catalog = self.filesystem()?;
-        let id = catalog_table_identifier(identifier)?;
+        let (id, branch) = resolved_table_identifier(&catalog_identifier(identifier)?, branch)?;
         let table = paimon::table::Table::from_resolved_schema(
             catalog.file_io().clone(),
             id,
@@ -469,6 +491,7 @@ impl PaimonCatalog {
         ignore_if_exists: bool,
     ) -> PyResult<()> {
         let id = catalog_table_identifier(identifier)?;
+        // Java RESTApi sends the entire list in one CreatePartitionsRequest.
         execute(
             py,
             self.rest()?

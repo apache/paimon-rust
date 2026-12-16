@@ -203,6 +203,16 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
 
 
+def test_invalid_field_ids_never_publish_a_table(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    schema = dict(fields=[dict(id=0, name=name, type="INT") for name in ("k", "v")],
+                  primaryKeys=[], partitionKeys=[], options={"bucket": "-1"})
+    with pytest.raises(CatalogError, match="duplicate field id"):
+        catalog.create_table("d.invalid", json.dumps(schema))
+    assert catalog.list_tables("d") == []
+
+
 def test_catalog_reuses_one_rest_response(transport, tmp_path):
     server, catalog = transport
     server.body = dict(id="uuid", database="db", name="t", schemaId=7, owner="owner",
@@ -246,6 +256,49 @@ def test_rest_options_token_and_partition_lookups(transport):
     assert json.loads(rows)[0]["spec"] == {"x": "a"}
     assert token == "more"
     assert server.requests[-1][2]["filter"] == "x = 'a'"
+
+
+@pytest.mark.parametrize("ignore_if_exists", [False, True])
+def test_partition_registration_sends_one_request_like_java(transport, ignore_if_exists):
+    server, catalog = transport
+    server.body = {}
+    specs = [{"pt": str(i)} for i in range(1001)]
+    catalog.create_partitions("db.t", specs, ignore_if_exists=ignore_if_exists)
+    assert [body for _, _, body in server.requests] == [
+        {"partitionSpecs": specs, "ignoreIfExists": ignore_if_exists}
+    ]
+
+
+def test_partition_conflict_preserves_rest_error(transport):
+    server, catalog = transport
+    server.status = 409
+    server.body = dict(resourceType="PARTITION", resourceName="pt=a", message="duplicate")
+    with pytest.raises(CatalogError) as caught:
+        catalog.create_partitions("db.t", [{"pt": "a"}], ignore_if_exists=False)
+    error = caught.value
+    assert (error.code, error.resource_type, error.resource_name, error.message) == (
+        409, "PARTITION", "pt=a", "duplicate"
+    )
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("status", [404, 409])
+def test_view_ddl_preserves_catalog_errors(transport, status):
+    server, catalog = transport
+    server.status = status
+    server.body = dict(resourceType="VIEW", resourceName="db.v", message="view error")
+    schema = json.dumps(dict(fields=[dict(id=0, name="a", type="INT")], query="SELECT 1 AS a"))
+    with pytest.raises(CatalogError) as caught:
+        if status == 404:
+            catalog.drop_view("db.v")
+        else:
+            catalog.create_view("db.v", schema)
+    error = caught.value
+    assert (error.code, error.resource_type, error.resource_name) == (status, "VIEW", "db.v")
+    if status == 404:
+        catalog.drop_view("db.v", ignore_if_not_exists=True)
+    else:
+        catalog.create_view("db.v", schema, ignore_if_exists=True)
 
 
 def test_persistent_view_lifecycle(transport):

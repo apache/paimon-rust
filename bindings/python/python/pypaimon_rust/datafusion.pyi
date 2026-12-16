@@ -431,7 +431,7 @@ class Table:
     @staticmethod
     def from_resolved_schema(
         location: str, schema_json: str, *, database: str = "default",
-        table: str = "table", branch: str = "main",
+        table: str = "table", branch: Optional[str] = None,
         options: Optional[Dict[str, str]] = None,
     ) -> "Table":
         """Preserve a resolved Java-format TableSchema; options configures FileIO.
@@ -1104,7 +1104,7 @@ class PaimonCatalog:
     def table_from_rest_response(self, identifier: _Identifier, response_json: str, *,
                                  initial_data_token: Optional[Tuple[_Properties, int]] = None) -> Table: ...
     def table_from_resolved_schema(self, identifier: _Identifier, location: str,
-                                   schema_json: str, *, branch: str = "main") -> Table: ...
+                                   schema_json: str, *, branch: Optional[str] = None) -> Table: ...
     def invalidate_files(self, paths: List[str]) -> None: ...
     def invalidate_table(self, identifier: _Identifier) -> None: ...
     def list_databases_paged(self, max_results: Optional[int] = None, page_token: Optional[str] = None,

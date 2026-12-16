@@ -27,7 +27,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::catalog::execute;
+use crate::catalog::{execute, resolved_table_identifier};
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -54,22 +54,6 @@ impl PyTable {
             ));
         }
         Ok(&self.inner)
-    }
-
-    async fn tag_snapshot(&self, id: Option<i64>) -> paimon::Result<paimon::spec::Snapshot> {
-        let manager = self.inner.snapshot_manager();
-        match id {
-            Some(id) => manager.get_snapshot(id).await,
-            None => {
-                manager
-                    .get_latest_snapshot()
-                    .await?
-                    .ok_or_else(|| paimon::Error::DataInvalid {
-                        message: "No snapshot exists in this table.".into(),
-                        source: None,
-                    })
-            }
-        }
     }
 }
 
@@ -100,15 +84,17 @@ impl PyTable {
     /// `options` configures FileIO, not table reads. `branch` selects the metadata
     /// namespace. REST authorization and credential refresh require a catalog.
     #[staticmethod]
-    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch="main", options=None))]
+    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch=None, options=None))]
     fn from_resolved_schema(
         location: String,
         schema_json: &str,
         database: &str,
         table: &str,
-        branch: &str,
+        branch: Option<&str>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let (identifier, branch) =
+            resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
         let properties = complete_storage_options(
@@ -121,11 +107,7 @@ impl PyTable {
             .and_then(|builder| builder.with_props(properties).build())
             .map_err(to_py_err)?;
         let table = paimon::table::Table::from_resolved_schema(
-            file_io,
-            Identifier::new(database, table),
-            location,
-            schema,
-            branch,
+            file_io, identifier, location, schema, branch,
         )
         .map_err(to_py_err)?;
         Ok(Self::new(Arc::new(table)))
@@ -373,7 +355,8 @@ impl PyTable {
                     })
                 };
             }
-            let snapshot = self.tag_snapshot(snapshot_id).await?;
+            let snapshot =
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
             manager
                 .create_with_retention(name, &snapshot, time_retained)
                 .await
@@ -390,7 +373,8 @@ impl PyTable {
     ) -> PyResult<()> {
         let manager = self.inner.tag_manager();
         execute(py, async {
-            let snapshot = self.tag_snapshot(snapshot_id).await?;
+            let snapshot =
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
             manager.replace(name, &snapshot, time_retained).await
         })
     }

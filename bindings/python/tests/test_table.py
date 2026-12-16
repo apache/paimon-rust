@@ -21,7 +21,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust.datafusion import CatalogError, PaimonCatalog, SQLContext, Table
 
 
 @pytest.fixture
@@ -75,9 +75,16 @@ def test_branch_snapshots_are_isolated(branch_tables):
 
 
 @pytest.mark.parametrize("branch", ["blue", "empty"])
-def test_branch_write_commit_keeps_main_history(branch_tables, branch):
+@pytest.mark.parametrize("restore", [False, True])
+def test_branch_write_commit_keeps_main_history(tmp_path, branch_tables, branch, restore):
     main, blue, empty = branch_tables
     table = {"blue": blue, "empty": empty}[branch]
+    if restore:
+        catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+        table = catalog.table_from_resolved_schema(
+            f"bdb.t$branch_{branch}", table.location(), table.schema_json()
+        )
+        assert (table.identifier(), table.branch()) == ("bdb.t", branch)
     root = Path(main.location())
     main_snapshots = {
         path.name: path.read_bytes() for path in (root / "snapshot").iterdir()
@@ -106,6 +113,43 @@ def test_branch_write_commit_keeps_main_history(branch_tables, branch):
         assert empty.latest_snapshot() is None
     else:
         assert blue.latest_snapshot().id() == 1
+
+
+def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    args = blue.location(), blue.schema_json()
+    name = "t.with.dots$branch_blue"
+    for restore in (
+        lambda **kw: catalog.table_from_resolved_schema(("b.db", name), *args, **kw),
+        lambda **kw: Table.from_resolved_schema(*args, database="b.db", table=name, **kw),
+    ):
+        for kwargs in ({}, {"branch": "blue"}):
+            table = restore(**kwargs)
+            assert (table.identifier(), table.branch()) == ("b.db.t.with.dots", "blue")
+            assert table.latest_snapshot().id() == 1
+        for branch in ("main", "other"):
+            with pytest.raises(ValueError, match="conflicts"):
+                restore(branch=branch)
+    with pytest.raises(ValueError, match="system-table"):
+        catalog.table_from_resolved_schema("bdb.t$branch_blue$snapshots", *args)
+
+
+def test_table_tags_use_retained_snapshots_on_the_same_branch(branch_tables):
+    _, blue, _ = branch_tables
+    path = Path(blue.location()) / "branch" / "branch-blue" / "snapshot" / "snapshot-1"
+    path.write_text("invalid")
+    with pytest.raises(CatalogError, match="snapshot JSON invalid"):
+        blue.create_tag("copy", 1)
+    path.unlink()
+    blue.create_tag("copy", 1)
+    blue.replace_tag("copy", 1)
+    # Snapshot 2 is retained on main only.
+    with pytest.raises(CatalogError) as missing:
+        blue.replace_tag("copy", 2)
+    error = missing.value
+    assert (error.code, error.resource_type, error.resource_name) == (404, "SNAPSHOT", "2")
+    assert [(t.name(), t.snapshot_id()) for t in blue.list_tags()] == [("blue", 1), ("copy", 1)]
 
 
 def test_branch_tags_are_isolated(branch_tables):

@@ -121,6 +121,18 @@ pub(crate) fn to_catalog_py_err(error: paimon::Error) -> PyErr {
             Some(full_name.as_str()),
             error.to_string(),
         ),
+        Error::ViewNotExist { full_name } => (
+            404,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ViewAlreadyExist { full_name } => (
+            409,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
         Error::TableNotExist { full_name } => (
             404,
             Some("TABLE"),

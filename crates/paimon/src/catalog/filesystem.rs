@@ -839,7 +839,10 @@ impl Catalog for FileSystemCatalog {
     }
 }
 
-async fn resolve_tag_snapshot(table: &Table, snapshot_id: Option<i64>) -> Result<Snapshot> {
+pub(crate) async fn resolve_tag_snapshot(
+    table: &Table,
+    snapshot_id: Option<i64>,
+) -> Result<Snapshot> {
     let snapshot_manager = table.snapshot_manager();
     let Some(snapshot_id) = snapshot_id else {
         return snapshot_manager

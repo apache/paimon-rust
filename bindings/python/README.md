@@ -551,7 +551,7 @@ server configuration. Use `config_required=False` with those merged properties
 when recreating a worker's catalog.
 
 For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
-schema_json, branch="main")` restores the captured schema using that catalog's
+schema_json, branch=None)` restores the captured schema using that catalog's
 FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
 functions and persistent SQL views delegate to core. See `datafusion.pyi` for
 signatures and the JSON parameters of the Java REST objects.
@@ -559,10 +559,13 @@ signatures and the JSON parameters of the Java REST objects.
 ### Tables resolved outside the Rust catalog
 
 `Table.from_resolved_schema(location, schema_json, *, database="default",
-table="table", branch="main", options=None)` accepts a Java-format TableSchema
+table="table", branch=None, options=None)` accepts a Java-format TableSchema
 JSON document. It preserves the supplied fields, field IDs and complete table
 options, including removed options, without reloading a catalog schema.
-`options` configures FileIO; `branch` selects the snapshot/schema/tag namespace.
+`options` configures FileIO. Both filesystem constructors infer the branch from
+a `$branch_<name>` suffix and default to `main` for an unqualified name.
+An explicit `branch` selects the snapshot, schema and tag namespace and must
+match any suffix.
 
 Use `new_read_builder()` without extra options to keep that resolved schema.
 Snapshot selectors in the schema's options still select the requested snapshot.
