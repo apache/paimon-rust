@@ -103,10 +103,18 @@ impl TableCommit {
                     entry.index_file.file_name
                 )));
             }
-            if DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref()) {
-                let source = DataEvolutionIndexSourceMeta::deserialize(
-                    meta.source_meta.as_deref().unwrap(),
-                )?;
+            let legacy = index_commit::legacy_sorted_file(&entry.index_file);
+            if legacy
+                || DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
+            {
+                // Legacy Java did not record a build snapshot. Use the
+                // writer's baseline or check the full retained history,
+                // never infer a fresh build from the latest snapshot.
+                let source = if legacy {
+                    DataEvolutionIndexSourceMeta::new(check_from_snapshot.unwrap_or(1))?
+                } else {
+                    DataEvolutionIndexSourceMeta::deserialize(meta.source_meta.as_deref().unwrap())?
+                };
                 let latest = latest_snapshot.as_ref().ok_or_else(|| {
                     index_conflict("Global index source conflict: no snapshot exists.")
                 })?;

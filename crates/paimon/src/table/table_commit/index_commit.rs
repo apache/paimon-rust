@@ -23,11 +23,28 @@
 use super::*;
 use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
-use crate::table::global_index_types::sorted_run_type;
+use crate::table::global_index_types::{sorted_run_key, sorted_run_type};
 use std::borrow::Cow;
 
 mod sorted;
 use sorted::SortedRun;
+
+// Legacy Java wrote two zero lengths and a null flag for both all-null
+// files and empty keys. Without a build schema, nonempty keys cannot be
+// safely reinterpreted after type evolution.
+pub(super) fn legacy_sorted_file(file: &IndexFileMeta) -> bool {
+    let Some(meta) = &file.global_index_meta else {
+        return false;
+    };
+    sorted_run_type(&file.index_type).is_some()
+        && meta.source_meta.is_none()
+        && matches!(
+            meta.index_meta.as_deref(),
+            Some([0, 0, 0, 0, 0, 0, 0, 0, 0 | 1])
+        )
+        && file.row_count > 0
+        && meta.row_range_end.checked_sub(meta.row_range_start) == Some(file.row_count - 1)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum IndexChanges<'a> {
@@ -179,9 +196,29 @@ impl TableCommit {
                 }
             }
         }
-        let sorted_runs = Self::validate_added_global_index_overlap(&updates)?;
-        let merged = Self::merge_index_entries(retained, &updates, IndexDomain::GlobalRowIds)?;
-        self.check_sorted_index_coverage(sorted_runs).await?;
+        let merged = if self.table.schema().primary_keys().is_empty() {
+            let sorted_runs = Self::validate_added_global_index_overlap(&updates)?;
+            let mut merged =
+                Self::merge_index_entries(retained, &updates, IndexDomain::GlobalRowIds)?;
+            self.check_sorted_index_coverage(
+                sorted_runs,
+                latest_snapshot,
+                data_entries,
+                &updates,
+                &previous,
+                &mut merged,
+            )
+            .await?;
+            merged
+        } else {
+            for entry in updates.iter().filter(|entry| {
+                entry.kind == FileKind::Add
+                    && sorted_run_type(&entry.index_file.index_type).is_some()
+            }) {
+                super::super::pk_index_maintenance::sorted_source(entry)?;
+            }
+            Self::merge_index_entries(retained, &updates, IndexDomain::PrimaryKeyLevel)?
+        };
         self.check_deletion_vector_references(latest_snapshot, data_entries, &updates, &merged)
             .await?;
         Ok(ResolvedIndexes {
@@ -261,7 +298,7 @@ impl TableCommit {
                 if domain == IndexDomain::GlobalRowIds {
                     if Descriptor::is_wrapped(&retired.index_file) {
                         retired_centroids.push(retired);
-                    } else if let Some(key) = sorted::run_key(deletion) {
+                    } else if let Some(key) = sorted_run_key(deletion) {
                         retired_runs.insert(key);
                     }
                 }
@@ -288,7 +325,7 @@ impl TableCommit {
         // behind would hide the missing rows from both scans and rebuilds.
         if !retired_runs.is_empty() {
             for entry in &all {
-                if sorted::run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
+                if sorted_run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
                             "Cannot partially delete a sorted global index run. File '{}' would remain.",
@@ -323,6 +360,23 @@ impl TableCommit {
         });
         if domain == IndexDomain::GlobalRowIds {
             Self::validate_global_index_overlap(&all, &additions)?;
+        }
+        // Java combines global indexes by type and basename, even when
+        // their physical files live in different external directories.
+        let mut names = HashSet::new();
+        for entry in all.iter().chain(&additions) {
+            let file = &entry.index_file;
+            if file.global_index_meta.is_some()
+                && !names.insert((domain.index_type(entry), file.file_name.as_str()))
+            {
+                return Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Duplicate global index file '{}' of type '{}'",
+                        file.file_name, file.index_type
+                    ),
+                    source: None,
+                });
+            }
         }
         let mut dv_files = HashSet::new();
         let mut dv_names = HashSet::new();
@@ -461,9 +515,7 @@ impl TableCommit {
                     }
                 }
                 if sorted_run_type(&first.index_file.index_type).is_some() {
-                    if let Some(run) = SortedRun::prepare(run)? {
-                        sorted_runs.push(run);
-                    }
+                    sorted_runs.push(SortedRun::prepare(run)?);
                 } else if let Some(&(other, other_meta)) = run.get(1) {
                     return Err(global_index_overlap_error(first, meta, other, other_meta));
                 }

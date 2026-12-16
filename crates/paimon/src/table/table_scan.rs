@@ -2617,12 +2617,11 @@ impl<'a> PaimonTableScan<'a> {
                 deletion_vectors_needed,
                 self.partition_filter.as_ref(),
                 &predicate_field_ids,
-            )? && index_schema.compatible(&entry.index_file).await
-            {
+            )? {
                 entries.push(entry);
             }
         }
-        Ok(Some(entries))
+        Ok(Some(index_schema.filter_entries(entries).await))
     }
 
     async fn evaluate_global_index_row_ranges(

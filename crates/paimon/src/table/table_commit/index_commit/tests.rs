@@ -58,6 +58,32 @@ fn entry(domain: IndexDomain, name: &str, field: i32, level: i32) -> IndexManife
 }
 
 #[test]
+fn external_basename_must_be_unique_across_live_ranges() {
+    let domain = IndexDomain::GlobalRowIds;
+    let mut first = entry(domain, "part-0.index", 0, 1);
+    first.index_file.external_path = Some("a/part-0.index".into());
+    let mut next = first.clone();
+    next.index_file.index_type = "BTREE".into();
+    next.index_file.external_path = Some("b/part-0.index".into());
+    let meta = next.index_file.global_index_meta.as_mut().unwrap();
+    meta.row_range_start = 10;
+    meta.row_range_end = 19;
+    for split in [0, 1] {
+        let files = [first.clone(), next.clone()];
+        let error =
+            TableCommit::merge_index_entries(files[..split].to_vec(), &files[split..], domain)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate global index file"),
+            "{error}"
+        );
+    }
+    let mut retired = first.clone();
+    retired.kind = FileKind::Delete;
+    TableCommit::merge_index_entries(vec![first], &[retired, next], domain).unwrap();
+}
+
+#[test]
 fn exact_replacements_preserve_unrelated_indexes_for_both_layouts() {
     for domain in [IndexDomain::GlobalRowIds, IndexDomain::PrimaryKeyLevel] {
         let old = entry(domain, "old.index", 0, 1);

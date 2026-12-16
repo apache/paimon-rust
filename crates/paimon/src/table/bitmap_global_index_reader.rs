@@ -300,13 +300,13 @@ impl BitmapGlobalIndexReader {
         .await
     }
 
-    async fn is_null(&self) -> io::Result<RoaringTreemap> {
+    pub(super) async fn is_null(&self) -> io::Result<RoaringTreemap> {
         self.read_bitmap(self.index.footer.null_rows_block)
             .await
             .map(Arc::unwrap_or_clone)
     }
 
-    async fn is_not_null(&self) -> io::Result<RoaringTreemap> {
+    pub(super) async fn is_not_null(&self) -> io::Result<RoaringTreemap> {
         self.read_bitmap(self.index.footer.non_null_rows_block)
             .await
             .map(Arc::unwrap_or_clone)

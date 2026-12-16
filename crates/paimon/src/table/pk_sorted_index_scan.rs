@@ -93,29 +93,16 @@ struct Candidate {
 }
 
 fn candidate(entry: &IndexManifestEntry, active: &[&DataFileMeta]) -> Option<(i32, Candidate)> {
-    let meta = entry.index_file.global_index_meta.as_ref()?;
-    if meta
-        .extra_field_ids
-        .as_ref()
-        .is_some_and(|ids| !ids.is_empty())
-    {
-        return None;
-    }
-    let source = PrimaryKeyIndexSourceMeta::from_global_index_meta(meta).ok()?;
+    let source = super::pk_index_maintenance::sorted_source(entry).ok()?;
     let active: HashMap<_, _> = active
         .iter()
         .filter(|file| file.level == source.data_level() && should_read_pk_index_source(file))
         .map(|file| (file.file_name.as_str(), file.row_count))
         .collect();
-    let mut previous: Option<&str> = None;
     let mut offset = 0i64;
     let mut active_sources = Vec::new();
     for file in source.source_files() {
-        if previous.is_some_and(|name| name >= file.file_name()) {
-            return None;
-        }
-        previous = Some(file.file_name());
-        let end = offset.checked_add(file.row_count())?;
+        let end = offset + file.row_count();
         if let Some(&rows) = active.get(file.file_name()) {
             if rows != file.row_count() {
                 return None;
@@ -126,12 +113,7 @@ fn candidate(entry: &IndexManifestEntry, active: &[&DataFileMeta]) -> Option<(i3
         }
         offset = end;
     }
-    if active_sources.is_empty()
-        || offset <= 0
-        || meta.row_range_start != 0
-        || meta.row_range_end != offset - 1
-        || entry.index_file.row_count != offset
-    {
+    if active_sources.is_empty() {
         return None;
     }
     Some((

@@ -25,6 +25,8 @@ use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use std::sync::Arc;
 
+mod publication;
+
 fn table(partitioned: bool, external: bool) -> Table {
     let location = format!("memory:/index-preparation-{}", uuid::Uuid::new_v4());
     let mut options = HashMap::from([
@@ -309,6 +311,15 @@ async fn sorted_index_messages(
     kind: &str,
     pieces: &[&[Option<&str>]],
 ) -> Vec<CommitMessage> {
+    sorted_messages_for_field(table, kind, 1, pieces).await
+}
+
+async fn sorted_messages_for_field<K: AsRef<[u8]>>(
+    table: &Table,
+    kind: &str,
+    field: usize,
+    pieces: &[&[Option<K>]],
+) -> Vec<CommitMessage> {
     use crate::btree::{BTreeIndexWriter, BlockCompressionType};
     use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
     use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
@@ -331,7 +342,10 @@ async fn sorted_index_messages(
         let meta = if kind == "btree" {
             let mut writer = BTreeIndexWriter::new(writer, 64, BlockCompressionType::None);
             for (key, id) in keys.iter().zip(&mut ids) {
-                writer.write(key.map(str::as_bytes), id).await.unwrap();
+                writer
+                    .write(key.as_ref().map(AsRef::as_ref), id)
+                    .await
+                    .unwrap();
             }
             writer.finish().await.unwrap().meta
         } else {
@@ -340,7 +354,7 @@ async fn sorted_index_messages(
                     Ok(a.cmp(b))
                 });
             for (key, id) in keys.iter().zip(&mut ids) {
-                writer.write(key.map(str::as_bytes), id).unwrap();
+                writer.write(key.as_ref().map(AsRef::as_ref), id).unwrap();
             }
             writer.finish().await.unwrap().meta
         };
@@ -355,7 +369,7 @@ async fn sorted_index_messages(
             global_index_meta: Some(GlobalIndexMeta {
                 row_range_start: 0,
                 row_range_end: width as i64 - 1,
-                index_field_id: table.schema().fields()[1].id(),
+                index_field_id: table.schema().fields()[field].id(),
                 index_meta: Some(meta.serialize()),
                 extra_field_ids: None,
                 source_meta: Some(

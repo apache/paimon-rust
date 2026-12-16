@@ -18,45 +18,21 @@
 //! Validate the local row IDs of rotated and sparse Java sorted indexes.
 
 use super::*;
-use crate::btree::{make_key_comparator, BTreeIndexMeta, BTreeIndexReader};
-use crate::spec::{DataEvolutionIndexSourceMeta, PredicateOperator, RowType};
+use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
+use crate::spec::DataEvolutionIndexSourceMeta;
 use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
 use crate::table::global_index_scanner::sorted_file_meta;
-use crate::table::global_index_types::BTREE_GLOBAL_INDEX_TYPE;
+use crate::table::global_index_types::{sparse_sorted_runs, SortedRunKey, BTREE_GLOBAL_INDEX_TYPE};
 use crate::table::index_file_path::IndexFileLocation;
-use crate::table::search_scan_split::deleted_row_ranges_for_search_sources;
-use crate::table::RowRange;
+mod deletions;
 use crate::Error;
 use roaring::RoaringTreemap;
-use std::collections::hash_map::Entry;
-
-#[derive(PartialEq, Eq, Hash)]
-pub(super) struct RunKey<'a> {
-    kind: &'static str,
-    field: i32,
-    extra_fields: &'a [i32],
-    partition: &'a [u8],
-    bucket: i32,
-    range: (i64, i64),
-}
-
-pub(super) fn run_key(entry: &IndexManifestEntry) -> Option<RunKey<'_>> {
-    let file = &entry.index_file;
-    let meta = file.global_index_meta.as_ref()?;
-    Some(RunKey {
-        kind: sorted_run_type(&file.index_type)?,
-        field: meta.index_field_id,
-        extra_fields: meta.extra_field_ids.as_deref().unwrap_or_default(),
-        partition: partition_key(&entry.partition),
-        bucket: entry.bucket,
-        range: (meta.row_range_start, meta.row_range_end),
-    })
-}
 
 #[derive(Debug)]
 pub(in crate::table::table_commit) struct SortedRun<'a> {
     meta: &'a GlobalIndexMeta,
-    source_id: i64,
+    source_id: Option<i64>,
+    key: SortedRunKey,
     width: u64,
     missing: u64,
     files: Vec<(&'a IndexFileMeta, BTreeIndexMeta)>,
@@ -66,9 +42,7 @@ impl<'a> SortedRun<'a> {
     // Java rotates files even within one repeated key. The source metadata
     // identifies a snapshot, not an attempt, so counts alone cannot detect
     // duplicate fragments from a retry.
-    pub(super) fn prepare(
-        run: &[(&'a IndexManifestEntry, &'a GlobalIndexMeta)],
-    ) -> Result<Option<Self>> {
+    pub(super) fn prepare(run: &[(&'a IndexManifestEntry, &'a GlobalIndexMeta)]) -> Result<Self> {
         let (first, meta) = run[0];
         let invalid = || coverage_error(meta);
         let width = meta
@@ -77,19 +51,24 @@ impl<'a> SortedRun<'a> {
             .and_then(|n| n.checked_add(1))
             .filter(|n| *n > 0 && meta.row_range_start >= 0)
             .ok_or_else(invalid)?;
-        let Some(source) = meta.source_meta.as_deref() else {
-            if let Some(&(other, other_meta)) = run.get(1) {
-                return Err(global_index_overlap_error(first, meta, other, other_meta));
+        let source_id = match meta.source_meta.as_deref() {
+            Some(source) => {
+                Some(DataEvolutionIndexSourceMeta::deserialize(source)?.scan_snapshot_id())
             }
-            return Err(Error::DataInvalid {
-                message: format!(
-                    "Missing source metadata for sorted index file '{}'",
-                    first.index_file.file_name
-                ),
-                source: None,
-            });
+            None if run.len() == 1 && legacy_sorted_file(&first.index_file) => None,
+            None => {
+                if let Some(&(other, other_meta)) = run.get(1) {
+                    return Err(global_index_overlap_error(first, meta, other, other_meta));
+                }
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "Missing source metadata for sorted index file '{}'",
+                        first.index_file.file_name
+                    ),
+                    source: None,
+                });
+            }
         };
-        let source_id = DataEvolutionIndexSourceMeta::deserialize(source)?.scan_snapshot_id();
         let file_bounds = |file: &IndexFileMeta, piece: &GlobalIndexMeta| {
             let bounds = sorted_file_meta(
                 &file.file_name,
@@ -108,13 +87,6 @@ impl<'a> SortedRun<'a> {
             }
             Ok(bounds)
         };
-        if run.len() == 1 && first.index_file.row_count == width {
-            // A complete native file can skip the row-ID scan, but still
-            // needs a verifiable source snapshot and readable bounds.
-            file_bounds(&first.index_file, meta)?;
-            return Ok(None);
-        }
-
         let mut names = HashSet::new();
         let mut files = Vec::with_capacity(run.len());
         let mut missing = width;
@@ -133,71 +105,137 @@ impl<'a> SortedRun<'a> {
             missing -= file.row_count;
             files.push((file, file_bounds(file, piece)?));
         }
-        Ok(Some(Self {
+        Ok(Self {
             meta,
+            key: sorted_run_key(first).unwrap(),
             source_id,
             width: width as u64,
             missing: missing as u64,
             files,
-        }))
-    }
-
-    fn key_type(&self, table: &Table) -> Result<DataType> {
-        let fields = std::iter::once(&self.meta.index_field_id)
-            .chain(self.meta.extra_field_ids.iter().flatten())
-            .map(|id| {
-                table
-                    .schema()
-                    .fields()
-                    .iter()
-                    .find(|f| f.id() == *id)
-                    .cloned()
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| coverage_error(self.meta))?;
-        Ok(if fields.len() == 1 {
-            fields[0].data_type().clone()
-        } else {
-            DataType::Row(RowType::new(fields))
         })
     }
 }
 
 impl TableCommit {
-    pub(super) async fn check_sorted_index_coverage(&self, runs: Vec<SortedRun<'_>>) -> Result<()> {
-        let mut deletions = HashMap::new();
+    pub(super) async fn check_sorted_index_coverage(
+        &self,
+        runs: Vec<SortedRun<'_>>,
+        latest: &Option<Snapshot>,
+        data: &[ManifestEntry],
+        updates: &[IndexManifestEntry],
+        previous: &[IndexManifestEntry],
+        merged: &mut Vec<IndexManifestEntry>,
+    ) -> Result<()> {
+        let mut sparse = HashMap::<i64, Vec<&SortedRunKey>>::new();
+        for run in &runs {
+            if run.missing > 0 {
+                let source = run.source_id.ok_or_else(|| coverage_error(run.meta))?;
+                sparse.entry(source).or_default().push(&run.key);
+            }
+        }
+
+        let changed = updates
+            .iter()
+            .filter(|e| {
+                e.kind == FileKind::Delete && e.index_file.index_type == DELETION_VECTORS_INDEX_TYPE
+            })
+            .map(|e| (partition_key(&e.partition), e.bucket))
+            .collect::<HashSet<_>>();
+        let mut retained = HashSet::new();
+        if !changed.is_empty() {
+            retained = sparse_sorted_runs(merged.iter().filter(|entry| {
+                changed.contains(&(partition_key(&entry.partition), entry.bucket))
+            }));
+            // A replacement run is validated against its own build snapshot below.
+            for run in &runs {
+                retained.remove(&run.key);
+            }
+        }
+
+        let target = self
+            .sorted_deletions(
+                latest,
+                data,
+                merged,
+                retained.iter().chain(sparse.values().flatten().copied()),
+            )
+            .await?;
+        if !retained.is_empty() {
+            // Growth and repacking preserve coverage. If a deleted row
+            // becomes visible, retire every piece before publishing the DV.
+            let before = self
+                .sorted_deletions(latest, &[], previous, retained.iter())
+                .await?;
+            let restored = before - &target;
+            retained.retain(|key| {
+                restored.range_cardinality(key.range.0 as u64..=key.range.1 as u64) > 0
+            });
+            if !retained.is_empty() {
+                merged.retain(|entry| {
+                    !sorted_run_key(entry).is_some_and(|key| retained.contains(&key))
+                });
+            }
+        }
+
+        let mut sources = HashMap::new();
+        for (id, keys) in sparse {
+            if latest.as_ref().is_some_and(|snapshot| snapshot.id() == id) {
+                if data.is_empty()
+                    && !updates
+                        .iter()
+                        .any(|e| e.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
+                {
+                    continue;
+                }
+                sources.insert(
+                    id,
+                    self.sorted_deletions(latest, &[], previous, keys.into_iter())
+                        .await?,
+                );
+            } else {
+                let source = Some(self.index_history_snapshot(id).await?);
+                let manifest = Self::read_prev_index_entries(
+                    self.snapshot_manager.file_io(),
+                    &self.snapshot_manager.manifest_dir(),
+                    &source,
+                )
+                .await?;
+                sources.insert(
+                    id,
+                    self.sorted_deletions(&source, &[], &manifest, keys.into_iter())
+                        .await?,
+                );
+            }
+        }
+
         for run in runs {
             let mut covered = RoaringTreemap::new();
             if run.missing > 0 {
-                // Spark can omit rows deleted at build time. Later deletions
-                // cannot explain a hole in an already prepared index.
-                let ranges = match deletions.entry(run.source_id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let source = self.index_history_snapshot(run.source_id).await?;
-                        let pinned = self.table.copy_with_pinned_snapshot(Some(&source));
-                        entry.insert(deleted_row_ranges_for_search_sources(&pinned).await?)
+                // Spark may skip rows masked at build time. A new deletion
+                // cannot explain an old hole, and all such holes must stay masked.
+                let source = sources.get(&run.source_id.unwrap()).unwrap_or(&target);
+                let (start, end) = run.key.range;
+                let mut ids = source.iter();
+                ids.advance_to(start as u64);
+                for id in ids.take_while(|id| *id <= end as u64) {
+                    if !target.contains(id) {
+                        return Err(Error::CommitConflict {
+                            message: format!("Sorted index source conflict: deleted row {id} was restored. Rebuild the index."),
+                        });
                     }
-                };
-                let start = run.meta.row_range_start;
-                let end = run.meta.row_range_end;
-                let first = ranges.partition_point(|range: &RowRange| range.to() < start);
-                for range in ranges[first..]
-                    .iter()
-                    .take_while(|range| range.from() <= end)
-                {
-                    covered.insert_range(
-                        (range.from().max(start) - start) as u64
-                            ..=(range.to().min(end) - start) as u64,
-                    );
+                    covered.insert(id - start as u64);
                 }
                 if covered.len() != run.missing {
                     return Err(coverage_error(run.meta));
                 }
             }
-            let key_type = run.key_type(&self.table)?;
+            let complete_file = run.files.len() == 1 && run.missing == 0;
             for (file, bounds) in run.files {
-                let rows = sorted_file_rows(&self.table, file, &bounds, &key_type).await?;
+                let Some(rows) =
+                    sorted_file_rows(&self.table, file, &bounds, complete_file).await?
+                else {
+                    continue;
+                };
                 if rows.len() != file.row_count as u64
                     || rows.max().is_some_and(|id| id >= run.width)
                     || !covered.is_disjoint(&rows)
@@ -206,7 +244,7 @@ impl TableCommit {
                 }
                 covered |= rows;
             }
-            debug_assert_eq!(covered.len(), run.width);
+            debug_assert!(complete_file || covered.len() == run.width);
         }
         Ok(())
     }
@@ -216,8 +254,8 @@ async fn sorted_file_rows(
     table: &Table,
     file: &IndexFileMeta,
     bounds: &BTreeIndexMeta,
-    key_type: &DataType,
-) -> Result<RoaringTreemap> {
+    complete_file: bool,
+) -> Result<Option<RoaringTreemap>> {
     let path = IndexFileLocation::Global {
         table_path: table.location().trim_end_matches('/'),
     }
@@ -237,28 +275,51 @@ async fn sorted_file_rows(
         ),
         source: Some(Box::new(error)),
     };
-    if sorted_run_type(&file.index_type) == Some(BTREE_GLOBAL_INDEX_TYPE) {
-        let reader = BTreeIndexReader::open(reader, size, bounds, make_key_comparator(key_type))
+    let mismatch = || Error::DataInvalid {
+        message: format!(
+            "NULL metadata does not match sorted index file '{}'",
+            file.file_name
+        ),
+        source: None,
+    };
+    let (mut rows, nulls) = if sorted_run_type(&file.index_type) == Some(BTREE_GLOBAL_INDEX_TYPE) {
+        // Only physical postings matter here. No key comparisons are needed.
+        let reader = BTreeIndexReader::open(reader, size, bounds, |a, b| Ok(a.cmp(b)))
             .await
             .map_err(invalid)?;
-        let mut rows = reader.all_non_null_rows().await.map_err(invalid)?;
-        rows |= reader.null_bitmap().await.map_err(invalid)?;
-        Ok(rows)
+        let nulls = reader.null_bitmap().await.map_err(invalid)?;
+        if bounds.has_nulls == nulls.is_empty()
+            || (!bounds.has_ambiguous_null_bounds()
+                && bounds.only_nulls() == reader.has_non_null_keys())
+        {
+            return Err(mismatch());
+        }
+        // Keep the common dense single-file path free of data-block reads.
+        if complete_file {
+            return Ok(None);
+        }
+        (
+            reader.all_non_null_rows().await.map_err(invalid)?,
+            nulls.clone(),
+        )
     } else {
         let context = io.global_index_cache.context();
         let reader = BitmapGlobalIndexReader::open_with_context(reader, size, &context)
             .await
             .map_err(invalid)?;
-        let mut rows = reader
-            .query(PredicateOperator::IsNotNull, &[], key_type)
-            .await
-            .map_err(invalid)?;
-        rows |= reader
-            .query(PredicateOperator::IsNull, &[], key_type)
-            .await
-            .map_err(invalid)?;
-        Ok(rows)
+        (
+            reader.is_not_null().await.map_err(invalid)?,
+            reader.is_null().await.map_err(invalid)?,
+        )
+    };
+    if bounds.has_nulls == nulls.is_empty()
+        || (!bounds.has_ambiguous_null_bounds() && bounds.only_nulls() != rows.is_empty())
+        || !rows.is_disjoint(&nulls)
+    {
+        return Err(mismatch());
     }
+    rows |= nulls;
+    Ok(Some(rows))
 }
 
 fn coverage_error(meta: &GlobalIndexMeta) -> Error {

@@ -3853,6 +3853,17 @@ impl TableCommit {
                 if message.check_from_snapshot.is_some() {
                     continue;
                 }
+                // An unrelated tagged message cannot establish when a
+                // source-less legacy index was built.
+                if message
+                    .new_index_files
+                    .iter()
+                    .any(index_commit::legacy_sorted_file)
+                {
+                    return Err(crate::Error::CommitConflict {
+                        message: "A legacy sorted index is missing its check-from snapshot in a mixed commit.".into(),
+                    });
+                }
                 if message
                     .new_files
                     .iter()
@@ -4160,7 +4171,7 @@ fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
 
 // Native writers and Java commit messages can encode the same empty BinaryRow
 // differently. Keep the wire bytes intact and normalize only the comparison key.
-fn partition_key(partition: &[u8]) -> &[u8] {
+pub(super) fn partition_key(partition: &[u8]) -> &[u8] {
     if is_empty_partition(partition) {
         &[]
     } else {
