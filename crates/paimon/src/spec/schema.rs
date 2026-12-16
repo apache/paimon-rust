@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::spec::core_options::{
-    first_row_supports_changelog_producer, ChangelogProducer, CoreOptions, MergeEngine,
+    first_row_supports_changelog_producer, java_trim, ChangelogProducer, CoreOptions, MergeEngine,
     BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
     BLOB_VIEW_FIELD_OPTION, BUCKET_KEY_OPTION, CHANGELOG_PRODUCER_OPTION,
     INDEX_FILE_IN_DATA_FILE_DIR_OPTION, POSTPONE_BUCKET, PRIMARY_KEY_NULLABLE_OPTION,
@@ -421,6 +421,24 @@ impl TableSchema {
         Ok(())
     }
 
+    // Older Rust tables could bind a single trailing separator to an empty
+    // column name. Resolve it before ALTER can introduce temporary names.
+    fn legacy_sequence_fields(&self) -> Option<Vec<String>> {
+        let prefix = self.options.get(SEQUENCE_FIELD_OPTION)?.strip_suffix(',')?;
+        if prefix.ends_with(',') || field_index(&self.fields, "").is_none() {
+            return None;
+        }
+        let options = self.core_options();
+        let mut names = options.sequence_fields();
+        // A list of only separators has no fields. A second empty name would
+        // have been a duplicate in the legacy schema.
+        if names.is_empty() || names.contains(&"") {
+            return None;
+        }
+        names.push("");
+        Some(names.into_iter().map(str::to_owned).collect())
+    }
+
     /// Apply schema changes with an incremented ID and the current format version.
     ///
     /// Column-level changes operate on **top-level** columns only: a
@@ -475,9 +493,8 @@ impl TableSchema {
         let mut highest_field_id = new_schema.highest_field_id;
         let mut key_renames = HashMap::new();
         // Keep sequence names intact across renames until the ALTER batch is complete.
-        let mut renamed_sequence_fields: Option<Vec<String>> = None;
+        let mut renamed_sequence_fields = self.legacy_sequence_fields();
         let mut renamed_sequence_entries: Option<Vec<String>> = None;
-        let mut java_sequence_fields_before_rename = None;
 
         for change in changes {
             match change {
@@ -485,7 +502,6 @@ impl TableSchema {
                     if key == SEQUENCE_FIELD_OPTION {
                         renamed_sequence_fields = None;
                         renamed_sequence_entries = None;
-                        java_sequence_fields_before_rename = None;
                     }
                     let set_bucket_key = key == BUCKET_KEY_OPTION;
                     new_schema.options.insert(key, value);
@@ -497,7 +513,6 @@ impl TableSchema {
                     if key == SEQUENCE_FIELD_OPTION {
                         renamed_sequence_fields = None;
                         renamed_sequence_entries = None;
-                        java_sequence_fields_before_rename = None;
                     }
                     if key == BUCKET_KEY_OPTION {
                         bucket_keys.clear();
@@ -623,19 +638,6 @@ impl TableSchema {
                         });
                     }
                     if name != new_name {
-                        java_sequence_fields_before_rename.get_or_insert_with(|| {
-                            let Some(option) = new_schema.options.get(SEQUENCE_FIELD_OPTION) else {
-                                return Vec::new();
-                            };
-                            // Java cannot read legacy schemas containing blank field names.
-                            if fields
-                                .iter()
-                                .any(|field| is_java_whitespace_only(field.name()))
-                            {
-                                return Vec::new();
-                            }
-                            java_sequence_field_ids(option, &fields).unwrap_or_default()
-                        });
                         if let Some(sequence_fields) = &mut renamed_sequence_fields {
                             rename_in_keys(sequence_fields, name, &new_name);
                         } else {
@@ -650,7 +652,7 @@ impl TableSchema {
                                 renamed_sequence_fields = Some(sequence_fields);
                             }
                         }
-                        // Track raw tokens through the batch for the final binding check.
+                        // Preserve the spelling of renamed entries that still resolve to the same field.
                         if let Some(value) = new_schema.options.get(SEQUENCE_FIELD_OPTION) {
                             let entries = renamed_sequence_entries.get_or_insert_with(|| {
                                 value.split(',').map(str::to_owned).collect()
@@ -883,13 +885,10 @@ impl TableSchema {
             rewrite_bucket_keys(value, &bucket_keys)?;
         }
 
-        let java_field_ids = java_sequence_fields_before_rename
-            .as_deref()
-            .unwrap_or_default();
         if let Some(sequence_fields) = renamed_sequence_fields {
             if let Some(name) = sequence_fields
                 .iter()
-                .find(|name| name.contains(',') || name.trim() != name.as_str())
+                .find(|name| name.contains(',') || java_trim(name) != name.as_str())
             {
                 return Err(crate::Error::ConfigInvalid {
                     message: format!(
@@ -897,35 +896,25 @@ impl TableSchema {
                     ),
                 });
             }
-            // Keep the original token if both engines still bind it to the intended fields.
             let value = new_schema.options[SEQUENCE_FIELD_OPTION]
                 .split(',')
                 .zip(&sequence_fields)
                 .enumerate()
                 .map(|(position, (entry, name))| {
-                    let java_binding_unchanged = java_field_ids.get(position).is_none_or(|&id| {
-                        field_index(&fields, java_trim(entry))
-                            .is_some_and(|index| fields[index].id() == id)
-                    });
-                    if entry.trim() == name && java_binding_unchanged {
-                        entry
-                    } else {
-                        name.as_str()
+                    if java_trim(entry) == name {
+                        return entry;
                     }
+                    renamed_sequence_entries
+                        .as_ref()
+                        .and_then(|entries| entries.get(position))
+                        .filter(|s| java_trim(s) == name)
+                        .map_or(name.as_str(), String::as_str)
                 })
                 .collect::<Vec<_>>()
                 .join(",");
             new_schema
                 .options
                 .insert(SEQUENCE_FIELD_OPTION.to_string(), value);
-        }
-        if !java_field_ids.is_empty() {
-            preserve_java_sequence_fields(
-                &mut new_schema.options,
-                &fields,
-                java_field_ids,
-                renamed_sequence_entries.as_deref(),
-            )?;
         }
 
         // SchemaManagerUtils.applyNotNestedColumnRename applies the complete
@@ -1251,89 +1240,6 @@ fn rename_in_keys(keys: &mut [String], old: &str, new: &str) {
             *key = new.to_string();
         }
     }
-}
-
-fn sequence_field_ids<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    fields: &[DataField],
-) -> Option<Vec<i32>> {
-    names
-        .into_iter()
-        .map(|name| field_index(fields, name).map(|index| fields[index].id()))
-        .collect()
-}
-
-fn java_sequence_field_ids(value: &str, fields: &[DataField]) -> Option<Vec<i32>> {
-    // Java String.split(",") drops trailing empty tokens. String.trim() then
-    // removes code points up to U+0020 from both ends of each name.
-    let names = value.trim_end_matches(',').split(',').map(java_trim);
-    if names.clone().any(is_java_whitespace_only) {
-        return None;
-    }
-    sequence_field_ids(names, fields)
-}
-
-fn java_trim(name: &str) -> &str {
-    name.trim_matches(|ch| ch <= '\u{20}')
-}
-
-fn preserve_java_sequence_fields(
-    options: &mut HashMap<String, String>,
-    fields: &[DataField],
-    java_field_ids: &[i32],
-    renamed_sequence_entries: Option<&[String]>,
-) -> crate::Result<()> {
-    if java_sequence_field_ids(&options[SEQUENCE_FIELD_OPTION], fields).as_deref()
-        == Some(java_field_ids)
-    {
-        return Ok(());
-    }
-
-    let incompatible = || {
-        crate::Error::ConfigInvalid {
-        message: format!(
-            "Cannot preserve '{SEQUENCE_FIELD_OPTION}' bindings in both Rust and Java after renaming columns."
-        ),
-    }
-    };
-    let rust_field_ids = sequence_field_ids(CoreOptions::new(options).sequence_fields(), fields);
-    // Keep each entry that still works in Java. If using the Java column name
-    // would change a Rust binding, try the renamed raw entry.
-    let mut entries = options[SEQUENCE_FIELD_OPTION].split(',');
-    let names = java_field_ids
-        .iter()
-        .enumerate()
-        .map(|(position, id)| {
-            let java_name = fields.iter().find(|field| field.id() == *id)?.name();
-            let entry = entries.next();
-            Some(
-                entry
-                    .filter(|entry| java_trim(entry) == java_name)
-                    .or_else(|| {
-                        let rust_name = entry?.trim();
-                        let renamed = renamed_sequence_entries?.get(position)?.as_str();
-                        (rust_field_ids.is_some()
-                            && java_name.trim() != rust_name
-                            && renamed.trim() == rust_name
-                            && java_trim(renamed) == java_name)
-                            .then_some(renamed)
-                    })
-                    .unwrap_or(java_name),
-            )
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(incompatible)?;
-    let value = names.join(",");
-    if java_sequence_field_ids(&value, fields).as_deref() != Some(java_field_ids) {
-        return Err(incompatible());
-    }
-    options.insert(SEQUENCE_FIELD_OPTION.to_string(), value);
-    if rust_field_ids.is_some()
-        && sequence_field_ids(CoreOptions::new(options).sequence_fields(), fields) != rust_field_ids
-    {
-        return Err(incompatible());
-    }
-    Ok(())
 }
 
 /// Only replace renamed entries. Keep the spelling of other entries, including
@@ -6190,6 +6096,27 @@ mod tests {
     }
 
     #[test]
+    fn rename_sequence_field_with_trailing_separators() {
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, "ts,,")
+                .build()
+                .unwrap(),
+        );
+        let renamed = table
+            .apply_changes(vec![crate::spec::SchemaChange::rename_column(
+                "ts".into(),
+                "stamp".into(),
+            )])
+            .unwrap();
+        assert_eq!(renamed.options()[SEQUENCE_FIELD_OPTION], "stamp");
+    }
+
+    #[test]
     fn test_sequence_field_rename_through_temporary_names() {
         use crate::spec::SchemaChange;
 
@@ -6280,6 +6207,29 @@ mod tests {
     }
 
     #[test]
+    fn renaming_plain_column_does_not_rebind_nbsp_sequence_field() {
+        use crate::spec::SchemaChange;
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("\u{a0}ts", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, " \u{a0}ts")
+                .build()
+                .unwrap(),
+        );
+        let renamed = table
+            .apply_changes(vec![SchemaChange::rename_column(
+                "ts".into(),
+                "stamp".into(),
+            )])
+            .unwrap();
+        assert_eq!(renamed.core_options().sequence_fields(), ["\u{a0}ts"]);
+    }
+
+    #[test]
     fn test_sequence_field_rename_preserves_untouched_spelling() {
         use crate::spec::SchemaChange;
 
@@ -6305,12 +6255,9 @@ mod tests {
                 SchemaChange::rename_column(java_name.into(), "version".into()),
             ])
             .unwrap();
-        assert_eq!(
-            renamed.options()[SEQUENCE_FIELD_OPTION],
-            "stamp,version\u{1c}"
-        );
+        assert_eq!(renamed.options()[SEQUENCE_FIELD_OPTION], "stamp,version");
 
-        // Each engine keeps its original binding for the untouched second entry.
+        // Preserve the raw spelling of the untouched second entry.
         let renamed = table.apply_changes(vec![rename_ts]).unwrap();
         assert_eq!(
             renamed.options()[SEQUENCE_FIELD_OPTION],
@@ -6346,14 +6293,7 @@ mod tests {
             .unwrap();
         let value = &renamed.options()[SEQUENCE_FIELD_OPTION];
         assert_eq!(value, renamed_raw);
-        assert_eq!(
-            sequence_field_ids(renamed.core_options().sequence_fields(), renamed.fields()),
-            Some(vec![table.fields()[2].id()]),
-        );
-        assert_eq!(
-            java_sequence_field_ids(value, renamed.fields()),
-            Some(vec![table.fields()[3].id()]),
-        );
+        assert_eq!(renamed.core_options().sequence_fields(), ["\u{a0}stamp"]);
     }
 
     #[test]
@@ -6380,14 +6320,19 @@ mod tests {
             let table: TableSchema = serde_json::from_value(json).unwrap();
             table.validate_resolved_structure().unwrap();
 
-            let updated = table
-                .apply_changes(vec![SchemaChange::rename_column(
-                    name.into(),
-                    "stamp".into(),
-                )])
-                .unwrap();
+            let rename = SchemaChange::rename_column(name.into(), "stamp".into());
+            let updated = table.apply_changes(vec![rename.clone()]).unwrap();
             assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t0,stamp");
             assert_eq!(updated.fields()[2].id(), table.fields()[2].id());
+
+            let rename_t0 = SchemaChange::rename_column("t0".into(), "t1".into());
+            for changes in [
+                vec![rename_t0.clone(), rename.clone()],
+                vec![rename, rename_t0],
+            ] {
+                let updated = table.apply_changes(changes).unwrap();
+                assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t1,stamp");
+            }
         }
     }
 

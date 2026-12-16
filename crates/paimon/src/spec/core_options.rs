@@ -341,6 +341,11 @@ pub(crate) fn first_row_supports_changelog_producer(producer: ChangelogProducer)
     )
 }
 
+// Java String.trim() strips U+0000 through U+0020, leaving non-breaking spaces intact.
+pub(super) fn java_trim(name: &str) -> &str {
+    name.trim_matches(|ch| ch <= ' ')
+}
+
 /// Format the bucket directory name for a given bucket number.
 /// Returns `"bucket-postpone"` for `POSTPONE_BUCKET` (-2), otherwise `"bucket-{N}"`.
 pub fn bucket_dir_name(bucket: i32) -> String {
@@ -803,10 +808,16 @@ impl<'a> CoreOptions<'a> {
     /// When set, the values of these columns are used as `_SEQUENCE_NUMBER` instead of auto-increment.
     /// Multiple fields can be comma-separated (e.g. `"col_a,col_b"`).
     pub fn sequence_fields(&self) -> Vec<&str> {
-        self.options
-            .get(SEQUENCE_FIELD_OPTION)
-            .map(|s| s.split(',').map(str::trim).collect())
-            .unwrap_or_default()
+        let Some(value) = self.options.get(SEQUENCE_FIELD_OPTION) else {
+            return Vec::new();
+        };
+        // Java String.split(",") drops trailing empty tokens before trimming.
+        // An interior empty token must still fail schema validation.
+        let names = value.trim_end_matches(',');
+        if names.is_empty() && !value.is_empty() {
+            return Vec::new();
+        }
+        names.split(',').map(java_trim).collect()
     }
 
     /// User sequence fields sort ascending unless explicitly configured descending.
@@ -3566,6 +3577,26 @@ mod tests {
                 assert!(message.contains(SCAN_TIMESTAMP_MILLIS_OPTION));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequence_fields_drop_only_trailing_empty_tokens() {
+        for (value, expected) in [
+            ("ts,", vec!["ts"]),
+            ("ts, ver,,", vec!["ts", "ver"]),
+            ("ts,,ver", vec!["ts", "", "ver"]),
+            ("ts, ", vec!["ts", ""]),
+            ("\u{1c}ts, \u{a0}ts", vec!["ts", "\u{a0}ts"]),
+            (",,", vec![]),
+            ("", vec![""]),
+        ] {
+            let options = HashMap::from([(SEQUENCE_FIELD_OPTION.into(), value.into())]);
+            assert_eq!(
+                CoreOptions::new(&options).sequence_fields(),
+                expected,
+                "{value:?}"
+            );
         }
     }
 
