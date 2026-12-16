@@ -223,7 +223,7 @@ fn partition_spec(
 }
 
 /// Java BatchWriteBuilder: the overwrite spec configures both writer and committer.
-#[pyclass(name = "BatchWriteBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchWriteBuilder", module = "pypaimon_rust")]
 pub struct PyBatchWriteBuilder {
     context: WriteContext,
     static_partition: Option<PartitionSpec>,
@@ -312,7 +312,7 @@ impl PyBatchWriteBuilder {
 }
 
 /// Java StreamWriteBuilder: stable commit identity belongs on the builder.
-#[pyclass(name = "StreamWriteBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "StreamWriteBuilder", module = "pypaimon_rust")]
 pub struct PyStreamWriteBuilder {
     context: WriteContext,
 }
@@ -465,10 +465,7 @@ impl WriteTarget {
 }
 
 /// The public batch contract is shared with PyPaimon's specialized builder.
-#[pyclass(
-    name = "PostponeFixedBucketWriteBuilder",
-    module = "pypaimon_rust.datafusion"
-)]
+#[pyclass(name = "PostponeFixedBucketWriteBuilder", module = "pypaimon_rust")]
 pub struct PyPostponeFixedBucketWriteBuilder {
     batch: PyBatchWriteBuilder,
     plan: Option<PostponeBucketPlan>,
@@ -1118,18 +1115,18 @@ impl WriteState {
     }
 }
 
-#[pyclass(name = "BatchTableWrite", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchTableWrite", module = "pypaimon_rust")]
 pub struct PyBatchTableWrite {
     state: WriteState,
     prepared: bool,
 }
 
-#[pyclass(name = "BatchTableUpdate", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchTableUpdate", module = "pypaimon_rust")]
 pub struct PyBatchTableUpdate {
     context: UpdateContext,
 }
 
-#[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
     table_location: String,
@@ -1180,7 +1177,7 @@ impl PyTableUpdateByRowId {
     }
 }
 
-#[pyclass(name = "StreamTableUpdate", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "StreamTableUpdate", module = "pypaimon_rust")]
 pub struct PyStreamTableUpdate {
     context: UpdateContext,
 }
@@ -1503,7 +1500,7 @@ impl PyBatchTableWrite {
     }
 }
 
-#[pyclass(name = "StreamTableWrite", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "StreamTableWrite", module = "pypaimon_rust")]
 pub struct PyStreamTableWrite {
     state: WriteState,
 }
@@ -1694,7 +1691,7 @@ impl CommitContext {
     }
 }
 
-#[pyclass(name = "BatchTableCommit", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchTableCommit", module = "pypaimon_rust")]
 pub struct PyBatchTableCommit {
     context: CommitContext,
     overwrite: bool,
@@ -1803,7 +1800,7 @@ impl PyBatchTableCommit {
     }
 }
 
-#[pyclass(name = "StreamTableCommit", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "StreamTableCommit", module = "pypaimon_rust")]
 pub struct PyStreamTableCommit {
     context: CommitContext,
 }
@@ -1925,7 +1922,7 @@ struct MessageOrigin {
 
 /// A commit message produced by `prepare_commit` or decoded from the Java v14 body.
 /// Serialized messages contain no table, commit user, or operation context.
-#[pyclass(name = "CommitMessage", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "CommitMessage", module = "pypaimon_rust")]
 pub struct PyCommitMessage {
     inner: CommitMessage,
     origin: Option<MessageOrigin>,

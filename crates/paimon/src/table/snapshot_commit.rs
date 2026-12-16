@@ -110,7 +110,7 @@ impl SnapshotCommit for RESTSnapshotCommit {
         self.api
             .commit_snapshot(
                 &identifier,
-                &self.uuid,
+                self.uuid.as_str(),
                 base_snapshot_uuid,
                 snapshot,
                 statistics,

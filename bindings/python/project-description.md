@@ -27,6 +27,8 @@ Install via PyPI:
 pip install pypaimon-rust
 ```
 
+Import native types such as `PaimonCatalog` and `Table` from `pypaimon_rust`.
+The `pypaimon_rust.datafusion` module provides `SQLContext`, `SQLOptions` and UDFs.
 If you want to use the native Python DataFusion `SessionContext`, install `datafusion` as well.
 
 ## Query Paimon Tables with DataFusion
@@ -61,7 +63,7 @@ typing; implementations do not need to inherit from them.
 
 ```python
 from io import BytesIO
-from pypaimon_rust.datafusion import UriReader, UriReaderFactory
+from pypaimon_rust import UriReader, UriReaderFactory
 
 payloads = {"custom://example": b"content"}
 
@@ -105,7 +107,7 @@ types through the batch execution factories:
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import MergeAssignment, MergeBatchExecution, WhenMatched
+from pypaimon_rust import MergeAssignment, MergeBatchExecution, WhenMatched
 
 joined = pa.table({
     "t._ROW_ID": [10, 11],
@@ -163,7 +165,7 @@ For externally evaluated scores, `HybridSearchWeightedResult` and
 without a table or query:
 
 ```python
-from pypaimon_rust.datafusion import (
+from pypaimon_rust import (
     GlobalIndexResult, HybridSearchRanker, HybridSearchWeightedResult,
 )
 
@@ -242,7 +244,7 @@ install `datafusion` and register a `PaimonCatalog`:
 
 ```python
 from datafusion import SessionContext
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({
     "warehouse": "/path/to/warehouse",
@@ -260,7 +262,7 @@ df.show()
 
 ```python
 from datafusion import SessionContext
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({
     "metastore": "rest",

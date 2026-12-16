@@ -25,7 +25,7 @@ use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-#[pyclass(name = "SystemRead", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "SystemRead", module = "pypaimon_rust")]
 pub struct PySystemRead {
     pub(crate) inner: SystemRead,
 }

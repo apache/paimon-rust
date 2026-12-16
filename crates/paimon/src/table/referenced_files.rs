@@ -440,7 +440,7 @@ async fn collect_single_snapshot_files(
     manifest_cache: &ManifestCache,
     extra_resolver: &ExtraFileResolver,
 ) -> crate::Result<Option<ScopeFileSet>> {
-    let snapshot = match try_get_snapshot(sm, snapshot_id).await? {
+    let snapshot = match sm.try_get_snapshot(snapshot_id).await? {
         Some(s) => s,
         None => return Ok(None),
     };
@@ -661,26 +661,6 @@ async fn collect_snapshot_files(
     }
 
     Ok(Some(file_set))
-}
-
-async fn try_get_snapshot(
-    sm: &SnapshotManager,
-    snapshot_id: i64,
-) -> crate::Result<Option<crate::spec::Snapshot>> {
-    match sm.get_snapshot(snapshot_id).await {
-        Ok(s) => Ok(Some(s)),
-        Err(crate::Error::IoUnexpected { ref source, .. })
-            if source.kind() == opendal::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(crate::Error::DataInvalid { ref message, .. })
-            if message.contains("does not exist") =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// Read a manifest list file. Returns (entries, file_size_in_bytes).

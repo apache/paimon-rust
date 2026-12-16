@@ -37,7 +37,7 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
-#[pyclass(name = "Table", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     pub(crate) inner: Arc<paimon::table::Table>,
 }
@@ -393,6 +393,11 @@ impl PyTable {
     fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
         let manager = self.inner.tag_manager();
         execute(py, manager.rename(source, target))
+    }
+
+    #[pyo3(signature = (name, from_tag=None))]
+    fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
+        execute(py, self.inner.create_branch(name, from_tag))
     }
 
     fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {

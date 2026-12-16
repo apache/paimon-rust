@@ -316,6 +316,9 @@ impl CachedFileReader {
                             .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
                             .await;
                     }
+                    self.cache
+                        .put_file_size(&self.path, self.file_size, &self.read_token)
+                        .await;
                     Ok(payload)
                 }
                 Ok(payload) => Err(crate::Error::DataInvalid {
@@ -1287,7 +1290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cached_range_reader_rejects_logically_short_block() {
+    async fn test_cached_reader_rejects_short_reads() {
         let directory = tempfile::tempdir().unwrap();
         let cache = Arc::new(
             LocalCache::new(LocalCacheConfig {
@@ -1303,6 +1306,10 @@ mod tests {
         let reader = CachedFileReader::new(Arc::new(ShortReader), "snapshot-1", 8, cache);
 
         assert!(reader.read(2..4).await.is_err());
+        assert!(matches!(
+            reader.read_full().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
     }
 
     #[tokio::test]
