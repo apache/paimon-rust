@@ -265,6 +265,13 @@ async fn combined_changelog_selects_compact_events_but_skips_overwrite_and_missi
     patch_snapshot(&table, 2, "commitKind", "COMPACT".into()).await;
     patch_snapshot(&table, 3, "commitKind", "OVERWRITE".into()).await;
     patch_snapshot(&table, 4, "changelogManifestList", serde_json::Value::Null).await;
+    patch_snapshot(
+        &table,
+        4,
+        "changelogManifestListSize",
+        serde_json::Value::Null,
+    )
+    .await;
     let builder = table.new_read_builder();
     for mode in [IncrementalScanMode::Changelog, IncrementalScanMode::Auto] {
         let plan = builder

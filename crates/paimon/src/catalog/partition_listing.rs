@@ -27,8 +27,8 @@ use chrono::{DateTime, Utc};
 use crate::io::FileIO;
 use crate::spec::avro::SlimManifestEntry;
 use crate::spec::{
-    creation_time_epoch_millis_in_zone, BinaryRow, CoreOptions, ManifestFileMeta, ManifestList,
-    Partition, PartitionComputer,
+    creation_time_epoch_millis_in_zone, BinaryRow, CoreOptions, ManifestFileMeta, Partition,
+    PartitionComputer,
 };
 use crate::table::manifest_aggregate::{
     aggregate_manifests, SlimPartitionAggregator, RETAINED_ADD_BUDGET,
@@ -227,13 +227,7 @@ pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSyst
     };
     let file_io = table.file_io();
     let manager = table.snapshot_manager();
-    let base_path = manager.manifest_path(snapshot.base_manifest_list());
-    let delta_path = manager.manifest_path(snapshot.delta_manifest_list());
-    let (mut manifests, delta) = futures::try_join!(
-        ManifestList::read(file_io, &base_path),
-        ManifestList::read(file_io, &delta_path),
-    )?;
-    manifests.extend(delta);
+    let manifests = manager.read_data_manifests(&snapshot).await?;
     aggregate_partition_manifests(
         file_io,
         &manager.manifest_dir(),
@@ -334,16 +328,15 @@ mod tests {
         name: &str,
         entries: &[ManifestEntry],
     ) -> ManifestFileMeta {
-        Manifest::write(file_io, &format!("{MANIFEST_DIR}/{name}"), entries)
-            .await
-            .unwrap();
+        let path = format!("{MANIFEST_DIR}/{name}");
+        Manifest::write(file_io, &path, entries).await.unwrap();
         let deleted = entries
             .iter()
             .filter(|e| *e.kind() == FileKind::Delete)
             .count() as i64;
         ManifestFileMeta::new(
             name.to_string(),
-            1,
+            file_io.get_status(&path).await.unwrap().size as i64,
             entries.len() as i64 - deleted,
             deleted,
             BinaryTableStats::empty(),
@@ -610,16 +603,13 @@ mod tests {
                 2,
             ),
         ];
-        Manifest::write(
-            &file_io,
-            &format!("{MANIFEST_DIR}/many-understated"),
-            &understated_entries,
-        )
-        .await
-        .unwrap();
+        let path = format!("{MANIFEST_DIR}/many-understated");
+        Manifest::write(&file_io, &path, &understated_entries)
+            .await
+            .unwrap();
         metas.push(ManifestFileMeta::new(
             "many-understated".into(),
-            1,
+            file_io.get_status(&path).await.unwrap().size as i64,
             0, // understated!
             1,
             BinaryTableStats::empty(),

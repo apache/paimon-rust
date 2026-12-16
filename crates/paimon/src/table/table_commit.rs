@@ -1609,20 +1609,10 @@ impl TableCommit {
         // Read existing manifests (base + delta from previous snapshot) and write base manifest list
         let mut total_record_count: i64 = 0;
         let existing_manifest_files = if let Some(snap) = latest_snapshot {
-            let base_path = format!("{manifest_dir}/{}", snap.base_manifest_list());
-            let delta_path = format!("{manifest_dir}/{}", snap.delta_manifest_list());
-            let base_files =
-                ManifestList::read_with_size(file_io, &base_path, snap.base_manifest_list_size())
-                    .await?;
-            let delta_files =
-                ManifestList::read_with_size(file_io, &delta_path, snap.delta_manifest_list_size())
-                    .await?;
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
-            let mut all = base_files;
-            all.extend(delta_files);
-            all
+            self.snapshot_manager.read_data_manifests(snap).await?
         } else {
             vec![]
         };

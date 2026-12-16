@@ -91,6 +91,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stale_list_size_never_caches_an_avro_prefix() {
+        let metas = vec![ManifestFileMeta::new(
+            "manifest-a".to_string(),
+            1024,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        )];
+        let bytes = crate::spec::to_avro_bytes_with_compression(
+            MANIFEST_FILE_META_SCHEMA,
+            &metas,
+            crate::spec::DEFAULT_AVRO_COMPRESSION,
+        )
+        .unwrap();
+        let (header, _) = crate::spec::avro::ocf::parse_ocf_streaming(&bytes).unwrap();
+        let size = bytes.len() as i64;
+        // A header alone is a decodable, empty list. Retrying only on decode
+        // failure would silently lose the first manifest in this case.
+        for cached in [false, true] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop("local-cache.enabled", cached.to_string())
+                .build()
+                .unwrap();
+            for length in [header.encoded_len as i64, size - 1, size + 32, i64::MAX] {
+                let path = format!("memory:/manifest-list-{length}");
+                io.new_output(&path)
+                    .unwrap()
+                    .write(bytes.clone().into())
+                    .await
+                    .unwrap();
+                for hint in [Some(length), None, Some(size)] {
+                    assert_eq!(
+                        ManifestList::read_with_size(&io, &path, hint)
+                            .await
+                            .unwrap(),
+                        metas,
+                        "cached={cached} length={length} hint={hint:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_manifest_list_roundtrip() {
         let file_io = test_file_io();
         let path = "memory:/test_manifest_list_roundtrip/manifest-list-0";

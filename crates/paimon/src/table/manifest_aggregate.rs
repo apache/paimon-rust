@@ -367,7 +367,10 @@ where
             let decode = Arc::clone(&decode);
             let decode_permits = Arc::clone(&decode_permits);
             async move {
-                let bytes = file_io.new_input(&path)?.read().await?;
+                let bytes = file_io
+                    .new_input(&path)?
+                    .read_with_size_hint(Some(meta.file_size()))
+                    .await?;
                 let permit = decode_permits.acquire_owned().await.map_err(|error| {
                     crate::Error::UnexpectedError {
                         message: format!("manifest decode semaphore closed: {error}"),

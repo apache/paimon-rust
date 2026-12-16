@@ -365,6 +365,13 @@ async fn changelog_follow_up_consumes_overwrite_physical_events() {
         first.changelog_manifest_list().unwrap().into(),
     )
     .await;
+    patch_snapshot(
+        &table,
+        2,
+        "changelogManifestListSize",
+        serde_json::json!(first.changelog_manifest_list_size()),
+    )
+    .await;
     let mut scan = table.new_stream_scan().unwrap();
     scan.restore(Some(2)).unwrap();
     let plan = scan.plan().await.unwrap().unwrap();
@@ -551,6 +558,8 @@ async fn initial_lookup_and_full_compaction_select_java_levels_only_once() {
         ManifestList::write(table.file_io(), &list_path, &metas)
             .await
             .unwrap();
+        let size = table.file_io().get_status(&list_path).await.unwrap().size;
+        patch_snapshot(&table, snapshot.id(), "deltaManifestListSize", size.into()).await;
     }
     for (producer, levels, expected) in [
         ("lookup", None, vec![(1, 10), (2, 20)]),

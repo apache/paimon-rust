@@ -5153,7 +5153,16 @@ mod tests {
             let range = headers
                 .get(header::RANGE)
                 .map(|value| value.to_str().unwrap().to_string());
+            let prefix = range.as_deref() == Some("bytes=0-3");
             requests.lock().unwrap().push((method.clone(), range));
+            if prefix {
+                return Response::builder()
+                    .status(206)
+                    .header(header::CONTENT_RANGE, "bytes 0-3/8")
+                    .header(header::CONTENT_LENGTH, "4")
+                    .body(Body::from("mani"))
+                    .unwrap();
+            }
             Response::builder()
                 .header(header::CONTENT_LENGTH, "8")
                 .header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT")
@@ -5241,6 +5250,22 @@ mod tests {
                     assert!(requests.iter().all(|(method, range)| {
                         *method == Method::GET && range.as_deref() == Some("bytes=0-7")
                     }));
+                    requests.clear();
+                }
+
+                // A partial GET reports the real object length. Only cache the
+                // complete response, even if the hint ends on a block boundary.
+                let input = file_io.new_input("file:///manifest-short").unwrap();
+                assert_eq!(
+                    input.read_with_size_hint(Some(4)).await.unwrap(),
+                    "manifest"
+                );
+                assert_eq!(input.read().await.unwrap(), "manifest");
+                {
+                    let mut requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), if cached { 2 } else { 3 });
+                    assert_eq!(requests[0].1.as_deref(), Some("bytes=0-3"));
+                    assert!(requests.iter().all(|(method, _)| *method == Method::GET));
                     requests.clear();
                 }
 
