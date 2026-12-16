@@ -450,16 +450,19 @@ async fn read_all_manifest_entries(
         merge_manifest_entries(all_entries)
     };
     // Filter live files, after reconciling ADD/DELETE entries and before
-    // split packing or limit pushdown. Older manifests can lack creation time.
+    // split packing or limit pushdown. Java requires a creation time for this filter.
     if let Some(since) = created_since {
         let zone = jiff::tz::TimeZone::system();
         let mut selected = Vec::with_capacity(all_entries.len());
         for entry in all_entries {
-            if entry
-                .file()
+            let file = entry.file();
+            let time = file
                 .creation_time_epoch_millis_in_zone(&zone)?
-                .is_none_or(|t| t >= since)
-            {
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!("Missing creation time for data file '{}'", file.file_name),
+                    source: None,
+                })?;
+            if time >= since {
                 selected.push(entry);
             }
         }
@@ -1618,6 +1621,32 @@ impl<'a> TableScan<'a> {
         }
     }
 
+    /// Primary-key index searches use the batch scan's actual file selection.
+    /// Empty event plans may have an end ID without carrying snapshot metadata.
+    pub(super) async fn plan_for_pk_search(
+        &self,
+        search: &str,
+    ) -> crate::Result<Option<(Snapshot, Vec<DataSplit>)>> {
+        let (plan, snapshot) = self.plan_all_with_snapshot().await?;
+        if plan.splits().iter().any(DataSplit::is_streaming) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Primary-key {search} search requires a batch split"),
+                source: None,
+            });
+        }
+        let snapshot = match (snapshot, plan.snapshot_id()) {
+            (Some(snapshot), _) => snapshot,
+            (None, Some(id)) => {
+                self.snapshot_table()
+                    .snapshot_manager()
+                    .get_snapshot(id)
+                    .await?
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some((snapshot, plan.into_splits())))
+    }
+
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
@@ -2059,8 +2088,9 @@ impl<'a> PaimonTableScan<'a> {
         if earliest.time_millis() as i64 == time {
             return Ok((Some(earliest), None));
         }
+        let ids = manager.retained_ids(first, head.id()).await?;
         if let Some(id) = manager
-            .first_id_at_or_after_time_millis(time)
+            .first_id_at_or_after_in(&ids, time)
             .await?
             .filter(|id| *id <= head.id())
         {
@@ -2099,6 +2129,9 @@ impl<'a> PaimonTableScan<'a> {
             let Some(incremental) = scan.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
+            if let Some(end) = incremental.empty_event_end() {
+                return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
+            }
             return Ok((incremental.plan_combined_inner(stats).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
@@ -8211,6 +8244,45 @@ mod tests {
         assert_eq!(empty.snapshot_id(), Some(1));
     }
     #[tokio::test]
+    async fn file_creation_time_requires_a_timestamp_only_when_filtering() {
+        let table = scan_stats_test_table("memory:/missing_creation_time");
+        setup_scan_stats_dirs(&table).await;
+        let mut file = stats_test_file("missing.parquet", 1, 2);
+        file.creation_time = None;
+        TableCommit::new(table.clone(), "missing-time".into())
+            .commit(vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                vec![file],
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .new_read_builder()
+                .new_scan()
+                .plan()
+                .await
+                .unwrap()
+                .splits()
+                .len(),
+            1
+        );
+        let filtered = table.copy_with_options(HashMap::from([(
+            "scan.file-creation-time-millis".into(),
+            "100".into(),
+        )]));
+        let scan = filtered.new_read_builder().new_scan();
+        assert!(
+            matches!(scan.plan().await, Err(crate::Error::DataInvalid { message, .. }) if message.contains("missing.parquet"))
+        );
+        assert!(matches!(
+            scan.plan_files().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn batch_creation_time_selects_snapshots_or_filters_live_files_in_both_plans() {
         let table = scan_stats_test_table("memory:/creation_time");
         setup_scan_stats_dirs(&table).await;
@@ -8344,9 +8416,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan.snapshot_id(), Some(2));
-        for (tag, id) in [("1", 2), ("2", 3)] {
+        for (tag, id) in [("1", 2), ("2", 3), ("same", 2)] {
             let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
             table.tag_manager().create(tag, &snapshot).await.unwrap();
+        }
+        // Tag events go straight to the delta scanner, even for an empty range.
+        for range in ["1,same", "2,1"] {
+            let selected = view(range, "delta");
+            let scan = selected.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            let rows = scan.plan().await.unwrap();
+            assert!(files.files().is_empty() && rows.splits().is_empty());
+            assert_eq!(
+                (files.snapshot_id(), rows.snapshot_id()),
+                (Some(2), Some(2))
+            );
         }
         for mode in ["auto", "delta", "changelog"] {
             let selected = view("1,2", mode);

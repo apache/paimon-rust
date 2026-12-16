@@ -120,6 +120,61 @@ async fn read(table: &Table, all_files: bool) -> (Option<i64>, Vec<(i32, i32)>) 
 }
 
 #[tokio::test]
+async fn creation_time_search_starts_at_the_retained_branch_history() {
+    let table = table("creation_retained", "append", "none").await;
+    // The old branch's prefix can have later timestamps than the retained snapshots.
+    for (id, time) in (1..).zip([100, 800, 900, 1000, 400, 500]) {
+        append(&table, time, vec![id], vec![id * 10]).await;
+    }
+    table
+        .snapshot_manager()
+        .write_earliest_hint(5)
+        .await
+        .unwrap();
+    let view = table.copy_with_options(HashMap::from([(
+        "scan.creation-time-millis".into(),
+        "450".into(),
+    )]));
+    let scan = view.new_read_builder().new_scan();
+    assert_eq!(scan.plan().await.unwrap().snapshot_id(), Some(6));
+    assert_eq!(scan.plan_files().await.unwrap().snapshot_id(), Some(6));
+}
+
+#[tokio::test]
+async fn timestamp_window_excludes_files_before_fast_forward_boundary() {
+    let table = table("retained", "append", "none").await;
+    for id in 1..=4 {
+        append(&table, i64::from(id) * 100, vec![id], vec![id * 10]).await;
+    }
+    // Fast-forward can leave older snapshot files in the directory.
+    table
+        .snapshot_manager()
+        .write_earliest_hint(3)
+        .await
+        .unwrap();
+    for mode in ["delta", "auto", "changelog"] {
+        let selected = window(&table, 100, 400).copy_with_options(HashMap::from([(
+            "incremental-between-scan-mode".into(),
+            mode.into(),
+        )]));
+        let files = selected
+            .new_read_builder()
+            .new_scan()
+            .plan_files()
+            .await
+            .unwrap();
+        let expected = if mode == "changelog" {
+            vec![]
+        } else {
+            vec![(3, 30), (4, 40)]
+        };
+        assert_eq!(files.snapshot_id(), Some(4));
+        assert_eq!(files.files().len(), expected.len());
+        assert_eq!(read(&selected, false).await, (Some(4), expected));
+    }
+}
+
+#[tokio::test]
 async fn timestamp_options_select_events_and_preserve_end_snapshot() {
     for mode in ["append", "pk", "evolution"] {
         let table = table(mode, mode, "none").await;

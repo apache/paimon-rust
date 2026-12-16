@@ -156,9 +156,25 @@ pub const SCAN_SNAPSHOT_ID_OPTION: &str = "scan.snapshot-id";
 pub const SCAN_TAG_NAME_OPTION: &str = "scan.tag-name";
 const INCREMENTAL_BETWEEN_OPTION: &str = "incremental-between";
 const INCREMENTAL_BETWEEN_TIMESTAMP_OPTION: &str = "incremental-between-timestamp";
+const INCREMENTAL_TO_AUTO_TAG_OPTION: &str = "incremental-to-auto-tag";
 const INCREMENTAL_BETWEEN_SCAN_MODE_OPTION: &str = "incremental-between-scan-mode";
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
+/// Options that must be replaced together when changing a captured read view.
+pub(crate) const SCAN_SELECTORS: &[&str] = &[
+    SCAN_TIMESTAMP_MILLIS_OPTION,
+    SCAN_TIMESTAMP_OPTION,
+    SCAN_WATERMARK_OPTION,
+    SCAN_VERSION_OPTION,
+    SCAN_SNAPSHOT_ID_OPTION,
+    SCAN_TAG_NAME_OPTION,
+    SCAN_MODE_OPTION,
+    SCAN_FILE_CREATION_TIME,
+    SCAN_CREATION_TIME,
+    INCREMENTAL_BETWEEN_OPTION,
+    INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+    INCREMENTAL_TO_AUTO_TAG_OPTION,
+];
 const DEFAULT_SOURCE_SPLIT_TARGET_SIZE: i64 = 128 * 1024 * 1024;
 const DEFAULT_SOURCE_SPLIT_OPEN_FILE_COST: i64 = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
@@ -591,15 +607,27 @@ impl<'a> CoreOptions<'a> {
     /// `SchemaValidation`. Incremental timestamp windows reuse the batch
     /// Delta/Changelog scanner, as do snapshot and tag windows.
     pub fn validate_scan_options(&self) -> crate::Result<()> {
-        let incremental = self.has_incremental_scan();
         let between = self.incremental_between()?;
-        if self.incremental_timestamp_window()?.is_some() && between.is_some() {
+        let timestamps = self.incremental_timestamp_window()?;
+        let auto_tag = self.options.contains_key(INCREMENTAL_TO_AUTO_TAG_OPTION);
+        if [between.is_some(), timestamps.is_some(), auto_tag]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+            > 1
+        {
             return Err(crate::Error::DataInvalid {
-                message: "Cannot combine incremental-between and incremental-between-timestamp"
+                message: "Only one of incremental-between, incremental-between-timestamp and incremental-to-auto-tag may be set"
                     .into(),
                 source: None,
             });
         }
+        if auto_tag {
+            return Err(crate::Error::Unsupported {
+                message: "Scan option 'incremental-to-auto-tag' is not supported".into(),
+            });
+        }
+        let incremental = between.is_some() || timestamps.is_some();
         self.incremental_event_mode()?;
         let file_time = self.scan_file_creation_time_millis()?;
         let creation_time = self.scan_creation_time_millis()?;
@@ -740,9 +768,31 @@ impl<'a> CoreOptions<'a> {
         [
             INCREMENTAL_BETWEEN_OPTION,
             INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+            INCREMENTAL_TO_AUTO_TAG_OPTION,
         ]
         .into_iter()
         .find(|key| self.options.contains_key(*key))
+    }
+
+    /// A batch selection that can require event or file filtering, so it
+    /// cannot be replaced with a single snapshot ID before planning.
+    pub fn batch_window_option(&self) -> Option<&'static str> {
+        self.incremental_scan_option().or_else(|| {
+            [SCAN_FILE_CREATION_TIME, SCAN_CREATION_TIME]
+                .into_iter()
+                .find(|key| self.options.contains_key(*key))
+        })
+    }
+
+    pub(crate) fn ensure_snapshot_update_target(&self) -> crate::Result<()> {
+        if let Some(key) = self.batch_window_option() {
+            return Err(crate::Error::Unsupported {
+                message: format!(
+                    "Row-level mutations require a full snapshot and cannot target '{key}'"
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn incremental_event_mode(
@@ -1567,7 +1617,7 @@ impl<'a> CoreOptions<'a> {
         self.ensure_query_auth_absent()?;
         self.validate_scan_options()?;
         let selector = self
-            .incremental_scan_option()
+            .batch_window_option()
             .or_else(|| self.has_time_travel_selector().then_some("time travel"));
         if let Some(selector) = selector {
             return Err(crate::Error::Unsupported {
@@ -1579,13 +1629,10 @@ impl<'a> CoreOptions<'a> {
         Ok(())
     }
 
-    /// Whether these options ask for a historical state of the table. A
-    /// malformed selector counts too, so callers that cannot honor time
-    /// travel reject rather than answer from the current state.
+    /// Whether the table has a point-in-time selector, including a malformed
+    /// one. Mirrors Java TimeTravelUtil.hasTimeTravelOptions.
     pub fn has_time_travel_selector(&self) -> bool {
-        self.options.contains_key(SCAN_FILE_CREATION_TIME)
-            || self.options.contains_key(SCAN_CREATION_TIME)
-            || !matches!(self.try_time_travel_selector(), Ok(None))
+        !self.configured_time_travel_selectors().is_empty()
     }
 
     pub(crate) fn try_time_travel_selector(&self) -> crate::Result<Option<TimeTravelSelector<'a>>> {
@@ -4311,6 +4358,17 @@ mod tests {
         assert!(CoreOptions::new(&options).validate_scan_options().is_ok());
         options.insert("incremental-between-timestamp".into(), "1,2".into());
         assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+        let mut options = HashMap::from([("incremental-to-auto-tag".into(), "daily".into())]);
+        assert!(matches!(
+            CoreOptions::new(&options).validate_scan_options(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        for key in ["incremental-between", "incremental-between-timestamp"] {
+            options.insert(key.into(), "1,2".into());
+            assert!(matches!(CoreOptions::new(&options).validate_scan_options(),
+                Err(crate::Error::DataInvalid { message, .. }) if message.contains(key) && message.contains("incremental-to-auto-tag")));
+            options.remove(key);
+        }
     }
 
     #[test]

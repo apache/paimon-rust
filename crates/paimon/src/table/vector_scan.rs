@@ -384,6 +384,13 @@ impl VectorScan {
     }
 
     pub async fn plan(&self) -> crate::Result<VectorScanPlan> {
+        if self.range_search {
+            super::vector_search_common::validate_range_scan_options(
+                &self.table,
+                &self.options,
+                self.context.prepared_snapshot.is_some(),
+            )?;
+        }
         match &self.scan {
             VectorScanKind::DataEvolution(scan) => {
                 let plan = scan.plan().await?;

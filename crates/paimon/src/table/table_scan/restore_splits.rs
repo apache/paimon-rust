@@ -52,6 +52,24 @@ pub(super) async fn validate(
             ));
         }
     }
+    // Combined batch events carry the window's end ID even for files from
+    // earlier commits. Rebuild that window once under the current grant.
+    if !splits.is_empty() && base.table.schema().core_options().has_incremental_scan() {
+        let mut window = base.restricted_by(grant);
+        window.projected_read_field_ids = None;
+        let plan = window.plan().await?;
+        let end = splits[0].snapshot_id();
+        if plan.snapshot_id() != Some(end)
+            || splits
+                .iter()
+                .any(|split| !split.is_streaming() || split.snapshot_id() != end)
+        {
+            return Err(super::super::query_auth::unsupported(
+                "transported splits do not match the incremental window",
+            ));
+        }
+        plans.insert((end, true), (plan, None));
+    }
     for split in splits {
         let key = (split.snapshot_id(), split.is_streaming());
         if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(key) {

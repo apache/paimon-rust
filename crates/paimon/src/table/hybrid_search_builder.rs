@@ -995,7 +995,7 @@ impl<'a> HybridSearchBuilder<'a> {
             .full_text_query
             .as_deref()
             .expect("validated full-text route");
-        let plan = PrimaryKeyFullTextScan::new(table, field_id, self.filter.clone())
+        let (plan, _) = PrimaryKeyFullTextScan::new(table, field_id, self.filter.clone())
             .plan()
             .await?;
         let materialize_reader = DataFileReader::new(

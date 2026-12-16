@@ -251,6 +251,13 @@ impl SnapshotManager {
         Ok(ids)
     }
 
+    /// Exclude old branch files left behind by fast-forward before searching by time.
+    pub(super) async fn retained_ids(&self, first: i64, last: i64) -> crate::Result<Vec<i64>> {
+        let mut ids = self.list_all_ids().await?;
+        ids.retain(|&id| first <= id && id <= last);
+        Ok(ids)
+    }
+
     /// List all snapshots sorted by id ascending.
     pub async fn list_all(&self) -> crate::Result<Vec<Snapshot>> {
         let ids = self.list_all_ids().await?;
@@ -416,6 +423,14 @@ impl SnapshotManager {
         timestamp_millis: i64,
     ) -> crate::Result<Option<i64>> {
         let ids = self.list_all_ids().await?;
+        self.first_id_at_or_after_in(&ids, timestamp_millis).await
+    }
+
+    pub(super) async fn first_id_at_or_after_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
         let Some(&latest) = ids.last() else {
             return Ok(None);
         };
@@ -513,6 +528,15 @@ impl SnapshotManager {
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
         let ids = self.list_all_ids().await?;
+        self.earlier_or_equal_in(&ids, timestamp_millis).await
+    }
+
+    /// Search an already captured, ascending set of snapshot IDs.
+    pub(super) async fn earlier_or_equal_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<Snapshot>> {
         if ids.is_empty() {
             return Ok(None);
         }

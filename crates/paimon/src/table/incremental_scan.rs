@@ -41,12 +41,15 @@ pub(super) async fn timestamp_snapshot_range(
     if start == end || start > latest.time_millis() as i64 || end < earliest.time_millis() as i64 {
         return Ok(None);
     }
+    // Fast-forward can leave a prefix of old snapshots on disk. Search the
+    // same retained history for both bounds, including ties at EARLIEST.
+    let ids = manager.retained_ids(earliest_id, latest.id()).await?;
     let start_id = manager
-        .earlier_or_equal_time_millis(start)
+        .earlier_or_equal_in(&ids, start)
         .await?
         .map_or(earliest.id() - 1, |snapshot| snapshot.id());
     let end_id = manager
-        .earlier_or_equal_time_millis(end)
+        .earlier_or_equal_in(&ids, end)
         .await?
         .map_or(latest.id(), |snapshot| snapshot.id());
     Ok(Some((start_id, end_id)))
@@ -64,9 +67,17 @@ async fn snapshot_or_tag_range(
         message,
         source: None,
     };
-    let (start_id, end_id) = match (tags.get_for_scan(start).await?, tags.get_for_scan(end).await?) {
+    let (start_id, end_id) = match (
+        tags.get_for_scan(start).await?,
+        tags.get_for_scan(end).await?,
+    ) {
         (Some(from), Some(to)) => {
-            if !table.schema().options().get("incremental-between-tag-to-snapshot").is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+            if !table
+                .schema()
+                .options()
+                .get("incremental-between-tag-to-snapshot")
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
                 if to.id() < from.id() {
                     return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
                 }
@@ -79,19 +90,23 @@ async fn snapshot_or_tag_range(
             }
             (from.id(), to.id())
         }
-        _ => match (start.parse::<i64>(), end.parse::<i64>()) {
-            (Ok(from), Ok(to)) => (from, to),
-            _ => return Err(invalid(format!("Didn't find two tags for start '{start}' and end '{end}', and they are not two snapshot Ids. Please set two tags or two snapshot Ids."))),
-        },
+        _ => {
+            let (Ok(from), Ok(to)) = (start.parse::<i64>(), end.parse::<i64>()) else {
+                return Err(invalid(format!("Didn't find two tags for start '{start}' and end '{end}', and they are not two snapshot Ids. Please set two tags or two snapshot Ids.")));
+            };
+            // Java only short-circuits equal numeric IDs. Tag event ranges
+            // still check retention and keep their end ID when empty.
+            if to < from {
+                return Err(invalid(format!(
+                    "Ending snapshotId should >= starting snapshotId {to}. [{from}]"
+                )));
+            }
+            if from == to {
+                return Ok(None);
+            }
+            (from, to)
+        }
     };
-    if end_id < start_id {
-        return Err(invalid(format!(
-            "Ending snapshotId should >= starting snapshotId {end_id}. [{start_id}]"
-        )));
-    }
-    if start_id == end_id {
-        return Ok(None);
-    }
     let manager = table.snapshot_manager();
     let Some(latest) = manager.get_latest_snapshot_id().await? else {
         return Ok(None);
@@ -321,6 +336,12 @@ impl<'a> IncrementalScan<'a> {
         };
         let mode = options.incremental_event_mode()?;
         Ok(Some(Self::new(table, scan, mode, start, end)))
+    }
+
+    /// A resolved event range can be empty even when the end ID is known.
+    /// Java's tag scanner does not read a snapshot file for such a range.
+    pub(super) fn empty_event_end(&self) -> Option<i64> {
+        (self.start_exclusive >= self.end_inclusive).then_some(self.end_inclusive)
     }
 
     pub(crate) fn for_table(

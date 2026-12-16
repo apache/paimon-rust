@@ -268,6 +268,10 @@ impl<'a> PaimonWriteBuilder<'a> {
         // the same read schema. As with ordinary writers, publication uses the
         // latest state of the selected table and branch.
         ensure_paimon_table(self.table)?;
+        self.table
+            .schema()
+            .core_options()
+            .ensure_snapshot_update_target()?;
         if self.overwrite {
             return Err(crate::Error::Unsupported {
                 message: "TableUpdate does not support overwrite".to_string(),

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::spec::{
     should_read_pk_index_source, BinaryRow, DataFileMeta, FileKind, IndexFileMeta, IndexManifest,
-    Predicate, PrimaryKeyIndexSourceMeta,
+    Predicate, PrimaryKeyIndexSourceMeta, Snapshot,
 };
 use crate::table::pk_full_text_bucket_state::{PkFullTextBucketState, PK_FULL_TEXT_INDEX_TYPE};
 use crate::table::source::{DataSplit, DataSplitBuilder, DeletionFile};
@@ -274,7 +274,9 @@ impl<'a> PrimaryKeyFullTextScan<'a> {
         }
     }
 
-    pub(crate) async fn plan(&self) -> crate::Result<PrimaryKeyFullTextScanPlan> {
+    pub(crate) async fn plan(
+        &self,
+    ) -> crate::Result<(PrimaryKeyFullTextScanPlan, Option<Snapshot>)> {
         let snapshot_manager = self.table.snapshot_manager();
 
         // Data splits first, via the table's own scan resolution (time travel /
@@ -287,25 +289,19 @@ impl<'a> PrimaryKeyFullTextScan<'a> {
         if let Some(filter) = &self.filter {
             read_builder.with_filter(filter.clone());
         }
-        // Plan the data splits and capture the snapshot the scan pinned in one
-        // pass. The plan carries the resolved snapshot id even when the scan
-        // yields zero data splits, so the plan reports its real snapshot id
-        // (required by the cross-route snapshot-consistency guard) instead of
-        // deriving it from a first split that may not exist.
-        let data_plan = read_builder.new_scan().with_scan_all_files().plan().await?;
-        let data_splits = data_plan.splits().to_vec();
-
-        // No snapshot at all (table never written): nothing to search and no
-        // snapshot to pin. The empty split list makes every downstream consumer
-        // treat this as "no candidates", so this is the only plan without a real
-        // snapshot id.
-        let Some(snapshot_id) = data_plan.snapshot_id() else {
-            return Ok(PrimaryKeyFullTextScanPlan {
-                snapshot_id: 0,
-                splits: Vec::new(),
-            });
+        let Some((snapshot, data_splits)) = read_builder
+            .new_scan()
+            .plan_for_pk_search("full-text")
+            .await?
+        else {
+            return Ok((
+                PrimaryKeyFullTextScanPlan {
+                    snapshot_id: 0,
+                    splits: Vec::new(),
+                },
+                None,
+            ));
         };
-        let snapshot = snapshot_manager.get_snapshot(snapshot_id).await?;
 
         let mut entries: Vec<(BinaryRow, i32, IndexFileMeta)> = Vec::new();
         if let Some(name) = snapshot.index_manifest() {
@@ -337,11 +333,15 @@ impl<'a> PrimaryKeyFullTextScan<'a> {
             }
         }
 
+        let snapshot_id = snapshot.id();
         let splits = plan_from_inputs(snapshot_id, data_splits, entries, self.text_field_id)?;
-        Ok(PrimaryKeyFullTextScanPlan {
-            snapshot_id,
-            splits,
-        })
+        Ok((
+            PrimaryKeyFullTextScanPlan {
+                snapshot_id,
+                splits,
+            },
+            Some(snapshot),
+        ))
     }
 }
 

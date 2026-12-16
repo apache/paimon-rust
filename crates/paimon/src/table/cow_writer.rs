@@ -161,6 +161,7 @@ impl CopyOnWriteMergeWriter {
     ) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
+        core_options.ensure_snapshot_update_target()?;
 
         if !schema.trimmed_primary_keys().is_empty() {
             return Err(crate::Error::Unsupported {

@@ -707,6 +707,36 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
 }
 
 #[tokio::test]
+async fn distance_range_checks_table_and_query_scan_options() {
+    use crate::table::VectorDistanceRange;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    for (key, value) in [
+        ("incremental-between", "1,1"),
+        ("incremental-between-timestamp", "0,1"),
+        ("incremental-to-auto-tag", "daily"),
+        ("incremental-between-tag-to-snapshot", "true"),
+        ("scan.file-creation-time-millis", "0"),
+        ("scan.creation-time-millis", "0"),
+    ] {
+        let options = HashMap::from([(key.to_string(), value.to_string())]);
+        let view = table.copy_with_options(options.clone());
+        for (source, query) in [(&view, HashMap::new()), (&table, options)] {
+            let mut search = source.new_vector_search_builder();
+            search
+                .with_vector_column("embedding")
+                .with_query_vector(vec![1.0, 0.0])
+                .with_distance_range(VectorDistanceRange::at_most(1.0).unwrap())
+                .with_options(query);
+            assert!(
+                matches!(search.new_read(), Err(crate::Error::DataInvalid { message, .. }) if message.contains(key)),
+                "{key}"
+            );
+            assert!(search.new_scan().unwrap().plan().await.is_err(), "{key}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn distance_range_survives_index_and_raw_worker_transport() {
     use crate::table::vector_search_test_utils::append_de_vectors;
     use crate::table::VectorDistanceRange;

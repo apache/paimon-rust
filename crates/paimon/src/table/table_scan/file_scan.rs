@@ -130,6 +130,12 @@ impl PaimonTableScan<'_> {
                     snapshot_id: None,
                 });
             };
+            if let Some(end) = incremental.empty_event_end() {
+                return Ok(FileScanPlan {
+                    files: Vec::new(),
+                    snapshot_id: Some(end),
+                });
+            }
             let (snapshot, lists) = incremental.selected_event_manifest_lists().await?;
             let files = self
                 .read_file_entries(

@@ -731,6 +731,39 @@ async fn restored_partition_predicates_require_permission_and_unmasked_values() 
 }
 
 #[tokio::test]
+async fn transported_batch_events_keep_their_configured_window() {
+    let g = written(
+        "event_restore",
+        people,
+        vec![people_rows(1..=2), people_rows(3..=4)],
+    )
+    .await;
+    g.set_rules(&[int_leaf(0, "id", "GREATER_THAN", 1)], &[]);
+    let view = |range: &str| {
+        g.table.copy_with_options(HashMap::from([(
+            "incremental-between".into(),
+            range.into(),
+        )]))
+    };
+    let selected = view("0,2");
+    let builder = selected.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let splits = transport(&plan);
+    let read = builder.new_read().unwrap();
+    let restored = read.authorize_splits(&splits).await.unwrap();
+    let rows = read
+        .to_arrow(&restored)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(ids(&rows), [2, 3, 4]);
+    let narrower = view("1,2");
+    let read = narrower.new_read_builder().new_read().unwrap();
+    assert!(read.authorize_splits(&splits).await.is_err());
+}
+
+#[tokio::test]
 async fn transported_stream_delta_is_verified_separately_from_snapshot_mode() {
     let g = written(
         "stream_restore",

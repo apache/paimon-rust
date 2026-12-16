@@ -705,6 +705,66 @@ async fn core_merge_empty_table_source_keeps_no_match_assignments_lazy() {
 }
 
 #[tokio::test]
+async fn partial_scans_are_allowed_as_merge_sources_only() {
+    let source = table_at("window_source");
+    seed(&source, &batch(vec![Some(1)], vec![Some(11)])).await;
+    seed(&source, &batch(vec![Some(2)], vec![Some(22)])).await;
+    for (key, value) in [
+        ("incremental-between", "1,2"),
+        ("incremental-between-timestamp", "0,1"),
+        ("scan.file-creation-time-millis", "0"),
+        ("scan.creation-time-millis", "0"),
+    ] {
+        let view = source
+            .copy_with_time_travel(std::collections::HashMap::from([(
+                key.into(),
+                value.into(),
+            )]))
+            .await
+            .unwrap();
+        let builder = view.new_write_builder();
+        assert!(
+            matches!(builder.new_update(), Err(crate::Error::Unsupported { message }) if message.contains(key))
+        );
+        assert!(builder.new_delete().is_err());
+        assert!(builder
+            .new_data_evolution_writer(vec!["value".into()])
+            .is_err());
+    }
+
+    let target = table_at("window_target");
+    seed(
+        &target,
+        &batch(vec![Some(1), Some(2)], vec![Some(10), Some(20)]),
+    )
+    .await;
+    let window = source.copy_with_options(std::collections::HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]));
+    let messages = target
+        .new_write_builder()
+        .new_update()
+        .unwrap()
+        .merge_into(
+            MergeSource::Table(Arc::new(window)),
+            vec![("id".into(), "id".into())],
+            vec![update(None)],
+            vec![],
+        )
+        .await
+        .unwrap();
+    TableCommit::new(target.clone(), "merge".into())
+        .commit(messages)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&target).await,
+        [(Some(1), Some(10)), (Some(2), Some(22))]
+    );
+}
+
+#[tokio::test]
 async fn core_merge_full_startup_modes_select_source_snapshot() {
     for mode in ["latest", "latest-full", "from-snapshot-full"] {
         let target = table_at(&format!("target_full_{mode}"));

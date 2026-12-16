@@ -104,6 +104,13 @@ impl BatchVectorRead {
     ) -> crate::Result<Self> {
         let column = context.column.as_str();
         let core = CoreOptions::new(table.schema().options());
+        if target.range.is_some() {
+            super::vector_search_common::validate_range_scan_options(
+                table,
+                options,
+                context.prepared_snapshot.is_some(),
+            )?;
+        }
         let reader = if targets_primary_key_column(table, column) {
             let pk_col = core.single_vector_index_column()?;
             PkVectorSearchParams::validate_inputs(table, filter, &pk_col, queries, target.limit)?;

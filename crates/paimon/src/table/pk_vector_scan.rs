@@ -451,34 +451,15 @@ impl Scan for PkVectorScan {
         options.validate_scan_options()?;
         options.validate_data_file_path_directory()?;
         self.table.ensure_read_snapshot_current()?;
-        // Use the exact snapshot selected by the scan, including a retained
-        // tag or a creation-time window whose file filter would be lost by pinning.
-        let incremental = options.has_incremental_scan();
         // Residual filtering prunes files at scan time and checks each
         // surviving candidate downstream.
         let mut read_builder = self.table.new_read_builder();
         if let Some(filter) = &self.filter {
             read_builder.with_filter(filter.clone());
         }
-        let (data_plan, snapshot) = read_builder.new_scan().plan_all_with_snapshot().await?;
-        let data_splits = data_plan.splits().to_vec();
-        // Java accepts only a snapshot scan plan, or an empty incremental plan.
-        // Never widen an incremental selection into a full-snapshot search.
-        if incremental && !data_splits.is_empty() {
-            return Err(data_invalid(
-                "Primary-key vector search requires a snapshot scan, not an incremental scan",
-            ));
-        }
-        if incremental {
-            return Ok(PkVectorScanPlan {
-                snapshot: None,
-                payloads: HashMap::new(),
-                snapshot_id: 0,
-                splits: Vec::new(),
-                physical_row_ranges_by_split: None,
-            });
-        }
-        let Some(snapshot) = snapshot else {
+        let Some((snapshot, data_splits)) =
+            read_builder.new_scan().plan_for_pk_search("vector").await?
+        else {
             return Ok(PkVectorScanPlan {
                 snapshot: None,
                 payloads: HashMap::new(),
@@ -1622,6 +1603,22 @@ mod tests {
                     .splits
                     .is_empty()
             );
+        }
+
+        #[tokio::test]
+        async fn empty_changelog_keeps_the_end_snapshot() {
+            let (_tmp, table) = build_pruning_test_table(false).await;
+            let view = table.copy_with_options(HashMap::from([
+                ("incremental-between".into(), "0,1".into()),
+                ("incremental-between-scan-mode".into(), "changelog".into()),
+            ]));
+            let plan = PkVectorScan::new(&view, prune_vector_field_id(&view), None)
+                .plan()
+                .await
+                .unwrap();
+            assert!(plan.splits.is_empty());
+            assert_eq!(plan.snapshot_id, 1);
+            assert_eq!(plan.snapshot.unwrap().id(), 1);
         }
 
         #[tokio::test]
