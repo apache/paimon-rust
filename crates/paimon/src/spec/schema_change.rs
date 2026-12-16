@@ -23,9 +23,7 @@ use serde::{Deserialize, Serialize};
 /// The JSON wire format is kept compatible with Java Paimon's `SchemaChange`,
 /// which is an internally-tagged polymorphic type (`@JsonTypeInfo` with an
 /// `"action"` discriminator). Each variant therefore serializes as
-/// `{"action": "<name>", ...fields}` with `fieldNames` arrays (a column path;
-/// only top-level single-element paths are currently applied — see
-/// `TableSchema::apply_changes`).
+/// `{"action": "<name>", ...fields}` with `fieldNames` arrays for column paths.
 ///
 /// Reference: <https://github.com/apache/paimon/blob/master/paimon-api/src/main/java/org/apache/paimon/schema/SchemaChange.java>
 //
