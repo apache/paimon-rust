@@ -93,6 +93,18 @@ impl FileType {
         name.ends_with(".blob") || name.ends_with(".video") || name.contains(".vector.")
     }
 
+    /// Branch operations can reuse numbered metadata paths with different contents.
+    pub(super) fn is_branch_metadata(path: &str) -> bool {
+        let mut segments = reverse_path_segments(path);
+        let name = segments.next().unwrap_or_default();
+        match segments.next() {
+            Some("snapshot") => name.starts_with("snapshot-"),
+            Some("schema") => name.starts_with("schema-"),
+            Some("changelog") => name.starts_with("changelog-"),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_mutable(path: &str) -> bool {
         let name = reverse_path_segments(path).next().unwrap_or(path);
         // Iceberg-compatible `version-hint.text`, `retire-pending` and `v{N}.metadata.json`

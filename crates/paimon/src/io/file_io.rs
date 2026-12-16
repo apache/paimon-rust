@@ -43,7 +43,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use url::Url;
 
-use super::cache::{CachedFileReader, LocalCache};
+use super::cache::{CacheReadToken, CachedFileReader, LocalCache};
 use super::Storage;
 
 #[cfg(all(test, feature = "storage-memory"))]
@@ -1732,6 +1732,29 @@ pub struct InputFile {
     cache: Option<Arc<LocalCache>>,
 }
 
+struct CachedInput<'a> {
+    cache: &'a Arc<LocalCache>,
+    path: String,
+    token: CacheReadToken,
+    size: Option<u64>,
+}
+
+impl CachedInput<'_> {
+    async fn size(&self, op: &Operator, relative_path: &str) -> crate::Result<u64> {
+        if let Some(size) = self.size {
+            return Ok(size);
+        }
+        if let Some(size) = self.cache.file_size(&self.path, &self.token).await {
+            return Ok(size);
+        }
+        let size = op.stat(relative_path).await?.content_length();
+        self.cache
+            .put_file_size(&self.path, size, &self.token)
+            .await;
+        Ok(size)
+    }
+}
+
 impl InputFile {
     pub fn location(&self) -> &str {
         &self.path
@@ -1756,26 +1779,64 @@ impl InputFile {
         })
     }
 
+    async fn cached_input(
+        &self,
+        op: &Operator,
+        relative_path: &str,
+        path: Option<String>,
+        mut size: Option<u64>,
+    ) -> crate::Result<Option<CachedInput<'_>>> {
+        let (Some(cache), Some(mut path)) = (&self.cache, path) else {
+            return Ok(None);
+        };
+        // Keep invalidation on the logical path, including fills racing with stat.
+        let token = cache.read_token(&path);
+        if cache.needs_file_status(&self.path) {
+            // As in Java CachingFileIO.diskCacheKey, check length and modification
+            // time before looking up any blocks, including shared small-file hits.
+            let status = op.stat(relative_path).await?;
+            let Some(modified) = status.last_modified() else {
+                return Ok(None);
+            };
+            let modified = DateTime::<Utc>::from(SystemTime::from(modified));
+            let len = status.content_length();
+            path = format!("{path}\0{len}\0{modified}");
+            size = Some(len);
+        }
+        Ok(Some(CachedInput {
+            cache,
+            path,
+            token,
+            size,
+        }))
+    }
+
     pub async fn read(&self) -> crate::Result<Bytes> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
+        let Some(input) = self
+            .cached_input(&op, &relative_path, cache_path, None)
+            .await?
+        else {
             return Ok(op.read(&relative_path).await?.to_bytes());
         };
-        let read_token = cache.read_token(&cache_path);
-        if let Some(bytes) = cache.read_cached_small_file(&cache_path, &read_token).await {
+        if let Some(bytes) = input
+            .cache
+            .read_cached_small_file(&input.path, &input.token)
+            .await
+        {
             return Ok(bytes);
         }
-        let size = if let Some(size) = cache.file_size(&cache_path, &read_token).await {
-            size
-        } else {
-            let size = op.stat(&relative_path).await?.content_length();
-            cache.put_file_size(&cache_path, size, &read_token).await;
-            size
-        };
+        let size = input.size(&op, &relative_path).await?;
         let delegate = Arc::new(op.reader(&relative_path).await?);
-        CachedFileReader::new_with_token(delegate, &cache_path, size, cache.clone(), read_token)
-            .read_full()
-            .await
+        CachedFileReader::new_with_token(
+            delegate,
+            &input.path,
+            size,
+            input.cache.clone(),
+            input.token,
+        )
+        .read_full()
+        .await
     }
 
     pub async fn reader(&self) -> crate::Result<impl FileRead> {
@@ -1855,30 +1916,24 @@ impl InputFile {
             None => size.map(|_| format!("path:{}", self.path)),
         };
         let reader = op.reader(&relative_path).await?;
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path.as_ref()) else {
+        let Some(input) = self
+            .cached_input(&op, &relative_path, cache_path, size)
+            .await?
+        else {
             return Ok(InputFileReader::Direct {
                 reader,
                 cache_key,
                 file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
             });
         };
-        let read_token = cache.read_token(cache_path);
-        let size = if let Some(size) = size {
-            size
-        } else if let Some(size) = cache.file_size(cache_path, &read_token).await {
-            size
-        } else {
-            let size = op.stat(&relative_path).await?.content_length();
-            cache.put_file_size(cache_path, size, &read_token).await;
-            size
-        };
+        let size = input.size(&op, &relative_path).await?;
         Ok(InputFileReader::Cached {
             reader: CachedFileReader::new_with_token(
                 Arc::new(reader.clone()),
-                cache_path.as_str(),
+                input.path.as_str(),
                 size,
-                cache.clone(),
-                read_token,
+                input.cache.clone(),
+                input.token,
             ),
             source: reader,
             cache_key: cache_key.unwrap(),
@@ -3767,6 +3822,53 @@ mod input_output_test {
     async fn test_input_file_partial_read_fs() {
         let file_io = setup_fs_file_io();
         common_test_input_file_partial_read(&file_io, "file:/tmp/test_file_read_fs").await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn disk_cache_tracks_replaced_branch_metadata() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        for shared in ["false", "true"] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = root.path().join("cache");
+            let open = || {
+                FileIOBuilder::new("file")
+                    .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                    .with_prop(CatalogOptions::LOCAL_CACHE_DIR, cache.to_str().unwrap())
+                    .with_prop(CatalogOptions::LOCAL_CACHE_MAX_SIZE, "16 mb")
+                    .with_prop("local-cache.shared", shared)
+                    .build()
+                    .unwrap()
+            };
+            let io = open();
+            for kind in ["snapshot", "schema"] {
+                let directory = root.path().join(kind);
+                std::fs::create_dir(&directory).unwrap();
+                let path = directory.join(format!("{kind}-1"));
+                let location = format!("file:{}", path.display());
+                // A different writer can fast-forward main by reusing the same ID.
+                let replace = |bytes: &[u8], seconds| {
+                    std::fs::write(&path, bytes).unwrap();
+                    std::fs::File::open(&path)
+                        .unwrap()
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                        .unwrap();
+                };
+                replace(b"main", 100);
+                let input = io.new_input(&location).unwrap();
+                assert_eq!(input.read().await.unwrap().as_ref(), b"main");
+                replace(b"fork", 200);
+                let reader = input.reader().await.unwrap();
+                assert_eq!(reader.read(0..4).await.unwrap().as_ref(), b"fork");
+                assert_eq!(input.read().await.unwrap().as_ref(), b"fork");
+                replace(b"branch", 200);
+                let reopened = open().new_input(&location).unwrap();
+                assert_eq!(reopened.read().await.unwrap().as_ref(), b"branch");
+                std::fs::remove_file(&path).unwrap();
+                assert!(input.read().await.is_err());
+            }
+        }
     }
 
     #[cfg(not(windows))]

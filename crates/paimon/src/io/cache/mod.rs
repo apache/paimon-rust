@@ -28,7 +28,8 @@ mod state;
 use self::file_type::FileType;
 use self::memory::MemoryCache;
 use self::priority_lru::DEFAULT_HIGH_PRIORITY_POOL_RATIO;
-use self::state::{BlockKey, CacheCoordinator, CacheReadToken};
+pub(super) use self::state::CacheReadToken;
+use self::state::{BlockKey, CacheCoordinator};
 use crate::common::{CatalogOptions, Options};
 use crate::io::FileBlockCache;
 use sha2::{Digest, Sha256};
@@ -194,6 +195,13 @@ impl LocalCache {
 
     pub(super) fn is_cacheable(&self, path: &str) -> bool {
         !FileType::is_mutable(path) && self.whitelist.contains(&FileType::classify(path))
+    }
+
+    pub(super) fn needs_file_status(&self, path: &str) -> bool {
+        matches!(
+            self.backend,
+            CacheBackend::Disk(_) | CacheBackend::SharedDisk(_)
+        ) && FileType::is_branch_metadata(path)
     }
 
     async fn get_block(

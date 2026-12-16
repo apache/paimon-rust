@@ -306,7 +306,12 @@ impl DiskCache {
     pub(super) async fn invalidate_path(&self, namespace: &str, path: &str) {
         self.ensure_recovered().await;
         self.invalidate_matching(|logical_path| {
-            logical_path.namespace == namespace && logical_path.path == path
+            // Remove every status version of a replaced metadata file.
+            logical_path.namespace == namespace
+                && logical_path
+                    .path
+                    .strip_prefix(path)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\0'))
         })
         .await;
     }
