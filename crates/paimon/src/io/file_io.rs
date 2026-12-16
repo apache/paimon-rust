@@ -2333,7 +2333,9 @@ mod file_action_test {
             assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
             for (i, size) in [None, Some(0), Some(-1)].into_iter().enumerate() {
-                let legacy = io.new_input(&format!("file:///manifest-list-legacy-{i}")).unwrap();
+                let legacy = io
+                    .new_input(&format!("file:///manifest-list-legacy-{i}"))
+                    .unwrap();
                 assert_eq!(legacy.read_with_size_hint(size).await.unwrap(), "manifest");
                 assert_eq!(calls.load(AtomicOrdering::SeqCst), i + 2);
             }
