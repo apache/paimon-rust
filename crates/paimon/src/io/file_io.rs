@@ -1826,16 +1826,9 @@ impl InputFile {
 
     /// Read an immutable file using its exact recorded length, as for data files.
     pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
-        // Don't let a corrupt manifest length drive an unbounded cache allocation.
-        // This limits the hint, not the size of a valid file.
-        const MAX_FULL_READ_HINT: u64 = 64 * 1024 * 1024;
-        let bytes = if size > MAX_FULL_READ_HINT {
-            self.read().await?
-        } else {
-            match self.reader_with_size_hint(Some(size)).await? {
-                InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
-                InputFileReader::Cached { reader, .. } => reader.read_full().await?,
-            }
+        let bytes = match self.reader_with_size_hint(Some(size)).await? {
+            InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+            InputFileReader::Cached { reader, .. } => reader.read_full().await?,
         };
         if bytes.len() as u64 != size {
             return Err(Error::DataInvalid {

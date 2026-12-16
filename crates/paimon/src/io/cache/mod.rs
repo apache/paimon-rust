@@ -303,30 +303,41 @@ impl LocalCache {
         self.coordinator.release_block_load_lock(key, lock).await;
     }
 
-    pub(super) async fn file_size(&self, path: &str, token: &CacheReadToken) -> Option<u64> {
-        // Process-local file sizes cannot observe another process's invalidation.
-        if matches!(self.backend, CacheBackend::SharedDisk(_)) {
-            return None;
+    fn file_size_namespace<'a>(&'a self, path: &str, token: &'a CacheReadToken) -> Option<&'a str> {
+        if !matches!(self.backend, CacheBackend::SharedDisk(_)) {
+            return Some(&self.namespace);
         }
+        // Legacy snapshots omit list sizes. Reuse the observed length only
+        // within the shared generation that supplied the immutable list.
+        let name = path.rsplit(['/', '\0']).next()?;
+        if name.starts_with("manifest-list-") {
+            token.shared_generation.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) async fn file_size(&self, path: &str, token: &CacheReadToken) -> Option<u64> {
+        let namespace = self.file_size_namespace(path, token)?;
         let _prefix_guard = self.coordinator.prefix_read_guard().await;
         let _publish_guard = token.publish_guard().await;
         token
             .is_current()
-            .then(|| self.coordinator.file_size(&self.namespace, path))
+            .then(|| self.coordinator.file_size(namespace, path))
             .flatten()
     }
 
     pub(super) async fn put_file_size(&self, path: &str, size: u64, token: &CacheReadToken) {
-        if matches!(self.backend, CacheBackend::SharedDisk(_)) {
+        let Some(namespace) = self.file_size_namespace(path, token) else {
             return;
-        }
+        };
         let _prefix_guard = self.coordinator.prefix_read_guard().await;
         let _publish_guard = token.publish_guard().await;
         if !token.is_current() {
             return;
         }
         self.coordinator
-            .put_file_size(&self.namespace, path, size, self.file_size_capacity);
+            .put_file_size(namespace, path, size, self.file_size_capacity);
     }
 
     pub(super) async fn invalidate_path(&self, path: &str) -> crate::Result<()> {
@@ -794,6 +805,32 @@ mod tests {
         second.invalidate_path(path).await.unwrap();
         let current_token = first.read_token(path);
         assert_eq!(first.file_size(path, &current_token).await, None);
+    }
+
+    #[tokio::test]
+    async fn shared_manifest_list_sizes_follow_cache_invalidation() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            LocalCache::new(LocalCacheConfig {
+                shared: true,
+                dir: Some(directory.path().to_path_buf()),
+                namespace: "test".into(),
+                max_size: Some(16 * 1024 * 1024),
+                block_size: 4,
+                whitelist: HashSet::from([FileType::Meta]),
+            })
+            .unwrap()
+        };
+        let cache = open();
+        let path = "s3://bucket/table/manifest/manifest-list-1";
+        let token = cache.read_token(path);
+        cache.put_file_size(path, 8, &token).await;
+        assert_eq!(
+            cache.file_size(path, &cache.read_token(path)).await,
+            Some(8)
+        );
+        open().invalidate_path(path).await.unwrap();
+        assert_eq!(cache.file_size(path, &cache.read_token(path)).await, None);
     }
 
     #[tokio::test]

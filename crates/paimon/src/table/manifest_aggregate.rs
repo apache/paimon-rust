@@ -44,7 +44,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use crate::io::FileIO;
 use crate::spec::avro::{visit_slim_manifest_entries, SharedSchemaCache, SlimManifestEntry};
-use crate::spec::{FileKind, ManifestFileMeta};
+use crate::spec::{FileKind, Manifest, ManifestFileMeta};
 use crate::table::partition_filter::PartitionFilter;
 
 /// Independent I/O and blocking decode limits for data manifests.
@@ -367,7 +367,7 @@ where
             let decode = Arc::clone(&decode);
             let decode_permits = Arc::clone(&decode_permits);
             async move {
-                let bytes = file_io.new_input(&path)?.read().await?;
+                let bytes = Manifest::read_bytes(&file_io, &path, Some(meta.file_size())).await?;
                 let permit = decode_permits.acquire_owned().await.map_err(|error| {
                     crate::Error::UnexpectedError {
                         message: format!("manifest decode semaphore closed: {error}"),
