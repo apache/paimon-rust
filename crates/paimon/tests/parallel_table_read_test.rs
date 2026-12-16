@@ -1072,6 +1072,11 @@ async fn write_partitioned_blobs(
     output_budget: Option<&str>,
 ) -> (paimon::io::FileIO, Table) {
     let (io, table) = partitioned_blob_table(mode, batch_size, output_budget).await;
+    write_blob_partitions(&table, partitions, payloads).await;
+    (io, table)
+}
+
+async fn write_blob_partitions(table: &Table, partitions: i32, payloads: &[&[u8]]) {
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     for partition in 0..partitions {
@@ -1097,7 +1102,6 @@ async fn write_partitioned_blobs(
         .commit(writer.prepare_commit().await.unwrap())
         .await
         .unwrap();
-    (io, table)
 }
 
 async fn partitioned_blob_table(
@@ -1105,7 +1109,19 @@ async fn partitioned_blob_table(
     batch_size: usize,
     output_budget: Option<&str>,
 ) -> (paimon::io::FileIO, Table) {
+    let io = paimon::io::FileIOBuilder::new("memory").build().unwrap();
+    let table = partitioned_blob_table_with_io(&io, mode, batch_size, output_budget).await;
+    (io, table)
+}
+
+async fn partitioned_blob_table_with_io(
+    io: &paimon::io::FileIO,
+    mode: &str,
+    batch_size: usize,
+    output_budget: Option<&str>,
+) -> Table {
     let mut schema = Schema::builder()
+        .option("write-only", "true")
         .column("p", DataType::Int(IntType::new()))
         .column("id", DataType::Int(IntType::new()))
         .column("payload", DataType::Blob(BlobType::new()))
@@ -1122,14 +1138,16 @@ async fn partitioned_blob_table(
     if let Some(output_budget) = output_budget {
         schema = schema.option("read.blob.output.max-buffered-bytes", output_budget);
     }
-    let schema = schema.build().unwrap();
-    let (io, table) = memory_table(
-        &format!("memory:/parallel_blobs_{mode}"),
-        TableSchema::new(0, &schema),
+    let table = Table::new(
+        io.clone(),
+        paimon::catalog::Identifier::new("default", "parallel_blobs"),
+        format!("memory:/parallel_blobs_{mode}"),
+        TableSchema::new(0, &schema.build().unwrap()),
+        None,
     );
-    setup_dirs(&io, table.location()).await;
-    persist_table_schema(&io, table.location(), table.schema()).await;
-    (io, table)
+    setup_dirs(io, table.location()).await;
+    persist_table_schema(io, table.location(), table.schema()).await;
+    table
 }
 
 async fn write_blob_partition(table: &Table, partition: i32, id: i32, payload: Option<&[u8]>) {
@@ -1776,8 +1794,41 @@ async fn check_blob_read_with_delayed_schema(old_partitions: i32, ordered: bool)
 
     let old_blob = vec![1; 1536 * 1024];
     let new_blob = vec![2; 64 * 1024];
-    let (io, table) =
-        write_partitioned_blobs("de", old_partitions, &[&old_blob], 2048, Some("2mb")).await;
+    // Schema files can bypass the block cache. Delay the actual resolution
+    // of the historical schema without affecting the current split.
+    #[derive(Debug)]
+    struct SchemaGate {
+        operator: opendal::Operator,
+        lock: tokio::sync::RwLock<()>,
+        waited: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl paimon::io::FileIOProvider for SchemaGate {
+        async fn create(&self, path: &str) -> paimon::Result<(opendal::Operator, String)> {
+            if path.ends_with("/schema/schema-0") && self.lock.try_read().is_err() {
+                self.waited.store(true, Ordering::SeqCst);
+                let _guard = self.lock.read().await;
+            }
+            Ok((
+                self.operator.clone(),
+                path.trim_start_matches("memory:/").into(),
+            ))
+        }
+    }
+
+    let gate = Arc::new(SchemaGate {
+        operator: opendal::Operator::from_config(opendal::services::MemoryConfig::default())
+            .unwrap(),
+        lock: tokio::sync::RwLock::new(()),
+        waited: AtomicBool::new(false),
+    });
+    let io = paimon::io::FileIOBuilder::new("memory")
+        .with_provider(gate.clone())
+        .build()
+        .unwrap();
+    let table = partitioned_blob_table_with_io(&io, "de", 2048, Some("2mb")).await;
+    write_blob_partitions(&table, old_partitions, &[&old_blob]).await;
     let schema = table
         .schema()
         .apply_changes(vec![SchemaChange::add_column(
@@ -1839,10 +1890,9 @@ async fn check_blob_read_with_delayed_schema(old_partitions: i32, ordered: bool)
         splits.rotate_right(1);
     }
 
-    let gate = Arc::new(DelayedFirstFile::new("/schema/schema-0", "/schema/unused"));
+    let hold = gate.lock.write().await;
     let read_table = Table::new(
-        io.with_file_block_cache(gate.clone(), 64 * 1024, "meta")
-            .unwrap(),
+        io,
         table.identifier().clone(),
         table.location().into(),
         table.schema().clone(),
@@ -1867,9 +1917,8 @@ async fn check_blob_read_with_delayed_schema(old_partitions: i32, ordered: bool)
             .await
             .is_err()
     );
-    assert!(gate.first_waited.load(Ordering::SeqCst));
-    gate.manually_released.store(true, Ordering::SeqCst);
-    gate.release_first.notify_waiters();
+    assert!(gate.waited.load(Ordering::SeqCst));
+    drop(hold);
     let mut batches = vec![first];
     batches.extend(
         tokio::time::timeout(Duration::from_secs(5), output.try_collect::<Vec<_>>())
