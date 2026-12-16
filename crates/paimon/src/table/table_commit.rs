@@ -6846,12 +6846,23 @@ mod tests {
         second_partial.write_cols = Some(vec!["name".to_string()]);
         let mut second_message = CommitMessage::new(partition.clone(), 0, vec![second_partial]);
         second_message.check_from_snapshot = Some(1);
-        // A newer writer in the same commit must not hide the stale update.
+        // Even a plain append must agree with the update if it supplies a baseline.
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
         fresh_message.check_from_snapshot = Some(2);
         fresh_message.new_files[0].file_source = Some(0);
-
+        let error = commit
+            .commit(vec![fresh_message.clone(), second_message.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different row-id check snapshots"),
+            "{error}"
+        );
+        // An untagged append must not hide the stale same-column update.
+        fresh_message.check_from_snapshot = None;
         let result = commit.commit(vec![fresh_message, second_message]).await;
 
         assert!(result.is_err());
@@ -6901,7 +6912,7 @@ mod tests {
         id_message.check_from_snapshot = Some(1);
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
-        fresh_message.check_from_snapshot = Some(2);
+        fresh_message.check_from_snapshot = Some(1);
         fresh_message.new_files[0].file_source = Some(0);
 
         commit
