@@ -36,9 +36,11 @@ pub(super) struct PkVectorSearchParams {
     pub(super) concurrency: usize,
     pub(super) vector_options: VectorIndexOptions,
     pub(super) vector_field: DataField,
+    pub(super) dimension: Option<usize>,
     pub(super) skip_exact_fallback: bool,
     pub(super) refine_factor: usize,
     pub(super) indexed_limit: usize,
+    pub(super) distance_range: Option<crate::vector_search::VectorDistanceRange>,
 }
 
 impl PkVectorSearchParams {
@@ -102,9 +104,11 @@ impl PkVectorSearchParams {
         filter: Option<&Predicate>,
         column: &str,
         queries: &[&[f32]],
-        limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
         metadata_type: Option<&str>,
     ) -> crate::Result<Self> {
+        let target = target.into();
+        let limit = target.limit;
         let vector_field = Self::validate_inputs(table, filter, column, queries, limit)?;
         let core = CoreOptions::new(table.schema().options());
         let configuration = resolve_vector_search_options(
@@ -119,7 +123,11 @@ impl PkVectorSearchParams {
         // the persisted payload metric when the captured plan has ANN segments.
         vector_options.metric = configuration.table_metric;
         let metric = VectorSearchMetric::parse(&vector_options.metric)?;
-        let refine_factor = if let Some(kind) = vector_options.index_type.as_deref() {
+        // Refine factors expand a Top-K candidate pool. A range uses the
+        // metric of the stored index directly, as in the DE reader.
+        let refine_factor = if target.range.is_some() {
+            0
+        } else if let Some(kind) = vector_options.index_type.as_deref() {
             resolved_refine_factor(
                 &configuration.query_options,
                 &vector_options.options,
@@ -130,16 +138,29 @@ impl PkVectorSearchParams {
             0
         };
         let indexed_limit = indexed_search_limit(limit, refine_factor)?;
-        if let Some(kind) = vector_options.index_type.as_deref() {
-            if let Some(dimension) = resolved_query_dimension(
+        let search_mode = if target.range.is_some() {
+            let mut options = table.schema().options().clone();
+            options.extend(super::vector_search_common::range_search_options(
+                &options,
+                query_options,
+            ));
+            CoreOptions::new(&options).vector_index_search_mode()?
+        } else {
+            core.vector_index_search_mode()?
+        };
+        let dimension = if let Some(kind) = vector_options.index_type.as_deref() {
+            resolved_query_dimension(
                 &vector_options.options,
                 &configuration.query_options,
                 kind,
                 &vector_field,
-            )? {
-                for query in queries {
-                    validate_query(query, dimension)?;
-                }
+            )?
+        } else {
+            None
+        };
+        if let Some(dimension) = dimension {
+            for query in queries {
+                validate_query(query, dimension)?;
             }
         }
         Ok(Self {
@@ -147,9 +168,11 @@ impl PkVectorSearchParams {
             concurrency: core.global_index_thread_num()?,
             vector_options,
             vector_field,
-            skip_exact_fallback: core.vector_index_search_mode()? == GlobalIndexSearchMode::Fast,
+            dimension,
+            skip_exact_fallback: search_mode == GlobalIndexSearchMode::Fast,
             refine_factor,
             indexed_limit,
+            distance_range: target.range,
         })
     }
 }

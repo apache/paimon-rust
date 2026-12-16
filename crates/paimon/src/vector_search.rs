@@ -17,6 +17,10 @@
 
 pub use crate::table::{GlobalIndexResult, GlobalIndexResultReadBuilder, PrimaryKeySearchPosition};
 
+mod distance_range;
+pub use distance_range::VectorDistanceRange;
+pub(crate) use distance_range::{canonical_distance, RangeCosine, VectorSearchTarget};
+
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
@@ -25,6 +29,7 @@ use std::sync::Arc;
 pub struct VectorSearch {
     pub vector: Vec<f32>,
     pub limit: usize,
+    pub(crate) distance_range: Option<VectorDistanceRange>,
     pub field_name: String,
     pub options: HashMap<String, String>,
     pub expected_distance_metric: Option<String>,
@@ -34,13 +39,28 @@ pub struct VectorSearch {
 
 impl VectorSearch {
     pub fn new(vector: Vec<f32>, limit: usize, field_name: String) -> crate::Result<Self> {
+        Self::with_target(vector, limit.into(), field_name)
+    }
+
+    pub(crate) fn with_target(
+        vector: Vec<f32>,
+        target: VectorSearchTarget,
+        field_name: String,
+    ) -> crate::Result<Self> {
+        let limit = target.limit;
+        if target.range.is_some() && !vector.iter().all(|x| x.is_finite()) {
+            return Err(crate::Error::DataInvalid {
+                message: "Vector range search requires finite query components".into(),
+                source: None,
+            });
+        }
         if vector.is_empty() {
             return Err(crate::Error::DataInvalid {
                 message: "Search vector cannot be empty".to_string(),
                 source: None,
             });
         }
-        if limit == 0 || limit > i32::MAX as usize {
+        if limit == 0 || (target.range.is_none() && limit > i32::MAX as usize) {
             return Err(crate::Error::DataInvalid {
                 message: format!("Limit must be between 1 and {}, got: {}", i32::MAX, limit),
                 source: None,
@@ -55,6 +75,7 @@ impl VectorSearch {
         Ok(Self {
             vector,
             limit,
+            distance_range: target.range,
             field_name,
             options: HashMap::new(),
             expected_distance_metric: None,

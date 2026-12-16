@@ -26,6 +26,7 @@ use crate::vindex::IVF_FLAT_IDENTIFIER;
 use arrow_array::builder::{Float32Builder, ListBuilder};
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use paimon_vindex_core::distance::MetricType;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once};
 
@@ -159,7 +160,29 @@ pub(super) async fn de_vector_table() -> Table {
     de_vector_table_with_metric(None).await
 }
 
-pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
+// These eight-dimensional inputs can round differently under scalar and SIMD
+// accumulation. The last value is the scalar endpoint. The native endpoint
+// depends on the CPU and is computed in the tests.
+pub(super) const RANGE_ROUNDING_CASES: [(MetricType, [f32; 8], [f32; 8], f64); 2] = [
+    (
+        MetricType::L2,
+        [0.; 8],
+        [1., 0.0002, 0.0002, 0.0002, 0.0002, 0.0002, 0.0002, 0.0002],
+        1.,
+    ),
+    (
+        MetricType::InnerProduct,
+        [1.; 8],
+        [1., 1e-8, 0., 0., -1., 0., 0., 0.],
+        0.,
+    ),
+];
+
+pub(super) async fn empty_de_vector_table(
+    metric: Option<&str>,
+    dimension: usize,
+    nlist: usize,
+) -> Table {
     let table_path = "memory:/de_vector_search_test";
     let mut schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
@@ -171,8 +194,8 @@ pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
         .option("data-evolution.enabled", "true")
         .option("global-index.enabled", "true")
         .option("global-index.row-count-per-shard", "10")
-        .option("ivf-flat.dimension", "2")
-        .option("ivf-flat.nlist", "2");
+        .option("ivf-flat.dimension", dimension.to_string())
+        .option("ivf-flat.nlist", nlist.to_string());
     if let Some(metric) = metric {
         schema = schema.option("ivf-flat.metric", metric);
     }
@@ -194,37 +217,12 @@ pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
         .await
         .unwrap();
 
-    let ids = vec![1, 2, 3];
-    let vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]];
-    let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
-    let mut vector_builder =
-        ListBuilder::new(Float32Builder::new()).with_field(element_field.clone());
-    for vector in vectors {
-        for value in vector {
-            vector_builder.values().append_value(value);
-        }
-        vector_builder.append(true);
-    }
-    let arrow_schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", ArrowDataType::Int32, false),
-        ArrowField::new("embedding", ArrowDataType::List(element_field), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        arrow_schema,
-        vec![
-            Arc::new(Int32Array::from(ids)) as ArrayRef,
-            Arc::new(vector_builder.finish()) as ArrayRef,
-        ],
-    )
-    .unwrap();
+    table
+}
 
-    let mut table_write = TableWrite::new(&table, "test-user".to_string()).unwrap();
-    table_write.write_arrow_batch(&batch).await.unwrap();
-    let messages = table_write.prepare_commit().await.unwrap();
-    TableCommit::new(table.clone(), "test-user".to_string())
-        .commit(messages)
-        .await
-        .unwrap();
+pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
+    let table = empty_de_vector_table(metric, 2, 2).await;
+    append_de_vectors(&table, vec![1, 2, 3], &[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]).await;
 
     let built = table
         .new_global_index_build_builder()
@@ -243,6 +241,42 @@ pub(super) async fn de_vector_table_with_metric(metric: Option<&str>) -> Table {
         .unwrap();
     assert!(built > 0, "DE fixture must build a scalar BTree index");
     table
+}
+
+pub(super) async fn append_de_vectors<const DIM: usize>(
+    table: &Table,
+    ids: Vec<i32>,
+    vectors: &[[f32; DIM]],
+) {
+    let element_field = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
+    let mut vector_builder =
+        ListBuilder::new(Float32Builder::new()).with_field(element_field.clone());
+    for vector in vectors {
+        for &value in vector {
+            vector_builder.values().append_value(value);
+        }
+        vector_builder.append(true);
+    }
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", ArrowDataType::Int32, false),
+        ArrowField::new("embedding", ArrowDataType::List(element_field), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        arrow_schema,
+        vec![
+            Arc::new(Int32Array::from(ids)) as ArrayRef,
+            Arc::new(vector_builder.finish()) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let mut table_write = TableWrite::new(table, "test-user".to_string()).unwrap();
+    table_write.write_arrow_batch(&batch).await.unwrap();
+    let messages = table_write.prepare_commit().await.unwrap();
+    TableCommit::new(table.clone(), "test-user".to_string())
+        .commit(messages)
+        .await
+        .unwrap();
 }
 
 /// `id > threshold` built against the table's user fields (leaf index resolves

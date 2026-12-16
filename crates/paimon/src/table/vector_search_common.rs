@@ -721,6 +721,21 @@ pub(crate) fn reorder_and_strip_position(
     Ok(vec![projected])
 }
 
+/// Unlike Top-K, range reads include unindexed rows by default.
+pub(super) fn range_search_options(
+    table: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut options = query.clone();
+    if !["vector-index.search-mode", "global-index.search-mode"]
+        .iter()
+        .any(|&key| table.contains_key(key) || query.contains_key(key))
+    {
+        options.insert("vector-index.search-mode".into(), "detail".into());
+    }
+    options
+}
+
 pub(super) fn indexed_search_limit(limit: usize, refine_factor: usize) -> crate::Result<usize> {
     if refine_factor == 0 {
         return Ok(limit);

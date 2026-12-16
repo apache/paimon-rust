@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod range;
+
 use crate::vector_search::{GlobalIndexIOMeta, VectorSearch};
 use crate::vindex::vector_search_timing_enabled;
 use paimon_vindex_core::distance::MetricType;
@@ -119,7 +121,7 @@ type VindexBatchSearchResult = (Vec<Option<HashMap<u64, f32>>>, Option<VindexBat
 trait ErasedSeekRead: Send {
     fn pread_erased(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()>;
 
-    fn try_clone_erased(&self) -> io::Result<Option<Box<dyn ErasedSeekRead>>>;
+    fn try_clone_erased(&self) -> io::Result<Option<VindexInput>>;
 
     fn capabilities_erased(&self) -> SeekReadCapabilities;
 }
@@ -129,9 +131,8 @@ impl<T: SeekRead + 'static> ErasedSeekRead for T {
         SeekRead::pread(self, ranges)
     }
 
-    fn try_clone_erased(&self) -> io::Result<Option<Box<dyn ErasedSeekRead>>> {
-        Ok(SeekRead::try_clone_reader(self)?
-            .map(|reader| Box::new(reader) as Box<dyn ErasedSeekRead>))
+    fn try_clone_erased(&self) -> io::Result<Option<VindexInput>> {
+        Ok(SeekRead::try_clone_reader(self)?.map(VindexInput::new))
     }
 
     fn capabilities_erased(&self) -> SeekReadCapabilities {
@@ -139,25 +140,33 @@ impl<T: SeekRead + 'static> ErasedSeekRead for T {
     }
 }
 
-struct VindexInput(Box<dyn ErasedSeekRead>);
+// The native reader owns its input. A DiskANN F32 scan also needs positional
+// access to that same immutable file, including for non-cloneable sources.
+#[derive(Clone)]
+struct VindexInput(Arc<Mutex<dyn ErasedSeekRead>>);
 
 impl VindexInput {
     fn new<S: SeekRead + 'static>(source: S) -> Self {
-        Self(Box::new(source))
+        Self(Arc::new(Mutex::new(source)))
     }
 }
 
 impl SeekRead for VindexInput {
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
-        self.0.pread_erased(ranges)
+        // Only a non-cloneable DiskANN input needs to stay shared after open.
+        if let Some(input) = Arc::get_mut(&mut self.0) {
+            return input.get_mut().unwrap().pread_erased(ranges);
+        }
+        self.0.lock().unwrap().pread_erased(ranges)
     }
 
     fn try_clone_reader(&self) -> io::Result<Option<Self>> {
-        Ok(self.0.try_clone_erased()?.map(Self))
+        // Native workers still get independent handles when supported.
+        self.0.lock().unwrap().try_clone_erased()
     }
 
     fn read_capabilities(&self) -> SeekReadCapabilities {
-        self.0.capabilities_erased()
+        self.0.lock().unwrap().capabilities_erased()
     }
 }
 
@@ -167,6 +176,7 @@ pub struct VindexVectorGlobalIndexReader {
     batch_index_parallelism: usize,
     list_row_count: Option<u64>,
     reader: Option<VIndexReader<VindexInput>>,
+    diskann_f32_input: Option<VindexInput>,
     metadata: Option<VectorIndexMetadata>,
     timing_enabled: bool,
     load_timing: VindexLoadTiming,
@@ -181,6 +191,7 @@ impl VindexVectorGlobalIndexReader {
             batch_index_parallelism: 1,
             list_row_count: None,
             reader: None,
+            diskann_f32_input: None,
             metadata: None,
             timing_enabled: vector_search_timing_enabled(),
             load_timing: VindexLoadTiming::default(),
@@ -313,6 +324,24 @@ impl VindexVectorGlobalIndexReader {
         vector_searches: &[impl Borrow<VectorSearch>],
         nprobe_override: Option<usize>,
     ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+        if let Some(range) = vector_searches
+            .first()
+            .and_then(|s| s.borrow().distance_range)
+        {
+            let metric = self.metadata()?.metric;
+            let mut results =
+                self.search_loaded_range_distances(vector_searches, range, |a, b| {
+                    convert_distance_to_score(b.1, metric)
+                        .total_cmp(&convert_distance_to_score(a.1, metric))
+                        .then_with(|| a.0.cmp(&b.0))
+                })?;
+            for scores in results.iter_mut().flatten() {
+                for value in scores.values_mut() {
+                    *value = convert_distance_to_score(*value, metric);
+                }
+            }
+            return Ok(results);
+        }
         let reader = self
             .reader
             .as_mut()
@@ -419,21 +448,38 @@ impl VindexVectorGlobalIndexReader {
             READER_MEMORY_BUDGET_PARAMETER,
             VectorIndexReaderOptions::default().memory_budget_bytes,
         )?);
-        let source = stream_fn(&self.io_meta.file_path)?;
-        let mut reader = VIndexReader::open_with_options(VindexInput::new(source), reader_options)
-            .map_err(|e| crate::Error::DataInvalid {
-                message: format!("Failed to open paimon-vindex-core reader: {}", e),
-                source: Some(Box::new(e)),
+        let source = VindexInput::new(stream_fn(&self.io_meta.file_path)?);
+        let mut reader =
+            VIndexReader::open_with_options(source.clone(), reader_options).map_err(|e| {
+                crate::Error::DataInvalid {
+                    message: format!("Failed to open paimon-vindex-core reader: {}", e),
+                    source: Some(Box::new(e)),
+                }
             })?;
         let vindex_open = open_start.map_or(Duration::ZERO, |start| start.elapsed());
         let metadata_start = self.timing_enabled.then(Instant::now);
         let metadata = reader.metadata();
         let metadata_elapsed = metadata_start.map_or(Duration::ZERO, |start| start.elapsed());
         validate(&metadata)?;
+        use paimon_vindex_core::diskann::DiskAnnRawVectorEncoding;
+        let f32_input = match &reader {
+            VIndexReader::DiskAnn(index)
+                if index.header.raw_vector_encoding == DiskAnnRawVectorEncoding::F32 as u32 =>
+            {
+                // Cloning is optional: a cursor or a reader that cannot acquire
+                // another handle can always share the original immutable source.
+                Some(source.try_clone_reader().ok().flatten().unwrap_or(source))
+            }
+            _ => {
+                drop(source);
+                None
+            }
+        };
         let optimize_start = self.timing_enabled.then(Instant::now);
         optimize(&mut reader)?;
         let optimize_elapsed = optimize_start.map_or(Duration::ZERO, |start| start.elapsed());
 
+        self.diskann_f32_input = f32_input;
         self.reader = Some(reader);
         self.metadata = Some(metadata);
         self.load_timing = VindexLoadTiming {
@@ -791,29 +837,9 @@ fn search_distinct_rows(
     Ok((!top.row_ids.is_empty()).then(|| top.row_ids.into_iter().zip(top.scores).collect()))
 }
 
-fn search_batch_vindex(
-    reader: &mut VIndexReader<impl SeekRead>,
-    metadata: &VectorIndexMetadata,
-    options: &HashMap<String, String>,
-    vector_searches: &[impl Borrow<VectorSearch>],
-    nprobe_override: Option<usize>,
-    index_parallelism: usize,
-    timing_enabled: bool,
-) -> crate::Result<VindexBatchSearchResult> {
-    let mut results: Vec<Option<HashMap<u64, f32>>> =
-        (0..vector_searches.len()).map(|_| None).collect();
+fn group_searches(prepared: Vec<Option<PreparedSearch>>) -> Vec<(PreparedSearch, Vec<usize>)> {
     let mut groups: Vec<(PreparedSearch, Vec<usize>)> = Vec::new();
-    let mut batch_stats = timing_enabled.then(|| VindexBatchStats {
-        memory_budget_bytes: native_batch_memory_reservation(index_parallelism),
-        batch_index_parallelism: index_parallelism,
-        ..VindexBatchStats::default()
-    });
-
-    for (index, prepared) in
-        prepare_batch_searches(metadata, options, vector_searches, false, nprobe_override)?
-            .into_iter()
-            .enumerate()
-    {
+    for (index, prepared) in prepared.into_iter().enumerate() {
         let Some(prepared) = prepared else {
             continue;
         };
@@ -827,7 +853,29 @@ fn search_batch_vindex(
         }
     }
 
-    for (prepared, indices) in groups {
+    groups
+}
+
+fn search_batch_vindex(
+    reader: &mut VIndexReader<impl SeekRead>,
+    metadata: &VectorIndexMetadata,
+    options: &HashMap<String, String>,
+    vector_searches: &[impl Borrow<VectorSearch>],
+    nprobe_override: Option<usize>,
+    index_parallelism: usize,
+    timing_enabled: bool,
+) -> crate::Result<VindexBatchSearchResult> {
+    let mut results: Vec<Option<HashMap<u64, f32>>> =
+        (0..vector_searches.len()).map(|_| None).collect();
+    let mut batch_stats = timing_enabled.then(|| VindexBatchStats {
+        memory_budget_bytes: native_batch_memory_reservation(index_parallelism),
+        batch_index_parallelism: index_parallelism,
+        ..VindexBatchStats::default()
+    });
+
+    let prepared =
+        prepare_batch_searches(metadata, options, vector_searches, false, nprobe_override)?;
+    for (prepared, indices) in group_searches(prepared) {
         let chunk_size = native_batch_chunk_size(metadata, &prepared, index_parallelism);
         if let Some(stats) = &mut batch_stats {
             stats.max_chunk_size = stats.max_chunk_size.max(chunk_size);
@@ -1212,6 +1260,139 @@ mod tests {
         let mut output = Vec::new();
         writer.write(&mut PosWriter::new(&mut output)).unwrap();
         Bytes::from(output)
+    }
+
+    #[test]
+    fn distance_range_consumes_multiple_native_chunks_and_honors_nprobe() {
+        use crate::vector_search::{VectorDistanceRange, VectorSearchTarget};
+        let index = build_ivf_flat_index();
+        let meta = GlobalIndexIOMeta::new("range.index".into(), index.len() as u64, vec![]);
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        let range = VectorDistanceRange::at_least(0.0).unwrap();
+        let all = VectorSearch::with_target(
+            query().vector,
+            VectorSearchTarget::new(None, Some(range)).unwrap(),
+            "embedding".into(),
+        )
+        .unwrap();
+        let mut limited = all.clone();
+        limited.limit = 3;
+        let narrow = all
+            .clone()
+            .with_options(HashMap::from([("ivf.nprobe".into(), "1".into())]));
+        let searches = [all, limited, narrow];
+        let hits = reader
+            .visit_batch_vector_search(&searches, |_| Ok(Cursor::new(index)))
+            .unwrap();
+        let full = hits[0].as_ref().unwrap();
+        assert_eq!(full.len(), 8192);
+        let best = crate::vector_search::ScoredRowIds::from_scored_map(full.clone()).top_k(3);
+        assert_eq!(
+            hits[1].as_ref().unwrap(),
+            &best.row_ids.into_iter().zip(best.scores).collect()
+        );
+        let probed = hits[2].as_ref().unwrap().len();
+        assert!(probed > 0 && probed < full.len());
+    }
+
+    fn build_range_diskann(labels: &[i64], vectors: &[f32], build: DiskAnnBuildParams) -> Vec<u8> {
+        let config = VectorIndexConfig::DiskAnn {
+            dimension: 8,
+            metric: MetricType::L2,
+            pq_m: 2,
+            pq_bits: 4,
+            build: DiskAnnBuildParams {
+                max_degree: 8,
+                build_search_list_size: 32,
+                ..build
+            },
+            pq_train_max_points_per_centroid: 256,
+        };
+        let training = VectorIndexTrainer::train(config, vectors, labels.len()).unwrap();
+        let mut writer = VectorIndexWriter::new(training);
+        writer.add_vectors(labels, vectors, labels.len()).unwrap();
+        let mut index = Vec::new();
+        writer.write(&mut PosWriter::new(&mut index)).unwrap();
+        index
+    }
+
+    #[test]
+    fn distance_range_diskann_f32_gathers_filtered_vectors_in_both_layouts() {
+        use crate::vector_search::VectorDistanceRange;
+        use paimon_vindex_core::diskann::{DiskAnnRawVectorEncoding, DiskAnnStorageLayout};
+
+        let labels = (0..65).map(|i| i * 3 + 42).collect::<Vec<i64>>();
+        let vectors = (0..labels.len())
+            .flat_map(|i| [i as f32, 0., 0., 0., 0., 0., 0., 0.])
+            .collect::<Vec<_>>();
+        for layout in [
+            DiskAnnStorageLayout::Compact,
+            DiskAnnStorageLayout::Interleaved,
+        ] {
+            let bytes = build_range_diskann(
+                &labels,
+                &vectors,
+                DiskAnnBuildParams {
+                    raw_vector_encoding: DiskAnnRawVectorEncoding::F32,
+                    storage_layout: layout,
+                    ..DiskAnnBuildParams::default()
+                },
+            );
+            let meta = GlobalIndexIOMeta::new("f32.index".into(), bytes.len() as u64, vec![]);
+            // A small per-index budget forces multiple, non-aligned locator reads.
+            let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new())
+                .with_batch_index_parallelism(32768);
+            let search = |i: usize| {
+                let mut query =
+                    VectorSearch::new(vectors[i * 8..i * 8 + 8].to_vec(), 2, "embedding".into())
+                        .unwrap()
+                        .with_include_row_ids(
+                            labels.iter().step_by(2).map(|&id| id as u64).collect(),
+                        );
+                query.distance_range = Some(VectorDistanceRange::closed(1., 9.).unwrap());
+                query
+            };
+            let hits = reader
+                .visit_batch_vector_search(&[search(1), search(63)], |_| Ok(Cursor::new(bytes)))
+                .unwrap();
+            // Reuse the same input with both queries in one batch.
+            let batched = reader
+                .with_batch_index_parallelism(1)
+                .search_loaded_batch(&[search(1), search(63)], None)
+                .unwrap();
+            assert_eq!(hits, batched, "{layout:?}");
+            for (actual, expected) in hits.iter().zip([[0, 2], [62, 64]]) {
+                let expected = expected
+                    .into_iter()
+                    .map(|i| (labels[i] as u64, 0.5))
+                    .collect();
+                assert_eq!(actual.as_ref(), Some(&expected), "{layout:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn distance_range_diskann_is_exhaustive_by_default() {
+        let dimension = 8;
+        let vectors = (0..64)
+            .flat_map(|id| [id as f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .collect::<Vec<_>>();
+        let labels = (0..64).collect::<Vec<i64>>();
+        let index = build_range_diskann(&labels, &vectors, DiskAnnBuildParams::default());
+        let meta = GlobalIndexIOMeta::new("graph.index".into(), index.len() as u64, vec![]);
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        let mut search =
+            VectorSearch::new(vectors[..dimension].to_vec(), 64, "embedding".into()).unwrap();
+        search.distance_range =
+            Some(crate::vector_search::VectorDistanceRange::closed(100.0, 900.0).unwrap());
+        let result = reader
+            .visit_vector_search(&search, |_| Ok(Cursor::new(index)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), 21);
+        assert!((10..=30).all(|id| result.contains_key(&id)));
+        search.options.insert("ivf.nprobe".into(), "1".into());
+        assert!(reader.search_loaded_batch(&[search], None).is_err());
     }
 
     fn query_for_cluster(cluster: usize, limit: usize) -> VectorSearch {
