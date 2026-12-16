@@ -1619,7 +1619,7 @@ impl TableCommit {
 
         // Write delta manifest list
         created_files.push(delta_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let delta_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &delta_manifest_list_path,
             &new_manifest_file_metas,
@@ -1641,14 +1641,13 @@ impl TableCommit {
                     )
                     .await?;
                 created_files.push(changelog_manifest_list_path.clone());
-                ManifestList::write_with_compression(
+                let size = ManifestList::write_with_size(
                     file_io,
                     &changelog_manifest_list_path,
                     &changelog_manifest_file_metas,
                     &self.manifest_compression,
                 )
                 .await?;
-                let status = file_io.get_status(&changelog_manifest_list_path).await?;
                 (
                     Some(
                         resolved
@@ -1657,29 +1656,23 @@ impl TableCommit {
                             .map(|entry| entry.file().row_count)
                             .sum(),
                     ),
-                    Some(status.size as i64),
+                    Some(size),
                 )
             };
 
         // Read existing manifests (base + delta from previous snapshot) and write base manifest list
         let mut total_record_count: i64 = 0;
         let existing_manifest_files = if let Some(snap) = latest_snapshot {
-            let base_path = format!("{manifest_dir}/{}", snap.base_manifest_list());
-            let delta_path = format!("{manifest_dir}/{}", snap.delta_manifest_list());
-            let base_files = ManifestList::read(file_io, &base_path).await?;
-            let delta_files = ManifestList::read(file_io, &delta_path).await?;
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
-            let mut all = base_files;
-            all.extend(delta_files);
-            all
+            self.snapshot_manager.read_data_manifests(snap).await?
         } else {
             vec![]
         };
 
         created_files.push(base_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let base_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &base_manifest_list_path,
             &existing_manifest_files,
@@ -1721,7 +1714,9 @@ impl TableCommit {
             .id(new_snapshot_id)
             .schema_id(schema_id)
             .base_manifest_list(base_manifest_list_name)
+            .base_manifest_list_size(Some(base_manifest_list_size))
             .delta_manifest_list(delta_manifest_list_name)
+            .delta_manifest_list_size(Some(delta_manifest_list_size))
             .commit_user(self.commit_user.clone())
             .commit_identifier(commit_identifier)
             .commit_kind(resolved.kind.clone())
@@ -2762,11 +2757,15 @@ impl TableCommit {
         let file_io = self.snapshot_manager.file_io();
         let manifest_dir = self.snapshot_manager.manifest_dir();
         let delta_path = format!("{manifest_dir}/{}", snapshot.delta_manifest_list());
-        let manifest_files = ManifestList::read(file_io, &delta_path).await?;
+        let manifest_files =
+            ManifestList::read_with_size(file_io, &delta_path, snapshot.delta_manifest_list_size())
+                .await?;
         let mut entries = Vec::new();
         for manifest in manifest_files {
             let path = format!("{manifest_dir}/{}", manifest.file_name());
-            for entry in Manifest::read(file_io, &path).await? {
+            for entry in
+                Manifest::read_with_size(file_io, &path, Some(manifest.file_size())).await?
+            {
                 if let Some(filter) = partition_filter {
                     if !filter.matches_entry(entry.partition())? {
                         continue;
@@ -7124,7 +7123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_commit_writes_changelog_manifest_list_size() {
+    async fn test_commit_records_encoded_manifest_list_sizes() {
         let file_io = test_file_io();
         let table_path = "memory:/test_changelog_manifest_list_size";
         setup_dirs(&file_io, table_path).await;
@@ -7138,7 +7137,28 @@ mod tests {
         let snapshot = snap_manager.get_latest_snapshot().await.unwrap().unwrap();
         assert_eq!(snapshot.changelog_record_count(), Some(3));
         assert!(snapshot.changelog_manifest_list().is_some());
-        assert!(snapshot.changelog_manifest_list_size().unwrap() > 0);
+        for (list, size) in [
+            (
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size(),
+            ),
+            (
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size(),
+            ),
+            (
+                snapshot.changelog_manifest_list().unwrap(),
+                snapshot.changelog_manifest_list_size(),
+            ),
+        ] {
+            let length = file_io
+                .get_status(&snap_manager.manifest_path(list))
+                .await
+                .unwrap()
+                .size;
+            assert!(length > 0);
+            assert_eq!(size, Some(length as i64));
+        }
 
         let manifest_dir = format!("{table_path}/manifest");
         let changelog_manifest_list = snapshot.changelog_manifest_list().unwrap();

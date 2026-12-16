@@ -34,9 +34,29 @@ pub struct Manifest;
 impl Manifest {
     /// Read manifest entries from a file.
     pub async fn read(file_io: &FileIO, path: &str) -> Result<Vec<ManifestEntry>> {
-        let input_file = file_io.new_input(path)?;
-        let content = input_file.read().await?;
+        Self::read_with_size(file_io, path, None).await
+    }
+
+    pub(crate) async fn read_with_size(
+        file_io: &FileIO,
+        path: &str,
+        size: Option<i64>,
+    ) -> Result<Vec<ManifestEntry>> {
+        let content = Self::read_bytes(file_io, path, size).await?;
         Self::read_from_bytes(&content)
+    }
+
+    /// Older snapshots may omit the length of a manifest list.
+    pub(crate) async fn read_bytes(
+        file_io: &FileIO,
+        path: &str,
+        size: Option<i64>,
+    ) -> Result<bytes::Bytes> {
+        let input = file_io.new_input(path)?;
+        match size {
+            Some(size) if size > 0 => input.read_with_size(size as u64).await,
+            _ => input.read().await,
+        }
     }
 
     /// Read manifest entries from bytes.

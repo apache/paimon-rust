@@ -38,9 +38,9 @@ use crate::io::FileIO;
 use crate::spec::{
     avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
     DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
-    ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot,
-    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
-    VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
+    Manifest, ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate,
+    Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID,
+    SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bin_pack::{pack_for_ordered, split_for_batch};
 use crate::table::index_file_path::IndexFileLocation;
@@ -104,6 +104,7 @@ async fn read_manifest_list(
     file_io: &FileIO,
     table_path: &str,
     list_name: &str,
+    size: Option<i64>,
 ) -> crate::Result<Vec<crate::spec::ManifestFileMeta>> {
     if list_name.is_empty() {
         return Ok(Vec::new());
@@ -114,9 +115,7 @@ async fn read_manifest_list(
         MANIFEST_DIR,
         list_name
     );
-    let input = file_io.new_input(&path)?;
-    let bytes = input.read().await?;
-    crate::spec::avro::from_avro_bytes_fast::<crate::spec::ManifestFileMeta>(&bytes)
+    crate::spec::ManifestList::read_with_size(file_io, &path, size).await
 }
 
 struct ManifestSidecarPruning<'a> {
@@ -147,13 +146,7 @@ async fn read_manifest_bytes_with_sidecar(
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
 ) -> crate::Result<bytes::Bytes> {
-    let read_full = || async {
-        let input = file_io.new_input(path)?;
-        match u64::try_from(manifest.file_size()) {
-            Ok(size) if size > 0 => input.read_with_size(size).await,
-            _ => input.read().await,
-        }
-    };
+    let read_full = || Manifest::read_bytes(file_io, path, Some(manifest.file_size()));
     if !enabled || !pruning.has_filter() {
         return read_full().await;
     }
@@ -236,12 +229,12 @@ enum IncrementalSplitMode {
 
 enum ManifestListSource<'a> {
     Snapshot(&'a Snapshot),
-    IncrementalLists(Vec<String>),
-    IncrementalList(&'a str),
+    IncrementalLists(Vec<(String, Option<i64>)>),
+    IncrementalList(&'a str, Option<i64>),
     /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
     /// DELTA mode, its DELETE entries are netted and the remaining ADD files
     /// are read.
-    OverwriteList(&'a str),
+    OverwriteList(&'a str, Option<i64>),
 }
 
 /// Reads all manifest entries for a snapshot (base + delta manifest lists, then each manifest file).
@@ -278,19 +271,32 @@ async fn read_all_manifest_entries(
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
     let incremental = !matches!(&source, ManifestListSource::Snapshot(_));
-    let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
+    let overwrite = matches!(&source, ManifestListSource::OverwriteList(..));
     let (mut manifest_files, delta) = match source {
         ManifestListSource::Snapshot(snapshot) => futures::try_join!(
-            read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
-            read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size()
+            ),
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size()
+            ),
         )?,
-        ManifestListSource::IncrementalList(name) | ManifestListSource::OverwriteList(name) => (
+        ManifestListSource::IncrementalList(name, size)
+        | ManifestListSource::OverwriteList(name, size) => (
             Vec::new(),
-            read_manifest_list(file_io, table_path, name).await?,
+            read_manifest_list(file_io, table_path, name, size).await?,
         ),
         ManifestListSource::IncrementalLists(names) => {
             let delta = futures::stream::iter(names)
-                .map(|name| async move { read_manifest_list(file_io, table_path, &name).await })
+                .map(|(name, size)| async move {
+                    read_manifest_list(file_io, table_path, &name, size).await
+                })
                 .buffered(manifest_parallelism)
                 .try_fold(Vec::new(), |mut files, next| async move {
                     files.extend(next);
@@ -1664,7 +1670,7 @@ impl<'a> TableScan<'a> {
     pub(crate) async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         match &self.0 {
@@ -2796,9 +2802,9 @@ impl<'a> PaimonTableScan<'a> {
         let source = if snapshot.commit_kind() == &CommitKind::OVERWRITE
             && streams_append_overwrite(self.table.schema())
         {
-            ManifestListSource::OverwriteList(list)
+            ManifestListSource::OverwriteList(list, snapshot.delta_manifest_list_size())
         } else {
-            ManifestListSource::IncrementalList(list)
+            ManifestListSource::IncrementalList(list, snapshot.delta_manifest_list_size())
         };
         scan.plan_snapshot_from_lists(
             snapshot,
@@ -2815,7 +2821,7 @@ impl<'a> PaimonTableScan<'a> {
     async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         self.validate_read_options()?;
@@ -2866,7 +2872,10 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
             snapshot,
-            ManifestListSource::IncrementalList(manifest_list_name),
+            ManifestListSource::IncrementalList(
+                manifest_list_name,
+                snapshot.changelog_manifest_list_size(),
+            ),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -5125,38 +5134,72 @@ mod tests {
     async fn test_full_manifest_reads_use_recorded_size_without_head() {
         use axum::body::Body;
         use axum::extract::State;
-        use axum::http::{header, HeaderMap, Method, Response};
+        use axum::http::{header, HeaderMap, Method, Response, Uri};
         use axum::Router;
         use opendal::Configurator;
         use std::sync::{Arc, Mutex};
 
+        const LARGE_SIZE: usize = 64 * 1024 * 1024 + 1;
         type Requests = Arc<Mutex<Vec<(Method, Option<String>)>>>;
         async fn read_manifest(
-            State(requests): State<Requests>,
+            State((requests, list)): State<(Requests, Bytes)>,
             method: Method,
+            uri: Uri,
             headers: HeaderMap,
         ) -> Response<Body> {
             let range = headers
                 .get(header::RANGE)
                 .map(|value| value.to_str().unwrap().to_string());
+            let ranged = range.is_some();
             requests.lock().unwrap().push((method.clone(), range));
-            Response::builder()
-                .header(header::CONTENT_LENGTH, "8")
-                .header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT")
-                .body(if method == Method::HEAD {
-                    Body::empty()
-                } else {
-                    Body::from("manifest")
-                })
-                .unwrap()
+            let bytes = if uri.path().contains("manifest-list-") {
+                list
+            } else if uri.path().ends_with("manifest-large") {
+                Bytes::from(vec![0; LARGE_SIZE])
+            } else {
+                Bytes::from_static(b"manifest")
+            };
+            let len = bytes.len();
+            let response =
+                Response::builder().header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT");
+            if method == Method::HEAD {
+                response
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::empty())
+                    .unwrap()
+            } else if ranged {
+                response
+                    .status(206)
+                    .header(header::CONTENT_RANGE, format!("bytes 0-{}/{len}", len - 1))
+                    .body(Body::from(bytes))
+                    .unwrap()
+            } else {
+                // A gateway may stream full GETs without Content-Length.
+                let stream = futures::stream::iter([Ok::<_, std::io::Error>(bytes)]);
+                response.body(Body::from_stream(stream)).unwrap()
+            }
         }
 
+        let manifest = ManifestFileMeta::new(
+            "manifest-test".to_string(),
+            8,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        );
+        let list = crate::spec::to_avro_bytes(
+            crate::spec::MANIFEST_FILE_META_SCHEMA,
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        let list_size = list.len();
         let requests: Requests = Arc::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Router::new()
             .fallback(read_manifest)
-            .with_state(requests.clone());
+            .with_state((requests.clone(), Bytes::from(list)));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut config = opendal_service_oss::OssConfig::default();
         config.endpoint = Some(format!("http://{address}"));
@@ -5170,14 +5213,6 @@ mod tests {
                     opendal_http_transport_reqwest::ReqwestTransport::default(),
                 ),
             ));
-        let manifest = ManifestFileMeta::new(
-            "manifest-test".to_string(),
-            8,
-            1,
-            0,
-            BinaryTableStats::empty(),
-            0,
-        );
         let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
         for (cached, disk_cache) in [(false, false), (true, false), (true, true)] {
             for block_size in [4, 16] {
@@ -5229,22 +5264,51 @@ mod tests {
                     }));
                     requests.clear();
                 }
+            }
+        }
 
-                // A corrupt size must not determine the allocation or the GET range.
-                let input = file_io.new_input("file:///manifest-oversized").unwrap();
-                assert!(matches!(
-                    input.read_with_size(65 * 1024 * 1024).await,
-                    Err(crate::Error::DataInvalid { .. })
-                ));
-                assert_eq!(input.read().await.unwrap(), "manifest");
-                let requests = requests.lock().unwrap();
-                assert!(requests.iter().any(|(method, _)| *method == Method::GET));
-                assert!(requests.iter().all(|(_, range)| {
-                    matches!(
-                        range.as_deref(),
-                        None | Some("bytes=0-7") | Some("bytes=0-")
-                    )
-                }));
+        let io = FileIOBuilder::new("file")
+            .with_fs_operator(operator.clone())
+            .with_prop("local-cache.enabled", "true")
+            .build()
+            .unwrap();
+        let large = io.new_input("file:///manifest-large").unwrap();
+        let bytes = large.read_with_size(LARGE_SIZE as u64).await.unwrap();
+        assert_eq!(bytes.len(), LARGE_SIZE);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(Method::GET, Some(format!("bytes=0-{}", LARGE_SIZE - 1)))]
+        );
+
+        // Check aligned and multi-block lists, including snapshots without a size.
+        for block_size in [list_size, 512] {
+            let directory = tempfile::tempdir().unwrap();
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(operator.clone())
+                .with_prop("local-cache.enabled", "true")
+                .with_prop("local-cache.shared", "true")
+                .with_prop("local-cache.max-size", "16 mb")
+                .with_prop("local-cache.dir", directory.path().to_str().unwrap())
+                .with_prop("local-cache.block-size", block_size.to_string())
+                .build()
+                .unwrap();
+            for (name, size) in [
+                ("manifest-list-new", Some(list_size as i64)),
+                ("manifest-list-legacy", None),
+            ] {
+                requests.lock().unwrap().clear();
+                for _ in 0..2 {
+                    let files = super::read_manifest_list(&io, "file:///table", name, size)
+                        .await
+                        .unwrap();
+                    assert_eq!(files, std::slice::from_ref(&manifest));
+                }
+                let mut expected = Vec::new();
+                if size.is_none() {
+                    expected.push((Method::HEAD, None));
+                }
+                expected.push((Method::GET, Some(format!("bytes=0-{}", list_size - 1))));
+                assert_eq!(*requests.lock().unwrap(), expected);
             }
         }
         server.abort();
