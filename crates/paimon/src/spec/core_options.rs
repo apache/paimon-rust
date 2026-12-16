@@ -733,10 +733,16 @@ impl<'a> CoreOptions<'a> {
     /// Whether a batch scan requests changes between two bounds, including
     /// malformed windows that must be reported by the scanner.
     pub fn has_incremental_scan(&self) -> bool {
-        self.options.contains_key(INCREMENTAL_BETWEEN_OPTION)
-            || self
-                .options
-                .contains_key(INCREMENTAL_BETWEEN_TIMESTAMP_OPTION)
+        self.incremental_scan_option().is_some()
+    }
+
+    fn incremental_scan_option(&self) -> Option<&'static str> {
+        [
+            INCREMENTAL_BETWEEN_OPTION,
+            INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+        ]
+        .into_iter()
+        .find(|key| self.options.contains_key(*key))
     }
 
     pub(crate) fn incremental_event_mode(
@@ -1560,10 +1566,13 @@ impl<'a> CoreOptions<'a> {
     pub fn ensure_engine_can_serve(&self, full_name: &str) -> crate::Result<()> {
         self.ensure_query_auth_absent()?;
         self.validate_scan_options()?;
-        if self.has_time_travel_selector() || self.has_incremental_scan() {
+        let selector = self
+            .incremental_scan_option()
+            .or_else(|| self.has_time_travel_selector().then_some("time travel"));
+        if let Some(selector) = selector {
             return Err(crate::Error::Unsupported {
                 message: format!(
-                    "time travel is not supported for engine-served table '{full_name}'"
+                    "{selector} is not supported for engine-served table '{full_name}'"
                 ),
             });
         }
