@@ -586,6 +586,43 @@ impl Storage {
             super::s3_config_build(config, path)
         })
     }
+
+    /// Whether writing a new file requires calling `create_dir` on its parent
+    /// directory beforehand.
+    ///
+    /// Built-in object stores accept object keys directly without directory
+    /// marker objects, and built-in remote filesystems (`Azdls`, `Hdfs`) create
+    /// missing parent directories in their write path. Keep parent directory
+    /// creation enabled for `LocalFs` and `Memory` (which have no remote PUT
+    /// cost and preserve fail-fast / directory semantics) and for `CustomFs`
+    /// (which wraps an unclassified caller-supplied operator).
+    pub(crate) fn requires_parent_dir_for_write(&self) -> bool {
+        match self {
+            Storage::CustomFs { .. } => true,
+            #[cfg(feature = "storage-memory")]
+            Storage::Memory { .. } => true,
+            #[cfg(feature = "storage-fs")]
+            Storage::LocalFs { .. } => true,
+            #[cfg(feature = "storage-oss")]
+            Storage::Oss { .. } => false,
+            #[cfg(feature = "storage-oss-cpp")]
+            Storage::OssCpp { .. } => false,
+            #[cfg(feature = "storage-jindo")]
+            Storage::Jindo { .. } => false,
+            #[cfg(feature = "storage-s3")]
+            Storage::S3 { .. } => false,
+            #[cfg(feature = "storage-cos")]
+            Storage::Cos { .. } => false,
+            #[cfg(feature = "storage-azdls")]
+            Storage::Azdls { .. } => false,
+            #[cfg(feature = "storage-obs")]
+            Storage::Obs { .. } => false,
+            #[cfg(feature = "storage-gcs")]
+            Storage::Gcs { .. } => false,
+            #[cfg(feature = "storage-hdfs")]
+            Storage::Hdfs { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -831,6 +868,46 @@ mod tests {
                 storage.create(path).is_err(),
                 "expected {path} to be rejected by the filesystem operator"
             );
+        }
+    }
+
+    #[test]
+    fn requires_parent_dir_for_write_matches_storage_semantics() {
+        let custom = Storage::CustomFs {
+            op: memory_operator(),
+        };
+        assert!(custom.requires_parent_dir_for_write());
+
+        let memory = Storage::build(FileIOBuilder::new("memory")).unwrap();
+        assert!(memory.requires_parent_dir_for_write());
+
+        #[cfg(feature = "storage-fs")]
+        {
+            let local = Storage::build(FileIOBuilder::new("file")).unwrap();
+            assert!(local.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-oss")]
+        {
+            let oss = Storage::build(FileIOBuilder::new("oss").with_props([
+                ("fs.oss.endpoint", "https://oss-cn-shanghai.aliyuncs.com"),
+                ("fs.oss.accessKeyId", "test-ak"),
+                ("fs.oss.accessKeySecret", "test-sk"),
+            ]))
+            .unwrap();
+            assert!(!oss.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-s3")]
+        {
+            let s3 = Storage::build(FileIOBuilder::new("s3").with_props([
+                ("s3.endpoint", "http://127.0.0.1:9000"),
+                ("s3.region", "us-east-1"),
+                ("s3.access-key", "test"),
+                ("s3.secret-key", "test"),
+            ]))
+            .unwrap();
+            assert!(!s3.requires_parent_dir_for_write());
         }
     }
 }
