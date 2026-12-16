@@ -64,6 +64,29 @@ def test_write_commit_read_roundtrip():
         assert result == {"id": [1, 2, 3], "name": ["a", "b", "c"]}
 
 
+def test_vortex_vector_roundtrip(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, embedding VECTOR<FLOAT, 2>) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
+            "'row-tracking.enabled'='true', 'vector.file.format'='vortex')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    write = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        write.write_arrow(pa.record_batch(
+            [[1], [[1.0, 2.0]]],
+            schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])))
+        commit.commit(write.prepare_commit())
+    finally:
+        write.close()
+        commit.close()
+    assert list(tmp_path.rglob("*.vector.vortex"))
+    result = pa.Table.from_batches(ctx.sql("SELECT id, embedding FROM paimon.wdb.t"))
+    assert result.to_pydict() == {"id": [1], "embedding": [[1., 2.]]}
+
+
 @pytest.mark.parametrize("direction", [None, "ascending", "descending", "DeScEnDiNg"])
 @pytest.mark.parametrize("separate_commits", [False, True])
 @pytest.mark.parametrize("reverse_input", [False, True])
