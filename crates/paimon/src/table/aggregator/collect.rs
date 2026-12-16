@@ -32,7 +32,7 @@ use arrow_schema::{DataType as ArrowDataType, FieldRef};
 use arrow_select::concat::concat;
 
 use super::{unsupported_type_error, FieldAggregator};
-use crate::arrow::paimon_type_to_arrow;
+use crate::arrow::paimon_type_to_arrow_for_read;
 use crate::spec::DataType;
 use crate::Error;
 
@@ -95,7 +95,7 @@ impl CollectAgg {
         let DataType::Array(array_type) = data_type else {
             return Err(unsupported_type_error("collect", field_name, data_type));
         };
-        let ArrowDataType::List(element) = paimon_type_to_arrow(data_type)? else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(data_type)? else {
             unreachable!("ARRAY must map to Arrow List")
         };
         // Java `FieldCollectAgg#needsEqualiser`: constructed types and
@@ -848,7 +848,7 @@ mod tests {
 
     /// A one-row ARRAY<INT> or ARRAY<ROW<INT>> cell.
     fn cell(data_type: &DataType, values: &[Option<i32>]) -> ListArray {
-        let ArrowDataType::List(element) = paimon_type_to_arrow(data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(data_type).unwrap() else {
             unreachable!()
         };
         let ints: ArrayRef = Arc::new(Int32Array::from(values.to_vec()));
@@ -1059,7 +1059,7 @@ mod tests {
 
     /// One-row ARRAY<ROW<DOUBLE>> cell.
     fn double_rows(data_type: &DataType, values: &[f64]) -> ListArray {
-        let ArrowDataType::List(element) = paimon_type_to_arrow(data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(data_type).unwrap() else {
             unreachable!()
         };
         let ArrowDataType::Struct(fields) = element.data_type() else {
@@ -1121,7 +1121,8 @@ mod tests {
         let nan_2 = f64::from_bits(0x7ff8_0000_0000_0002);
         let inner = DataType::Array(ArrayType::new(DataType::Double(DoubleType::new())));
         let data_type = DataType::Array(ArrayType::new(inner));
-        let ArrowDataType::List(element) = paimon_type_to_arrow(&data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(&data_type).unwrap()
+        else {
             unreachable!()
         };
         let ArrowDataType::List(item) = element.data_type() else {
@@ -1169,7 +1170,8 @@ mod tests {
     fn distinct_maps_ignore_entry_order_like_java() {
         let int = || DataType::Int(IntType::new());
         let data_type = DataType::Array(ArrayType::new(DataType::Map(MapType::new(int(), int()))));
-        let ArrowDataType::List(element) = paimon_type_to_arrow(&data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(&data_type).unwrap()
+        else {
             unreachable!()
         };
         let ArrowDataType::Map(entries_field, _) = element.data_type() else {
@@ -1229,7 +1231,8 @@ mod tests {
             (DataType::Blob(BlobType::new()), 1),
         ] {
             let data_type = DataType::Array(ArrayType::new(element.clone()));
-            let ArrowDataType::List(field) = paimon_type_to_arrow(&data_type).unwrap() else {
+            let ArrowDataType::List(field) = paimon_type_to_arrow_for_read(&data_type).unwrap()
+            else {
                 unreachable!()
             };
             let one: ArrayRef = match field.data_type() {

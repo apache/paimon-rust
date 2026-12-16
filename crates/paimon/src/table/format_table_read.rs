@@ -285,11 +285,16 @@ fn project_format_batch(
                 source: None,
             });
         };
-        columns.push(partition_array(
+        let partition = partition_array(
             split.partition(),
             partition_index,
             partition_field.data_type(),
             num_rows,
+        )?;
+        columns.push(crate::arrow::nested_evolution::evolve_field(
+            &partition,
+            partition_field,
+            field,
         )?);
     }
 

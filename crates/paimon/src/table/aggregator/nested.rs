@@ -28,7 +28,7 @@ use arrow_schema::{DataType as ArrowDataType, FieldRef, Fields, SortOptions};
 use arrow_select::concat::concat;
 
 use super::{unsupported_type_error, FieldAggregator};
-use crate::arrow::paimon_type_to_arrow;
+use crate::arrow::paimon_type_to_arrow_for_read;
 use crate::spec::{extract_datum_from_array, BinaryRow, DataField, DataType};
 use crate::Error;
 
@@ -87,7 +87,7 @@ impl NestedAgg {
         let DataType::Row(row_type) = array_type.element_type() else {
             return Err(unsupported_type_error(name, field_name, data_type));
         };
-        let ArrowDataType::List(element_field) = paimon_type_to_arrow(data_type)? else {
+        let ArrowDataType::List(element_field) = paimon_type_to_arrow_for_read(data_type)? else {
             unreachable!("ARRAY must map to Arrow List")
         };
         let ArrowDataType::Struct(row_fields) = element_field.data_type() else {
@@ -672,7 +672,8 @@ mod tests {
             DataField::new(2, "value".into(), DataType::Int(IntType::new())),
             DataField::new(3, "seq".into(), DataType::Int(IntType::new())),
         ]))));
-        let ArrowDataType::List(element) = paimon_type_to_arrow(&data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(&data_type).unwrap()
+        else {
             unreachable!()
         };
         let ArrowDataType::Struct(fields) = element.data_type() else {
@@ -985,7 +986,8 @@ mod tests {
             DataField::new(1, "id".into(), DataType::Variant(VariantType::new())),
             DataField::new(2, "value".into(), DataType::Int(IntType::new())),
         ]))));
-        let ArrowDataType::List(element) = paimon_type_to_arrow(&data_type).unwrap() else {
+        let ArrowDataType::List(element) = paimon_type_to_arrow_for_read(&data_type).unwrap()
+        else {
             unreachable!()
         };
         let ArrowDataType::Struct(fields) = element.data_type() else {

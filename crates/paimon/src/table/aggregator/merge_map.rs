@@ -28,7 +28,7 @@ use arrow_schema::{DataType as ArrowDataType, FieldRef, Fields};
 use arrow_select::concat::concat;
 
 use super::{unsupported_type_error, FieldAggregator};
-use crate::arrow::paimon_type_to_arrow;
+use crate::arrow::paimon_type_to_arrow_for_read;
 use crate::spec::DataType;
 use crate::Error;
 
@@ -49,7 +49,8 @@ impl MergeMapAgg {
         if !matches!(data_type, DataType::Map(_)) {
             return Err(unsupported_type_error("merge_map", field_name, data_type));
         }
-        let ArrowDataType::Map(entries_field, ordered) = paimon_type_to_arrow(data_type)? else {
+        let ArrowDataType::Map(entries_field, ordered) = paimon_type_to_arrow_for_read(data_type)?
+        else {
             unreachable!("MAP must map to Arrow Map")
         };
         let ArrowDataType::Struct(entry_fields) = entries_field.data_type() else {
@@ -410,7 +411,8 @@ mod tests {
     }
 
     fn input() -> MapArray {
-        let ArrowDataType::Map(entries_field, ordered) = paimon_type_to_arrow(&map_type()).unwrap()
+        let ArrowDataType::Map(entries_field, ordered) =
+            paimon_type_to_arrow_for_read(&map_type()).unwrap()
         else {
             unreachable!()
         };
@@ -497,7 +499,8 @@ mod tests {
                 ),
             ])),
         ));
-        let ArrowDataType::Map(entries_field, ordered) = paimon_type_to_arrow(&data_type).unwrap()
+        let ArrowDataType::Map(entries_field, ordered) =
+            paimon_type_to_arrow_for_read(&data_type).unwrap()
         else {
             unreachable!()
         };

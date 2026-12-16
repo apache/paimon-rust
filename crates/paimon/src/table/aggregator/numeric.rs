@@ -672,49 +672,23 @@ fn make_minmax_state(
         },
         DataType::Date(_) => MinMaxState::Date32(None),
         DataType::Time(_) => MinMaxState::Time32Ms(None),
-        DataType::Timestamp(t) => MinMaxState::Timestamp {
-            unit: timestamp_time_unit(t.precision())?,
-            timezone: arrow_timestamp_timezone(field_name, data_type)?,
-            acc: None,
-        },
-        DataType::LocalZonedTimestamp(t) => MinMaxState::Timestamp {
-            unit: timestamp_time_unit(t.precision())?,
-            timezone: arrow_timestamp_timezone(field_name, data_type)?,
-            acc: None,
-        },
+        DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_) => {
+            // Match both the unit and timezone of the batches being merged.
+            let ArrowDataType::Timestamp(unit, timezone) =
+                crate::arrow::paimon_type_to_arrow_for_read(data_type)?
+            else {
+                unreachable!("timestamp logical types have timestamp Arrow storage")
+            };
+            MinMaxState::Timestamp {
+                unit,
+                timezone,
+                acc: None,
+            }
+        }
         DataType::Char(_) | DataType::VarChar(_) => MinMaxState::Utf8(None),
         DataType::Binary(_) | DataType::VarBinary(_) => MinMaxState::Binary(None),
         other => return Err(unsupported_type_error(op, field_name, other)),
     })
-}
-
-/// Read the Arrow timezone back out of the very mapping the read schema is built
-/// with, so a min/max result array cannot drift from its field's Arrow type.
-fn arrow_timestamp_timezone(
-    field_name: &str,
-    data_type: &DataType,
-) -> crate::Result<Option<Arc<str>>> {
-    match crate::arrow::paimon_type_to_arrow(data_type)? {
-        ArrowDataType::Timestamp(_, timezone) => Ok(timezone),
-        other => Err(crate::Error::DataInvalid {
-            message: format!(
-                "Aggregate column '{field_name}' maps to Arrow type {other:?}, expected a timestamp"
-            ),
-            source: None,
-        }),
-    }
-}
-
-fn timestamp_time_unit(precision: u32) -> crate::Result<TimeUnit> {
-    match precision {
-        0 => Ok(TimeUnit::Second),
-        1..=3 => Ok(TimeUnit::Millisecond),
-        4..=6 => Ok(TimeUnit::Microsecond),
-        7..=9 => Ok(TimeUnit::Nanosecond),
-        other => Err(crate::Error::Unsupported {
-            message: format!("Unsupported TIMESTAMP precision {other} for min/max aggregator"),
-        }),
-    }
 }
 
 fn agg_minmax(
@@ -1752,9 +1726,9 @@ mod tests {
     }
 
     #[test]
-    fn test_min_max_timestamp_zero_uses_seconds() {
+    fn test_min_max_timestamp_zero_preserves_milliseconds_from_time() {
         let dt = DataType::Timestamp(TimestampType::new(0).unwrap());
-        let arr = TimestampSecondArray::from(vec![Some(30), Some(10), Some(20)]);
+        let arr = TimestampMillisecondArray::from(vec![Some(30), Some(10), Some(20)]);
         let mut min = min_agg(dt.clone());
         let mut max = max_agg(dt);
         for i in 0..arr.len() {
@@ -1765,7 +1739,7 @@ mod tests {
             min.result()
                 .unwrap()
                 .as_any()
-                .downcast_ref::<TimestampSecondArray>()
+                .downcast_ref::<TimestampMillisecondArray>()
                 .unwrap()
                 .value(0),
             10
@@ -1774,7 +1748,7 @@ mod tests {
             max.result()
                 .unwrap()
                 .as_any()
-                .downcast_ref::<TimestampSecondArray>()
+                .downcast_ref::<TimestampMillisecondArray>()
                 .unwrap()
                 .value(0),
             30

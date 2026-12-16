@@ -1202,7 +1202,7 @@ fn extract_timestamp_parts_from_arrow(
     expected: &str,
 ) -> crate::Result<(i64, i32)> {
     match precision {
-        0 => {
+        0 if col.as_any().is::<arrow_array::TimestampSecondArray>() => {
             let arr = col
                 .as_any()
                 .downcast_ref::<arrow_array::TimestampSecondArray>()
@@ -1216,7 +1216,7 @@ fn extract_timestamp_parts_from_arrow(
                     })?;
             Ok((millis, 0))
         }
-        1..=3 => {
+        0..=3 => {
             let arr = col
                 .as_any()
                 .downcast_ref::<arrow_array::TimestampMillisecondArray>()
@@ -1496,12 +1496,14 @@ fn downcast_columns<'a>(
                     TypedColumn::Variant(arr)
                 }
                 DataType::Timestamp(ts) => match ts.precision() {
-                    0 => TypedColumn::TimestampS(
-                        col.as_any()
-                            .downcast_ref()
-                            .ok_or_else(|| type_mismatch_err("Timestamp(s)", col_idx))?,
-                    ),
-                    1..=3 => TypedColumn::TimestampMs(
+                    0 if col.as_any().is::<arrow_array::TimestampSecondArray>() => {
+                        TypedColumn::TimestampS(
+                            col.as_any()
+                                .downcast_ref()
+                                .ok_or_else(|| type_mismatch_err("Timestamp(s)", col_idx))?,
+                        )
+                    }
+                    0..=3 => TypedColumn::TimestampMs(
                         col.as_any()
                             .downcast_ref()
                             .ok_or_else(|| type_mismatch_err("Timestamp(ms)", col_idx))?,
@@ -1524,12 +1526,12 @@ fn downcast_columns<'a>(
                 },
                 DataType::LocalZonedTimestamp(ts) => {
                     match ts.precision() {
-                        0 => {
+                        0 if col.as_any().is::<arrow_array::TimestampSecondArray>() => {
                             TypedColumn::TimestampS(col.as_any().downcast_ref().ok_or_else(
                                 || type_mismatch_err("LocalZonedTimestamp(s)", col_idx),
                             )?)
                         }
-                        1..=3 => TypedColumn::TimestampMs(col.as_any().downcast_ref().ok_or_else(
+                        0..=3 => TypedColumn::TimestampMs(col.as_any().downcast_ref().ok_or_else(
                             || type_mismatch_err("LocalZonedTimestamp(ms)", col_idx),
                         )?),
                         4..=6 => TypedColumn::TimestampUs(col.as_any().downcast_ref().ok_or_else(
@@ -2531,6 +2533,51 @@ mod tests {
                 row.hash_code(),
                 "hash code mismatch at row {row_idx}"
             );
+        }
+    }
+
+    #[test]
+    fn timestamp_zero_binary_rows_accept_write_seconds_and_read_milliseconds() {
+        use crate::spec::{DataField, LocalZonedTimestampType, TimestampType};
+        use arrow_array::{TimestampMillisecondArray, TimestampSecondArray};
+        use std::sync::Arc;
+
+        let fields = [
+            DataField::new(
+                0,
+                "ts".into(),
+                DataType::Timestamp(TimestampType::new(0).unwrap()),
+            ),
+            DataField::new(
+                1,
+                "ltz".into(),
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(0).unwrap()),
+            ),
+        ];
+        let write = RecordBatch::try_new(
+            crate::arrow::build_target_arrow_schema(&fields).unwrap(),
+            vec![
+                Arc::new(TimestampSecondArray::from(vec![7])),
+                Arc::new(TimestampSecondArray::from(vec![7]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        let read = RecordBatch::try_new(
+            crate::arrow::build_read_arrow_schema(&fields).unwrap(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![7_123])),
+                Arc::new(TimestampMillisecondArray::from(vec![7_123]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        for (batch, millis) in [(write, 7_000), (read, 7_123)] {
+            let single = BinaryRow::from_arrow(&batch, 0, &[0, 1], &fields).unwrap();
+            let rows = batch_build_binary_rows(&batch, &[0, 1], &fields).unwrap();
+            for row in [&single, &rows[0]] {
+                for col in [0, 1] {
+                    assert_eq!(row.get_timestamp_raw(col, 0).unwrap(), (millis, 0));
+                }
+            }
         }
     }
 

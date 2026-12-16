@@ -424,12 +424,20 @@ pub(crate) fn evolve_column(
                 target_type,
             )
         }
-        Some(ColumnCast::Scalar) => CastExecutor::new(
-            source_type.clone(),
-            source_type.clone(),
-            target_type.clone(),
-        )?
-        .cast(source),
+        Some(ColumnCast::Scalar) => {
+            let casted = CastExecutor::new(
+                source_type.clone(),
+                source_type.clone(),
+                target_type.clone(),
+            )?
+            .cast(source)?;
+            // The shared scalar executor emits the declared storage unit.
+            if casted.data_type() == &target_arrow {
+                Ok(casted)
+            } else {
+                super::cast_executor::strict_cast(&casted, &target_arrow)
+            }
+        }
         None => Err(crate::Error::Unsupported {
             message: format!(
                 "Cannot cast from type {source_type} to type {target_type} during schema evolution"
@@ -529,6 +537,16 @@ fn render_string_values(
                         )
                     })
                 })
+                .collect())
+        }
+        // Java decodes BinaryString when appending a child to the enclosing
+        // string. Malformed sequences become replacement characters there.
+        DataType::Binary(_) | DataType::VarBinary(_) => {
+            let bytes = super::cast_executor::strict_cast(source, &ArrowDataType::Binary)?;
+            Ok(bytes
+                .as_binary::<i32>()
+                .iter()
+                .map(|value| value.map(crate::spec::decode_java_utf8))
                 .collect())
         }
         _ => {
@@ -928,7 +946,7 @@ mod tests {
     };
     use arrow_array::{
         Decimal128Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampSecondArray,
+        TimestampMillisecondArray,
     };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType as ArrowDataType, Fields};
@@ -1259,12 +1277,12 @@ mod tests {
         assert!(micros.is_null(1));
 
         let ts0 = DataType::Timestamp(TimestampType::new(0).unwrap());
-        let seconds = evolve_column(&source, &source_type, &ts0).unwrap();
-        let seconds = seconds
+        let zero = evolve_column(&source, &source_type, &ts0).unwrap();
+        let zero = zero
             .as_any()
-            .downcast_ref::<TimestampSecondArray>()
-            .expect("second timestamps");
-        assert_eq!(seconds.value(0), secs);
+            .downcast_ref::<TimestampMillisecondArray>()
+            .expect("millisecond read storage");
+        assert_eq!(zero.value(0), secs * 1_000);
 
         let ts3 = DataType::Timestamp(TimestampType::new(3).unwrap());
         let millis = evolve_column(&source, &source_type, &ts3).unwrap();
@@ -1277,7 +1295,12 @@ mod tests {
 
     #[test]
     fn evolves_timestamp_to_integers_as_floored_epoch_seconds() {
-        for (precision, ticks) in [(0, 1_i64), (3, 1_000), (6, 1_000_000), (9, 1_000_000_000)] {
+        for (precision, ticks) in [
+            (0, 1_000_i64),
+            (3, 1_000),
+            (6, 1_000_000),
+            (9, 1_000_000_000),
+        ] {
             for local in [false, true] {
                 let source_type = if local {
                     DataType::LocalZonedTimestamp(
@@ -1331,6 +1354,47 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_zero_uses_milliseconds_for_nested_time_and_scalar_casts() {
+        let time = DataType::Time(crate::spec::TimeType::new(3).unwrap());
+        let ts = DataType::Timestamp(TimestampType::new(0).unwrap());
+        let from = row(vec![
+            field(1, "clock", time),
+            field(2, "text", string_type()),
+        ]);
+        let to = row(vec![field(1, "clock", ts.clone()), field(2, "text", ts)]);
+        let ArrowDataType::Struct(fields) = paimon_type_to_arrow_for_read(&from).unwrap() else {
+            unreachable!()
+        };
+        let input: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![
+                Arc::new(Time32MillisecondArray::from(vec![45_296_123])),
+                Arc::new(StringArray::from(vec!["1970-01-01 12:34:56.123"])),
+            ],
+            None,
+        ));
+        let result = evolve_column(&input, &from, &to).unwrap();
+        assert_eq!(
+            result.data_type(),
+            &paimon_type_to_arrow_for_read(&to).unwrap()
+        );
+        // Java's TIME conversion preserves the fraction while parsing a string
+        // uses the declared TIMESTAMP precision.
+        for (index, millis) in [45_296_123, 45_296_000].into_iter().enumerate() {
+            assert_eq!(
+                result
+                    .as_struct()
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .value(0),
+                millis
+            );
+        }
+    }
+
+    #[test]
     fn evolves_time_and_decimal_using_java_cast_rules() {
         use crate::spec::{BooleanType, TimeType};
 
@@ -1374,7 +1438,12 @@ mod tests {
             Some(-42),
             None,
         ]));
-        for (precision, ticks) in [(0, 1_i64), (3, 1_000), (6, 1_000_000), (9, 1_000_000_000)] {
+        for (precision, ticks) in [
+            (0, 1_000_i64),
+            (3, 1_000),
+            (6, 1_000_000),
+            (9, 1_000_000_000),
+        ] {
             let target = DataType::Timestamp(TimestampType::new(precision).unwrap());
             let out =
                 evolve_column(&source, &DataType::BigInt(BigIntType::new()), &target).unwrap();
@@ -1450,8 +1519,8 @@ mod tests {
             (
                 0,
                 vec![
-                    Some(9_223_372_036_854_775),
-                    Some(-9_223_372_036_854_775),
+                    Some(9_223_372_036_854_775_000),
+                    Some(-9_223_372_036_854_775_000),
                     None,
                 ],
             ),
@@ -2281,6 +2350,63 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn constructed_strings_decode_malformed_binary_like_java() {
+        use crate::spec::{BinaryType, VarBinaryType};
+        use arrow_array::builder::{BinaryBuilder, ListBuilder, MapBuilder};
+        let bytes = DataType::VarBinary(VarBinaryType::new(16).unwrap());
+        let mut list = ListBuilder::new(BinaryBuilder::new());
+        list.values().append_value([0xff, b'a']);
+        list.values().append_value([0xc3, b'(']);
+        list.values().append_value([0xed, 0xa0, 0x80]);
+        list.values().append_null();
+        list.append(true);
+        list.append(false);
+        let array: ArrayRef = Arc::new(list.finish());
+        let from = DataType::Array(ArrayType::new(bytes.clone()));
+        let rendered = evolve_column(&array, &from, &string_type()).unwrap();
+        assert_eq!(
+            rendered.as_string::<i32>(),
+            &StringArray::from(vec![Some("[�a, �(, �, null]"), None])
+        );
+
+        let mut map = MapBuilder::new(None, BinaryBuilder::new(), BinaryBuilder::new());
+        map.keys().append_value([0xc3, b'(']);
+        map.values().append_value([0xff, b'a']);
+        map.append(true).unwrap();
+        let array: ArrayRef = Arc::new(map.finish());
+        let from = DataType::Map(MapType::new(
+            DataType::Binary(BinaryType::new(2).unwrap()),
+            bytes.clone(),
+        ));
+        let rendered = evolve_column(&array, &from, &string_type()).unwrap();
+        assert_eq!(rendered.as_string::<i32>().value(0), "{�( -> �a}");
+        // A standalone Arrow Utf8 result still requires valid bytes.
+        assert!(evolve_column(array.as_map().values(), &bytes, &string_type()).is_err());
+    }
+
+    #[test]
+    fn spatial_children_only_render_when_null() {
+        let geo = DataType::Geometry(crate::spec::GeometryType::new("EPSG:4326").unwrap());
+        let from = row(vec![field(1, "shape", geo)]);
+        let ArrowDataType::Struct(fields) = paimon_type_to_arrow_for_read(&from).unwrap() else {
+            unreachable!()
+        };
+        let input = |value| -> ArrayRef {
+            Arc::new(StructArray::new(
+                fields.clone(),
+                vec![Arc::new(arrow_array::BinaryArray::from(vec![value]))],
+                None,
+            ))
+        };
+        let rendered = evolve_column(&input(None), &from, &string_type()).unwrap();
+        assert_eq!(rendered.as_string::<i32>().value(0), "{null}");
+        assert!(matches!(
+            evolve_column(&input(Some(&[1u8][..])), &from, &string_type()),
+            Err(crate::Error::Unsupported { .. })
+        ));
     }
 
     #[test]

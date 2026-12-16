@@ -52,7 +52,7 @@ pub(super) fn time_to_timestamp(
         values.append_value(ms);
     }
     let timestamp: ArrayRef = Arc::new(values.finish());
-    super::cast_executor::strict_cast(&timestamp, &super::paimon_type_to_arrow(to)?)
+    super::cast_executor::strict_cast(&timestamp, &super::paimon_type_to_arrow_for_read(to)?)
 }
 
 pub(super) fn cast_temporal(
@@ -150,7 +150,11 @@ fn cast_in_zone_with_storage(
         ArrowType::Timestamp(unit, _) => *unit,
         _ => TimeUnit::Second,
     };
-    let target_arrow = super::paimon_type_to_arrow(to)?;
+    let target_arrow = if strict {
+        super::paimon_type_to_arrow(to)?
+    } else {
+        super::paimon_type_to_arrow_for_read(to)?
+    };
     let mut converted = Vec::with_capacity(values.len());
     for value in values {
         let Some(value) = value else {
@@ -308,8 +312,15 @@ mod tests {
         let zone = TimeZone::get("Asia/Shanghai").unwrap();
         let time: ArrayRef = Arc::new(Time32MillisecondArray::from(vec![Some(45_296_123), None]));
         for (local, expected) in [(false, 45_296_123), (true, 16_496_123)] {
-            let actual = time_to_timestamp(&time, &ts(local, 3), &zone).unwrap();
-            assert_eq!(raw(&actual), [Some(expected), None]);
+            for precision in [0, 1, 3] {
+                let target = ts(local, precision);
+                let actual = time_to_timestamp(&time, &target, &zone).unwrap();
+                assert_eq!(
+                    actual.data_type(),
+                    &crate::arrow::paimon_type_to_arrow_for_read(&target).unwrap()
+                );
+                assert_eq!(raw(&actual), [Some(expected), None]);
+            }
         }
     }
 

@@ -31,7 +31,7 @@ use arrow_array::{new_null_array, Array, ArrayRef};
 use arrow_schema::DataType as ArrowDataType;
 
 use super::FieldAggregator;
-use crate::arrow::paimon_type_to_arrow;
+use crate::arrow::paimon_type_to_arrow_for_read;
 use crate::spec::DataType;
 
 /// What constitutes "a winning row" for a given pick-style aggregator.
@@ -66,7 +66,7 @@ impl PickValueAgg {
     fn new(policy: PickPolicy, data_type: &DataType) -> crate::Result<Self> {
         Ok(Self {
             policy,
-            arrow_type: paimon_type_to_arrow(data_type)?,
+            arrow_type: paimon_type_to_arrow_for_read(data_type)?,
             initialized: false,
             winner: None,
         })

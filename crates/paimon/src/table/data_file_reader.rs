@@ -3113,7 +3113,7 @@ mod tests {
             ]
         };
         let read_fields = fields_at_precision(0);
-        let output_schema = build_target_arrow_schema(&read_fields).unwrap();
+        let output_schema = crate::arrow::build_read_arrow_schema(&read_fields).unwrap();
         let physical_schema = build_target_arrow_schema(&fields_at_precision(3)).unwrap();
         let ArrowDataType::List(element) = physical_schema.field(2).data_type() else {
             unreachable!()
@@ -4471,6 +4471,7 @@ mod vector_parquet_tests {
             ),
         ];
         let arrow_schema = build_target_arrow_schema(&read_fields).unwrap();
+        let read_schema = crate::arrow::build_read_arrow_schema(&read_fields).unwrap();
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
             vec![
@@ -4548,27 +4549,19 @@ mod vector_parquet_tests {
             .unwrap();
 
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].schema().as_ref(), arrow_schema.as_ref());
-        assert_eq!(
-            batches[0]
-                .column_by_name("ts")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .unwrap()
-                .values(),
-            &[2]
-        );
-        assert_eq!(
-            batches[0]
-                .column_by_name("ts_ltz")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .unwrap()
-                .values(),
-            &[2]
-        );
+        assert_eq!(batches[0].schema(), read_schema);
+        for name in ["ts", "ts_ltz"] {
+            assert_eq!(
+                batches[0]
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow_array::TimestampMillisecondArray>()
+                    .unwrap()
+                    .values(),
+                &[2_000]
+            );
+        }
     }
 }
 

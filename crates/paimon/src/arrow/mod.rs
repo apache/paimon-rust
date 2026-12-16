@@ -91,11 +91,12 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
         PaimonDataType::Date(_) => ArrowDataType::Date32,
         PaimonDataType::Time(_) => ArrowDataType::Time32(TimeUnit::Millisecond),
         PaimonDataType::Timestamp(t) => {
-            ArrowDataType::Timestamp(timestamp_time_unit(t.precision())?, None)
+            ArrowDataType::Timestamp(timestamp_time_unit(t.precision(), for_read)?, None)
         }
-        PaimonDataType::LocalZonedTimestamp(t) => {
-            ArrowDataType::Timestamp(timestamp_time_unit(t.precision())?, Some("UTC".into()))
-        }
+        PaimonDataType::LocalZonedTimestamp(t) => ArrowDataType::Timestamp(
+            timestamp_time_unit(t.precision(), for_read)?,
+            Some("UTC".into()),
+        ),
         PaimonDataType::Decimal(d) => {
             let p = u8::try_from(d.precision()).map_err(|_| crate::Error::Unsupported {
                 message: "Decimal precision exceeds u8".to_string(),
@@ -166,10 +167,13 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
     })
 }
 
-fn timestamp_time_unit(precision: u32) -> crate::Result<TimeUnit> {
+fn timestamp_time_unit(precision: u32, for_read: bool) -> crate::Result<TimeUnit> {
     match precision {
-        0 => Ok(TimeUnit::Second),
-        1..=3 => Ok(TimeUnit::Millisecond),
+        0 if !for_read => Ok(TimeUnit::Second),
+        // Java's TIME -> TIMESTAMP(0) preserves the original milliseconds.
+        // Every file in a scan must share the same Arrow type, including
+        // files written after the ALTER with whole-second timestamps.
+        0..=3 => Ok(TimeUnit::Millisecond),
         4..=6 => Ok(TimeUnit::Microsecond),
         7..=9 => Ok(TimeUnit::Nanosecond),
         _ => Err(crate::Error::Unsupported {
@@ -402,6 +406,8 @@ pub(crate) fn paimon_type_to_arrow_for_read(dt: &PaimonDataType) -> crate::Resul
 }
 
 /// Build the nullable runtime schema used by table readers.
+/// TIMESTAMP(0) and TIMESTAMP_LTZ(0) use milliseconds on read so that
+/// schema evolution can preserve Java TIME values. Writes still use seconds.
 pub fn build_read_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
     build_arrow_schema(fields, true)
 }
