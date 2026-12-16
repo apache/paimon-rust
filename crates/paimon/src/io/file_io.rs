@@ -1395,33 +1395,37 @@ enum LocalFileWriteState {
     Closed,
 }
 
+fn resolve_local_file(op: &Operator, relative_path: &str) -> crate::Result<PathBuf> {
+    use std::path::{Component, Path};
+
+    let relative_path = normalize_path(relative_path);
+    if relative_path.ends_with('/') {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::IsADirectory,
+            "file path is a directory",
+        )
+        .into());
+    }
+    let relative = Path::new(&relative_path);
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::NotFound,
+            "path escapes the configured root",
+        )
+        .into());
+    }
+    Ok(Path::new(&op.info().root()).join(relative))
+}
+
 impl LocalFileWriter {
     fn new(op: &Operator, relative_path: &str, buffer_capacity: usize) -> crate::Result<Self> {
-        use std::path::{Component, Path};
-
-        let relative_path = normalize_path(relative_path);
-        if relative_path.ends_with('/') {
-            return Err(opendal::Error::new(
-                opendal::ErrorKind::IsADirectory,
-                "write path is a directory",
-            )
-            .into());
-        }
-        let relative = Path::new(&relative_path);
-        if relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
-            return Err(opendal::Error::new(
-                opendal::ErrorKind::NotFound,
-                "path escapes the configured root",
-            )
-            .into());
-        }
         Ok(Self {
-            path: Path::new(&op.info().root()).join(relative),
+            path: resolve_local_file(op, relative_path)?,
             state: LocalFileWriteState::Unopened,
             staged: Vec::new(),
             staged_bytes: 0,
@@ -1742,33 +1746,63 @@ struct CachedInput<'a> {
 
 enum MetadataRead {
     Pinned(opendal::Reader),
-    Local(opendal::raw::Timestamp),
+    Local { path: PathBuf, version: String },
+}
+
+// A fast-forward can preserve size and mtime when copying a file over an
+// existing ID. Read file identity and status together in one local stat.
+async fn local_metadata_version(path: &std::path::Path) -> crate::Result<(u64, String)> {
+    let status = tokio::fs::metadata(path).await.map_err(new_std_io_error)?;
+    if !status.is_file() {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::NotFound,
+            "Expected a regular metadata file",
+        )
+        .with_context("path", path.display())
+        .into());
+    }
+    let len = status.len();
+    let modified = opendal::raw::Timestamp::try_from(status.modified().map_err(new_std_io_error)?)?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}\0{}\0{}\0{}",
+            status.dev(),
+            status.ino(),
+            status.ctime(),
+            status.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = status
+        .created()
+        .ok()
+        .and_then(|time| opendal::raw::Timestamp::try_from(time).ok())
+        .map(|time| time.to_string())
+        .unwrap_or_default();
+    Ok((len, format!("{len}\0{modified}\0{identity}")))
 }
 
 /// The local filesystem has no conditional reads. Check the file again on
 /// cache misses before publishing bytes under the status observed at open.
 struct LocalMetadataReader {
     reader: opendal::Reader,
-    op: Operator,
-    path: String,
-    size: u64,
-    modified: opendal::raw::Timestamp,
+    path: PathBuf,
+    version: String,
 }
 
 #[async_trait::async_trait]
 impl FileRead for LocalMetadataReader {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         let bytes = FileRead::read(&self.reader, range).await?;
-        let status = self.op.stat(&self.path).await?;
-        if !status.is_file()
-            || status.content_length() != self.size
-            || status.last_modified() != Some(self.modified)
-        {
+        let (_, version) = local_metadata_version(&self.path).await?;
+        if version != self.version {
             return Err(opendal::Error::new(
                 opendal::ErrorKind::ConditionNotMatch,
                 "Metadata file changed during read",
             )
-            .with_context("path", &self.path)
+            .with_context("path", self.path.display())
             .into());
         }
         Ok(bytes)
@@ -1796,18 +1830,18 @@ impl CachedInput<'_> {
         relative_path: &str,
     ) -> crate::Result<(CachedFileReader, opendal::Reader)> {
         let size = self.size(op, relative_path).await?;
-        let (reader, modified) = match self.metadata {
+        let (reader, local) = match self.metadata {
             Some(MetadataRead::Pinned(reader)) => (reader, None),
-            Some(MetadataRead::Local(time)) => (op.reader(relative_path).await?, Some(time)),
+            Some(MetadataRead::Local { path, version }) => {
+                (op.reader(relative_path).await?, Some((path, version)))
+            }
             None => (op.reader(relative_path).await?, None),
         };
-        let delegate: Arc<dyn FileRead> = if let Some(modified) = modified {
+        let delegate: Arc<dyn FileRead> = if let Some((path, version)) = local {
             Arc::new(LocalMetadataReader {
                 reader: reader.clone(),
-                op: op.clone(),
-                path: relative_path.to_owned(),
-                size,
-                modified,
+                path,
+                version,
             })
         } else {
             Arc::new(reader.clone())
@@ -1868,12 +1902,23 @@ impl InputFile {
         };
         // Keep invalidation on the logical path, including fills racing with stat.
         let token = cache.read_token(&path);
-        let mut metadata = None;
-        if cache.needs_file_status(&self.path) {
-            let info = op.info();
-            // These bridges expose neither ETag nor version and already stat
-            // the object when reading an unbounded range.
-            if matches!(info.scheme(), "jindo" | "oss-cpp") {
+        let metadata = if !cache.needs_file_status(&self.path) {
+            None
+        } else if matches!(self.source, FileSource::Static { local_fs: true, .. }) {
+            let local_path = resolve_local_file(op, relative_path)?;
+            let (len, version) = local_metadata_version(&local_path).await?;
+            path.push('\0');
+            path.push_str(&version);
+            size = Some(len);
+            Some(MetadataRead::Local {
+                path: local_path,
+                version,
+            })
+        } else {
+            // Without conditional reads (e.g. Jindo and OSS C++), a separate
+            // stat could neither validate a hit nor protect a cache fill.
+            let caps = op.info().capability();
+            if !caps.read_with_if_match && !caps.read_with_version {
                 return Ok(None);
             }
             let status = op.stat(relative_path).await?;
@@ -1894,18 +1939,13 @@ impl InputFile {
             let etag = status.etag().unwrap_or_default();
             // A replacement between HEAD and GET must not populate the old
             // key with bytes (possibly just a prefix) of the new object.
-            let caps = info.capability();
-            metadata = Some(
-                if caps.read_with_if_match && !etag.is_empty() && !etag.starts_with("W/") {
-                    MetadataRead::Pinned(op.reader_with(relative_path).if_match(etag).await?)
-                } else if caps.read_with_version && !version.is_empty() && version != "null" {
-                    MetadataRead::Pinned(op.reader_with(relative_path).version(version).await?)
-                } else if info.scheme() == "fs" {
-                    MetadataRead::Local(modified)
-                } else {
-                    return Ok(None);
-                },
-            );
+            let reader = if caps.read_with_if_match && !etag.is_empty() && !etag.starts_with("W/") {
+                op.reader_with(relative_path).if_match(etag).await?
+            } else if caps.read_with_version && !version.is_empty() && version != "null" {
+                op.reader_with(relative_path).version(version).await?
+            } else {
+                return Ok(None);
+            };
             let len = status.content_length();
             path = format!(
                 "{path}\0{len}\0{modified}\0{}\0{}",
@@ -1913,7 +1953,8 @@ impl InputFile {
                 hex::encode(etag)
             );
             size = Some(len);
-        }
+            Some(MetadataRead::Pinned(reader))
+        };
         Ok(Some(CachedInput {
             cache,
             path,
@@ -3944,29 +3985,35 @@ mod input_output_test {
                 let path = directory.join(format!("{kind}-1"));
                 let location = format!("file:{}", path.display());
                 // A different writer can fast-forward main by reusing the same ID.
-                let replace = |bytes: &[u8], seconds| {
-                    std::fs::write(&path, bytes).unwrap();
-                    std::fs::File::open(&path)
+                let write = |path: &std::path::Path, bytes: &[u8], seconds| {
+                    std::fs::write(path, bytes).unwrap();
+                    std::fs::File::open(path)
                         .unwrap()
                         .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
                         .unwrap();
                 };
-                replace(b"main", 100);
+                write(&path, b"main", 100);
                 let input = io.new_input(&location).unwrap();
                 let racing = input.reader().await.unwrap();
-                replace(b"other", 150);
+                write(&path, b"other", 150);
                 // A cache miss must not publish a prefix of the new file under
                 // the version captured when this reader was opened.
                 assert!(racing.read(0..4).await.is_err());
-                replace(b"main", 100);
+                write(&path, b"main", 100);
                 assert_eq!(input.read().await.unwrap().as_ref(), b"main");
-                replace(b"fork", 200);
+                write(&path, b"fork", 200);
                 let reader = input.reader().await.unwrap();
                 assert_eq!(reader.read(0..4).await.unwrap().as_ref(), b"fork");
                 assert_eq!(input.read().await.unwrap().as_ref(), b"fork");
-                replace(b"branch", 200);
+                write(&path, b"branch", 200);
                 let reopened = open().new_input(&location).unwrap();
                 assert_eq!(reopened.read().await.unwrap().as_ref(), b"branch");
+                // A writer outside FileIO can rename a different file over the
+                // cached one while preserving both length and modification time.
+                let staged = directory.join("staged");
+                write(&staged, b"latest", 200);
+                std::fs::rename(staged, &path).unwrap();
+                assert_eq!(input.read().await.unwrap().as_ref(), b"latest");
                 std::fs::remove_file(&path).unwrap();
                 assert!(input.read().await.is_err());
             }
@@ -4565,21 +4612,10 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_source_and_target_after_rename() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let snapshots = source_directory.path().join("snapshot");
-        std::fs::create_dir(&snapshots).unwrap();
-        let source_path = snapshots.join("snapshot-1");
-        let target_path = snapshots.join("snapshot-2");
-        // A rename preserves the source timestamp. Force both status keys to
-        // match so only invalidation can discard the old blocks.
-        let write = |path: &std::path::Path, bytes: &[u8]| {
-            std::fs::write(path, bytes).unwrap();
-            std::fs::File::open(path)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH)
-                .unwrap();
-        };
-        write(&source_path, b"source value");
-        write(&target_path, b"target value");
+        let source_path = source_directory.path().join("snapshot-1");
+        let target_path = source_directory.path().join("snapshot-2");
+        std::fs::write(&source_path, b"source value").unwrap();
+        std::fs::write(&target_path, b"target value").unwrap();
         let source_location = format!("file:{}", source_path.display());
         let target_location = format!("file:{}", target_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4606,7 +4642,7 @@ mod input_output_test {
             .rename(&source_location, &target_location)
             .await
             .unwrap();
-        write(&source_path, b"new source!!");
+        std::fs::write(&source_path, b"new source!!").unwrap();
 
         assert_eq!(
             file_io

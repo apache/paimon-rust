@@ -1168,18 +1168,27 @@ mod tests {
         let path = "s3://bucket/table/snapshot/snapshot-1";
         let first = BlockKey::new(path, 4, 0);
         let second = BlockKey::new(path, 4, 1);
-        let other = BlockKey::new("s3://bucket/table/snapshot/snapshot-2", 4, 0);
+        let old = BlockKey::new(format!("{path}\0old"), 4, 0);
+        let new = BlockKey::new(format!("{path}\0new"), 4, 0);
+        let other = BlockKey::new(format!("{path}0\0old"), 4, 0);
         let payload = Bytes::from_static(b"data");
         let cache = DiskCache::new(directory.path(), None).unwrap();
-        cache.put_block(&first, payload.clone()).await;
-        cache.put_block(&second, payload.clone()).await;
         cache.put_block(&other, payload.clone()).await;
 
-        cache.invalidate_path("", path).await;
-
-        assert_eq!(cache.get_block(&first).await, None);
-        assert_eq!(cache.get_block(&second).await, None);
-        assert_eq!(cache.get_block(&other).await, Some(payload));
+        for rename in [false, true] {
+            for key in [&first, &second, &old, &new] {
+                cache.put_block(key, payload.clone()).await;
+            }
+            if rename {
+                cache.invalidate_prefix("", path).await;
+            } else {
+                cache.invalidate_path("", path).await;
+            }
+            for key in [&first, &second, &old, &new] {
+                assert_eq!(cache.get_block(key).await, None);
+            }
+            assert_eq!(cache.get_block(&other).await, Some(payload.clone()));
+        }
     }
 
     #[tokio::test]
