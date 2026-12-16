@@ -382,6 +382,11 @@ impl TableCommit {
         &self,
         mut commits: Vec<(i64, Vec<CommitMessage>)>,
     ) -> Result<usize> {
+        if self.table.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Format Table commits have no checkpoint identifiers".into(),
+            });
+        }
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         commits.sort_by_key(|(id, _)| *id);
         for pair in commits.windows(2) {
@@ -416,15 +421,19 @@ impl TableCommit {
         }
         // Java checks every pending checkpoint before publishing any snapshot.
         // Filtered checkpoints may reference files already expired by retention.
-        for (_, messages) in &pending {
-            self.check_recovery_files(messages).await?;
+        // A lone checkpoint checks its files in try_commit if no maintenance
+        // can publish a snapshot before it.
+        if pending.len() > 1 || !recovered.is_empty() {
+            for (_, messages) in &pending {
+                self.check_recovery_files(messages).await?;
+            }
         }
         let count = pending.len();
         for (id, kind) in recovered {
             self.recover_maintenance_after_write(id, &kind).await?;
         }
         for (id, messages) in pending {
-            self.filter_and_commit_with_identifier(messages, id).await?;
+            self.commit_with_identifier_impl(messages, id, true).await?;
         }
         Ok(count)
     }
@@ -557,8 +566,11 @@ impl TableCommit {
         commit_messages: Vec<CommitMessage>,
         commit_identifier: i64,
     ) -> Result<()> {
-        self.commit_with_identifier_impl(commit_messages, commit_identifier, true)
+        // Filter before inspecting row-id baselines. Older checkpoints may
+        // already have been published with different snapshots per writer.
+        self.filter_and_commit(vec![(commit_identifier, commit_messages)])
             .await
+            .map(|_| ())
     }
 
     async fn commit_with_identifier_impl(
@@ -567,11 +579,6 @@ impl TableCommit {
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<()> {
-        if self.table.is_format_table() {
-            return Err(crate::Error::Unsupported {
-                message: "Format Table commits have no checkpoint identifiers".into(),
-            });
-        }
         // A commit validates against the existing snapshot.
         // A refusal here must not clean up: a retry with an identifier that
         // already committed names files a snapshot references.
@@ -3844,7 +3851,7 @@ impl TableCommit {
                 check_from_snapshot = Some(snapshot);
             }
         }
-        if check_from_snapshot.is_some() {
+        if self.data_evolution_enabled && check_from_snapshot.is_some() {
             for message in messages {
                 if message.check_from_snapshot.is_some() {
                     continue;
@@ -4251,7 +4258,9 @@ mod tests {
 
         let mut different = tagged.clone();
         different.check_from_snapshot = Some(8);
-        let untagged = CommitMessage::new(Vec::new(), 0, Vec::new());
+        let mut copied = test_data_file("copied.parquet", 2);
+        copied.first_row_id = Some(10);
+        let untagged = CommitMessage::new(Vec::new(), 0, vec![copied]);
         for messages in [
             vec![tagged.clone(), different.clone(), untagged.clone()],
             vec![different, untagged.clone(), tagged.clone()],

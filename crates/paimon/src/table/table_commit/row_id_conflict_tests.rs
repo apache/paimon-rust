@@ -226,6 +226,52 @@ async fn row_id_check_history(path: &str) -> TableCommit {
 }
 
 #[tokio::test]
+async fn recovery_filters_committed_identifiers_before_checking_row_id_baselines() {
+    let path = "memory:/recover-mixed-row-id-baselines";
+    let commit = row_id_check_history(path).await;
+    let io = commit.table.file_io();
+    let append = |name: &str| {
+        let mut file = test_data_file(name, 2);
+        file.file_source = Some(0);
+        CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file])
+    };
+    let mut first = append("first.parquet");
+    let mut second = append("second.parquet");
+    commit
+        .commit_with_identifier(vec![first.clone(), second.clone()], 3)
+        .await
+        .unwrap();
+
+    // Simulate a checkpoint published when writers could mix baselines.
+    first.check_from_snapshot = Some(1);
+    second.check_from_snapshot = Some(2);
+    let messages = vec![first, second];
+    assert_eq!(
+        commit
+            .filter_and_commit(vec![(3, messages.clone())])
+            .await
+            .unwrap(),
+        0
+    );
+    commit
+        .filter_and_commit_with_identifier(messages.clone(), 3)
+        .await
+        .unwrap();
+
+    let error = commit
+        .filter_and_commit_with_identifier(messages, 4)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("different row-id check snapshots"),
+        "{error}"
+    );
+    assert_eq!(latest_snapshot(io, path).await.unwrap().id(), 3);
+}
+
+#[tokio::test]
 async fn mixed_row_id_baselines_cannot_hide_a_concurrent_update() {
     let io = test_file_io();
     let path = "memory:/mixed-row-id-baselines";
