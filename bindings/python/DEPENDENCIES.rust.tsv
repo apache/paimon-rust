@@ -8,7 +8,7 @@ aho-corasick@1.1.4												X				X
 alloc-no-stdlib@2.0.4					X														
 alloc-stdlib@0.2.4					X														
 allocator-api2@0.2.21		X										X							
-alp@0.0.6		X																	
+alp@0.0.4		X																	
 ambient-authority@0.0.2		X	X									X							
 android_system_properties@0.1.5		X										X							
 anyhow@1.0.104		X										X							
@@ -20,32 +20,20 @@ arcref@0.2.0												X
 arrayref@0.3.9				X															
 arrayvec@0.7.8		X										X							
 arrow@59.3.2		X																	
-arrow@60.2.0		X																	
 arrow-arith@59.3.2		X																	
-arrow-arith@60.2.0		X																	
 arrow-array@59.3.3		X										X							
-arrow-array@60.2.0		X										X							
 arrow-buffer@59.3.3		X																	
-arrow-buffer@60.2.0		X																	
 arrow-cast@59.3.2		X																	
-arrow-cast@60.2.0		X																	
-arrow-cmp@60.2.0		X																	
 arrow-csv@59.3.2		X																	
 arrow-data@59.3.3		X																	
-arrow-data@60.2.0		X																	
 arrow-ipc@59.3.3		X																	
 arrow-json@59.3.2		X																	
 arrow-ord@59.3.2		X																	
-arrow-ord@60.2.0		X																	
 arrow-pyarrow@59.3.2		X																	
 arrow-row@59.3.2		X																	
-arrow-row@60.2.0		X																	
 arrow-schema@59.3.3		X																	
-arrow-schema@60.2.0		X																	
 arrow-select@59.3.3		X																	
-arrow-select@60.2.0		X																	
 arrow-string@59.3.2		X																	
-arrow-string@60.2.0		X																	
 async-channel@2.5.0		X										X							
 async-compression@0.4.42		X										X							
 async-executor@1.14.1		X										X							
@@ -62,7 +50,6 @@ async-task@4.7.1		X										X
 async-trait@0.1.91		X										X							
 asyncband@0.7.4		X																	
 atoi@2.0.0												X							
-atoi@3.1.1												X							
 atomic-waker@1.1.2		X										X							
 autocfg@1.5.1		X										X							
 aws-lc-rs@1.18.1		X								X									
@@ -77,6 +64,7 @@ bindgen@0.72.1					X
 bit-vec@0.10.1		X										X							
 bitflags@2.13.1		X										X							
 bitpacking@0.9.3												X							
+bitvec@1.1.1												X							
 blake2@0.10.6		X										X							
 blake3@1.8.5		X	X				X												
 block-buffer@0.10.4		X										X							
@@ -207,9 +195,13 @@ erased-serde@0.4.10		X										X
 errno@0.3.14		X										X							
 event-listener@5.4.1		X										X							
 event-listener-strategy@0.5.4		X										X							
+ext-trait@1.0.1		X										X					X		
+ext-trait-proc_macros@1.0.1		X										X					X		
+extension-traits@1.0.1		X										X					X		
 fallible-streaming-iterator@0.1.9		X										X							
 fastdivide@0.4.2												X							X
-fastlanes@0.8.3		X																	
+fastlanes@0.6.1		X																	
+fastlanes@0.7.2		X																	
 fastrand@2.5.0		X										X							
 fearless_simd@1.2.0		X										X							
 fearless_simd_macros@0.1.0		X										X							
@@ -228,6 +220,7 @@ fs-set-times@0.20.3		X	X									X
 fs4@0.13.1		X										X							
 fs_extra@1.3.0												X							
 fsst-rs@0.7.0		X																	
+funty@2.0.0												X							
 futures@0.3.33		X										X							
 futures-channel@0.3.33		X										X							
 futures-core@0.3.33		X										X							
@@ -317,13 +310,9 @@ itoa@1.0.18		X										X
 jieba-macros@0.10.3												X							
 jieba-rs@0.10.3												X							
 jiff@0.2.34												X				X			
-jiff@1.1.1												X				X			
 jiff-core@0.1.0												X				X			
-jiff-core@1.1.1												X				X			
 jiff-tzdb@0.1.8												X				X			
-jiff-tzdb@1.0.0												X				X			
 jiff-tzdb-platform@0.1.3												X				X			
-jiff-tzdb-platform@1.0.0												X				X			
 jni@0.22.4		X										X							
 jni-macros@0.22.4		X										X							
 jni-sys@0.4.1		X										X							
@@ -332,6 +321,8 @@ jobserver@0.1.35		X										X
 js-sys@0.3.103		X										X							
 lasso@0.7.3		X										X							
 lazy_static@1.5.0		X										X							
+lending-iterator@0.1.7		X										X					X		
+lending-iterator-proc_macros@0.1.7		X										X					X		
 levenshtein_automata@0.2.1												X							
 lexical-core@1.0.6		X										X							
 lexical-parse-float@1.0.6		X										X							
@@ -359,6 +350,8 @@ lz4_flex@0.11.6												X
 lz4_flex@0.13.1												X							
 lz4_flex@0.14.0												X							
 lzokay-native@0.1.0												X							
+macro_rules_attribute@0.1.3												X							
+macro_rules_attribute-proc_macro@0.1.3												X							
 matrixmultiply@0.3.11		X										X							
 maybe-owned@0.3.4		X										X							
 md-5@0.10.6		X										X							
@@ -376,8 +369,11 @@ murmurhash32@0.3.1												X
 nalgebra@0.33.3		X																	
 nalgebra-macros@0.2.2		X																	
 native-tls@0.2.18		X										X							
+never-say-never@6.6.666		X										X					X		
 no_std_io2@0.9.4		X										X							
 nom@7.1.3												X							
+nougat@0.2.4		X										X					X		
+nougat-proc_macros@0.2.4		X										X					X		
 num@0.4.3		X										X							
 num-bigint@0.4.8		X										X							
 num-bigint@0.5.1		X										X							
@@ -396,7 +392,7 @@ object@0.37.3		X										X
 object_store@0.13.2		X										X							
 once_cell@1.21.4		X										X							
 oneshot@0.1.13		X										X							
-onpair@0.4.1		X																	
+onpair@0.3.0		X																	
 opendal-core@0.59.5		X																	
 opendal-http-transport-reqwest@0.59.5		X																	
 opendal-layer-retry@0.59.5		X																	
@@ -426,13 +422,13 @@ parking@2.2.1		X										X
 parking_lot@0.12.5		X										X							
 parking_lot_core@0.9.12		X										X							
 parquet@59.3.3		X																	
-parquet-variant@60.2.0		X																	
-parquet-variant-compute@60.2.0		X																	
-parquet-variant-json@60.2.0		X																	
+parquet-variant@59.3.2		X																	
+parquet-variant-compute@59.3.2		X																	
+parquet-variant-json@59.3.2		X																	
 paste@1.0.15		X										X							
 pastey@0.2.3		X										X							
 pbkdf2@0.12.2		X										X							
-pco@1.1.0		X																	
+pco@1.0.2		X																	
 pem@4.0.0												X							
 pem-rfc7468@0.7.0		X										X							
 percent-encoding@2.3.2		X										X							
@@ -452,6 +448,7 @@ pkcs5@0.7.1		X										X
 pkcs8@0.10.2		X										X							
 pkg-config@0.3.33		X										X							
 polling@3.11.0		X										X							
+polonius-the-crab@0.2.1		X										X					X		
 portable-atomic@1.14.0		X										X							
 portable-atomic-util@0.2.7		X										X							
 potential_utf@0.1.5															X				
@@ -481,6 +478,7 @@ quick-xml@0.42.0												X
 quote@1.0.47		X										X							
 r-efi@5.3.0		X									X	X							
 r-efi@6.0.0		X									X	X							
+radium@0.7.0												X							
 rand@0.10.4		X										X							
 rand@0.8.7		X										X							
 rand@0.9.5		X										X							
@@ -591,6 +589,7 @@ strsim@0.11.1												X
 strum@0.27.2												X							
 strum_macros@0.27.2												X							
 subtle@2.6.1					X														
+syn@1.0.109		X										X							
 syn@2.0.119		X										X							
 syn@3.0.9		X										X							
 sync_wrapper@1.0.2		X																	
@@ -608,6 +607,7 @@ tantivy-query-grammar@0.26.0												X
 tantivy-sstable@0.7.0												X							
 tantivy-stacker@0.7.0												X							
 tantivy-tokenizer-api@0.7.0												X							
+tap@1.0.1												X							
 target-lexicon@0.13.5			X																
 tempfile@3.27.0		X										X							
 termtree@1.0.0												X							
@@ -653,46 +653,41 @@ utf8_iter@1.0.4		X										X
 uuid@1.24.0		X										X							
 vcpkg@0.2.15		X										X							
 version_check@0.9.5		X										X							
-vortex@0.97.0		X																	
-vortex-aggregates@0.97.0		X																	
-vortex-alp@0.97.0		X																	
-vortex-array@0.97.0		X																	
-vortex-array-macros@0.97.0		X																	
-vortex-arrow@0.97.0		X																	
-vortex-btrblocks@0.97.0		X																	
-vortex-buffer@0.97.0		X																	
-vortex-bytebool@0.97.0		X																	
-vortex-compressor@0.97.0		X																	
-vortex-compute@0.97.0		X																	
-vortex-datetime-parts@0.97.0		X																	
-vortex-decimal-byte-parts@0.97.0		X																	
-vortex-edition@0.97.0		X																	
-vortex-elias-fano@0.97.0		X																	
-vortex-enum@0.97.0		X																	
-vortex-error@0.97.0		X																	
-vortex-expr@0.97.0		X																	
-vortex-fastlanes@0.97.0		X																	
-vortex-file@0.97.0		X																	
-vortex-fsst@0.97.0		X																	
-vortex-functions@0.97.0		X																	
-vortex-io@0.97.0		X																	
-vortex-ipc@0.97.0		X																	
-vortex-json@0.97.0		X																	
-vortex-layout@0.97.0		X																	
-vortex-mask@0.97.0		X																	
-vortex-metrics@0.97.0		X																	
-vortex-onpair@0.97.0		X																	
-vortex-parquet-variant@0.97.0		X																	
-vortex-pco@0.97.0		X																	
-vortex-scan@0.97.0		X																	
-vortex-sequence@0.97.0		X																	
-vortex-session@0.97.0		X																	
-vortex-sparse@0.97.0		X																	
-vortex-temporal@0.97.0		X																	
-vortex-utils@0.97.0		X																	
-vortex-uuid@0.97.0		X																	
-vortex-zigzag@0.97.0		X																	
-vortex-zstd@0.97.0		X																	
+vortex@0.93.0		X																	
+vortex-alp@0.93.0		X																	
+vortex-array@0.93.0		X																	
+vortex-array-macros@0.93.0		X																	
+vortex-arrow@0.93.0		X																	
+vortex-btrblocks@0.93.0		X																	
+vortex-buffer@0.93.0		X																	
+vortex-bytebool@0.93.0		X																	
+vortex-compressor@0.93.0		X																	
+vortex-compute@0.93.0		X																	
+vortex-datetime-parts@0.93.0		X																	
+vortex-decimal-byte-parts@0.93.0		X																	
+vortex-edition@0.93.0		X																	
+vortex-error@0.93.0		X																	
+vortex-expr@0.93.0		X																	
+vortex-fastlanes@0.93.0		X																	
+vortex-file@0.93.0		X																	
+vortex-fsst@0.93.0		X																	
+vortex-io@0.93.0		X																	
+vortex-ipc@0.93.0		X																	
+vortex-json@0.93.0		X																	
+vortex-layout@0.93.0		X																	
+vortex-mask@0.93.0		X																	
+vortex-metrics@0.93.0		X																	
+vortex-onpair@0.93.0		X																	
+vortex-parquet-variant@0.93.0		X																	
+vortex-pco@0.93.0		X																	
+vortex-scan@0.93.0		X																	
+vortex-sequence@0.93.0		X																	
+vortex-session@0.93.0		X																	
+vortex-sparse@0.93.0		X																	
+vortex-utils@0.93.0		X																	
+vortex-uuid@0.93.0		X																	
+vortex-zigzag@0.93.0		X																	
+vortex-zstd@0.93.0		X																	
 walkdir@2.5.0												X				X			
 want@0.3.1												X							
 wasi@0.11.1+wasi-snapshot-preview1		X	X									X							
@@ -748,6 +743,7 @@ wit-bindgen@0.57.1		X	X									X
 wkb@0.9.3		X										X							
 wkt@0.15.0		X										X							
 writeable@0.6.3															X				
+wyz@0.5.1												X							
 xattr@1.6.1		X										X							
 yansi@1.0.1		X										X							
 yoke@0.8.3															X				

@@ -257,12 +257,7 @@ mod tests {
         let session = VortexSession::default().with_handle(runtime.handle());
         let layout = ChunkedLayout::new(
             0,
-            session
-                .arrow()
-                .from_arrow_field(
-                    &super::super::arrow_bridge::struct_field(&schema, false).unwrap(),
-                )
-                .unwrap(),
+            session.arrow().from_arrow_schema(&schema).unwrap(),
             Arc::new(Empty),
         )
         .into_layout();

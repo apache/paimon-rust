@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use vortex::array::dtype::DType;
 use vortex::array::{ArrayRef, VortexSessionExecute};
-use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::editions::EditionSessionExt;
@@ -47,7 +47,6 @@ use vortex::scan::selection::Selection;
 use vortex::session::VortexSession;
 use vortex::VortexSessionDefault;
 
-mod arrow_bridge;
 mod nested;
 
 async fn acquire_vortex_io_permit() -> crate::Result<tokio::sync::SemaphorePermit<'static>> {
@@ -202,7 +201,7 @@ fn read_vortex_batches(
             else {
                 unreachable!()
             };
-            let indices = arrow_array_60::UInt64Array::from_iter_values(rows.iter());
+            let indices = arrow_array::UInt64Array::from_iter_values(rows.iter());
             let indices = session
                 .arrow()
                 .from_arrow_array(Arc::new(indices), false)
@@ -237,7 +236,7 @@ fn read_vortex_batches(
 
     // Apply column projection.
     {
-        use vortex::expr::{root, select};
+        use vortex::array::expr::{root, select};
         scan_builder = scan_builder.with_projection(
             select(projected_names, root())
                 .bind(vortex_file.dtype())
@@ -439,10 +438,15 @@ fn vortex_array_to_record_batch(
     vortex_array: ArrayRef,
     schema: &SchemaRef,
 ) -> crate::Result<RecordBatch> {
-    let target_field = arrow_bridge::struct_field(schema, vortex_array.dtype().is_nullable())?;
+    let target_field = arrow_schema::Field::new(
+        "",
+        ArrowDataType::Struct(schema.fields().clone()),
+        vortex_array.dtype().is_nullable(),
+    );
     let mut ctx = session.create_execution_ctx();
-    let arrow_array = vortex_array
-        .execute_arrow(Some(&target_field), &mut ctx)
+    let arrow_array = session
+        .arrow()
+        .execute_arrow(vortex_array, Some(&target_field), &mut ctx)
         .map_err(|e| Error::DataInvalid {
             message: format!("Failed to convert Vortex array to Arrow: {e}"),
             source: None,
@@ -450,7 +454,7 @@ fn vortex_array_to_record_batch(
 
     let struct_array = arrow_array
         .as_any()
-        .downcast_ref::<arrow_array_60::StructArray>()
+        .downcast_ref::<arrow_array::StructArray>()
         .ok_or_else(|| Error::DataInvalid {
             message: "Vortex array did not convert to Arrow StructArray".to_string(),
             source: None,
@@ -467,16 +471,11 @@ fn vortex_array_to_record_batch(
         });
     }
 
-    // Each imported column owns its C array independently. Projecting out a
-    // predicate-only column can then release its buffers immediately.
-    let columns = struct_array
-        .columns()
-        .iter()
-        .map(arrow_bridge::from_vortex)
-        .collect::<crate::Result<_>>()?;
-    RecordBatch::try_new(schema.clone(), columns).map_err(|e| Error::DataInvalid {
-        message: format!("Failed to build RecordBatch from Vortex data: {e}"),
-        source: None,
+    RecordBatch::try_new(schema.clone(), struct_array.columns().to_vec()).map_err(|e| {
+        Error::DataInvalid {
+            message: format!("Failed to build RecordBatch from Vortex data: {e}"),
+            source: None,
+        }
     })
 }
 
@@ -584,7 +583,7 @@ impl VortexFormatWriter {
         }
         let dtype = session
             .arrow()
-            .from_arrow_field(&arrow_bridge::struct_field(&schema, false)?)
+            .from_arrow_schema(schema.as_ref())
             .map_err(|e| Error::Unsupported {
                 message: format!("Failed to convert Vortex schema: {e}"),
             })?;
@@ -644,7 +643,7 @@ impl FormatFileWriter for VortexFormatWriter {
         let vortex_arr = self
             .session
             .arrow()
-            .from_arrow_array(arrow_bridge::to_vortex(batch)?, false)
+            .from_arrow_record_batch(batch.clone(), batch.schema_ref())
             .map_err(|e| Error::DataInvalid {
                 message: format!("Failed to convert RecordBatch to Vortex: {e}"),
                 source: None,
@@ -1047,7 +1046,7 @@ mod tests {
             &session,
             session
                 .arrow()
-                .from_arrow_array(arrow_bridge::to_vortex(&original).unwrap(), false)
+                .from_arrow_record_batch(original.clone(), original.schema_ref())
                 .unwrap(),
             &schema,
         )

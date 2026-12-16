@@ -47,7 +47,7 @@ storage-all = [
 # Unstable bridge used by the repository's language bindings. It is not part
 # of the public table API or the default crate surface.
 internal-api = []
-vortex = ["dep:vortex", "dep:arrow-array-60", "dep:arrow-schema-60"]
+vortex = ["dep:vortex"]
 
 storage-memory = ["opendal/services-memory"]
 storage-fs = ["dep:opendal-service-fs"]
@@ -168,10 +168,7 @@ tempfile = "3"
 paimon-vindex-core = "0.6.0"
 # Also used by paimon-vindex-core for the single-precision matrix multiply.
 matrixmultiply = "0.3.11"
-# Vortex 0.97 uses Arrow 60 while DataFusion 55 uses Arrow 59.
-arrow-array-60 = { package = "arrow-array", version = "60.1.0", features = ["ffi"], optional = true }
-arrow-schema-60 = { package = "arrow-schema", version = "60.1.0", optional = true }
-vortex = { version = "0.97.0", features = ["tokio"], optional = true }
+vortex = { version = "0.93.0", features = ["tokio"], optional = true }
 libloading = "0.9"
 log = "0.4"
 # Keep CI on the dependency set that passed before unicode-segmentation 1.13.3.
