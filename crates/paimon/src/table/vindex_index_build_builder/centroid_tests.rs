@@ -722,9 +722,7 @@ async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
     assert!(replaced.iter().all(|entry| !indexed.contains(entry)));
 }
 
-#[tokio::test]
-async fn centroid_partition_replacement_requires_valid_matching_partitions() {
-    let path = "memory:/centroid_partition_replace";
+async fn partitioned_centroid_table(path: &str) -> Table {
     let schema = vindex_schema_builder(vindex_e2e_options("8"))
         .column("pt", DataType::Int(IntType::new()))
         .partition_keys(["pt"])
@@ -746,7 +744,57 @@ async fn centroid_partition_replacement_requires_valid_matching_partitions() {
             .await
             .unwrap();
     }
+    table
+}
 
+#[tokio::test]
+async fn partition_delete_must_retire_a_concurrent_centroid_group() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_delete").await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("pt", Datum::Int(0))
+        .unwrap();
+    let user = "centroid-partition-delete";
+    let update = crate::table::TableUpdate::new(&table, user.into());
+    let staged = update
+        .delete_by_predicate(Some(filter.clone()))
+        .await
+        .unwrap();
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options())
+        .execute()
+        .await
+        .unwrap();
+    let before = active_entries(&table).await;
+    let commit = TableCommit::new(table.clone(), user.into());
+    let error = commit.commit(staged).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Delete affects an active centroid index"),
+        "{error}"
+    );
+    assert_eq!(active_entries(&table).await, before);
+
+    let fresh = update.delete_by_predicate(Some(filter)).await.unwrap();
+    commit.commit(fresh).await.unwrap();
+    let remaining = active_entries(&table).await;
+    assert!(!remaining.is_empty());
+    assert!(remaining.len() < before.len());
+    assert!(remaining
+        .iter()
+        .all(|entry| BinaryRow::from_serialized_bytes(&entry.partition)
+            .unwrap()
+            .get_int(0)
+            .unwrap()
+            == 1));
+}
+
+#[tokio::test]
+async fn centroid_partition_replacement_requires_valid_matching_partitions() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_replace").await;
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_column("embedding")

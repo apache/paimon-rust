@@ -154,6 +154,15 @@ impl TableCommit {
             }
         }
         let merged = Self::merge_index_entries(retained, &updates, IndexDomain::GlobalRowIds)?;
+        // A prepared partition delete captures its index removals at planning time.
+        // A newer snapshot may have added a centroid group to the deleted range.
+        if !overwrite
+            && check_from_snapshot
+                .is_some_and(|id| latest_snapshot.as_ref().is_some_and(|s| id < s.id()))
+        {
+            self.check_retained_centroid_deletes(data_entries, &merged)
+                .await?;
+        }
         self.check_deletion_vector_references(latest_snapshot, data_entries, &updates, &merged)
             .await?;
         Ok(ResolvedIndexes {

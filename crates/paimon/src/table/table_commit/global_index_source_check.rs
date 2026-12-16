@@ -183,39 +183,77 @@ impl TableCommit {
         snapshot_id: Option<i64>,
     ) -> Result<()> {
         for change in changes {
-            let Some((start, end)) = change.file().row_id_range() else {
-                continue;
-            };
-            let overlapping = sources
-                .iter()
-                .filter(|(source_id, index)| {
-                    let meta = index.index_file.global_index_meta.as_ref().unwrap();
-                    snapshot_id.is_none_or(|id| id > *source_id)
-                        && same_index_partition(&index.partition, change.partition())
-                        && index.bucket == change.bucket()
-                        && ranges_overlap(start, end, meta.row_range_start, meta.row_range_end)
-                })
-                .map(|(_, index)| index)
-                .collect::<Vec<_>>();
-            if overlapping.is_empty() {
-                continue;
-            }
-            let written_fields = self.write_field_ids(change.file()).await?;
-            for index in overlapping {
-                let meta = index.index_file.global_index_meta.as_ref().unwrap();
-                if std::iter::once(&meta.index_field_id)
-                    .chain(meta.extra_field_ids.iter().flatten())
-                    .any(|id| written_fields.contains(id))
-                {
-                    return Err(index_conflict(format!(
-                        "Global index source conflict: indexed values changed after building index file '{}'.",
-                        index.index_file.file_name
-                    )));
-                }
+            let active = sources.iter().filter_map(|(source_id, index)| {
+                snapshot_id
+                    .is_none_or(|id| id > *source_id)
+                    .then_some(*index)
+            });
+            let overlapping = overlapping_indexes(change, active);
+            if let Some(index) = self.changed_index(change, overlapping).await? {
+                return Err(index_conflict(format!(
+                    "Global index source conflict: indexed values changed after building index file '{}'.",
+                    index.index_file.file_name
+                )));
             }
         }
         Ok(())
     }
+
+    pub(super) async fn check_retained_centroid_deletes(
+        &self,
+        changes: &[ManifestEntry],
+        retained: &[IndexManifestEntry],
+    ) -> Result<()> {
+        for change in changes
+            .iter()
+            .filter(|change| *change.kind() == FileKind::Delete)
+        {
+            let routers = retained
+                .iter()
+                .filter(|entry| Descriptor::is_router(&entry.index_file));
+            let overlapping = overlapping_indexes(change, routers);
+            if self.changed_index(change, overlapping).await?.is_some() {
+                return Err(index_conflict(
+                    "Delete affects an active centroid index. Prepare the delete again or drop the index.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn changed_index<'a>(
+        &self,
+        change: &ManifestEntry,
+        overlapping: Vec<&'a IndexManifestEntry>,
+    ) -> Result<Option<&'a IndexManifestEntry>> {
+        if overlapping.is_empty() {
+            return Ok(None);
+        }
+        let written_fields = self.write_field_ids(change.file()).await?;
+        Ok(overlapping.into_iter().find(|index| {
+            let meta = index.index_file.global_index_meta.as_ref().unwrap();
+            std::iter::once(&meta.index_field_id)
+                .chain(meta.extra_field_ids.iter().flatten())
+                .any(|id| written_fields.contains(id))
+        }))
+    }
+}
+
+fn overlapping_indexes<'a>(
+    change: &ManifestEntry,
+    indexes: impl Iterator<Item = &'a IndexManifestEntry>,
+) -> Vec<&'a IndexManifestEntry> {
+    let Some((start, end)) = change.file().row_id_range() else {
+        return Vec::new();
+    };
+    indexes
+        .filter(|index| {
+            let meta = index.index_file.global_index_meta.as_ref().unwrap();
+            same_index_partition(&index.partition, change.partition())
+                && index.bucket == change.bucket()
+                && ranges_overlap(start, end, meta.row_range_start, meta.row_range_end)
+        })
+        .collect()
 }
 
 fn router_key<'a>(
