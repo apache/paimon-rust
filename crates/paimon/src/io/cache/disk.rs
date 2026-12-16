@@ -305,15 +305,8 @@ impl DiskCache {
 
     pub(super) async fn invalidate_path(&self, namespace: &str, path: &str) {
         self.ensure_recovered().await;
-        self.invalidate_matching(|logical_path| {
-            // Remove every status version of a replaced metadata file.
-            logical_path.namespace == namespace
-                && logical_path
-                    .path
-                    .strip_prefix(path)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\0'))
-        })
-        .await;
+        self.invalidate_matching(|key| matches_path(key, namespace, path, false))
+            .await;
     }
 
     pub(super) async fn remove_block(&self, key: &BlockKey) {
@@ -333,7 +326,7 @@ impl DiskCache {
     pub(super) async fn invalidate_prefix(&self, namespace: &str, prefix: &str) {
         self.ensure_recovered().await;
         let prefix = prefix.trim_end_matches('/');
-        self.invalidate_matching(|path| logical_path_matches_prefix(path, namespace, prefix))
+        self.invalidate_matching(|path| matches_path(path, namespace, prefix, true))
             .await;
     }
 
@@ -449,13 +442,13 @@ fn logical_path(key: &BlockKey) -> LogicalPath {
     LogicalPath::from_key(key)
 }
 
-fn logical_path_matches_prefix(path: &LogicalPath, namespace: &str, prefix: &str) -> bool {
+// A rename invalidates the exact file (including every status version)
+// and, for a directory, any descendants.
+fn matches_path(path: &LogicalPath, namespace: &str, prefix: &str, recursive: bool) -> bool {
     path.namespace == namespace
-        && (path.path == prefix
-            || path
-                .path
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.starts_with('/')))
+        && path.path.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with('\0') || (recursive && suffix.starts_with('/'))
+        })
 }
 
 fn insert_state_entry(state: &mut CacheState, key: BlockKey, encoded_size: u64) {

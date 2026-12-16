@@ -1108,7 +1108,8 @@ impl JindoClient {
     fn read(&self, path: &str, range: BytesRange) -> OpendalResult<Vec<u8>> {
         let object_size = match range {
             BytesRange::Range { size: Some(_), .. } => None,
-            _ => Some(self.stat(path)?.content_length()),
+            // Reads only target files. Avoid directory probes for an expired snapshot.
+            _ => Some(self.stat_file(path)?.content_length()),
         };
         let (offset, size) = match range {
             BytesRange::Range { offset, size } => {
@@ -2013,10 +2014,27 @@ mod tests {
             ),
             ("fs.oss.retry.count".to_string(), "0".to_string()),
         ]);
+        let cache = tempfile::tempdir().unwrap();
         let io = crate::io::FileIOBuilder::new("oss")
             .with_props(properties.clone())
+            .with_prop("local-cache.enabled", "true")
+            .with_prop("local-cache.dir", cache.path().to_str().unwrap())
             .build()
             .unwrap();
+        let manager =
+            crate::table::SnapshotManager::new(io.clone(), "oss://file-only-test/t".into());
+        assert!(matches!(
+            manager.get_snapshot(1).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
+        assert_eq!(
+            *state.0.lock().unwrap(),
+            [(
+                "HEAD".into(),
+                "/file-only-test/t/snapshot/snapshot-1".into()
+            )]
+        );
+        drop(manager);
         for (name, expected) in [
             ("data.bin", true),
             ("empty.bin", true),

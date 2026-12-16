@@ -1737,6 +1737,42 @@ struct CachedInput<'a> {
     path: String,
     token: CacheReadToken,
     size: Option<u64>,
+    metadata: Option<MetadataRead>,
+}
+
+enum MetadataRead {
+    Pinned(opendal::Reader),
+    Local(opendal::raw::Timestamp),
+}
+
+/// The local filesystem has no conditional reads. Check the file again on
+/// cache misses before publishing bytes under the status observed at open.
+struct LocalMetadataReader {
+    reader: opendal::Reader,
+    op: Operator,
+    path: String,
+    size: u64,
+    modified: opendal::raw::Timestamp,
+}
+
+#[async_trait::async_trait]
+impl FileRead for LocalMetadataReader {
+    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+        let bytes = FileRead::read(&self.reader, range).await?;
+        let status = self.op.stat(&self.path).await?;
+        if !status.is_file()
+            || status.content_length() != self.size
+            || status.last_modified() != Some(self.modified)
+        {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::ConditionNotMatch,
+                "Metadata file changed during read",
+            )
+            .with_context("path", &self.path)
+            .into());
+        }
+        Ok(bytes)
+    }
 }
 
 impl CachedInput<'_> {
@@ -1752,6 +1788,40 @@ impl CachedInput<'_> {
             .put_file_size(&self.path, size, &self.token)
             .await;
         Ok(size)
+    }
+
+    async fn into_reader(
+        self,
+        op: &Operator,
+        relative_path: &str,
+    ) -> crate::Result<(CachedFileReader, opendal::Reader)> {
+        let size = self.size(op, relative_path).await?;
+        let (reader, modified) = match self.metadata {
+            Some(MetadataRead::Pinned(reader)) => (reader, None),
+            Some(MetadataRead::Local(time)) => (op.reader(relative_path).await?, Some(time)),
+            None => (op.reader(relative_path).await?, None),
+        };
+        let delegate: Arc<dyn FileRead> = if let Some(modified) = modified {
+            Arc::new(LocalMetadataReader {
+                reader: reader.clone(),
+                op: op.clone(),
+                path: relative_path.to_owned(),
+                size,
+                modified,
+            })
+        } else {
+            Arc::new(reader.clone())
+        };
+        Ok((
+            CachedFileReader::new_with_token(
+                delegate,
+                self.path,
+                size,
+                self.cache.clone(),
+                self.token,
+            ),
+            reader,
+        ))
     }
 }
 
@@ -1798,16 +1868,50 @@ impl InputFile {
         };
         // Keep invalidation on the logical path, including fills racing with stat.
         let token = cache.read_token(&path);
+        let mut metadata = None;
         if cache.needs_file_status(&self.path) {
-            // As in Java CachingFileIO.diskCacheKey, check length and modification
-            // time before looking up any blocks, including shared small-file hits.
+            let info = op.info();
+            // These bridges expose neither ETag nor version and already stat
+            // the object when reading an unbounded range.
+            if matches!(info.scheme(), "jindo" | "oss-cpp") {
+                return Ok(None);
+            }
             let status = op.stat(relative_path).await?;
+            if !status.is_file() {
+                return Err(opendal::Error::new(
+                    opendal::ErrorKind::NotFound,
+                    "Expected a regular metadata file",
+                )
+                .with_context("path", relative_path)
+                .into());
+            }
             let Some(modified) = status.last_modified() else {
                 return Ok(None);
             };
-            let modified = DateTime::<Utc>::from(SystemTime::from(modified));
+            // HTTP Last-Modified only resolves seconds. Include both object
+            // validators when present, keeping any '/' out of the path suffix.
+            let version = status.version().unwrap_or_default();
+            let etag = status.etag().unwrap_or_default();
+            // A replacement between HEAD and GET must not populate the old
+            // key with bytes (possibly just a prefix) of the new object.
+            let caps = info.capability();
+            metadata = Some(
+                if caps.read_with_if_match && !etag.is_empty() && !etag.starts_with("W/") {
+                    MetadataRead::Pinned(op.reader_with(relative_path).if_match(etag).await?)
+                } else if caps.read_with_version && !version.is_empty() && version != "null" {
+                    MetadataRead::Pinned(op.reader_with(relative_path).version(version).await?)
+                } else if info.scheme() == "fs" {
+                    MetadataRead::Local(modified)
+                } else {
+                    return Ok(None);
+                },
+            );
             let len = status.content_length();
-            path = format!("{path}\0{len}\0{modified}");
+            path = format!(
+                "{path}\0{len}\0{modified}\0{}\0{}",
+                hex::encode(version),
+                hex::encode(etag)
+            );
             size = Some(len);
         }
         Ok(Some(CachedInput {
@@ -1815,6 +1919,7 @@ impl InputFile {
             path,
             token,
             size,
+            metadata,
         }))
     }
 
@@ -1833,17 +1938,8 @@ impl InputFile {
         {
             return Ok(bytes);
         }
-        let size = input.size(&op, &relative_path).await?;
-        let delegate = Arc::new(op.reader(&relative_path).await?);
-        CachedFileReader::new_with_token(
-            delegate,
-            &input.path,
-            size,
-            input.cache.clone(),
-            input.token,
-        )
-        .read_full()
-        .await
+        let (reader, _) = input.into_reader(&op, &relative_path).await?;
+        reader.read_full().await
     }
 
     pub async fn reader(&self) -> crate::Result<impl FileRead> {
@@ -1922,27 +2018,20 @@ impl InputFile {
             // separate from the storage keys used by the local block cache.
             None => size.map(|_| format!("path:{}", self.path)),
         };
-        let reader = op.reader(&relative_path).await?;
         let Some(input) = self
             .cached_input(&op, &relative_path, cache_path, size)
             .await?
         else {
             return Ok(InputFileReader::Direct {
-                reader,
+                reader: op.reader(&relative_path).await?,
                 cache_key,
                 file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
             });
         };
-        let size = input.size(&op, &relative_path).await?;
+        let (reader, source) = input.into_reader(&op, &relative_path).await?;
         Ok(InputFileReader::Cached {
-            reader: CachedFileReader::new_with_token(
-                Arc::new(reader.clone()),
-                input.path.as_str(),
-                size,
-                input.cache.clone(),
-                input.token,
-            ),
-            source: reader,
+            reader,
+            source,
             cache_key: cache_key.unwrap(),
             file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
         })
@@ -3849,7 +3938,7 @@ mod input_output_test {
                     .unwrap()
             };
             let io = open();
-            for kind in ["snapshot", "schema"] {
+            for kind in ["snapshot", "schema", "changelog"] {
                 let directory = root.path().join(kind);
                 std::fs::create_dir(&directory).unwrap();
                 let path = directory.join(format!("{kind}-1"));
@@ -3864,6 +3953,12 @@ mod input_output_test {
                 };
                 replace(b"main", 100);
                 let input = io.new_input(&location).unwrap();
+                let racing = input.reader().await.unwrap();
+                replace(b"other", 150);
+                // A cache miss must not publish a prefix of the new file under
+                // the version captured when this reader was opened.
+                assert!(racing.read(0..4).await.is_err());
+                replace(b"main", 100);
                 assert_eq!(input.read().await.unwrap().as_ref(), b"main");
                 replace(b"fork", 200);
                 let reader = input.reader().await.unwrap();
@@ -4470,10 +4565,21 @@ mod input_output_test {
     async fn test_file_io_local_cache_invalidates_source_and_target_after_rename() {
         let source_directory = tempfile::tempdir().unwrap();
         let cache_directory = tempfile::tempdir().unwrap();
-        let source_path = source_directory.path().join("snapshot-1");
-        let target_path = source_directory.path().join("snapshot-2");
-        std::fs::write(&source_path, b"source value").unwrap();
-        std::fs::write(&target_path, b"target value").unwrap();
+        let snapshots = source_directory.path().join("snapshot");
+        std::fs::create_dir(&snapshots).unwrap();
+        let source_path = snapshots.join("snapshot-1");
+        let target_path = snapshots.join("snapshot-2");
+        // A rename preserves the source timestamp. Force both status keys to
+        // match so only invalidation can discard the old blocks.
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        };
+        write(&source_path, b"source value");
+        write(&target_path, b"target value");
         let source_location = format!("file:{}", source_path.display());
         let target_location = format!("file:{}", target_path.display());
         let file_io = setup_cached_fs_file_io(cache_directory.path());
@@ -4500,7 +4606,7 @@ mod input_output_test {
             .rename(&source_location, &target_location)
             .await
             .unwrap();
-        std::fs::write(&source_path, b"new source!!").unwrap();
+        write(&source_path, b"new source!!");
 
         assert_eq!(
             file_io

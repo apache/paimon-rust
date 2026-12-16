@@ -1007,12 +1007,31 @@ mod tests {
     }
 
     #[cfg(feature = "storage-oss")]
+    async fn snapshot_oss(app: axum::Router) -> (opendal::Operator, tokio::task::JoinHandle<()>) {
+        use opendal::{HttpTransporter, OperationContext, Operator};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = opendal_service_oss::OssConfig::default();
+        config.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.bucket = "bucket".into();
+        config.addressing_style = Some("path".into());
+        config.skip_signature = true;
+        let operator = Operator::from_config(config).unwrap().with_context(
+            OperationContext::new().with_http_transport(HttpTransporter::new(
+                opendal_http_transport_reqwest::ReqwestTransport::default(),
+            )),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (operator, server)
+    }
+
+    #[cfg(feature = "storage-oss")]
     #[tokio::test]
     async fn test_get_snapshot_reads_without_stat_and_preserves_errors() {
         use axum::body::Body;
         use axum::http::{Method, Response, StatusCode};
         use axum::Router;
-        use opendal::{HttpTransporter, OperationContext, Operator};
+        use opendal::Operator;
         use std::sync::{Arc, Mutex};
 
         #[derive(Debug)]
@@ -1057,19 +1076,7 @@ mod tests {
                         .unwrap()
                 }
             });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let mut config = opendal_service_oss::OssConfig::default();
-            config.endpoint = Some(endpoint);
-            config.bucket = "bucket".into();
-            config.addressing_style = Some("path".into());
-            config.skip_signature = true;
-            let operator = Operator::from_config(config).unwrap().with_context(
-                OperationContext::new().with_http_transport(HttpTransporter::new(
-                    opendal_http_transport_reqwest::ReqwestTransport::default(),
-                )),
-            );
+            let (operator, server) = snapshot_oss(app).await;
             let io = FileIOBuilder::new("memory")
                 .with_provider(Arc::new(SnapshotProvider(operator)))
                 .build()
@@ -1100,6 +1107,90 @@ mod tests {
                 vec![Method::GET],
                 "a snapshot read must not issue a preliminary HEAD ({status})"
             );
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn disk_cached_snapshot_checks_object_identity_once() {
+        use crate::io::FileRead;
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Method, Response, Uri};
+        use std::sync::Mutex;
+
+        for shared in [false, true] {
+            let revision = Arc::new(AtomicI64::new(1));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let current = revision.clone();
+            let recorded = calls.clone();
+            let app = axum::Router::new().fallback(
+                move |method: Method, uri: Uri, headers: HeaderMap| {
+                    let n = current.load(Ordering::Relaxed);
+                    if method == Method::GET {
+                        match n {
+                            1 | 2 => assert_eq!(headers["if-match"], format!("\"{n}\"")),
+                            3 | 4 => assert_eq!(uri.query().unwrap(), format!("versionId={n}")),
+                            _ => (),
+                        }
+                    }
+                    recorded.lock().unwrap().push(method);
+                    async move {
+                        let body =
+                            serde_json::to_vec(&test_snapshot_with_watermark(1, Some(n))).unwrap();
+                        let mut response = Response::builder().header("content-length", body.len());
+                        if n <= 6 {
+                            response =
+                                response.header("last-modified", "Wed, 16 Dec 2026 01:05:07 GMT");
+                        }
+                        // Same-length rewrites within one second, with either validator.
+                        response = match n {
+                            1 | 2 => response.header("etag", format!("\"{n}\"")),
+                            3 | 4 => response.header("x-oss-version-id", n.to_string()),
+                            5 | 6 => response.header("x-oss-version-id", "null"),
+                            _ => response,
+                        };
+                        response.body(Body::from(body)).unwrap()
+                    }
+                },
+            );
+            let (operator, server) = snapshot_oss(app).await;
+            let cache = tempfile::tempdir().unwrap();
+            let open = || {
+                let io = FileIOBuilder::new("file")
+                    .with_fs_operator(operator.clone())
+                    .with_prop("local-cache.enabled", "true")
+                    .with_prop("local-cache.dir", cache.path().to_str().unwrap())
+                    .with_prop("local-cache.max-size", "16 mb")
+                    .with_prop("local-cache.shared", shared)
+                    .build()
+                    .unwrap();
+                SnapshotManager::new(io, "/table".into())
+            };
+            let requests = || std::mem::take(&mut *calls.lock().unwrap());
+            for n in 1..=8 {
+                revision.store(n, Ordering::Relaxed);
+                let manager = open();
+                let expected = test_snapshot_with_watermark(1, Some(n));
+                assert_eq!(manager.get_snapshot(1).await.unwrap(), expected);
+                assert_eq!(requests(), [Method::HEAD, Method::GET]);
+                // Null versions and missing timestamps cannot validate a hit.
+                let hit = if n <= 4 {
+                    vec![Method::HEAD]
+                } else {
+                    vec![Method::HEAD, Method::GET]
+                };
+                assert_eq!(manager.get_snapshot(1).await.unwrap(), expected);
+                assert_eq!(requests(), hit);
+                let input = manager
+                    .file_io()
+                    .new_input(&manager.snapshot_path(1))
+                    .unwrap();
+                let bytes = serde_json::to_vec(&expected).unwrap();
+                let reader = input.reader().await.unwrap();
+                assert_eq!(reader.read(0..bytes.len() as u64).await.unwrap(), bytes);
+                assert_eq!(requests(), hit);
+            }
+            server.abort();
         }
     }
 
