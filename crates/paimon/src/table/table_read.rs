@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::data_evolution_reader::DataEvolutionReader;
+use super::data_evolution_reader::{BlobViewCatalog, DataEvolutionReader};
 use super::data_file_reader::{DataFileReadTiming, DataFileReader};
 use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
@@ -605,10 +605,10 @@ impl<'a> PaimonTableRead<'a> {
             blob_fields
                 .retain(|name| projected_names.contains(name.as_str()) || operands.contains(name));
         }
-        if self.table.rest_env().is_none() || !options.blob_view_resolve_enabled() {
+        if !self.table.has_blob_view_catalog() || !options.blob_view_resolve_enabled() {
             blob_fields.retain(|name| !views.contains(name));
         }
-        // View descriptors still require REST resolution in descriptor mode.
+        // View descriptors still require upstream resolution in descriptor mode.
         let resolves_blob = if options.blob_as_descriptor() {
             !blob_fields.is_disjoint(&views)
         } else {
@@ -1593,7 +1593,7 @@ impl<'a> PaimonTableRead<'a> {
         let mut needed = rules.filter_columns();
         let core_options = self.table.schema.core_options();
         let view_fields = core_options.blob_view_fields();
-        if core_options.blob_view_resolve_enabled() && self.table.rest_env().is_some() {
+        if core_options.blob_view_resolve_enabled() && self.table.has_blob_view_catalog() {
             if let Some(field) = needed
                 .iter()
                 .map(|i| &schema_fields[*i])
@@ -1789,9 +1789,14 @@ impl<'a> PaimonTableRead<'a> {
 
         let core_options = &CoreOptions::new(&payload_options);
         let view_fields = core_options.blob_view_fields();
-        let resolve_views = core_options.blob_view_resolve_enabled()
-            && self.table.rest_env().is_some()
-            && batch_fields.iter().any(|f| view_fields.contains(f.name()));
+        let view_catalog = if core_options.blob_view_resolve_enabled()
+            && batch_fields.iter().any(|f| view_fields.contains(f.name()))
+        {
+            BlobViewCatalog::for_table(self.table)
+        } else {
+            None
+        };
+        let resolve_views = view_catalog.is_some();
         let predicate_views: std::collections::HashSet<_> =
             super::query_auth::leaf_names(predicates)
                 .intersection(&view_fields)
@@ -1812,7 +1817,7 @@ impl<'a> PaimonTableRead<'a> {
             None => stream,
         };
         // User predicates see resolved descriptors or payloads, after authorization.
-        let stream = match self.table.rest_env().filter(|_| resolve_predicate_views) {
+        let stream = match view_catalog.as_ref().filter(|_| resolve_predicate_views) {
             Some(env) => super::data_evolution_reader::resolve_blob_view_stream(
                 stream,
                 predicate_views,
@@ -1896,11 +1901,7 @@ impl<'a> PaimonTableRead<'a> {
                 spend_quota(stream, quota.clone())
             }
         };
-        let stream = match self
-            .table
-            .rest_env()
-            .filter(|_| resolve_views && !output_views.is_empty())
-        {
+        let stream = match view_catalog.as_ref().filter(|_| !output_views.is_empty()) {
             Some(env) => super::data_evolution_reader::resolve_blob_view_stream(
                 stream,
                 output_views,
@@ -2127,7 +2128,7 @@ impl<'a> PaimonTableRead<'a> {
             core_options.blob_descriptor_fields(),
             core_options.blob_view_fields(),
             core_options.blob_view_resolve_enabled(),
-            self.table.rest_env().cloned(),
+            BlobViewCatalog::for_table(self.table),
         )?
         .with_partition_fields(self.table.schema().partition_fields())
         .with_batch_size(Some(core_options.read_batch_size()?))

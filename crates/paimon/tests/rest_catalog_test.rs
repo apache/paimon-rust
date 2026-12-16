@@ -1110,24 +1110,28 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     let read_via = paimon::api::RESTUtil::encode_string(&serde_json::to_string(&view_id).unwrap());
     server.require_table_read_via("default", "blob_source", read_via);
     let rest_view = rest_catalog.get_table(&view_id).await.unwrap();
-    let predicate = PredicateBuilder::new(rest_view.schema().fields())
-        .equal("id", Datum::Int(1))
-        .unwrap();
-    let mut read_builder = rest_view.new_read_builder();
-    read_builder.with_filter(predicate);
-    let plan = read_builder.new_scan().plan().await.unwrap();
-    let read = read_builder.new_read().unwrap();
-    let batches = read
-        .to_arrow(plan.splits())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    // Both issuing catalogs resolve upstream references after filtering.
+    // REST also has to preserve the dependency's read-via context.
+    for current in [&view, &rest_view] {
+        let predicate = PredicateBuilder::new(current.schema().fields())
+            .equal("id", Datum::Int(1))
+            .unwrap();
+        let mut read_builder = current.new_read_builder();
+        read_builder.with_filter(predicate);
+        let plan = read_builder.new_scan().plan().await.unwrap();
+        let read = read_builder.new_read().unwrap();
+        let batches = read
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
 
-    assert_eq!(
-        collect_blob_rows(&batches),
-        vec![(1, "Kept".to_string(), Some(b"bob".to_vec()))]
-    );
+        assert_eq!(
+            collect_blob_rows(&batches),
+            vec![(1, "Kept".to_string(), Some(b"bob".to_vec()))]
+        );
+    }
 
     let descriptor_view = rest_view.copy_with_options(HashMap::from([
         ("blob-as-descriptor".into(), "true".into()),
