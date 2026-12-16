@@ -194,6 +194,7 @@ async fn existing_orc_map_tables_are_rejected_when_opening_append_and_pk_writers
             ("file.format", "orc"),
             ("changelog-file.format", "orc"),
             ("file.format.per.level", "0:parquet,1:orc"),
+            ("file.format.per.level.0", "orc"),
         ] {
             let unsupported = table.copy_with_options(std::collections::HashMap::from([(
                 key.to_string(),

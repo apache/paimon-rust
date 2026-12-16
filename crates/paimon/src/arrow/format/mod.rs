@@ -588,7 +588,7 @@ pub(crate) fn create_format_writer_factory(
     // drop a requested MAP layout when selecting an unsupported format.
     if let (Some(fields), Some(options)) = (write_fields, format_options) {
         if !crate::arrow::shredding::map::detect_map_shredding_fields(fields, options)?.is_empty() {
-            crate::spec::map_shredding::validate_format("file.format", file_format)?;
+            crate::spec::map_shredding::validate_write_format("file.format", file_format)?;
         }
     }
     if file_format.eq_ignore_ascii_case("blob") {

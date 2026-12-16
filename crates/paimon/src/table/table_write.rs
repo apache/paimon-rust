@@ -299,7 +299,7 @@ impl TableWrite {
             schema.primary_keys(),
             schema.options(),
         )?;
-        crate::spec::map_shredding::validate(schema.fields(), schema.options())?;
+        crate::spec::map_shredding::validate_write(schema.fields(), schema.options())?;
         let write_schema = build_target_arrow_schema(schema.fields())?;
         let column_defaults =
             super::column_defaults::ColumnDefaults::new(schema.fields(), &write_schema, false)?;
