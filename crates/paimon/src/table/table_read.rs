@@ -42,7 +42,6 @@ use arrow_select::take::take;
 use futures::{stream, StreamExt};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 #[path = "scored_split_read.rs"]
@@ -1692,7 +1691,7 @@ impl<'a> PaimonTableRead<'a> {
         });
         let stream: ArrowRecordBatchStream = Box::pin(stream);
         if let Some(options) = blob_options {
-            return self.finish_blob_read(stream, &batch_fields, &pending, options);
+            return self.finish_blob_read(stream, &batch_fields, &pending, options, false);
         }
         let stream = project_authorized_stream(stream, &batch_fields, &self.read_type)?;
         Ok(match self.limit {
@@ -1842,12 +1841,6 @@ impl<'a> PaimonTableRead<'a> {
     ) -> crate::Result<ArrowRecordBatchStream> {
         use crate::arrow::format::FilePredicates;
 
-        let table = self
-            .table
-            .copy_with_options(std::collections::HashMap::from([
-                ("blob-as-descriptor".into(), "true".into()),
-                ("blob-view.resolve.enabled".into(), "false".into()),
-            ]));
         let fields = self.table.schema().fields();
         let (pending, ordinary) = self
             .data_predicates
@@ -1861,16 +1854,31 @@ impl<'a> PaimonTableRead<'a> {
             file_fields: fields.to_vec(),
         };
         let mut inner = self.clone();
-        inner.table = &table;
         inner.limit = None;
         inner.read_type =
             super::managed_blob_reader::blob_scan_fields(self.read_type(), &predicates);
+        // Collection descriptors point inside a single framed record. Only
+        // the DE file reader can check the enclosing ARRAY/MAP checksum.
+        let options = self.table.schema().core_options();
+        let native_payloads = options.data_evolution_enabled()
+            && !options.blob_as_descriptor()
+            && inner.read_type.iter().any(|field| {
+                field.data_type().is_blob_file_field() && !field.data_type().is_blob_type()
+            });
+        let table = self
+            .table
+            .copy_with_options(std::collections::HashMap::from([
+                ("blob-as-descriptor".into(), (!native_payloads).to_string()),
+                ("blob-view.resolve.enabled".into(), "false".into()),
+            ]));
+        inner.table = &table;
         inner.data_predicates = ordinary;
         self.finish_blob_read(
             read(&inner)?,
             &inner.read_type,
             &predicates.predicates,
             self.table.schema().options().clone(),
+            native_payloads,
         )
     }
 
@@ -1879,7 +1887,8 @@ impl<'a> PaimonTableRead<'a> {
         stream: ArrowRecordBatchStream,
         batch_fields: &[DataField],
         predicates: &[Predicate],
-        payload_options: std::collections::HashMap<String, String>,
+        mut payload_options: std::collections::HashMap<String, String>,
+        native_payloads: bool,
     ) -> crate::Result<ArrowRecordBatchStream> {
         use super::managed_blob_reader::{resolve_primary_key_blob_stream, ManagedBlobReadPlan};
 
@@ -1898,36 +1907,20 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             None
         };
-        let mut predicate_views = super::query_auth::leaf_names(predicates);
-        predicate_views.retain(|name| view_fields.contains(name));
-        let mut validity_only = predicate_views.clone();
-        validity_only.retain(|name| predicates.iter().all(|p| only_checks_null(p, name)));
-        let mut output_views = view_fields;
-        output_views.retain(|name| {
-            self.read_type.iter().any(|f| f.name() == name)
-                && (!predicate_views.contains(name) || validity_only.contains(name))
-        });
-        // Never look up views past the rows LIMIT still needs.
-        let quota = self
-            .limit
-            .filter(|_| resolver.is_some() && !predicate_views.is_empty())
-            .map(|limit| Arc::new(AtomicUsize::new(limit)));
-        let stream = match &quota {
-            Some(quota) => take_within_quota(stream, Arc::clone(quota)),
-            None => stream,
-        };
-        let stream = match resolver.clone() {
-            Some(resolver) => resolver.resolve(stream, predicate_views, validity_only),
-            None => stream,
-        };
-        // Resolving views owns their upstream FileIO, including REST tokens.
-        // The ordinary Blob plan must not decode those payloads a second time.
-        let blob_plan = ManagedBlobReadPlan::new(
+        if native_payloads {
+            // Ordinary BLOBs have already been decoded. Only resolve views.
+            payload_options.insert("blob-as-descriptor".into(), "true".into());
+        }
+        let core_options = &CoreOptions::new(&payload_options);
+        // Resolve views in the same short-circuiting predicate walk as
+        // managed BLOBs. Only surviving rows need output-only payloads.
+        let blob_plan = ManagedBlobReadPlan::with_views(
             &self.read_type,
             predicates,
             self.table.schema().fields(),
             core_options,
-        );
+            resolver,
+        )?;
         let stream = match &blob_plan {
             Some(plan) => {
                 // The payload filter owns its widened schema. Drop authorization
@@ -1987,24 +1980,20 @@ impl<'a> PaimonTableRead<'a> {
                 });
                 let stream =
                     project_authorized_stream(Box::pin(stream), batch_fields, &self.read_type)?;
-                let stream = match self.limit {
+                match self.limit {
                     Some(limit) => limit_rows(stream, limit),
                     None => stream,
-                };
-                spend_quota(stream, quota.clone())
+                }
             }
         };
-        let stream = match blob_plan {
-            Some(plan) => {
-                let stream = plan.finish(
-                    stream,
-                    core_options,
-                    self.table.file_io.clone(),
-                    self.blob_parallelism,
-                    self.limit,
-                );
-                spend_quota(stream, quota)
-            }
+        Ok(match blob_plan {
+            Some(plan) => plan.finish(
+                stream,
+                core_options,
+                self.table.file_io.clone(),
+                self.blob_parallelism,
+                self.limit,
+            ),
             None => resolve_primary_key_blob_stream(
                 stream,
                 &self.read_type,
@@ -2013,12 +2002,6 @@ impl<'a> PaimonTableRead<'a> {
                 self.blob_parallelism,
                 None,
             ),
-        };
-        // Managed BLOB predicates and LIMIT select rows before any lookup
-        // of references that are needed only for the final projection.
-        Ok(match resolver {
-            Some(resolver) => resolver.resolve(stream, output_views, Default::default()),
-            None => stream,
         })
     }
 
@@ -2267,18 +2250,6 @@ impl<'a> PaimonTableRead<'a> {
     }
 }
 
-fn only_checks_null(predicate: &Predicate, name: &str) -> bool {
-    use crate::spec::PredicateOperator::{IsNotNull, IsNull};
-    match predicate {
-        Predicate::Leaf { column, op, .. } => column != name || matches!(op, IsNull | IsNotNull),
-        Predicate::And(children) | Predicate::Or(children) => {
-            children.iter().all(|child| only_checks_null(child, name))
-        }
-        Predicate::Not(child) => only_checks_null(child, name),
-        Predicate::NestedLeaf { .. } | Predicate::AlwaysTrue | Predicate::AlwaysFalse => true,
-    }
-}
-
 fn project_authorized_stream(
     stream: ArrowRecordBatchStream,
     source_fields: &[DataField],
@@ -2299,47 +2270,6 @@ fn project_authorized_stream(
             schema,
         )
     })))
-}
-
-/// Cuts batches to at most `quota` rows; stages up to `spend_quota` must not
-/// read ahead.
-fn take_within_quota(
-    stream: ArrowRecordBatchStream,
-    quota: Arc<AtomicUsize>,
-) -> ArrowRecordBatchStream {
-    Box::pin(async_stream::try_stream! {
-        let mut stream = stream;
-        while quota.load(AtomicOrdering::Relaxed) > 0 {
-            let Some(batch) = stream.next().await else { break };
-            let batch = batch?;
-            let mut offset = 0;
-            while offset < batch.num_rows() {
-                let width = quota.load(AtomicOrdering::Relaxed).min(batch.num_rows() - offset);
-                if width == 0 {
-                    break;
-                }
-                yield batch.slice(offset, width);
-                offset += width;
-            }
-        }
-    })
-}
-
-/// Subtracts the rows that passed the predicates from `quota`.
-fn spend_quota(
-    stream: ArrowRecordBatchStream,
-    quota: Option<Arc<AtomicUsize>>,
-) -> ArrowRecordBatchStream {
-    let Some(quota) = quota else {
-        return stream;
-    };
-    Box::pin(stream.inspect(move |batch| {
-        if let Ok(batch) = batch {
-            let left = quota.load(AtomicOrdering::Relaxed);
-            let left = left.saturating_sub(batch.num_rows());
-            quota.store(left, AtomicOrdering::Relaxed);
-        }
-    }))
 }
 
 /// Stops once `limit` rows are out, without polling for more.

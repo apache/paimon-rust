@@ -897,6 +897,23 @@ fn blob_entry_range(payload_range: &Range<u64>) -> Range<u64> {
     payload_range.start - BLOB_INLINE_HEADER_SIZE..payload_range.end + BLOB_TRAILER_SIZE
 }
 
+/// Restore the entry boundaries omitted by a scalar descriptor produced
+/// by `build_descriptor_values`. External descriptors have no such framing.
+pub(crate) fn managed_entry_range(descriptor: &BlobDescriptor) -> crate::Result<Range<u64>> {
+    let range = descriptor.range_spec()?;
+    let start = range.offset();
+    let end = range.length().and_then(|length| start.checked_add(length));
+    match end {
+        Some(end) if start >= BLOB_INLINE_HEADER_SIZE && end <= u64::MAX - BLOB_TRAILER_SIZE => {
+            Ok(blob_entry_range(&(start..end)))
+        }
+        _ => Err(Error::DataInvalid {
+            message: "Invalid managed BLOB entry range".into(),
+            source: None,
+        }),
+    }
+}
+
 async fn read_blob_entry(
     reader: &dyn FileRead,
     entry_range: Range<u64>,
@@ -906,7 +923,7 @@ async fn read_blob_entry(
     decode_blob_entry(entry, entry_range, verify_crc)
 }
 
-fn decode_blob_entry(
+pub(crate) fn decode_blob_entry(
     entry: Bytes,
     entry_range: Range<u64>,
     verify_crc: bool,

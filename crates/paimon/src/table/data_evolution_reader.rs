@@ -1069,7 +1069,7 @@ impl DataEvolutionReader {
             &self.blob_view_fields,
             lookup,
             self.blob_as_descriptor,
-            &HashSet::new(),
+            false,
             &self.blob_read_limiter,
         )
         .await
@@ -1611,7 +1611,7 @@ async fn replace_blob_view_columns(
     blob_view_fields: &HashSet<String>,
     lookup: &BlobViewLookup,
     blob_as_descriptor: bool,
-    validity_only: &HashSet<String>,
+    validity_only: bool,
     limiter: &BlobReadLimiter,
 ) -> crate::Result<RecordBatch> {
     let schema = batch.schema();
@@ -1625,7 +1625,6 @@ async fn replace_blob_view_columns(
         }
 
         let col = large_binary_column(&batch, idx, field.name())?;
-        let check_null = validity_only.contains(field.name());
         let mut values = vec![None; col.len()];
         let mut by_table: HashMap<crate::catalog::Identifier, Vec<(usize, Vec<u8>)>> =
             HashMap::new();
@@ -1649,7 +1648,7 @@ async fn replace_blob_view_columns(
                 None => {}
                 // Carry a valid reference through null checks. Resolve the
                 // value only if this row survives and the field is projected.
-                Some(_) if check_null => *slot = Some(value.to_vec()),
+                Some(_) if validity_only => *slot = Some(value.to_vec()),
                 Some(descriptor) if blob_as_descriptor => *slot = Some(descriptor.serialize()),
                 Some(descriptor) => by_table
                     .entry(view_struct.identifier().clone())
@@ -1765,17 +1764,16 @@ impl ViewDescriptor {
 
 #[derive(Debug, Default)]
 struct BlobViewLookup {
+    tables: HashMap<crate::catalog::Identifier, Table>,
     descriptors: HashMap<BlobViewStruct, Option<ViewDescriptor>>,
     file_ios: HashMap<crate::catalog::Identifier, FileIO>,
     catalog: Option<BlobViewCatalog>,
 }
 
-/// Share upstream descriptors between predicate evaluation and projection.
-/// The two stages poll in sequence and never hold the lock across a yield.
-#[derive(Clone)]
+/// Cache upstream descriptors across predicates and output projection.
 pub(super) struct BlobViewResolver {
     catalog: BlobViewCatalog,
-    lookup: Arc<tokio::sync::Mutex<BlobViewLookup>>,
+    lookup: tokio::sync::Mutex<BlobViewLookup>,
     as_descriptor: bool,
     limiter: BlobReadLimiter,
 }
@@ -1784,34 +1782,31 @@ impl BlobViewResolver {
     pub(super) fn new(catalog: BlobViewCatalog, as_descriptor: bool, parallelism: usize) -> Self {
         Self {
             catalog,
-            lookup: Arc::default(),
+            lookup: Default::default(),
             as_descriptor,
             limiter: BlobReadLimiter::with_parallelism(parallelism),
         }
     }
 
-    pub(super) fn resolve(
-        self,
-        mut stream: ArrowRecordBatchStream,
-        fields: HashSet<String>,
-        validity_only: HashSet<String>,
-    ) -> ArrowRecordBatchStream {
-        if fields.is_empty() {
-            return stream;
-        }
-        Box::pin(async_stream::try_stream! {
-            while let Some(batch) = stream.next().await {
-                let batch = batch?;
-                let resolved = {
-                    let mut lookup = self.lookup.lock().await;
-                    lookup.load_missing(self.catalog.clone(), &batch, &fields).await?;
-                    replace_blob_view_columns(
-                        batch, &fields, &lookup, self.as_descriptor, &validity_only, &self.limiter,
-                    ).await?
-                };
-                yield resolved;
-            }
-        })
+    pub(super) async fn resolve_batch(
+        &self,
+        batch: RecordBatch,
+        fields: &HashSet<String>,
+        validity_only: bool,
+    ) -> crate::Result<RecordBatch> {
+        let mut lookup = self.lookup.lock().await;
+        lookup
+            .load_missing(self.catalog.clone(), &batch, fields)
+            .await?;
+        replace_blob_view_columns(
+            batch,
+            fields,
+            &lookup,
+            self.as_descriptor,
+            validity_only,
+            &self.limiter,
+        )
+        .await
     }
 }
 
@@ -1825,24 +1820,34 @@ impl BlobViewLookup {
         let mut view_structs = HashSet::new();
         collect_blob_view_structs(batch, blob_view_fields, &mut view_structs)?;
         view_structs.retain(|view| !self.descriptors.contains_key(view));
-        if !view_structs.is_empty() {
-            let loaded = Self::load(self.catalog.clone().unwrap_or(catalog), view_structs).await?;
-            self.descriptors.extend(loaded.descriptors);
-            self.file_ios.extend(loaded.file_ios);
-            self.catalog = loaded.catalog;
-        }
-        Ok(())
+        self.load_references(catalog, view_structs).await
     }
 
     async fn load(
         catalog: BlobViewCatalog,
         view_structs: HashSet<BlobViewStruct>,
     ) -> crate::Result<Self> {
-        if view_structs.is_empty() {
-            return Ok(Self::default());
-        }
+        let mut lookup = Self::default();
+        lookup.load_references(catalog, view_structs).await?;
+        Ok(lookup)
+    }
 
-        let catalog = catalog.for_dependency_reads().await?;
+    async fn load_references(
+        &mut self,
+        catalog: BlobViewCatalog,
+        view_structs: HashSet<BlobViewStruct>,
+    ) -> crate::Result<()> {
+        if view_structs.is_empty() {
+            return Ok(());
+        }
+        let catalog = match &self.catalog {
+            Some(catalog) => catalog.clone(),
+            None => {
+                let catalog = catalog.for_dependency_reads().await?;
+                self.catalog = Some(catalog.clone());
+                catalog
+            }
+        };
         let mut by_table: HashMap<crate::catalog::Identifier, Vec<BlobViewStruct>> = HashMap::new();
         for view_struct in view_structs {
             by_table
@@ -1851,15 +1856,19 @@ impl BlobViewLookup {
                 .push(view_struct);
         }
 
-        let mut lookup = Self {
-            catalog: Some(catalog.clone()),
-            ..Self::default()
-        };
         for (identifier, refs) in by_table {
-            let table = catalog.get_table(&identifier).await?;
-            lookup
-                .file_ios
-                .insert(identifier.clone(), table.file_io().clone());
+            // Short-circuiting can discover columns or rows of the same table
+            // in different leaves. Keep one upstream snapshot for all of them.
+            let table = match self.tables.entry(identifier.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let table = catalog.get_table(&identifier).await?;
+                    self.file_ios
+                        .insert(identifier.clone(), table.file_io().clone());
+                    let snapshot = table.resolve_read_snapshot().await?;
+                    entry.insert(table.copy_with_pinned_snapshot(snapshot.as_ref()))
+                }
+            };
             let field_ids: HashSet<_> = refs.iter().map(BlobViewStruct::field_id).collect();
             // Java groups fields and row ranges by table. One projected scan
             // keeps all referenced fields on the same upstream snapshot.
@@ -1951,13 +1960,13 @@ impl BlobViewLookup {
                                 });
                             }
                         };
-                        lookup.descriptors.insert(view_struct, descriptor);
+                        self.descriptors.insert(view_struct, descriptor);
                     }
                 }
             }
 
             for view_struct in refs {
-                if !lookup.descriptors.contains_key(&view_struct) {
+                if !self.descriptors.contains_key(&view_struct) {
                     return Err(Error::DataInvalid {
                         message: format!(
                             "BlobViewStruct not found in upstream table: identifier={}, field_id={}, row_id={}",
@@ -1971,7 +1980,7 @@ impl BlobViewLookup {
             }
         }
 
-        Ok(lookup)
+        Ok(())
     }
 
     fn descriptor(&self, view_struct: &BlobViewStruct) -> crate::Result<Option<&ViewDescriptor>> {
@@ -3880,7 +3889,7 @@ mod tests {
             &fields,
             &lookup,
             false,
-            &HashSet::new(),
+            false,
             &BlobReadLimiter::new(),
         )
         .await
@@ -3906,7 +3915,7 @@ mod tests {
             &fields,
             &lookup,
             true,
-            &HashSet::new(),
+            false,
             &BlobReadLimiter::new(),
         )
         .await
@@ -3930,7 +3939,7 @@ mod tests {
             &fields,
             &lookup,
             false,
-            &HashSet::new(),
+            false,
             &BlobReadLimiter::new(),
         )
         .await

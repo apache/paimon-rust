@@ -503,3 +503,304 @@ async fn restored_tables_resolve_and_standalone_tables_preserve_views() {
         assert_eq!(blob(&rows[0], "picture"), reference(0));
     }
 }
+
+mod review_java_parity {
+    use super::*;
+
+    #[tokio::test]
+    async fn object_name_with_a_dot_uses_the_java_identifier() {
+        let f = setup(Evolution, None, false).await;
+        let upstream = create_table(&f.catalog, "src.v1", Evolution, None, false).await;
+        write(&upstream, vec![Some(b"correct")], None).await;
+
+        // Both object paths exist. Java Identifier.fromString("db.src.v1") looks up db / src.v1.
+        let other_id = Identifier::new("db.src", "v1");
+        f.catalog
+            .create_database("db.src", false, HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::with_nullable(false)))
+            .column("picture", DataType::Blob(BlobType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .build()
+            .unwrap();
+        f.catalog
+            .create_table(&other_id, schema, false)
+            .await
+            .unwrap();
+        let other = f.catalog.get_table(&other_id).await.unwrap();
+        write(&other, vec![Some(b"wrong")], None).await;
+
+        let reference = BlobViewStruct::new(upstream.identifier().clone(), 1, 0)
+            .serialize()
+            .unwrap();
+        write(&f.view, vec![Some(&reference)], None).await;
+        let result = read(&f.view, None, None, &[]).await;
+        assert_eq!(
+            std::str::from_utf8(blob(&result[0], "picture")).unwrap(),
+            "correct"
+        );
+    }
+
+    async fn disjunction(layout: Layout) {
+        let f = setup(layout, Some("blob-descriptor-field"), false).await;
+        let uri = format!("file://{}/missing.bin", f.root.path().display());
+        let d = BlobDescriptor::new(uri, 0, 3).serialize();
+        write(&f.source, vec![Some(&d)], None).await;
+        write(&f.view, vec![Some(&reference(0))], None).await;
+        let pb = PredicateBuilder::new(f.view.schema().fields());
+        let filter = Predicate::or(vec![
+            pb.equal("id", Datum::Int(1)).unwrap(),
+            pb.equal("picture", Datum::Bytes(b"abc".to_vec())).unwrap(),
+        ]);
+        let rows = read(&f.view, Some(filter), None, &["id"]).await;
+        assert_eq!(ids(&rows), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn primary_key_or_short_circuits_view_payloads() {
+        disjunction(PrimaryKey).await;
+    }
+
+    #[tokio::test]
+    async fn evolution_or_short_circuits_view_payloads() {
+        disjunction(Evolution).await;
+    }
+
+    #[tokio::test]
+    async fn projecting_a_view_keeps_negated_blob_predicate_null_semantics() {
+        let f = setup(Evolution, None, true).await;
+        write(&f.source, vec![Some(b"good")], None).await;
+        write(
+            &f.view,
+            vec![Some(&reference(0)), Some(&reference(0))],
+            Some(vec![None, Some(b"y")]),
+        )
+        .await;
+        let filter = Predicate::Not(Box::new(
+            PredicateBuilder::new(f.view.schema().fields())
+                .equal("payload", Datum::Bytes(b"x".to_vec()))
+                .unwrap(),
+        ));
+        let control = read(&f.view, Some(filter.clone()), Some(1), &["id"]).await;
+        let projected = read(&f.view, Some(filter), Some(1), &["id", "picture"]).await;
+        assert_eq!(ids(&control), vec![2]);
+        assert_eq!(ids(&projected), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn upsert_view_key() {
+        let f = setup(Evolution, None, false).await;
+        write(&f.source, vec![Some(b"good")], None).await;
+        write(&f.view, vec![Some(&reference(0))], None).await;
+        let wb = f.view.new_write_builder();
+        let mut update = wb.new_update().unwrap();
+        update.with_update_type(vec!["id".into()]).unwrap();
+        let sample = RecordBatch::try_new(
+            paimon::arrow::build_target_arrow_schema(f.view.schema().fields()).unwrap(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(LargeBinaryArray::from(vec![reference(0).as_slice()])),
+            ],
+        )
+        .unwrap();
+        let messages = update
+            .upsert_by_arrow_with_key(vec![sample], vec!["picture".into()])
+            .await
+            .unwrap();
+        wb.new_commit().commit(messages).await.unwrap();
+        let rows = read(&f.view, None, None, &[]).await;
+        assert_eq!(ids(&rows), vec![2]);
+    }
+
+    async fn check_merge(upstream: Option<&[u8]>) {
+        use arrow_array::BooleanArray;
+        use paimon::table::{MergeAssignment, MergeCondition, MergeSource, WhenMatched};
+        let f = setup(Evolution, None, false).await;
+        write(&f.source, vec![upstream], None).await;
+        write(&f.view, vec![Some(&reference(0))], None).await;
+        let wb = f.view.new_write_builder();
+        let update = wb.new_update().unwrap();
+        let input = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("new_id", Arc::new(Int32Array::from(vec![2])) as ArrayRef),
+        ])
+        .unwrap();
+        // Only the second clause matches. The condition sees the logical
+        // value, while the update must keep the original reference.
+        let expect_null = upstream.is_none();
+        let clauses = vec![
+            WhenMatched {
+                condition: Some(MergeCondition {
+                    target_columns: vec!["picture".into()],
+                    source_columns: vec!["new_id".into()],
+                    evaluate: Arc::new(move |batch| {
+                        Box::pin(async move {
+                            let picture = batch.column_by_name("t.picture").unwrap();
+                            assert_eq!(picture.is_null(0), expect_null);
+                            if !expect_null {
+                                assert_eq!(blob(&batch, "t.picture"), b"good");
+                            }
+                            let array = batch
+                                .column_by_name("s.new_id")
+                                .unwrap()
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap();
+                            Ok(BooleanArray::from_iter(
+                                array.iter().map(|v| v.map(|x| x == 3)),
+                            ))
+                        })
+                    }),
+                }),
+                delete: false,
+                assignments: vec![(
+                    "picture".into(),
+                    MergeAssignment::Value(paimon::table::UpdateAssignment::Scalar(Arc::new(
+                        LargeBinaryArray::from(vec![None::<&[u8]>]),
+                    ))),
+                )],
+            },
+            WhenMatched {
+                condition: None,
+                delete: false,
+                assignments: vec![("id".into(), MergeAssignment::SourceColumn("new_id".into()))],
+            },
+        ];
+        let messages = update
+            .merge_into(
+                MergeSource::Batches(vec![input]),
+                vec![("id".into(), "id".into())],
+                clauses,
+                vec![],
+            )
+            .await
+            .unwrap();
+        wb.new_commit().commit(messages).await.unwrap();
+        let raw = option(&f.view, "blob-view.resolve.enabled", false);
+        let rows = read(&raw, None, None, &[]).await;
+        assert_eq!(ids(&rows), vec![2]);
+        assert_eq!(blob(&rows[0], "picture"), reference(0));
+    }
+    #[tokio::test]
+    async fn merge_unassigned_view_null() {
+        check_merge(None).await;
+    }
+    #[tokio::test]
+    async fn merge_unassigned_view_value() {
+        check_merge(Some(b"good")).await;
+    }
+
+    #[tokio::test]
+    async fn merge_table_view_keys_and_direct_assignments_keep_references() {
+        use paimon::table::{MergeAssignment, MergeSource, UpdateAssignment, WhenMatched};
+        let f = setup(Evolution, None, false).await;
+        write(&f.source, vec![Some(b"good"), Some(b"good"), None], None).await;
+        write(
+            &f.view,
+            vec![Some(&reference(0)), Some(&reference(2))],
+            None,
+        )
+        .await;
+        let source = create_table(
+            &f.catalog,
+            "other",
+            Evolution,
+            Some("blob-view-field"),
+            false,
+        )
+        .await;
+        write(
+            &source,
+            vec![Some(&reference(1)), Some(&reference(2))],
+            None,
+        )
+        .await;
+        let wb = f.view.new_write_builder();
+        let update = wb.new_update().unwrap();
+        let messages = update
+            .merge_into(
+                MergeSource::Table(Arc::new(source)),
+                vec![("picture".into(), "picture".into())],
+                vec![WhenMatched {
+                    condition: None,
+                    delete: false,
+                    assignments: vec![
+                        (
+                            "picture".into(),
+                            MergeAssignment::SourceColumn("picture".into()),
+                        ),
+                        (
+                            "id".into(),
+                            MergeAssignment::Value(UpdateAssignment::Scalar(Arc::new(
+                                Int32Array::from(vec![3]),
+                            ))),
+                        ),
+                    ],
+                }],
+                vec![],
+            )
+            .await
+            .unwrap();
+        wb.new_commit().commit(messages).await.unwrap();
+        let raw = option(&f.view, "blob-view.resolve.enabled", false);
+        let rows = read(&raw, None, None, &[]).await;
+        assert_eq!(ids(&rows), [3, 2]);
+        assert_eq!(blob(&rows[0], "picture"), reference(1));
+    }
+
+    #[tokio::test]
+    async fn view_predicate_preserves_managed_blob_checks() {
+        let f = setup(Evolution, None, true).await;
+        write(&f.source, vec![Some(b"good")], None).await;
+        write(
+            &f.view,
+            vec![Some(&reference(0))],
+            Some(vec![Some(b"first")]),
+        )
+        .await;
+        let plan = f.view.new_read_builder().new_scan().plan().await.unwrap();
+        let file = plan.splits()[0]
+            .data_files()
+            .iter()
+            .find(|file| file.file_name.ends_with(".blob"))
+            .unwrap();
+        let path = f
+            .root
+            .path()
+            .join("db.db/view/bucket-0")
+            .join(&file.file_name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let pos = bytes.windows(5).position(|w| w == b"first").unwrap();
+        bytes[pos] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let present = PredicateBuilder::new(f.view.schema().fields())
+            .is_not_null("picture")
+            .unwrap();
+        for pred in [None, Some(present)] {
+            let mut rb = f.view.new_read_builder();
+            rb.with_projection(&["id", "payload"]).unwrap();
+            if let Some(p) = pred {
+                rb.with_filter(p);
+            }
+            let p = rb.new_scan().plan().await.unwrap();
+            let result = rb
+                .new_read()
+                .unwrap()
+                .to_arrow(p.splits())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await;
+            let error = result.unwrap_err();
+            assert!(error.to_string().to_lowercase().contains("crc"), "{error}");
+        }
+        let unchecked = option(&f.view, "blob.read.verify-crc", false);
+        let present = PredicateBuilder::new(f.view.schema().fields())
+            .is_not_null("picture")
+            .unwrap();
+        let rows = read(&unchecked, Some(present), None, &["payload"]).await;
+        assert_eq!(blob(&rows[0], "payload"), b"girst");
+    }
+}
