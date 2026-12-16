@@ -873,7 +873,30 @@ impl TableSchema {
                             full_name: full_name.to_string(),
                             column: name.to_string(),
                         })?;
-                    fields[idx] = fields[idx].clone().with_description(Some(new_comment));
+                    if let Some(comment) = &new_comment {
+                        let text = comment.trim();
+                        if text.starts_with("__VECTOR")
+                            || parse_blob_comment_directive(Some(text))?.is_some()
+                        {
+                            return Err(crate::Error::ConfigInvalid {
+                                message: format!("Should not alter existing field's type through column directives: {comment}"),
+                            });
+                        }
+                    }
+                    fields[idx].description = new_comment;
+                }
+                SchemaChange::UpdateColumnDefaultValue {
+                    field_names,
+                    new_default_value,
+                } => {
+                    let name = top_level_field(&field_names)?;
+                    let idx =
+                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
+                            full_name: full_name.to_string(),
+                            column: name.to_string(),
+                        })?;
+                    fields[idx].default_value = new_default_value;
+                    crate::table::validate_default_value(&fields[idx])?;
                 }
                 SchemaChange::UpdateColumnPosition { column_move } => {
                     apply_move(&mut fields, &column_move, full_name)?;
@@ -3221,6 +3244,44 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn alter_column_metadata_validates_defaults_and_preserves_other_attributes() {
+        use crate::spec::SchemaChange;
+
+        let schema = Schema::builder()
+            .column("n", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let original = TableSchema::new(0, &schema);
+        let set = |value| SchemaChange::update_column_default_value("n".into(), value);
+        let comment = |text: &str| SchemaChange::update_column_comment("n".into(), text.into());
+        let changed = original
+            .apply_changes(vec![comment("count"), set(Some("42".into()))])
+            .unwrap();
+        assert_eq!(changed.fields[0].description(), Some("count"));
+        assert_eq!(changed.fields[0].default_value(), Some("42"));
+        let cleared = changed
+            .apply_changes(vec![SchemaChange::UpdateColumnComment {
+                field_names: vec!["n".into()],
+                new_comment: None,
+            }])
+            .unwrap();
+        assert_eq!(cleared.fields[0].description(), None);
+        assert_eq!(cleared.fields[0].default_value(), Some("42"));
+        assert_eq!(
+            cleared.apply_changes(vec![set(None)]).unwrap().fields,
+            original.fields
+        );
+
+        assert!(changed
+            .apply_changes(vec![comment("bad"), set(Some("oops".into()))])
+            .is_err());
+        assert_eq!(changed.fields[0].description(), Some("count"));
+        for directive in ["__BLOB_FIELD", "__VECTOR_FIELD;3", "__VIDEO_FRAME_FIELD"] {
+            assert!(changed.apply_changes(vec![comment(directive)]).is_err());
+        }
+    }
 
     fn schema_json_with_version(version: Option<i32>) -> serde_json::Value {
         let schema = Schema::builder()

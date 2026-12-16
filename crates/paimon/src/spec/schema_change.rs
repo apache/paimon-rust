@@ -29,8 +29,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Reference: <https://github.com/apache/paimon/blob/master/paimon-api/src/main/java/org/apache/paimon/schema/SchemaChange.java>
 //
-// Note: `dropPrimaryKey` and `updateColumnDefaultValue` from Java are not yet
-// modeled here; they are out of scope for the current alter-table support.
+// Java's `dropPrimaryKey` is not yet modeled here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum SchemaChange {
@@ -78,7 +77,13 @@ pub enum SchemaChange {
     #[serde(rename_all = "camelCase")]
     UpdateColumnComment {
         field_names: Vec<String>,
-        new_comment: String,
+        new_comment: Option<String>,
+    },
+    /// Set or clear the default for an existing field.
+    #[serde(rename_all = "camelCase")]
+    UpdateColumnDefaultValue {
+        field_names: Vec<String>,
+        new_default_value: Option<String>,
     },
     /// A SchemaChange to update the field's position.
     #[serde(rename_all = "camelCase")]
@@ -192,7 +197,7 @@ impl SchemaChange {
     pub fn update_column_comment(field_name: String, comment: String) -> Self {
         SchemaChange::UpdateColumnComment {
             field_names: vec![field_name],
-            new_comment: comment,
+            new_comment: Some(comment),
         }
     }
 
@@ -200,7 +205,15 @@ impl SchemaChange {
     pub fn update_columns_comment(field_names: Vec<String>, comment: String) -> Self {
         SchemaChange::UpdateColumnComment {
             field_names,
-            new_comment: comment,
+            new_comment: Some(comment),
+        }
+    }
+
+    /// Set a column default, or remove it with `None`.
+    pub fn update_column_default_value(field_name: String, value: Option<String>) -> Self {
+        SchemaChange::UpdateColumnDefaultValue {
+            field_names: vec![field_name],
+            new_default_value: value,
         }
     }
 }
@@ -287,6 +300,18 @@ impl ColumnMove {
 mod tests {
     use super::*;
     use crate::spec::{DoubleType, IntType};
+
+    #[test]
+    fn nullable_column_metadata_round_trips_through_rest() {
+        for json in [
+            serde_json::json!({"action":"updateColumnComment","fieldNames":["a"],"newComment":null}),
+            serde_json::json!({"action":"updateColumnDefaultValue","fieldNames":["a","b"],"newDefaultValue":"42"}),
+            serde_json::json!({"action":"updateColumnDefaultValue","fieldNames":["a"],"newDefaultValue":null}),
+        ] {
+            let change: SchemaChange = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(change).unwrap(), json);
+        }
+    }
 
     #[test]
     fn test_schema_change_serialize_deserialize() {
@@ -396,7 +421,7 @@ mod tests {
                 },
                 SchemaChange::UpdateColumnComment {
                     field_names: vec!["col5".to_string(), "f1".to_string()],
-                    new_comment: "col5 f1 field".to_string(),
+                    new_comment: Some("col5 f1 field".to_string()),
                 },
             ]
         );
