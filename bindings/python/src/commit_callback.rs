@@ -28,11 +28,7 @@ use crate::snapshot::PySnapshot;
 use crate::write::PyCommitMessage;
 
 /// Own a copy of the core notification so Python can retain it after call().
-#[pyclass(
-    name = "CommitCallbackContext",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
 pub struct PyCommitCallbackContext {
     inner: CommitCallbackContext,
 }
@@ -75,7 +71,7 @@ impl PyCommitCallbackContext {
     }
 }
 
-#[pyclass(name = "ManifestEntry", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
     inner: ManifestEntry,
 }
@@ -129,7 +125,7 @@ impl PyManifestEntry {
     }
 }
 
-#[pyclass(name = "DataFileMeta", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
     inner: DataFileMeta,
 }
@@ -249,7 +245,7 @@ impl PyDataFileMeta {
     }
 }
 
-#[pyclass(name = "BinaryTableStats", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "BinaryTableStats", module = "pypaimon_rust", frozen)]
 pub struct PyBinaryTableStats {
     inner: BinaryTableStats,
 }

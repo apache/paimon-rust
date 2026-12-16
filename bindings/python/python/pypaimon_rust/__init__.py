@@ -19,7 +19,6 @@ from .pypaimon_rust import *
 from .pypaimon_rust import datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
-# The native submodule is registered during extension initialization. Export the
-# Python stream protocols beside its writers and update APIs.
+# Preserve the original import paths for the Python stream protocols too.
 datafusion.UriReader = UriReader
 datafusion.UriReaderFactory = UriReaderFactory

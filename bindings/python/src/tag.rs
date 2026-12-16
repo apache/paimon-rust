@@ -17,7 +17,7 @@
 
 use pyo3::prelude::*;
 
-#[pyclass(name = "Tag", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Tag", module = "pypaimon_rust")]
 pub struct PyTag {
     name: String,
     snapshot_id: i64,

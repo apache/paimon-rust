@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use paimon::spec::{DataField, TableSchema};
 use pyo3::prelude::*;
 
-#[pyclass(name = "TableSchema", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "TableSchema", module = "pypaimon_rust")]
 pub struct PyTableSchema {
     pub(crate) inner: TableSchema,
 }
@@ -59,7 +59,7 @@ impl PyTableSchema {
     }
 }
 
-#[pyclass(name = "DataField", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "DataField", module = "pypaimon_rust")]
 pub struct PyDataField {
     inner: DataField,
 }

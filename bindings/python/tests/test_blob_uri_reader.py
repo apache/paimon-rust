@@ -26,7 +26,8 @@ import pyarrow as pa
 import pytest
 
 from test_blob_consumer import _table
-from pypaimon_rust.datafusion import MergeAssignment, PaimonCatalog, SQLContext, WhenMatched
+from pypaimon_rust import MergeAssignment, PaimonCatalog, WhenMatched
+from pypaimon_rust.datafusion import SQLContext
 
 
 def descriptor(offset, length):
