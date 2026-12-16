@@ -57,9 +57,11 @@ mod auto_index_tests;
 mod auto_maintenance;
 mod global_index_source_check;
 mod index_commit;
+mod rest_lease;
 mod row_id_fields;
 
 use index_commit::IndexChanges;
+use rest_lease::{CommitLock, Lease};
 mod row_tracking;
 
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
@@ -1189,7 +1191,9 @@ impl TableCommit {
         let mut filter_committed = filter_committed;
 
         let mut publication_uncertain = false;
-        let mut last_publication_error = None;
+        let mut last_error = None;
+        let lock = CommitLock::new(self, &self.commit_user)?;
+        let mut lease = None;
         let result = async {
             let outcome = loop {
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
@@ -1224,6 +1228,7 @@ impl TableCommit {
                         )
                         .await?
                     {
+                        Lease::close(&mut lease).await;
                         if !self.commit_callbacks.is_empty() {
                             let entries = self.read_delta_entries(None, &snapshot).await?;
                             self.notify_commit_callbacks(snapshot.clone(), entries)
@@ -1278,17 +1283,22 @@ impl TableCommit {
                 }
 
                 let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier)
+                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
                     .await?;
 
                 match result {
                     CommitAttemptResult::Success(snapshot) => {
                         break CommitOutcome::Published(snapshot)
                     }
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // Nothing was published. Retain the previous conflict
+                        // scan and any uncertain publication for duplicate checks.
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(mut state) => {
                         if let Some(error) = state.publication_error.take() {
                             publication_uncertain = true;
-                            last_publication_error = Some(error);
+                            last_error = Some(error);
                         }
                         duplicate_check_start_snapshot_id.get_or_insert_with(|| {
                             latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
@@ -1306,17 +1316,19 @@ impl TableCommit {
                          there may exist commit conflicts between multiple jobs.",
                             snap_id, elapsed_ms, retry_count
                         ),
-                        source: last_publication_error.map(|error| Box::new(error) as _),
+                        source: last_error.map(|error| Box::new(error) as _),
                     });
                 }
 
-                self.commit_retry_wait(retry_count).await;
-                retry_count += 1;
+                lease = self
+                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .await?;
             };
 
             Ok(outcome)
         }
         .await;
+        Lease::close(&mut lease).await;
         match result {
             Err(error) if publication_uncertain => Err(crate::Error::UnexpectedError {
                 message: "Commit outcome may be unknown; retain prepared files and retry with the same commit identifier".into(),
@@ -1402,12 +1414,19 @@ impl TableCommit {
         Ok(())
     }
 
+    async fn clean_unpublished_files(&self, created_files: Vec<String>) {
+        for path in created_files {
+            let _ = self.snapshot_manager.file_io().delete_file(&path).await;
+        }
+    }
+
     /// Single commit attempt.
     async fn try_commit_once(
         &self,
         mut resolved: ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
         commit_identifier: i64,
+        lease: &mut Option<Lease>,
     ) -> Result<CommitAttemptResult> {
         let mut created_files = Vec::new();
         let prepared = self
@@ -1421,16 +1440,21 @@ impl TableCommit {
         let (snapshot, statistics) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                for path in created_files {
-                    let _ = self.snapshot_manager.file_io().delete_file(&path).await;
-                }
+                self.clean_unpublished_files(created_files).await;
                 return Err(error);
             }
         };
+        if let Some(held) = lease.as_ref() {
+            if let Err(error) = held.check() {
+                Lease::close(lease).await;
+                self.clean_unpublished_files(created_files).await;
+                return Ok(CommitAttemptResult::LeaseLost(error));
+            }
+        }
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
-        let publication_error = match self
+        let published = self
             .snapshot_commit
             .commit(
                 base_snapshot_uuid,
@@ -1438,8 +1462,9 @@ impl TableCommit {
                 self.table.branch(),
                 &statistics,
             )
-            .await
-        {
+            .await;
+        Lease::close(lease).await;
+        let publication_error = match published {
             Ok(true) => {
                 if !self.commit_callbacks.is_empty() {
                     self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
@@ -4034,6 +4059,7 @@ enum CommitOutcome {
 enum CommitAttemptResult {
     Success(Box<Snapshot>),
     Retry(Box<RetryState>),
+    LeaseLost(crate::Error),
 }
 
 struct RetryState {
