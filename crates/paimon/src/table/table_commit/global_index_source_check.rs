@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Validate unpublished global indexes against their source data on every commit attempt.
+//! Validate new and retained global indexes against their source data on every commit attempt.
 
 use super::*;
 use crate::spec::DataEvolutionIndexSourceMeta;
@@ -54,24 +54,10 @@ impl TableCommit {
                 &partition_fields,
             )?)
         };
-        let mut current = self
+        let current = self
             .scan_snapshot_entries(latest_snapshot, filter.as_ref())
             .await?;
-        current.extend_from_slice(data_entries);
-        let current = merge_active_entries(current);
-        let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
-        for entry in current {
-            if let Some((start, end)) = entry.file().row_id_range() {
-                ranges
-                    .entry((partition_key(entry.partition()), entry.bucket()))
-                    .or_default()
-                    .push(RowRange::new(start, end));
-            }
-        }
-        let ranges = ranges
-            .into_iter()
-            .map(|(key, ranges)| (key, merge_row_ranges(ranges)))
-            .collect::<HashMap<_, _>>();
+        let ranges = IndexSourceRanges::new(current, data_entries);
         let mut sources = Vec::new();
         let removed_routers: HashMap<_, _> = if check_from_snapshot.is_some() {
             index_entries
@@ -89,15 +75,7 @@ impl TableCommit {
         };
         for &entry in &additions {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-            if !ranges
-                .get(&(partition_key(&entry.partition), entry.bucket))
-                .is_some_and(|ranges| {
-                    let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
-                    ranges.get(first).is_some_and(|range| {
-                        range.from() <= meta.row_range_start && meta.row_range_end <= range.to()
-                    })
-                })
-            {
+            if !ranges.covers(entry) {
                 return Err(index_conflict(format!(
                     "Global index row ID existence conflict: index file '{}' is not fully covered by current data files.",
                     entry.index_file.file_name
@@ -201,18 +179,47 @@ impl TableCommit {
 
     pub(super) async fn check_retained_centroid_deletes(
         &self,
+        base: &[ManifestEntry],
         changes: &[ManifestEntry],
         retained: &[IndexManifestEntry],
     ) -> Result<()> {
-        for change in changes
-            .iter()
-            .filter(|change| *change.kind() == FileKind::Delete)
-        {
-            let routers = retained
-                .iter()
-                .filter(|entry| Descriptor::is_router(&entry.index_file));
-            let overlapping = overlapping_indexes(change, routers);
-            if self.changed_index(change, overlapping).await?.is_some() {
+        if !changes.iter().any(deletes_tracked_rows) {
+            return Ok(());
+        }
+        let mut routers = HashMap::<PartitionBucketKey, Vec<_>>::new();
+        for entry in retained {
+            if Descriptor::is_router(&entry.index_file) {
+                routers
+                    .entry((partition_key(&entry.partition), entry.bucket))
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        if routers.is_empty() {
+            return Ok(());
+        }
+        let mut coverage = None;
+        for change in changes {
+            if !deletes_tracked_rows(change) {
+                continue;
+            }
+            let Some(candidates) =
+                routers.get(&(partition_key(change.partition()), change.bucket()))
+            else {
+                continue;
+            };
+            let overlapping = overlapping_indexes(change, candidates.iter().copied());
+            if overlapping.is_empty() {
+                continue;
+            }
+            // A router covers even all-NULL rows from files that omitted the vector.
+            // For a partial-file removal the rows may survive in other files, but
+            // removing an indexed column can still expose an older value.
+            let ranges =
+                coverage.get_or_insert_with(|| IndexSourceRanges::new(base.to_vec(), changes));
+            if overlapping.iter().any(|index| !ranges.covers(index))
+                || self.changed_index(change, overlapping).await?.is_some()
+            {
                 return Err(index_conflict(
                     "Delete affects an active centroid index. Prepare the delete again or drop the index.",
                 ));
@@ -236,6 +243,39 @@ impl TableCommit {
                 .chain(meta.extra_field_ids.iter().flatten())
                 .any(|id| written_fields.contains(id))
         }))
+    }
+}
+
+struct IndexSourceRanges(HashMap<PartitionBucketKey, Vec<RowRange>>);
+
+impl IndexSourceRanges {
+    fn new(mut base: Vec<ManifestEntry>, changes: &[ManifestEntry]) -> Self {
+        base.extend_from_slice(changes);
+        let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
+        for entry in merge_active_entries(base) {
+            if let Some((start, end)) = entry.file().row_id_range() {
+                ranges
+                    .entry((partition_key(entry.partition()), entry.bucket()))
+                    .or_default()
+                    .push(RowRange::new(start, end));
+            }
+        }
+        for group in ranges.values_mut() {
+            *group = merge_row_ranges(std::mem::take(group));
+        }
+        Self(ranges)
+    }
+
+    fn covers(&self, entry: &IndexManifestEntry) -> bool {
+        let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+        self.0
+            .get(&(partition_key(&entry.partition), entry.bucket))
+            .is_some_and(|ranges| {
+                let first = ranges.partition_point(|range| range.to() < meta.row_range_start);
+                ranges.get(first).is_some_and(|range| {
+                    range.from() <= meta.row_range_start && meta.row_range_end <= range.to()
+                })
+            })
     }
 }
 
