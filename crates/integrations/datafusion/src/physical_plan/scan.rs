@@ -1090,10 +1090,21 @@ impl PaimonTableScan {
             }
         }
 
+        // Manifest statistics describe serialized references. The referenced
+        // value can be NULL even when the reference itself is present.
+        let options = self.table.schema().core_options();
+        let views = options.blob_view_fields();
         accumulators
             .into_iter()
+            .zip(&self.read_type)
             .zip(self.schema().fields())
-            .map(|(accumulator, field)| accumulator.finish(field.data_type(), exact_null_counts))
+            .map(|((accumulator, source), field)| {
+                if options.blob_view_resolve_enabled() && views.contains(source.name()) {
+                    ColumnStatistics::new_unknown()
+                } else {
+                    accumulator.finish(field.data_type(), exact_null_counts)
+                }
+            })
             .collect()
     }
 
@@ -1119,6 +1130,16 @@ impl PaimonTableScan {
         let case_sensitive = self.case_sensitive;
         let runtime_filters = self.runtime_filters.clone();
         let decoder_filters = self.decoder_filters.clone();
+        // The planner used this hint to select splits. Also bound lookups in
+        // the final batch, provided no later filter can discard the rows.
+        let limit = self.limit.filter(|_| {
+            runtime_filters.is_empty()
+                && decoder_filters.is_empty()
+                && (self.filter_exact
+                    || pushed_predicate
+                        .as_ref()
+                        .is_some_and(|p| crate::table::is_exact_read_filter(&table, p)))
+        });
         let parquet_read_budget = Arc::clone(&self.parquet_read_budget);
 
         let fut = async move {
@@ -1126,6 +1147,9 @@ impl PaimonTableScan {
                 .map_err(to_datafusion_error)?;
             let mut read_builder = table.new_read_builder();
             read_builder.with_resources(resources);
+            if let Some(limit) = limit {
+                read_builder.with_limit(limit);
+            }
             let runtime_filter_plan = partition_runtime_decoder_filters(
                 &decoder_filters,
                 table.schema().fields(),

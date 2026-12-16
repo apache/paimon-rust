@@ -183,6 +183,7 @@ pub(crate) fn plan_merge(
         )?);
     }
     let mut update_columns = Vec::new();
+    let views = table.schema().core_options().blob_view_fields();
     let mut matched_count = 0;
     for clause in &mut clauses {
         match clause.kind {
@@ -224,11 +225,22 @@ pub(crate) fn plan_merge(
                         .new_data_evolution_writer(columns.clone())
                         .map_err(to_datafusion_error)?;
                 }
-                for (name, value) in assignments {
+                for (_, value) in assignments.iter_mut() {
+                    *value = bind_expr(value.clone(), &merge_schema, target_len, false)?;
+                }
+                if de {
+                    // A direct target self-assignment must leave the reference
+                    // untouched, including references to an upstream NULL.
+                    assignments.retain(|(name, value)| {
+                        !views.contains(name) || !matches!(value.clone().unalias(),
+                            Expr::Column(c) if (0..target_len).any(|i|
+                                merge_schema.field(i).name() == name && c.name == column_name(i, target_len)))
+                    });
+                }
+                for (name, _) in assignments {
                     if !update_columns.contains(name) {
                         update_columns.push(name.clone());
                     }
-                    *value = bind_expr(value.clone(), &merge_schema, target_len, false)?;
                 }
             }
             MergeIntoAction::Insert { columns, values } => {
@@ -503,6 +515,9 @@ impl PaimonMergeSink {
                 count += batch.num_rows() as u64;
                 match &clause.action {
                     MergeIntoAction::Update(assignments) => {
+                        if self.de && assignments.is_empty() {
+                            continue;
+                        }
                         let mut fields = Vec::new();
                         let mut columns = Vec::new();
                         if self.de {
@@ -1176,6 +1191,17 @@ pub(crate) async fn collect_data_evolution_rows(
     target: &Table,
     sql: &str,
 ) -> DFResult<Vec<RecordBatch>> {
+    plan_data_evolution_rows(ctx, target, sql)
+        .await?
+        .collect()
+        .await
+}
+
+pub(crate) async fn plan_data_evolution_rows(
+    ctx: &SessionContext,
+    target: &Table,
+    sql: &str,
+) -> DFResult<DataFrame> {
     let (state, plan) = ctx.sql(sql).await?.into_parts();
     // The generated SELECT has one FROM target. Rewrite it before optimization,
     // leaving expression subqueries and the session's read options untouched.
@@ -1202,7 +1228,7 @@ pub(crate) async fn collect_data_evolution_rows(
             provider_as_source(Arc::new(provider.clone().with_full_scalar_index_search()));
         Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
     })?;
-    DataFrame::new(state, plan.data).collect().await
+    Ok(DataFrame::new(state, plan.data))
 }
 
 /// Return a DataFrame with a single "count" column.

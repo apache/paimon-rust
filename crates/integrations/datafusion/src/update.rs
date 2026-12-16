@@ -30,7 +30,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Column;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::{Expr, ExprSchemable};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{AssignmentTarget, TableFactor, Update};
 
@@ -40,10 +40,10 @@ use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
 use crate::merge_into::{
-    build_dml_selection_clause, collect_data_evolution_rows, dml_table_alias,
-    extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
-    project_update_columns, quote_identifier, register_cow_target_table, retry_on_conflict,
-    validate_update_columns, TempTableTracker,
+    build_dml_selection_clause, dml_table_alias, extract_tracking_columns, is_delete_conflict,
+    is_row_id_conflict, ok_result, plan_data_evolution_rows, project_update_columns,
+    quote_identifier, register_cow_target_table, retry_on_conflict, validate_update_columns,
+    TempTableTracker,
 };
 use crate::primary_key_dml;
 use crate::sql_context::{normalize_schema_identifier, SQLContext};
@@ -216,13 +216,7 @@ async fn execute_update_once(
     let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
     validate_update_columns(&columns, table.schema().fields())?;
 
-    // 2. Create the row-ID writer through the table write builder (validates preconditions)
-    let wb = table.new_write_builder();
-    let mut table_update = wb
-        .new_data_evolution_writer(columns.clone())
-        .map_err(to_datafusion_error)?;
-
-    // 3. Select the target rows with filtering, ordering, and limit.
+    // 2. Plan the target rows with filtering, ordering, and limit.
     let table_ref = update.table.to_string();
 
     let select_parts: Vec<String> =
@@ -243,12 +237,44 @@ async fn execute_update_once(
     let query_sql = format!(
         "SELECT {select_clause} FROM (SELECT * FROM {table_ref}{selection_clause}) AS {alias}"
     );
-    let batches = collect_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
+    let mut input = plan_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
+    let mut columns = columns;
+    let views = table.schema().core_options().blob_view_fields();
+    // Drop identity assignments after SQL name resolution. The partial writer
+    // leaves the reference untouched even when it currently resolves to NULL.
+    if let LogicalPlan::Projection(projection) = input.logical_plan() {
+        let mut expressions = projection.expr.iter().skip(1); // first column is _ROW_ID
+        let original_len = columns.len();
+        columns.retain(|name| {
+            let expr = expressions.next();
+            !views.contains(name)
+                || !expr.is_some_and(
+                    |expr| matches!(expr.clone().unalias(), Expr::Column(c) if c.name == *name),
+                )
+        });
+        if columns.len() != original_len {
+            let names = columns
+                .iter()
+                .map(|name| format!("__upd_{name}"))
+                .collect::<Vec<_>>();
+            let selected = std::iter::once("_ROW_ID")
+                .chain(names.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            input = input.select_columns(&selected)?;
+        }
+    }
+
+    // 3. Validate storage constraints before executing the query.
+    let wb = table.new_write_builder();
+    let mut table_update = wb
+        .new_data_evolution_writer(columns.clone())
+        .map_err(to_datafusion_error)?;
+    let batches = input.collect().await?;
 
     // 4. Project update columns (rename __upd_X → X)
     let total_count: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-    if total_count == 0 {
-        return ok_result(ctx.ctx(), 0);
+    if total_count == 0 || columns.is_empty() {
+        return ok_result(ctx.ctx(), total_count);
     }
 
     let update_batches = project_update_columns(&batches, &columns)?;

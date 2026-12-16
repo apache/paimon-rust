@@ -329,8 +329,7 @@ impl FileSystemCatalog {
 
         let parsed = identifier.parsed_object_name()?;
         if let Some(branch) = parsed.branch() {
-            return Table::from_resolved_schema(
-                self.file_io.clone(),
+            return self.table_from_resolved_schema(
                 Identifier::new(identifier.database(), parsed.table()),
                 table_path,
                 schema,
@@ -343,7 +342,29 @@ impl FileSystemCatalog {
             table_path,
             schema,
             None,
-        ))
+        )
+        .with_filesystem_catalog(self))
+    }
+
+    /// Restore a resolved view without reloading the latest schema. Keep this
+    /// catalog's FileIO and allow BLOB views to look up their upstream tables.
+    pub fn table_from_resolved_schema(
+        &self,
+        identifier: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: impl Into<String>,
+    ) -> Result<Table> {
+        Ok(
+            Table::from_resolved_schema(
+                self.file_io.clone(),
+                identifier,
+                location,
+                schema,
+                branch,
+            )?
+            .with_filesystem_catalog(self),
+        )
     }
 
     async fn table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
