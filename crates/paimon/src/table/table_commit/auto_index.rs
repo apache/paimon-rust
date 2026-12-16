@@ -56,11 +56,30 @@ impl TableCommit {
     }
 
     async fn try_index_after_write(&self, written: &Snapshot) -> Result<()> {
+        let mut lease = None;
+        let result = self.try_index_with_lease(written, &mut lease).await;
+        Lease::close(&mut lease).await;
+        result
+    }
+
+    async fn try_index_with_lease(
+        &self,
+        written: &Snapshot,
+        lease: &mut Option<Lease>,
+    ) -> Result<()> {
         let commit_user = self.auto_index_user(written);
+        let lock = CommitLock::new(self, &commit_user)?;
         let start = current_time_millis();
         let mut retries = 0u64;
         let mut publication_error = None;
         loop {
+            if retries > 0 && retries <= u64::from(self.commit_max_retries) {
+                if let Some(lock) = &lock {
+                    let mut count = retries as u32;
+                    *lease = Some(lock.acquire(self, &mut count).await?);
+                    retries = u64::from(count);
+                }
+            }
             let latest = self.snapshot_manager.get_latest_snapshot().await?;
             let snapshot = latest
                 .as_ref()
@@ -190,7 +209,7 @@ impl TableCommit {
                 // One atomic attempt: a definite CAS conflict requires a fresh
                 // coverage plan, rather than rebasing overlapping index files.
                 match commit
-                    .try_commit_once(resolved, &latest, written.id())
+                    .try_commit_once(resolved, &latest, written.id(), lease)
                     .await?
                 {
                     CommitAttemptResult::Success(_) => return Ok(()),
@@ -206,6 +225,7 @@ impl TableCommit {
                     },
                 }
             }
+            Lease::close(lease).await;
             self.commit_retry_wait(retries.min(u64::from(u32::MAX)) as u32)
                 .await;
             retries += 1;

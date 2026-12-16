@@ -55,9 +55,11 @@ mod auto_index_tests;
 mod auto_maintenance;
 mod global_index_source_check;
 mod index_commit;
+mod rest_lease;
 mod row_id_fields;
 
 use index_commit::IndexChanges;
+use rest_lease::{CommitLock, Lease};
 mod row_tracking;
 
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
@@ -1187,8 +1189,15 @@ impl TableCommit {
 
         let mut publication_uncertain = false;
         let mut last_publication_error = None;
+        let lock = CommitLock::new(self, &self.commit_user)?;
+        let mut lease = None;
         let result = async {
             let outcome = loop {
+                if retry_count > 0 {
+                    if let Some(lock) = &lock {
+                        lease = Some(lock.acquire(self, &mut retry_count).await?);
+                    }
+                }
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
                 if filter_committed {
                     let recovery_start = match &plan {
@@ -1221,6 +1230,7 @@ impl TableCommit {
                         )
                         .await?
                     {
+                        Lease::close(&mut lease).await;
                         if !self.commit_callbacks.is_empty() {
                             let entries = self.read_delta_entries(None, &snapshot).await?;
                             self.notify_commit_callbacks(snapshot.clone(), entries)
@@ -1249,7 +1259,7 @@ impl TableCommit {
                 }
 
                 let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier)
+                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
                     .await?;
 
                 match result {
@@ -1288,6 +1298,7 @@ impl TableCommit {
             Ok(outcome)
         }
         .await;
+        Lease::close(&mut lease).await;
         match result {
             Err(error) if publication_uncertain => Err(crate::Error::UnexpectedError {
                 message: "Commit outcome may be unknown; retain prepared files and retry with the same commit identifier".into(),
@@ -1379,6 +1390,7 @@ impl TableCommit {
         mut resolved: ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
         commit_identifier: i64,
+        lease: &mut Option<Lease>,
     ) -> Result<CommitAttemptResult> {
         let mut created_files = Vec::new();
         let prepared = self
@@ -1389,6 +1401,12 @@ impl TableCommit {
                 &mut created_files,
             )
             .await;
+        let prepared = prepared.and_then(|snapshot| {
+            if let Some(held) = lease.as_ref() {
+                held.check()?;
+            }
+            Ok(snapshot)
+        });
         let (snapshot, statistics) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1401,7 +1419,7 @@ impl TableCommit {
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
-        let publication_error = match self
+        let published = self
             .snapshot_commit
             .commit(
                 base_snapshot_uuid,
@@ -1409,8 +1427,9 @@ impl TableCommit {
                 self.table.branch(),
                 &statistics,
             )
-            .await
-        {
+            .await;
+        Lease::close(lease).await;
+        let publication_error = match published {
             Ok(true) => {
                 if !self.commit_callbacks.is_empty() {
                     self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
