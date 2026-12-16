@@ -626,7 +626,7 @@ impl ManifestSidecar {
         }
         let reader = file_io
             .new_input(manifest_path)?
-            .reader_with_size(selection.manifest_size)
+            .manifest_range_reader(selection.manifest_size)
             .await?;
         let total_block_bytes = selection.blocks.iter().try_fold(0usize, |total, block| {
             let length = usize::try_from(block.length).map_err(|_| invalid_sidecar())?;
@@ -1196,8 +1196,8 @@ mod tests {
                 file_name: format!("data-{first_row_id}.parquet"),
                 file_size: 100,
                 row_count: 10,
-                min_key: Vec::new(),
-                max_key: Vec::new(),
+                min_key: crate::spec::EMPTY_SERIALIZED_ROW.clone(),
+                max_key: crate::spec::EMPTY_SERIALIZED_ROW.clone(),
                 key_stats: BinaryTableStats::empty(),
                 value_stats: BinaryTableStats::empty(),
                 min_sequence_number: 0,
@@ -1307,8 +1307,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_select_and_decode_real_avro_blocks() {
+    fn three_block_manifest() -> (Vec<ManifestEntry>, Vec<u8>) {
         let entries = vec![
             manifest_entry(0, 0, 4),
             manifest_entry(100, 1, 4),
@@ -1320,7 +1319,12 @@ mod tests {
             let value = to_value(entry).unwrap().resolve(&schema).unwrap();
             writer.append(value).unwrap();
         }
-        let avro = writer.into_inner().unwrap();
+        (entries, writer.into_inner().unwrap())
+    }
+
+    #[test]
+    fn build_select_and_decode_real_avro_blocks() {
+        let (entries, avro) = three_block_manifest();
         let sidecar = ManifestSidecar::build(&avro, &entries, true, true).unwrap();
         let manifest = meta(avro.len() as u64, entries.len() as u64);
         let selection =
@@ -1336,6 +1340,59 @@ mod tests {
         let decoded =
             crate::spec::avro::from_avro_bytes_fast::<ManifestEntry>(&selected_avro).unwrap();
         assert_eq!(decoded, vec![entries[1].clone()]);
+    }
+
+    #[tokio::test]
+    async fn sparse_read_does_not_cache_a_manifest_prefix_as_eof() {
+        use crate::spec::avro::{from_avro_bytes_fast, ocf::parse_ocf};
+
+        let (entries, avro) = three_block_manifest();
+        // Both the sidecar and the recorded length describe a valid two-block prefix.
+        let (_, blocks) = parse_ocf(&avro).unwrap();
+        let prefix = &avro[..blocks[2].encoded_offset];
+        let sidecar = ManifestSidecar::build(prefix, &entries[..2], true, true).unwrap();
+        let manifest = meta(prefix.len() as u64, 2).with_extra_files(Some(vec![format!(
+            "manifest-golden{MANIFEST_SIDECAR_SUFFIX}"
+        )]));
+
+        let directory = tempfile::tempdir().unwrap();
+        let io = crate::io::FileIOBuilder::new("memory")
+            .with_prop("local-cache.enabled", "true")
+            .with_prop("local-cache.shared", "true")
+            .with_prop("local-cache.dir", directory.path().to_str().unwrap())
+            .with_prop("local-cache.max-size", "16 mb")
+            .with_prop("local-cache.block-size", "64 kb")
+            .build()
+            .unwrap();
+        let path = "memory:/manifest/manifest-golden";
+        io.new_output(path)
+            .unwrap()
+            .write(Bytes::copy_from_slice(&avro))
+            .await
+            .unwrap();
+        io.new_output(&ManifestSidecar::path(path))
+            .unwrap()
+            .write(Bytes::from(sidecar))
+            .await
+            .unwrap();
+
+        let selection = ManifestSidecar::read(&io, path, &manifest, Some(&[RowRange::new(0, 0)]))
+            .await
+            .unwrap();
+        let selected = ManifestSidecar::read_selected_bytes(&io, path, &selection)
+            .await
+            .unwrap();
+        assert_eq!(
+            from_avro_bytes_fast::<ManifestEntry>(&selected).unwrap(),
+            entries[..1]
+        );
+
+        let full = io.new_input(path).unwrap().read().await.unwrap();
+        assert_eq!(full.len(), avro.len());
+        assert_eq!(
+            from_avro_bytes_fast::<ManifestEntry>(&full).unwrap(),
+            entries
+        );
     }
 
     #[test]

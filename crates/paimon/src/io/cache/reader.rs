@@ -30,6 +30,7 @@ pub(crate) struct CachedFileReader {
     file_size: u64,
     cache: Arc<LocalCache>,
     read_token: CacheReadToken,
+    verify_eof: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl CachedFileReader {
@@ -58,11 +59,25 @@ impl CachedFileReader {
             file_size,
             cache,
             read_token,
+            verify_eof: None,
         }
     }
 
     pub(in crate::io) fn block_size(&self) -> u64 {
         self.cache.block_size()
+    }
+
+    /// A short native block implies EOF to other readers. When the length is
+    /// only a hint, check it after the range read and before publishing the block.
+    pub(in crate::io) fn verify_eof_with(
+        &mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.verify_eof = Some(Box::new(check));
+    }
+
+    fn can_cache_block(&self, length: usize, block_size: u64) -> bool {
+        length as u64 == block_size || self.verify_eof.as_ref().is_none_or(|check| check())
     }
 
     /// Cache a prefix at its own size while reusing any ordinary cached blocks that cover it.
@@ -135,7 +150,18 @@ impl CachedFileReader {
             }
         } else {
             match self.delegate.read(start..end).await {
-                Ok(payload) if payload.len() == expected_len => {
+                Ok(payload) if payload.len() != expected_len => Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Source block {} for '{}' has length {}, expected {}",
+                        block_index,
+                        self.path,
+                        payload.len(),
+                        expected_len
+                    ),
+                    source: None,
+                }),
+                Ok(payload) if !self.can_cache_block(expected_len, block_size) => Ok(payload),
+                Ok(payload) => {
                     if let Some(slot) = self.cache.background_fill_slot() {
                         let cache = self.cache.clone();
                         let token = self.read_token.clone();
@@ -155,16 +181,6 @@ impl CachedFileReader {
                         .await;
                     Ok(payload)
                 }
-                Ok(payload) => Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Source block {} for '{}' has length {}, expected {}",
-                        block_index,
-                        self.path,
-                        payload.len(),
-                        expected_len
-                    ),
-                    source: None,
-                }),
                 Err(error) => Err(error),
             }
         };
@@ -248,6 +264,10 @@ impl CachedFileReader {
                     let hi = (lo + size as usize).min(payload.len());
                     // Each cached block owns only its bytes, not the entire fetched range.
                     let block = Bytes::copy_from_slice(&payload[lo..hi]);
+                    if !self.can_cache_block(block.len(), size) {
+                        *slot = Some(block);
+                        continue;
+                    }
                     let key = self
                         .cache
                         .block_key(&self.path, first + (begin + offset) as u64);

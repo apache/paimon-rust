@@ -1885,6 +1885,21 @@ impl InputFile {
         Ok((reader, block_size))
     }
 
+    /// A sidecar's byte ranges can be valid even if its manifest length is stale.
+    /// Keep serving those ranges without a stat, but don't cache an unverified EOF.
+    pub(crate) async fn manifest_range_reader(&self, size: u64) -> crate::Result<impl FileRead> {
+        let mut input = self.reader_with_size_hint(Some(size)).await?;
+        if let InputFileReader::Cached { reader, source, .. } = &mut input {
+            let source = source.clone();
+            reader.verify_eof_with(move || {
+                source
+                    .metadata()
+                    .is_some_and(|meta| meta.is_file() && meta.content_length() == size)
+            });
+        }
+        Ok(input)
+    }
+
     /// Read up to `max_len` bytes from the start of an immutable file.
     /// On a cache miss, the cache entry covers only the prefix.
     pub(crate) async fn read_prefix_with_cache(
@@ -2396,10 +2411,46 @@ mod file_action_test {
                 Err(Error::DataInvalid { .. })
             ));
             assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+            // Exercise both single-block and coalesced fills. A range needs no
+            // stat, but its short tail cannot satisfy a subsequent full read.
+            let reader = input.manifest_range_reader(6).await.unwrap();
+            assert_eq!(reader.read(1..6).await.unwrap(), "anife");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+            assert!(matches!(
+                input.read_with_size(6).await,
+                Err(Error::DataInvalid { .. })
+            ));
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
             assert_eq!(input.read().await.unwrap(), "manifest");
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
-            assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manifest_range_caches_a_confirmed_tail() {
+        for block_size in ["4", "16"] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let path = "memory:/range/manifest-test";
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"abcdef"))
+                .await
+                .unwrap();
+            let input = io.new_input(path).unwrap();
+            let reader = input.manifest_range_reader(6).await.unwrap();
+            assert_eq!(reader.read(1..5).await.unwrap(), "bcde");
+            let (bytes, reported_size) =
+                input.read_range_with_reported_size(0..6, 6).await.unwrap();
+            assert_eq!(bytes, "abcdef");
+            assert_eq!(reported_size, None, "all blocks should be cache hits");
         }
     }
 
