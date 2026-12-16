@@ -226,6 +226,108 @@ async fn row_id_check_history(path: &str) -> TableCommit {
 }
 
 #[tokio::test]
+async fn recovery_filters_committed_identifiers_before_checking_row_id_baselines() {
+    let path = "memory:/recover-mixed-row-id-baselines";
+    let commit = row_id_check_history(path).await;
+    let io = commit.table.file_io();
+    let append = |name: &str| {
+        let mut file = test_data_file(name, 2);
+        file.file_source = Some(0);
+        CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file])
+    };
+    let mut first = append("first.parquet");
+    let mut second = append("second.parquet");
+    commit
+        .commit_with_identifier(vec![first.clone(), second.clone()], 3)
+        .await
+        .unwrap();
+
+    // Simulate a checkpoint published when writers could mix baselines.
+    first.check_from_snapshot = Some(1);
+    second.check_from_snapshot = Some(2);
+    let messages = vec![first, second];
+    assert_eq!(
+        commit
+            .filter_and_commit(vec![(3, messages.clone())])
+            .await
+            .unwrap(),
+        0
+    );
+    commit
+        .filter_and_commit_with_identifier(messages.clone(), 3)
+        .await
+        .unwrap();
+
+    let error = commit
+        .filter_and_commit_with_identifier(messages, 4)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("different row-id check snapshots"),
+        "{error}"
+    );
+    assert_eq!(latest_snapshot(io, path).await.unwrap().id(), 3);
+}
+
+#[tokio::test]
+async fn mixed_row_id_baselines_cannot_hide_a_concurrent_update() {
+    let io = test_file_io();
+    let path = "memory:/mixed-row-id-baselines";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    for name in ["first.parquet", "second.parquet"] {
+        let mut file = test_data_file(name, 10);
+        file.file_source = Some(0);
+        commit
+            .commit(vec![CommitMessage::new(
+                EMPTY_SERIALIZED_ROW.clone(),
+                0,
+                vec![file],
+            )])
+            .await
+            .unwrap();
+    }
+    // Rows [10, 20) first appear in snapshot 2. Checking both messages from
+    // snapshot 1 would skip the write to those rows in snapshot 3.
+    let second = |name| {
+        let mut message = row_id_check_message(name, "name");
+        message.new_files[0].first_row_id = Some(10);
+        message.check_from_snapshot = Some(2);
+        message
+    };
+    commit
+        .commit(vec![second("concurrent.parquet")])
+        .await
+        .unwrap();
+    let first = row_id_check_message("first-update.parquet", "name");
+    let stale = second("stale.parquet");
+    let mut same = first.clone();
+    same.check_from_snapshot = Some(2);
+    let error = commit.commit(vec![same, stale.clone()]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("multiple 'MERGE INTO'"),
+        "{error}"
+    );
+
+    for messages in [vec![first.clone(), stale.clone()], vec![stale, first]] {
+        let check = commit.check_row_id_conflicts(&messages, 3, 1).await;
+        let publish = commit.commit(messages).await;
+        for result in [check, publish] {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("different row-id check snapshots"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 3);
+}
+
+#[tokio::test]
 async fn standalone_row_id_check_rejects_logical_changes_without_deleting_staged_files() {
     let commit = row_id_check_history("memory:/standalone_row_id_check").await;
     let io = commit.table.file_io();

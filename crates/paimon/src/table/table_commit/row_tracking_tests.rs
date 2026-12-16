@@ -324,6 +324,241 @@ async fn row_tracking_retry_reassigns_unpublished_ids_and_is_idempotent() {
     );
 }
 
+fn column_file(name: &str, column: &str, first: Option<i64>, count: i64) -> DataFileMeta {
+    let mut file = test_data_file(name, count);
+    file.file_source = Some(0);
+    file.first_row_id = first;
+    file.write_cols = Some(vec![column.into()]);
+    file
+}
+
+#[test]
+fn row_tracking_skips_normal_files_without_vectors() {
+    let entries = [
+        column_file("a.parquet", "id", None, 2),
+        column_file("b.parquet", "id", None, 2),
+        column_file("b.vector.vortex", "embedding", None, 2),
+        column_file("copied.parquet", "id", Some(0), 2),
+    ]
+    .into_iter()
+    .map(|file| ManifestEntry::new(FileKind::Add, vec![], 0, -1, file, 2))
+    .collect();
+    let (assigned, next) = row_tracking::assign_row_tracking(1, 0, entries).unwrap();
+    let starts: Vec<_> = assigned.iter().map(|e| e.file().first_row_id).collect();
+    assert_eq!(starts, [Some(2), Some(4), Some(4), Some(0)]);
+    assert_eq!(next, 6);
+}
+
+fn preassigned_append(name: &str, first: i64) -> CommitMessage {
+    let mut file = test_data_file(name, 2);
+    file.file_source = Some(0);
+    file.first_row_id = Some(first);
+    CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file])
+}
+
+#[tokio::test]
+async fn preassigned_appends_fill_gaps_below_next_row_id() {
+    for evolution in [false, true] {
+        let io = test_file_io();
+        let path = format!("memory:/row-id-gap-{evolution}");
+        setup_dirs(&io, &path).await;
+        let commit = if evolution {
+            setup_data_evolution_commit(&io, &path)
+        } else {
+            setup_row_tracking_commit(&io, &path)
+        };
+        commit
+            .commit(vec![preassigned_append("high.parquet", 5)])
+            .await
+            .unwrap();
+        if evolution {
+            // A DML writer referencing a missing range still has to fail.
+            let mut update = preassigned_append("stale.parquet", 0);
+            update.check_from_snapshot = Some(1);
+            assert!(matches!(
+                commit.commit(vec![update]).await,
+                Err(crate::Error::RowIdExistenceConflict { .. })
+            ));
+        }
+        commit
+            .commit(vec![preassigned_append("low.parquet", 0)])
+            .await
+            .unwrap();
+        let latest = latest_snapshot(&io, &path).await.unwrap();
+        assert_eq!(latest.next_row_id(), Some(7));
+        let entries = active_entries(&io, &path, &latest).await;
+        let mut starts: Vec<_> = entries.iter().map(|e| e.file().first_row_id).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, [Some(0), Some(5)]);
+    }
+}
+
+fn global_index_message(first: i64) -> CommitMessage {
+    let mut message = CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![]);
+    let mut index = test_global_index_file("id.index", 0, first, first + 1);
+    index.index_type = "btree".into();
+    message.new_index_files.push(index);
+    message
+}
+
+#[tokio::test]
+async fn adding_a_global_index_checks_preassigned_appends_for_missing_rows() {
+    let io = test_file_io();
+    let path = "memory:/indexed-append-gap";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    commit
+        .commit(vec![preassigned_append("base.parquet", 5)])
+        .await
+        .unwrap();
+
+    // The index itself covers existing rows, but it enables append conflict checks.
+    let result = commit
+        .commit(vec![
+            preassigned_append("gap.parquet", 0),
+            global_index_message(5),
+        ])
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::RowIdExistenceConflict {
+            first_row_id: Some(0),
+            ..
+        })
+    ));
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+}
+
+#[tokio::test]
+async fn global_index_requires_rows_in_the_previous_snapshot() {
+    let io = test_file_io();
+    let path = "memory:/indexed-append-source";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    commit
+        .commit(vec![preassigned_append("base.parquet", 5)])
+        .await
+        .unwrap();
+
+    let append = preassigned_append("next.parquet", 7);
+    let error = commit
+        .commit(vec![append.clone(), global_index_message(7)])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Global index row ID existence conflict"),
+        "{error}"
+    );
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+
+    commit
+        .commit(vec![append, global_index_message(5)])
+        .await
+        .unwrap();
+    let latest = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(latest.next_row_id(), Some(9));
+    assert!(latest.index_manifest().is_some());
+}
+
+#[tokio::test]
+async fn data_evolution_reserves_new_row_ranges_before_assigning_appends() {
+    let io = test_file_io();
+    let path = "memory:/reserved-row-ids";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    let message = |files| CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, files);
+    commit
+        .commit(vec![message(vec![
+            column_file("id.parquet", "id", Some(0), 2),
+            column_file("name.parquet", "name", Some(0), 2),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!(
+        latest_snapshot(&io, path).await.unwrap().next_row_id(),
+        Some(2)
+    );
+    commit
+        .commit(vec![message(vec![
+            column_file("auto.parquet", "id", None, 3),
+            column_file("reserved.parquet", "id", Some(2), 2),
+        ])])
+        .await
+        .unwrap();
+    let latest = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(latest.next_row_id(), Some(7));
+    let entries = commit.read_delta_entries(None, &latest).await.unwrap();
+    let auto = entries
+        .iter()
+        .find(|e| e.file().file_name == "auto.parquet")
+        .unwrap();
+    assert_eq!(auto.file().first_row_id, Some(4));
+    let stale = message(vec![column_file("stale.parquet", "name", Some(1), 2)]);
+    assert!(commit
+        .commit(vec![stale])
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Row ID conflict"));
+}
+
+#[tokio::test]
+async fn preassigned_appends_preserve_indexes_on_existing_rows() {
+    for action in ["THROW_ERROR", "DROP_PARTITION_INDEX"] {
+        let io = test_file_io();
+        let path = format!("memory:/indexed-append-{action}");
+        setup_dirs(&io, &path).await;
+        let table = test_data_evolution_table(&io, &path).copy_with_options(HashMap::from([(
+            "global-index.column-update-action".into(),
+            action.into(),
+        )]));
+        let commit = TableCommit::new(table, "test-user".into());
+        let message = |files| CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, files);
+        let mut base = test_data_file("base.parquet", 10);
+        base.file_source = Some(0);
+        base.first_row_id = Some(2);
+        commit.commit(vec![message(vec![base])]).await.unwrap();
+        let mut indexes = message(vec![]);
+        let mut index = test_global_index_file("id.index", 0, 2, 11);
+        index.index_type = "btree".into();
+        indexes.new_index_files.push(index);
+        commit.commit(vec![indexes]).await.unwrap();
+        let indexed = latest_snapshot(&io, &path).await.unwrap();
+        assert!(indexed.index_manifest().is_some());
+
+        // Only name changes on existing rows. Appends on either side of
+        // [2, 12) must not invalidate the index on id.
+        commit
+            .commit(vec![message(vec![
+                column_file("update.parquet", "name", Some(2), 10),
+                column_file("low.parquet", "id", Some(0), 2),
+                column_file("id.parquet", "id", Some(12), 2),
+                column_file("name.parquet", "name", Some(12), 2),
+            ])])
+            .await
+            .unwrap();
+        let latest = latest_snapshot(&io, &path).await.unwrap();
+        assert_eq!(latest.next_row_id(), Some(14));
+        assert_eq!(latest.index_manifest(), indexed.index_manifest());
+
+        let update = column_file("update-id.parquet", "id", Some(2), 10);
+        let result = commit.commit(vec![message(vec![update])]).await;
+        if action == "THROW_ERROR" {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("globally indexed columns"),
+                "{err}"
+            );
+        } else {
+            result.unwrap();
+            let latest = latest_snapshot(&io, &path).await.unwrap();
+            assert!(latest.index_manifest().is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn row_tracking_dedicated_updates_require_one_complete_normal_range() {
     // The latest snapshot may contain two adjacent normal ranges after another
