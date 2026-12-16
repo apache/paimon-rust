@@ -48,9 +48,22 @@ fn make_path(parent: &str, child: &str) -> String {
     format!("{parent}/{child}")
 }
 
+fn is_local_file_warehouse(warehouse: &str) -> bool {
+    // Check the raw URI: URL parsing turns file:relative into file:///relative.
+    // Keep localhost for PyPaimon, but reject other authorities like Java FileIO.
+    match warehouse.strip_prefix("file://") {
+        Some(rest) => {
+            rest.is_empty()
+                || rest.starts_with('/')
+                || crate::io::localhost_file_uri_path(warehouse).is_some()
+        }
+        None => warehouse.starts_with("file:/"),
+    }
+}
+
 fn resolve_warehouse(warehouse: &str) -> Result<String> {
     let path = Path::new(warehouse);
-    if warehouse.is_empty() || path.is_absolute() {
+    if path.is_absolute() {
         return Ok(warehouse.to_owned());
     }
 
@@ -61,7 +74,9 @@ fn resolve_warehouse(warehouse: &str) -> Result<String> {
         .split_once(':')
         .filter(|(prefix, _)| !prefix.contains('/'))
     {
-        if !url::Url::parse(warehouse).is_ok_and(|url| url.scheme().eq_ignore_ascii_case(scheme)) {
+        if !url::Url::parse(warehouse).is_ok_and(|url| url.scheme().eq_ignore_ascii_case(scheme))
+            || (scheme.eq_ignore_ascii_case("file") && !is_local_file_warehouse(warehouse))
+        {
             return Err(Error::ConfigInvalid {
                 message: format!("Invalid warehouse URI: {warehouse}"),
             });
@@ -69,20 +84,34 @@ fn resolve_warehouse(warehouse: &str) -> Result<String> {
         return Ok(warehouse.to_owned());
     }
 
-    // Normalize dot segments like Java Path. The warehouse may not exist
-    // yet, and OpenDAL rejects paths that still contain `..`.
-    let mut root = std::env::current_dir().map_err(|err| Error::ConfigInvalid {
-        message: format!("Cannot resolve warehouse {warehouse}: {err}"),
-    })?;
+    // Java CatalogFactory rejects an empty normalized path (e.g. a/..).
+    // Keep leading parents separate until we resolve against the working directory.
+    let mut parents = 0;
+    let mut parts = Vec::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                root.pop();
+                if parts.pop().is_none() {
+                    parents += 1;
+                }
             }
-            _ => root.push(component),
+            _ => parts.push(component),
         }
     }
+    if parents == 0 && parts.is_empty() {
+        return Err(Error::ConfigInvalid {
+            message: "Warehouse path is empty after normalization".into(),
+        });
+    }
+
+    let mut root = std::env::current_dir().map_err(|err| Error::ConfigInvalid {
+        message: format!("Cannot resolve warehouse {warehouse}: {err}"),
+    })?;
+    for _ in 0..parents {
+        root.pop();
+    }
+    root.extend(parts);
     root.into_os_string()
         .into_string()
         .map_err(|_| Error::ConfigInvalid {
@@ -126,7 +155,8 @@ impl FileSystemCatalog {
     ///
     /// # Required Options
     /// * `warehouse` - The root warehouse path (e.g., `./warehouse`, `s3://bucket/warehouse`).
-    ///   Relative local paths are resolved when the catalog is created.
+    ///   Relative local paths are resolved when the catalog is created and must not
+    ///   normalize to an empty path. File URIs must be absolute and may use `localhost`.
     ///
     /// # Example
     /// ```ignore
@@ -1110,14 +1140,38 @@ mod tests {
 
     #[test]
     fn relative_warehouse_resolves_leading_parent() {
-        let mut options = Options::new();
-        options.set(CatalogOptions::WAREHOUSE, "../warehouse");
-        let catalog = FileSystemCatalog::new(options).unwrap();
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(
-            Path::new(catalog.warehouse()),
-            cwd.parent().unwrap().join("warehouse")
+        let parent = cwd.parent().unwrap();
+        let name = cwd.file_name().unwrap().to_str().unwrap();
+        for (warehouse, expected) in [
+            ("../warehouse".to_owned(), parent.join("warehouse")),
+            ("../missing/..".to_owned(), parent.to_path_buf()),
+            (format!("../{name}"), cwd.clone()),
+        ] {
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, warehouse);
+            let catalog = FileSystemCatalog::new(options).unwrap();
+            assert_eq!(Path::new(catalog.warehouse()), expected);
+        }
+    }
+
+    fn assert_invalid_warehouse(warehouse: &str) {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, warehouse);
+        assert!(
+            matches!(
+                FileSystemCatalog::new(options),
+                Err(Error::ConfigInvalid { .. })
+            ),
+            "expected an invalid warehouse for {warehouse:?}"
         );
+    }
+
+    #[test]
+    fn warehouse_must_not_normalize_to_an_empty_path() {
+        for warehouse in ["", ".", "./", "a/..", "./a/b/../.."] {
+            assert_invalid_warehouse(warehouse);
+        }
     }
 
     #[test]
@@ -1129,15 +1183,25 @@ mod tests {
             " file:///wh",
             "fi\tle:///wh",
         ] {
-            let mut options = Options::new();
-            options.set(CatalogOptions::WAREHOUSE, warehouse);
-            assert!(
-                matches!(
-                    FileSystemCatalog::new(options),
-                    Err(Error::ConfigInvalid { .. })
-                ),
-                "expected an invalid warehouse scheme for {warehouse}"
-            );
+            assert_invalid_warehouse(warehouse);
+        }
+    }
+
+    #[test]
+    fn file_warehouse_requires_an_absolute_local_path() {
+        for warehouse in [
+            "file:",
+            "file:warehouse",
+            "file:./warehouse",
+            "file:../warehouse",
+            "FILE:relative",
+            "file://myhost/path",
+            "file://myhost",
+            "file://localhost.example/warehouse",
+            "file://localhost:1234/warehouse",
+            "file://user@localhost/warehouse",
+        ] {
+            assert_invalid_warehouse(warehouse);
         }
     }
 
@@ -1145,7 +1209,10 @@ mod tests {
     fn warehouse_preserves_absolute_paths_and_uris() {
         for warehouse in [
             "/tmp/local warehouse",
+            "file:/tmp/local warehouse",
             "file:///tmp/local warehouse",
+            "file://localhost/tmp/warehouse",
+            "file://LocalHost/tmp/warehouse",
             "memory:/warehouse",
             "s3://bucket/a/../warehouse",
         ] {
