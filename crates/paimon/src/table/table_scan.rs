@@ -22,6 +22,7 @@
 
 use super::bucket_filter::{compute_target_buckets, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
+use super::dedicated_format_file_writer::is_blob_or_video_file_name;
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
 use super::global_index_scanner::RowRangeIndex;
@@ -259,7 +260,7 @@ async fn read_all_manifest_entries(
     schema_fields: &[DataField],
     key_fields: &[String],
     bucket_selector: Option<&BucketSelector>,
-    selected_bucket: Option<i32>,
+    selection: Option<&ScanSplitSelection>,
     row_range_index: Option<&RowRangeIndex>,
     manifest_sidecar_enabled: bool,
     manifest_parallelism: usize,
@@ -311,6 +312,10 @@ async fn read_all_manifest_entries(
     scan_stats.manifest_files_after_partition_pruning = manifest_files.len();
 
     // Incremental validation must see DELETE entries before physical bucket selection.
+    let selected_bucket = selection.and_then(|s| s.selected_bucket);
+    let restored_buckets = selection
+        .filter(|_| created_since.is_some())
+        .and_then(|s| s.restored_buckets.as_deref());
     let manifest_bucket = selected_bucket.filter(|_| !incremental);
     retain_manifest_buckets(
         &mut manifest_files,
@@ -328,6 +333,8 @@ async fn read_all_manifest_entries(
     }
 
     let manifest_path_prefix = format!("{}/{}", table_path.trim_end_matches('/'), MANIFEST_DIR);
+    let zone = created_since.map(|_| jiff::tz::TimeZone::system());
+    let creation_filter = created_since.zip(zone.as_ref());
     let shared_cache = SharedSchemaCache::new();
     let (all_entries, mut counters) = futures::stream::iter(manifest_files)
         .map(|meta| {
@@ -364,6 +371,11 @@ async fn read_all_manifest_entries(
                         // Bucket filter (negative bucket = unassigned)
                         if (has_primary_keys && !scan_all_files && bucket < 0)
                             || manifest_bucket.is_some_and(|id| id != bucket)
+                            || restored_buckets.is_some_and(|buckets| {
+                                !buckets
+                                    .get(partition_bytes)
+                                    .is_some_and(|ids| ids.contains(&bucket))
+                            })
                         {
                             counters.pruned_by_bucket += 1;
                             return false;
@@ -394,6 +406,22 @@ async fn read_all_manifest_entries(
                     if skip_level_zero && has_primary_keys && entry.file().level == 0 {
                         counters.pruned_by_level += 1;
                         continue;
+                    }
+                    // Java applies the manifest entry filter before file statistics.
+                    if let Some((since, zone)) = creation_filter {
+                        let file = entry.file();
+                        let time =
+                            file.creation_time_epoch_millis_in_zone(zone)?
+                                .ok_or_else(|| crate::Error::DataInvalid {
+                                    message: format!(
+                                        "Missing creation time for data file '{}'",
+                                        file.file_name
+                                    ),
+                                    source: None,
+                                })?;
+                        if time < since {
+                            continue;
+                        }
                     }
                     if (!data_predicates.is_empty() || !key_predicates.is_empty())
                         && !super::stats_filter::predicates_reference_unwritten_partitions(
@@ -449,25 +477,6 @@ async fn read_all_manifest_entries(
     } else {
         merge_manifest_entries(all_entries)
     };
-    // Filter live files, after reconciling ADD/DELETE entries and before
-    // split packing or limit pushdown. Java requires a creation time for this filter.
-    if let Some(since) = created_since {
-        let zone = jiff::tz::TimeZone::system();
-        let mut selected = Vec::with_capacity(all_entries.len());
-        for entry in all_entries {
-            let file = entry.file();
-            let time = file
-                .creation_time_epoch_millis_in_zone(&zone)?
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!("Missing creation time for data file '{}'", file.file_name),
-                    source: None,
-                })?;
-            if time >= since {
-                selected.push(entry);
-            }
-        }
-        all_entries = selected;
-    }
     let manifest_entries_after_merge = all_entries.len();
     if let Some(index) = row_range_index {
         let before = all_entries.len();
@@ -949,8 +958,7 @@ fn is_vector_store_file_name(file_name: &str) -> bool {
 }
 
 fn is_normal_data_file(file: &DataFileMeta) -> bool {
-    !crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
-        && !is_vector_store_file_name(&file.file_name)
+    !is_blob_or_video_file_name(&file.file_name) && !is_vector_store_file_name(&file.file_name)
 }
 
 type DataFileFieldIdsCache = HashMap<(i64, Option<Vec<String>>), HashSet<i32>>;
@@ -1094,15 +1102,15 @@ async fn prune_data_evolution_group_by_read_fields(
         }
     }
 
-    if keep.is_empty() {
-        keep.push(data_evolution_representative_file(&group)?);
-    } else if keep.iter().any(|idx| !is_normal_data_file(&group[*idx]))
-        && !keep.iter().any(|idx| is_normal_data_file(&group[*idx]))
+    // A window can select only BLOB columns. Their reader validates the
+    // common row range. Vector segments still require a normal anchor.
+    if keep.is_empty()
+        || (!keep.iter().any(|idx| is_normal_data_file(&group[*idx]))
+            && !group
+                .iter()
+                .all(|file| is_blob_or_video_file_name(&file.file_name)))
     {
-        let representative_idx = data_evolution_representative_file(&group)?;
-        if !keep.contains(&representative_idx) {
-            keep.push(representative_idx);
-        }
+        keep.push(data_evolution_representative_file(&group)?);
     }
 
     if sequence_idx.is_some() {
@@ -1425,6 +1433,7 @@ impl<'a> TableScan<'a> {
                     shard: scan.shard(),
                     bucket_filter: scan.bucket_filter().cloned(),
                     selected_bucket: scan.selected_bucket(),
+                    restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
@@ -1494,6 +1503,7 @@ impl<'a> TableScan<'a> {
                             shard: Some((index, count)),
                             bucket_filter: None,
                             selected_bucket: None,
+                            restored_buckets: None,
                             only_real_buckets: false,
                             snapshot_mode: None,
                             snapshot_levels: None,
@@ -1569,6 +1579,7 @@ impl<'a> TableScan<'a> {
                     shard: None,
                     bucket_filter: scan.bucket_filter().cloned(),
                     selected_bucket: scan.selected_bucket(),
+                    restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
@@ -1817,6 +1828,7 @@ struct ScanSplitSelection {
     shard: Option<(usize, usize)>,
     bucket_filter: Option<BucketFilter>,
     selected_bucket: Option<i32>,
+    restored_buckets: Option<Arc<HashMap<Vec<u8>, HashSet<i32>>>>,
     only_real_buckets: bool,
     snapshot_mode: Option<SnapshotScanMode>,
     snapshot_levels: Option<std::ops::RangeInclusive<i32>>,
@@ -2101,17 +2113,16 @@ impl<'a> PaimonTableScan<'a> {
             return Ok((Some(head), Some(time)));
         }
         let manager = self.table.snapshot_manager();
-        let Some(first) = manager.earliest_snapshot_id().await? else {
+        let Some(earliest) = manager.earliest_snapshot_through(head.id()).await? else {
             return Ok((Some(head), Some(time)));
         };
-        let earliest = manager.get_snapshot(first).await?;
         if (earliest.time_millis() as i64) > time {
             return Ok((Some(head), Some(time)));
         }
         if earliest.time_millis() as i64 == time {
             return Ok((Some(earliest), None));
         }
-        let ids = manager.retained_ids(first, head.id()).await?;
+        let ids = manager.retained_ids(earliest.id(), head.id()).await?;
         if let Some(id) = manager
             .first_id_at_or_after_in(&ids, time)
             .await?
@@ -2445,6 +2456,13 @@ impl<'a> PaimonTableScan<'a> {
         options.validate_data_file_path_directory()
     }
 
+    fn can_shard_pk_files(&self) -> crate::Result<bool> {
+        let options = self.table.schema().core_options();
+        let engine = options.merge_engine()?;
+        Ok(engine != crate::spec::MergeEngine::SparseUpdate
+            && (options.deletion_vectors_enabled() || engine == crate::spec::MergeEngine::FirstRow))
+    }
+
     /// Filter before split grouping and LIMIT. In particular, file-name shards
     /// cannot be selected from packed splits: one split can contain files owned
     /// by several workers. Keep chunk-shuffle input complete until shuffling.
@@ -2467,11 +2485,7 @@ impl<'a> PaimonTableScan<'a> {
         // Follow-up physical events and ordinary raw scans retain Java's
         // SplitGenerator.alwaysRawConvertible file-name distribution.
         let by_file_name = if has_primary_keys {
-            !initial_state
-                && !includes_level_zero
-                && options.merge_engine()? != crate::spec::MergeEngine::SparseUpdate
-                && (options.deletion_vectors_enabled()
-                    || options.merge_engine()? == crate::spec::MergeEngine::FirstRow)
+            !initial_state && !includes_level_zero && self.can_shard_pk_files()?
         } else {
             !options.data_evolution_enabled()
         };
@@ -2632,7 +2646,7 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().fields(),
             &key_fields,
             bucket_selector.as_ref(),
-            self.selected_bucket(),
+            self.split_selection.as_deref(),
             row_range_index,
             core_options.manifest_sidecar_enabled(),
             core_options.scan_manifest_parallelism()?,

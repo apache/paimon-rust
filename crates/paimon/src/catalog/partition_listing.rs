@@ -20,6 +20,7 @@
 //! Used as the catalog-side fallback when a backend doesn't track partitions
 //! (e.g. `FileSystemCatalog`, or `RESTCatalog` against a non-metastore server).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -221,7 +222,24 @@ impl SlimPartitionAggregator for PartitionListingAggregator {
 }
 
 pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSystemPartitionEntry>> {
-    CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
+    let options = table.schema().core_options();
+    options.ensure_read_authorized()?;
+    if options.incremental_or_creation_time_option().is_some() {
+        let plan = table.new_read_builder().new_scan().plan_files().await?;
+        let mut totals = BTreeMap::<_, PartitionEntryAccum>::new();
+        let zone = jiff::tz::TimeZone::system();
+        for entry in plan.files() {
+            let file = entry.file();
+            totals.entry(entry.partition().to_vec()).or_default().add(
+                file.row_count,
+                file.file_size,
+                entry.total_buckets(),
+                file.creation_time,
+                &zone,
+            )?;
+        }
+        return partition_entries(totals);
+    }
     let Some(snapshot) = table.resolve_read_snapshot().await? else {
         return Ok(Vec::new());
     };
@@ -260,6 +278,12 @@ async fn aggregate_partition_manifests(
         retained_add_budget,
     )
     .await?;
+    partition_entries(totals)
+}
+
+fn partition_entries(
+    totals: BTreeMap<Vec<u8>, PartitionEntryAccum>,
+) -> Result<Vec<FileSystemPartitionEntry>> {
     totals
         .into_iter()
         .map(|(bytes, accum)| {

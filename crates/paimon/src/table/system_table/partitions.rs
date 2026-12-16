@@ -28,9 +28,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use jiff::tz::TimeZone;
 
 use crate::catalog::{list_partition_entries, FileSystemPartitionEntry};
-use crate::spec::{
-    BinaryRow, CoreOptions, DataField, Datum, FileKind, IndexManifest, IndexManifestEntry,
-};
+use crate::spec::{BinaryRow, DataField, Datum, FileKind, IndexManifest, IndexManifestEntry};
 use crate::table::Table;
 use crate::Result;
 
@@ -69,20 +67,25 @@ pub(super) fn partitions_schema() -> SchemaRef {
 }
 
 pub(super) async fn read(table: &Table, projection: Option<&[usize]>) -> Result<RecordBatch> {
-    // Resolve once: files and deletion-vector counts must describe the same commit.
-    let snapshot = table.resolve_read_snapshot().await?;
-    let pinned = table.copy_with_pinned_snapshot(snapshot.as_ref());
-    let entries = list_partition_entries(&pinned).await?;
+    // Java PartitionsTable uses time travel or latest for deletion counts.
+    // A startup window applies only to the partition entries themselves.
+    let options = table.schema().core_options();
+    let pinned;
+    let source = if options.incremental_or_creation_time_option().is_some() {
+        table
+    } else {
+        let snapshot = table.resolve_read_snapshot().await?;
+        pinned = table.copy_with_pinned_snapshot(snapshot.as_ref());
+        &pinned
+    };
+    let entries = list_partition_entries(source).await?;
     let needs_deletions = projection.is_none_or(|columns| columns.contains(&DELETED_RECORD_COUNT));
-    let deletions = if needs_deletions
-        && CoreOptions::new(table.schema().options()).deletion_vectors_enabled()
-    {
-        deleted_record_counts(&pinned).await?
+    let deletions = if needs_deletions && options.deletion_vectors_enabled() {
+        deleted_record_counts(source).await?
     } else {
         HashMap::new()
     };
     let fields = table.schema().partition_fields();
-    let options = CoreOptions::new(table.schema().options());
     partition_batch(
         entries,
         &fields,

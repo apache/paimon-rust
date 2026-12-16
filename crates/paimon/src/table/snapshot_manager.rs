@@ -264,6 +264,24 @@ impl SnapshotManager {
         try_join_all(ids.into_iter().map(|id| self.get_snapshot(id))).await
     }
 
+    /// Expiration may remove the earliest snapshot between checking the hint
+    /// and opening the file. Never advance beyond the scan's captured head.
+    pub(super) async fn earliest_snapshot_through(
+        &self,
+        head: i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        let Some(mut id) = self.earliest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        while id <= head {
+            match self.get_snapshot(id).await {
+                Err(crate::Error::SnapshotNotExist { .. }) if id < head => id += 1,
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
+    }
+
     /// Get a snapshot by id.
     pub async fn get_snapshot(&self, snapshot_id: i64) -> crate::Result<Snapshot> {
         let snapshot_path = self.snapshot_path(snapshot_id);

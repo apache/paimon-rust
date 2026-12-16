@@ -574,3 +574,253 @@ async fn tag_bounds_reject_invalid_tag_to_snapshot_boolean() {
         );
     }
 }
+
+#[tokio::test]
+async fn partition_listing_uses_the_same_window_as_row_and_file_plans() {
+    use paimon::catalog::Identifier;
+    use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut options = Options::new();
+    options.set(
+        CatalogOptions::WAREHOUSE,
+        tmp.path().to_string_lossy().to_string(),
+    );
+    let catalog = FileSystemCatalog::new(options).unwrap();
+    catalog
+        .create_database("default", true, HashMap::new())
+        .await
+        .unwrap();
+    for (name, key, value, expected) in [
+        ("window_parts", "incremental-between", "1,2", 1),
+        (
+            "creation_parts",
+            "scan.file-creation-time-millis",
+            "9223372036854775807",
+            0,
+        ),
+    ] {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .partition_keys(["value"])
+            .option("write-only", "true")
+            .option(key, value)
+            .build()
+            .unwrap();
+        let id = Identifier::new("default", name);
+        catalog.create_table(&id, schema, false).await.unwrap();
+        let t = catalog.get_table(&id).await.unwrap();
+        for i in 1..=2 {
+            write_batch(&t, &make_batch(vec![i], vec![i])).await;
+        }
+        let table = catalog.get_table(&id).await.unwrap();
+        let scan = table.new_read_builder().new_scan();
+        assert_eq!(scan.plan().await.unwrap().splits().len(), expected);
+        assert_eq!(scan.plan_files().await.unwrap().files().len(), expected);
+        let parts = catalog.list_partitions(&id).await.unwrap();
+        let system = table
+            .new_system_read("partitions")
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .num_rows();
+        assert_eq!(parts.len(), expected, "{key}");
+        assert_eq!(system, expected, "{key}");
+        assert_eq!(table.partition_stats().await.unwrap().len(), expected);
+        if expected == 1 {
+            assert_eq!(parts[0].spec["value"], "2");
+            assert_eq!(parts[0].record_count, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_creation_time_is_checked_before_file_statistics() {
+    use paimon::spec::{Datum, PredicateBuilder};
+    let t = table("missing_time_stats", "append", "none").await;
+    let builder = t.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    write
+        .write_arrow_batch(&make_batch(vec![1, 2], vec![10, 20]))
+        .await
+        .unwrap();
+    let mut msgs = write.prepare_commit().await.unwrap();
+    msgs[0].new_files[0].creation_time = None;
+    builder.new_commit().commit(msgs).await.unwrap();
+    let t = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1".into(),
+    )]));
+    let mut builder = t.new_read_builder();
+    assert!(builder.new_scan().plan().await.is_err());
+    builder.with_filter(
+        PredicateBuilder::new(t.schema().fields())
+            .equal("id", Datum::Int(99))
+            .unwrap(),
+    );
+    let scan = builder.new_scan();
+    for error in [
+        scan.plan().await.unwrap_err(),
+        scan.plan_files().await.unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("Missing creation time"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn window_can_read_two_blob_columns_without_the_normal_file() {
+    use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray};
+    use paimon::spec::BlobType;
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("left_blob", DataType::Blob(BlobType::new()))
+        .column("right_blob", DataType::Blob(BlobType::new()))
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    let path = "memory:/de-window-blobs";
+    let (io, t) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, t.schema()).await;
+    let builder = t.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    let blob = |a: u8, b: u8| {
+        Arc::new(LargeBinaryArray::from(vec![Some(&[a][..]), Some(&[b][..])])) as ArrayRef
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+        ("left_blob", blob(1, 2)),
+        ("right_blob", blob(3, 4)),
+    ])
+    .unwrap();
+    write.write_arrow_batch(&batch).await.unwrap();
+    let mut msgs = write.prepare_commit().await.unwrap();
+    let mut second = msgs.clone();
+    msgs[0]
+        .new_files
+        .retain(|f| !f.file_name.ends_with(".blob"));
+    second[0]
+        .new_files
+        .retain(|f| f.file_name.ends_with(".blob"));
+    assert_eq!(msgs[0].new_files.len(), 1);
+    assert_eq!(second[0].new_files.len(), 2);
+    for file in &mut msgs[0].new_files {
+        file.creation_time = chrono::DateTime::from_timestamp(1_000_000_000, 0);
+    }
+    for file in &mut second[0].new_files {
+        file.first_row_id = Some(0);
+        file.creation_time = chrono::DateTime::from_timestamp(1_200_000_000, 0);
+    }
+    builder.new_commit().commit(msgs).await.unwrap();
+    builder.new_commit().commit(second).await.unwrap();
+    for (key, value, count) in [
+        ("scan.file-creation-time-millis", "0", 3),
+        ("incremental-between", "1,2", 2),
+        ("scan.file-creation-time-millis", "1100000000000", 2),
+    ] {
+        let table = t.copy_with_options(HashMap::from([(key.into(), value.into())]));
+        let mut read = table.new_read_builder();
+        read.with_projection(&["left_blob", "right_blob"]).unwrap();
+        let scan = read.new_scan();
+        let files = scan.plan_files().await.unwrap();
+        assert_eq!(files.files().len(), count);
+        let plan = scan.plan().await.unwrap();
+        let batches = read
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for (index, expected) in [(0, [1u8, 2]), (1, [3u8, 4])] {
+            let values = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<LargeBinaryArray>()
+                        .unwrap()
+                        .iter()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                [Some(&expected[..1]), Some(&expected[1..])],
+                "{key}={value}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn creation_time_retries_when_earliest_expires_before_open() {
+    use paimon::catalog::Identifier;
+    use paimon::io::{FileIOBuilder, FileIOProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug)]
+    struct Expiring {
+        op: opendal::Operator,
+        step: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl FileIOProvider for Expiring {
+        async fn create(&self, path: &str) -> paimon::Result<(opendal::Operator, String)> {
+            let path = path.strip_prefix("memory:/").unwrap();
+            if path == "window/snapshot/snapshot-1"
+                && self.step.load(Ordering::SeqCst) > 0
+                && self.step.fetch_add(1, Ordering::SeqCst) == 2
+            {
+                self.op.delete(path).await.unwrap();
+            }
+            Ok((self.op.clone(), path.to_owned()))
+        }
+    }
+    let provider = Arc::new(Expiring {
+        op: opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap(),
+        step: AtomicUsize::new(0),
+    });
+    let io = FileIOBuilder::new("memory")
+        .with_provider(provider.clone())
+        .build()
+        .unwrap();
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    let t = Table::new(
+        io.clone(),
+        Identifier::new("default", "expires"),
+        "memory:/window".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    setup_dirs(&io, t.location()).await;
+    persist_table_schema(&io, t.location(), t.schema()).await;
+    for i in 1..=3 {
+        append(&t, i * 100, vec![i as i32], vec![i as i32]).await;
+    }
+    t.snapshot_manager().write_earliest_hint(1).await.unwrap();
+    let view = t.copy_with_options(HashMap::from([(
+        "scan.creation-time-millis".into(),
+        "200".into(),
+    )]));
+    let builder = view.new_read_builder();
+    let scan = builder.new_scan();
+    assert_eq!(scan.plan().await.unwrap().snapshot_id(), Some(2));
+    // Let the EARLIEST hint check succeed, then expire snapshot 1 on open.
+    provider.step.store(1, Ordering::SeqCst);
+    let result = scan.plan().await;
+    assert!(provider.step.load(Ordering::SeqCst) >= 3);
+    assert_eq!(scan.plan().await.unwrap().snapshot_id(), Some(2));
+    assert_eq!(result.unwrap().snapshot_id(), Some(2));
+}

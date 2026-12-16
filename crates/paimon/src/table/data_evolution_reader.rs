@@ -2276,6 +2276,12 @@ async fn read_anchor_deletion_vector(
     split: &DataSplit,
     files: &[DataFileMeta],
 ) -> crate::Result<Option<DeletionVectorContext>> {
+    if !split
+        .data_deletion_files()
+        .is_some_and(|deletions| deletions.iter().any(Option::is_some))
+    {
+        return Ok(None);
+    }
     let anchor = crate::table::source::data_evolution_anchor_file(files)?;
     let Some(deletion_file) = split.deletion_file_for_data_file(anchor) else {
         return Ok(None);
@@ -2467,37 +2473,38 @@ impl PreparedMergeGroup {
             });
         }
 
-        let data_files: Vec<&DataFileMeta> = files
-            .iter()
-            .filter(|file| {
-                !is_blob_or_video_file_name(&file.file_name)
-                    && !is_vector_store_file_name(&file.file_name)
-            })
-            .collect();
-        if data_files.is_empty() {
-            return Err(Error::DataInvalid {
-                message: "Field merge split with .blob/.vector. files requires at least one normal data file".to_string(),
-                source: None,
-            });
-        }
-
-        let first_data_file = data_files[0];
-        let first_row_id = first_data_file
-            .first_row_id
-            .ok_or_else(|| Error::DataInvalid {
-                message: "All files in a field merge split should have first_row_id".to_string(),
-                source: None,
-            })?;
-        let logical_row_count = first_data_file.row_count;
-
-        for file in data_files.iter().skip(1) {
-            if file.first_row_id != Some(first_row_id) || file.row_count != logical_row_count {
+        // normalize_merge_group puts normal files first and validates their
+        // common row range. A window may select only rolled BLOB columns.
+        let (first_row_id, logical_row_count) = if is_blob_or_video_file_name(&files[0].file_name) {
+            let ranges = crate::table::merge_row_ranges(
+                files
+                    .iter()
+                    .map(blob_file_row_range)
+                    .collect::<crate::Result<_>>()?,
+            );
+            let [range] = ranges.as_slice() else {
                 return Err(Error::DataInvalid {
-                    message: "All non-blob files in a field merge split should have the same row id range".to_string(),
+                    message: "BLOB files without a normal file must cover one contiguous row range"
+                        .into(),
                     source: None,
                 });
-            }
-        }
+            };
+            (range.from(), range.count())
+        } else if is_vector_store_file_name(&files[0].file_name) {
+            return Err(Error::DataInvalid {
+                message:
+                    "Field merge split with vector files requires at least one normal data file"
+                        .into(),
+                source: None,
+            });
+        } else {
+            (
+                files[0]
+                    .first_row_id
+                    .expect("validated by normalize_merge_group"),
+                files[0].row_count,
+            )
+        };
 
         Ok(Self {
             files,
@@ -2675,27 +2682,21 @@ fn build_source_plan_with_row_id_pushdown(
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
     let mut blob_source_indices: HashMap<i32, usize> = HashMap::new();
-    let mut expected_blob_row_count: Option<i64> = None;
     let mut normal_sources: Vec<(usize, Vec<DataField>)> = Vec::new();
 
     for (file_idx, file) in prepared_group.files.iter().enumerate() {
         let info = &file_infos[file_idx];
         if is_blob_or_video_file_name(&file.file_name) {
             let field_id = resolve_blob_field_id(file, info)?;
-            let expected_row_count = expected_blob_row_count.ok_or_else(|| Error::DataInvalid {
-                message: format!(
-                    "Blob file '{}' must be ordered after a non-blob data file",
-                    file.file_name
-                ),
-                source: None,
-            })?;
-
             let source_idx = if let Some(&existing_idx) = blob_source_indices.get(&field_id) {
                 existing_idx
             } else {
                 let source_idx = sources.len();
                 sources.push(FieldSource::BlobBunch {
-                    bunch: BlobBunch::new(prepared_group.first_row_id, expected_row_count),
+                    bunch: BlobBunch::new(
+                        prepared_group.first_row_id,
+                        prepared_group.logical_row_count,
+                    ),
                     read_fields: Vec::new(),
                 });
                 blob_source_indices.insert(field_id, source_idx);
@@ -2725,10 +2726,7 @@ fn build_source_plan_with_row_id_pushdown(
                 }
                 continue;
             }
-            // A vector file is a column provider only; unlike a normal data file it does
-            // NOT update `expected_blob_row_count` (it must not anchor a following blob's
-            // row count). Segments sharing the same (schema_id, format, normalized
-            // write cols) key aggregate into one bunch.
+            // Segments with the same schema, format and write columns form one bunch.
             let normalized =
                 info.normalized_write_cols
                     .clone()
@@ -2786,7 +2784,6 @@ fn build_source_plan_with_row_id_pushdown(
                 }
             }
         } else {
-            expected_blob_row_count = Some(file.row_count);
             let source_idx = sources.len();
             if nested_enabled {
                 let effective_fields = info.data_fields.as_deref().unwrap_or(table_fields);
@@ -2929,7 +2926,11 @@ fn build_source_plan_with_row_id_pushdown(
         {
             bunch.finalize()?;
             if !read_fields.is_empty() && !row_id_pushdown {
-                bunch.validate_anchor_bounds()?;
+                if is_blob_or_video_file_name(&prepared_group.files[0].file_name) {
+                    bunch.validate_logical_range()?;
+                } else {
+                    bunch.validate_anchor_bounds()?;
+                }
             }
         }
     }

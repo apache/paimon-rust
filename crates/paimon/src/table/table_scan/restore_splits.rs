@@ -59,14 +59,7 @@ impl RestoreSource {
             if !incremental || contains_events(&events, splits, snapshot.id(), primary_key) {
                 return Ok((Self::Stream, events));
             }
-            let window = base
-                .configured_incremental_scan(Some(snapshot))
-                .await?
-                .ok_or_else(mismatch)?;
-            let lists = window
-                .restored_event_manifest_lists(snapshot)
-                .await?
-                .ok_or_else(mismatch)?;
+            let lists = Self::batch_event_lists(base, scan, snapshot, splits).await?;
             Self::BatchEvents(lists)
         } else {
             if incremental {
@@ -78,10 +71,109 @@ impl RestoreSource {
                     "transported splits do not match the creation-time selection",
                 ));
             }
-            Self::Snapshot(since)
+            // Only the new EARLIEST can be ambiguous: before expiration it
+            // may have been the first snapshot at or after the requested time.
+            // Explicit file-time cutoffs are never affected by retention.
+            let mut cutoff = since;
+            if let Some(time) =
+                since.filter(|time| snapshot.id() > 1 && snapshot.time_millis() as i64 > *time)
+            {
+                if base
+                    .table
+                    .schema()
+                    .core_options()
+                    .scan_creation_time_millis()?
+                    .is_some()
+                    && base.table.snapshot_manager().earliest_snapshot_id().await?
+                        == Some(snapshot.id())
+                    && contains_older_file(splits, snapshot.id(), time)?
+                {
+                    cutoff = None;
+                }
+            }
+            Self::Snapshot(cutoff)
         };
         let plan = source.plan(scan, snapshot).await?;
         Ok((source, plan))
+    }
+
+    async fn batch_event_lists(
+        base: &PaimonTableScan<'_>,
+        scan: &PaimonTableScan<'_>,
+        snapshot: &Snapshot,
+        splits: &[DataSplit],
+    ) -> crate::Result<Vec<String>> {
+        let mismatch = || {
+            super::super::query_auth::unsupported(
+                "transported splits do not match the incremental window",
+            )
+        };
+        let window = base
+            .configured_incremental_scan(Some(snapshot))
+            .await?
+            .ok_or_else(mismatch)?;
+        let range = window.restored_event_ids(snapshot).ok_or_else(mismatch)?;
+        let options = base.table.schema().core_options();
+        let manager = base.table.snapshot_manager();
+        // Only tags and equal start times have an ambiguous lower bound.
+        // For a fixed range, read the event manifests just once.
+        let start_time = options
+            .incremental_timestamp_window()?
+            .map(|(start, _)| start);
+        let fixed_start = if let Some(time) = start_time {
+            manager.get_snapshot(*range.start()).await?.time_millis() as i64 > time
+        } else {
+            options.incremental_between()?.is_some_and(|(start, end)| {
+                start.parse::<i64>().ok() == Some(range.start() - 1)
+                    && end.parse::<i64>().ok() == Some(snapshot.id())
+            })
+        };
+        if fixed_start {
+            return window.event_manifest_lists(snapshot).await;
+        }
+        // Walk backwards to the oldest supplied event. All commits strictly
+        // after the lower timestamp must still participate in PK merging.
+        let mut pending: HashSet<_> = splits
+            .iter()
+            .filter(|s| s.is_streaming() && s.snapshot_id() == snapshot.id())
+            .flat_map(DataSplit::data_files)
+            .map(|file| file.file_name.as_str())
+            .collect();
+        let mut lists = Vec::new();
+        let mut probe = scan.clone();
+        probe.incremental_split_mode = Some(IncrementalSplitMode::Batch);
+        for id in range.rev() {
+            let prior;
+            let event = if id == snapshot.id() {
+                snapshot
+            } else {
+                prior = manager.get_snapshot(id).await?;
+                &prior
+            };
+            if pending.is_empty()
+                && start_time.is_none_or(|time| event.time_millis() as i64 <= time)
+            {
+                break;
+            }
+            if let Some(name) = window.event_manifest_list(event)? {
+                lists.push(name.to_owned());
+                let entries = probe
+                    .read_filtered_manifest_entries(
+                        ManifestListSource::IncrementalList(name),
+                        None,
+                        &mut ScanStats::default(),
+                    )
+                    .await?;
+                for entry in entries {
+                    pending.remove(entry.file().file_name.as_str());
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return Err(mismatch());
+        }
+        lists.reverse();
+        Ok(lists)
     }
 
     async fn plan(&self, scan: &PaimonTableScan<'_>, snapshot: &Snapshot) -> crate::Result<Plan> {
@@ -149,6 +241,23 @@ fn contains_events(plan: &Plan, splits: &[DataSplit], id: i64, primary_key: bool
         })
 }
 
+fn contains_older_file(splits: &[DataSplit], id: i64, time: i64) -> crate::Result<bool> {
+    let zone = jiff::tz::TimeZone::system();
+    for file in splits
+        .iter()
+        .filter(|s| !s.is_streaming() && s.snapshot_id() == id)
+        .flat_map(DataSplit::data_files)
+    {
+        if file
+            .creation_time_epoch_millis_in_zone(&zone)?
+            .is_none_or(|created| created < time)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn preserves_merge(split: &DataSplit, group: &DataSplit) -> bool {
     group.raw_convertible()
         || (!split.raw_convertible()
@@ -214,19 +323,28 @@ pub(super) async fn validate(
                 s.snapshot_id() == split.snapshot_id()
                     && s.data_files().iter().any(|file| file.level == 0)
             });
+            // Only the transported partition/bucket pairs can supply inputs.
+            // Other buckets may contain legacy files without creation times.
+            let mut buckets = HashMap::<_, HashSet<_>>::new();
+            for s in splits
+                .iter()
+                .filter(|s| (s.snapshot_id(), s.is_streaming()) == key)
+            {
+                buckets
+                    .entry(s.partition().to_serialized_bytes())
+                    .or_default()
+                    .insert(s.bucket());
+            }
             let fields = scan.table.schema().partition_fields();
             if !fields.is_empty() {
-                // An unrelated partition may contain legacy files without
-                // creation times. Only these partitions can supply inputs.
                 scan.partition_filter = Some(PartitionFilter::from_partition_set(
-                    splits
-                        .iter()
-                        .filter(|s| (s.snapshot_id(), s.is_streaming()) == key)
-                        .map(|s| s.partition().to_serialized_bytes())
-                        .collect(),
+                    buckets.keys().cloned().collect(),
                     &fields,
                 )?);
             }
+            scan.split_selection
+                .get_or_insert_with(Default::default)
+                .restored_buckets = Some(Arc::new(buckets));
             // A reader can consume a broader plan. Keep its complete inventory
             // separate from the groups required after safe key pruning.
             let projected = scan.clone();
@@ -245,6 +363,11 @@ pub(super) async fn validate(
             entry.insert((plan, required));
         }
         let (plan, required) = &plans[&key];
+        // First-row and deletion-vector event scans can distribute raw
+        // files individually even when their primary key ranges overlap.
+        let file_sharded_events = split.is_streaming()
+            && !base.table.schema().primary_keys().is_empty()
+            && base.can_shard_pk_files()?;
         let candidates: Vec<_> = plan
             .splits()
             .iter()
@@ -314,7 +437,8 @@ pub(super) async fn validate(
                         "transported split omits required column files or their row merging",
                     ));
                 }
-            } else if !preserves_merge(split, source)
+            } else if !file_sharded_events
+                && !preserves_merge(split, source)
                 && !required.as_ref().is_some_and(|plan| {
                     plan.splits().iter().any(|group| {
                         group.partition() == split.partition()

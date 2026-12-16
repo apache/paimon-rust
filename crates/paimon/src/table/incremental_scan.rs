@@ -26,13 +26,13 @@ async fn timestamp_snapshot_range(
     end: i64,
     captured_end: Option<&Snapshot>,
 ) -> crate::Result<Option<(i64, i64)>> {
-    let Some(earliest_id) = manager.earliest_snapshot_id().await? else {
-        return Ok(None);
-    };
-    let earliest = manager.get_snapshot(earliest_id).await?;
     let Some(latest) = manager.get_latest_snapshot().await? else {
         return Ok(None);
     };
+    let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
+        return Ok(None);
+    };
+    let earliest_id = earliest.id();
     if end < start {
         return Err(crate::Error::DataInvalid {
             message: format!("Ending timestamp {end} should be >= starting timestamp {start}"),
@@ -44,27 +44,35 @@ async fn timestamp_snapshot_range(
     }
     // Fast-forward can leave a prefix of old snapshots on disk. Search the
     // same retained history for both bounds, including ties at EARLIEST.
-    let mut ids = manager.retained_ids(earliest_id, latest.id()).await?;
-    let mut end_id = manager
-        .earlier_or_equal_in(&ids, end)
-        .await?
-        .map_or(latest.id(), |snapshot| snapshot.id());
-    if let Some(snapshot) = captured_end {
-        if snapshot.id() < earliest_id || snapshot.time_millis() as i64 > end {
+    let last = captured_end.unwrap_or(&latest);
+    if last.id() < earliest_id
+        || last.id() > latest.id()
+        || (captured_end.is_some() && last.time_millis() as i64 > end)
+    {
+        return Ok(None);
+    }
+    let ids = manager.retained_ids(earliest_id, last.id()).await?;
+    if captured_end.is_some() {
+        // SPLIT_V1 has the resolved end, but not the history length that
+        // determined Java's exact binary-search hit. The first equal commit
+        // is always excluded. Later ties may contain transported events.
+        let Some(first) = manager.first_id_at_or_after_in(&ids, start).await? else {
+            return Ok(None);
+        };
+        if first > last.id() {
             return Ok(None);
         }
-        // Keep the original upper bound after an append. For a closed
-        // window preserve the full search interval when it still resolves
-        // to that bound: Java's binary search stops at its first exact hit.
-        if snapshot.id() != end_id {
-            end_id = snapshot.id();
-            ids.retain(|id| *id <= end_id);
-        }
+        let equal = manager.get_snapshot(first).await?.time_millis() as i64 == start;
+        return Ok(Some((if equal { first } else { first - 1 }, last.id())));
     }
     let start_id = manager
         .earlier_or_equal_in(&ids, start)
         .await?
-        .map_or(earliest.id() - 1, |snapshot| snapshot.id());
+        .map_or(earliest_id - 1, |snapshot| snapshot.id());
+    let end_id = manager
+        .earlier_or_equal_in(&ids, end)
+        .await?
+        .map_or(latest.id(), |snapshot| snapshot.id());
     Ok(Some((start_id, end_id)))
 }
 
@@ -74,17 +82,38 @@ async fn snapshot_or_tag_range(
     table: &Table,
     start: &str,
     end: &str,
+    captured_end: Option<&Snapshot>,
 ) -> crate::Result<Option<(i64, i64)>> {
     let tags = table.tag_manager();
     let invalid = |message| crate::Error::DataInvalid {
         message,
         source: None,
     };
-    let (start_id, end_id) = match (
-        tags.get_for_scan(start).await?,
-        tags.get_for_scan(end).await?,
-    ) {
-        (Some(from), Some(to)) => {
+    // Numeric names can be tags. Resolve that ambiguity once. A named
+    // tag pair on an existing plan may already have been moved or deleted.
+    let numeric = start.parse::<i64>().is_ok() && end.parse::<i64>().is_ok();
+    let tag_pair = if captured_end.is_some() && !numeric {
+        None
+    } else {
+        tags.get_for_scan(start)
+            .await?
+            .zip(tags.get_for_scan(end).await?)
+    };
+    if let Some(snapshot) = captured_end.filter(|_| !numeric || tag_pair.is_some()) {
+        if table
+            .schema()
+            .core_options()
+            .incremental_between_tag_to_snapshot()?
+        {
+            let Some(first) = table.snapshot_manager().earliest_snapshot_id().await? else {
+                return Ok(None);
+            };
+            // The exclusive start originally referred to an existing snapshot.
+            return Ok(Some(((first - 1).max(1), snapshot.id())));
+        }
+    }
+    let (start_id, end_id) = match tag_pair {
+        Some((from, to)) => {
             if !table
                 .schema()
                 .core_options()
@@ -102,7 +131,7 @@ async fn snapshot_or_tag_range(
             }
             (from.id(), to.id())
         }
-        _ => {
+        None => {
             let (Ok(from), Ok(to)) = (start.parse::<i64>(), end.parse::<i64>()) else {
                 return Err(invalid(format!("Didn't find two tags for start '{start}' and end '{end}', and they are not two snapshot Ids. Please set two tags or two snapshot Ids.")));
             };
@@ -338,7 +367,7 @@ impl<'a> IncrementalScan<'a> {
         let options = table.schema().core_options();
         let manager = table.snapshot_manager();
         let range = if let Some((start, end)) = options.incremental_between()? {
-            snapshot_or_tag_range(table, start, end).await?
+            snapshot_or_tag_range(table, start, end, captured_end).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
             timestamp_snapshot_range(&manager, start, end, captured_end).await?
         } else {
@@ -552,56 +581,50 @@ impl<'a> IncrementalScan<'a> {
         Ok((end, lists))
     }
 
-    /// A combined batch carries its end snapshot on every split. A restored
-    /// stream can advance independently of the configured batch bounds.
-    pub(super) async fn restored_event_manifest_lists(
+    /// Bounds within which the transported batch's events must be found.
+    pub(super) fn restored_event_ids(
         &self,
         snapshot: &Snapshot,
-    ) -> crate::Result<Option<Vec<String>>> {
+    ) -> Option<std::ops::RangeInclusive<i64>> {
         if snapshot.id() != self.end_inclusive || self.empty_event_end().is_some() {
-            return Ok(None);
+            return None;
         }
-        self.event_manifest_lists(snapshot).await.map(Some)
+        Some((self.start_exclusive + 1)..=self.end_inclusive)
     }
 
-    async fn event_manifest_lists(&self, end_snapshot: &Snapshot) -> crate::Result<Vec<String>> {
-        let mode = self.resolve_mode();
-        if !matches!(
-            mode,
-            IncrementalScanMode::Delta | IncrementalScanMode::Changelog
-        ) {
-            return Err(crate::Error::Unsupported {
+    pub(super) fn event_manifest_list<'s>(
+        &self,
+        snapshot: &'s Snapshot,
+    ) -> crate::Result<Option<&'s str>> {
+        match self.resolve_mode() {
+            IncrementalScanMode::Delta => Ok((snapshot.commit_kind() == &CommitKind::APPEND)
+                .then(|| snapshot.delta_manifest_list())),
+            IncrementalScanMode::Changelog => Ok(snapshot
+                .changelog_manifest_list()
+                .filter(|_| snapshot.commit_kind() != &CommitKind::OVERWRITE)),
+            _ => Err(crate::Error::Unsupported {
                 message: "File event sources require Delta or Changelog mode".into(),
-            });
+            }),
         }
-        let mut snapshots = Vec::new();
-        let selected = |snapshot: &Snapshot| match mode {
-            IncrementalScanMode::Delta => snapshot.commit_kind() == &CommitKind::APPEND,
-            IncrementalScanMode::Changelog => {
-                snapshot.commit_kind() != &CommitKind::OVERWRITE
-                    && snapshot.changelog_manifest_list().is_some()
-            }
-            _ => unreachable!("combined event planning only accepts Delta or Changelog"),
-        };
-        for snapshot_id in (self.start_exclusive + 1)..self.end_inclusive {
-            let snapshot = self.snapshot_manager.get_snapshot(snapshot_id).await?;
-            if selected(&snapshot) {
-                snapshots.push(snapshot);
+    }
+
+    pub(super) async fn event_manifest_lists(
+        &self,
+        end_snapshot: &Snapshot,
+    ) -> crate::Result<Vec<String>> {
+        let mut lists = Vec::new();
+        for id in (self.start_exclusive + 1)..self.end_inclusive {
+            let snapshot = self.snapshot_manager.get_snapshot(id).await?;
+            if let Some(name) = self.event_manifest_list(&snapshot)? {
+                lists.push(name.to_owned());
             }
         }
-        if self.start_exclusive < self.end_inclusive && selected(end_snapshot) {
-            snapshots.push(end_snapshot.clone());
+        if self.start_exclusive < self.end_inclusive {
+            if let Some(name) = self.event_manifest_list(end_snapshot)? {
+                lists.push(name.to_owned());
+            }
         }
-        let manifest_lists = snapshots
-            .iter()
-            .filter_map(|snapshot| match mode {
-                IncrementalScanMode::Delta => Some(snapshot.delta_manifest_list()),
-                IncrementalScanMode::Changelog => snapshot.changelog_manifest_list(),
-                _ => unreachable!("combined event planning only accepts Delta or Changelog"),
-            })
-            .map(str::to_owned)
-            .collect();
-        Ok(manifest_lists)
+        Ok(lists)
     }
 
     fn resolve_mode(&self) -> IncrementalScanMode {

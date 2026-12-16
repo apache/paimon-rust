@@ -883,18 +883,8 @@ async fn transported_timestamp_window_preserves_exact_match_among_ties() {
     let commits = (1..=7).map(|id| people_rows(id..=id)).collect();
     let g = written("timestamp_ties", people, commits).await;
     let table = writer_table(&g).await;
-    let manager = table.snapshot_manager();
-    for (index, time) in [100, 100, 100, 200, 300, 400, 500].into_iter().enumerate() {
-        let id = index as i64 + 1;
-        let mut json = serde_json::to_value(manager.get_snapshot(id).await.unwrap()).unwrap();
-        json["timeMillis"] = time.into();
-        table
-            .file_io()
-            .new_output(&manager.snapshot_path(id))
-            .unwrap()
-            .write(serde_json::to_vec(&json).unwrap().into())
-            .await
-            .unwrap();
+    for (id, time) in (1..).zip([100, 100, 100, 200, 300, 400, 500]) {
+        set_snapshot_time(&table, id, time).await;
     }
     // Java stops at the first exact match encountered in the full history.
     // The tie can be at either the inclusive end or the exclusive start.
@@ -1264,4 +1254,278 @@ async fn file_scan_checks_identity_after_planning_empty_file_sets() {
             "now resolves to uuid",
         );
     }
+}
+
+async fn set_snapshot_time(table: &Table, id: i64, time: i64) {
+    let manager = table.snapshot_manager();
+    let mut json = serde_json::to_value(manager.get_snapshot(id).await.unwrap()).unwrap();
+    json["timeMillis"] = time.into();
+    table
+        .file_io()
+        .new_output(&manager.snapshot_path(id))
+        .unwrap()
+        .write(serde_json::to_vec(&json).unwrap().into())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn transported_timestamp_window_keeps_tied_start_after_append_above_end() {
+    for (name, times, added, expected, new_ids) in [
+        (
+            "tied_start_append",
+            &[100, 100, 100, 200][..],
+            &[300][..],
+            &[3, 4][..],
+            &[4][..],
+        ),
+        // Neither the current history nor its prefix ending at snapshot 3
+        // has the same binary-search midpoint as the original five commits.
+        (
+            "tied_start_middle",
+            &[100, 100, 200, 300, 400][..],
+            &[500, 600][..],
+            &[2, 3][..],
+            &[3][..],
+        ),
+    ] {
+        let g = written(
+            name,
+            people,
+            (1..=times.len() as i32)
+                .map(|id| people_rows(id..=id))
+                .collect(),
+        )
+        .await;
+        let writer = writer_table(&g).await;
+        for (id, &time) in (1..).zip(times) {
+            set_snapshot_time(&writer, id, time).await;
+        }
+        let table = g.table.copy_with_options(HashMap::from([(
+            "incremental-between-timestamp".into(),
+            "100,200".into(),
+        )]));
+        let builder = table.new_read_builder();
+        let plan = builder.new_scan().plan().await.unwrap();
+        assert_restored_ids(&builder, &plan, expected).await;
+        for (id, &time) in (times.len() as i32 + 1..).zip(added) {
+            write_batch(&writer, people_rows(id..=id), "later").await;
+            set_snapshot_time(&writer, i64::from(id), time).await;
+        }
+        let fresh = builder.new_scan().plan().await.unwrap();
+        assert_eq!(fresh.snapshot_id(), plan.snapshot_id());
+        assert_restored_ids(&builder, &fresh, new_ids).await;
+        assert_restored_ids(&builder, &plan, expected).await;
+    }
+
+    // A shorter history would add commit 4 to the overlapping primary-key
+    // group. Only 5 and 6 were selected by the original binary search.
+    let g = written(
+        "tied_start_pk",
+        pk_people,
+        (1..=7).map(|_| people_rows(1..=1)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    for (id, time) in (1..).zip([100, 100, 100, 100, 200, 200, 300]) {
+        set_snapshot_time(&writer, id, time).await;
+    }
+    let table = g.table.copy_with_options(HashMap::from([(
+        "incremental-between-timestamp".into(),
+        "100,200".into(),
+    )]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.snapshot_id(), Some(6));
+    assert_restored_ids(&builder, &plan, &[1, 1]).await;
+}
+
+#[tokio::test]
+async fn transported_creation_time_keeps_snapshot_after_earliest_advances() {
+    let g = written(
+        "creation_earliest",
+        people,
+        vec![people_rows(1..=2), people_rows(3..=4)],
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let complete = writer.new_read_builder().new_scan().plan().await.unwrap();
+    let boundary = complete
+        .splits()
+        .iter()
+        .flat_map(DataSplit::data_files)
+        .map(|f| f.creation_time_epoch_millis().unwrap().unwrap())
+        .max()
+        .unwrap()
+        + 100;
+    set_snapshot_time(&writer, 1, boundary - 1).await;
+    set_snapshot_time(&writer, 2, boundary + 1).await;
+    let table = g.table.copy_with_options(HashMap::from([(
+        "scan.creation-time-millis".into(),
+        boundary.to_string(),
+    )]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert_restored_ids(&builder, &plan, &[1, 2, 3, 4]).await;
+    writer
+        .snapshot_manager()
+        .write_earliest_hint(2)
+        .await
+        .unwrap();
+    assert!(builder.new_scan().plan().await.unwrap().splits().is_empty());
+    assert_restored_ids(&builder, &plan, &[1, 2, 3, 4]).await;
+
+    // A later snapshot cannot have been the first at or after the cutoff.
+    // Its complete inventory must still fail the creation-time filter.
+    write_batch(&writer, people_rows(5..=6), "later").await;
+    set_snapshot_time(&writer, 3, boundary + 2).await;
+    let full = g.table.new_read_builder().new_scan().plan().await.unwrap();
+    assert!(builder
+        .new_read()
+        .unwrap()
+        .authorize_splits(&transport(&full))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn transported_event_window_survives_tag_replacement() {
+    let g = written(
+        "tag_changed",
+        people,
+        (1..=4).map(|id| people_rows(id..=id)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let tags = writer.tag_manager();
+    for (tag, id) in [("A", 1), ("B", 3)] {
+        tags.create(
+            tag,
+            &writer.snapshot_manager().get_snapshot(id).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let table = g.table.copy_with_options(HashMap::from([
+        ("incremental-between".into(), "A,B".into()),
+        ("incremental-between-tag-to-snapshot".into(), "true".into()),
+    ]));
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.snapshot_id(), Some(3));
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    tags.replace(
+        "B",
+        &writer.snapshot_manager().get_snapshot(4).await.unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let fresh = builder.new_scan().plan().await.unwrap();
+    assert_eq!(fresh.snapshot_id(), Some(4));
+    assert_restored_ids(&builder, &fresh, &[2, 3, 4]).await;
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    tags.replace(
+        "A",
+        &writer.snapshot_manager().get_snapshot(2).await.unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    tags.delete("B").await.unwrap();
+    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+}
+
+#[tokio::test]
+async fn transported_creation_filter_skips_unselected_buckets() {
+    let g = written(
+        "filtered_bucket",
+        |opts| {
+            let mut options = opts.to_vec();
+            options.push(("bucket", "2"));
+            options.push(("bucket-key", "id"));
+            people(&options)
+        },
+        vec![],
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    let w = writer.new_write_builder();
+    let mut write = w.new_write().unwrap();
+    write.write_arrow_batch(&people_rows(1..=10)).await.unwrap();
+    let mut messages = write.prepare_commit().await.unwrap();
+    assert_eq!(messages.len(), 2);
+    for m in &mut messages {
+        if m.bucket == 1 {
+            m.new_files[0].creation_time = None;
+        }
+    }
+    w.new_commit().commit(messages).await.unwrap();
+    let table = g.table.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1".into(),
+    )]));
+    let builder = table.new_read_builder();
+    let plan = builder
+        .new_scan()
+        .with_bucket(0)
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    let reader = builder.new_read().unwrap();
+    let direct = ids(&reader
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap());
+    assert_eq!(direct, [1, 2, 4, 5, 6, 8, 10]);
+    assert_restored_ids(&builder, &plan, &direct).await;
+}
+
+#[tokio::test]
+async fn transported_first_row_events_allow_file_shards() {
+    let g = written(
+        "first_row_shard",
+        |opts| {
+            let mut options = opts.to_vec();
+            options.push(("merge-engine", "first-row"));
+            pk_people(&options)
+        },
+        vec![people_rows(1..=2), people_rows(1..=2)],
+    )
+    .await;
+    let table = g.table.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "0,2".into(),
+    )]));
+    let builder = table.new_read_builder();
+    let full = builder.new_scan().plan().await.unwrap();
+    let mut files: Vec<_> = full
+        .splits()
+        .iter()
+        .flat_map(DataSplit::data_files)
+        .collect();
+    files.sort_by_key(|f| f.min_sequence_number);
+    assert_eq!(files.len(), 2);
+    let hash = |name: &str| {
+        name.encode_utf16()
+            .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(i32::from(u)))
+            .unsigned_abs() as usize
+    };
+    let a = hash(&files[0].file_name);
+    let b = hash(&files[1].file_name);
+    let count = (2..100).find(|n| a % n != b % n).unwrap();
+    let plan = builder
+        .new_scan()
+        .with_shard(a % count, count)
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(plan.splits()[0].data_files(), &[files[0].clone()]);
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
 }
