@@ -377,9 +377,19 @@ def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
         thread.join()
 
 
-@pytest.mark.parametrize("operation", ["create_branch", "drop_branch", "fast_forward", "list_branches"])
-def test_catalog_without_branch_management_reports_unsupported(tmp_path, operation):
+def test_filesystem_branch_ddl(tmp_path):
     native = PaimonCatalog({"warehouse": str(tmp_path)})
-    args = () if operation == "list_branches" else ("dev",)
+    schema = tmp_path / "db.db" / "t" / "schema"
+    schema.mkdir(parents=True)
+    (schema / "schema-0").write_text(json.dumps({
+        "version": 3, "id": 0, "highestFieldId": 0,
+        "fields": [{"id": 0, "name": "v", "type": "INT"}],
+        "primaryKeys": [], "partitionKeys": [], "options": {}, "timeMillis": 1,
+    }))
+    native.create_branch("db.t", "dev")
+    assert native.list_branches("db.t") == ["dev"]
+    assert native.get_table("db.t$branch_dev").branch() == "dev"
     with pytest.raises(NotImplementedError, match="branch management"):
-        getattr(native, operation)("db.table", *args)
+        native.fast_forward("db.t", "dev")
+    native.drop_branch("db.t", "dev")
+    assert native.list_branches("db.t") == []
