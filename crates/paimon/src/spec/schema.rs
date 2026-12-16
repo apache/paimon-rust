@@ -1951,6 +1951,7 @@ impl Schema {
         Self::validate_deletion_vectors(options)?;
         Self::validate_bucket_keys(options, fields, partition_keys, primary_keys)?;
         Self::validate_sequence_field(options, fields, partition_keys, primary_keys)?;
+        Self::validate_pk_clustering_override(options)?;
         Self::validate_read_batch_size(options)?;
         CoreOptions::new(options).validate_data_file_path_directory()?;
         let core_options = CoreOptions::new(options);
@@ -2484,10 +2485,7 @@ impl Schema {
                         .to_string(),
             });
         }
-        if options
-            .get("pk-clustering-override")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
+        if core.pk_clustering_override() {
             return Err(crate::Error::ConfigInvalid {
                 message: "Primary-key managed BLOB tables do not support 'pk-clustering-override'."
                     .to_string(),
@@ -2678,12 +2676,51 @@ impl Schema {
         let merge_engine = core
             .merge_engine()
             .map_err(Self::options_error_to_config_invalid)?;
-        if merge_engine == MergeEngine::FirstRow {
+        if merge_engine == MergeEngine::FirstRow && !core.pk_clustering_override() {
             return Err(crate::Error::ConfigInvalid {
                 message: "First row merge engine does not need deletion vectors because there is no deletion of old data in this merge engine.".to_string(),
             });
         }
         Ok(())
+    }
+
+    fn validate_pk_clustering_override(options: &HashMap<String, String>) -> crate::Result<()> {
+        let core = CoreOptions::new(options);
+        if !core.pk_clustering_override() {
+            return Ok(());
+        }
+        if options
+            .get("clustering.columns")
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message:
+                    "Cannot support 'pk-clustering-override' mode without 'clustering.columns'."
+                        .into(),
+            });
+        }
+        let engine = core
+            .merge_engine()
+            .map_err(Self::options_error_to_config_invalid)?;
+        let producer = core
+            .try_changelog_producer()
+            .map_err(Self::options_error_to_config_invalid)?;
+        let unsupported = if !core.deletion_vectors_enabled() && engine != MergeEngine::FirstRow {
+            "deletion-vectors disabled".into()
+        } else if options.contains_key("record-level.expire-time") {
+            "record level expire time enabled".into()
+        } else if !matches!(engine, MergeEngine::Deduplicate | MergeEngine::FirstRow) {
+            format!("merge engine: {engine:?}")
+        } else if !core.sequence_fields().is_empty() {
+            format!("sequence field: {:?}", core.sequence_fields())
+        } else if !matches!(producer, ChangelogProducer::None | ChangelogProducer::Input) {
+            format!("changelog producer: {producer:?}")
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::Unsupported {
+            message: format!("Cannot support {unsupported} in 'pk-clustering-override' mode."),
+        })
     }
 
     fn validate_rowkind_field(
@@ -5068,6 +5105,42 @@ mod tests {
                 .option("changelog-producer", producer)
                 .build()
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn first_row_deletion_vectors_require_clustering_override() {
+        let builder = || {
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("value", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("merge-engine", "first-row")
+                .option("deletion-vectors.enabled", "true")
+        };
+        assert!(builder()
+            .build()
+            .unwrap_err()
+            .to_string()
+            .contains("does not need deletion vectors"));
+        let clustered = || builder().option("pk-clustering-override", "true");
+        assert!(clustered()
+            .build()
+            .unwrap_err()
+            .to_string()
+            .contains("clustering.columns"));
+        let valid = || clustered().option("clustering.columns", "value");
+        valid().build().unwrap();
+        for (key, value) in [
+            ("changelog-producer", "lookup"),
+            ("record-level.expire-time", "1 d"),
+        ] {
+            assert!(valid()
+                .option(key, value)
+                .build()
+                .unwrap_err()
+                .to_string()
+                .contains("pk-clustering-override"));
         }
     }
 

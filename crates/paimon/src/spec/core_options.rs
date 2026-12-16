@@ -1603,6 +1603,13 @@ impl<'a> CoreOptions<'a> {
             .unwrap_or(true)
     }
 
+    /// Whether clustering replaces the primary-key sort order.
+    pub fn pk_clustering_override(&self) -> bool {
+        self.options
+            .get("pk-clustering-override")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
     /// Whether incremental clustering is enabled. Default is false.
     pub fn clustering_incremental_enabled(&self) -> bool {
         self.options
