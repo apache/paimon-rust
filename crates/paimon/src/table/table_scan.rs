@@ -3482,6 +3482,27 @@ impl<'a> PaimonTableScan<'a> {
                     row_id_groups
                 };
 
+                // A newer vector segment can supersede a whole older file.
+                // Its range union is still useful metadata, but is not a
+                // lower bound on rows emitted by a tracking-only read.
+                if self.is_streaming()
+                    && limit_accumulator.is_some()
+                    && row_id_groups.iter().any(|group| {
+                        group
+                            .windows(2)
+                            .any(|pair| pair[0].row_id_range() != pair[1].row_id_range())
+                            && group.iter().all(|file| {
+                                super::data_evolution_reader::is_vector_store_file_name(
+                                    &file.file_name,
+                                )
+                            })
+                    })
+                {
+                    if let Some(accumulator) = limit_accumulator.take() {
+                        splits.extend(accumulator.finish().splits);
+                    }
+                }
+
                 if self.row_position_selection().is_some() || self.is_streaming() {
                     // Java packs incremental ranges in row-ID order too. A
                     // projected group can become a singleton, so moving all

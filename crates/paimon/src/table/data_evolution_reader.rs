@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 /// Whether a file name denotes a dedicated vector-store file (`*.vector.<format>`).
 /// Mirrors upstream `VectorType.isVectorStoreFile`: the name contains `.vector.`.
-fn is_vector_store_file_name(file_name: &str) -> bool {
+pub(super) fn is_vector_store_file_name(file_name: &str) -> bool {
     file_name.to_ascii_lowercase().contains(".vector.")
 }
 
@@ -2181,6 +2181,7 @@ fn open_source_stream(
             }.boxed())
         }
         FieldSource::VectorVersions {
+            column_only,
             files,
             first,
             rows,
@@ -2201,6 +2202,7 @@ fn open_source_stream(
                 selected,
                 read_fields,
                 batch_size,
+                *column_only && split.is_streaming(),
             )
         }
         FieldSource::DataFile {
@@ -2892,14 +2894,14 @@ fn build_source_plan_with_row_id_pushdown(
     let selected = row_ranges.filter(|_| column_only);
     let projected =
         column_only.then(|| read_type.iter().map(DataField::id).collect::<HashSet<_>>());
-    let mut tracking_ranges = None;
-    let versioned_vectors = vector_versions::required(
+    let vector_plan = vector_versions::plan(
         prepared_group,
         file_infos,
         column_only,
         projected.as_ref(),
         selected,
     );
+    let versioned_vectors = matches!(vector_plan, vector_versions::Plan::Versioned);
     let mut normal_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
@@ -2935,6 +2937,7 @@ fn build_source_plan_with_row_id_pushdown(
                     let source_idx = *vector_field_providers.entry(field_id).or_insert_with(|| {
                         let index = sources.len();
                         sources.push(FieldSource::VectorVersions {
+                            column_only,
                             files: Vec::new(),
                             first: prepared_group.first_row_id,
                             rows: prepared_group.logical_row_count,
@@ -3045,10 +3048,39 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
-    // Java adds row tracking to every field bunch. Without a normal file,
-    // the first BLOB bunch precedes the vectors, whose keys are sorted by
-    // schema, format and normalized write columns. A BLOB fallback must
-    // resolve the sequence and the value together, including explicit NULLs.
+    // Without a physical provider Java uses the first bunch even for
+    // synthesized row IDs, missing fields and zero-column projections.
+    // Otherwise keep the projected values' own range unless the sequence
+    // must also come from a different bunch.
+    let first_vector = if column_only
+        && !versioned_vectors
+        && blob_source_indices.is_empty()
+        && (column_sequence || vector_field_providers.is_empty())
+    {
+        vector_versions::first_field(&prepared_group.files, file_infos)
+    } else {
+        None
+    };
+    let vector_provider = first_vector.and_then(|id| vector_field_providers.get(id));
+    let (tracking_files, tracking_ranges) = match (first_vector, vector_provider) {
+        (Some(&id), None) => {
+            let (files, coverage) = vector_versions::tracking_files(
+                &prepared_group.files,
+                file_infos,
+                id,
+                row_id_pushdown,
+            );
+            let ranges = match vector_plan {
+                vector_versions::Plan::TrackingPrefix(range) => Some(vec![range]),
+                _ => coverage,
+            };
+            (Some(files), ranges)
+        }
+        _ => (None, None),
+    };
+
+    // The first BLOB bunch precedes vectors. Resolve the sequence and
+    // value together, including explicit NULLs.
     if column_sequence {
         let first_blob = blob_order::first_source(
             &blob_source_indices,
@@ -3059,31 +3091,14 @@ fn build_source_plan_with_row_id_pushdown(
                 .filter(|(file, _)| is_blob_or_video_file_name(&file.file_name))
                 .map(|(_, info)| info.field_ids[0]),
         );
-        // Include unprojected keys when choosing Java's first vector bunch.
-        // If only its metadata is needed, use file sequences without opening it.
-        let first_vector = if first_blob.is_none() && !versioned_vectors {
-            vector_versions::first_field(&prepared_group.files, file_infos)
-        } else {
-            None
-        };
-        let provider = match (
-            first_blob,
-            first_vector.and_then(|id| vector_field_providers.get(id)),
-        ) {
+        let provider = match (first_blob, vector_provider) {
             (Some(index), _) if prepared_group.files.len() > 1 => index,
             (None, Some(&index)) => index,
             _ => {
                 // A single dedicated file provides its own file sequence. For
                 // versioned vectors the first provider can change per row range.
                 let range = column_update_range(&prepared_group.files)?;
-                let updates = if let Some(id) = first_vector {
-                    let (files, coverage) = vector_versions::tracking_files(
-                        &prepared_group.files,
-                        file_infos,
-                        *id,
-                        row_id_pushdown,
-                    );
-                    tracking_ranges = coverage;
+                let updates = if let Some(files) = tracking_files {
                     files
                         .into_iter()
                         .map(|(file, preferred)| {
@@ -3324,6 +3339,7 @@ enum FieldSource {
         read_fields: Vec<DataField>,
     },
     VectorVersions {
+        column_only: bool,
         files: Vec<DataFileMeta>,
         first: i64,
         rows: i64,

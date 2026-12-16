@@ -202,19 +202,28 @@ pub(super) fn tracking_files<'a>(
     (fallback, coverage)
 }
 
+pub(super) enum Plan {
+    Versioned,
+    Sequential,
+    // All unprojected vector bunches retained the same shorter prefix.
+    TrackingPrefix(RowRange),
+}
+
 /// Retain the bundled fast path for simple rolled files. A field can otherwise
 /// have several schemas/projections, overlapping versions or missing ranges.
-pub(super) fn required(
+pub(super) fn plan(
     group: &PreparedMergeGroup,
     infos: &[ResolvedFileInfo],
     column_only: bool,
     projected: Option<&HashSet<i32>>,
     row_ranges: Option<&[RowRange]>,
-) -> bool {
+) -> Plan {
     let files = &group.files;
+    let mut vector_only = column_only;
     let mut providers = HashMap::<i32, (usize, Vec<&DataFileMeta>)>::new();
     for (index, (file, info)) in files.iter().zip(infos).enumerate() {
         if !is_vector_store_file_name(&file.file_name) {
+            vector_only = false;
             continue;
         }
         for id in &info.field_ids {
@@ -225,32 +234,61 @@ pub(super) fn required(
                     != vector_format_suffix(&file.file_name)
                 || infos[*first].normalized_write_cols != info.normalized_write_cols
             {
-                return true;
+                return Plan::Versioned;
             }
             ranges.push(file);
         }
     }
-    // Java checks conflicting bunch keys across all fields, but only
-    // projected vector columns need to cover the selected rows.
-    providers.iter().any(|(id, (_, files))| {
-        let read_values = projected.is_none_or(|ids| ids.contains(id));
-        // Retain Rust's sparse-group fallback on full reads, but do not
-        // validate superseded versions of a column we never materialize.
-        (read_values || row_ranges.is_none())
-            && !reads_sequentially(group, files, column_only, row_ranges, read_values)
-    })
+    // With no projected vector, Java uses the retained bunches for row
+    // tracking. They can all cover the same shorter prefix even if only
+    // one of them discarded a longer, superseded file.
+    if vector_only && projected.is_some_and(|ids| providers.keys().all(|id| !ids.contains(id))) {
+        let mut ends = providers
+            .values()
+            .map(|(_, files)| sequential_end(group, files, true, None, false));
+        if let Some(Some(end)) = ends.next() {
+            if ends.all(|other| other == Some(end)) {
+                return if end - group.first_row_id < group.logical_row_count {
+                    Plan::TrackingPrefix(RowRange::new(group.first_row_id, end - 1))
+                } else {
+                    Plan::Sequential
+                };
+            }
+        }
+        // Retain Rust's sparse fallback. With range pushdown the first
+        // bunch and the other active files supply tracking per selected row.
+        return if row_ranges.is_some() {
+            Plan::Sequential
+        } else {
+            Plan::Versioned
+        };
+    }
+
+    for (id, (_, files)) in providers {
+        let read_values = projected.is_none_or(|ids| ids.contains(&id));
+        if !read_values && row_ranges.is_some() {
+            continue;
+        }
+        let Some(end) = sequential_end(group, &files, column_only, row_ranges, read_values) else {
+            return Plan::Versioned;
+        };
+        if row_ranges.is_none() && end - group.first_row_id != group.logical_row_count {
+            return Plan::Versioned;
+        }
+    }
+    Plan::Sequential
 }
 
 // As in Java's DataEvolutionVectorReadPlanner, a completely superseded
 // file does not force the range-based plan. The distinction also determines
 // which vector bunch supplies row tracking in a column-only delta.
-fn reads_sequentially(
+fn sequential_end(
     group: &PreparedMergeGroup,
     files: &[&DataFileMeta],
     column_only: bool,
     selected: Option<&[RowRange]>,
     read_values: bool,
-) -> bool {
+) -> Option<i64> {
     // Row ranges are sorted and merged before planning. A gap [start, end)
     // matters only if it contains a selected row.
     let selects_gap = |start: i64, end: i64| {
@@ -265,9 +303,7 @@ fn reads_sequentially(
     let mut latest = i64::MIN;
     let mut skipped = std::collections::BinaryHeap::new();
     for file in files {
-        let Some((from, to)) = file.row_id_range() else {
-            return false;
-        };
+        let (from, to) = file.row_id_range()?;
         if column_only && from < next && file.max_sequence_number < latest {
             // An older file may also cover later segments. Each of those
             // must be newer than it for the sequential reader to skip it.
@@ -285,21 +321,13 @@ fn reads_sequentially(
                 .peek()
                 .is_some_and(|(seq, _)| *seq >= file.max_sequence_number)
         {
-            return false;
+            return None;
         }
-        let Some(after) = to.checked_add(1) else {
-            return false;
-        };
-        next = after;
+        next = to.checked_add(1)?;
         latest = file.max_sequence_number;
     }
-    // With a single metadata-only bunch, there is no other column whose
-    // length must match. Its last retained file defines the end of the read.
-    let tracking_only = !read_values && files.len() == group.files.len();
-    group
-        .first_row_id
-        .checked_add(group.logical_row_count)
-        .is_some_and(|end| next <= end && (tracking_only || !selects_gap(next, end)))
+    let end = group.first_row_id.checked_add(group.logical_row_count)?;
+    (next <= end && (!read_values || !selects_gap(next, end))).then_some(next)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,13 +340,24 @@ pub(super) fn read(
     selected: Option<Vec<RowRange>>,
     fields: &[DataField],
     batch_size: Option<usize>,
+    column_update: bool,
 ) -> crate::Result<ArrowRecordBatchStream> {
     let mut files = files.to_vec();
-    files.sort_by_key(|file| {
-        (
-            std::cmp::Reverse(file.max_sequence_number),
-            file.first_row_id,
-        )
+    // The first file claiming a row wins. Java orders equally recent
+    // incremental candidates by file name, independent of manifest order.
+    files.sort_by(|left, right| {
+        right
+            .max_sequence_number
+            .cmp(&left.max_sequence_number)
+            .then_with(|| {
+                if column_update {
+                    left.file_name
+                        .encode_utf16()
+                        .cmp(right.file_name.encode_utf16())
+                } else {
+                    left.first_row_id.cmp(&right.first_row_id)
+                }
+            })
     });
     let selected = selected.unwrap_or_else(|| vec![RowRange::new(first, first + rows - 1)]);
     let mut covered = Vec::new();
@@ -333,9 +372,11 @@ pub(super) fn read(
                 source: None,
             });
         }
-        if previous_version.is_some_and(|(sequence, end)| {
-            sequence == file.max_sequence_number && range.from() <= end
-        }) {
+        if !column_update
+            && previous_version.is_some_and(|(sequence, end)| {
+                sequence == file.max_sequence_number && range.from() <= end
+            })
+        {
             return Err(Error::DataInvalid {
                 message: "Vector versions at the same sequence overlap for one field".into(),
                 source: None,

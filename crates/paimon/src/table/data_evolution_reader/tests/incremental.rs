@@ -108,6 +108,22 @@ fn vector_segment(
     data_file(&name, first, rows as i64, sequence, Some(vec![column]))
 }
 
+fn vector_values(
+    bucket: &Path,
+    name: &str,
+    column: &str,
+    sequence: i64,
+    first: i64,
+    values: &[f32],
+) -> DataFileMeta {
+    let rows = values
+        .iter()
+        .map(|&v| Some(vec![v, 0.]))
+        .collect::<Vec<_>>();
+    write_fixed_size_list_parquet(&bucket.join(name), column, 2, &rows);
+    data_file(name, first, rows.len() as i64, sequence, Some(vec![column]))
+}
+
 fn blob(bucket: &Path, sequence: i64, first: i64, values: &[BlobFixtureValue<'_>]) -> DataFileMeta {
     blob_column(bucket, "payload", sequence, first, values)
 }
@@ -321,6 +337,170 @@ async fn same_start_shorter_vector_supplies_only_its_own_tracking_rows() {
             collect_long_values(&values, "_SEQUENCE_NUMBER"),
             [3, 3, 2, 2]
         );
+    }
+}
+
+#[tokio::test]
+async fn paired_shorter_vectors_share_the_retained_tracking_range() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector(bucket, "v2", 3)],
+            vec![vector_segment(bucket, "v1", 4, 0, 2)],
+            vec![vector_segment(bucket, "v2", 5, 0, 2)],
+        ]
+    })
+    .await;
+    let columns = ["_ROW_ID", "_SEQUENCE_NUMBER"];
+    // Both Java bunches discard their longer, older file. The first bunch
+    // supplies the sequence, including when the predicate needs it.
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, batches) = combined_with_ranges(&table, 5, &columns, ranges).await;
+        assert_eq!(collect_long_values(&batches, "_ROW_ID"), [0, 1]);
+        assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [4, 4]);
+    }
+    for seq in [3, 4, 5] {
+        let mut builder = table.new_read_builder();
+        let predicate = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+            .equal("_SEQUENCE_NUMBER", Datum::Long(seq))
+            .unwrap();
+        builder
+            .with_projection(&columns)
+            .unwrap()
+            .with_filter(predicate);
+        let plan = builder
+            .new_incremental_scan(Delta, 1, 5)
+            .plan_combined_delta()
+            .await
+            .unwrap();
+        let batches = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let expected: &[i64] = if seq == 4 { &[0, 1] } else { &[] };
+        assert_eq!(collect_long_values(&batches, "_ROW_ID"), expected);
+    }
+}
+
+#[tokio::test]
+async fn common_tracking_prefix_can_be_shortened_by_a_later_bunch() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v2", 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+            vec![vector_segment(bucket, "v2", 4, 0, 2)],
+        ]
+    })
+    .await;
+    // v1 supplies tracking, but only v2 has a superseded tail.
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, batches) =
+            combined_with_ranges(&table, 4, &["_ROW_ID", "_SEQUENCE_NUMBER"], ranges).await;
+        assert_eq!(collect_long_values(&batches, "_ROW_ID"), [0, 1]);
+        assert_eq!(collect_long_values(&batches, "_SEQUENCE_NUMBER"), [3, 3]);
+    }
+}
+
+#[tokio::test]
+async fn tracking_range_applies_without_projecting_the_sequence() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+        ]
+    })
+    .await;
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, ids) = combined_with_ranges(&table, 3, &["_ROW_ID"], ranges.clone()).await;
+        assert_eq!(collect_long_values(&ids, "_ROW_ID"), [0, 1]);
+        let (_, missing) = combined_with_ranges(&table, 3, &["v2"], ranges.clone()).await;
+        assert_fixed_size_list(&missing, "v2", 2, &[None, None]);
+        let (_, empty) = combined_with_ranges(&table, 3, &[], ranges).await;
+        assert_eq!(empty.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    }
+}
+
+#[tokio::test]
+async fn limit_does_not_count_superseded_vector_rows_toward_the_next_split() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_segment(bucket, "v1", 2, 1, 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+            vec![vector_segment(bucket, "v1", 4, 3, 1)],
+        ]
+    })
+    .await
+    .copy_with_options(HashMap::from([(
+        "source.split.target-size".into(),
+        "1 b".into(),
+    )]));
+    let columns = ["_ROW_ID", "_SEQUENCE_NUMBER"];
+    let (splits, all) = combined(&table, 4, &columns).await;
+    assert_eq!(splits.len(), 2);
+    // The first split still reports the union [0,2], but only emits [0,1].
+    assert_eq!(splits[0].merged_row_count(), Some(3));
+    assert_eq!(collect_long_values(&all, "_ROW_ID"), [0, 1, 3]);
+    for limit in [2, 3] {
+        let mut builder = table.new_read_builder();
+        builder.with_projection(&columns).unwrap().with_limit(limit);
+        let plan = builder
+            .new_incremental_scan(Delta, 1, 4)
+            .plan_combined_delta()
+            .await
+            .unwrap();
+        let batches = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_long_values(&batches, "_ROW_ID"), [0, 1, 3][..limit]);
+        assert_eq!(
+            collect_long_values(&batches, "_SEQUENCE_NUMBER"),
+            [3, 3, 4][..limit]
+        );
+    }
+}
+
+#[tokio::test]
+async fn tied_vector_versions_resolve_overlaps_by_file_name() {
+    for reverse in [false, true] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            // The later start has the smaller name and wins the overlap at 2.
+            let mut files = vec![
+                vector_values(bucket, "z.vector.parquet", "v1", 2, 0, &[10., 11., 12.]),
+                vector_values(bucket, "a.vector.parquet", "v1", 2, 2, &[22., 23.]),
+            ];
+            if reverse {
+                files.reverse();
+            }
+            vec![files]
+        })
+        .await;
+        let columns = ["v1", "_ROW_ID", "_SEQUENCE_NUMBER"];
+        let (_, all) = combined(&table, 2, &columns).await;
+        assert_eq!(collect_long_values(&all, "_ROW_ID"), [0, 1, 2, 3]);
+        assert_eq!(collect_long_values(&all, "_SEQUENCE_NUMBER"), [2; 4]);
+        assert_fixed_size_list(
+            &all,
+            "v1",
+            2,
+            &[10., 11., 22., 23.].map(|v| Some(vec![v, 0.])),
+        );
+        let (_, selected) =
+            combined_with_ranges(&table, 2, &columns, Some(vec![RowRange::new(2, 2)])).await;
+        assert_fixed_size_list(&selected, "v1", 2, &[Some(vec![22., 0.])]);
     }
 }
 
@@ -775,13 +955,23 @@ async fn unprojected_vector_versions_can_still_provide_row_tracking() {
     let table = table_with_updates(temp.path(), |bucket| {
         vec![
             vec![vector(bucket, "v1", 2)],
-            vec![vector(bucket, "v2", 3)],
+            vec![vector_values(
+                bucket,
+                "v2.vector.parquet",
+                "v2",
+                3,
+                0,
+                &[30., 31., 32., 33.],
+            )],
             vec![vector_segment(bucket, "v1", 4, 1, 2)],
         ]
     })
     .await;
     // With pushdown Java replaces the overlapping first file as a whole.
     for range in [RowRange::new(1, 2), RowRange::new(0, 3)] {
+        let (_, ids) =
+            combined_with_ranges(&table, 4, &["_ROW_ID"], Some(vec![range.clone()])).await;
+        assert_eq!(collect_long_values(&ids, "_ROW_ID"), [1, 2]);
         let (_, selected) = combined_with_ranges(
             &table,
             4,
@@ -791,6 +981,27 @@ async fn unprojected_vector_versions_can_still_provide_row_tracking() {
         .await;
         assert_eq!(collect_long_values(&selected, "_ROW_ID"), [1, 2]);
         assert_eq!(collect_long_values(&selected, "_SEQUENCE_NUMBER"), [4, 4]);
+        assert_fixed_size_list(
+            &selected,
+            "v2",
+            2,
+            &[Some(vec![31., 0.]), Some(vec![32., 0.])],
+        );
+    }
+    // With no sequence request, v2 supplies all four rows. Synthesizing
+    // row IDs must not change which values belong to them.
+    for projection in [&["v2"][..], &["v2", "_ROW_ID"][..]] {
+        let (_, values) =
+            combined_with_ranges(&table, 4, projection, Some(vec![RowRange::new(0, 3)])).await;
+        assert_fixed_size_list(
+            &values,
+            "v2",
+            2,
+            &[30., 31., 32., 33.].map(|v| Some(vec![v, 0.])),
+        );
+        if projection.contains(&"_ROW_ID") {
+            assert_eq!(collect_long_values(&values, "_ROW_ID"), [0, 1, 2, 3]);
+        }
     }
 }
 
