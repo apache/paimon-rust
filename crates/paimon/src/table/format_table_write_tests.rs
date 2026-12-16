@@ -262,6 +262,8 @@ async fn partitioned_format_table_reads_through_local_file_uri() {
     for uri in [
         format!("file://{path}"),
         format!("file:{path}"),
+        format!("file://localhost{path}"),
+        format!("file://LocalHost{path}"),
         path.to_string(),
     ] {
         for suffix in ["", "/"] {
