@@ -1278,11 +1278,23 @@ mod tests {
         let io = test_file_io();
         let path = "memory:/buffered_postpone_sparse";
         setup_dirs(&io, path).await;
-        let table = test_postpone_pk_table(&io, path).copy_with_options(HashMap::from([
-            ("merge-engine".into(), "sparse-update".into()),
+        let schema = crate::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "-2")
+            .option("merge-engine", "sparse-update")
             // Two logical rows with two INT fields occupy 48 bytes in BinaryRow.
-            ("postpone.target-size-per-bucket".into(), "48 b".into()),
-        ]));
+            .option("postpone.target-size-per-bucket", "48 b")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            io,
+            crate::catalog::Identifier::new("default", "buffered_postpone_sparse"),
+            path.to_string(),
+            TableSchema::new(0, &schema),
+            None,
+        );
         let builder = table.new_postpone_fixed_bucket_write_builder().unwrap();
         let mut writer = builder.new_write().unwrap();
         let batch = make_batch(vec![1], vec![42]);
