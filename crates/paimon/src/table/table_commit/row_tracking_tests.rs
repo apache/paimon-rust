@@ -349,6 +349,13 @@ fn row_tracking_skips_normal_files_without_vectors() {
     assert_eq!(next, 6);
 }
 
+fn preassigned_append(name: &str, first: i64) -> CommitMessage {
+    let mut file = test_data_file(name, 2);
+    file.file_source = Some(0);
+    file.first_row_id = Some(first);
+    CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file])
+}
+
 #[tokio::test]
 async fn preassigned_appends_fill_gaps_below_next_row_id() {
     for evolution in [false, true] {
@@ -360,26 +367,23 @@ async fn preassigned_appends_fill_gaps_below_next_row_id() {
         } else {
             setup_row_tracking_commit(&io, &path)
         };
-        let copied = |name: &str, first: i64| {
-            let mut file = test_data_file(name, 2);
-            file.file_source = Some(0);
-            file.first_row_id = Some(first);
-            CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file])
-        };
         commit
-            .commit(vec![copied("high.parquet", 5)])
+            .commit(vec![preassigned_append("high.parquet", 5)])
             .await
             .unwrap();
         if evolution {
             // A DML writer referencing a missing range still has to fail.
-            let mut update = copied("stale.parquet", 0);
+            let mut update = preassigned_append("stale.parquet", 0);
             update.check_from_snapshot = Some(1);
             assert!(matches!(
                 commit.commit(vec![update]).await,
                 Err(crate::Error::RowIdExistenceConflict { .. })
             ));
         }
-        commit.commit(vec![copied("low.parquet", 0)]).await.unwrap();
+        commit
+            .commit(vec![preassigned_append("low.parquet", 0)])
+            .await
+            .unwrap();
         let latest = latest_snapshot(&io, &path).await.unwrap();
         assert_eq!(latest.next_row_id(), Some(7));
         let entries = active_entries(&io, &path, &latest).await;
@@ -387,6 +391,75 @@ async fn preassigned_appends_fill_gaps_below_next_row_id() {
         starts.sort_unstable();
         assert_eq!(starts, [Some(0), Some(5)]);
     }
+}
+
+fn global_index_message(first: i64) -> CommitMessage {
+    let mut message = CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![]);
+    let mut index = test_global_index_file("id.index", 0, first, first + 1);
+    index.index_type = "btree".into();
+    message.new_index_files.push(index);
+    message
+}
+
+#[tokio::test]
+async fn adding_a_global_index_checks_preassigned_appends_for_missing_rows() {
+    let io = test_file_io();
+    let path = "memory:/indexed-append-gap";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    commit
+        .commit(vec![preassigned_append("base.parquet", 5)])
+        .await
+        .unwrap();
+
+    // The index itself covers existing rows, but it enables append conflict checks.
+    let result = commit
+        .commit(vec![
+            preassigned_append("gap.parquet", 0),
+            global_index_message(5),
+        ])
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::RowIdExistenceConflict {
+            first_row_id: Some(0),
+            ..
+        })
+    ));
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+}
+
+#[tokio::test]
+async fn global_index_requires_rows_in_the_previous_snapshot() {
+    let io = test_file_io();
+    let path = "memory:/indexed-append-source";
+    setup_dirs(&io, path).await;
+    let commit = setup_data_evolution_commit(&io, path);
+    commit
+        .commit(vec![preassigned_append("base.parquet", 5)])
+        .await
+        .unwrap();
+
+    let append = preassigned_append("next.parquet", 7);
+    let error = commit
+        .commit(vec![append.clone(), global_index_message(7)])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Global index row ID existence conflict"),
+        "{error}"
+    );
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+
+    commit
+        .commit(vec![append, global_index_message(5)])
+        .await
+        .unwrap();
+    let latest = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(latest.next_row_id(), Some(9));
+    assert!(latest.index_manifest().is_some());
 }
 
 #[tokio::test]

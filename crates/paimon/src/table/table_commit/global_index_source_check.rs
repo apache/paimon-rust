@@ -54,11 +54,14 @@ impl TableCommit {
                 &partition_fields,
             )?)
         };
-        let mut current = self
-            .scan_snapshot_entries(latest_snapshot, filter.as_ref())
-            .await?;
-        current.extend_from_slice(data_entries);
-        let current = merge_active_entries(current);
+        // Like Java's checkGlobalIndexRowIdExistence, use the active files
+        // before this commit. An append cannot supply its own index coverage.
+        let current = if latest_snapshot.is_some() {
+            self.scan_snapshot_entries(latest_snapshot, filter.as_ref())
+                .await?
+        } else {
+            merge_active_entries(data_entries.to_vec())
+        };
         let mut ranges: HashMap<PartitionBucketKey, Vec<RowRange>> = HashMap::new();
         for entry in current {
             if let Some((start, end)) = entry.file().row_id_range() {

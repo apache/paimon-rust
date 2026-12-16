@@ -2239,9 +2239,15 @@ impl TableCommit {
                     && entries.iter().any(|entry| {
                         *entry.kind() == FileKind::Add && entry.bucket() == POSTPONE_BUCKET
                     });
+                // Java also checks appended files when publishing a global index.
+                // Index-only commits validate their source partitions in resolve_indexes.
+                let adds_global_index = new_index_entries.iter().any(|entry| {
+                    entry.kind == FileKind::Add && entry.index_file.global_index_meta.is_some()
+                });
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
-                    || (check_from_snapshot.is_some() && !entries.is_empty())
+                    || (!entries.is_empty()
+                        && (check_from_snapshot.is_some() || adds_global_index))
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
