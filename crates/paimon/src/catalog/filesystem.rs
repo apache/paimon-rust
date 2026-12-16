@@ -492,11 +492,12 @@ impl Catalog for FileSystemCatalog {
                     creation
                 };
             Schema::validate_merge_engine(creation.options())?;
+            // A branch reopens the persisted field IDs through from_resolved_schema.
+            // Reject collisions and reserved IDs before publishing the main schema.
+            let schema = TableSchema::new(0, &creation);
+            schema.validate_resolved_structure()?;
             self.file_io.mkdirs(&table_path).await?;
-            if self
-                .save_table_schema(&table_path, &TableSchema::new(0, &creation))
-                .await?
-            {
+            if self.save_table_schema(&table_path, &schema).await? {
                 return Ok(());
             }
         }
@@ -2236,6 +2237,36 @@ mod tests {
                 .unwrap(),
             "and not in the table index directory"
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_field_ids_that_branches_cannot_load() {
+        let catalog = create_memory_catalog();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "t");
+        let mut payload = serde_json::to_value(two_column_schema()).unwrap();
+        for invalid in [0, i32::MAX / 2] {
+            payload["fields"][1]["id"] = invalid.into();
+            let schema = serde_json::from_value(payload.clone()).unwrap();
+            assert!(matches!(
+                catalog.create_table(&id, schema, false).await,
+                Err(Error::DataInvalid { .. })
+            ));
+            assert!(!catalog.table_exists(&id).await.unwrap());
+        }
+
+        payload["fields"][1]["id"] = 42.into();
+        let schema = serde_json::from_value(payload).unwrap();
+        catalog.create_table(&id, schema, false).await.unwrap();
+        catalog.create_branch(&id, "dev", None).await.unwrap();
+        let dev = catalog
+            .get_table(&id.with_branch("dev").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dev.schema().fields()[1].id(), 42);
     }
 
     #[tokio::test]

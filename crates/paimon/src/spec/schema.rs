@@ -812,35 +812,11 @@ impl TableSchema {
                     // Existing data files keep the old schema; the read path
                     // casts old columns to the new type, so the change must be
                     // both a supported Paimon cast and executable by arrow.
-                    // Arrow represents multiple TIME precisions as the same
-                    // physical type. Java has no TIME precision cast executor.
-                    if matches!((old.data_type(), &target),
-                        (DataType::Time(a), DataType::Time(b)) if a.precision() != b.precision())
-                    {
-                        return Err(crate::Error::Unsupported {
-                            message: format!(
-                                "Column {name} has no executable cast between TIME precisions."
-                            ),
-                        });
-                    }
-                    // A replacement ROW carries unrelated nested field ids.
-                    // Only field-level changes can preserve their identity.
-                    if matches!(
-                        (old.data_type(), &target),
-                        (DataType::Row(_), DataType::Row(_))
-                    ) && !old.data_type().equals_ignore_nullable(&target)
-                    {
-                        return Err(crate::Error::Unsupported {
-                            message: format!(
-                                "Column type {name} cannot be converted by replacing a ROW."
-                            ),
-                        });
-                    }
                     let arrow_castable = arrow_cast::can_cast_types(
                         &crate::arrow::paimon_type_to_arrow(old.data_type())?,
                         &crate::arrow::paimon_type_to_arrow(&target)?,
                     );
-                    if !crate::spec::supports_cast(old.data_type(), &target, allow_explicit_cast)
+                    if !supports_column_cast(old.data_type(), &target, allow_explicit_cast)
                         || !arrow_castable
                     {
                         return Err(crate::Error::Unsupported {
@@ -1145,6 +1121,27 @@ fn validate_nested_field_names(
             validate_nested_field_names(map.value_type(), previous_value)
         }
         _ => Ok(()),
+    }
+}
+
+// A collection cast must also be valid for its elements. Arrow alone cannot
+// distinguish all TIME precisions or verify that a ROW keeps its field IDs.
+fn supports_column_cast(from: &DataType, to: &DataType, allow_explicit: bool) -> bool {
+    if !crate::spec::supports_cast(from, to, allow_explicit) {
+        return false;
+    }
+    let compatible = |a, b| supports_column_cast(a, b, allow_explicit);
+    match (from, to) {
+        (DataType::Time(a), DataType::Time(b)) => a.precision() == b.precision(),
+        (DataType::Row(_), DataType::Row(_)) => from.equals_ignore_nullable(to),
+        (DataType::Array(a), DataType::Array(b)) => compatible(a.element_type(), b.element_type()),
+        (DataType::Multiset(a), DataType::Multiset(b)) => {
+            compatible(a.element_type(), b.element_type())
+        }
+        (DataType::Map(a), DataType::Map(b)) => {
+            compatible(a.key_type(), b.key_type()) && compatible(a.value_type(), b.value_type())
+        }
+        _ => true,
     }
 }
 
@@ -5269,6 +5266,39 @@ mod tests {
             builder = builder.option(*key, *value);
         }
         TableSchema::new(0, &builder.build().unwrap())
+    }
+
+    #[test]
+    fn alter_collection_types_cannot_replace_row_ids_or_change_time_precision() {
+        use crate::spec::{SchemaChange, TimeType};
+
+        let rows = |id| {
+            DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+                DataField::new(id, "x".into(), DataType::Int(IntType::new())),
+            ]))))
+        };
+        let times = |precision| {
+            DataType::Map(MapType::new(
+                DataType::Int(IntType::new()),
+                DataType::Time(TimeType::new(precision).unwrap()),
+            ))
+        };
+        let schema = Schema::builder()
+            .column("rows", rows(1))
+            .column("times", times(0))
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        for (name, target) in [("rows", rows(9)), ("times", times(3))] {
+            let change = SchemaChange::update_column_type(name.into(), target);
+            assert!(
+                matches!(
+                    table.apply_changes(vec![change]),
+                    Err(crate::Error::Unsupported { .. })
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]

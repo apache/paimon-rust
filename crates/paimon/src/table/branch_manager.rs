@@ -323,17 +323,19 @@ impl BranchManager {
         }
         let src = self.branch_path(from);
         let dst = self.branch_path(to);
-        match self.file_io.rename(&src, &dst).await {
-            Ok(()) => Ok(()),
-            Err(crate::Error::IoUnexpected { ref source, .. })
-                if source.kind() == opendal::ErrorKind::Unsupported =>
-            {
-                self.copy_dir_recursive(&src, &dst).await?;
-                self.file_io.delete_dir(&src).await?;
-                Ok(())
+        // OpenDAL rename trims both paths and rejects directory suffixes.
+        // Use the directory copy fallback if trimming would select another branch.
+        if src.trim_end() == src && dst.trim_end() == dst {
+            match self.file_io.rename(&src, &dst).await {
+                Err(crate::Error::IoUnexpected { ref source, .. })
+                    if source.kind() == opendal::ErrorKind::Unsupported => {}
+                result => return result,
             }
-            Err(e) => Err(e),
         }
+        let src_dir = self.branch_dir(from);
+        self.copy_dir_recursive(&src_dir, &self.branch_dir(to))
+            .await?;
+        self.file_io.delete_dir(&src_dir).await
     }
 
     /// Recursively copy a directory tree from src to dst.
@@ -695,6 +697,30 @@ mod tests {
         let branches = bm.list_all().await.unwrap();
         assert!(branches.contains(&"new_branch".to_string()));
         assert!(!branches.contains(&"old_branch".to_string()));
+    }
+
+    #[tokio::test]
+    async fn rename_preserves_distinct_branch_names_with_trailing_spaces() {
+        async fn check(io: FileIO, path: String) {
+            let schemas = SchemaManager::new(io.clone(), path.clone());
+            write_schema(&io, &schemas, &test_schema()).await;
+            let manager = BranchManager::new(io, path);
+            for name in ["dev", "dev "] {
+                manager.create_branch(name).await.unwrap();
+            }
+            manager.rename_branch("dev ", "renamed ").await.unwrap();
+            assert_eq!(manager.list_all().await.unwrap(), ["dev", "renamed "]);
+            for name in ["dev", "renamed "] {
+                assert!(schemas.with_branch(name).latest().await.unwrap().is_some());
+            }
+        }
+        check(test_file_io(), "memory:/rename_spaces".into()).await;
+        #[cfg(all(feature = "storage-fs", not(windows)))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_string_lossy().into_owned();
+            check(FileIO::from_path(&path).unwrap().build().unwrap(), path).await;
+        }
     }
 
     #[tokio::test]
