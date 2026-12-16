@@ -42,8 +42,7 @@ remain supported.
 ## Vortex compatibility
 
 The wheels include Vortex for regular data files and dedicated vector files.
-Use `getattr(pypaimon_rust, "VORTEX_SUPPORTED", False)` to check an installed
-build. As in Java, `vortex.write.edition` defaults to `core2025.10.0` for
+As in Java, `vortex.write.edition` defaults to `core2025.10.0` for
 compatibility with Paimon 2.0 and 2.1. Select a newer edition only after all
 readers have been upgraded. Set `vortex.compact-encodings` to `true` to favor
 smaller files over read throughput.

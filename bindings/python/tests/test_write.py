@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog, VORTEX_SUPPORTED
+from pypaimon_rust import PaimonCatalog
 from pypaimon_rust.datafusion import SQLContext
 
 # The table created by _make_empty_table is (id INT, name STRING). Paimon INT maps
@@ -67,7 +67,6 @@ def test_write_commit_read_roundtrip():
 
 @pytest.mark.parametrize("vectors", [[[1.0, 2.0]], [[1.0, 2.0]] * 3, [None] * 3, [[1.0, 2.0], None, [3.0, 4.0]]])
 def test_vortex_vector_roundtrip(tmp_path, vectors):
-    assert VORTEX_SUPPORTED
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.wdb")
