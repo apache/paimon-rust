@@ -352,7 +352,7 @@ mod tests {
     async fn rest_table_loads_invalidate_the_same_object() {
         let dir = tempfile::tempdir().unwrap();
         let disk = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot-1");
+        let path = dir.path().join("schema-1");
         let path = path.to_str().unwrap();
         for cache_dir in [None, Some(disk.path())] {
             let load = cached_table_loads(dir.path(), cache_dir, "1 MiB").await;
@@ -377,7 +377,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(input.read().await.unwrap().as_ref(), b"longer");
-            let destination = dir.path().join("snapshot-2");
+            let destination = dir.path().join("schema-2");
             let destination = destination.to_str().unwrap();
             std::fs::write(destination, b"stale").unwrap();
             let target = first.new_input(destination).unwrap();
@@ -412,7 +412,7 @@ mod tests {
         use crate::io::FileRead;
         let dir = tempfile::tempdir().unwrap();
         let load = cached_table_loads(dir.path(), None, "0").await;
-        let path = dir.path().join("snapshot-1");
+        let path = dir.path().join("schema-1");
         std::fs::write(&path, b"data").unwrap();
         for expiry in [i64::MAX, i64::MAX - 1] {
             let io = load(expiry).build_file_io().await.unwrap();
