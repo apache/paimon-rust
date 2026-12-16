@@ -79,7 +79,7 @@ async fn publish(io: &FileIO, path: &str, bytes: Bytes, replace: bool) -> Result
 
 impl Table {
     pub(crate) async fn fast_forward_from_filesystem(&self, branch: &str) -> Result<()> {
-        BranchManager::validate_branch_name(branch)?;
+        BranchManager::validate_existing_branch_name(branch)?;
         if branch == self.branch() {
             return Err(invalid(format!(
                 "Cannot fast-forward from the current branch '{branch}'"

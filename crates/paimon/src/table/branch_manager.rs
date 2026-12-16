@@ -21,8 +21,9 @@
 //! and [org.apache.paimon.utils.FileSystemBranchManager](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/FileSystemBranchManager.java)
 
 use crate::catalog::DEFAULT_MAIN_BRANCH;
+use crate::common::number::java_decimal_digit;
 use crate::io::FileIO;
-use crate::table::{SchemaManager, SnapshotManager, TagManager};
+use crate::table::{SchemaManager, SnapshotManager, Table, TagManager};
 use opendal::raw::get_basename;
 use std::collections::HashMap;
 
@@ -34,6 +35,53 @@ const SCAN_PRIMARY_BRANCH: &str = "scan.primary-branch";
 const BRANCH_DIR: &str = "branch";
 const BRANCH_PREFIX: &str = "branch-";
 
+impl Table {
+    /// Create a sibling filesystem branch from the current branch's schema or tag.
+    /// Java FileSystemBranchManager uses the source table's metadata managers.
+    pub async fn create_branch(
+        &self,
+        branch_name: &str,
+        from_tag: Option<&str>,
+    ) -> crate::Result<()> {
+        self.schema()
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier().full_name())?;
+        if self.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Format tables do not support branches.".into(),
+            });
+        }
+        if self.rest_env().is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Create REST branches through the catalog".into(),
+            });
+        }
+        let manager = BranchManager {
+            file_io: self.file_io().clone(),
+            table_path: self.location().to_string(),
+            source_branch: self.branch().to_string(),
+        };
+        BranchManager::validate_branch_name(branch_name)?;
+        if manager.branch_exists(branch_name).await? {
+            return Err(crate::Error::BranchAlreadyExist {
+                full_name: self.identifier().full_name(),
+                branch_name: branch_name.to_string(),
+            });
+        }
+        match from_tag {
+            Some(tag) => {
+                if !self.tag_manager().tag_exists(tag).await? {
+                    return Err(crate::Error::TagNotExist {
+                        tag_name: tag.to_string(),
+                    });
+                }
+                manager.create_branch_from_tag(branch_name, tag).await
+            }
+            None => manager.create_branch(branch_name).await,
+        }
+    }
+}
+
 /// Manager for branch directories using unified FileIO.
 ///
 /// Branches are stored as sub-directories at `{table_path}/branch/branch-{name}`.
@@ -43,6 +91,7 @@ const BRANCH_PREFIX: &str = "branch-";
 pub struct BranchManager {
     file_io: FileIO,
     table_path: String,
+    source_branch: String,
 }
 
 impl BranchManager {
@@ -50,6 +99,7 @@ impl BranchManager {
         Self {
             file_io,
             table_path,
+            source_branch: DEFAULT_MAIN_BRANCH.to_string(),
         }
     }
 
@@ -77,13 +127,18 @@ impl BranchManager {
         format!("{}/", self.branch_path(branch_name))
     }
 
-    /// Validate branch name format.
-    ///
-    /// Rules:
-    /// - Cannot be "main"
-    /// - Cannot be blank or whitespace only
-    /// - Cannot be a pure numeric string
+    /// Validate a new branch name as Java's BranchManager.validateBranch does.
     pub fn validate_branch_name(branch_name: &str) -> crate::Result<()> {
+        Self::validate_name(branch_name, |c| java_decimal_digit(c).is_some())
+    }
+
+    /// Older Rust writers rejected only ASCII digits. Keep their branches
+    /// addressable for rename, deletion and fast-forward.
+    pub fn validate_existing_branch_name(branch_name: &str) -> crate::Result<()> {
+        Self::validate_name(branch_name, |c| c.is_ascii_digit())
+    }
+
+    fn validate_name(branch_name: &str, is_digit: impl Fn(char) -> bool) -> crate::Result<()> {
         // Enforce the same name contract the catalog/table reader applies
         // (`copy_with_branch` and `$branch_...` resolution): reject blank,
         // `.`/`..`, path separators and control characters. A name accepted here
@@ -99,7 +154,7 @@ impl BranchManager {
                 source: None,
             });
         }
-        if branch_name.chars().all(|c| c.is_ascii_digit()) {
+        if branch_name.chars().all(is_digit) {
             return Err(crate::Error::DataInvalid {
                 message: format!(
                     "Branch name cannot be pure numeric string but is '{}'.",
@@ -184,10 +239,19 @@ impl BranchManager {
         Ok(names)
     }
 
+    fn source_schemas(&self) -> SchemaManager {
+        let schemas = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        if self.source_branch == DEFAULT_MAIN_BRANCH {
+            schemas
+        } else {
+            schemas.with_branch(&self.source_branch)
+        }
+    }
+
     /// Create a new branch by copying the latest schema to the branch directory.
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
-        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let schema_manager = self.source_schemas();
         let Some(latest) = schema_manager.latest().await? else {
             return Err(crate::Error::DataInvalid {
                 message: format!("No schema found for table '{}'.", self.table_path),
@@ -204,7 +268,8 @@ impl BranchManager {
         tag_name: &str,
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
-        let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone());
+        let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone())
+            .with_branch(&self.source_branch);
         let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {
             return Err(crate::Error::DataInvalid {
                 message: format!("Tag '{tag_name}' does not exist."),
@@ -214,16 +279,15 @@ impl BranchManager {
 
         // A retained tag can outlive a snapshot, but its schema must still be readable.
         // Check before writing any files that would make the branch visible.
-        SchemaManager::new(self.file_io.clone(), self.table_path.clone())
-            .schema(snapshot.schema_id())
-            .await?;
+        self.source_schemas().schema(snapshot.schema_id()).await?;
 
         // Reopening the source path could copy a concurrent replacement of the tag.
         let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
         self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
 
         // Copy the live snapshot, or restore an expired snapshot from the tag.
-        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+        let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone())
+            .with_branch(&self.source_branch);
         let snap_src = snapshot_manager.snapshot_path(snapshot.id());
         let snap_dst = snapshot_manager
             .with_branch(branch_name)
@@ -311,7 +375,7 @@ impl BranchManager {
         // Validate the source name before touching the filesystem: a malformed
         // logical name like `b1/schema` would otherwise rename a branch's inner
         // directory, not the branch, orphaning its metadata.
-        Self::validate_branch_name(from)?;
+        Self::validate_existing_branch_name(from)?;
         if !self.branch_exists(from).await? {
             return Err(crate::Error::DataInvalid {
                 message: format!("Branch name '{}' doesn't exist.", from),
@@ -369,9 +433,11 @@ impl BranchManager {
 
     /// Copy all schemas with id <= schema_id to the branch directory.
     async fn copy_schemas_to_branch(&self, branch_name: &str, schema_id: i64) -> crate::Result<()> {
-        let schema_manager = SchemaManager::new(self.file_io.clone(), self.table_path.clone());
+        let schema_manager = self.source_schemas();
         let ids = schema_manager.list_all_ids().await?;
-        let branch_schema_manager = schema_manager.with_branch(branch_name);
+        let branch_schema_manager =
+            SchemaManager::new(self.file_io.clone(), self.table_path.clone())
+                .with_branch(branch_name);
         for id in ids {
             if id <= schema_id {
                 let src = schema_manager.schema_path(id);
@@ -511,18 +577,22 @@ mod tests {
         assert!(msg.contains("empty"), "got: {msg}");
     }
 
-    #[tokio::test]
-    async fn test_validate_branch_name_rejects_numeric() {
-        let result = BranchManager::validate_branch_name("123");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("numeric"));
+    #[test]
+    fn test_validate_branch_name_rejects_numeric() {
+        for name in ["123", "１２３", "١٢٣", "1２٣"] {
+            let err = BranchManager::validate_branch_name(name).unwrap_err();
+            assert!(err.to_string().contains("numeric"), "{name}: {err}");
+        }
     }
 
     #[tokio::test]
     async fn test_validate_branch_name_accepts_valid() {
         assert!(BranchManager::validate_branch_name("my_branch").is_ok());
         assert!(BranchManager::validate_branch_name("branch-1").is_ok());
+        // Java String.chars() sees a supplementary digit as two UTF-16 surrogates.
+        for name in ["dev１２３", "²", "𝟙"] {
+            assert!(BranchManager::validate_branch_name(name).is_ok(), "{name}");
+        }
     }
 
     #[tokio::test]
