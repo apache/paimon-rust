@@ -71,6 +71,17 @@ use crate::error;
 
 use super::FileIOBuilder;
 
+/// Match only the authority of a localhost file URI. Keep the raw path so
+/// partition escapes such as `%2F` stay literal when reading and listing.
+pub(crate) fn localhost_file_uri_path(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(if path.is_empty() { "/" } else { path })
+}
+
 /// The storage carries all supported storage services in paimon
 #[derive(Debug)]
 pub enum Storage {
@@ -441,11 +452,10 @@ impl Storage {
     /// Windows drive paths retain their drive here. LocalFs resolves them
     /// against a drive-scoped operator and removes the drive before IO.
     fn fs_relative_path(path: &str) -> crate::Result<Cow<'_, str>> {
-        // A `file://` / `file:/` URL is already in scheme-relative form.
-        if let Some(stripped) = path.strip_prefix("file:/") {
-            // Java LocalFileIO resolves the URI path. The localhost authority
-            // is not a directory. Keep literal partition escapes in the suffix.
-            let stripped = stripped.strip_prefix("/localhost/").unwrap_or(stripped);
+        if let Some(stripped) = localhost_file_uri_path(path)
+            .or_else(|| path.strip_prefix("file:"))
+            .and_then(|path| path.strip_prefix('/'))
+        {
             #[cfg(windows)]
             {
                 let drive_path = stripped.trim_start_matches('/');
@@ -710,6 +720,8 @@ mod fs_relative_path_tests {
         assert_eq!(rel("file:/tmp/wh"), "tmp/wh");
         assert_eq!(rel("file://localhost/tmp/wh/pt=a%2Fb"), "tmp/wh/pt=a%2Fb");
         assert_eq!(rel("file:/localhost/tmp/wh"), "localhost/tmp/wh");
+        assert_eq!(rel("file:///localhost/tmp/wh"), "//localhost/tmp/wh");
+        assert_eq!(rel("file://localhost.example/wh"), "/localhost.example/wh");
         // `file://` keeps the leading authority slash, matching prior behavior.
         assert_eq!(rel("file:///tmp/wh"), "//tmp/wh");
     }
@@ -721,7 +733,7 @@ mod fs_relative_path_tests {
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pt=a%2Fb"), b"data").unwrap();
-        let root = format!("file://localhost{}", dir.path().display());
+        let root = format!("file://LocalHost{}", dir.path().display());
         let io = FileIO::from_path(&root).unwrap().build().unwrap();
         let entries = io.list_status(&root).await.unwrap();
         assert_eq!(entries.len(), 1);
@@ -776,6 +788,22 @@ mod tests {
 
     fn memory_operator() -> Operator {
         Operator::from_config(opendal::services::MemoryConfig::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn localhost_with_or_without_trailing_slash_lists_the_operator_root() {
+        let op = memory_operator();
+        op.write("child", "data").await.unwrap();
+        let io = FileIOBuilder::new("file")
+            .with_fs_operator(op)
+            .build()
+            .unwrap();
+        for root in ["file://localhost", "file://localhost/"] {
+            let entries = io.list_status(root).await.unwrap();
+            assert_eq!(entries.len(), 1, "{root}");
+            assert_eq!(entries[0].path, "file://localhost/child");
+            assert!(io.exists(&entries[0].path).await.unwrap());
+        }
     }
 
     /// The filesystem operator resolves absolute paths and `file:` URLs with the
