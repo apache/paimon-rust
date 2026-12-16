@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -287,72 +286,7 @@ impl CachedFileReader {
         if self.file_size == 0 {
             return Ok(Bytes::new());
         }
-        self.read_full_inner(false, async {
-            let payload = self.delegate.read(0..self.file_size).await?;
-            if payload.len() as u64 != self.file_size {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Source file '{}' has length {}, expected {}",
-                        self.path,
-                        payload.len(),
-                        self.file_size
-                    ),
-                    source: None,
-                });
-            }
-            Ok(payload)
-        })
-        .await
-    }
-
-    /// Only publish the length and blocks after the source has confirmed EOF.
-    pub(in crate::io) async fn read_full_with_hint(
-        self,
-        load: impl Future<Output = crate::Result<Bytes>>,
-    ) -> crate::Result<Bytes> {
-        self.read_full_inner(true, load).await
-    }
-
-    async fn read_cached_full(&self, hinted: bool) -> Option<Bytes> {
-        if !hinted {
-            return self.read_cached_range(0..self.file_size).await;
-        }
-        if let Some(size) = self.cache.file_size(&self.path, &self.read_token).await {
-            return self.read_cached_range_for_size(0..size, size).await;
-        }
-        // A short native block proves EOF. For aligned files the shared cache
-        // stores an empty tail, so check one block beyond the hinted range.
-        // Never evict a good block based on a stale hint.
-        // External caches can slice blocks to the requested length.
-        if matches!(self.cache.backend, CacheBackend::External(_)) {
-            return None;
-        }
-        let block_size = self.cache.block_size();
-        let block_len = usize::try_from(block_size).ok()?;
-        let mut output = BytesMut::new();
-        for index in 0..=self.file_size.div_ceil(block_size) {
-            let key = self.cache.block_key(&self.path, index);
-            let block = self
-                .cache
-                .get_block(&key, block_len, &self.read_token)
-                .await?;
-            if index == 0 && block.len() < block_len {
-                return Some(block);
-            }
-            output.extend_from_slice(&block);
-            if block.len() < block_len {
-                return Some(output.freeze());
-            }
-        }
-        None
-    }
-
-    async fn read_full_inner(
-        &self,
-        hinted: bool,
-        load: impl Future<Output = crate::Result<Bytes>>,
-    ) -> crate::Result<Bytes> {
-        if let Some(payload) = self.read_cached_full(hinted).await {
+        if let Some(payload) = self.read_cached_range(0..self.file_size).await {
             return Ok(payload);
         }
 
@@ -360,46 +294,45 @@ impl CachedFileReader {
         let load_lock = self.cache.block_load_lock(&first_key).await;
         let load_guard = load_lock.lock().await;
         let _shared_guard = self.cache.shared_load_lock(&first_key).await;
-        let result = async {
-            if let Some(payload) = self.read_cached_full(hinted).await {
-                return Ok(payload);
-            }
-            let payload = load.await?;
-            let chunk_size = usize::try_from(self.cache.block_size()).map_err(|_| {
-                crate::Error::DataInvalid {
-                    message: format!("Cache block size is too large for '{}'", self.path),
-                    source: None,
-                }
-            })?;
-            for (block_index, block) in payload.chunks(chunk_size).enumerate() {
-                let block_index =
-                    u64::try_from(block_index).map_err(|_| crate::Error::DataInvalid {
-                        message: format!("Too many cache blocks for '{}'", self.path),
-                        source: None,
-                    })?;
-                let key = self.cache.block_key(&self.path, block_index);
-                self.cache
-                    .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
-                    .await;
-            }
-            // Shared caches cannot rely on process-local lengths. Publish EOF
-            // under the same generation as the data, only after a full read.
-            if matches!(self.cache.backend, CacheBackend::SharedDisk(_))
-                && payload.len().is_multiple_of(chunk_size)
-            {
-                let tail = self
-                    .cache
-                    .block_key(&self.path, (payload.len() / chunk_size) as u64);
-                self.cache
-                    .put_block(&tail, Bytes::new(), &self.read_token)
-                    .await;
-            }
-            self.cache
-                .put_file_size(&self.path, payload.len() as u64, &self.read_token)
-                .await;
+        let result = if let Some(payload) = self.read_cached_range(0..self.file_size).await {
             Ok(payload)
-        }
-        .await;
+        } else {
+            match self.delegate.read(0..self.file_size).await {
+                Ok(payload) if payload.len() as u64 == self.file_size => {
+                    let chunk_size = usize::try_from(self.cache.block_size()).map_err(|_| {
+                        crate::Error::DataInvalid {
+                            message: format!("Cache block size is too large for '{}'", self.path),
+                            source: None,
+                        }
+                    })?;
+                    for (block_index, block) in payload.chunks(chunk_size).enumerate() {
+                        let block_index =
+                            u64::try_from(block_index).map_err(|_| crate::Error::DataInvalid {
+                                message: format!("Too many cache blocks for '{}'", self.path),
+                                source: None,
+                            })?;
+                        let key = self.cache.block_key(&self.path, block_index);
+                        self.cache
+                            .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
+                            .await;
+                    }
+                    self.cache
+                        .put_file_size(&self.path, self.file_size, &self.read_token)
+                        .await;
+                    Ok(payload)
+                }
+                Ok(payload) => Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Source file '{}' has length {}, expected {}",
+                        self.path,
+                        payload.len(),
+                        self.file_size
+                    ),
+                    source: None,
+                }),
+                Err(error) => Err(error),
+            }
+        };
         drop(load_guard);
         self.cache
             .release_block_load_lock(&first_key, &load_lock)
@@ -409,11 +342,7 @@ impl CachedFileReader {
 
     /// Read an already cached range without loading missing blocks.
     pub(in crate::io) async fn read_cached_range(&self, range: Range<u64>) -> Option<Bytes> {
-        self.read_cached_range_for_size(range, self.file_size).await
-    }
-
-    async fn read_cached_range_for_size(&self, range: Range<u64>, size: u64) -> Option<Bytes> {
-        if range.start > range.end || range.end > size {
+        if range.start > range.end || range.end > self.file_size {
             return None;
         }
         if range.is_empty() {
@@ -425,7 +354,7 @@ impl CachedFileReader {
         for block_index in range.start / block_size..range.end.div_ceil(block_size) {
             let key = self.cache.block_key(&self.path, block_index);
             let start = block_index * block_size;
-            let expected_len = usize::try_from((size - start).min(block_size)).ok()?;
+            let expected_len = usize::try_from((self.file_size - start).min(block_size)).ok()?;
             let payload = self
                 .cache
                 .get_block(&key, expected_len, &self.read_token)
@@ -1381,41 +1310,6 @@ mod tests {
             reader.read_full().await,
             Err(crate::Error::DataInvalid { .. })
         ));
-    }
-
-    #[tokio::test]
-    async fn shared_full_reads_reuse_short_and_aligned_tails_across_reopens() {
-        let directory = tempfile::tempdir().unwrap();
-        let open_cache = || {
-            Arc::new(
-                LocalCache::new(LocalCacheConfig {
-                    shared: true,
-                    dir: Some(directory.path().to_path_buf()),
-                    namespace: "test".into(),
-                    max_size: Some(16 * 1024 * 1024),
-                    block_size: 4,
-                    whitelist: std::collections::HashSet::from([FileType::Meta]),
-                })
-                .unwrap(),
-            )
-        };
-        let path = "manifest-1";
-        for size in [4, 6, 8] {
-            let delegate = Arc::new(CountingReader {
-                data: Bytes::from_static(b"abcdefgh").slice(..size as usize),
-                reads: AtomicUsize::new(0),
-            });
-            for hint in [size, size, size - 1, size + 1, size] {
-                let reader = CachedFileReader::new(delegate.clone(), path, hint, open_cache());
-                let bytes = reader
-                    .read_full_with_hint(delegate.read(0..size))
-                    .await
-                    .unwrap();
-                assert_eq!(bytes, delegate.data);
-            }
-            assert_eq!(delegate.reads.load(Ordering::SeqCst), 1);
-            open_cache().invalidate_path(path).await.unwrap();
-        }
     }
 
     #[tokio::test]

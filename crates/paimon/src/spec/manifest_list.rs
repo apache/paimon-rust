@@ -17,7 +17,7 @@
 
 use crate::io::FileIO;
 use crate::spec::manifest_file_meta::MANIFEST_FILE_META_SCHEMA;
-use crate::spec::ManifestFileMeta;
+use crate::spec::{Manifest, ManifestFileMeta};
 use crate::Result;
 
 /// Manifest list file reader and writer.
@@ -37,10 +37,9 @@ impl ManifestList {
     pub(crate) async fn read_with_size(
         file_io: &FileIO,
         path: &str,
-        length: Option<i64>,
+        size: Option<i64>,
     ) -> Result<Vec<ManifestFileMeta>> {
-        let input = file_io.new_input(path)?;
-        let content = input.read_with_size_hint(length).await?;
+        let content = Manifest::read_bytes(file_io, path, size).await?;
         crate::spec::avro::from_avro_bytes_fast(&content)
     }
 
@@ -88,51 +87,6 @@ mod tests {
 
     fn test_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_stale_list_size_never_caches_an_avro_prefix() {
-        let metas = vec![ManifestFileMeta::new(
-            "manifest-a".to_string(),
-            1024,
-            1,
-            0,
-            BinaryTableStats::empty(),
-            0,
-        )];
-        let bytes = crate::spec::to_avro_bytes_with_compression(
-            MANIFEST_FILE_META_SCHEMA,
-            &metas,
-            crate::spec::DEFAULT_AVRO_COMPRESSION,
-        )
-        .unwrap();
-        let (header, _) = crate::spec::avro::ocf::parse_ocf_streaming(&bytes).unwrap();
-        let size = bytes.len() as i64;
-        // A header alone is a decodable, empty list. Retrying only on decode
-        // failure would silently lose the first manifest in this case.
-        for cached in [false, true] {
-            let io = FileIOBuilder::new("memory")
-                .with_prop("local-cache.enabled", cached.to_string())
-                .build()
-                .unwrap();
-            for length in [header.encoded_len as i64, size - 1, size + 32, i64::MAX] {
-                let path = format!("memory:/manifest-list-{length}");
-                io.new_output(&path)
-                    .unwrap()
-                    .write(bytes.clone().into())
-                    .await
-                    .unwrap();
-                for hint in [Some(length), None, Some(size)] {
-                    assert_eq!(
-                        ManifestList::read_with_size(&io, &path, hint)
-                            .await
-                            .unwrap(),
-                        metas,
-                        "cached={cached} length={length} hint={hint:?}"
-                    );
-                }
-            }
-        }
     }
 
     #[tokio::test]

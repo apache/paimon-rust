@@ -20,10 +20,7 @@ under the License.
 # OSS C++ SDK backend (experimental, read-only)
 
 An opt-in, read-only FileIO backend using [Alibaba Cloud OSS C++ SDK v2](https://github.com/aliyun/alibabacloud-oss-cpp-sdk-v2)
-for HEAD, GET, Range GET and paginated LIST. OpenDAL remains the default.
-
-Rebuild the bridge to read complete manifests with one GET. Older ABI v2
-bridges remain compatible and use HEAD followed by a range GET for full reads.
+for HEAD, Range GET and paginated LIST. OpenDAL remains the default.
 
 ## Build
 

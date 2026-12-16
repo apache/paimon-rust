@@ -40,11 +40,23 @@ impl Manifest {
     pub(crate) async fn read_with_size(
         file_io: &FileIO,
         path: &str,
-        length: Option<i64>,
+        size: Option<i64>,
     ) -> Result<Vec<ManifestEntry>> {
-        let input_file = file_io.new_input(path)?;
-        let content = input_file.read_with_size_hint(length).await?;
+        let content = Self::read_bytes(file_io, path, size).await?;
         Self::read_from_bytes(&content)
+    }
+
+    /// Older snapshots may omit the length of a manifest list.
+    pub(crate) async fn read_bytes(
+        file_io: &FileIO,
+        path: &str,
+        size: Option<i64>,
+    ) -> Result<bytes::Bytes> {
+        let input = file_io.new_input(path)?;
+        match size {
+            Some(size) if size > 0 => input.read_with_size(size as u64).await,
+            _ => input.read().await,
+        }
     }
 
     /// Read manifest entries from bytes.

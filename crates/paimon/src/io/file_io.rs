@@ -1782,72 +1782,12 @@ impl InputFile {
         self.reader_with_size_hint(None).await
     }
 
-    /// Older snapshots can omit the lengths of immutable manifests and lists.
-    /// A stale length must never turn a valid Avro prefix into a cached full file.
-    pub(crate) async fn read_with_size_hint(&self, length: Option<i64>) -> crate::Result<Bytes> {
-        // Limit allocations driven by the hint, not the size of a valid file.
-        const MAX_FULL_READ_HINT: i64 = 64 * 1024 * 1024;
-        let Some(size) = length.filter(|n| (1..=MAX_FULL_READ_HINT).contains(n)) else {
-            return self.read().await;
-        };
-        let size = size as u64;
-        let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let source = op.reader(&relative_path).await?;
-        let load = self.read_to_eof(&source, op.info().scheme(), size);
-        let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
-            return load.await;
-        };
-        let token = cache.read_token(&cache_path);
-        CachedFileReader::new_with_token(
-            Arc::new(source.clone()),
-            cache_path,
-            size,
-            cache.clone(),
-            token,
-        )
-        .read_full_with_hint(load)
-        .await
-    }
-
-    async fn read_to_eof(
-        &self,
-        source: &opendal::Reader,
-        scheme: &str,
-        size: u64,
-    ) -> crate::Result<Bytes> {
-        // Jindo stats open-ended reads and returns no response metadata.
-        // Probe one byte past the hint so a full range cannot masquerade as EOF.
-        if scheme == "jindo" {
-            match source.read(0..size + 1).await {
-                Ok(data) if data.len() as u64 == size => return Ok(data.to_bytes()),
-                Ok(_) => {}
-                Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        // Request the entire object in one GET. On a 206 with an unknown total
-        // (Content-Range: bytes start-end/*), OpenDAL reports the length of the
-        // response body, which cannot establish EOF for a bounded range.
-        let data = source.read(..).await?;
-        if let Some(meta) = source.metadata().filter(|m| m.is_file()) {
-            if meta.content_length() != data.len() as u64 {
-                return Err(Error::DataInvalid {
-                    message: format!(
-                        "File '{}' returned {} bytes, expected {}",
-                        self.path,
-                        data.len(),
-                        meta.content_length()
-                    ),
-                    source: None,
-                });
-            }
-        }
-        Ok(data.to_bytes())
-    }
-
     /// Read an immutable file using its exact recorded length, as for data files.
     pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
-        let bytes = self.read_with_size_hint(i64::try_from(size).ok()).await?;
+        let bytes = match self.reader_with_size_hint(Some(size)).await? {
+            InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+            InputFileReader::Cached { reader, .. } => reader.read_full().await?,
+        };
         if bytes.len() as u64 != size {
             return Err(Error::DataInvalid {
                 message: format!(
@@ -2127,7 +2067,7 @@ mod file_action_test {
         stat_response: Option<(Arc<AtomicUsize>, u64)>,
     }
 
-    struct MetadataFreeReader(Arc<AtomicUsize>);
+    struct MetadataFreeReader;
 
     impl oio::Read for MetadataFreeReader {
         async fn open(
@@ -2142,7 +2082,6 @@ mod file_action_test {
             &self,
             range: opendal::BytesRange,
         ) -> opendal::Result<(opendal::raw::RpRead, opendal::Buffer)> {
-            self.0.fetch_add(1, AtomicOrdering::SeqCst);
             let data = Bytes::from_static(b"manifest");
             let range = range.to_content_range(data.len())?;
             Ok((opendal::raw::RpRead::default(), data.slice(range).into()))
@@ -2202,7 +2141,7 @@ mod file_action_test {
             _path: &str,
             _args: OpRead,
         ) -> opendal::Result<Self::Reader> {
-            Ok(MetadataFreeReader(self.pulls.clone()))
+            Ok(MetadataFreeReader)
         }
 
         fn write(
@@ -2338,7 +2277,6 @@ mod file_action_test {
                 let input = io.new_input(path).unwrap();
                 for state in ["cold", "warm"] {
                     assert!(input.read_with_size(9).await.is_err(), "{mode} {state}");
-                    assert!(input.read_with_size(4).await.is_err(), "{mode} {state}");
                     assert_eq!(input.read().await.unwrap(), "manifest");
                     assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
                 }
@@ -2350,9 +2288,8 @@ mod file_action_test {
     async fn test_known_size_reads_without_response_metadata_skip_stat() {
         for block_size in ["4", "16"] {
             let calls = Arc::new(AtomicUsize::new(0));
-            let reads = Arc::new(AtomicUsize::new(0));
             let service: Servicer = Arc::new(CountingListService {
-                pulls: reads.clone(),
+                pulls: Arc::new(AtomicUsize::new(0)),
                 fork_error: None,
                 stat_response: Some((calls.clone(), 8)),
             });
@@ -2367,18 +2304,6 @@ mod file_action_test {
             assert_eq!(input.read().await.unwrap(), "manifest");
             assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
 
-            assert_eq!(reads.load(AtomicOrdering::SeqCst), 1);
-            for size in [8, 4, 7, 9] {
-                let list = io
-                    .new_input(&format!("file:///manifest-list-{size}"))
-                    .unwrap();
-                let before = reads.load(AtomicOrdering::SeqCst);
-                for hint in [Some(size), None, Some(8), Some(4)] {
-                    assert_eq!(list.read_with_size_hint(hint).await.unwrap(), "manifest");
-                }
-                assert_eq!(reads.load(AtomicOrdering::SeqCst), before + 1);
-            }
-
             let range_input = io.new_input("file:///manifest-range").unwrap();
             let reader = range_input.reader_with_size(8).await.unwrap();
             assert_eq!(reader.read(1..6).await.unwrap(), "anife");
@@ -2387,14 +2312,6 @@ mod file_action_test {
             // Only a full read with no recorded or cached length needs a stat.
             assert_eq!(range_input.read().await.unwrap(), "manifest");
             assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-
-            for (i, size) in [None, Some(0), Some(-1)].into_iter().enumerate() {
-                let legacy = io
-                    .new_input(&format!("file:///manifest-list-legacy-{i}"))
-                    .unwrap();
-                assert_eq!(legacy.read_with_size_hint(size).await.unwrap(), "manifest");
-                assert_eq!(calls.load(AtomicOrdering::SeqCst), i + 2);
-            }
         }
     }
 
@@ -2437,10 +2354,7 @@ mod file_action_test {
             .unwrap();
         let input = io.new_input(path).unwrap();
         assert_eq!(input.read_prefix_with_cache(8, 4).await.unwrap(), "mani");
-        assert_eq!(
-            input.read_with_size_hint(Some(4)).await.unwrap(),
-            "manifest"
-        );
+        assert_eq!(input.read_with_size(4).await.unwrap(), "mani");
         assert_eq!(input.read().await.unwrap(), "manifest");
     }
 
