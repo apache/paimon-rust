@@ -127,9 +127,7 @@ impl StartupMode {
                 message: "Stream scans do not yet support scan.version; use scan.snapshot-id"
                     .into(),
             }),
-            None if core.incremental_timestamp_window()?.is_some() => {
-                Err(incremental_in_streaming())
-            }
+            None if core.has_incremental_scan() => Err(incremental_in_streaming()),
             None => Ok(Self::LatestFull),
         }
     }

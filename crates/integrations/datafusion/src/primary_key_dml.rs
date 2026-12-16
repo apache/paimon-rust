@@ -153,10 +153,7 @@ pub(crate) async fn plan_input(
             && source.branch() == table.branch()
             && !source.is_time_traveled()
             && !source.schema().core_options().has_time_travel_selector()
-            && !source
-                .schema()
-                .options()
-                .contains_key("incremental-between-timestamp")
+            && !source.schema().core_options().has_incremental_scan()
     };
     // Validate the direct FROM source: a view can synthesize keys or hide scans.
     let source = match matched.logical_plan() {

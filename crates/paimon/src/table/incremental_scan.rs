@@ -52,6 +52,59 @@ pub(super) async fn timestamp_snapshot_range(
     Ok(Some((start_id, end_id)))
 }
 
+/// Java AbstractDataTableScan resolves a pair of tags before parsing numeric
+/// IDs, even for numeric-looking tags. The current branch owns both lookups.
+async fn snapshot_or_tag_range(
+    table: &Table,
+    start: &str,
+    end: &str,
+) -> crate::Result<Option<(i64, i64)>> {
+    let tags = table.tag_manager();
+    let invalid = |message| crate::Error::DataInvalid {
+        message,
+        source: None,
+    };
+    let (start_id, end_id) = match (tags.get_for_scan(start).await?, tags.get_for_scan(end).await?) {
+        (Some(from), Some(to)) => {
+            if !table.schema().options().get("incremental-between-tag-to-snapshot").is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+                if to.id() < from.id() {
+                    return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
+                }
+                if to.id() == from.id() {
+                    return Ok(None);
+                }
+                return Err(crate::Error::Unsupported {
+                    message: "Incremental diff between tags needs before/after splits. Set incremental-between-tag-to-snapshot=true to read events.".into(),
+                });
+            }
+            (from.id(), to.id())
+        }
+        _ => match (start.parse::<i64>(), end.parse::<i64>()) {
+            (Ok(from), Ok(to)) => (from, to),
+            _ => return Err(invalid(format!("Didn't find two tags for start '{start}' and end '{end}', and they are not two snapshot Ids. Please set two tags or two snapshot Ids."))),
+        },
+    };
+    if end_id < start_id {
+        return Err(invalid(format!(
+            "Ending snapshotId should >= starting snapshotId {end_id}. [{start_id}]"
+        )));
+    }
+    if start_id == end_id {
+        return Ok(None);
+    }
+    let manager = table.snapshot_manager();
+    let Some(latest) = manager.get_latest_snapshot_id().await? else {
+        return Ok(None);
+    };
+    let Some(earliest) = manager.earliest_snapshot_id().await? else {
+        return Ok(None);
+    };
+    if start_id < earliest - 1 || end_id > latest {
+        return Err(invalid(format!("The specified scan snapshotId range [{start_id}, {end_id}] is out of available snapshotId range [{earliest}, {latest}].")));
+    }
+    Ok(Some((start_id, end_id)))
+}
+
 /// Batch incremental scan mode.
 ///
 /// Range semantics: `(start_exclusive, end_inclusive]` — start is exclusive and
@@ -248,6 +301,28 @@ pub struct IncrementalScan<'a> {
 }
 
 impl<'a> IncrementalScan<'a> {
+    /// Resolve Java batch startup options once, after query authorization.
+    /// Rows and file metadata use the same selected range and event source.
+    pub(super) async fn from_options(
+        table: &'a Table,
+        scan: TableScan<'a>,
+    ) -> crate::Result<Option<Self>> {
+        let options = table.schema().core_options();
+        let manager = table.snapshot_manager();
+        let range = if let Some((start, end)) = options.incremental_between()? {
+            snapshot_or_tag_range(table, start, end).await?
+        } else if let Some((start, end)) = options.incremental_timestamp_window()? {
+            timestamp_snapshot_range(&manager, start, end).await?
+        } else {
+            None
+        };
+        let Some((start, end)) = range else {
+            return Ok(None);
+        };
+        let mode = options.incremental_event_mode()?;
+        Ok(Some(Self::new(table, scan, mode, start, end)))
+    }
+
     pub(crate) fn for_table(
         table: &'a Table,
         mode: IncrementalScanMode,

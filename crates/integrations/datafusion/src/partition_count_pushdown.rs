@@ -141,7 +141,13 @@ fn rewrite_aggregate(aggregate: &Aggregate) -> DFResult<Option<LogicalPlan>> {
     let core_options = CoreOptions::new(table_schema.options());
     if core_options.is_format_table()
         || !table_schema.primary_keys().is_empty()
-        || !matches!(core_options.incremental_timestamp_window(), Ok(None))
+        || core_options.has_incremental_scan()
+        || table_schema
+            .options()
+            .contains_key("scan.creation-time-millis")
+        || table_schema
+            .options()
+            .contains_key("scan.file-creation-time-millis")
     {
         return Ok(None);
     }

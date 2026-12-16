@@ -2095,13 +2095,11 @@ impl<'a> PaimonTableScan<'a> {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
-        if let Some((start, end)) = scan
-            .table
-            .schema()
-            .core_options()
-            .incremental_timestamp_window()?
-        {
-            return Ok((scan.plan_timestamp_window(start, end, stats).await?, None));
+        if scan.table.schema().core_options().has_incremental_scan() {
+            let Some(incremental) = scan.configured_incremental_scan().await? else {
+                return Ok((Plan::new(Vec::new()), None));
+            };
+            return Ok((incremental.plan_combined_inner(stats).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
         let (snapshot, since) = scan.batch_snapshot().await?;
@@ -2229,29 +2227,13 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    async fn plan_timestamp_window(
+    async fn configured_incremental_scan(
         &self,
-        start: i64,
-        end: i64,
-        scan_stats: &mut ScanStats,
-    ) -> crate::Result<Plan> {
-        let Some((start, end)) = super::incremental_scan::timestamp_snapshot_range(
-            &self.table.snapshot_manager(),
-            start,
-            end,
-        )
-        .await?
-        else {
-            return Ok(Plan::new(Vec::new()));
-        };
-        super::IncrementalScan::new(
+    ) -> crate::Result<Option<super::IncrementalScan<'_>>> {
+        super::IncrementalScan::from_options(
             &self.table,
             TableScan(TableScanKind::Paimon(self.clone())),
-            super::IncrementalScanMode::Auto,
-            start,
-            end,
         )
-        .plan_combined_inner(scan_stats)
         .await
     }
 
@@ -8313,6 +8295,72 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_snapshot_and_tag_windows_select_the_same_events_in_both_plans() {
+        let table = scan_stats_test_table("memory:/snapshot_windows");
+        setup_scan_stats_dirs(&table).await;
+        let commit = TableCommit::new(table.clone(), "windows".into());
+        for id in 1..=3 {
+            let file = stats_test_file(&format!("{id}.parquet"), id, id);
+            commit
+                .commit(vec![CommitMessage::new(
+                    BinaryRowBuilder::new(0).build_serialized(),
+                    0,
+                    vec![file],
+                )])
+                .await
+                .unwrap();
+        }
+        let view = |range: &str, mode: &str| {
+            table.copy_with_options(HashMap::from([
+                ("incremental-between".into(), range.into()),
+                ("incremental-between-scan-mode".into(), mode.into()),
+                ("incremental-between-tag-to-snapshot".into(), "true".into()),
+            ]))
+        };
+        let empty = view("99,99", "delta")
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
+        assert!(empty.splits().is_empty());
+        assert_eq!(empty.snapshot_id(), None);
+        for invalid in ["2,1", "0,4", "tag,2"] {
+            assert!(view(invalid, "auto")
+                .new_read_builder()
+                .new_scan()
+                .plan()
+                .await
+                .is_err());
+        }
+        let plan = view("1,2", "auto")
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
+        assert_eq!(plan.snapshot_id(), Some(2));
+        for (tag, id) in [("1", 2), ("2", 3)] {
+            let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
+            table.tag_manager().create(tag, &snapshot).await.unwrap();
+        }
+        for mode in ["auto", "delta", "changelog"] {
+            let selected = view("1,2", mode);
+            let scan = selected.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            let plan = scan.plan().await.unwrap();
+            assert_eq!(plan.snapshot_id(), Some(3));
+            assert_eq!(files.snapshot_id(), Some(3));
+            if mode == "changelog" {
+                assert!(files.files().is_empty() && plan.splits().is_empty());
+            } else {
+                assert_eq!(files.files()[0].file().file_name, "3.parquet");
+                assert_eq!(plan.splits()[0].data_files()[0].file_name, "3.parquet");
+            }
         }
     }
 

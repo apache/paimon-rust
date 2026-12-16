@@ -453,7 +453,7 @@ impl Scan for PkVectorScan {
         self.table.ensure_read_snapshot_current()?;
         // Use the exact snapshot selected by the scan, including a retained
         // tag or a creation-time window whose file filter would be lost by pinning.
-        let incremental = options.incremental_timestamp_window()?.is_some();
+        let incremental = options.has_incremental_scan();
         // Residual filtering prunes files at scan time and checks each
         // surviving candidate downstream.
         let mut read_builder = self.table.new_read_builder();

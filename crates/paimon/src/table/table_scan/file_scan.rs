@@ -21,8 +21,6 @@ use super::{
     read_all_manifest_entries, BucketSelector, CoreOptions, ManifestEntry, ManifestListSource,
     PaimonTableScan, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
 };
-use crate::table::incremental_scan::timestamp_snapshot_range;
-use crate::table::{IncrementalScan, IncrementalScanMode};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -125,22 +123,13 @@ impl PaimonTableScan<'_> {
         only_read_real_buckets: bool,
     ) -> crate::Result<FileScanPlan> {
         let options = self.table.schema().core_options();
-        if let Some((start, end)) = options.incremental_timestamp_window()? {
-            let Some((start, end)) =
-                timestamp_snapshot_range(&self.table.snapshot_manager(), start, end).await?
-            else {
+        if options.has_incremental_scan() {
+            let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok(FileScanPlan {
                     files: Vec::new(),
                     snapshot_id: None,
                 });
             };
-            let incremental = IncrementalScan::new(
-                &self.table,
-                TableScan(TableScanKind::Paimon(self.clone())),
-                IncrementalScanMode::Auto,
-                start,
-                end,
-            );
             let (snapshot, lists) = incremental.selected_event_manifest_lists().await?;
             let files = self
                 .read_file_entries(

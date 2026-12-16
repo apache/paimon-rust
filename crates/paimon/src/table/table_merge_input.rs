@@ -112,7 +112,7 @@ impl MergeInput {
         // File creation filters and incremental windows must survive until
         // planning. Pinning a snapshot here would discard those selectors.
         let options = table.schema().core_options();
-        let select_during_scan = options.incremental_timestamp_window()?.is_some()
+        let select_during_scan = options.has_incremental_scan()
             || options.scan_file_creation_time_millis()?.is_some()
             || options.scan_creation_time_millis()?.is_some();
         let snapshot = if select_during_scan {
