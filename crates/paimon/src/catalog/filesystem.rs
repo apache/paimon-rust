@@ -19,7 +19,7 @@
 //!
 //! Reference: [org.apache.paimon.catalog.FileSystemCatalog](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/FileSystemCatalog.java)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::api::{GetTagResponse, PagedList};
 use crate::catalog::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
@@ -591,25 +591,23 @@ impl Catalog for FileSystemCatalog {
                     })
                 };
             };
-            // Once a key changes, a SET matching the original value can undo
-            // an earlier SET or RESET and must stay in the batch.
-            let mut changed_keys = HashSet::new();
+            // SchemaManagerUtils compares every SET with the pre-alter schema,
+            // even after a SET or RESET of the same key in this batch.
+            let mut has_option_changes = false;
             let mut batch = Vec::with_capacity(changes.len());
             for change in &changes {
                 if let Some((key, value)) = option_change(change) {
-                    if !changed_keys.contains(key)
-                        && value.is_some_and(|v| unchanged_option(&current, key, v))
-                    {
+                    if value.is_some_and(|v| unchanged_option(&current, key, v)) {
                         continue;
                     }
-                    changed_keys.insert(key);
+                    has_option_changes = true;
                 }
                 batch.push(change.clone());
             }
             if batch.is_empty() {
                 return Ok(());
             }
-            if !changed_keys.is_empty() {
+            if has_option_changes {
                 let mut snapshots =
                     crate::table::SnapshotManager::new(self.file_io.clone(), path.clone());
                 let parsed = identifier.parsed_object_name()?;
@@ -2065,19 +2063,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alter_table_preserves_repeated_option_order() {
+    async fn alter_table_compares_each_set_with_the_original_options() {
         let catalog = create_memory_catalog();
         let id = create_table_for_alter(&catalog, HashMap::from([("x".into(), "a".into())])).await;
         let set = |value: &str| SchemaChange::set_option("x".into(), value.into());
-        for first in [set("b"), SchemaChange::remove_option("x".into())] {
-            catalog
-                .alter_table(&id, vec![first, set("a")], false)
-                .await
-                .unwrap();
-            let table = catalog.get_table(&id).await.unwrap();
-            assert_eq!(table.schema().options()["x"], "a");
-            assert_eq!(table.schema().id(), 0);
-        }
+        catalog
+            .alter_table(&id, vec![set("b"), set("a")], false)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert_eq!(table.schema().options()["x"], "b");
+        assert_eq!(table.schema().id(), 1);
+
+        catalog
+            .alter_table(
+                &id,
+                vec![SchemaChange::remove_option("x".into()), set("b")],
+                false,
+            )
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert!(!table.schema().options().contains_key("x"));
+        assert_eq!(table.schema().id(), 2);
     }
 
     #[tokio::test]
