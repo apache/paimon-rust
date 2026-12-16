@@ -600,11 +600,10 @@ SELECT
 FROM paimon.my_db.assets;
 ```
 
-By default, RESTCatalog-backed reads resolve Blob View fields to the upstream
-BLOB value by reusing the table's REST environment. Other catalog types
-currently preserve the raw serialized `BlobViewStruct` bytes. Set the dynamic
-option `paimon.blob-view.resolve.enabled` to `false` to preserve raw references
-even for RESTCatalog-backed reads:
+By default, tables opened through `RESTCatalog` or `FileSystemCatalog` use the
+same catalog to resolve Blob View fields to upstream BLOB values. Standalone
+tables without a catalog return serialized `BlobViewStruct` references.
+To copy references between tables, disable resolution for the read.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';
@@ -3721,8 +3720,8 @@ SELECT * FROM paimon.my_db.assets;
 RESET 'paimon.blob-as-descriptor';
 ```
 
-Example — preserve Blob View references instead of resolving upstream BLOB
-values on RESTCatalog-backed reads:
+The following example preserves Blob View references on reads through
+`RESTCatalog` or `FileSystemCatalog`.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';

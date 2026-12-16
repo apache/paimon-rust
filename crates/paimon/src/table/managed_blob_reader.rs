@@ -111,21 +111,57 @@ fn predicate_uses_resolved_blob(
 /// Drop payload predicates from file and stats pruning while retaining safe
 /// predicates on ordinary columns. The full filter remains on TableRead.
 pub(crate) fn scan_predicates(table: &Table, predicates: &[Predicate]) -> Vec<Predicate> {
-    if table.schema().primary_keys().is_empty() {
-        return predicates.to_vec();
+    if predicates.is_empty() {
+        return Vec::new();
     }
     let options = table.schema().core_options();
-    let resolved = resolved_blob_indices(table.schema().fields(), &options);
+    let fields = table.schema().fields();
+    let mut resolved = if table.schema().primary_keys().is_empty() {
+        HashSet::new()
+    } else {
+        resolved_blob_indices(fields, &options)
+    };
+    // Even in descriptor mode a non-null reference can point to a null BLOB.
+    // Statistics and indexes describe the references stored in this table.
+    if table.has_blob_view_catalog() && options.blob_view_resolve_enabled() {
+        let views = options.blob_view_fields();
+        if !views.is_empty() {
+            resolved.extend(
+                fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, field)| views.contains(field.name()).then_some(i)),
+            );
+        }
+    }
     if resolved.is_empty() {
         return predicates.to_vec();
     }
     predicates
         .iter()
-        .filter(|predicate| {
-            !predicate_uses_resolved_blob(predicate, &resolved, table.schema().fields())
-        })
+        .filter(|predicate| !predicate_uses_resolved_blob(predicate, &resolved, fields))
         .cloned()
         .collect()
+}
+
+/// BLOB filters run on aligned rows. A mixed predicate can also require the
+/// synthesized row ID, which file-level projection widening skips.
+pub(super) fn blob_scan_fields(
+    read_type: &[DataField],
+    predicates: &FilePredicates,
+) -> Vec<DataField> {
+    let mut fields = crate::arrow::residual::widen_scan_fields(read_type, Some(predicates));
+    if predicates
+        .predicates
+        .iter()
+        .any(super::row_id_predicate::references_row_id)
+        && !fields
+            .iter()
+            .any(|f| crate::spec::is_row_id_column(f.name()))
+    {
+        fields.push(crate::spec::row_id_data_field());
+    }
+    fields
 }
 
 /// Holds the extra columns and exact residual filter needed when a primary-key
@@ -156,8 +192,7 @@ impl ManagedBlobReadPlan {
                     row_filter_factory: None,
                     file_fields: table_fields.to_vec(),
                 };
-                let scan_fields =
-                    crate::arrow::residual::widen_scan_fields(read_type, Some(&predicates));
+                let scan_fields = blob_scan_fields(read_type, &predicates);
                 Self {
                     scan_fields,
                     output_fields: read_type.to_vec(),
