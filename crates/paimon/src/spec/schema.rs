@@ -2326,36 +2326,6 @@ impl Schema {
         options: &HashMap<String, String>,
     ) -> crate::Result<()> {
         let core_options = CoreOptions::new(options);
-        let video_fields = core_options.video_frame_fields();
-        if !video_fields.is_empty() && !primary_keys.is_empty() {
-            return Err(crate::Error::ConfigInvalid {
-                message: "'video-frame-field' only supports append-only tables".into(),
-            });
-        }
-        for name in video_fields {
-            if !fields
-                .iter()
-                .any(|field| field.name() == name && field.data_type().is_blob_type())
-            {
-                return Err(crate::Error::ConfigInvalid { message: format!("Field '{name}' in 'video-frame-field' must be a scalar BLOB field in table schema") });
-            }
-            for (option, names) in [
-                (
-                    "blob-descriptor-field",
-                    core_options.blob_descriptor_fields(),
-                ),
-                ("blob-view-field", core_options.blob_view_fields()),
-            ] {
-                if names.contains(&name) {
-                    return Err(crate::Error::ConfigInvalid {
-                        message: format!(
-                            "Field '{name}' in 'video-frame-field' can not also be in '{option}'"
-                        ),
-                    });
-                }
-            }
-        }
-        let blob_field_names = Self::top_level_blob_field_names(fields);
         for field in fields {
             if !Self::is_top_level_blob_file_type(field.data_type())
                 && Self::contains_blob_type(field.data_type())
@@ -2369,28 +2339,12 @@ impl Schema {
                 });
             }
         }
-        let configured = core_options.blob_fields();
-        if blob_field_names.is_empty() && configured.is_empty() {
-            return Ok(());
-        }
 
-        let blob_descriptor_fields = core_options.blob_descriptor_fields();
-        let blob_view_fields = core_options.blob_view_fields();
-        let mut overlapping_fields = blob_view_fields
-            .intersection(&blob_descriptor_fields)
-            .cloned()
-            .collect::<Vec<_>>();
-        overlapping_fields.sort();
-        if let Some(field) = overlapping_fields.first() {
-            return Err(crate::Error::ConfigInvalid {
-                message: format!(
-                    "Field '{field}' in '{BLOB_VIEW_FIELD_OPTION}' can not also be in \
-                     '{BLOB_DESCRIPTOR_FIELD_OPTION}'."
-                ),
-            });
-        }
-
-        for name in configured {
+        // Java CoreOptions.blobField includes video fields. Inline declarations
+        // are validated separately so their errors name the declaring option.
+        let blob_field_names = Self::top_level_blob_field_names(fields);
+        let video_fields = core_options.video_frame_fields();
+        for name in core_options.explicit_blob_fields().union(&video_fields) {
             if !blob_field_names.contains(&name.as_str()) {
                 return Err(crate::Error::ConfigInvalid {
                     message: format!(
@@ -2399,22 +2353,63 @@ impl Schema {
                 });
             }
         }
-        for (option_name, names) in [
+
+        let is_scalar_blob = |name: &str| {
+            fields
+                .iter()
+                .any(|field| field.name() == name && field.data_type().is_blob_type())
+        };
+        let blob_descriptor_fields = core_options.blob_descriptor_fields();
+        let blob_view_fields = core_options.blob_view_fields();
+        let inline_fields = [
             (BLOB_DESCRIPTOR_FIELD_OPTION, &blob_descriptor_fields),
             (BLOB_VIEW_FIELD_OPTION, &blob_view_fields),
-        ] {
+        ];
+        for (option_name, names) in inline_fields {
             for name in names {
-                let scalar_blob = fields.iter().any(|field| {
-                    field.name() == name && matches!(field.data_type(), DataType::Blob(_))
-                });
-                if !scalar_blob {
+                if !is_scalar_blob(name) {
                     return Err(crate::Error::ConfigInvalid {
                         message: format!(
-                            "Field '{name}' in '{option_name}' must be a scalar BLOB field in table schema. ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{BLOB_FIELD_OPTION}'."
+                            "Field '{name}' in '{option_name}' must be a BLOB field in table schema. ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{BLOB_FIELD_OPTION}'."
+                        ),
+                    });
+                }
+                if option_name == BLOB_VIEW_FIELD_OPTION && blob_descriptor_fields.contains(name) {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: format!(
+                            "Field '{name}' in '{BLOB_VIEW_FIELD_OPTION}' can not also be in '{BLOB_DESCRIPTOR_FIELD_OPTION}'."
                         ),
                     });
                 }
             }
+        }
+
+        for name in &video_fields {
+            if !is_scalar_blob(name) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Field '{name}' in '{VIDEO_FRAME_FIELD_OPTION}' must be a scalar BLOB field in table schema."
+                    ),
+                });
+            }
+            for (option, names) in inline_fields {
+                if names.contains(name) {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: format!(
+                            "Field '{name}' in '{VIDEO_FRAME_FIELD_OPTION}' can not also be in '{option}'."
+                        ),
+                    });
+                }
+            }
+        }
+        if !video_fields.is_empty() && !primary_keys.is_empty() {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!("'{VIDEO_FRAME_FIELD_OPTION}' only supports append-only tables."),
+            });
+        }
+
+        if blob_field_names.is_empty() {
+            return Ok(());
         }
 
         if primary_keys.is_empty() && !core_options.data_evolution_enabled() {
@@ -4427,10 +4422,66 @@ mod tests {
                 .build();
             assert!(
                 matches!(result, Err(crate::Error::ConfigInvalid { ref message })
-                if message.contains("scalar BLOB")),
+                if message.contains("must be a BLOB field in table schema")),
                 "{option} is scalar-only in Java: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn missing_inline_blob_column_reports_the_declaring_option() {
+        for option in ["blob-descriptor-field", "blob-view-field"] {
+            let error = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option(option, "missing")
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains(&format!(
+                "Field 'missing' in '{option}' must be a BLOB field in table schema"
+            )));
+        }
+    }
+
+    #[test]
+    fn missing_blob_field_takes_precedence_over_inline_options() {
+        for (field_option, inline_option) in [
+            ("blob-field", "blob-descriptor-field"),
+            ("blob-field", "blob-view-field"),
+            ("video-frame-field", "blob-view-field"),
+        ] {
+            let error = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option(field_option, "missing")
+                .option(inline_option, "missing")
+                .build()
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Field 'missing' in 'blob-field'"),
+                "{field_option} and {inline_option}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_blob_validation_precedes_video_frame_validation() {
+        let error = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column(
+                "frames",
+                DataType::Array(ArrayType::new(DataType::Blob(BlobType::new()))),
+            )
+            .option("video-frame-field", "frames")
+            .option("blob-view-field", "frames")
+            .build()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Field 'frames' in 'blob-view-field'"),
+            "{error}"
+        );
     }
 
     #[test]

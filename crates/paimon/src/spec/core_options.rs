@@ -2161,16 +2161,18 @@ impl<'a> CoreOptions<'a> {
         }
     }
 
-    /// Comma-separated BLOB field names stored in dedicated `.blob` files.
-    ///
-    /// Fields listed in `blob-descriptor-field` or `blob-view-field` are also
-    /// treated as BLOB fields, matching Java Paimon's `blob-field` semantics.
+    /// All declared BLOB fields, including inline and video fields.
     pub fn blob_fields(&self) -> HashSet<String> {
-        let mut fields = self.parse_csv_set(BLOB_FIELD_OPTION);
+        let mut fields = self.explicit_blob_fields();
         fields.extend(self.blob_descriptor_fields());
         fields.extend(self.blob_view_fields());
         fields.extend(self.video_frame_fields());
         fields
+    }
+
+    /// Only the columns explicitly listed in `blob-field`.
+    pub(crate) fn explicit_blob_fields(&self) -> HashSet<String> {
+        self.parse_csv_set(BLOB_FIELD_OPTION)
     }
 
     /// Scalar BLOB columns stored as logical frame runs in packed `.video` files.
