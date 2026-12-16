@@ -224,7 +224,6 @@ def test_catalog_reuses_one_rest_response(transport, tmp_path):
     response = catalog.get_table_response(("db", "t"))
     assert json.loads(response)["owner"] == "owner"
     table = catalog.table_from_rest_response(("db", "t"), response)
-    assert table.rest_table_uuid() == "uuid"
     assert table.uuid() == "uuid"
     assert json.loads(table.schema_json())["id"] == 7
     assert len(server.requests) == 1

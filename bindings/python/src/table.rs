@@ -205,11 +205,6 @@ impl PyTable {
         self.inner.location().to_string()
     }
 
-    /// Registration UUID for PyPaimon's REST writer identity check.
-    fn rest_table_uuid(&self) -> Option<&str> {
-        self.inner.rest_table_uuid()
-    }
-
     /// Java Table.uuid(), including the filesystem fallback for unregistered tables.
     fn uuid(&self, py: Python<'_>) -> PyResult<String> {
         execute(py, self.inner.uuid())
