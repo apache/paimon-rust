@@ -421,6 +421,24 @@ impl TableSchema {
         Ok(())
     }
 
+    // Older Rust tables could bind a single trailing separator to an empty
+    // column name. Resolve it before ALTER can introduce temporary names.
+    fn legacy_sequence_fields(&self) -> Option<Vec<String>> {
+        let prefix = self.options.get(SEQUENCE_FIELD_OPTION)?.strip_suffix(',')?;
+        if prefix.ends_with(',') || field_index(&self.fields, "").is_none() {
+            return None;
+        }
+        let options = self.core_options();
+        let mut names = options.sequence_fields();
+        // A list of only separators has no fields. A second empty name would
+        // have been a duplicate in the legacy schema.
+        if names.is_empty() || names.contains(&"") {
+            return None;
+        }
+        names.push("");
+        Some(names.into_iter().map(str::to_owned).collect())
+    }
+
     /// Apply schema changes with an incremented ID and the current format version.
     ///
     /// Column-level changes operate on **top-level** columns only: a
@@ -475,7 +493,7 @@ impl TableSchema {
         let mut highest_field_id = new_schema.highest_field_id;
         let mut key_renames = HashMap::new();
         // Keep sequence names intact across renames until the ALTER batch is complete.
-        let mut renamed_sequence_fields: Option<Vec<String>> = None;
+        let mut renamed_sequence_fields = self.legacy_sequence_fields();
         let mut renamed_sequence_entries: Option<Vec<String>> = None;
 
         for change in changes {
@@ -624,17 +642,7 @@ impl TableSchema {
                             rename_in_keys(sequence_fields, name, &new_name);
                         } else {
                             let core_options = new_schema.core_options();
-                            let mut sequence_fields = core_options.sequence_fields();
-                            // A stored legacy schema can bind a final empty token to
-                            // an actual empty column name. Preserve it during repair.
-                            if name.is_empty()
-                                && new_schema
-                                    .options
-                                    .get(SEQUENCE_FIELD_OPTION)
-                                    .is_some_and(|s| s.ends_with(',') && !s.ends_with(",,"))
-                            {
-                                sequence_fields.push(name);
-                            }
+                            let sequence_fields = core_options.sequence_fields();
                             if sequence_fields.contains(&name) {
                                 let mut sequence_fields = sequence_fields
                                     .into_iter()
@@ -6261,14 +6269,19 @@ mod tests {
             let table: TableSchema = serde_json::from_value(json).unwrap();
             table.validate_resolved_structure().unwrap();
 
-            let updated = table
-                .apply_changes(vec![SchemaChange::rename_column(
-                    name.into(),
-                    "stamp".into(),
-                )])
-                .unwrap();
+            let rename = SchemaChange::rename_column(name.into(), "stamp".into());
+            let updated = table.apply_changes(vec![rename.clone()]).unwrap();
             assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t0,stamp");
             assert_eq!(updated.fields()[2].id(), table.fields()[2].id());
+
+            let rename_t0 = SchemaChange::rename_column("t0".into(), "t1".into());
+            for changes in [
+                vec![rename_t0.clone(), rename.clone()],
+                vec![rename, rename_t0],
+            ] {
+                let updated = table.apply_changes(changes).unwrap();
+                assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "t1,stamp");
+            }
         }
     }
 

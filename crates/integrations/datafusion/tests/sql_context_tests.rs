@@ -2121,6 +2121,44 @@ async fn create_sequence_field_test_table(ctx: &SQLContext, columns: &str, seque
 }
 
 #[tokio::test]
+async fn test_alter_sequence_field_rename_through_empty_alias() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    create_sequence_field_test_table(&ctx, "ts INT, other_ts INT", "t0,").await;
+
+    // Both rows have t0 = 5. Adding ts as a tie-breaker would select amount = 100.
+    common::exec(
+        &ctx,
+        r#"ALTER TABLE paimon.db.events RENAME COLUMN ts TO "", RENAME COLUMN "" TO stamp"#,
+    )
+    .await;
+    let table = catalog
+        .get_table(&Identifier::new("db", "events"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().core_options().sequence_fields(), ["t0"]);
+
+    let reopened = create_sql_context(catalog).await;
+    let batches = reopened
+        .sql("SELECT stamp, amount FROM paimon.db.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+--------+",
+            "| stamp | amount |",
+            "+-------+--------+",
+            "| 9     | 900    |",
+            "+-------+--------+"
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
 async fn test_alter_sequence_field_rename_preserves_nbsp_bindings() {
     let (_tmp, catalog) = create_test_env();
     let ctx = create_sql_context(catalog.clone()).await;
