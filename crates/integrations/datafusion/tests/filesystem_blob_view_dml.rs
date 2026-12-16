@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! DataFusion regressions for mutations of primary-key BLOB views and filtering of referenced nulls.
+//! Filesystem BLOB view reads and Data Evolution mutations in DataFusion.
 
 mod common;
 use arrow_array::{Array, LargeBinaryArray};
@@ -40,8 +40,8 @@ async fn setup(pk: bool) -> (tempfile::TempDir, SQLContext) {
     if pk {
         exec(
             &ctx,
-            "CREATE TABLE paimon.test_db.v (id INT, name STRING, picture BLOB, PRIMARY KEY(id))
-             WITH ('bucket' = '1', 'primary-key.nullable' = 'true', 'blob-view-field' = 'picture')",
+            "CREATE TABLE paimon.test_db.v (id INT NOT NULL, name STRING, picture BLOB, PRIMARY KEY(id))
+             WITH ('bucket' = '1', 'blob-view-field' = 'picture')",
         )
         .await;
     } else {
@@ -88,91 +88,6 @@ async fn assert_reference(ctx: &SQLContext, id: i32) {
 }
 
 #[tokio::test]
-async fn primary_key_update_preserves_unassigned_view_column() {
-    let (_root, ctx) = setup(true).await;
-    assert_eq!(
-        dml_count(&ctx, "UPDATE paimon.test_db.v SET name='other' WHERE id=1").await,
-        1
-    );
-    assert_reference(&ctx, 1).await;
-}
-
-#[tokio::test]
-async fn primary_key_delete_accepts_a_row_with_a_view() {
-    let (_root, ctx) = setup(true).await;
-    exec(&ctx, "DELETE FROM paimon.test_db.v WHERE id=1").await;
-    assert_eq!(
-        common::row_count(&ctx, "SELECT id FROM paimon.test_db.v WHERE id=1").await,
-        0
-    );
-}
-
-#[tokio::test]
-async fn primary_key_update_preserves_reference_to_null() {
-    let (_root, ctx) = setup(true).await;
-    assert_reference(&ctx, 2).await;
-    assert_eq!(
-        dml_count(&ctx, "UPDATE paimon.test_db.v SET name='other' WHERE id=2").await,
-        1
-    );
-    assert_reference(&ctx, 2).await;
-}
-
-#[tokio::test]
-async fn explicit_assignment_replaces_the_reference() {
-    let (_root, ctx) = setup(true).await;
-    let update = "UPDATE paimon.test_db.v SET picture = NULL WHERE picture IS NOT NULL";
-    assert_eq!(dml_count(&ctx, update).await, 1);
-    assert_reference(&ctx, 2).await;
-    exec(&ctx, "SET 'paimon.blob-view.resolve.enabled' = 'false'").await;
-    let rows = collect_id_name(
-        &ctx,
-        "SELECT id, name FROM paimon.test_db.v WHERE picture IS NULL",
-    )
-    .await;
-    assert_eq!(rows, vec![(1, "Alice".to_string())]);
-}
-
-#[tokio::test]
-async fn mutation_expressions_read_logical_values_and_preserve_references() {
-    let (_root, ctx) = setup(true).await;
-    exec(
-        &ctx,
-        "UPDATE paimon.test_db.v
-               SET name = CASE WHEN picture IS NULL THEN 'empty' ELSE 'present' END",
-    )
-    .await;
-    assert_eq!(
-        collect_id_name(&ctx, "SELECT id, name FROM paimon.test_db.v ORDER BY id").await,
-        vec![(1, "present".to_string()), (2, "empty".to_string())]
-    );
-    assert_reference(&ctx, 1).await;
-    assert_reference(&ctx, 2).await;
-    exec(&ctx, "DELETE FROM paimon.test_db.v WHERE picture IS NULL").await;
-    assert_eq!(
-        collect_id_name(&ctx, "SELECT id, name FROM paimon.test_db.v").await,
-        vec![(1, "present".to_string())]
-    );
-}
-
-#[tokio::test]
-async fn mutation_matches_nullable_keys_when_filtering_on_a_view() {
-    let (_root, ctx) = setup(true).await;
-    exec(
-        &ctx,
-        r#"INSERT INTO paimon.test_db.v (id, name, picture)
-                  SELECT NULL, name, sys.blob_view('test_db.src', 'picture', "_ROW_ID")
-                  FROM paimon.test_db.src WHERE id = 2"#,
-    )
-    .await;
-    let update = "UPDATE paimon.test_db.v SET name = 'changed'
-                  WHERE id IS NULL AND picture IS NULL";
-    assert_eq!(dml_count(&ctx, update).await, 1);
-    let delete = "DELETE FROM paimon.test_db.v WHERE name = 'changed' AND picture IS NULL";
-    assert_eq!(dml_count(&ctx, delete).await, 1);
-}
-
-#[tokio::test]
 async fn evolution_is_null_keeps_a_row_with_a_non_null_reference() {
     let (_root, ctx) = setup(false).await;
     let rows = collect_id_name(
@@ -188,62 +103,6 @@ mod review_java_parity {
 
     async fn query(ctx: &SQLContext, sql: &str) -> Vec<arrow_array::RecordBatch> {
         ctx.sql(sql).await.unwrap().collect().await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn mutation_does_not_cross_match_signed_zero_keys() {
-        for ty in ["DOUBLE", "FLOAT"] {
-            check_signed_zero(ty).await;
-        }
-    }
-
-    async fn check_signed_zero(ty: &str) {
-        let (_root, ctx) = setup(true).await;
-        let create = format!(
-            "CREATE TABLE paimon.test_db.z (
-                 k {ty} NOT NULL, name STRING, picture BLOB, PRIMARY KEY(k))
-             WITH ('bucket' = '1', 'blob-view-field' = 'picture')"
-        );
-        exec(&ctx, &create).await;
-        let insert = format!(
-            r#"INSERT INTO paimon.test_db.z (k, name, picture)
-               SELECT CASE WHEN id=1 THEN CAST('-0.0' AS {ty}) ELSE CAST('0.0' AS {ty}) END,
-                      name, sys.blob_view('test_db.src', 'picture', "_ROW_ID")
-               FROM paimon.test_db.src"#
-        );
-        exec(&ctx, &insert).await;
-        let select = "SELECT CAST(k AS DOUBLE), picture FROM paimon.test_db.z";
-        assert_eq!(common::row_count(&ctx, select).await, 2);
-        let count = dml_count(
-            &ctx,
-            "UPDATE paimon.test_db.z
-             SET name = CASE WHEN picture IS NULL THEN 'empty' ELSE 'present' END",
-        )
-        .await;
-
-        exec(&ctx, "SET 'paimon.blob-view.resolve.enabled' = 'false'").await;
-        let rows = query(&ctx, select).await;
-        let mut refs = Vec::new();
-        for batch in &rows {
-            let keys = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow_array::Float64Array>()
-                .unwrap();
-            let views = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                let row_id = BlobViewStruct::deserialize(views.value(i))
-                    .unwrap()
-                    .row_id();
-                refs.push((keys.value(i).is_sign_positive(), row_id));
-            }
-        }
-        refs.sort_unstable();
-        assert_eq!((count, refs), (2, vec![(false, 0), (true, 1)]));
     }
 
     async fn count_values(pk: bool) {

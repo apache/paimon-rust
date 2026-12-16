@@ -223,18 +223,13 @@ impl PaimonTableProvider {
     pub(crate) fn with_primary_key_mutation_snapshot(
         mut self,
         snapshot: Option<&Snapshot>,
-        raw_views: bool,
     ) -> Self {
         // Merge L0 versions before evaluating mutations, even when
         // ordinary deletion-vector reads are compacted-only.
-        let mut options = HashMap::from([(
+        self.table = self.table.copy_with_options(HashMap::from([(
             "deletion-vectors.merge-on-read".to_string(),
             "true".to_string(),
-        )]);
-        if raw_views {
-            options.insert("blob-view.resolve.enabled".into(), "false".into());
-        }
-        self.table = self.table.copy_with_options(options);
+        )]));
         self.table = self.table.copy_with_pinned_snapshot(snapshot);
         self
     }
