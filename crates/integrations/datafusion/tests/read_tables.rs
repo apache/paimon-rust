@@ -2204,6 +2204,56 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
+    async fn test_pk_range_limit_caps_positions_before_reading() {
+        let (ctx, _tmp) = create_pk_vector_search_context().await;
+        let table = "'pk_items', 'embedding', [0,0]";
+        let bounds = "'min_distance=1;max_distance=16'";
+        let range = format!("vector_range_search({table}, {bounds})");
+        for (call, suffix, search_limit, expected_id) in [
+            (range.clone(), "LIMIT 1", "1", 1),
+            (
+                format!("vector_search({table}, 4, {bounds})"),
+                "LIMIT 1",
+                "1",
+                1,
+            ),
+            (
+                format!("vector_search({table}, 1, {bounds})"),
+                "LIMIT 3",
+                "1",
+                1,
+            ),
+            // Ordinary ANN search needs its original K for candidate selection.
+            (format!("vector_search({table}, 4)"), "LIMIT 1", "4", 0),
+            // A sort must see every hit before applying the outer limit.
+            (range.clone(), "ORDER BY id DESC LIMIT 1", "unbounded", 4),
+        ] {
+            let sql = format!("SELECT id FROM {call} {suffix}");
+            let plan = ctx
+                .sql(&sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let text = super::format_physical_plan(&plan);
+            assert!(
+                text.contains(&format!("search_limit={search_limit},")),
+                "{sql}\n{text}"
+            );
+            let batches = datafusion::physical_plan::collect(plan, ctx.ctx().task_ctx())
+                .await
+                .unwrap();
+            assert_eq!(extract_ids_in_order(&batches), [expected_id], "{sql}");
+        }
+
+        let sql = format!("SELECT id, __paimon_search_score FROM {range} LIMIT 1 OFFSET 1");
+        let rows = range_rows(&ctx, &sql).await;
+        assert_eq!(extract_ids_in_order(&rows), [2]);
+        assert_eq!(scores(&rows), [0.2]);
+    }
+
+    #[tokio::test]
     async fn test_vector_range_search_rejects_invalid_bounds() {
         let (ctx, _, _tmp) = create_java_vindex_vector_search_context().await;
         for bounds in [

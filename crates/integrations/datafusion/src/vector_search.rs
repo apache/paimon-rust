@@ -409,10 +409,19 @@ impl TableProvider for VectorSearchTableProvider {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
 
-        // Keep the search width independent of an outer SQL LIMIT. The score
-        // is attached after ranking and is never read from the storage schema.
+        // PK range searches use K only to retain the best matching positions.
+        // Cap them before reading data files. Ordinary ANN search also uses K
+        // to select candidates, so it must keep the function's original limit.
+        let mut params = self.params.clone();
+        if params.range.is_some() && !self.inner.table().schema().primary_keys().is_empty() {
+            if let Some(fetch) = limit {
+                params.limit = Some(params.limit.map_or(fetch, |k| k.min(fetch)));
+            }
+        }
+
+        // The score is attached after ranking and is never read from storage.
         let projection = projection.cloned().map(|mut columns| {
-            if self.params.range.is_some() {
+            if params.range.is_some() {
                 columns.retain(|&i| i < self.inner.schema().fields().len());
             }
             columns
@@ -421,7 +430,7 @@ impl TableProvider for VectorSearchTableProvider {
             self.inner.table().clone(),
             self.column_name.clone(),
             self.query_vector.clone(),
-            self.params.clone(),
+            params,
             limit,
             projection,
             projected_schema,

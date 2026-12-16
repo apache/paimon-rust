@@ -3155,10 +3155,14 @@ CROSS JOIN LATERAL vector_range_search(
 ) AS r;
 ```
 
-The unbounded form retains all hits in memory. Use a bounded Top-K for
-large result sets. Range search uses detail mode by default, including
-eligible unindexed rows. PK searches use compacted files. Explicit search
-widths can reduce recall, and quantized indexes use estimated distances.
+An unbounded range search retains all hits in memory. For large result sets,
+use a bounded Top-K. When DataFusion pushes a SQL limit into a PK range scan,
+the search keeps only the best positions needed for that limit and any offset,
+up to the function's own K. An outer sort can require all matches.
+
+Range search uses detail mode by default, including eligible unindexed rows.
+PK searches use compacted files. Explicit search widths can reduce recall,
+and quantized indexes use estimated distances.
 
 ### Centroid Sharding
 
