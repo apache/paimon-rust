@@ -34,7 +34,7 @@ use crate::predicate::dict_to_table_predicate;
 ///
 /// The builder only captures configuration; the core `CompactBuilder` is
 /// created per call, so the handle never borrows the table.
-#[pyclass(name = "CompactBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "CompactBuilder", module = "pypaimon_rust")]
 pub struct PyCompactBuilder {
     table: Arc<Table>,
     partition_filters: Vec<Predicate>,

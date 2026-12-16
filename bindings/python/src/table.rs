@@ -37,7 +37,7 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
-#[pyclass(name = "Table", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     pub(crate) inner: Arc<paimon::table::Table>,
 }

@@ -23,8 +23,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon_rust import datafusion
-from pypaimon_rust.datafusion import CommitMessage, PaimonCatalog, SQLContext
+import pypaimon_rust
+from pypaimon_rust import CommitMessage, PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 def _table(path, partitioned=False, options=None, primary_key=False):
@@ -78,7 +79,8 @@ def test_public_api_separates_batch_and_stream(tmp_path):
     assert not hasattr(table, "new_commit")
     assert not hasattr(table, "new_write_builder")
     for name in ("WriteBuilder", "TableWrite", "TableCommit"):
-        assert not hasattr(datafusion, name)
+        assert not hasattr(pypaimon_rust, name)
+        assert not hasattr(pypaimon_rust.datafusion, name)
     for factory in (table.new_batch_write_builder, table.new_stream_write_builder):
         for kwargs in ({"commit_user": "job"}, {"overwrite": True}):
             with pytest.raises(TypeError):
@@ -572,16 +574,16 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
     error = LookupError('notification failed')
 
     def callback(context):
-        assert isinstance(context, datafusion.CommitCallbackContext)
+        assert isinstance(context, pypaimon_rust.CommitCallbackContext)
         assert context.snapshot.id() == 1
         assert context.identifier == (7 if stream else (2 ** 63 - 1))
         assert len(context.commit_entries) == 1
         entry = context.commit_entries[0]
-        assert isinstance(entry, datafusion.ManifestEntry)
+        assert isinstance(entry, pypaimon_rust.ManifestEntry)
         assert entry.kind == 0
         assert entry.total_buckets == -1
         assert entry.bucket == 0
-        assert isinstance(entry.file, datafusion.DataFileMeta)
+        assert isinstance(entry.file, pypaimon_rust.DataFileMeta)
         assert entry.file.row_count == 1
         assert entry.file.file_name.endswith('.parquet')
         assert _rows(table) == [1]  # Re-enter the Native runtime during notification.
@@ -631,8 +633,8 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
 
     assert len(contexts) == 1
     context = contexts[0]
-    assert isinstance(context, datafusion.CommitCallbackContext)
-    assert isinstance(context.snapshot, datafusion.Snapshot)
+    assert isinstance(context, pypaimon_rust.CommitCallbackContext)
+    assert isinstance(context.snapshot, pypaimon_rust.Snapshot)
     assert context.snapshot.id() == 1
     assert context.snapshot.schema_id() == 0
     assert context.snapshot.commit_identifier() == context.identifier
@@ -651,7 +653,7 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     assert file.file_source == 0
     assert file.external_path is None
     assert file.write_cols is None
-    assert isinstance(file.value_stats, datafusion.BinaryTableStats)
+    assert isinstance(file.value_stats, pypaimon_rust.BinaryTableStats)
     assert file.value_stats.null_counts == [0, 0]
     assert file.value_stats.min_values != file.value_stats.max_values
     assert file.creation_time is not None

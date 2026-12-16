@@ -23,7 +23,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext, Table
+from pypaimon_rust import PaimonCatalog, Table
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture

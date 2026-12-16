@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from pypaimon_rust.datafusion import CatalogError, Instant, PaimonCatalog
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog
 
 
 SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManifestList="delta",

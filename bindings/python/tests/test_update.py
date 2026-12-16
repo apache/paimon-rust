@@ -17,11 +17,12 @@
 
 import pyarrow as pa
 import pytest
-import pypaimon_rust.datafusion as datafusion
 
-from pypaimon_rust.datafusion import (
-    MergeAssignment, PaimonCatalog, SQLContext, WhenMatched, WhenNotMatched,
+import pypaimon_rust
+from pypaimon_rust import (
+    MergeAssignment, PaimonCatalog, Plan, RowIdPlan, WhenMatched, WhenNotMatched,
 )
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -38,7 +39,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = datafusion.RowIdPlan(plan).groups()
+    groups = RowIdPlan(plan).groups()
     assert len(groups) == 2
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')
@@ -47,7 +48,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     # Include an empty worker after the table has advanced beyond the plan.
     for splits in [[group[2]] for group in groups] + [[]]:
         snapshot_id, worker_splits = pickle.loads(pickle.dumps((plan.snapshot_id(), splits)))
-        worker_plan = datafusion.Plan(snapshot_id, worker_splits)
+        worker_plan = Plan(snapshot_id, worker_splits)
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1)
         for batch in shard.arrow_reader():
@@ -95,8 +96,8 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
     # Keep the legacy sequence input and seed a DV for a different anchor.
     commit(delete(builder.new_update(), [0], 40), 40)
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = datafusion.RowIdPlan(plan).groups()
-    selected = datafusion.Plan(plan.snapshot_id(), [split for first, _, split in groups if first >= 2])
+    groups = RowIdPlan(plan).groups()
+    selected = Plan(plan.snapshot_id(), [split for first, _, split in groups if first >= 2])
     update = builder.new_update().with_plan(selected)
     context.sql('INSERT INTO paimon.arrow_deletes.t (id) VALUES (30)')
 
@@ -255,9 +256,9 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
 
 
 def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
-    assert not hasattr(datafusion, '_match_upsert_keys')
-    assert not hasattr(datafusion, 'UpsertKeyMatcher')
-    assert not hasattr(datafusion, 'BatchTableDelete')
+    for name in ('_match_upsert_keys', 'UpsertKeyMatcher', 'BatchTableDelete'):
+        assert not hasattr(pypaimon_rust, name)
+        assert not hasattr(pypaimon_rust.datafusion, name)
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.table_upsert')
@@ -511,7 +512,8 @@ def test_stream_row_id_update_and_factory(tmp_path):
 
 
 def test_predicate_update_owns_scan_callbacks_and_preserves_prepared_files(tmp_path):
-    assert not hasattr(datafusion, '_MatchedBatchUpdateWriter')
+    assert not hasattr(pypaimon_rust, '_MatchedBatchUpdateWriter')
+    assert not hasattr(pypaimon_rust.datafusion, '_MatchedBatchUpdateWriter')
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.pred_updates')
