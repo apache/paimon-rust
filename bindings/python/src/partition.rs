@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use paimon::table::PartitionStat;
 use pyo3::prelude::*;
 
-#[pyclass(name = "PartitionStat", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "PartitionStat", module = "pypaimon_rust")]
 pub struct PyPartitionStat {
     inner: PartitionStat,
 }

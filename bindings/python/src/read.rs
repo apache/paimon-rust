@@ -123,7 +123,7 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
     Ok(out)
 }
 
-#[pyclass(name = "ReadBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "ReadBuilder", module = "pypaimon_rust")]
 pub struct PyReadBuilder {
     table: Arc<Table>,
     projection: Option<Vec<String>>,
@@ -410,7 +410,7 @@ impl PyReadBuilder {
     }
 }
 
-#[pyclass(name = "TableScan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
     table: Arc<Table>,
     projection: Option<Vec<String>>,
@@ -548,7 +548,7 @@ impl PyTableScan {
 }
 
 /// A thin wrapper: planning, cursor and consumer progress belong to core.
-#[pyclass(name = "StreamTableScan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "StreamTableScan", module = "pypaimon_rust")]
 pub struct PyStreamTableScan {
     scan: StreamTableScan,
     bucket_filter: Arc<Mutex<PyBucketFilterState>>,
@@ -863,7 +863,7 @@ impl PyTableScan {
     }
 }
 
-#[pyclass(name = "ScanStats", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "ScanStats", module = "pypaimon_rust", frozen)]
 pub struct PyScanStats {
     inner: paimon::table::ScanStats,
 }
@@ -980,7 +980,7 @@ impl PyScanStats {
     }
 }
 
-#[pyclass(name = "TableRead", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
     table: Arc<Table>,
     projection: Option<Vec<String>>,
@@ -1082,7 +1082,7 @@ impl PyTableRead {
     }
 }
 
-#[pyclass(name = "RecordBatchReader", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "RecordBatchReader", module = "pypaimon_rust")]
 pub struct PyRecordBatchReader {
     schema: Option<SchemaRef>,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
@@ -1178,12 +1178,12 @@ impl PyRecordBatchReader {
     }
 }
 
-#[pyclass(name = "Plan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Plan", module = "pypaimon_rust")]
 pub struct PyPlan {
     pub(crate) inner: paimon::table::Plan,
 }
 
-#[pyclass(name = "FileScanPlan", module = "pypaimon_rust.datafusion", frozen)]
+#[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
 pub struct PyFileScanPlan {
     inner: paimon::table::FileScanPlan,
 }
@@ -1248,7 +1248,7 @@ impl PyPlan {
 }
 
 /// Row-tracking routing metadata; constructing it performs no I/O.
-#[pyclass(name = "RowIdPlan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "RowIdPlan", module = "pypaimon_rust")]
 pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
@@ -1323,7 +1323,7 @@ impl PyRowIdPlan {
     }
 }
 
-#[pyclass(name = "Split", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Split", module = "pypaimon_rust")]
 pub struct PySplit {
     pub(crate) inner: DataSplit,
 }

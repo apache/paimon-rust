@@ -68,7 +68,7 @@ impl SearchConfig {
     }
 }
 
-#[pyclass(name = "VectorSearchBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "VectorSearchBuilder", module = "pypaimon_rust")]
 pub struct PyVectorSearchBuilder {
     table: Arc<Table>,
     inner: VectorSearchBuilder<'static>,
@@ -156,7 +156,7 @@ impl PyVectorSearchBuilder {
     }
 }
 
-#[pyclass(name = "BatchVectorSearchBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchVectorSearchBuilder", module = "pypaimon_rust")]
 pub struct PyBatchVectorSearchBuilder {
     table: Arc<Table>,
     config: SearchConfig,
@@ -251,7 +251,7 @@ impl PyBatchVectorSearchBuilder {
     }
 }
 
-#[pyclass(name = "VectorScan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "VectorScan", module = "pypaimon_rust")]
 pub struct PyVectorScan {
     inner: VectorScan,
 }
@@ -266,7 +266,7 @@ impl PyVectorScan {
     }
 }
 
-#[pyclass(name = "VectorScanPlan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "VectorScanPlan", module = "pypaimon_rust")]
 pub struct PyVectorScanPlan {
     inner: VectorScanPlan,
 }
@@ -310,7 +310,7 @@ impl PyVectorScanPlan {
     }
 }
 
-#[pyclass(name = "VectorRead", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "VectorRead", module = "pypaimon_rust")]
 pub struct PyVectorRead {
     inner: VectorRead,
 }
@@ -344,7 +344,7 @@ impl PyVectorRead {
     }
 }
 
-#[pyclass(name = "BatchVectorRead", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "BatchVectorRead", module = "pypaimon_rust")]
 pub struct PyBatchVectorRead {
     inner: BatchVectorRead,
 }
@@ -438,7 +438,7 @@ mod source_plan_tests {
             .unwrap()
             .set_item("pypaimon_rust", &package)
             .unwrap();
-        package.getattr("datafusion").unwrap().cast_into().unwrap()
+        package
     }
 
     #[test]

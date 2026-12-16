@@ -36,8 +36,6 @@ use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
 
 use crate::blob::PyBlobReaderRegistry;
-use crate::catalog::PaimonCatalog;
-use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
 use crate::error::{df_to_py_err, to_py_err};
 use crate::read::PyRecordBatchReader;
 use crate::udf::{build_python_scalar_udf, udf, PyPythonScalarUDFObject};
@@ -275,7 +273,7 @@ impl PySQLOptions {
 }
 
 /// A SQL context that supports registering multiple Paimon catalogs and executing SQL.
-#[pyclass(name = "SQLContext")]
+#[pyclass(name = "SQLContext", module = "pypaimon_rust.datafusion")]
 pub struct PySQLContext {
     inner: SQLContext,
 }
@@ -660,91 +658,20 @@ impl PySQLContext {
 }
 
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let this = PyModule::new(py, "datafusion")?;
-    this.add("CatalogError", py.get_type::<crate::error::CatalogError>())?;
-    this.add_class::<PaimonCatalog>()?;
-    this.add_class::<PyInstant>()?;
-    this.add_class::<PyGetTagResponse>()?;
-    this.add_class::<PyTableSnapshot>()?;
-    this.add_class::<crate::table::PyTable>()?;
-    this.add_class::<crate::system_table::PySystemRead>()?;
-    this.add_class::<crate::index_build::PyGlobalIndexBuildBuilder>()?;
-    this.add_class::<crate::index_build::PyGlobalIndexBuildPlan>()?;
-    this.add_class::<crate::index_build::PyGlobalIndexBuildShard>()?;
-    this.add_class::<crate::index_build::PyGlobalIndexDropBuilder>()?;
-    this.add_class::<crate::full_text_search::PyFullTextSearchBuilder>()?;
-    this.add_class::<crate::full_text_search::PyFullTextScan>()?;
-    this.add_class::<crate::full_text_search::PyFullTextScanPlan>()?;
-    this.add_class::<crate::full_text_search::PyFullTextRead>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchBuilder>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchRoute>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchRouteBuilder>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchRouteResult>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchWeightedResult>()?;
-    this.add_class::<crate::hybrid_search::PyHybridSearchRanker>()?;
-    this.add_class::<crate::vector_search::PyVectorSearchBuilder>()?;
-    this.add_class::<crate::vindex::PyVindexVectorGlobalIndexReader>()?;
-    this.add_class::<crate::vector_search::PyBatchVectorSearchBuilder>()?;
-    this.add_class::<crate::vector_search::PyVectorScan>()?;
-    this.add_class::<crate::vector_search::PyVectorScanPlan>()?;
-    this.add_class::<crate::search_plan::PyIndexFileMeta>()?;
-    this.add_class::<crate::search_plan::PyIndexVectorSearchSplit>()?;
-    this.add_class::<crate::search_plan::PyRawVectorSearchSplit>()?;
-    this.add_class::<crate::search_plan::PyPrimaryKeyVectorSearchSplit>()?;
-    this.add_class::<crate::search_plan::PyIndexFullTextSearchSplit>()?;
-    this.add_class::<crate::search_plan::PyRawFullTextSearchSplit>()?;
-    this.add_class::<crate::search_plan::PyPrimaryKeyFullTextSearchSplit>()?;
-    this.add_class::<crate::vector_search::PyVectorRead>()?;
-    this.add_class::<crate::vector_search::PyBatchVectorRead>()?;
-    this.add_class::<crate::global_index_result::PyGlobalIndexResult>()?;
-    this.add_class::<crate::global_index_result::PyGlobalIndexResultReadBuilder>()?;
-    this.add_class::<crate::read::PyReadBuilder>()?;
-    this.add_class::<crate::read::PyTableScan>()?;
-    this.add_class::<crate::read::PyStreamTableScan>()?;
-    this.add_class::<crate::read::PyPlan>()?;
-    this.add_class::<crate::read::PyRowIdPlan>()?;
-    this.add_class::<crate::read::PyFileScanPlan>()?;
-    this.add_class::<crate::read::PyScanStats>()?;
-    this.add_class::<crate::read::PyTableRead>()?;
-    this.add_class::<crate::read::PyRecordBatchReader>()?;
-    this.add_class::<crate::read::PySplit>()?;
-    this.add_class::<crate::schema::PyTableSchema>()?;
-    this.add_class::<crate::schema::PyDataField>()?;
+    let this = PyModule::new(py, "pypaimon_rust.datafusion")?;
     this.add_class::<PyPythonScalarUDFObject>()?;
     this.add_class::<PySQLOptions>()?;
     this.add_class::<PySQLContext>()?;
-    this.add_class::<crate::write::PyBatchWriteBuilder>()?;
-    this.add_class::<crate::compact::PyCompactBuilder>()?;
-    this.add_class::<crate::write::PyPostponeFixedBucketWriteBuilder>()?;
-    this.add_class::<crate::write_routing::PyBucketRouter>()?;
-    this.add_class::<crate::write_routing::PyDynamicBucketAssignerRouter>()?;
-    this.add_class::<crate::write_routing::PyDynamicBucketAssigner>()?;
-    this.add_class::<crate::write_routing::PyPostponeBucketPlanner>()?;
-    this.add_class::<crate::write::PyStreamWriteBuilder>()?;
-    this.add_class::<crate::write::PyBatchTableWrite>()?;
-    this.add_class::<crate::write::PyBatchTableUpdate>()?;
-    this.add_class::<crate::write::PyTableUpdateByRowId>()?;
-    this.add_class::<crate::merge_execution::PyMergeBatchExecution>()?;
-    this.add_class::<crate::merge_types::PyMergeAssignment>()?;
-    this.add_class::<crate::merge_types::PyWhenMatched>()?;
-    this.add_class::<crate::merge_types::PyWhenNotMatched>()?;
-    this.add_class::<crate::shard_update::PyShardTableUpdator>()?;
-    this.add_class::<crate::write::PyStreamTableUpdate>()?;
-    this.add_class::<crate::write::PyStreamTableWrite>()?;
-    this.add_class::<crate::write::PyBatchTableCommit>()?;
-    this.add_class::<crate::write::PyStreamTableCommit>()?;
-    this.add_class::<crate::write::PyCommitMessage>()?;
-    this.add_class::<crate::commit_callback::PyCommitCallbackContext>()?;
-    this.add_class::<crate::commit_callback::PyManifestEntry>()?;
-    this.add_class::<crate::commit_callback::PyDataFileMeta>()?;
-    this.add_class::<crate::commit_callback::PyBinaryTableStats>()?;
     this.add_function(wrap_pyfunction!(udf, &this)?)?;
-    this.add_class::<crate::snapshot::PySnapshot>()?;
-    this.add_class::<crate::tag::PyTag>()?;
-    this.add_class::<crate::partition::PyPartitionStat>()?;
+
+    // Older PyPaimon clients and pickles look up native types in this module.
+    // PyO3 reuses the same class objects as the package root.
+    crate::register_native_classes(&this)?;
+    this.add("CatalogError", py.get_type::<crate::error::CatalogError>())?;
+
     m.add_submodule(&this)?;
     py.import("sys")?
         .getattr("modules")?
-        .set_item("pypaimon_rust.datafusion", this)?;
+        .set_item(this.name()?, this)?;
     Ok(())
 }

@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 
 class _RESTHandler(BaseHTTPRequestHandler):

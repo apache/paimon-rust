@@ -1757,12 +1757,6 @@ impl InputFile {
     }
 
     pub async fn read(&self) -> crate::Result<Bytes> {
-        self.read_with_size_hint(None).await
-    }
-
-    /// Immutable manifest metadata already records the encoded file length.
-    /// Older snapshots can omit it, in which case use the normal cache lookup.
-    pub(crate) async fn read_with_size_hint(&self, length: Option<i64>) -> crate::Result<Bytes> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let (Some(cache), Some(cache_path)) = (&self.cache, cache_path) else {
             return Ok(op.read(&relative_path).await?.to_bytes());
@@ -1771,9 +1765,7 @@ impl InputFile {
         if let Some(bytes) = cache.read_cached_small_file(&cache_path, &read_token).await {
             return Ok(bytes);
         }
-        let size = if let Some(length) = length.filter(|length| *length > 0) {
-            length as u64
-        } else if let Some(size) = cache.file_size(&cache_path, &read_token).await {
+        let size = if let Some(size) = cache.file_size(&cache_path, &read_token).await {
             size
         } else {
             let size = op.stat(&relative_path).await?.content_length();
@@ -1788,6 +1780,40 @@ impl InputFile {
 
     pub async fn reader(&self) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(None).await
+    }
+
+    /// Older snapshots can omit the lengths of immutable manifest files and lists.
+    pub(crate) async fn read_with_size_hint(&self, length: Option<i64>) -> crate::Result<Bytes> {
+        match length {
+            Some(size) if size > 0 => self.read_with_size(size as u64).await,
+            _ => self.read().await,
+        }
+    }
+
+    /// Read an immutable file using its exact recorded length, as for data files.
+    pub(crate) async fn read_with_size(&self, size: u64) -> crate::Result<Bytes> {
+        // Don't let a corrupt manifest length drive an unbounded cache allocation.
+        // This limits the hint, not the size of a valid file.
+        const MAX_FULL_READ_HINT: u64 = 64 * 1024 * 1024;
+        let bytes = if size > MAX_FULL_READ_HINT {
+            self.read().await?
+        } else {
+            match self.reader_with_size_hint(Some(size)).await? {
+                InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..size).await?,
+                InputFileReader::Cached { reader, .. } => reader.read_full().await?,
+            }
+        };
+        if bytes.len() as u64 != size {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "File '{}' has length {}, expected {size}",
+                    self.path,
+                    bytes.len()
+                ),
+                source: None,
+            });
+        }
+        Ok(bytes)
     }
 
     /// Open an immutable file using the length recorded in its manifest.
@@ -2056,8 +2082,29 @@ mod file_action_test {
         stat_response: Option<(Arc<AtomicUsize>, u64)>,
     }
 
+    struct MetadataFreeReader;
+
+    impl oio::Read for MetadataFreeReader {
+        async fn open(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            let (response, data) = self.read(range).await?;
+            Ok((response, Box::new(data)))
+        }
+
+        async fn read(
+            &self,
+            range: opendal::BytesRange,
+        ) -> opendal::Result<(opendal::raw::RpRead, opendal::Buffer)> {
+            let data = Bytes::from_static(b"manifest");
+            let range = range.to_content_range(data.len())?;
+            Ok((opendal::raw::RpRead::default(), data.slice(range).into()))
+        }
+    }
+
     impl Service for CountingListService {
-        type Reader = ();
+        type Reader = MetadataFreeReader;
         type Writer = ();
         type Lister = CountingLister;
         type Deleter = ();
@@ -2070,6 +2117,7 @@ mod file_action_test {
 
         fn capability(&self) -> Capability {
             Capability {
+                read: true,
                 stat: true,
                 list: true,
                 list_with_recursive: true,
@@ -2108,7 +2156,7 @@ mod file_action_test {
             _path: &str,
             _args: OpRead,
         ) -> opendal::Result<Self::Reader> {
-            Err(unsupported_test_operation())
+            Ok(MetadataFreeReader)
         }
 
         fn write(
@@ -2207,6 +2255,122 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_read_with_size_rejects_truncated_files() {
+        for mode in ["disabled", "memory", "disk", "shared"] {
+            for block_size in [4, 16] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("memory")
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_ENABLED,
+                        (mode != "disabled").to_string(),
+                    )
+                    .with_prop(
+                        CatalogOptions::LOCAL_CACHE_BLOCK_SIZE,
+                        block_size.to_string(),
+                    );
+                if matches!(mode, "disk" | "shared") {
+                    builder = builder.with_prop(
+                        CatalogOptions::LOCAL_CACHE_DIR,
+                        directory.path().to_str().unwrap(),
+                    );
+                }
+                if mode == "shared" {
+                    builder = builder
+                        .with_prop(CatalogOptions::LOCAL_CACHE_SHARED, "true")
+                        .with_prop(CatalogOptions::LOCAL_CACHE_MAX_SIZE, "16 mb");
+                }
+                let io = builder.build().unwrap();
+                let path = "memory:/known-size/manifest-test";
+                io.new_output(path)
+                    .unwrap()
+                    .write(Bytes::from_static(b"manifest"))
+                    .await
+                    .unwrap();
+                let input = io.new_input(path).unwrap();
+                for state in ["cold", "warm"] {
+                    assert!(input.read_with_size(9).await.is_err(), "{mode} {state}");
+                    assert_eq!(input.read().await.unwrap(), "manifest");
+                    assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_known_size_reads_without_response_metadata_skip_stat() {
+        for block_size in ["4", "16"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service: Servicer = Arc::new(CountingListService {
+                pulls: Arc::new(AtomicUsize::new(0)),
+                fork_error: None,
+                stat_response: Some((calls.clone(), 8)),
+            });
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(Operator::from_parts(OperationContext::default(), service))
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let input = io.new_input("file:///manifest-test").unwrap();
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+            assert_eq!(input.read().await.unwrap(), "manifest");
+            assert_eq!(input.read_with_size(8).await.unwrap(), "manifest");
+
+            let range_input = io.new_input("file:///manifest-range").unwrap();
+            let reader = range_input.reader_with_size(8).await.unwrap();
+            assert_eq!(reader.read(1..6).await.unwrap(), "anife");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+            // Only a full read with no recorded or cached length needs a stat.
+            assert_eq!(range_input.read().await.unwrap(), "manifest");
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_known_size_range_caches_partial_tail() {
+        for block_size in ["4", "16"] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+                .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, block_size)
+                .build()
+                .unwrap();
+            let path = "memory:/range/manifest-test";
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"abcdef"))
+                .await
+                .unwrap();
+            let input = io.new_input(path).unwrap();
+            let reader = input.reader_with_size(6).await.unwrap();
+            assert_eq!(reader.read(1..5).await.unwrap(), "bcde");
+            let (bytes, reported_size) =
+                input.read_range_with_reported_size(0..6, 6).await.unwrap();
+            assert_eq!(bytes, "abcdef");
+            assert_eq!(reported_size, None, "all blocks should be cache hits");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cached_prefix_does_not_establish_file_size() {
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
+            .build()
+            .unwrap();
+        let path = "memory:/prefix/manifest-test";
+        io.new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        let input = io.new_input(path).unwrap();
+        assert_eq!(input.read_prefix_with_cache(8, 4).await.unwrap(), "mani");
+        assert_eq!(input.read_with_size(4).await.unwrap(), "mani");
+        assert_eq!(input.read().await.unwrap(), "manifest");
     }
 
     #[tokio::test]

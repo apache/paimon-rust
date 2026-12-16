@@ -127,8 +127,8 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_Logic
     Ok(codec.clone())
 }
 
-/// A Paimon catalog exportable to Python DataFusion `SessionContext`.
-#[pyclass(name = "PaimonCatalog")]
+/// A Paimon catalog for native table operations and DataFusion integration.
+#[pyclass(name = "PaimonCatalog", module = "pypaimon_rust")]
 pub struct PaimonCatalog {
     catalog: Arc<dyn Catalog>,
     provider: Arc<PaimonCatalogProvider>,

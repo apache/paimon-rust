@@ -31,7 +31,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use std::sync::Arc;
 
-#[pyclass(name = "FullTextSearchBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "FullTextSearchBuilder", module = "pypaimon_rust")]
 pub struct PyFullTextSearchBuilder {
     table: Arc<Table>,
     inner: FullTextSearchBuilder<'static>,
@@ -98,7 +98,7 @@ impl PyFullTextSearchBuilder {
     }
 }
 
-#[pyclass(name = "FullTextScan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "FullTextScan", module = "pypaimon_rust")]
 pub struct PyFullTextScan {
     inner: FullTextScan,
 }
@@ -111,7 +111,7 @@ impl PyFullTextScan {
     }
 }
 
-#[pyclass(name = "FullTextScanPlan", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "FullTextScanPlan", module = "pypaimon_rust")]
 pub struct PyFullTextScanPlan {
     inner: FullTextScanPlan,
 }
@@ -146,7 +146,7 @@ impl PyFullTextScanPlan {
     }
 }
 
-#[pyclass(name = "FullTextRead", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "FullTextRead", module = "pypaimon_rust")]
 pub struct PyFullTextRead {
     inner: FullTextRead,
 }
