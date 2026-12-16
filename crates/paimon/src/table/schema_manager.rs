@@ -28,6 +28,21 @@ use std::sync::{Arc, Mutex};
 
 const SCHEMA_DIR: &str = "schema";
 const SCHEMA_PREFIX: &str = "schema-";
+const BRANCH_CREATION_MARKER: &str = ".creating";
+pub(super) const INITIAL_LAYOUT_MARKER: &str = ".initial-layout";
+
+/// Keep the storage operation and its cleanup together even if the client
+/// drops its request while a conditional write is in flight.
+pub(super) async fn finish_publication<T: Send + 'static>(
+    publish: impl std::future::Future<Output = crate::Result<T>> + Send + 'static,
+) -> crate::Result<T> {
+    tokio::spawn(publish)
+        .await
+        .map_err(|error| crate::Error::DataInvalid {
+            message: format!("Metadata publication task failed: {error}"),
+            source: Some(Box::new(error)),
+        })?
+}
 
 /// Manager for versioned table schema files.
 ///
@@ -109,26 +124,91 @@ impl SchemaManager {
         format!("{}/{}{}", self.schema_directory(), SCHEMA_PREFIX, schema_id)
     }
 
+    pub(super) fn branch_creation_marker(&self) -> String {
+        format!("{}/{}", self.schema_directory(), BRANCH_CREATION_MARKER)
+    }
+
+    /// The first snapshot and a layout-changing ALTER publish *different*
+    /// files. Each must recheck the other file while holding the same lock.
+    /// Return None if a concurrent publisher owns the lock.
+    pub(crate) async fn with_initial_layout_lock<T: Send + 'static, F>(
+        &self,
+        publish: F,
+    ) -> crate::Result<Option<T>>
+    where
+        F: std::future::Future<Output = crate::Result<T>> + Send + 'static,
+    {
+        let manager = self.clone();
+        finish_publication(async move { manager.publish_locked(publish).await }).await
+    }
+
+    async fn publish_locked<T>(
+        &self,
+        publish: impl std::future::Future<Output = crate::Result<T>>,
+    ) -> crate::Result<Option<T>> {
+        // An advisory lock on the schema directory is released even if the
+        // process exits before publication. It leaves no files for Java.
+        #[cfg(all(feature = "storage-fs", unix))]
+        if let Ok((op, relative)) = self.file_io.create_static(&self.schema_directory()) {
+            if op.info().scheme() == "fs" {
+                use opendal::raw::{new_std_io_error, normalize_path};
+                let path = std::path::Path::new(&op.info().root()).join(normalize_path(&relative));
+                let dir = tokio::fs::File::open(path)
+                    .await
+                    .map_err(new_std_io_error)?
+                    .into_std()
+                    .await;
+                match dir.try_lock() {
+                    Ok(()) => return publish.await.map(Some),
+                    Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                    Err(std::fs::TryLockError::Error(e)) => return Err(new_std_io_error(e).into()),
+                }
+            }
+        }
+
+        let marker = format!("{}/{INITIAL_LAYOUT_MARKER}", self.schema_directory());
+        if !self
+            .file_io
+            .write_atomic_if_not_exists(&marker, bytes::Bytes::from_static(b"1"))
+            .await?
+        {
+            return Ok(None);
+        }
+        let result = publish.await;
+        self.file_io.delete_file(&marker).await?;
+        result.map(Some)
+    }
+
+    // Read the marker and schemas in the same listing. A branch under
+    // construction must not expose an intermediate schema as its head.
+    pub(super) async fn stored_schema_ids(&self) -> crate::Result<(bool, Vec<i64>)> {
+        let mut creating = false;
+        let mut ids = Vec::new();
+        for status in self.file_io.list_status(&self.schema_directory()).await? {
+            if status.is_dir {
+                continue;
+            }
+            let name = get_basename(&status.path);
+            if name == BRANCH_CREATION_MARKER {
+                creating = true;
+            } else if let Some(id) = name
+                .strip_prefix(SCHEMA_PREFIX)
+                .and_then(|s| s.parse().ok())
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        Ok((creating, ids))
+    }
+
     /// List all schema ids sorted ascending. Returns an empty vector if the
     /// schema directory is missing or empty.
     ///
     /// Mirrors Java [SchemaManager.listAllIds()](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java).
     pub async fn list_all_ids(&self) -> crate::Result<Vec<i64>> {
-        let mut ids: Vec<i64> = self
-            .file_io
-            .list_status(&self.schema_directory())
-            .await?
-            .into_iter()
-            .filter(|s| !s.is_dir)
-            .filter_map(|s| {
-                get_basename(s.path.as_str())
-                    .strip_prefix(SCHEMA_PREFIX)?
-                    .parse::<i64>()
-                    .ok()
-            })
-            .collect();
-        ids.sort_unstable();
-        Ok(ids)
+        let (creating, ids) = self.stored_schema_ids().await?;
+        Ok(if creating { Vec::new() } else { ids })
     }
 
     /// List all schemas sorted by id ascending.
@@ -220,6 +300,44 @@ mod tests {
         let path = format!("{dir}/{SCHEMA_PREFIX}{id}");
         let out = file_io.new_output(&path).unwrap();
         out.write(Bytes::from(json)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_client_does_not_abandon_the_initial_layout_lock() {
+        let manager = SchemaManager::new(memory_file_io(), "memory:/cancel".into());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, finish) = tokio::sync::oneshot::channel();
+        let writer = manager.clone();
+        let client = tokio::spawn(async move {
+            writer
+                .with_initial_layout_lock(async move {
+                    started.send(()).unwrap();
+                    finish.await.unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        ready.await.unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert!(manager
+            .with_initial_layout_lock(async { Ok(()) })
+            .await
+            .unwrap()
+            .is_none());
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while manager
+                .with_initial_layout_lock(async { Ok(()) })
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

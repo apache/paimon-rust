@@ -383,22 +383,15 @@ impl TableSchema {
     /// colliding with a system field (e.g. `_ROW_ID`) is otherwise excluded
     /// from the physical read and silently filled with the system value.
     fn validate_no_reserved_fields(&self) -> crate::Result<()> {
-        // Java SpecialFields.SYSTEM_FIELD_ID_START = Integer.MAX_VALUE / 2.
-        const SYSTEM_FIELD_ID_START: i32 = i32::MAX / 2;
-
         validate_no_reserved_field_names(&self.fields)?;
 
-        for field in &self.fields {
-            if field.id() >= SYSTEM_FIELD_ID_START {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Field '{}' uses reserved system field id {}",
-                        field.name(),
-                        field.id()
-                    ),
-                    source: None,
-                });
-            }
+        // Java SpecialFields.SYSTEM_FIELD_ID_START = Integer.MAX_VALUE / 2.
+        let max_id = Self::current_highest_field_id(&self.fields);
+        if max_id >= KEY_FIELD_ID_START {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Schema uses reserved system field id {max_id}"),
+                source: None,
+            });
         }
         Ok(())
     }
@@ -474,6 +467,8 @@ impl TableSchema {
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
         let mut key_renames = HashMap::new();
+        let mut set_primary_key = false;
+        let mut set_partition = false;
         // Keep sequence names intact across renames until the ALTER batch is complete.
         let mut renamed_sequence_fields: Option<Vec<String>> = None;
         let mut renamed_sequence_entries: Option<Vec<String>> = None;
@@ -482,6 +477,8 @@ impl TableSchema {
         for change in changes {
             match change {
                 SchemaChange::SetOption { key, value } => {
+                    set_primary_key |= key == PRIMARY_KEY_OPTION;
+                    set_partition |= key == PARTITION_OPTION;
                     if key == SEQUENCE_FIELD_OPTION {
                         renamed_sequence_fields = None;
                         renamed_sequence_entries = None;
@@ -538,6 +535,12 @@ impl TableSchema {
                     if !data_type.is_nullable() {
                         return Err(crate::Error::ConfigInvalid {
                             message: format!("Column {name} cannot specify NOT NULL."),
+                        });
+                    }
+                    if highest_field_id >= KEY_FIELD_ID_START - 1 {
+                        return Err(crate::Error::DataInvalid {
+                            message: "No user field ids remain for ADD COLUMN".into(),
+                            source: None,
                         });
                     }
                     highest_field_id += 1;
@@ -657,6 +660,9 @@ impl TableSchema {
                             });
                             rename_in_keys(entries, name, &new_name);
                         }
+                    }
+                    if name != new_name && matches!(fields[idx].data_type(), DataType::Vector(_)) {
+                        rename_vector_field(&mut new_schema.options, &fields, name, &new_name)?;
                     }
                     fields[idx] = fields[idx].clone().with_name(new_name.clone());
                     key_renames.insert(name.to_string(), new_name.clone());
@@ -928,27 +934,48 @@ impl TableSchema {
             )?;
         }
 
-        // SchemaManagerUtils.applyNotNestedColumnRename applies the complete
-        // mapping once to the original keys, not transitively through aliases.
         if !key_renames.is_empty() {
-            let mapped_keys: Vec<_> = self
+            // Java applies the mapping once. The sequential names above track the
+            // original fields even when a later rename reuses a primary key's name.
+            let mapped_keys = self
                 .primary_keys
                 .iter()
                 .map(|key| key_renames.get(key).unwrap_or(key).clone())
-                .collect();
+                .collect::<Vec<_>>();
+            if mapped_keys != new_schema.primary_keys {
+                let names = fields
+                    .iter()
+                    .map(|f| f.name().to_string())
+                    .collect::<Vec<_>>();
+                Schema::validate_primary_keys(&names, &mapped_keys)?;
+                return Err(crate::Error::ConfigInvalid {
+                    message: "Column renames would change the primary key's field identity.".into(),
+                });
+            }
+        }
+        if set_primary_key || set_partition {
             let names = fields
                 .iter()
                 .map(|f| f.name().to_string())
                 .collect::<Vec<_>>();
-            Schema::validate_primary_keys(&names, &mapped_keys)?;
-            // The sequential renames track the original key columns. A reused
-            // alias can make the one-step mapping point to a different field.
-            if mapped_keys != new_schema.primary_keys {
-                return Err(crate::Error::ConfigInvalid {
-                    message: "Renaming columns would bind a primary key to a different field."
-                        .into(),
-                });
+            if set_primary_key {
+                new_schema.primary_keys = Schema::normalize_primary_keys(
+                    &new_schema.primary_keys,
+                    &mut new_schema.options,
+                )?;
             }
+            if set_partition {
+                new_schema.partition_keys = Schema::normalize_partition_keys(
+                    &new_schema.partition_keys,
+                    &mut new_schema.options,
+                )?;
+            }
+            Schema::validate_primary_keys(&names, &new_schema.primary_keys)?;
+            Schema::validate_partition_keys(&names, &new_schema.partition_keys)?;
+            Schema::validate_primary_keys_not_partition_only(
+                &new_schema.partition_keys,
+                &new_schema.primary_keys,
+            )?;
         }
         // Java rebuilds Schema after ALTER, reapplying the key option even if
         // an individual column change requested a different nullability.
@@ -1352,6 +1379,46 @@ fn rewrite_bucket_keys(value: &mut String, keys: &[String]) -> crate::Result<()>
         *entry = name;
     }
     *value = entries.join(",");
+    Ok(())
+}
+
+// Like Java CoreOptions.resolveVectorFields, prefer a literal existing name
+// before stripping padding around a CSV entry.
+fn resolve_vector_fields(value: &str, fields: &[DataField]) -> Vec<String> {
+    value
+        .trim()
+        .split(',')
+        .map(|entry| {
+            if field_index(fields, entry).is_some() {
+                entry
+            } else {
+                entry.trim()
+            }
+        })
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn rename_vector_field(
+    options: &mut HashMap<String, String>,
+    fields: &[DataField],
+    old: &str,
+    new: &str,
+) -> crate::Result<()> {
+    let Some(value) = options.get_mut("vector-field") else {
+        return Ok(());
+    };
+    let mut names = resolve_vector_fields(value, fields);
+    if names.iter().any(|name| name == old) {
+        if new.contains(',') || new.trim() != new {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!("Cannot represent column '{new}' in 'vector-field'."),
+            });
+        }
+        rename_in_keys(&mut names, old, new);
+        *value = names.join(",");
+    }
     Ok(())
 }
 
@@ -2534,6 +2601,17 @@ impl Schema {
         options: &HashMap<String, String>,
     ) -> crate::Result<()> {
         let vector_field_names = Self::top_level_vector_field_names(fields);
+        if let Some(value) = options.get("vector-field") {
+            for name in resolve_vector_fields(value, fields) {
+                if !vector_field_names.contains(&name.as_str()) {
+                    return Err(crate::Error::ConfigInvalid {
+                        message: format!(
+                            "Field '{name}' in 'vector-field' must be a VECTOR column."
+                        ),
+                    });
+                }
+            }
+        }
         let core_options = CoreOptions::new(options);
         if vector_field_names.is_empty() || core_options.vector_file_format().is_none() {
             return Ok(());
@@ -4488,6 +4566,59 @@ mod tests {
             .unwrap();
         assert_eq!(added.options()["vector-field"], "v,w");
         assert!(added.fields()[1].description().is_none());
+
+        use crate::spec::SchemaChange;
+        let renamed = added
+            .apply_changes(vec![SchemaChange::rename_column(
+                "v".into(),
+                "embedding".into(),
+            )])
+            .unwrap();
+        assert_eq!(renamed.options()["vector-field"], "embedding,w");
+        assert_eq!(renamed.fields()[0].id(), added.fields()[0].id());
+        assert!(renamed
+            .apply_changes(vec![SchemaChange::set_option(
+                "vector-field".into(),
+                "v,w".into(),
+            )])
+            .is_err());
+        assert!(added
+            .apply_changes(vec![SchemaChange::rename_column("v".into(), "w,w".into(),)])
+            .is_err());
+    }
+
+    #[test]
+    fn reusing_a_primary_key_name_cannot_rebind_it_to_a_different_column() {
+        use crate::spec::SchemaChange;
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("v", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let rename = |from: &str, to: &str| SchemaChange::rename_column(from.into(), to.into());
+        for changes in [
+            vec![
+                rename("id", "saved"),
+                rename("v", "id"),
+                rename("id", "new_id"),
+            ],
+            vec![
+                rename("id", "tmp"),
+                rename("tmp", "saved"),
+                rename("v", "tmp"),
+            ],
+        ] {
+            let err = table.apply_changes(changes).unwrap_err();
+            assert!(err.to_string().contains("field identity"), "{err}");
+        }
+        let valid = table
+            .apply_changes(vec![rename("id", "saved"), rename("v", "id")])
+            .unwrap();
+        assert_eq!(valid.primary_keys(), &["saved"]);
+        assert_eq!(valid.fields()[0].id(), 0);
     }
 
     #[test]

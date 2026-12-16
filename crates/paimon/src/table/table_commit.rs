@@ -1691,18 +1691,21 @@ impl TableCommit {
 
     async fn latest_schema_id(&self) -> Result<i64> {
         if let Some(env) = &self.table.rest_env {
-            return env
+            let response = env
                 .api()
                 .get_table(&env.identifier().with_branch(self.table.branch())?)
-                .await?
-                .schema_id
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: "REST table response is missing schemaId".into(),
-                    source: None,
-                });
+                .await?;
+            if let Some(schema) = &response.schema {
+                self.validate_write_keys(schema.partition_keys(), schema.primary_keys())?;
+            }
+            return response.schema_id.ok_or_else(|| crate::Error::DataInvalid {
+                message: "REST table response is missing schemaId".into(),
+                source: None,
+            });
         }
         let latest = self.table.schema_manager().latest().await?;
         if let Some(schema) = latest {
+            self.validate_write_keys(schema.partition_keys(), schema.primary_keys())?;
             return Ok(schema.id());
         }
         // A resolved schema may open a main table without on-disk metadata.
@@ -1715,6 +1718,22 @@ impl TableCommit {
                 source: None,
             })
         }
+    }
+
+    // A writer may have prepared files before the first snapshot, while
+    // ALTER was still allowed to introduce partitioning or a primary key.
+    // Renaming an existing primary key does not change the file layout.
+    fn validate_write_keys(&self, partition: &[String], primary: &[String]) -> Result<()> {
+        let original = self.table.schema();
+        if partition != original.partition_keys()
+            || primary.is_empty() != original.primary_keys().is_empty()
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Table partition or primary keys changed after the writer was opened. Reopen the table before writing.".into(),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     async fn inherited_statistics(

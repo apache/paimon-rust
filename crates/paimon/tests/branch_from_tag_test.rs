@@ -286,6 +286,23 @@ struct FailingSnapshotProvider {
 
 #[async_trait::async_trait]
 impl FileIOProvider for FailingSnapshotProvider {
+    async fn write_atomic_if_not_exists(
+        &self,
+        path: &str,
+        bytes: bytes::Bytes,
+    ) -> paimon::Result<Option<bool>> {
+        use std::io::Write;
+        let parent = Path::new(path).parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let mut staging = tempfile::NamedTempFile::new_in(parent).unwrap();
+        staging.write_all(&bytes).unwrap();
+        match staging.persist_noclobber(path) {
+            Ok(_) => Ok(Some(true)),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some(false)),
+            Err(e) => panic!("failed to publish test marker: {e}"),
+        }
+    }
+
     async fn create(&self, path: &str) -> paimon::Result<(opendal::Operator, String)> {
         if path == self.path {
             let calls = self.matching_calls.fetch_add(1, Ordering::SeqCst);
@@ -349,11 +366,11 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
         opendal::ErrorKind::PermissionDenied,
         opendal::ErrorKind::Unexpected,
     ] {
-        // Fail existence checking, copying, reading the copied tag, or fallback writing.
+        // Fail existence checking, copying, tag writing, or fallback writing.
         for (missing_snapshot, path, allowed_calls) in [
             (false, "snapshot/snapshot-1", 0),
             (false, "snapshot/snapshot-1", 1),
-            (true, "branch/branch-dev/tag/tag-base", 1),
+            (true, "branch/branch-dev/tag/tag-base", 0),
             (true, "branch/branch-dev/snapshot/snapshot-1", 0),
         ] {
             let (dir, table) = tagged_table().await;
@@ -389,8 +406,7 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
                 if source.kind() == kind && source.to_string().contains("injected snapshot storage failure"))
             );
             assert!(provider.matching_calls.load(Ordering::SeqCst) > allowed_calls);
-            assert!(root.join("branch/branch-dev/tag/tag-base").is_file());
-            assert!(!root.join("branch/branch-dev/snapshot/snapshot-1").exists());
+            assert!(!root.join("branch/branch-dev").exists());
             assert_eq!(source_files(&root), before);
             assert_eq!(rows(&table).await, vec![(1, 10), (2, 20), (3, 30)]);
         }
