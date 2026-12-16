@@ -640,7 +640,17 @@ impl TableSchema {
                             rename_in_keys(sequence_fields, name, &new_name);
                         } else {
                             let core_options = new_schema.core_options();
-                            let sequence_fields = core_options.sequence_fields();
+                            let mut sequence_fields = core_options.sequence_fields();
+                            // A stored legacy schema can bind a final empty token to
+                            // an actual empty column name. Preserve it during repair.
+                            if name.is_empty()
+                                && new_schema
+                                    .options
+                                    .get(SEQUENCE_FIELD_OPTION)
+                                    .is_some_and(|s| s.ends_with(',') && !s.ends_with(",,"))
+                            {
+                                sequence_fields.push(name);
+                            }
                             if sequence_fields.contains(&name) {
                                 let mut sequence_fields = sequence_fields
                                     .into_iter()
@@ -6136,6 +6146,27 @@ mod tests {
         assert!(!new_schema
             .options()
             .contains_key("fields.version,source_order.sequence-group.sort-order"));
+    }
+
+    #[test]
+    fn rename_sequence_field_with_trailing_separators() {
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, "ts,,")
+                .build()
+                .unwrap(),
+        );
+        let renamed = table
+            .apply_changes(vec![crate::spec::SchemaChange::rename_column(
+                "ts".into(),
+                "stamp".into(),
+            )])
+            .unwrap();
+        assert_eq!(renamed.options()[SEQUENCE_FIELD_OPTION], "stamp");
     }
 
     #[test]
