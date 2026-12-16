@@ -395,6 +395,11 @@ impl PyTable {
         execute(py, manager.rename(source, target))
     }
 
+    #[pyo3(signature = (name, from_tag=None))]
+    fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
+        execute(py, self.inner.create_branch(name, from_tag))
+    }
+
     fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
         let table = self.filesystem_table()?;
         let branches =
