@@ -894,6 +894,7 @@ async fn startup_options_fail_at_startup_and_invalid_ones_also_on_restore() {
         ),
         (&[("incremental-between-timestamp", "1,2")][..], false, true),
         (&[("incremental-between", "1,2")][..], false, true),
+        (&[("scan.mode", "latest-delta")][..], false, true),
         (&[("scan.version", "1")][..], true, true),
         (&[("scan.file-creation-time-millis", "1")][..], true, true),
         (&[("scan.creation-time-millis", "1")][..], true, true),

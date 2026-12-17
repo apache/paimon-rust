@@ -353,6 +353,15 @@ impl<'a> IncrementalScan<'a> {
         scan: TableScan<'a>,
     ) -> crate::Result<Option<Self>> {
         let options = table.schema().core_options();
+        if options.latest_delta() {
+            // Java fixes the window to (latest - 1, latest]. Delta skips
+            // COMPACT and OVERWRITE even when the table produces changelogs.
+            return Ok(table
+                .snapshot_manager()
+                .get_latest_snapshot_id()
+                .await?
+                .map(|id| Self::new(table, scan, IncrementalScanMode::Delta, id - 1, id)));
+        }
         let range = if let Some((start, end)) = options.incremental_between()? {
             snapshot_or_tag_range(table, start, end).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {

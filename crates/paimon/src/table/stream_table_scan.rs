@@ -98,6 +98,12 @@ impl StartupMode {
         let snapshot_id_mode: fn(i64) -> Self = match mode.as_deref().unwrap_or("default") {
             "latest-full" | "full" => return Ok(Self::LatestFull),
             "latest" => return Ok(Self::Latest),
+            "latest-delta" => {
+                return Err(Error::DataInvalid {
+                    message: "'latest-delta' scan mode is only supported for batch sources.".into(),
+                    source: None,
+                })
+            }
             "incremental" => return Err(incremental_in_streaming()),
             "from-snapshot-full" => Self::FromSnapshotFull,
             "default" | "from-snapshot" | "from-timestamp" => Self::FromSnapshot,
