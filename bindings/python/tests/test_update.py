@@ -363,6 +363,54 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
             pa.table({'_ROW_ID': [0], 'score': [2]}))
 
 
+@pytest.mark.parametrize('scenario', ['batch', 'stream', 'disabled', 'over_budget', 'concurrent'])
+def test_row_id_update_after_compaction(tmp_path, scenario):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.updates')
+    context.sql("""CREATE TABLE paimon.updates.t (id INT, name STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'compaction.min.file-num' = '2', 'write-only' = 'true')""")
+    for values in ["(1, 'a'), (2, 'b')", "(3, 'c'), (4, 'd')"]:
+        context.sql('INSERT INTO paimon.updates.t (id, name) VALUES ' + values)
+
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('updates.t')
+    if scenario in ('disabled', 'over_budget'):
+        limit = '0 B' if scenario == 'disabled' else '1 B'
+        table = table.copy({'data-evolution.row-id-conflict-rewrite.max-size': limit})
+    stream = scenario == 'stream'
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['name'])
+    rows = pa.table({'_ROW_ID': [1], 'name': ['B']})
+    messages = (update.update_by_arrow_with_row_id(rows, 7) if stream
+                else update.update_by_arrow_with_row_id(rows))
+    assert table.new_compact_builder().execute()['files_removed'] == 2
+    if scenario == 'concurrent':
+        other = table.new_batch_write_builder()
+        other.new_commit().commit(other.new_update().with_update_type(['name']).update_by_arrow_with_row_id(
+            pa.table({'_ROW_ID': [1], 'name': ['other']})))
+
+    before = table.latest_snapshot().id()
+    commit = builder.new_commit()
+    if scenario in ('batch', 'stream'):
+        commit.commit(7, messages) if stream else commit.commit(messages)
+        assert table.latest_snapshot().id() == before + 1
+        expected = 'B'
+    else:
+        if scenario == 'disabled':
+            with pytest.raises(pypaimon_rust.RowIdExistenceConflict):
+                commit.commit(messages)
+        else:
+            reason = 'max-size' if scenario == 'over_budget' else 'MERGE INTO'
+            with pytest.raises((ValueError, RuntimeError), match=reason) as exc:
+                commit.commit(messages)
+            assert not isinstance(exc.value, pypaimon_rust.RowIdExistenceConflict)
+        assert table.latest_snapshot().id() == before
+        expected = 'other' if scenario == 'concurrent' else 'b'
+    result = pa.Table.from_batches(context.sql('SELECT name FROM paimon.updates.t ORDER BY id'))
+    assert result.column('name').to_pylist() == ['a', expected, 'c', 'd']
+
+
 def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})

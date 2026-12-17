@@ -266,6 +266,24 @@ impl TableUpdateByRowId {
         batches: Vec<RecordBatch>,
         column_names: Vec<String>,
     ) -> crate::Result<Vec<CommitMessage>> {
+        self.stage_columns(batches, column_names, false).await?;
+        Ok(self.messages.clone())
+    }
+
+    pub(super) async fn update_projected_columns(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        column_names: Vec<String>,
+    ) -> crate::Result<()> {
+        self.stage_columns(batches, column_names, true).await
+    }
+
+    async fn stage_columns(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        column_names: Vec<String>,
+        projected: bool,
+    ) -> crate::Result<()> {
         if column_names.is_empty() {
             return Err(invalid("column_names cannot be empty"));
         }
@@ -275,6 +293,9 @@ impl TableUpdateByRowId {
             .filter(|name| seen.insert(name.clone()))
             .collect::<Vec<_>>();
         let mut writer = DataEvolutionWriter::for_row_id(&self.table, columns.clone())?;
+        if projected {
+            writer.use_projected_input();
+        }
         writer.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone());
         let batches = batches
             .into_iter()
@@ -308,7 +329,7 @@ impl TableUpdateByRowId {
             self.updated.entry(id).or_default().extend(&first_row_ids);
         }
         self.messages.extend(messages);
-        Ok(self.messages.clone())
+        Ok(())
     }
 
     /// Cumulative messages; commit this collection once after all updates.

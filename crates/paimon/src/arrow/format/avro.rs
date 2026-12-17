@@ -245,7 +245,12 @@ impl AvroBatchDecoder {
                 .ok_or_else(|| avro_invalid("Truncated Avro block"))?
                 .map_err(avro_decode_error)?;
             if self.selection.select_row(self.row_position) {
-                records.push(record);
+                // Java can encode a nullable root ROW as a union. Unwrap it
+                // once per row so field lookup sees the record itself.
+                records.push(match record {
+                    Value::Union(_, inner) => *inner,
+                    other => other,
+                });
             }
             self.row_position += 1;
         }
