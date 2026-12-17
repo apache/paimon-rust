@@ -690,20 +690,24 @@ mod tests {
                         .await;
                     continue;
                 }
-                if action == "timeout_error_body" {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 503 Test\r\nContent-Length: 100\r\nRetry-After: 3600\r\nConnection: close\r\n\r\n"
-                    ).await;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-                if action == "timeout_headers" || action == "timeout_body" {
-                    if action == "timeout_body" {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
-                        ).await;
+                if matches!(
+                    action,
+                    "timeout_headers" | "timeout_body" | "timeout_error_body"
+                ) {
+                    if action != "timeout_headers" {
+                        let status = if action == "timeout_error_body" {
+                            503
+                        } else {
+                            200
+                        };
+                        let headers = format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Length: 100\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(headers.as_bytes()).await.unwrap();
                     }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    // Keep the socket open until the client times out, so a server
+                    // timer cannot turn a read timeout into an unexpected EOF.
+                    let _ = stream.read(&mut buffer).await;
                     continue;
                 }
                 let (status, length, body) = match action {
@@ -937,11 +941,11 @@ mod tests {
             let (mut client, received, server) = flaky_server(vec![action], "1").await;
             client.client = reqwest::Client::builder()
                 .no_proxy()
-                .read_timeout(Duration::from_millis(30))
+                .read_timeout(Duration::from_secs(1))
                 .build()
                 .unwrap();
             let result = tokio::time::timeout(
-                Duration::from_secs(1),
+                Duration::from_secs(2),
                 client
                     .get::<serde_json::Value>("/v1/config", Some(&[("token", "sensitive-value")])),
             )
@@ -1031,7 +1035,8 @@ mod tests {
         client.client = reqwest::Client::builder()
             .use_native_tls()
             .no_proxy()
-            .read_timeout(Duration::from_millis(30))
+            // The read timeout also covers receiving the initial 503 headers.
+            .read_timeout(Duration::from_secs(1))
             .build()
             .unwrap();
         let error = client
@@ -1039,9 +1044,12 @@ mod tests {
             .await
             .unwrap_err();
         server.abort();
-        assert!(matches!(error, Error::RestApi {
-            source: RestError::ServiceUnavailable { message }
-        } if message.contains("timed out")));
+        assert!(
+            matches!(&error, Error::RestApi {
+                source: RestError::ServiceUnavailable { message }
+            } if message.contains("timed out")),
+            "{error:?}"
+        );
         assert_eq!(received.lock().unwrap().len(), 1);
     }
 
