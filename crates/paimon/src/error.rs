@@ -55,6 +55,9 @@ pub enum Error {
         current_first_row_id: Option<i64>,
         current_row_count: Option<i64>,
     },
+    /// A proposed publication conflicts with current table or index metadata.
+    #[snafu(display("{}", message))]
+    CommitConflict { message: String },
     #[snafu(whatever, display("Paimon data invalid for {}: {:?}", message, source))]
     DataInvalid {
         message: String,
