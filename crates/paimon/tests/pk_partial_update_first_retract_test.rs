@@ -321,7 +321,7 @@ async fn checked_sum_update_pair_of_the_minimum() {
     }
 }
 
-async fn decimal_table() -> Table {
+async fn decimal_table(precision: u32) -> Table {
     let schema = Schema::builder()
         .primary_key(["id"])
         .option("bucket", "1")
@@ -329,7 +329,10 @@ async fn decimal_table() -> Table {
         .option("fields.seq.sequence-group", "amount")
         .option("fields.amount.aggregate-function", "sum")
         .column("id", DataType::Int(IntType::with_nullable(false)))
-        .column("amount", DataType::Decimal(DecimalType::new(2, 0).unwrap()))
+        .column(
+            "amount",
+            DataType::Decimal(DecimalType::new(precision, 0).unwrap()),
+        )
         .column("seq", DataType::Int(IntType::new()))
         .build()
         .unwrap();
@@ -340,15 +343,15 @@ async fn decimal_table() -> Table {
     table
 }
 
-async fn write_decimal(table: &Table, rows: &[(RowKind, i128, i32)]) {
+async fn write_decimal(table: &Table, precision: u8, rows: &[(RowKind, i128, i32)]) {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", ArrowType::Int32, false),
-        Field::new("amount", ArrowType::Decimal128(2, 0), true),
+        Field::new("amount", ArrowType::Decimal128(precision, 0), true),
         Field::new("seq", ArrowType::Int32, true),
         Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
     ]));
     let amounts = Decimal128Array::from(rows.iter().map(|row| row.1).collect::<Vec<_>>())
-        .with_precision_and_scale(2, 0)
+        .with_precision_and_scale(precision, 0)
         .unwrap();
     let batch = RecordBatch::try_new(
         schema,
@@ -415,18 +418,48 @@ async fn decimal_sum_leaves_its_precision_within_a_commit() {
     ];
     for (rows, expected) in [(retractions, -40), (updates, -70)] {
         for split in [false, true] {
-            let table = decimal_table().await;
-            write_decimal(&table, &[(Insert, -80, 1)]).await;
+            let table = decimal_table(2).await;
+            write_decimal(&table, 2, &[(Insert, -80, 1)]).await;
             if split {
                 for row in rows {
-                    write_decimal(&table, &[row]).await;
+                    write_decimal(&table, 2, &[row]).await;
                 }
             } else {
-                write_decimal(&table, &rows).await;
+                write_decimal(&table, 2, &rows).await;
             }
             assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
             compact(&table).await;
             assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
+        }
+    }
+}
+
+/// A partial sum of a DECIMAL(38, 0) update within one commit can leave
+/// i128 although the change and every stored amount fit.
+#[tokio::test]
+async fn decimal_sum_leaves_i128_within_a_commit() {
+    let u = 10i128.pow(36);
+    for sign in [1, -1] {
+        let updates = [
+            (UpdateBefore, -90 * u * sign, 2),
+            (UpdateAfter, 90 * u * sign, 3),
+            (UpdateBefore, 90 * u * sign, 4),
+            (UpdateAfter, -70 * u * sign, 5),
+        ];
+        for split in [false, true] {
+            let table = decimal_table(38).await;
+            write_decimal(&table, 38, &[(Insert, -90 * u * sign, 1)]).await;
+            if split {
+                for row in updates {
+                    write_decimal(&table, 38, &[row]).await;
+                }
+            } else {
+                write_decimal(&table, 38, &updates).await;
+            }
+            let expected = vec![Some(-70 * u * sign)];
+            assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
+            compact(&table).await;
+            assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
         }
     }
 }

@@ -73,30 +73,27 @@ enum SumState {
 }
 
 /// The exact sum of a merge that starts with a retraction. Its partial sums
-/// may leave the field type although the merged result fits, so the field
+/// may leave the field type, and even `i128`, although the merged result
+/// fits, so they are kept unbounded (Java keeps a `BigDecimal`) and the field
 /// type is only checked when the result is materialized.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ExactSum {
     Empty,
-    Value(i128),
-    Overflow,
+    Value(BigInt),
 }
 
 impl ExactSum {
-    fn add(self, value: i128) -> Self {
+    fn add(&mut self, value: i128) {
         match self {
-            ExactSum::Empty => ExactSum::Value(value),
-            ExactSum::Value(sum) => sum
-                .checked_add(value)
-                .map_or(ExactSum::Overflow, ExactSum::Value),
-            ExactSum::Overflow => ExactSum::Overflow,
+            ExactSum::Empty => *self = ExactSum::Value(BigInt::from(value)),
+            ExactSum::Value(sum) => *sum += value,
         }
     }
 
-    fn add_neg(self, value: i128) -> Self {
-        match value.checked_neg() {
-            Some(negated) => self.add(negated),
-            None => ExactSum::Overflow,
+    fn sub(&mut self, value: i128) {
+        match self {
+            ExactSum::Empty => *self = ExactSum::Value(-BigInt::from(value)),
+            ExactSum::Value(sum) => *sum -= value,
         }
     }
 }
@@ -161,18 +158,29 @@ impl SumAgg {
 
     /// Materializes an exact sum: NULL for a DECIMAL that does not fit its
     /// precision, as a plain sum gives, and an error for a checked integer.
-    fn exact_result(&self, sum: ExactSum) -> crate::Result<ArrayRef> {
+    fn exact_result(&self, sum: &ExactSum, negate: bool) -> crate::Result<ArrayRef> {
         let value = match sum {
             ExactSum::Empty => None,
-            ExactSum::Value(value) => Some(value),
-            ExactSum::Overflow => {
-                if let SumState::Decimal128 {
-                    precision, scale, ..
-                } = &self.state
-                {
-                    return decimal_array(*precision, *scale, None, "sum", &self.field_name);
+            ExactSum::Value(value) => {
+                let value = if negate { -value } else { value.clone() };
+                match i128::try_from(&value) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        if let SumState::Decimal128 {
+                            precision, scale, ..
+                        } = &self.state
+                        {
+                            return decimal_array(
+                                *precision,
+                                *scale,
+                                None,
+                                "sum",
+                                &self.field_name,
+                            );
+                        }
+                        return Err(overflow_error("sum", &self.field_name));
+                    }
                 }
-                return Err(overflow_error("sum", &self.field_name));
             }
         };
         macro_rules! integer {
@@ -226,8 +234,11 @@ impl FieldAggregator for SumAgg {
         if array.is_null(row_idx) {
             return Ok(());
         }
-        if let Some(sum) = self.exact {
-            self.exact = Some(sum.add(self.exact_input(array, row_idx)?));
+        if self.exact.is_some() {
+            let value = self.exact_input(array, row_idx)?;
+            if let Some(sum) = &mut self.exact {
+                sum.add(value);
+            }
             return Ok(());
         }
         match &mut self.state {
@@ -330,8 +341,11 @@ impl FieldAggregator for SumAgg {
         if array.is_null(row_idx) {
             return Ok(());
         }
-        if let Some(sum) = self.exact {
-            self.exact = Some(sum.add_neg(self.exact_input(array, row_idx)?));
+        if self.exact.is_some() {
+            let value = self.exact_input(array, row_idx)?;
+            if let Some(sum) = &mut self.exact {
+                sum.sub(value);
+            }
             return Ok(());
         }
         macro_rules! retract_integer {
@@ -373,8 +387,8 @@ impl FieldAggregator for SumAgg {
     }
 
     fn result(&self) -> crate::Result<ArrayRef> {
-        if let Some(sum) = self.exact {
-            return self.exact_result(sum);
+        if let Some(sum) = &self.exact {
+            return self.exact_result(sum, false);
         }
         Ok(match &self.state {
             SumState::I8(acc) => Arc::new(Int8Array::from(vec![*acc])),
@@ -412,7 +426,7 @@ impl FieldAggregator for SumAgg {
             self.exact = Some(if nullable {
                 ExactSum::Empty
             } else {
-                ExactSum::Value(0)
+                ExactSum::Value(BigInt::zero())
             });
         } else if !nullable {
             match &mut self.state {
@@ -429,12 +443,8 @@ impl FieldAggregator for SumAgg {
     }
 
     fn retraction_result(&self) -> crate::Result<ArrayRef> {
-        if let Some(sum) = self.exact {
-            let negated = match sum {
-                ExactSum::Value(value) => ExactSum::Value(0).add_neg(value),
-                other => other,
-            };
-            return self.exact_result(negated);
+        if let Some(sum) = &self.exact {
+            return self.exact_result(sum, true);
         }
         macro_rules! negate_integer {
             ($acc:expr) => {
@@ -2050,8 +2060,9 @@ mod tests {
         }
     }
 
+    /// Partial sums may also leave `i128`; only the result is checked.
     #[test]
-    fn test_sum_starting_empty_beyond_decimal128_is_null() {
+    fn test_sum_starting_empty_keeps_partial_sums_beyond_i128() {
         let max = 10i128.pow(38) - 1;
         let input = Decimal128Array::from(vec![max])
             .with_precision_and_scale(38, 0)
@@ -2061,9 +2072,29 @@ mod tests {
         agg.agg(&input, 0).unwrap();
         agg.agg(&input, 0).unwrap();
         assert_eq!(decimal_value(agg.result().unwrap()), None);
-        agg.retract(&input, 0).unwrap();
-        assert_eq!(decimal_value(agg.result().unwrap()), None);
         assert_eq!(decimal_value(agg.retraction_result().unwrap()), None);
+        agg.retract(&input, 0).unwrap();
+        assert_eq!(decimal_value(agg.result().unwrap()), Some(max));
+        assert_eq!(decimal_value(agg.retraction_result().unwrap()), Some(-max));
+
+        // -U(-90u), +U(90u), -U(90u), +U(-70u) runs 90u, 180u, 90u, 20u.
+        let u = 10i128.pow(36);
+        let input = Decimal128Array::from(vec![-90 * u, 90 * u, -70 * u])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        for nullable in [false, true] {
+            let mut agg = sum_agg(DataType::Decimal(DecimalType::new(38, 0).unwrap()));
+            assert!(agg.start_empty(nullable));
+            agg.retract(&input, 0).unwrap();
+            agg.agg(&input, 1).unwrap();
+            agg.retract(&input, 1).unwrap();
+            agg.agg(&input, 2).unwrap();
+            assert_eq!(decimal_value(agg.result().unwrap()), Some(20 * u));
+            assert_eq!(
+                decimal_value(agg.retraction_result().unwrap()),
+                Some(-20 * u)
+            );
+        }
     }
 
     #[test]
