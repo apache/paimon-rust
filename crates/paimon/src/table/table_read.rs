@@ -855,7 +855,10 @@ impl<'a> PaimonTableRead<'a> {
         data_splits: &[DataSplit],
     ) -> crate::Result<ArrowRecordBatchStream> {
         let append_only = self.table.schema().primary_keys().is_empty();
-        if append_only && (self.reads_blob_views() || self.table.schema().core_options().data_evolution_enabled()) {
+        if append_only
+            && (self.reads_blob_views()
+                || self.table.schema().core_options().data_evolution_enabled())
+        {
             return self.to_arrow(data_splits);
         }
         let data_splits = self.matching_splits(data_splits)?;

@@ -19,8 +19,7 @@ use super::*;
 use crate::table::IncrementalScanMode::Delta;
 use BlobFixtureValue::{Null, Placeholder, Value};
 
-// Snapshot 1 owns the normal file. All scans below start after it, so the
-// planner and reader must use only the dedicated files in the requested delta.
+// Scans start after snapshot 1, so its normal file cannot anchor the delta.
 async fn table_with_updates(
     root: &Path,
     updates: impl FnOnce(&Path) -> Vec<Vec<DataFileMeta>>,
@@ -41,6 +40,8 @@ async fn table_with_updates(
         .column("v2", vector_float_type(2))
         .column("v𠀀", vector_float_type(2))
         .column("vＡ", vector_float_type(2))
+        .column("v3", vector_float_type(2))
+        .column("regular", DataType::Int(IntType::new()))
         .option("data-evolution.enabled", "true")
         .option("row-tracking.enabled", "true")
         .option("vector.file.format", "parquet")
@@ -89,6 +90,26 @@ async fn table_with_updates(
 
 fn vector(bucket: &Path, column: &str, sequence: i64) -> DataFileMeta {
     vector_segment(bucket, column, sequence, 0, 4)
+}
+
+fn normal_update(bucket: &Path, name: &str) -> DataFileMeta {
+    write_int_parquet_file(
+        &bucket.join(name),
+        vec![("regular", vec![20, 21, 22, 23])],
+        None,
+    );
+    data_file(name, 0, 4, 2, Some(vec!["regular"]))
+}
+
+fn vector_pair(bucket: &Path, sequence: i64, columns: [&str; 2], rows: usize) -> DataFileMeta {
+    let name = format!("pair-{sequence}.vector.parquet");
+    write_fixed_size_list_columns_parquet(
+        &bucket.join(&name),
+        &columns,
+        2,
+        &vec![Some(vec![1., 2.]); rows],
+    );
+    data_file(&name, 0, rows as i64, sequence, Some(columns.to_vec()))
 }
 
 fn vector_segment(
@@ -161,6 +182,13 @@ async fn combined_with_ranges(
     if let Some(ranges) = ranges {
         builder.with_row_ranges(ranges);
     }
+    read_combined(&builder, end).await
+}
+
+async fn read_combined(
+    builder: &crate::table::ReadBuilder<'_>,
+    end: i64,
+) -> (Vec<DataSplit>, Vec<RecordBatch>) {
     let splits = builder
         .new_incremental_scan(Delta, 1, end)
         .plan_combined_delta()
@@ -192,20 +220,234 @@ async fn read_batches(table: &Table, columns: &[&str], splits: &[DataSplit]) -> 
 }
 
 #[tokio::test]
+async fn blob_preselection_keeps_projected_vector_tail_without_sequence() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_values(
+                bucket,
+                "old.vector.parquet",
+                "v1",
+                2,
+                0,
+                &[10., 11., 12.],
+            )],
+            vec![vector_values(
+                bucket,
+                "new.vector.parquet",
+                "v1",
+                3,
+                0,
+                &[20., 21.],
+            )],
+            vec![blob(bucket, 4, 3, &[Value(b"D")])],
+        ]
+    })
+    .await;
+    // Dropping v1 during BLOB preselection would lose row 2 from the older file.
+    let mut builder = table.new_read_builder();
+    builder
+        .with_projection(&["_ROW_ID", "v1", "payload"])
+        .unwrap();
+    let predicate = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+        .greater_or_equal("_ROW_ID", Datum::Long(0))
+        .unwrap();
+    builder.with_filter(predicate.clone());
+    let (splits, rows) = read_combined(&builder, 4).await;
+    assert_eq!(splits.len(), 1);
+    assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1, 2, 3]);
+    assert_fixed_size_list(
+        &rows,
+        "v1",
+        2,
+        &[
+            Some(vec![20., 0.]),
+            Some(vec![21., 0.]),
+            Some(vec![12., 0.]),
+            None,
+        ],
+    );
+    assert_eq!(
+        collect_binary_values(&rows, "payload"),
+        [None, None, None, Some(vec![b'D'])]
+    );
+
+    // A creation-time window can contain the same updates in a non-streaming
+    // split. A DV for an excluded file leaves only None entries in the split.
+    let files = splits[0].data_files();
+    let window = DataSplitBuilder::new()
+        .with_snapshot(4)
+        .with_partition(BinaryRow::new(0))
+        .with_bucket(0)
+        .with_bucket_path(splits[0].bucket_path().into())
+        .with_data_files(files.to_vec())
+        .with_data_deletion_files(vec![None; files.len()])
+        .build()
+        .unwrap();
+    let table = table.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1".into(),
+    )]));
+    let mut builder = table.new_read_builder();
+    builder
+        .with_projection(&["_ROW_ID", "v1", "payload"])
+        .unwrap()
+        .with_filter(predicate);
+    let rows = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(&[window])
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn reversed_vector_write_order_changes_the_tracking_provider() {
+    for reversed in [false, true] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            let second = if reversed { ["v2", "v1"] } else { ["v1", "v2"] };
+            vec![
+                vec![vector_pair(bucket, 2, ["v1", "v2"], 4)],
+                vec![vector_pair(bucket, 3, second, 4)],
+                vec![vector(bucket, "v3", 4)],
+            ]
+        })
+        .await;
+        let columns = ["_ROW_ID", "_SEQUENCE_NUMBER"];
+        let (_, rows) = combined(&table, 4, &columns).await;
+        assert_eq!(
+            collect_long_values(&rows, "_SEQUENCE_NUMBER"),
+            [if reversed { 4 } else { 3 }; 4]
+        );
+        let mut builder = table.new_read_builder();
+        let predicate = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+            .equal("_SEQUENCE_NUMBER", Datum::Long(4))
+            .unwrap();
+        builder
+            .with_projection(&columns)
+            .unwrap()
+            .with_filter(predicate);
+        let (_, filtered) = read_combined(&builder, 4).await;
+        let expected: &[i64] = if reversed { &[0, 1, 2, 3] } else { &[] };
+        assert_eq!(collect_long_values(&filtered, "_ROW_ID"), expected);
+    }
+}
+
+#[tokio::test]
+async fn empty_projection_keeps_its_row_count_when_write_order_changes() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_pair(bucket, 2, ["v1", "v2"], 4)],
+            vec![vector_pair(bucket, 3, ["v2", "v1"], 2)],
+        ]
+    })
+    .await;
+    let (_, empty) = combined(&table, 3, &[]).await;
+    assert_eq!(empty.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let (_, ids) = combined(&table, 3, &["_ROW_ID"]).await;
+    assert_eq!(collect_long_values(&ids, "_ROW_ID"), [0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn projected_blob_shares_the_shorter_retained_vector_range() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+            vec![blob(bucket, 4, 0, &[Value(b"A"), Value(b"B")])],
+        ]
+    })
+    .await;
+    let (_, payload) = combined(&table, 4, &["payload"]).await;
+    assert_eq!(
+        collect_binary_values(&payload, "payload"),
+        b"AB".map(|v| Some(vec![v]))
+    );
+    for ranges in [None, Some(vec![RowRange::new(0, 3)])] {
+        let (_, rows) = combined_with_ranges(
+            &table,
+            4,
+            &["payload", "_ROW_ID", "_SEQUENCE_NUMBER"],
+            ranges,
+        )
+        .await;
+        assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1]);
+        assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [4, 4]);
+    }
+    let (_, both) = combined(&table, 4, &["v1", "payload", "_ROW_ID"]).await;
+    assert_eq!(collect_long_values(&both, "_ROW_ID"), [0, 1]);
+    // Projecting only v1 still reads its older tail.
+    let (_, vectors) = combined(&table, 4, &["v1"]).await;
+    assert_fixed_size_list(&vectors, "v1", 2, &vec![Some(vec![1., 2.]); 4]);
+}
+
+#[tokio::test]
+async fn unprojected_longer_blob_keeps_the_sparse_fallback() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_segment(bucket, "v1", 2, 0, 2)],
+            vec![blob(bucket, 3, 0, &[Value(b"A"), Value(b"B")])],
+            vec![blob_column(bucket, "payload2", 4, 0, &[Value(b"C"); 4])],
+        ]
+    })
+    .await;
+    let (_, rows) = combined(&table, 4, &["payload"]).await;
+    assert_eq!(
+        collect_binary_values(&rows, "payload"),
+        [Some(vec![b'A']), Some(vec![b'B']), None, None]
+    );
+}
+
+#[tokio::test]
+async fn blob_limit_counts_only_the_rows_retained_by_the_merge() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector_segment(bucket, "v1", 2, 0, 3)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+            vec![blob(bucket, 4, 0, &[Value(b"A"), Value(b"B")])],
+            vec![blob(bucket, 5, 3, &[Value(b"D")])],
+        ]
+    })
+    .await;
+    for filtered in [false, true] {
+        let table = table.copy_with_options(HashMap::from([(
+            "source.split.target-size".into(),
+            if filtered { "128 mb" } else { "1 b" }.into(),
+        )]));
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["_ROW_ID", "payload"])
+            .unwrap()
+            .with_limit(3);
+        if filtered {
+            let pred = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+                .greater_or_equal("_ROW_ID", Datum::Long(0))
+                .unwrap();
+            builder.with_filter(pred);
+        } else {
+            builder.with_row_ranges(vec![RowRange::new(0, 3)]);
+        }
+        let (_, rows) = read_combined(&builder, 5).await;
+        assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1, 3]);
+    }
+}
+
+#[tokio::test]
 async fn blob_preselection_keeps_the_original_vector_projection_and_ranges() {
     for shared in [true, false] {
         let temp = tempdir().unwrap();
         let table = table_with_updates(temp.path(), |bucket| {
             let initial = if shared {
                 // Sharing v2 with a later file forces per-range resolution.
-                let name = "both.vector.parquet";
-                write_fixed_size_list_columns_parquet(
-                    &bucket.join(name),
-                    &["v1", "v2"],
-                    2,
-                    &vec![Some(vec![1., 2.]); 3],
-                );
-                data_file(name, 0, 3, 2, Some(vec!["v1", "v2"]))
+                vector_pair(bucket, 2, ["v1", "v2"], 3)
             } else {
                 vector_segment(bucket, "v1", 2, 0, 3)
             };
@@ -473,8 +715,59 @@ async fn limit_does_not_count_superseded_vector_rows_toward_the_next_split() {
 }
 
 #[tokio::test]
+async fn uppercase_vector_in_normal_file_prefix_keeps_ordinary_values() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![normal_update(bucket, "etl.VECTOR.0.parquet")]]
+    })
+    .await;
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["regular"]).unwrap();
+    let plan = builder
+        .new_incremental_scan(Delta, 1, 2)
+        .plan()
+        .await
+        .unwrap();
+    let read = builder.new_read().unwrap();
+    for stream in [
+        read.to_incremental_arrow(&plan),
+        read.to_audit_log_arrow(&plan),
+    ] {
+        let rows = stream.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(collect_int_values(&rows, "regular"), [20, 21, 22, 23]);
+    }
+}
+
+#[tokio::test]
+async fn unused_blob_overlap_does_not_reject_a_vector_projection() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![vec![
+            blob(bucket, 2, 0, &[Value(b"A"), Value(b"B"), Value(b"C")]),
+            blob(bucket, 2, 2, &[Value(b"D"), Value(b"E")]),
+            vector(bucket, "v1", 2),
+        ]]
+    })
+    .await;
+    let (splits, rows) = combined(&table, 2, &["v1"]).await;
+    assert_fixed_size_list(&rows, "v1", 2, &vec![Some(vec![1., 2.]); 4]);
+    // Java still rejects the overlap when it actually opens the BLOB reader.
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["payload"]).unwrap();
+    let error = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(&splits)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("same max sequence group"));
+}
+
+#[tokio::test]
 async fn tied_vector_versions_resolve_overlaps_by_file_name() {
-    for reverse in [false, true] {
+    for (reverse, with_normal) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempdir().unwrap();
         let table = table_with_updates(temp.path(), |bucket| {
             // The later start has the smaller name and wins the overlap at 2.
@@ -482,6 +775,9 @@ async fn tied_vector_versions_resolve_overlaps_by_file_name() {
                 vector_values(bucket, "z.vector.parquet", "v1", 2, 0, &[10., 11., 12.]),
                 vector_values(bucket, "a.vector.parquet", "v1", 2, 2, &[22., 23.]),
             ];
+            if with_normal {
+                files.push(normal_update(bucket, "normal.parquet"));
+            }
             if reverse {
                 files.reverse();
             }

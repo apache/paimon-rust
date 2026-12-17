@@ -42,6 +42,7 @@ use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
 use crate::table::schema_manager::SchemaManager;
 use crate::table::source::{
     any_range_overlaps_file, column_update_range, is_data_evolution_normal_file,
+    is_vector_store_file_name,
 };
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{ArrowRecordBatchStream, RESTEnv, RowRange, Table};
@@ -54,12 +55,6 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
-
-/// Whether a file name denotes a dedicated vector-store file (`*.vector.<format>`).
-/// Mirrors upstream `VectorType.isVectorStoreFile`: the name contains `.vector.`.
-pub(super) fn is_vector_store_file_name(file_name: &str) -> bool {
-    file_name.to_ascii_lowercase().contains(".vector.")
-}
 
 /// Whether the files in a split can be read independently (no column-wise merge needed).
 pub(super) fn is_raw_convertible(files: &[DataFileMeta]) -> bool {
@@ -358,12 +353,6 @@ impl DataEvolutionReader {
     fn needs_managed_blob_preselection(&self, splits: &[DataSplit]) -> bool {
         if self.predicates.is_empty()
             || self.blob_as_descriptor
-            // A column-only delta can choose a different sequence when the
-            // prescan drops vector columns or narrows the requested ranges.
-            // Evaluate the predicate on the original projection in one pass.
-            || (self.wide_file_read_type.iter().any(|f| f.id() == SEQUENCE_NUMBER_FIELD_ID)
-                && splits.iter().any(|split| split.is_streaming()
-                    && split.data_files().iter().any(|file| is_vector_store_file_name(&file.file_name))))
             || !self
                 .wide_file_read_type
                 .iter()
@@ -385,6 +374,30 @@ impl DataEvolutionReader {
             })
         {
             return false;
+        }
+
+        // In an event or creation-time window, dropping a projected vector
+        // during the row-ID prescan can discard rows from an older version.
+        // A normal file fixes the row range, so keep preselection there.
+        let window = CoreOptions::new(&self.table_options)
+            .incremental_or_creation_time_option()
+            .is_some();
+        let is_vector = |file: &DataFileMeta| is_vector_store_file_name(&file.file_name);
+        for split in splits.iter().filter(|split| window || split.is_streaming()) {
+            let files = split.data_files();
+            if !files.iter().any(is_vector) {
+                continue;
+            }
+            if !files.iter().any(is_data_evolution_normal_file)
+                || group_by_overlapping_row_id(files.to_vec())
+                    .iter()
+                    .any(|group| {
+                        !group.iter().any(is_data_evolution_normal_file)
+                            && group.iter().any(is_vector)
+                    })
+            {
+                return false;
+            }
         }
 
         let blob_fields = self
@@ -769,8 +782,10 @@ impl DataEvolutionReader {
                     } else {
                         let prepared_group = if column_updates {
                             PreparedMergeGroup::column_updates(files)?
-                        } else if !files.iter().any(is_data_evolution_normal_file) &&
-                            CoreOptions::new(&self.table_options).incremental_or_creation_time_option().is_some() {
+                        } else if CoreOptions::new(&self.table_options)
+                            .incremental_or_creation_time_option().is_some()
+                            && !files.iter().any(is_data_evolution_normal_file)
+                        {
                             PreparedMergeGroup::from_column_files(normalize_merge_group(files)?)?
                         } else {
                             PreparedMergeGroup::new(&files)?
@@ -1216,6 +1231,7 @@ impl DataEvolutionReader {
             SourcePlanReadContext {
                 table_fields: &self.table_fields,
                 partition_fields: &self.partition_fields,
+                read_row_id: self.row_id_index.is_some(),
                 row_ranges,
                 nested_enabled: file_nested
                     || CoreOptions::new(&self.table_options).data_evolution_nested_field_enabled(),
@@ -2181,7 +2197,6 @@ fn open_source_stream(
             }.boxed())
         }
         FieldSource::VectorVersions {
-            column_only,
             files,
             first,
             rows,
@@ -2202,7 +2217,6 @@ fn open_source_stream(
                 selected,
                 read_fields,
                 batch_size,
-                *column_only && split.is_streaming(),
             )
         }
         FieldSource::DataFile {
@@ -2443,9 +2457,10 @@ async fn read_anchor_deletion_vector(
     split: &DataSplit,
     files: &[DataFileMeta],
 ) -> crate::Result<Option<DeletionVectorContext>> {
+    // A file window can exclude the ordinary file carrying a bucket's DV.
+    // Only require an anchor if a file in this group actually has a DV.
     if split.data_deletion_files().is_none()
-        || (split.is_streaming()
-            && !files.iter().any(is_data_evolution_normal_file)
+        || (!files.iter().any(is_data_evolution_normal_file)
             && files
                 .iter()
                 .all(|file| split.deletion_file_for_data_file(file).is_none()))
@@ -2838,6 +2853,7 @@ struct SourcePlan {
 struct SourcePlanReadContext<'a> {
     table_fields: &'a [DataField],
     partition_fields: &'a [DataField],
+    read_row_id: bool,
     row_ranges: Option<&'a [RowRange]>,
     nested_enabled: bool,
 }
@@ -2857,6 +2873,7 @@ fn build_source_plan(
         SourcePlanReadContext {
             table_fields: read_type,
             partition_fields: &[],
+            read_row_id: false,
             row_ranges: None,
             nested_enabled: false,
         },
@@ -2873,6 +2890,7 @@ fn build_source_plan_with_row_id_pushdown(
     let SourcePlanReadContext {
         table_fields,
         partition_fields,
+        read_row_id,
         row_ranges,
         nested_enabled,
     } = context;
@@ -2892,8 +2910,15 @@ fn build_source_plan_with_row_id_pushdown(
             .iter()
             .any(|field| field.id() == SEQUENCE_NUMBER_FIELD_ID);
     let selected = row_ranges.filter(|_| column_only);
-    let projected =
-        column_only.then(|| read_type.iter().map(DataField::id).collect::<HashSet<_>>());
+    // Row IDs are synthesized outside the file reader. Include them in the
+    // logical projection so a row-ID query is distinct from a zero-column read.
+    let projected = column_only.then(|| {
+        read_type
+            .iter()
+            .map(DataField::id)
+            .chain(read_row_id.then_some(crate::spec::ROW_ID_FIELD_ID))
+            .collect::<HashSet<_>>()
+    });
     let vector_plan = vector_versions::plan(
         prepared_group,
         file_infos,
@@ -2901,7 +2926,6 @@ fn build_source_plan_with_row_id_pushdown(
         projected.as_ref(),
         selected,
     );
-    let versioned_vectors = matches!(vector_plan, vector_versions::Plan::Versioned);
     let mut normal_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
@@ -2932,12 +2956,11 @@ fn build_source_plan_with_row_id_pushdown(
                 .unwrap()
                 .add(file.clone())?;
         } else if is_vector_store_file_name(&file.file_name) {
-            if versioned_vectors {
+            if vector_plan.versioned {
                 for &field_id in &info.field_ids {
                     let source_idx = *vector_field_providers.entry(field_id).or_insert_with(|| {
                         let index = sources.len();
                         sources.push(FieldSource::VectorVersions {
-                            column_only,
                             files: Vec::new(),
                             first: prepared_group.first_row_id,
                             rows: prepared_group.logical_row_count,
@@ -3053,7 +3076,7 @@ fn build_source_plan_with_row_id_pushdown(
     // Otherwise keep the projected values' own range unless the sequence
     // must also come from a different bunch.
     let first_vector = if column_only
-        && !versioned_vectors
+        && !vector_plan.versioned
         && blob_source_indices.is_empty()
         && (column_sequence || vector_field_providers.is_empty())
     {
@@ -3062,7 +3085,7 @@ fn build_source_plan_with_row_id_pushdown(
         None
     };
     let vector_provider = first_vector.and_then(|id| vector_field_providers.get(id));
-    let (tracking_files, tracking_ranges) = match (first_vector, vector_provider) {
+    let (tracking_files, mut tracking_ranges) = match (first_vector, vector_provider) {
         (Some(&id), None) => {
             let (files, coverage) = vector_versions::tracking_files(
                 &prepared_group.files,
@@ -3070,11 +3093,7 @@ fn build_source_plan_with_row_id_pushdown(
                 id,
                 row_id_pushdown,
             );
-            let ranges = match vector_plan {
-                vector_versions::Plan::TrackingPrefix(range) => Some(vec![range]),
-                _ => coverage,
-            };
-            (Some(files), ranges)
+            (Some(files), coverage)
         }
         _ => (None, None),
     };
@@ -3238,16 +3257,28 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
+    let mut prefix = vector_plan.tracking_prefix;
     for source in &mut sources {
         if let FieldSource::BlobBunch {
             bunch, read_fields, ..
         } = source
         {
-            bunch.finalize()?;
-            if !read_fields.is_empty() && !row_id_pushdown {
-                bunch.validate_anchor_bounds()?;
+            // All BLOB ranges affect alignment. Only a reader needs to
+            // build sequence groups and check for same-version overlaps.
+            if read_fields.is_empty() {
+                bunch.finalize_ranges()?;
+            } else {
+                bunch.finalize()?;
+                if !row_id_pushdown {
+                    bunch.validate_anchor_bounds()?;
+                }
             }
+            // Keep sparse and unequal bunches on the existing NULL-fill path.
+            prefix = prefix.filter(|range| bunch.logical_ranges() == std::slice::from_ref(range));
         }
+    }
+    if let Some(range) = prefix {
+        tracking_ranges = Some(vec![range]);
     }
 
     for source in &sources {
@@ -3339,7 +3370,6 @@ enum FieldSource {
         read_fields: Vec<DataField>,
     },
     VectorVersions {
-        column_only: bool,
         files: Vec<DataFileMeta>,
         first: i64,
         rows: i64,
@@ -3462,11 +3492,7 @@ impl BlobBunch {
     }
 
     fn finalize(&mut self) -> crate::Result<()> {
-        assert!(
-            self.logical_ranges.is_none(),
-            "Blob bunch can only be finalized once"
-        );
-
+        self.finalize_ranges()?;
         self.files.sort_by(|left, right| {
             right
                 .max_sequence_number
@@ -3504,7 +3530,15 @@ impl BlobBunch {
             sequence_group_ranges.push(group_start..group_end);
             group_start = group_end;
         }
+        self.sequence_group_ranges = sequence_group_ranges;
+        Ok(())
+    }
 
+    fn finalize_ranges(&mut self) -> crate::Result<()> {
+        assert!(
+            self.logical_ranges.is_none(),
+            "Blob bunch can only be finalized once"
+        );
         let logical_ranges = crate::table::merge_row_ranges(
             self.files
                 .iter()
@@ -3523,7 +3557,6 @@ impl BlobBunch {
         }
 
         self.logical_ranges = Some(logical_ranges);
-        self.sequence_group_ranges = sequence_group_ranges;
         Ok(())
     }
 
@@ -4629,7 +4662,7 @@ mod tests {
     fn test_is_vector_store_file_name() {
         assert!(is_vector_store_file_name("data-1.vector.parquet"));
         assert!(is_vector_store_file_name("data-1.vector.vortex"));
-        assert!(is_vector_store_file_name("PART.VECTOR.PARQUET")); // case-insensitive
+        assert!(!is_vector_store_file_name("PART.VECTOR.PARQUET"));
         assert!(!is_vector_store_file_name("data-1.parquet"));
         assert!(!is_vector_store_file_name("data-1.blob"));
         assert!(!is_vector_store_file_name("x.vectorstuff")); // not the ".vector." segment
@@ -5164,6 +5197,7 @@ mod tests {
             SourcePlanReadContext {
                 table_fields: &read_type,
                 partition_fields: &[],
+                read_row_id: false,
                 row_ranges: Some(&[RowRange::new(0, 0)]),
                 nested_enabled: false,
             },
@@ -5301,6 +5335,7 @@ mod tests {
             SourcePlanReadContext {
                 table_fields: std::slice::from_ref(&map),
                 partition_fields: &[],
+                read_row_id: false,
                 row_ranges: None,
                 nested_enabled: false,
             },

@@ -202,11 +202,20 @@ pub(super) fn tracking_files<'a>(
     (fallback, coverage)
 }
 
-pub(super) enum Plan {
-    Versioned,
-    Sequential,
-    // All unprojected vector bunches retained the same shorter prefix.
-    TrackingPrefix(RowRange),
+pub(super) struct Plan {
+    pub versioned: bool,
+    pub tracking_prefix: Option<RowRange>,
+}
+
+impl Plan {
+    const SEQUENTIAL: Self = Self {
+        versioned: false,
+        tracking_prefix: None,
+    };
+    const VERSIONED: Self = Self {
+        versioned: true,
+        tracking_prefix: None,
+    };
 }
 
 /// Retain the bundled fast path for simple rolled files. A field can otherwise
@@ -220,47 +229,68 @@ pub(super) fn plan(
 ) -> Plan {
     let files = &group.files;
     let mut vector_only = column_only;
+    let use_write_order = projected.is_some_and(|ids| !ids.is_empty());
+    let mut reads_blob = false;
     let mut providers = HashMap::<i32, (usize, Vec<&DataFileMeta>)>::new();
     for (index, (file, info)) in files.iter().zip(infos).enumerate() {
         if !is_vector_store_file_name(&file.file_name) {
             vector_only = false;
+            // In a column-only group every other file is a BLOB.
+            reads_blob |=
+                projected.is_some_and(|ids| info.field_ids.iter().any(|id| ids.contains(id)));
             continue;
         }
         for id in &info.field_ids {
             let (first, ranges) = providers.entry(*id).or_insert_with(|| (index, Vec::new()));
             let previous = &files[*first];
-            if previous.schema_id != file.schema_id
+            // Java plans conflicts against each file's projected row type,
+            // preserving write order even for the same set of field IDs.
+            let different_columns = if use_write_order {
+                infos[*first].field_ids != info.field_ids
+            } else {
+                infos[*first].normalized_write_cols != info.normalized_write_cols
+            };
+            if different_columns
+                || previous.schema_id != file.schema_id
                 || vector_format_suffix(&previous.file_name)
                     != vector_format_suffix(&file.file_name)
-                || infos[*first].normalized_write_cols != info.normalized_write_cols
             {
-                return Plan::Versioned;
+                return Plan::VERSIONED;
             }
             ranges.push(file);
         }
     }
-    // With no projected vector, Java uses the retained bunches for row
-    // tracking. They can all cover the same shorter prefix even if only
-    // one of them discarded a longer, superseded file.
-    if vector_only && projected.is_some_and(|ids| providers.keys().all(|id| !ids.contains(id))) {
+    // A projected BLOB may cover exactly the same shorter prefix as the
+    // retained vectors. The caller intersects only when the bunches agree.
+    let tracking_only =
+        vector_only && projected.is_some_and(|ids| providers.keys().all(|id| !ids.contains(id)));
+    if tracking_only || reads_blob {
         let mut ends = providers
             .values()
             .map(|(_, files)| sequential_end(group, files, true, None, false));
-        if let Some(Some(end)) = ends.next() {
-            if ends.all(|other| other == Some(end)) {
-                return if end - group.first_row_id < group.logical_row_count {
-                    Plan::TrackingPrefix(RowRange::new(group.first_row_id, end - 1))
-                } else {
-                    Plan::Sequential
+        let common_end = ends
+            .next()
+            .flatten()
+            .filter(|&end| ends.all(|other| other == Some(end)));
+        if let Some(end) = common_end {
+            if end - group.first_row_id < group.logical_row_count {
+                return Plan {
+                    versioned: reads_blob,
+                    tracking_prefix: Some(RowRange::new(group.first_row_id, end - 1)),
                 };
             }
+            if tracking_only {
+                return Plan::SEQUENTIAL;
+            }
         }
+    }
+    if tracking_only {
         // Retain Rust's sparse fallback. With range pushdown the first
         // bunch and the other active files supply tracking per selected row.
         return if row_ranges.is_some() {
-            Plan::Sequential
+            Plan::SEQUENTIAL
         } else {
-            Plan::Versioned
+            Plan::VERSIONED
         };
     }
 
@@ -270,13 +300,13 @@ pub(super) fn plan(
             continue;
         }
         let Some(end) = sequential_end(group, &files, column_only, row_ranges, read_values) else {
-            return Plan::Versioned;
+            return Plan::VERSIONED;
         };
         if row_ranges.is_none() && end - group.first_row_id != group.logical_row_count {
-            return Plan::Versioned;
+            return Plan::VERSIONED;
         }
     }
-    Plan::Sequential
+    Plan::SEQUENTIAL
 }
 
 // As in Java's DataEvolutionVectorReadPlanner, a completely superseded
@@ -340,7 +370,6 @@ pub(super) fn read(
     selected: Option<Vec<RowRange>>,
     fields: &[DataField],
     batch_size: Option<usize>,
-    column_update: bool,
 ) -> crate::Result<ArrowRecordBatchStream> {
     let mut files = files.to_vec();
     // The first file claiming a row wins. Java orders equally recent
@@ -350,7 +379,7 @@ pub(super) fn read(
             .max_sequence_number
             .cmp(&left.max_sequence_number)
             .then_with(|| {
-                if column_update {
+                if split.is_streaming() {
                     left.file_name
                         .encode_utf16()
                         .cmp(right.file_name.encode_utf16())
@@ -372,7 +401,7 @@ pub(super) fn read(
                 source: None,
             });
         }
-        if !column_update
+        if !split.is_streaming()
             && previous_version.is_some_and(|(sequence, end)| {
                 sequence == file.max_sequence_number && range.from() <= end
             })

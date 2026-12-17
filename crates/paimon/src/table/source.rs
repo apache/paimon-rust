@@ -26,8 +26,9 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-fn is_vector_store_file_name(file_name: &str) -> bool {
-    file_name.to_ascii_lowercase().contains(".vector.")
+/// Java's VectorType.isVectorStoreFile matches the literal, case-sensitive marker.
+pub(super) fn is_vector_store_file_name(file_name: &str) -> bool {
+    file_name.contains(".vector.")
 }
 
 pub(crate) fn is_data_evolution_normal_file(file: &DataFileMeta) -> bool {

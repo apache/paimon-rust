@@ -30,7 +30,9 @@ use super::global_index_types::normalize_queryable_global_index_type;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
-use super::source::is_data_evolution_normal_file as is_normal_data_file;
+use super::source::{
+    is_data_evolution_normal_file as is_normal_data_file, is_vector_store_file_name,
+};
 use super::stats_filter::{
     data_evolution_group_matches_predicates_for_table, data_file_matches_predicates_for_table,
     data_file_matches_predicates_with_key_stats, group_by_overlapping_row_id, ResolvedStatsSchema,
@@ -3452,7 +3454,8 @@ impl<'a> PaimonTableScan<'a> {
                             let anchor = if !group.iter().any(is_normal_data_file) {
                                 // Java prunes each streaming commit by its read type.
                                 // A combined delta or file window retains every update.
-                                if self.incremental_split_mode != Some(IncrementalSplitMode::Streaming)
+                                if self.incremental_split_mode
+                                    != Some(IncrementalSplitMode::Streaming)
                                 {
                                     pruned.push(group);
                                     continue;
@@ -3491,11 +3494,9 @@ impl<'a> PaimonTableScan<'a> {
                         group
                             .windows(2)
                             .any(|pair| pair[0].row_id_range() != pair[1].row_id_range())
-                            && group.iter().all(|file| {
-                                super::data_evolution_reader::is_vector_store_file_name(
-                                    &file.file_name,
-                                )
-                            })
+                            && group
+                                .iter()
+                                .all(|file| is_vector_store_file_name(&file.file_name))
                     })
                 {
                     if let Some(accumulator) = limit_accumulator.take() {
