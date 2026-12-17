@@ -139,6 +139,12 @@ pub struct paimon_result_next_batch {
 }
 
 #[repr(C)]
+pub struct paimon_result_full_text_search_builder {
+    pub builder: *mut paimon_full_text_search_builder,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
 pub struct paimon_result_vector_search_builder {
     pub builder: *mut paimon_vector_search_builder,
     pub error: *mut paimon_error,

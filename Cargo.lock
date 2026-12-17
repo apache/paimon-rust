@@ -5124,6 +5124,7 @@ dependencies = [
  "opendal-core",
  "paimon",
  "paimon-vindex-core",
+ "roaring",
  "serde_json",
  "tempfile",
  "tokio",
