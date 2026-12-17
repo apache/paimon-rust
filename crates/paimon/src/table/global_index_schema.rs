@@ -17,7 +17,9 @@
 
 //! Check Data Evolution scalar index key types against the build schema.
 
-use super::global_index_types::normalize_queryable_global_index_type;
+use super::global_index_types::{
+    normalize_queryable_global_index_type, sorted_run_key, sparse_sorted_runs,
+};
 use crate::spec::{DataEvolutionIndexSourceMeta, IndexFileMeta, IndexManifestEntry, TableSchema};
 use crate::table::Table;
 use std::collections::hash_map::Entry;
@@ -50,6 +52,17 @@ impl<'a> GlobalIndexSchema<'a> {
         for entry in entries {
             if self.compatible(&entry.index_file).await {
                 compatible.push(entry);
+            }
+        }
+        // Spark may omit rows masked by deletion vectors. If the reader
+        // disables those masks, let the data scan cover the whole run.
+        let options = self.table.schema().core_options();
+        if options.data_evolution_enabled() && !options.deletion_vectors_enabled() {
+            let sparse = sparse_sorted_runs(compatible.iter());
+            if !sparse.is_empty() {
+                compatible.retain(|entry| {
+                    !sorted_run_key(entry).is_some_and(|key| sparse.contains(&key))
+                });
             }
         }
         compatible

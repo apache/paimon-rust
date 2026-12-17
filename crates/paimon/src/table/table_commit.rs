@@ -38,6 +38,7 @@ use crate::table::global_index_scanner::RowRangeIndex;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
+use crate::table::source::{is_empty_partition, partition_key};
 use crate::table::{RowRange, SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
@@ -2438,16 +2439,25 @@ impl TableCommit {
         let action =
             CoreOptions::new(self.table.schema().options()).global_index_column_update_action()?;
         let ignore = action == GlobalIndexColumnUpdateAction::Ignore;
+        // An explicit retirement must match the same sorted files here and
+        // when merging the manifest, including mixed-case writer identifiers.
+        let domain = self.direct_index_domain();
+        let explicitly_deleted = |entry: &IndexManifestEntry| {
+            new_index_entries.iter().any(|deleted| {
+                deleted.kind == FileKind::Delete
+                    && entry.index_file.file_name == deleted.index_file.file_name
+                    && entry.bucket == deleted.bucket
+                    && same_index_partition(&entry.partition, &deleted.partition)
+                    && domain.index_type(entry) == domain.index_type(deleted)
+            })
+        };
         let retained_bitmaps = if ignore {
             previous_entries
                 .iter()
                 .filter(|entry| {
                     entry.kind == FileKind::Add
                         && super::centroid_index::Descriptor::has_bitmaps(&entry.index_file)
-                        && !new_index_entries.iter().any(|deleted| {
-                            deleted.kind == FileKind::Delete
-                                && same_index_file_entry(entry, deleted)
-                        })
+                        && !explicitly_deleted(entry)
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -2548,9 +2558,7 @@ impl TableCommit {
         let mut conflicted_cols = HashSet::new();
         for entry in previous_entries {
             if entry.kind != FileKind::Add
-                || new_index_entries.iter().any(|deleted| {
-                    deleted.kind == FileKind::Delete && same_index_file_entry(entry, deleted)
-                })
+                || explicitly_deleted(entry)
                 || !written_partitions
                     .iter()
                     .any(|partition| same_index_partition(partition, &entry.partition))
@@ -3913,6 +3921,18 @@ impl TableCommit {
                 if message.check_from_snapshot.is_some() {
                     continue;
                 }
+                // An unrelated tagged message cannot establish when a
+                // source-less legacy index was built.
+                if message
+                    .new_index_files
+                    .iter()
+                    .any(index_commit::legacy_sorted_file)
+                {
+                    return Err(crate::Error::DataInvalid {
+                        message: "A legacy sorted index is missing its check-from snapshot in a mixed commit.".into(),
+                        source: None,
+                    });
+                }
                 if message
                     .new_files
                     .iter()
@@ -4222,13 +4242,7 @@ fn same_index_file_entry(left: &IndexManifestEntry, right: &IndexManifestEntry) 
 }
 
 fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
-    left == right || (is_empty_partition(left) && is_empty_partition(right))
-}
-
-fn is_empty_partition(partition: &[u8]) -> bool {
-    partition.is_empty()
-        || partition == EMPTY_SERIALIZED_ROW.as_slice()
-        || partition == [0, 0, 0, 0]
+    partition_key(left) == partition_key(right)
 }
 
 fn validate_expected_latest_snapshot(
@@ -4277,6 +4291,7 @@ fn rand_f64() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::index_commit::IndexDomain;
     use super::*;
 
     mod parity {
@@ -5707,7 +5722,8 @@ mod tests {
         btree.index_type = "btree".to_string();
         let retained = vec![add_index_entry(diskann)];
         let added = vec![add_index_entry(btree)];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("different index types on the same field must coexist");
     }
 
@@ -5729,7 +5745,8 @@ mod tests {
             5,
             14,
         ))];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("same field but different extra_field_ids must coexist");
     }
 
@@ -5749,13 +5766,92 @@ mod tests {
             5,
             14,
         ))];
-        let result = TableCommit::validate_global_index_overlap(&retained, &added);
+        let result = IndexDomain::GlobalRowIds.validate_global_index_overlap(&retained, &added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(
             err_msg.contains("overlapping row range"),
             "expected overlap error, got: {err_msg}"
         );
+    }
+
+    #[test]
+    fn test_sorted_index_run_can_span_multiple_files_in_one_commit() {
+        use crate::btree::BTreeIndexMeta;
+        use crate::spec::DataEvolutionIndexSourceMeta;
+
+        for index_type in ["btree", "bitmap"] {
+            let mut left = test_global_index_file("part-0.index", 0, 0, 9);
+            left.index_type = index_type.to_string();
+            left.row_count = 5;
+            let left_meta = left.global_index_meta.as_mut().unwrap();
+            left_meta.source_meta = Some(
+                DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                    .unwrap()
+                    .serialize(),
+            );
+            // Java may rotate in the middle of a repeated key.
+            left_meta.index_meta =
+                Some(BTreeIndexMeta::new(Some(vec![1]), Some(vec![1]), false).serialize());
+            let mut right = left.clone();
+            right.file_name = "part-1.index".into();
+            right.global_index_meta.as_mut().unwrap().extra_field_ids = Some(vec![]);
+            let left = add_index_entry(left);
+            let mut right = add_index_entry(right);
+            right.partition = EMPTY_SERIALIZED_ROW.to_vec();
+            let additions = [left, right];
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&additions)
+                .unwrap();
+            assert!(IndexDomain::GlobalRowIds
+                .validate_global_index_overlap(&additions[..1], &additions[1..])
+                .is_err());
+            fn meta(entry: &mut IndexManifestEntry) -> &mut GlobalIndexMeta {
+                entry.index_file.global_index_meta.as_mut().unwrap()
+            }
+
+            let mut single = additions[0].clone();
+            single.index_file.row_count = 10;
+            meta(&mut single).index_meta = None;
+            assert!(IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&[single])
+                .is_err());
+
+            let mut nulls = additions.clone();
+            for entry in &mut nulls {
+                meta(entry).index_meta = Some(BTreeIndexMeta::new(None, None, true).serialize());
+            }
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&nulls)
+                .unwrap();
+
+            let reject = |change: fn(&mut IndexManifestEntry, &mut IndexManifestEntry)| {
+                let [mut left, mut right] = additions.clone();
+                change(&mut left, &mut right);
+                IndexDomain::GlobalRowIds
+                    .validate_added_global_index_overlap(&[left, right])
+                    .unwrap_err();
+            };
+            reject(|a, b| b.index_file.file_name.clone_from(&a.index_file.file_name));
+            reject(|_, b| meta(b).row_range_start = 5);
+            reject(|_, b| b.partition = partition_bytes("other"));
+            reject(|_, b| b.bucket = 1);
+            reject(|_, b| b.index_file.row_count = i64::MAX);
+            reject(|a, b| {
+                a.index_file.row_count = 10;
+                b.index_file.row_count = 0;
+            });
+            reject(|_, b| meta(b).index_meta = None);
+            reject(|_, b| meta(b).index_meta = Some(vec![1]));
+            reject(|_, b| {
+                meta(b).source_meta =
+                    Some(DataEvolutionIndexSourceMeta::new(2).unwrap().serialize())
+            });
+            reject(|a, b| {
+                meta(a).source_meta = Some(vec![1]);
+                meta(b).source_meta = Some(vec![1]);
+            });
+        }
     }
 
     #[test]
@@ -5766,8 +5862,16 @@ mod tests {
         let diskann = test_global_index_file("diskann-0.index", 0, 0, 9);
         let mut btree = test_global_index_file("btree-0.index", 0, 5, 14);
         btree.index_type = "btree".to_string();
+        let meta = btree.global_index_meta.as_mut().unwrap();
+        meta.source_meta = Some(
+            crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                .unwrap()
+                .serialize(),
+        );
+        meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
         let added = vec![add_index_entry(diskann), add_index_entry(btree)];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("different index types on the same field must coexist within a commit");
     }
 
@@ -5792,7 +5896,8 @@ mod tests {
                 14,
             )),
         ];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("same field but different extra_field_ids must coexist within a commit");
     }
 
@@ -5804,7 +5909,7 @@ mod tests {
             add_index_entry(test_global_index_file("diskann-0.index", 0, 0, 9)),
             add_index_entry(test_global_index_file("diskann-1.index", 0, 5, 14)),
         ];
-        let result = TableCommit::validate_added_global_index_overlap(&added);
+        let result = IndexDomain::GlobalRowIds.validate_added_global_index_overlap(&added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(

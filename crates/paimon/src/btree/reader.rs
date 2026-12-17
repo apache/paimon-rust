@@ -130,12 +130,20 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 handle,
                 filter: OnceCell::new(),
             });
+        // Nulls live in a separate bitmap. A data block in a legacy file
+        // with two zero-length bounds proves the empty key is present.
+        let (min_key, max_key) = if meta.has_ambiguous_null_bounds() {
+            let key = (index.sst_reader.index_block().record_count() > 0).then(Vec::new);
+            (key.clone(), key)
+        } else {
+            (meta.first_key.clone(), meta.last_key.clone())
+        };
         Ok(Self {
             reader,
             index,
             null_bitmap: Box::new(OnceCell::new()),
-            min_key: meta.first_key.clone(),
-            max_key: meta.last_key.clone(),
+            min_key,
+            max_key,
             key_comparator,
             bloom_filter,
             cache: cache.content,
@@ -210,16 +218,11 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
 
     /// Collect all non-null row ids into a bitmap.
     pub async fn all_non_null_rows(&self) -> io::Result<RoaringTreemap> {
-        if self.min_key.is_none() {
-            return Ok(RoaringTreemap::new());
-        }
-        self.range_query(
-            self.min_key.as_deref().unwrap(),
-            self.max_key.as_deref().unwrap(),
-            true,
-            true,
-        )
-        .await
+        self.scan_entries(|_| true).await
+    }
+
+    pub(crate) fn has_non_null_keys(&self) -> bool {
+        self.index.sst_reader.index_block().record_count() > 0
     }
 
     /// Scan all non-null entries and collect row ids for keys matching `predicate`.
@@ -227,13 +230,9 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         &self,
         predicate: impl Fn(&[u8]) -> bool + Send + Sync,
     ) -> io::Result<RoaringTreemap> {
-        let Some(min_key) = self.min_key.as_deref() else {
-            return Ok(RoaringTreemap::new());
-        };
-
-        let cmp = |left: &[u8], right: &[u8]| self.compare(left, right);
-        let index_block = self.index.sst_reader.index_block();
-        let (_, mut index_iter) = index_block.seek_and_iter(min_key, &cmp)?;
+        // A full scan needs neither bounds nor a comparison against the
+        // current column type. The payload may predate a schema change.
+        let mut index_iter = self.index.sst_reader.index_block().iter();
         let mut result = RoaringTreemap::new();
 
         while let Some((_key, handle_bytes)) = index_iter.next() {

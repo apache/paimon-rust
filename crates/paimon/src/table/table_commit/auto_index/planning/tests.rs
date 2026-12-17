@@ -81,10 +81,11 @@ fn entry(data: &ManifestEntry, name: &str, start: i64, end: i64) -> IndexManifes
 #[tokio::test]
 async fn missing_ranges_leave_compatible_fragments_untouched_below_the_trigger() {
     let (table, definition, data) = source(4).await;
-    let indexes = vec![
+    let mut indexes = vec![
         entry(&data[0], "first.index", 0, 0),
         entry(&data[0], "middle.index", 2, 2),
     ];
+    indexes[0].index_file.index_type = "BTree".into();
     let plan = plan(&table, &definition, &data, &indexes).await.unwrap();
     assert!(plan.needs_build);
     assert!(plan.deletions.is_empty());

@@ -87,10 +87,18 @@ impl TableCommit {
                     entry.index_file.file_name
                 )));
             }
-            if DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref()) {
-                let source = DataEvolutionIndexSourceMeta::deserialize(
-                    meta.source_meta.as_deref().unwrap(),
-                )?;
+            let legacy = index_commit::legacy_sorted_file(&entry.index_file);
+            if legacy
+                || DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
+            {
+                // Legacy Java did not record a build snapshot. Use the
+                // writer's baseline or check the full retained history,
+                // never infer a fresh build from the latest snapshot.
+                let source = if legacy {
+                    DataEvolutionIndexSourceMeta::new(check_from_snapshot.unwrap_or(1))?
+                } else {
+                    DataEvolutionIndexSourceMeta::deserialize(meta.source_meta.as_deref().unwrap())?
+                };
                 let latest = latest_snapshot.as_ref().ok_or_else(|| {
                     index_conflict("Global index source conflict: no snapshot exists.")
                 })?;
@@ -129,7 +137,7 @@ impl TableCommit {
         if sources.is_empty() {
             return Ok(());
         }
-        self.check_index_column_changes(&sources, data_entries, None)
+        self.check_index_column_changes(&sources, data_entries, None, None)
             .await?;
         let centroid_sources = sources
             .iter()
@@ -138,12 +146,33 @@ impl TableCommit {
             .collect::<Vec<_>>();
         let earliest = sources.iter().map(|(id, _)| *id).min().unwrap();
         let latest = latest_snapshot.as_ref().unwrap();
+        // For an untagged legacy index we inspect history from snapshot 1.
+        // Newly allocated rows in a later append are their initial values,
+        // not a modification of previously indexed values.
+        let untagged_legacy = check_from_snapshot.is_none()
+            && sources
+                .iter()
+                .any(|(_, entry)| index_commit::legacy_sorted_file(&entry.index_file));
+        let mut next_id = if untagged_legacy && earliest < latest.id() {
+            self.snapshot_manager
+                .get_snapshot(earliest)
+                .await?
+                .next_row_id()
+        } else {
+            None
+        };
         for id in earliest + 1..=latest.id() {
             let snapshot = if id == latest.id() {
                 latest.clone()
             } else {
                 self.snapshot_manager.get_snapshot(id).await?
             };
+            let first_new_id = if untagged_legacy && snapshot.commit_kind() == &CommitKind::APPEND {
+                next_id
+            } else {
+                None
+            };
+            next_id = snapshot.next_row_id();
             // Java checks compaction deltas for centroid routes as well as writes.
             let active = if snapshot.commit_kind() == &CommitKind::COMPACT {
                 &centroid_sources
@@ -154,7 +183,7 @@ impl TableCommit {
                 continue;
             }
             let changes = self.read_delta_entries(filter.as_ref(), &snapshot).await?;
-            self.check_index_column_changes(active, &changes, Some(id))
+            self.check_index_column_changes(active, &changes, Some(id), first_new_id)
                 .await?;
         }
         Ok(())
@@ -165,9 +194,17 @@ impl TableCommit {
         sources: &[(i64, &IndexManifestEntry)],
         changes: &[ManifestEntry],
         snapshot_id: Option<i64>,
+        first_new_id: Option<i64>,
     ) -> Result<()> {
         for change in changes {
+            let allocated = *change.kind() == FileKind::Add
+                && first_new_id
+                    .zip(change.file().first_row_id)
+                    .is_some_and(|(first, start)| start >= first);
             let active = sources.iter().filter_map(|(source_id, index)| {
+                if allocated && index_commit::legacy_sorted_file(&index.index_file) {
+                    return None;
+                }
                 snapshot_id
                     .is_none_or(|id| id > *source_id)
                     .then_some(*index)
