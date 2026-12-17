@@ -528,3 +528,115 @@ async fn aggregate_retraction_without_whole_row_delete() {
         );
     }
 }
+
+#[tokio::test]
+async fn whole_row_delete_restarts_first_value_aggregation() {
+    // Java PartialUpdateMergeFunctionTest.testFirstNonNullValueAfterSequenceGroupDelete
+    // (apache/paimon#10990): the whole-row delete resets the field
+    // aggregators, so the reinserted row starts a new first value. In the
+    // second case the removed value came from an older record.
+    let left = |kind, sequence, value| event(kind, (Some(sequence), value), (None, None), None);
+    let delete = left(RowKind::Delete, 11, None);
+    let restored = left(RowKind::Insert, 12, Some(80));
+    for function in ["first_non_null_value", "first_value"] {
+        let options = [
+            ("fields.seq_left.sequence-group", "left_value"),
+            ("fields.seq_right.sequence-group", "right_value"),
+            ("partial-update.remove-record-on-sequence-group", "seq_left"),
+            ("fields.left_value.aggregate-function", function),
+        ];
+        for mut events in [
+            vec![left(RowKind::Insert, 10, Some(70)), delete],
+            vec![
+                left(RowKind::Insert, 10, None),
+                left(RowKind::Insert, 4, Some(70)),
+                delete,
+            ],
+        ] {
+            assert_deleted_then_restored(&options, &events, restored, restored.values).await;
+            events.push(restored);
+            assert_all_layouts(&options, &events, restored.values).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reinsert_applies_delete_payload_once_across_merge_boundaries() {
+    let mut options = group_options(false, true);
+    options.push((
+        "fields.left_value.aggregate-function",
+        "first_not_null_value",
+    ));
+    let delete = event(
+        RowKind::Delete,
+        (Some(2), Some(10)),
+        (Some(2), Some(5)),
+        None,
+    );
+    let restored = event(
+        RowKind::UpdateAfter,
+        (Some(3), Some(40)),
+        (Some(3), Some(7)),
+        None,
+    );
+    let later = event(
+        RowKind::Insert,
+        (Some(4), Some(50)),
+        (Some(4), Some(8)),
+        None,
+    );
+    assert_all_layouts(
+        &options,
+        &[INITIAL, delete, restored, later],
+        [Some(1), Some(4), Some(40), Some(4), Some(20), None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retraction_between_delete_and_reinsert_applies_once_across_merge_boundaries() {
+    // The UPDATE_BEFORE retracts 2 from the DELETE payload's sum of 5 before
+    // the reinsert adds 7, and the reinsert restarts the first non-null value.
+    let mut options = group_options(false, true);
+    options.push((
+        "fields.left_value.aggregate-function",
+        "first_non_null_value",
+    ));
+    let events = [
+        INITIAL,
+        event(
+            RowKind::Delete,
+            (Some(2), Some(10)),
+            (Some(2), Some(5)),
+            None,
+        ),
+        event(
+            RowKind::UpdateBefore,
+            (None, None),
+            (Some(3), Some(2)),
+            None,
+        ),
+        event(
+            RowKind::Insert,
+            (Some(4), Some(40)),
+            (Some(4), Some(7)),
+            None,
+        ),
+    ];
+    for boundaries in 0..(1 << (events.len() - 1)) {
+        // A flush that starts with the retraction and also holds the
+        // reinsert initializes from the retraction, as Java's write buffer
+        // does, so the sum depends on that boundary there.
+        if boundaries & 0b110 == 0b010 {
+            continue;
+        }
+        let table = table(&options).await;
+        write_layout(&table, &events, boundaries).await;
+        assert_projections(
+            &table,
+            Some([Some(1), Some(4), Some(40), Some(4), Some(10), None]),
+            boundaries,
+        )
+        .await;
+    }
+}

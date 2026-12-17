@@ -362,7 +362,7 @@ async fn partial_update_sum_retracts_singleton_delete_in_later_commit() {
 }
 
 #[tokio::test]
-async fn partial_update_first_non_null_keeps_state_after_whole_row_delete() {
+async fn partial_update_first_non_null_restarts_after_whole_row_delete() {
     let table = partial_update_table(
         "memory:/rowkind_field/partial_first_non_null_delete",
         "first_non_null_value",
@@ -373,7 +373,7 @@ async fn partial_update_first_non_null_keeps_state_after_whole_row_delete() {
     write_batch(&table, &partial_update_batch(1, Some(100), 0)).await;
     write_batch(&table, &partial_update_batch(2, None, 3)).await;
     write_batch(&table, &partial_update_batch(3, Some(5), 0)).await;
-    assert_eq!(scan_single_version_value(&table).await, (3, None));
+    assert_eq!(scan_single_version_value(&table).await, (3, Some(5)));
 }
 
 #[tokio::test]
@@ -391,7 +391,7 @@ async fn partial_update_ignore_retract_first_value_preserves_uninitialized_state
 }
 
 #[tokio::test]
-async fn partial_update_ignore_retract_first_non_null_keeps_older_null() {
+async fn partial_update_ignore_retract_first_non_null_ignores_older_null() {
     let table = partial_update_table(
         "memory:/rowkind_field/ignore_retract_first_non_null",
         "first_non_null_value",
@@ -401,7 +401,7 @@ async fn partial_update_ignore_retract_first_non_null_keeps_older_null() {
     .await;
     write_batch(&table, &partial_update_batch(3, Some(10), 0)).await;
     write_batch(&table, &partial_update_batch(1, None, 0)).await;
-    assert_eq!(scan_single_version_value(&table).await, (3, None));
+    assert_eq!(scan_single_version_value(&table).await, (3, Some(10)));
 }
 
 #[tokio::test]
