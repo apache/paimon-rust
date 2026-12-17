@@ -532,7 +532,70 @@ and ranges. Combine predicates with `paimon_predicate_and`,
     A predicate that has not been consumed must be released with
     `paimon_predicate_free`.
 
+## Scored full-text search
+
+Use `paimon_table_new_full_text_search_builder` with a positive snapshot ID.
+The builder pins that snapshot's data and keeps the input table's read schema
+and options. It owns its table handle, so the caller can release the original
+table after creation. Set a character column, a JSON query and a positive
+limit before executing.
+
+```c
+#include "paimon.h"
+
+paimon_result_record_batch_reader search_body(const paimon_table *table,
+                                              int64_t snapshot_id) {
+    paimon_result_full_text_search_builder created =
+        paimon_table_new_full_text_search_builder(table, snapshot_id);
+    paimon_result_record_batch_reader result = {NULL, created.error};
+    if (result.error != NULL) {
+        return result;
+    }
+
+    paimon_full_text_search_builder *b = created.builder;
+    result.error = paimon_full_text_search_builder_with_query(
+        b, "body", "{\"match\":{\"query\":\"lakehouse\"}}");
+    if (result.error == NULL) {
+        result.error = paimon_full_text_search_builder_with_limit(b, 10);
+    }
+    if (result.error == NULL) {
+        result.error = paimon_full_text_search_builder_with_row_range(b, 100, 199);
+    }
+    if (result.error == NULL) {
+        result = paimon_full_text_search_builder_execute_scored(b);
+    }
+    paimon_full_text_search_builder_free(b);
+    return result;
+}
+```
+
+The caller owns the returned error or reader. Free the error with
+`paimon_error_free`. On success, use `paimon_record_batch_reader_next` to
+consume `row_id` (Int64) and `score` (Float32) in relevance order, free each
+batch with `paimon_arrow_batch_free` and release the reader with
+`paimon_record_batch_reader_free`. A primary-key result with physical file
+positions cannot be returned as global row IDs.
+
+`paimon_full_text_search_builder_with_include_row_ids` copies an array of
+nonnegative global IDs. Passing `NULL, 0` selects no rows. The list and the
+inclusive range each replace their previous value and intersect with each
+other and any scalar predicate before the final Top-K. The order of the two
+setters does not matter. `paimon_full_text_search_builder_with_filter` takes
+ownership of a predicate only on success. Repeated predicates are combined
+with AND.
+
+The Rust equivalent, `FullTextSearchBuilder::with_row_range`, uses the same
+inclusive bounds. A search skips disjoint index shards and can read extra
+candidates from partially covered shards. The range does not change the
+document corpus used to calculate raw BM25 scores.
+
 ## Vector Scan, Plan, and Read
+
+Use `paimon_vector_search_builder_with_include_row_ids` to restrict the
+vector search to explicit global IDs, for example the IDs from a full-text
+search on the same snapshot. The builder copies the array and intersects it
+with the row range. An empty array selects no candidates. These global ID
+filters are unsupported for primary-key file positions.
 
 `paimon_vector_search_builder_execute_scored` returns global row IDs and scores
 as Arrow Int64 and Float32 columns named `row_id` and `score`. An inclusive

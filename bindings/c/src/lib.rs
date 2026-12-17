@@ -29,9 +29,11 @@ mod bucket_vector_search_split;
 mod catalog;
 mod error;
 mod file_io;
+mod full_text_search;
 mod identifier;
 mod resource;
 mod result;
+mod search;
 mod table;
 #[cfg(test)]
 mod tests;

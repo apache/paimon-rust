@@ -29,12 +29,6 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::Arc;
-
-use arrow_array::{Float32Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::stream;
-use paimon::vector_search::ScoredRowIds;
 
 use paimon::spec::Predicate;
 use paimon::table::GlobalIndexResult;
@@ -46,6 +40,7 @@ use crate::result::{
     paimon_result_vector_search_builder,
 };
 use crate::runtime;
+use crate::search::{copy_row_ids, execute_scored, wrap_search_stream};
 use crate::types::*;
 
 /// Create a new vector-search builder from a Table.
@@ -72,6 +67,7 @@ pub unsafe extern "C" fn paimon_table_new_vector_search_builder(
         options: HashMap::new(),
         filter: None,
         row_range: None,
+        include_row_ids: None,
         distance_metric: None,
         projection: None,
     };
@@ -249,6 +245,31 @@ pub unsafe extern "C" fn paimon_vector_search_builder_with_options(
     std::ptr::null_mut()
 }
 
+/// Replace the explicit global IDs. These intersect the row range before vector Top-K.
+/// An empty list selects no rows. The input buffer is copied.
+///
+/// # Safety
+/// `b` must be an exclusively borrowed live builder or null. `ids` must point
+/// to `len` readable i64s; null is allowed when len is zero.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_vector_search_builder_with_include_row_ids(
+    b: *mut paimon_vector_search_builder,
+    ids: *const i64,
+    len: usize,
+) -> *mut paimon_error {
+    if let Err(e) = vector_search_state(b) {
+        return e;
+    }
+    match copy_row_ids(ids, len) {
+        Ok(rows) => {
+            let state = &mut *((*b).inner as *mut VectorSearchState);
+            state.include_row_ids = Some(rows);
+            std::ptr::null_mut()
+        }
+        Err(e) => e,
+    }
+}
+
 /// Set an optional scalar predicate applied before vector Top-K.
 ///
 /// The Rust core resolves the predicate to an allow-list for the selected
@@ -374,7 +395,7 @@ pub unsafe extern "C" fn paimon_vector_search_builder_execute_read(
         }
     };
     let builder = configured_builder(state);
-    wrap_vector_stream(runtime().block_on(async {
+    wrap_search_stream(runtime().block_on(async {
         materialize_search_result(builder.execute().await?, state.projection.as_deref()).await
     }))
 }
@@ -397,43 +418,7 @@ pub unsafe extern "C" fn paimon_vector_search_builder_execute_scored(
         }
     };
     let builder = configured_builder(state);
-    wrap_vector_stream(
-        runtime()
-            .block_on(async { scored_row_ids_to_stream(builder.execute().await?.into_row_ids()?) }),
-    )
-}
-
-fn scored_row_ids_to_stream(result: ScoredRowIds) -> paimon::Result<ArrowRecordBatchStream> {
-    let row_ids = result
-        .row_ids
-        .into_iter()
-        .map(|row_id| {
-            i64::try_from(row_id).map_err(|_| paimon::Error::DataInvalid {
-                message: format!("Vector search row id {row_id} exceeds i64::MAX"),
-                source: None,
-            })
-        })
-        .collect::<paimon::Result<Vec<_>>>()?;
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("row_id", ArrowDataType::Int64, false),
-        ArrowField::new("score", ArrowDataType::Float32, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(row_ids)),
-            Arc::new(Float32Array::from(result.scores)),
-        ],
-    )
-    .map_err(|e| paimon::Error::UnexpectedError {
-        message: format!("Failed to build scored vector-search batch: {e}"),
-        source: Some(Box::new(e)),
-    })?;
-    if batch.num_rows() == 0 {
-        Ok(Box::pin(stream::empty()))
-    } else {
-        Ok(Box::pin(stream::iter([Ok(batch)])))
-    }
+    execute_scored(builder.execute())
 }
 
 pub(crate) async fn materialize_search_result(
@@ -452,23 +437,6 @@ pub(crate) async fn materialize_search_result(
         }
         None => stream,
     })
-}
-
-pub(crate) fn wrap_vector_stream(
-    result: paimon::Result<ArrowRecordBatchStream>,
-) -> paimon_result_record_batch_reader {
-    match result {
-        Ok(stream) => paimon_result_record_batch_reader {
-            reader: Box::into_raw(Box::new(paimon_record_batch_reader {
-                inner: Box::into_raw(Box::new(stream)) as *mut c_void,
-            })),
-            error: std::ptr::null_mut(),
-        },
-        Err(e) => paimon_result_record_batch_reader {
-            reader: std::ptr::null_mut(),
-            error: paimon_error::from_paimon(e),
-        },
-    }
 }
 
 unsafe fn vector_search_state<'a>(
@@ -496,6 +464,9 @@ fn configured_builder(state: &VectorSearchState) -> VectorSearchBuilder<'_> {
     }
     if let Some((from, to)) = state.row_range {
         builder.with_row_range(paimon::table::RowRange::new(from, to));
+    }
+    if let Some(ids) = &state.include_row_ids {
+        builder.with_include_row_ids(ids.clone());
     }
     if let Some(metric) = &state.distance_metric {
         builder.with_expected_distance_metric(metric);
@@ -619,3 +590,9 @@ const _: unsafe extern "C" fn(
 const _: unsafe extern "C" fn(
     *mut paimon_vector_search_builder,
 ) -> paimon_result_record_batch_reader = paimon_vector_search_builder_execute_scored;
+
+const _: unsafe extern "C" fn(
+    *mut paimon_vector_search_builder,
+    *const i64,
+    usize,
+) -> *mut paimon_error = paimon_vector_search_builder_with_include_row_ids;
