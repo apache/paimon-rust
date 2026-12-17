@@ -78,7 +78,7 @@ impl Fixture {
     async fn new(schema: SchemaBuilder) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
         let mut options = Options::new();
-        options.set("warehouse", format!("file://{}", dir.path().display()));
+        options.set("warehouse", dir.path().to_string_lossy());
         let catalog = FileSystemCatalog::new(options)?;
         let id = Identifier::new("db", "t");
         catalog
