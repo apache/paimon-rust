@@ -1,0 +1,226 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import json
+import struct
+
+import pyarrow as pa
+import pytest
+
+from pypaimon_rust import PaimonCatalog, RowIdExistenceConflict, RowIdPlan
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    catalog = PaimonCatalog({'warehouse': str(tmp_path)})
+    catalog.create_database('d')
+    return catalog
+
+
+def make_table(catalog, fields, options=None, name='t'):
+    schema = {
+        'fields': [dict(id=i, name=k, type=v) for i, (k, v) in enumerate(fields.items())],
+        'primaryKeys': [],
+        'partitionKeys': [],
+        'options': {
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+            'compaction.min.file-num': '2', 'write-only': 'true', 'bucket': '-1',
+            **(options or {}),
+        },
+    }
+    catalog.create_table(f'd.{name}', json.dumps(schema))
+    return catalog.get_table(f'd.{name}')
+
+
+def ints(*values):
+    return pa.array(values, pa.int32())
+
+
+def blobs(*values):
+    return pa.array(values, pa.large_binary())
+
+
+def append(table, **columns):
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch(columns))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+
+def stage(table, *updates):
+    builder = table.new_batch_write_builder()
+    updater = builder.new_update().new_update_by_row_id()
+    for row_id, fields in updates:
+        messages = updater.update_columns(pa.table({'_ROW_ID': [row_id], **fields}), list(fields))
+    return builder.new_commit(), messages
+
+
+def compact(table):
+    table.new_compact_builder().execute()
+    assert len(RowIdPlan(table.new_read_builder().new_scan().plan_all()).groups()) == 1
+
+
+def rows(table):
+    builder = table.new_read_builder()
+    stream = builder.new_read().read_arrow(builder.new_scan().plan().splits())
+    return pa.Table.from_batches(list(stream)).sort_by('id').to_pylist()
+
+
+def test_rewrite_uses_widened_type_for_compacted_rows(catalog):
+    old = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(old, id=ints(1, 2), v=ints(10, 20))
+    commit, messages = stage(old, (0, {'v': ints(99)}))
+
+    change = dict(action='updateColumnType', fieldNames=['v'], newDataType='BIGINT', keepNullability=False)
+    catalog.alter_table('d.t', json.dumps([change]))
+    current = catalog.get_table('d.t')
+    large = (1 << 32) + 1
+    append(current, id=ints(3, 4), v=pa.array([large, 333], pa.int64()))
+    compact(current)
+    commit.commit(messages)
+    assert [r['v'] for r in rows(current)] == [99, 20, large, 333]
+
+
+def test_rewrite_rejects_reused_column_name(catalog):
+    old = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(old, id=ints(1), v=ints(10))
+    commit, messages = stage(old, (0, {'v': ints(99)}))
+    catalog.alter_table('d.t', json.dumps([
+        dict(action='dropColumn', fieldNames=['v']),
+        dict(action='addColumn', fieldNames=['v'], dataType='INT'),
+    ]))
+    current = catalog.get_table('d.t')
+    append(current, id=ints(2), v=ints(20))
+    compact(current)
+    before = current.latest_snapshot().id()
+    with pytest.raises(RowIdExistenceConflict):
+        commit.commit(messages)
+    assert current.latest_snapshot().id() == before
+    assert [r['v'] for r in rows(current)] == [None, 20]
+
+
+def test_rewrite_preserves_blob_view_pointing_to_null(catalog):
+    def view(row_id):
+        # BlobView v1, referencing field 1 of d.src.
+        return struct.pack('<BQi5siq', 1, 0x424C4F4256494557, 5, b'd.src', 1, row_id)
+
+    schema = {'id': 'INT', 'payload': 'BLOB'}
+    src = make_table(catalog, schema, name='src')
+    append(src, id=ints(1, 2), payload=blobs(b'first', None))
+    table = make_table(catalog, schema, {'blob-view-field': 'payload'})
+    for i in range(2):
+        append(table, id=ints(i), payload=blobs(view(0)))
+    commit, messages = stage(table, (0, {'payload': blobs(view(1))}))
+    compact(table)
+    commit.commit(messages)
+
+    refs = table.copy({'blob-view.resolve.enabled': 'false', 'blob-as-descriptor': 'true'})
+    assert [r['payload'] for r in rows(refs)] == [view(1), view(0)]
+    update, new_values = stage(src, (1, {'payload': blobs(b'new')}))
+    update.commit(new_values)
+    assert [r['payload'] for r in rows(table)] == [b'new', b'first']
+
+
+def test_rewrite_copies_descriptors_without_opening_the_payload(catalog):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'blob-descriptor-field': 'payload'})
+    for i in range(2):
+        append(table, id=ints(i), payload=blobs(descriptor(i, 5)))
+    commit, messages = stage(table, (0, {'payload': blobs(descriptor(8, 3))}))
+    compact(table)
+    commit.commit(messages)
+    refs = table.copy({'blob-as-descriptor': 'true'})
+    assert [r['payload'] for r in rows(refs)] == [descriptor(8, 3), descriptor(1, 5)]
+
+
+def test_rewrite_infers_omitted_write_cols_for_normal_file(catalog):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'data-evolution.write-cols-optimization.enabled': 'true'})
+    for i in range(2):
+        append(table, id=ints(i), payload=blobs(b'a'))
+    commit, messages = stage(table, (0, {'id': ints(90)}))
+    compact(table)
+    commit.commit(messages)
+    assert rows(table) == [{'id': 1, 'payload': b'a'}, {'id': 90, 'payload': b'a'}]
+
+
+def test_rewrite_skips_true_full_schema_files(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'},
+                       {'data-evolution.write-cols-optimization.enabled': 'true'})
+    for i in range(2):
+        append(table, id=ints(i), v=ints(i))
+    commit, messages = stage(table, (0, {'id': ints(10), 'v': ints(11)}))
+    compact(table)
+    with pytest.raises(RowIdExistenceConflict):
+        commit.commit(messages)
+    assert rows(table) == [{'id': 0, 'v': 0}, {'id': 1, 'v': 1}]
+
+
+@pytest.mark.parametrize('whole_row', [False, True])
+def test_rewrite_nested_leaf_preserves_siblings_and_nulls(catalog, whole_row):
+    profile = dict(type='ROW', fields=[dict(id=2, name='age', type='INT'),
+                                       dict(id=3, name='score', type='INT')])
+    table = make_table(catalog, {'id': 'INT', 'profile': profile},
+                       {'data-evolution.nested-field.enabled': 'true'})
+    for i in range(2):
+        values = pa.StructArray.from_arrays([ints(5, None), ints(15, None)],
+                                            names=['age', 'score'], mask=pa.array([False, True]))
+        append(table, id=ints(2 * i, 2 * i + 1), profile=values)
+    updates = [(0, {'profile.age': ints(None)})]
+    if whole_row:
+        profile = pa.StructArray.from_arrays([ints(7), ints(8)], names=['age', 'score'])
+        updates.append((2, {'profile': profile}))
+    commit, messages = stage(table, *updates)
+    compact(table)
+    commit.commit(messages)
+    assert [r['profile'] for r in rows(table)] == [
+        {'age': None, 'score': 15}, None,
+        {'age': 7, 'score': 8} if whole_row else {'age': 5, 'score': 15}, None,
+    ]
+
+
+def test_rewrite_overlapping_column_sets_from_adjacent_ranges(catalog):
+    table = make_table(catalog, {'id': 'INT', 'x': 'INT', 'y': 'INT'})
+    for i in range(2):
+        append(table, id=ints(i), x=ints(i), y=ints(5))
+    commit, messages = stage(table, (0, {'x': ints(90)}), (1, {'x': ints(70), 'y': ints(100)}))
+    compact(table)
+    commit.commit(messages)
+    assert rows(table) == [{'id': 0, 'x': 90, 'y': 5}, {'id': 1, 'x': 70, 'y': 100}]
+
+
+def test_rewrite_rejects_duplicate_updates_to_the_same_row(catalog):
+    table = make_table(catalog, {'id': 'INT', 'x': 'INT', 'y': 'INT'})
+    for i in range(2):
+        append(table, id=ints(i), x=ints(i), y=ints(5))
+    builder = table.new_batch_write_builder()
+
+    def update(**values):
+        updater = builder.new_update().new_update_by_row_id()
+        return updater.update_columns(pa.table({'_ROW_ID': [0], **values}), list(values))
+
+    first = update(x=ints(90))
+    second = update(x=ints(70), y=ints(100))
+    compact(table)
+    before = table.latest_snapshot().id()
+    with pytest.raises(ValueError, match='duplicate UPDATE'):
+        builder.new_commit().commit(first + second)
+    assert table.latest_snapshot().id() == before

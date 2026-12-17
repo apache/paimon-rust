@@ -16,10 +16,13 @@
 // under the License.
 
 use super::*;
-use crate::table::data_evolution_writer::RowIdFileIndex;
+use crate::spec::TableSchema;
+use crate::table::compact::data_evolution::normal_fields;
+use crate::table::data_evolution_fields::project_by_paths;
+use crate::table::data_evolution_writer::{rewrite_read_table, RowIdFileIndex};
 use crate::table::{DataSplit, TableUpdateByRowId};
 use futures::TryStreamExt;
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 
 impl TableCommit {
     /// Enable PyPaimon's bounded recovery of partial updates after compaction.
@@ -47,20 +50,22 @@ impl TableCommit {
             || self.deletion_vectors_enabled
             || self.table.schema().core_options().query_auth_enabled()
             || source >= snapshot.id()
+            || snapshot.schema_id() < self.table.schema().id()
             || entries.iter().any(|e| *e.kind() != FileKind::Add)
         {
             return Ok(None);
         }
 
+        let schema = self.table.schema();
         let current = base
             .iter()
             .filter(|e| is_data_evolution_normal_file(e.file()))
             .filter_map(|e| Some(((e.partition(), e.bucket()), e.file().row_id_range()?)))
             .collect::<HashSet<_>>();
         let mut keep = Vec::new();
-        let mut groups = BTreeMap::<&[String], Vec<&ManifestEntry>>::new();
+        let mut by_column = IndexMap::<String, Vec<usize>>::new();
         let mut ranges = HashMap::<_, Vec<RowRange>>::new();
-        for entry in entries {
+        for (i, entry) in entries.iter().enumerate() {
             let file = entry.file();
             if !Self::references_existing_rows(file, snapshot.next_row_id()) {
                 keep.push(entry.clone());
@@ -79,22 +84,33 @@ impl TableCommit {
                 keep.push(entry.clone());
                 continue;
             }
-            let Some(columns) = file.write_cols.as_deref() else {
+            if file.schema_id != schema.id() {
                 return Ok(None);
+            }
+            // DataEvolutionUtils.partialFileWriteCols: omitted write columns
+            // describe the normal fields when dedicated columns are separate.
+            let columns = match &file.write_cols {
+                Some(columns) => columns.clone(),
+                None => {
+                    let fields = schema.data_file_fields(None);
+                    if fields.len() == schema.fields().len() {
+                        return Ok(None);
+                    }
+                    fields.iter().map(|field| field.name().to_owned()).collect()
+                }
             };
-            if columns.is_empty()
-                || columns.iter().any(|c| c == crate::spec::ROW_ID_FIELD_NAME)
-                || file.schema_id != self.table.schema().id()
-            {
+            if columns.is_empty() || columns.iter().any(|c| is_system_field(c)) {
                 return Ok(None);
             }
             ranges
                 .entry(key)
                 .or_default()
                 .push(RowRange::new(start, end));
-            groups.entry(columns).or_default().push(entry);
+            for column in columns {
+                by_column.entry(column).or_default().push(i);
+            }
         }
-        if groups.is_empty() {
+        if by_column.is_empty() {
             return Ok(None);
         }
 
@@ -105,16 +121,29 @@ impl TableCommit {
         let Some(splits) = self.rewrite_inputs(snapshot, base, ranges)? else {
             return Ok(None);
         };
-        // Use precisely the layout checked above, even if another writer
-        // publishes a newer snapshot during the read.
-        let table = self.table.copy_with_pinned_snapshot(latest);
+        // Read both sides with the checked snapshot's schema. Keeping the
+        // caller's older type could narrow untouched rows after compaction.
+        if snapshot.schema_id() != schema.id() {
+            // REST may store the new schema only in the catalog. Resolve and
+            // cache it before opening the snapshot's read view.
+            let current = self.latest_row_id_schema().await?;
+            let paths = by_column.keys().cloned().collect::<Vec<_>>();
+            if current.id() != snapshot.schema_id()
+                || !compatible_write_paths(schema, &current, &paths)?
+            {
+                return Ok(None);
+            }
+        }
+        let table = self.table.copy_with_resolved_snapshot(snapshot).await?;
         let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
         let mut updater = TableUpdateByRowId::with_index(&table, index)?;
-        for (columns, staged) in groups {
+        let read_table = rewrite_read_table(&table);
+        for (files, columns) in rewrite_groups(schema, by_column) {
+            let staged = files.into_iter().map(|i| &entries[i]);
             let batches = self
-                .read_staged_updates(&table, snapshot, columns, staged)
+                .read_staged_updates(&read_table, snapshot, &columns, staged)
                 .await?;
-            updater.update_columns(batches, columns.to_vec()).await?;
+            updater.update_projected_columns(batches, columns).await?;
         }
         keep.extend(self.messages_to_entries(updater.commit_messages()));
         Ok(Some(keep))
@@ -149,6 +178,9 @@ impl TableCommit {
                 if !wanted.intersects(start, end) {
                     continue;
                 }
+                if file.schema_id > snapshot.schema_id() {
+                    return Ok(None);
+                }
                 covered.push(RowRange::new(start, end));
                 size = size.saturating_add(file.file_size);
                 files.push(file.clone());
@@ -176,17 +208,17 @@ impl TableCommit {
         Ok(Some(splits))
     }
 
-    async fn read_staged_updates(
+    async fn read_staged_updates<'a>(
         &self,
         table: &Table,
         snapshot: &Snapshot,
         columns: &[String],
-        staged: Vec<&ManifestEntry>,
+        staged: impl Iterator<Item = &'a ManifestEntry>,
     ) -> Result<Vec<arrow_array::RecordBatch>> {
-        let mut projection = columns.iter().map(String::as_str).collect::<Vec<_>>();
-        projection.push(crate::spec::ROW_ID_FIELD_NAME);
+        let mut projection = project_by_paths(table.schema().fields(), columns)?;
+        projection.push(crate::spec::row_id_data_field());
         let mut builder = table.new_read_builder();
-        builder.with_projection(&projection)?;
+        builder.with_read_type(projection);
         let read = builder.new_read()?.for_update();
         let mut batches = Vec::new();
         for entry in staged {
@@ -237,4 +269,66 @@ impl TableCommit {
             .with_data_files(files)
             .build()
     }
+}
+
+fn compatible_write_paths(
+    staged: &TableSchema,
+    current: &TableSchema,
+    paths: &[String],
+) -> Result<bool> {
+    let old = project_by_paths(staged.fields(), paths)?;
+    // A layout change can move a formerly inline field to dedicated storage.
+    let Ok(new) = project_by_paths(&normal_fields(current), paths) else {
+        return Ok(false);
+    };
+    // A reused name must not redirect a write. A changed ROW can contain
+    // newly added children absent from the staged file.
+    Ok(old.len() == new.len()
+        && old.iter().zip(&new).all(|(old, new)| {
+            let (from, to) = (old.data_type(), new.data_type());
+            old.id() == new.id()
+                && (from == to
+                    || (!from.contains_row_type()
+                        && !to.contains_row_type()
+                        && crate::spec::supports_cast(from, to, false)))
+        }))
+}
+
+/// Compaction can combine ranges that wrote [x] and [x, y]. Replay x once
+/// across both ranges, and y only where it was actually staged. Columns
+/// supplied by the same files still share a read and write.
+fn rewrite_groups(
+    schema: &TableSchema,
+    mut by_column: IndexMap<String, Vec<usize>>,
+) -> IndexMap<Vec<usize>, Vec<String>> {
+    // A whole ROW and one of its children may also share a new range.
+    // Split the ROW only when a child is supplied separately.
+    if schema.core_options().data_evolution_nested_field_enabled() {
+        for field in schema.fields() {
+            let DataType::Row(row) = field.data_type() else {
+                continue;
+            };
+            if !by_column.contains_key(field.name()) {
+                continue;
+            }
+            let children = row
+                .fields()
+                .iter()
+                .map(|child| format!("{}.{}", field.name(), child.name()));
+            if !children.clone().any(|path| by_column.contains_key(&path)) {
+                continue;
+            }
+            let whole = by_column.shift_remove(field.name()).unwrap();
+            for path in children {
+                let files = by_column.entry(path).or_default();
+                files.extend_from_slice(&whole);
+                files.sort_unstable();
+            }
+        }
+    }
+    let mut groups = IndexMap::<Vec<usize>, Vec<String>>::new();
+    for (column, files) in by_column {
+        groups.entry(files).or_default().push(column);
+    }
+    groups
 }
