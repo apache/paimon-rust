@@ -24,14 +24,11 @@ use datafusion::logical_expr::{
 };
 use paimon::spec::{DataField, DataType, Datum, Predicate, PredicateBuilder};
 
-#[derive(Debug)]
-struct SingleFilterAnalysis {
-    translated_predicates: Vec<Predicate>,
-    requires_residual: bool,
-}
+use crate::geospatial::functions::spatial_envelope;
 
 #[derive(Debug)]
 pub(crate) struct FilterPushdownAnalysis {
+    pub(crate) scan_predicate: Option<Predicate>,
     pub(crate) pushed_predicate: Option<Predicate>,
     pub(crate) requires_residual: bool,
 }
@@ -40,29 +37,7 @@ pub(crate) struct FilterPushdownAnalysis {
 struct TranslatedPredicate {
     predicate: Predicate,
     requires_residual: bool,
-}
-
-fn analyze_filter(
-    filter: &Expr,
-    fields: &[DataField],
-    case_sensitive: bool,
-) -> SingleFilterAnalysis {
-    let translator = FilterTranslator::new(fields, case_sensitive);
-    if let Some(translated) = translator.translate(filter) {
-        return SingleFilterAnalysis {
-            translated_predicates: vec![translated.predicate],
-            requires_residual: translated.requires_residual,
-        };
-    }
-
-    let translated = split_conjunction(filter)
-        .into_iter()
-        .filter_map(|expr| translator.translate(expr))
-        .collect::<Vec<_>>();
-    SingleFilterAnalysis {
-        translated_predicates: translated.iter().map(|t| t.predicate.clone()).collect(),
-        requires_residual: true,
-    }
+    scan_only: bool,
 }
 
 pub(crate) fn analyze_filters(
@@ -70,21 +45,38 @@ pub(crate) fn analyze_filters(
     fields: &[DataField],
     case_sensitive: bool,
 ) -> FilterPushdownAnalysis {
-    let mut translated_predicates = Vec::new();
+    analyze_filters_with_spatial_envelope(filters, fields, case_sensitive, false)
+}
+
+pub(crate) fn analyze_filters_with_spatial_envelope(
+    filters: &[Expr],
+    fields: &[DataField],
+    case_sensitive: bool,
+    allow_spatial_envelope: bool,
+) -> FilterPushdownAnalysis {
+    let translator = FilterTranslator::new(fields, case_sensitive, allow_spatial_envelope);
+    let mut scan_predicates = Vec::new();
+    let mut pushed_predicates = Vec::new();
     let mut requires_residual = false;
 
-    for filter in filters {
-        let analysis = analyze_filter(filter, fields, case_sensitive);
-        translated_predicates.extend(analysis.translated_predicates);
-        requires_residual |= analysis.requires_residual;
+    for conjunct in filters.iter().flat_map(split_conjunction) {
+        let Some(translated) = translator.translate(conjunct) else {
+            requires_residual = true;
+            continue;
+        };
+        requires_residual |= translated.requires_residual;
+        // Drop the entire conjunct if it depends on a synthesized envelope,
+        // including any OR branch that cannot be evaluated independently.
+        if !translated.scan_only {
+            pushed_predicates.push(translated.predicate.clone());
+        }
+        scan_predicates.push(translated.predicate);
     }
 
     FilterPushdownAnalysis {
-        pushed_predicate: if translated_predicates.is_empty() {
-            None
-        } else {
-            Some(Predicate::and(translated_predicates))
-        },
+        scan_predicate: (!scan_predicates.is_empty()).then(|| Predicate::and(scan_predicates)),
+        pushed_predicate: (!pushed_predicates.is_empty())
+            .then(|| Predicate::and(pushed_predicates)),
         requires_residual,
     }
 }
@@ -103,6 +95,25 @@ pub(crate) fn classify_filter_pushdown<F>(
 where
     F: Fn(&Predicate) -> bool,
 {
+    classify_filter_pushdown_with_spatial_envelope(
+        filter,
+        fields,
+        case_sensitive,
+        false,
+        is_exact_filter_pushdown,
+    )
+}
+
+pub(crate) fn classify_filter_pushdown_with_spatial_envelope<F>(
+    filter: &Expr,
+    fields: &[DataField],
+    case_sensitive: bool,
+    allow_spatial_envelope: bool,
+    is_exact_filter_pushdown: F,
+) -> TableProviderFilterPushDown
+where
+    F: Fn(&Predicate) -> bool,
+{
     // `FilterTranslator` still supports case-insensitive column resolution for
     // direct ReadBuilder API callers (and its own unit tests), but the DataFusion
     // TableProvider/SQL path always passes `case_sensitive = true`: the planner
@@ -113,7 +124,7 @@ where
     // ASCII case-folding collisions elsewhere in the schema (e.g. an unrelated
     // `Name`/`name` pair) never make a resolved filter ambiguous and must not
     // downgrade its classification.
-    let translator = FilterTranslator::new(fields, case_sensitive);
+    let translator = FilterTranslator::new(fields, case_sensitive, allow_spatial_envelope);
     if let Some(translated) = translator.translate(filter) {
         if translated.requires_residual {
             TableProviderFilterPushDown::Inexact
@@ -151,14 +162,16 @@ struct FilterTranslator<'a> {
     fields: &'a [DataField],
     predicate_builder: PredicateBuilder,
     case_sensitive: bool,
+    allow_spatial_envelope: bool,
 }
 
 impl<'a> FilterTranslator<'a> {
-    fn new(fields: &'a [DataField], case_sensitive: bool) -> Self {
+    fn new(fields: &'a [DataField], case_sensitive: bool, allow_spatial_envelope: bool) -> Self {
         Self {
             fields,
             predicate_builder: PredicateBuilder::new_with_case_sensitive(fields, case_sensitive),
             case_sensitive,
+            allow_spatial_envelope,
         }
     }
 
@@ -180,8 +193,13 @@ impl<'a> FilterTranslator<'a> {
                 Some(TranslatedPredicate {
                     predicate: Predicate::negate(inner.predicate),
                     requires_residual: true,
+                    scan_only: false,
                 })
             }
+            Expr::IsTrue(inner) => match inner.as_ref() {
+                Expr::ScalarFunction(func) => self.translate_spatial_envelope(func),
+                _ => None,
+            },
             Expr::IsNull(inner) => {
                 let field = self.resolve_field(inner.as_ref())?;
                 self.exact(self.predicate_builder.is_null(field.name()).ok()?)
@@ -211,6 +229,7 @@ impl<'a> FilterTranslator<'a> {
                 Some(TranslatedPredicate {
                     predicate,
                     requires_residual: left.requires_residual || right.requires_residual,
+                    scan_only: left.scan_only || right.scan_only,
                 })
             }
             Operator::Eq
@@ -329,6 +348,9 @@ impl<'a> FilterTranslator<'a> {
     }
 
     fn translate_scalar_function(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        if let Some(spatial) = self.translate_spatial_envelope(func) {
+            return Some(spatial);
+        }
         if func.func.inner().is::<crate::geospatial::BBoxIntersects>() {
             let [column, xmin, ymin, xmax, ymax] = func.args.as_slice() else {
                 return None;
@@ -383,6 +405,35 @@ impl<'a> FilterTranslator<'a> {
             _ => return None,
         };
         self.exact(predicate)
+    }
+
+    fn translate_spatial_envelope(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        if !self.allow_spatial_envelope {
+            return None;
+        }
+        let [left, right] = func.args.as_slice() else {
+            return None;
+        };
+        let (field, constant) = self
+            .resolve_field(left)
+            .map(|field| (field, right))
+            .or_else(|| self.resolve_field(right).map(|field| (field, left)))?;
+        let bounds = spatial_envelope(func, field.data_type(), constant)?;
+        let predicate = self
+            .predicate_builder
+            .bbox_intersects(
+                field.name(),
+                bounds.min_x(),
+                bounds.min_y(),
+                bounds.max_x(),
+                bounds.max_y(),
+            )
+            .ok()?;
+        Some(TranslatedPredicate {
+            predicate,
+            requires_residual: true,
+            scan_only: true,
+        })
     }
 
     fn translate_array_function(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
@@ -442,6 +493,7 @@ impl<'a> FilterTranslator<'a> {
                 array_type.element_type(),
                 DataType::Float(_) | DataType::Double(_)
             ),
+            scan_only: false,
         })
     }
 
@@ -493,6 +545,7 @@ impl<'a> FilterTranslator<'a> {
             Some(TranslatedPredicate {
                 predicate: Predicate::negate(predicate),
                 requires_residual: true,
+                scan_only: false,
             })
         } else {
             self.exact(predicate)
@@ -514,6 +567,7 @@ impl<'a> FilterTranslator<'a> {
         Some(TranslatedPredicate {
             predicate,
             requires_residual: false,
+            scan_only: false,
         })
     }
 
@@ -811,13 +865,18 @@ fn scalar_to_i128(scalar: &ScalarValue) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::common::metadata::FieldMetadata;
     use datafusion::common::Column;
-    use datafusion::logical_expr::{expr::InList, lit, TableProviderFilterPushDown};
+    use datafusion::logical_expr::{
+        col, expr::Cast, expr::InList, lit, TableProviderFilterPushDown,
+    };
     use paimon::catalog::Identifier;
     use paimon::io::FileIOBuilder;
     use paimon::spec::{
-        ArrayType, BigIntType, DoubleType, FloatType, IntType, LocalZonedTimestampType,
-        PredicateOperator, Schema, SmallIntType, TableSchema, TimeType, TimestampType, VarCharType,
+        ArrayType, BigIntType, DoubleType, FloatType, GeographyType, GeometryType, IntType,
+        LocalZonedTimestampType, PredicateOperator, Schema, SmallIntType, TableSchema, TimeType,
+        TimestampType, VarCharType,
     };
     use paimon::table::Table;
 
@@ -1463,6 +1522,171 @@ mod tests {
             "id > 10"
         );
         assert!(!analysis.requires_residual);
+    }
+
+    fn point_wkb(x: f64, y: f64) -> Vec<u8> {
+        let mut bytes = vec![1, 1, 0, 0, 0];
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&y.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn test_spatial_envelope_is_scan_only() {
+        let ctx = crate::SQLContext::new();
+        let state = ctx.ctx().state();
+        let udfs = state.scalar_functions();
+        let fields = [
+            DataField::new(0, "id".into(), DataType::Int(IntType::new())),
+            DataField::new(
+                1,
+                "shape".into(),
+                DataType::Geometry(GeometryType::default()),
+            ),
+        ];
+        let bbox = PredicateBuilder::new(&fields)
+            .bbox_intersects("shape", 1.0, 2.0, 1.0, 2.0)
+            .unwrap();
+        let id = PredicateBuilder::new(&fields)
+            .equal("id", Datum::Int(9))
+            .unwrap();
+        let spatial = udfs["st_intersects"].call(vec![
+            col("shape"),
+            lit(ScalarValue::Binary(Some(point_wkb(1.0, 2.0)))),
+        ]);
+        let explicit = udfs["bbox_intersects"].call(vec![
+            col("shape"),
+            lit(1.0),
+            lit(2.0),
+            lit(1.0),
+            lit(2.0),
+        ]);
+
+        for filter in [spatial.clone(), Expr::IsTrue(Box::new(spatial.clone()))] {
+            let analysis = analyze_filters_with_spatial_envelope(
+                std::slice::from_ref(&filter),
+                &fields,
+                true,
+                true,
+            );
+            assert_eq!(analysis.scan_predicate.as_ref(), Some(&bbox));
+            assert_eq!(analysis.pushed_predicate, None);
+            assert!(analysis.requires_residual);
+            assert_eq!(
+                classify_filter_pushdown_with_spatial_envelope(
+                    &filter,
+                    &fields,
+                    true,
+                    true,
+                    |_| true
+                ),
+                TableProviderFilterPushDown::Inexact,
+            );
+            let disabled = analyze_filters(&[filter.clone(), explicit.clone()], &fields, true);
+            assert_eq!(disabled.scan_predicate.as_ref(), Some(&bbox));
+            assert_eq!(disabled.pushed_predicate.as_ref(), Some(&bbox));
+            assert!(disabled.requires_residual);
+            assert_eq!(
+                classify_filter_pushdown_with_spatial_envelope(
+                    &filter,
+                    &fields,
+                    true,
+                    false,
+                    |_| true
+                ),
+                TableProviderFilterPushDown::Unsupported,
+            );
+        }
+
+        let negated = Expr::Not(Box::new(spatial.clone()));
+        let analysis = analyze_filters_with_spatial_envelope(
+            std::slice::from_ref(&negated),
+            &fields,
+            true,
+            true,
+        );
+        assert_eq!(analysis.scan_predicate, None);
+        assert_eq!(analysis.pushed_predicate, None);
+        assert!(analysis.requires_residual);
+        assert_eq!(
+            classify_filter_pushdown_with_spatial_envelope(&negated, &fields, true, true, |_| true),
+            TableProviderFilterPushDown::Unsupported,
+        );
+
+        let id_filter = col("id").eq(lit(9));
+        let filter = spatial.or(id_filter.clone()).and(explicit).and(id_filter);
+        let analysis = analyze_filters_with_spatial_envelope(&[filter], &fields, true, true);
+        assert_eq!(
+            analysis.scan_predicate,
+            Some(Predicate::and(vec![
+                Predicate::or(vec![bbox.clone(), id.clone()]),
+                bbox.clone(),
+                id.clone(),
+            ])),
+        );
+        assert_eq!(
+            analysis.pushed_predicate,
+            Some(Predicate::and(vec![bbox, id]))
+        );
+        assert!(analysis.requires_residual);
+    }
+
+    #[test]
+    fn test_spatial_envelope_checks_constant_storage_and_crs() {
+        let ctx = crate::SQLContext::new();
+        let state = ctx.ctx().state();
+        let contains = &state.scalar_functions()["st_contains"];
+        let projected = DataType::Geometry(GeometryType::new("EPSG:3857").unwrap());
+        let fields = [DataField::new(0, "shape".into(), projected.clone())];
+        let point = point_wkb(1.0, 2.0);
+        let field = |ty| paimon::arrow::paimon_type_to_arrow_field("", &ty).unwrap();
+        let default_geometry = field(DataType::Geometry(GeometryType::default()));
+        let geography = field(DataType::Geography(GeographyType::default()));
+        let tagged = |field: &Field| {
+            Expr::Literal(
+                ScalarValue::Binary(Some(point.clone())),
+                Some(FieldMetadata::new_from_field(field)),
+            )
+        };
+        let cast = |field| {
+            Expr::Cast(Cast::new_from_field(
+                Box::new(tagged(&default_geometry)),
+                std::sync::Arc::new(field),
+            ))
+        };
+        for (constant, expect_envelope) in [
+            (lit(ScalarValue::BinaryView(Some(point.clone()))), true),
+            (lit(ScalarValue::LargeBinary(Some(point.clone()))), true),
+            (tagged(&field(projected.clone())), true),
+            (cast(field(projected)), true),
+            (
+                cast(Field::new("", ArrowDataType::LargeBinary, true)),
+                false,
+            ),
+            (tagged(&default_geometry), false),
+            (tagged(&geography), false),
+            (cast(geography), false),
+            (lit(ScalarValue::Binary(None)), false),
+            (
+                lit(ScalarValue::Binary(Some(point_wkb(f64::NAN, f64::NAN)))),
+                false,
+            ),
+        ] {
+            let filter = contains.call(vec![constant, col("shape")]);
+            let analysis = analyze_filters_with_spatial_envelope(
+                std::slice::from_ref(&filter),
+                &fields,
+                true,
+                true,
+            );
+            assert_eq!(
+                analysis.scan_predicate.is_some(),
+                expect_envelope,
+                "{filter:?}"
+            );
+            assert_eq!(analysis.pushed_predicate, None);
+            assert!(analysis.requires_residual);
+        }
     }
 
     #[test]

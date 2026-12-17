@@ -25,10 +25,11 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::types::logical_binary;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, TypeSignatureClass, Volatility,
+    Coercion, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, TypeSignatureClass, Volatility,
 };
 use datafusion::prelude::SessionContext;
 use geo::{Geometry, GeometryCollection, MultiPoint, Point, PreparedGeometry, Relate, Validation};
@@ -37,6 +38,7 @@ use geo_traits::{
     CoordTrait, GeometryCollectionTrait, GeometryTrait, GeometryType, LineStringTrait,
     MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait,
 };
+use paimon::rtree::BoundingBox;
 use paimon::spec::{DataType as PaimonType, GeometryType as PaimonGeometryType};
 use wkb::writer::{write_geometry, WriteOptions};
 use wkt::Wkt;
@@ -49,6 +51,19 @@ enum Kind {
     Point,
     AsText,
     Contains,
+    Intersects,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::FromText => "st_geomfromtext",
+            Self::Point => "st_point",
+            Self::AsText => "st_astext",
+            Self::Contains => "st_contains",
+            Self::Intersects => "st_intersects",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,22 +92,20 @@ pub(crate) fn register(ctx: &SessionContext) {
         ),
         (Kind::AsText, wkb_signature(1), &[][..]),
         (Kind::Contains, wkb_signature(2), &[][..]),
+        (Kind::Intersects, wkb_signature(2), &[][..]),
     ] {
-        ctx.register_udf(
-            ScalarUDF::from(GeometryFunction { kind, signature })
-                .with_aliases(aliases.iter().copied()),
-        );
+        let udf = ScalarUDF::from(GeometryFunction { kind, signature });
+        ctx.register_udf(if aliases.is_empty() {
+            udf
+        } else {
+            udf.with_aliases(aliases.iter().copied())
+        });
     }
 }
 
 impl ScalarUDFImpl for GeometryFunction {
     fn name(&self) -> &str {
-        match self.kind {
-            Kind::FromText => "st_geomfromtext",
-            Kind::Point => "st_point",
-            Kind::AsText => "st_astext",
-            Kind::Contains => "st_contains",
-        }
+        self.kind.name()
     }
 
     fn signature(&self) -> &Signature {
@@ -103,7 +116,7 @@ impl ScalarUDFImpl for GeometryFunction {
         Ok(match self.kind {
             Kind::FromText | Kind::Point => DataType::Binary,
             Kind::AsText => DataType::Utf8,
-            Kind::Contains => DataType::Boolean,
+            Kind::Contains | Kind::Intersects => DataType::Boolean,
         })
     }
 
@@ -114,7 +127,7 @@ impl ScalarUDFImpl for GeometryFunction {
                 .map_err(crate::to_datafusion_error)?;
             return Ok(Arc::new(field));
         }
-        if self.kind == Kind::Contains {
+        if matches!(self.kind, Kind::Contains | Kind::Intersects) {
             let geometries = args
                 .arg_fields
                 .iter()
@@ -130,16 +143,18 @@ impl ScalarUDFImpl for GeometryFunction {
                 .collect::<Result<Vec<_>>>()?;
             match geometries.as_slice() {
                 [Some(PaimonType::Geography(_)), _] | [_, Some(PaimonType::Geography(_))] => {
-                    return Err(DataFusionError::Plan(
-                        "st_contains requires planar geometry".into(),
-                    ));
+                    return Err(DataFusionError::Plan(format!(
+                        "{} requires planar geometry",
+                        self.name()
+                    )));
                 }
                 [Some(left @ PaimonType::Geometry(_)), Some(right @ PaimonType::Geometry(_))]
                     if !left.equals_ignore_nullable(right) =>
                 {
-                    return Err(DataFusionError::Plan(
-                        "st_contains requires matching coordinate systems".into(),
-                    ));
+                    return Err(DataFusionError::Plan(format!(
+                        "{} requires matching coordinate systems",
+                        self.name()
+                    )));
                 }
                 _ => {}
             }
@@ -203,12 +218,17 @@ impl ScalarUDFImpl for GeometryFunction {
                 }
                 Arc::new(builder.finish())
             }
-            Kind::Contains => {
+            Kind::Contains | Kind::Intersects => {
                 // Keep the GeoArrow tags through SQL planning. Convert the
                 // physical values only after checking the original fields.
                 let left = args.args[0].cast_to(&DataType::BinaryView, None)?;
                 let right = args.args[1].cast_to(&DataType::BinaryView, None)?;
-                return contains(&left, &right);
+                let predicate = if self.kind == Kind::Contains {
+                    SpatialPredicate::Contains
+                } else {
+                    SpatialPredicate::Intersects
+                };
+                return spatial_predicate(&left, &right, predicate);
             }
         };
         if args
@@ -226,68 +246,234 @@ impl ScalarUDFImpl for GeometryFunction {
     }
 }
 
-fn contains(left: &ColumnarValue, right: &ColumnarValue) -> Result<ColumnarValue> {
+pub(crate) fn spatial_envelope(
+    func: &ScalarFunction,
+    column_type: &PaimonType,
+    constant: &Expr,
+) -> Option<BoundingBox> {
+    let function = func.func.inner().downcast_ref::<GeometryFunction>()?;
+    if !matches!(function.kind, Kind::Contains | Kind::Intersects)
+        || func.args.len() != 2
+        || !matches!(column_type, PaimonType::Geometry(_))
+    {
+        return None;
+    }
+
+    let literal = match constant {
+        Expr::Cast(cast)
+            if matches!(
+                cast.field.data_type(),
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+            ) =>
+        {
+            cast.expr.as_ref()
+        }
+        other => other,
+    };
+    let Expr::Literal(
+        ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes)),
+        _,
+    ) = literal
+    else {
+        return None;
+    };
+
+    // An explicit GeoArrow cast supplies the CRS of the constant.
+    let field = match constant {
+        Expr::Cast(cast) if cast.field.extension_type_name() == Some("geoarrow.wkb") => {
+            Arc::clone(&cast.field)
+        }
+        _ => literal.to_field(&DFSchema::empty()).ok()?.1,
+    };
+    if field.extension_type_name() == Some("geoarrow.wkb") {
+        let constant_type = paimon::arrow::arrow_field_to_paimon_type(&field).ok()?;
+        if !column_type.equals_ignore_nullable(&constant_type) {
+            return None;
+        }
+    }
+
+    let bounds = BoundingBox::from_wkb(bytes).ok()?;
+    if bounds.is_empty() {
+        return None;
+    }
+    // Leave invalid constants to the exact filter, even if the index could prune every row.
+    planar_geometry(bytes, function.kind.name())
+        .ok()
+        .flatten()?;
+    Some(bounds)
+}
+
+#[derive(Clone, Copy)]
+enum SpatialPredicate {
+    Contains,
+    Intersects,
+}
+
+impl SpatialPredicate {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Contains => "st_contains",
+            Self::Intersects => "st_intersects",
+        }
+    }
+}
+
+enum PreparedScalar {
+    Contains {
+        scalar: PreparedGeometry<'static, Geometry<f64>>,
+        scalar_is_left: bool,
+    },
+    IntersectsSingle(PreparedGeometry<'static, Geometry<f64>>),
+    IntersectsCollection(Vec<PreparedGeometry<'static, Geometry<f64>>>),
+}
+
+fn flatten_non_collections(geometry: Geometry<f64>, out: &mut Vec<Geometry<f64>>) {
+    match geometry {
+        Geometry::GeometryCollection(collection) => {
+            for member in collection {
+                flatten_non_collections(member, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+// `geo::Relate` does not support `GeometryCollection`s containing adjacent or
+// overlapping polygons. Intersection distributes across collection members, so
+// unwrap collections before building any `IntersectionMatrix`.
+fn intersects_geometry(left: &Geometry<f64>, right: &Geometry<f64>) -> bool {
+    match (left, right) {
+        (Geometry::GeometryCollection(collection), _) => collection
+            .iter()
+            .any(|member| intersects_geometry(member, right)),
+        (_, Geometry::GeometryCollection(collection)) => collection
+            .iter()
+            .any(|member| intersects_geometry(left, member)),
+        _ => left.relate(right).is_intersects(),
+    }
+}
+
+fn intersects_prepared(
+    prepared: &PreparedGeometry<'_, Geometry<f64>>,
+    other: &Geometry<f64>,
+) -> bool {
+    match other {
+        Geometry::GeometryCollection(collection) => collection
+            .iter()
+            .any(|member| intersects_prepared(prepared, member)),
+        _ => prepared.relate(other).is_intersects(),
+    }
+}
+
+fn spatial_predicate(
+    left: &ColumnarValue,
+    right: &ColumnarValue,
+    predicate: SpatialPredicate,
+) -> Result<ColumnarValue> {
     use ColumnarValue::{Array, Scalar};
     use ScalarValue::BinaryView;
 
     let output = match (left, right) {
         (Scalar(BinaryView(left)), Scalar(BinaryView(right))) => {
-            let value = contains_pair(left.as_deref(), right.as_deref())?;
+            let value = spatial_pair(left.as_deref(), right.as_deref(), predicate)?;
             return Ok(Scalar(ScalarValue::Boolean(value)));
         }
         (Scalar(BinaryView(left)), Array(right)) => {
-            contains_scalar(left.as_deref(), right.as_binary_view(), true)?
+            spatial_scalar(left.as_deref(), right.as_binary_view(), true, predicate)?
         }
         (Array(left), Scalar(BinaryView(right))) => {
-            contains_scalar(right.as_deref(), left.as_binary_view(), false)?
+            spatial_scalar(right.as_deref(), left.as_binary_view(), false, predicate)?
         }
         (Array(left), Array(right)) => {
             let left = left.as_binary_view();
             let right = right.as_binary_view();
             let mut builder = BooleanBuilder::with_capacity(left.len());
             for (left, right) in left.iter().zip(right.iter()) {
-                builder.append_option(contains_pair(left, right)?);
+                builder.append_option(spatial_pair(left, right, predicate)?);
             }
             builder.finish()
         }
-        _ => return Err(execution_error("st_contains requires binary WKB arguments")),
+        _ => {
+            return Err(execution_error(format!(
+                "{} requires binary WKB arguments",
+                predicate.name()
+            )))
+        }
     };
     Ok(Array(Arc::new(output)))
 }
 
-fn contains_pair(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<Option<bool>> {
+fn spatial_pair(
+    left: Option<&[u8]>,
+    right: Option<&[u8]>,
+    predicate: SpatialPredicate,
+) -> Result<Option<bool>> {
     let Some((left, right)) = left.zip(right) else {
         return Ok(None);
     };
-    let left = planar_geometry(left)?;
-    let right = planar_geometry(right)?;
-    Ok(Some(left.zip(right).is_some_and(|(left, right)| {
-        left.relate(&right).is_contains()
-    })))
+    let name = predicate.name();
+    let left = planar_geometry(left, name)?;
+    let right = planar_geometry(right, name)?;
+    Ok(Some(left.zip(right).is_some_and(
+        |(left, right)| match predicate {
+            SpatialPredicate::Contains => left.relate(&right).is_contains(),
+            SpatialPredicate::Intersects => intersects_geometry(&left, &right),
+        },
+    )))
 }
 
-fn contains_scalar(
+fn spatial_scalar(
     scalar: Option<&[u8]>,
     column: &BinaryViewArray,
     scalar_is_left: bool,
+    predicate: SpatialPredicate,
 ) -> Result<BooleanArray> {
     let Some(scalar) = scalar.filter(|_| column.null_count() < column.len()) else {
         return Ok(BooleanArray::new_null(column.len()));
     };
-    let prepared = planar_geometry(scalar)?.map(PreparedGeometry::from);
+    let name = predicate.name();
+    let prepared = planar_geometry(scalar, name)?.map(|geometry| match (predicate, geometry) {
+        (SpatialPredicate::Contains, geometry) => PreparedScalar::Contains {
+            scalar: PreparedGeometry::from(geometry),
+            scalar_is_left,
+        },
+        (SpatialPredicate::Intersects, geometry @ Geometry::GeometryCollection(_)) => {
+            let mut members = Vec::new();
+            flatten_non_collections(geometry, &mut members);
+            PreparedScalar::IntersectsCollection(
+                members.into_iter().map(PreparedGeometry::from).collect(),
+            )
+        }
+        (SpatialPredicate::Intersects, geometry) => {
+            PreparedScalar::IntersectsSingle(PreparedGeometry::from(geometry))
+        }
+    });
     let mut builder = BooleanBuilder::with_capacity(column.len());
     for value in column {
         let Some(value) = value else {
             builder.append_null();
             continue;
         };
-        let geometry = planar_geometry(value)?;
+        let geometry = planar_geometry(value, name)?;
         builder.append_value(prepared.as_ref().zip(geometry.as_ref()).is_some_and(
             |(scalar, geometry)| {
-                if scalar_is_left {
-                    scalar.relate(geometry).is_contains()
-                } else {
-                    geometry.relate(scalar).is_contains()
+                match scalar {
+                    PreparedScalar::Contains {
+                        scalar,
+                        scalar_is_left: true,
+                    } => scalar.relate(geometry).is_contains(),
+                    PreparedScalar::Contains {
+                        scalar,
+                        scalar_is_left: false,
+                    } => geometry.relate(scalar).is_contains(),
+                    PreparedScalar::IntersectsSingle(scalar) => {
+                        intersects_prepared(scalar, geometry)
+                    }
+                    PreparedScalar::IntersectsCollection(members) => members
+                        .iter()
+                        .any(|member| intersects_prepared(member, geometry)),
                 }
             },
         ));
@@ -384,17 +570,17 @@ fn has_finite_coordinates(geometry: &impl GeometryTrait<T = f64>) -> bool {
     }
 }
 
-fn planar_geometry(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
+fn planar_geometry(bytes: &[u8], name: &'static str) -> Result<Option<Geometry<f64>>> {
     let mut normalized = Vec::new();
-    let wkb = wkb_input::read(bytes, WkbUse::Containment, &mut normalized)?;
+    let wkb = wkb_input::read(bytes, WkbUse::SpatialPredicate(name), &mut normalized)?;
     let geometry = without_empty_points(&wkb);
     if geometry
         .as_ref()
         .is_some_and(|geometry| !geometry.is_valid())
     {
-        return Err(execution_error(
-            "st_contains requires valid planar geometries",
-        ));
+        return Err(execution_error(format!(
+            "{name} requires valid planar geometries"
+        )));
     }
     Ok(geometry)
 }

@@ -104,11 +104,18 @@ impl RewriteLateralVectorSearch {
 }
 
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-    let mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> = vec![
+    let mut rules = Optimizer::default().rules;
+    let simplify_index = rules
+        .iter()
+        .position(|rule| rule.name() == "simplify_expressions")
+        .expect("DataFusion's default optimizer includes simplify_expressions");
+    // Normalize captured variant filters with the same constant folding, boolean
+    // simplification, and comparison cast unwrapping as ordinary table scans.
+    rules.insert(
+        simplify_index + 1,
         Arc::new(crate::variant_pushdown::RewriteVariantExtractions::new()),
-        Arc::new(RewriteLateralVectorSearch::new()),
-    ];
-    rules.extend(Optimizer::default().rules);
+    );
+    rules.insert(0, Arc::new(RewriteLateralVectorSearch::new()));
     // After the default rules, so filters have already been pushed into the scan.
     rules.push(Arc::new(
         crate::partition_count_pushdown::PushDownPartitionCount,

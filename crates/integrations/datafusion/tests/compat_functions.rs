@@ -843,6 +843,87 @@ async fn spatial_functions_use_geometry_not_its_envelope() {
 }
 
 #[tokio::test]
+async fn spatial_intersects_matches_boundaries_and_respects_holes() {
+    let ctx = SQLContext::new();
+    let polygon = "st_geomfromtext('POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,1 3,3 3,3 1,1 1))')";
+    for (point, intersects, contains) in [
+        ("st_point(0, 2)", true, false),
+        ("st_point(0, 0)", true, false),
+        ("st_point(0.5, 0.5)", true, true),
+        ("st_point(1, 2)", true, false),
+        ("st_point(2, 2)", false, false),
+        ("st_point(5, 5)", false, false),
+    ] {
+        assert_true(
+            &ctx,
+            &[
+                &format!("st_intersects({polygon}, {point}) = {intersects}"),
+                &format!("st_intersects({point}, {polygon}) = {intersects}"),
+                &format!("st_contains({polygon}, {point}) = {contains}"),
+            ],
+        )
+        .await;
+    }
+    for empty in ["POINT EMPTY", "POLYGON EMPTY", "GEOMETRYCOLLECTION EMPTY"] {
+        assert_true(
+            &ctx,
+            &[
+                &format!("st_intersects(st_geomfromtext('{empty}'), st_point(1, 2)) = FALSE"),
+                &format!("st_intersects(st_point(1, 2), st_geomfromtext('{empty}')) = FALSE"),
+            ],
+        )
+        .await;
+    }
+    assert_true(
+        &ctx,
+        &[
+            "st_intersects(st_geomfromtext('GEOMETRYCOLLECTION(POINT EMPTY, POINT(1 2))'), st_point(1, 2))",
+            "st_intersects(st_point(1, 2), CAST(NULL AS GEOMETRY)) IS NULL",
+            "st_intersects(CAST(NULL AS GEOMETRY), st_point(1, 2)) IS NULL",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn spatial_intersects_handles_adjacent_and_overlapping_collections() {
+    let ctx = SQLContext::new();
+    let adjacent = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 4,0 0)),POLYGON((4 0,8 0,8 4,4 4,4 0)))')";
+    let overlapping = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 4,0 0)),POLYGON((2 2,6 2,6 6,2 6,2 2)))')";
+    let nested = "st_geomfromtext('GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 4,0 0)),POLYGON((4 0,8 0,8 4,4 4,4 0))))')";
+
+    for (collection, point, expected) in [
+        (adjacent, "st_point(4, 2)", true),
+        (adjacent, "st_point(2, 2)", true),
+        (adjacent, "st_point(9, 2)", false),
+        (overlapping, "st_point(3, 3)", true),
+        (overlapping, "st_point(9, 9)", false),
+        (nested, "st_point(4, 2)", true),
+    ] {
+        assert_true(
+            &ctx,
+            &[
+                &format!("st_intersects({collection}, {point}) = {expected}"),
+                &format!("st_intersects({point}, {collection}) = {expected}"),
+            ],
+        )
+        .await;
+    }
+    assert_true(
+        &ctx,
+        &[
+            &format!("st_intersects({adjacent}, {overlapping})"),
+            &format!("(SELECT count(*) FROM (VALUES ({adjacent}, st_point(4, 2)), ({overlapping}, st_point(3, 3)), ({nested}, st_point(9, 2))) AS t(a, b) WHERE st_intersects(a, b)) = 2"),
+            &format!("(SELECT count(*) FROM (VALUES ({adjacent}), ({overlapping}), ({nested})) AS t(g) WHERE st_intersects(g, st_point(4, 2))) = 3"),
+            &format!("(SELECT count(*) FROM (VALUES ({adjacent}), ({overlapping}), ({nested})) AS t(g) WHERE st_intersects(st_point(4, 2), g)) = 3"),
+            &format!("(SELECT count(*) FROM (VALUES (st_point(4, 2)), (st_point(9, 9))) AS t(p) WHERE st_intersects({adjacent}, p)) = 1"),
+            &format!("(SELECT count(*) FROM (VALUES (st_point(3, 3)), (st_point(9, 9))) AS t(p) WHERE st_intersects(p, {overlapping})) = 1"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn spatial_wkt_round_trips_empty_members() {
     let ctx = SQLContext::new();
     for text in [
@@ -866,16 +947,23 @@ async fn spatial_wkt_round_trips_empty_members() {
 }
 
 #[tokio::test]
-async fn spatial_contains_rejects_embedded_srids() {
+async fn spatial_predicates_reject_embedded_srids() {
     let ctx = SQLContext::new();
     let point_4326 = "0101000020E6100000000000000000F03F0000000000000040";
     let point_3857 = "0101000020110F0000000000000000F03F0000000000000040";
     let collection = "0107000000010000000020000001000010E63FF00000000000004000000000000000";
-    for expression in [
-        format!("st_contains(unhex('{point_4326}'), unhex('{point_3857}'))"),
-        format!("st_contains(st_point(1, 2), unhex('{collection}'))"),
-    ] {
-        assert_error(&ctx, &expression, "embedded SRID").await;
+    for name in ["st_contains", "st_intersects"] {
+        for expression in [
+            format!("{name}(unhex('{point_4326}'), unhex('{point_3857}'))"),
+            format!("{name}(st_point(1, 2), unhex('{collection}'))"),
+        ] {
+            assert_error(
+                &ctx,
+                &expression,
+                &format!("{name} does not accept WKB with an embedded SRID"),
+            )
+            .await;
+        }
     }
 }
 
@@ -914,6 +1002,7 @@ async fn spatial_functions_accept_mixed_wkb_member_byte_order() {
             &ctx,
             &[
                 &format!("st_contains(unhex('{hex}'), st_point(1,2))"),
+                &format!("st_intersects(st_point(1,2), unhex('{hex}'))"),
                 &format!(
                     "st_geomfromtext(st_astext(unhex('{hex}'))) = st_geomfromtext('{expected}')"
                 ),
@@ -968,6 +1057,18 @@ async fn spatial_functions_validate_geometry_types_and_coordinates() {
     .await;
     assert_error(
         &ctx,
+        "st_intersects(st_geomfromtext('POLYGON((0 0,4 0,0 4))'), st_point(1,1))",
+        "rings must be closed",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "st_intersects(st_geomfromtext('POLYGON((0 0,4 4,0 4,4 0,0 0))'), st_point(1,1))",
+        "st_intersects requires valid planar geometries",
+    )
+    .await;
+    assert_error(
+        &ctx,
         "st_geomfromtext('POLYGON(EMPTY,(0 0,4 0,0 4,0 0))')",
         "empty exterior ring",
     )
@@ -984,6 +1085,7 @@ async fn spatial_functions_accept_arrow_wkb_storage_types() {
             &[
                 &format!("st_astext({wkb}) = st_astext(st_point(1,2))"),
                 &format!("st_contains(st_point(1,2), {wkb})"),
+                &format!("st_intersects({wkb}, st_point(1,2))"),
             ],
         )
         .await;
@@ -1024,7 +1126,7 @@ async fn spatial_contains_uses_paimon_coordinate_system_rules() {
 }
 
 #[tokio::test]
-async fn spatial_contains_preserves_geometry_metadata_in_filters() {
+async fn spatial_predicates_preserve_geometry_metadata_in_filters() {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1049,7 +1151,7 @@ async fn spatial_contains_preserves_geometry_metadata_in_filters() {
         (
             "spherical",
             r#"{"crs":"OGC:CRS84","edges":"spherical"}"#,
-            "requires planar geometry",
+            "planar geometry",
         ),
     ] {
         let field = Field::new("g", DataType::Binary, false).with_metadata(HashMap::from([
@@ -1064,17 +1166,19 @@ async fn spatial_contains_preserves_geometry_metadata_in_filters() {
                 RecordBatch::try_new(schema, vec![geometries]).unwrap(),
             )
             .unwrap();
-        assert_error(
-            &ctx,
-            &format!("(SELECT count(*) FROM {table} WHERE st_contains(g, st_point(1,2)) IS TRUE)"),
-            expected,
-        )
-        .await;
+        for name in ["st_contains", "st_intersects"] {
+            assert_error(
+                &ctx,
+                &format!("(SELECT count(*) FROM {table} WHERE {name}(g, st_point(1,2)) IS TRUE)"),
+                &format!("{name} requires {expected}"),
+            )
+            .await;
+        }
     }
 }
 
 #[tokio::test]
-async fn spatial_contains_reuses_large_scalar_geometry() {
+async fn spatial_predicates_reuse_large_scalar_geometry() {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
@@ -1095,15 +1199,21 @@ async fn spatial_contains_reuses_large_scalar_geometry() {
     let line = format!("st_geomfromtext('LINESTRING({coordinates})')");
     // Points are inside the line, off the line, or null. Reversing the
     // arguments changes the result for the point in the line's interior.
-    let sql = format!(
-        "WITH points AS (SELECT st_point(x, CASE x WHEN 1 THEN 0 WHEN 2 THEN NULL ELSE 1 END) AS p FROM locations)
-         SELECT count(*) FROM points WHERE st_contains({line}, p) AND NOT st_contains(p, {line})"
-    );
-    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
-    assert_eq!(
-        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
-        ScalarValue::Int64(Some(1)),
-    );
+    for filter in [
+        format!("st_contains({line}, p) AND NOT st_contains(p, {line})"),
+        format!("st_intersects({line}, p)"),
+        format!("st_intersects(p, {line})"),
+    ] {
+        let sql = format!(
+            "WITH points AS (SELECT st_point(x, CASE x WHEN 1 THEN 0 WHEN 2 THEN NULL ELSE 1 END) AS p FROM locations)
+             SELECT count(*) FROM points WHERE {filter}"
+        );
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(1)),
+        );
+    }
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@ const GEOMETRY_COLLECTION: u32 = 7;
 #[derive(Clone, Copy)]
 pub(super) enum WkbUse {
     FormatText,
-    Containment,
+    SpatialPredicate(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -51,10 +51,10 @@ impl Header {
         let endianness = Endianness::try_from(order).map_err(invalid_wkb)?;
         let type_code = read_u32(data, endianness)?;
         let has_srid = type_code & EWKB_SRID != 0;
-        if has_srid && matches!(usage, WkbUse::Containment) {
-            return Err(DataFusionError::Execution(
-                "st_contains does not accept WKB with an embedded SRID".into(),
-            ));
+        if let (true, WkbUse::SpatialPredicate(name)) = (has_srid, usage) {
+            return Err(DataFusionError::Execution(format!(
+                "{name} does not accept WKB with an embedded SRID"
+            )));
         }
         let (kind, dimension) = if type_code & EWKB_FLAGS == 0 {
             (type_code % 1000, type_code / 1000)

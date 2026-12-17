@@ -47,11 +47,12 @@ use paimon::spec::{
 use paimon::table::Table;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
-use crate::filter_pushdown::analyze_filters;
+use crate::filter_pushdown::analyze_filters_with_spatial_envelope;
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 use crate::table::{
-    bucket_round_robin, datafusion_arrow_schema, datafusion_read_fields, PaimonTableProvider,
+    allows_spatial_envelope, bucket_round_robin, datafusion_arrow_schema, datafusion_read_fields,
+    PaimonTableProvider,
 };
 
 #[derive(Debug)]
@@ -218,12 +219,16 @@ impl ExtensionPlanner for VariantExtractionExtensionPlanner {
         // planning and never reaches here. Case-insensitive matching is offered
         // only through the direct ReadBuilder API (core / C / Python), not via SQL.
         let case_sensitive = true;
-        let filter_analysis =
-            analyze_filters(&node.filters, node.table.schema().fields(), case_sensitive);
+        let filter_analysis = analyze_filters_with_spatial_envelope(
+            &node.filters,
+            node.table.schema().fields(),
+            case_sensitive,
+            allows_spatial_envelope(&node.table),
+        );
         let mut read_builder = node.table.new_read_builder();
         read_builder.with_case_sensitive(case_sensitive);
         read_builder.with_read_type(node.read_type.clone());
-        if let Some(filter) = filter_analysis.pushed_predicate.clone() {
+        if let Some(filter) = filter_analysis.scan_predicate {
             read_builder.with_filter(filter);
         }
         let pushed_limit = node.fetch.filter(|_| !filter_analysis.requires_residual);
