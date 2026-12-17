@@ -149,6 +149,13 @@ struct FieldReadOptions {
     fm_options: FMReadOptions,
 }
 
+pub(super) fn sorted_file_meta(file_name: &str, bytes: &[u8]) -> Result<BTreeIndexMeta> {
+    BTreeIndexMeta::deserialize(bytes).map_err(|error| Error::DataInvalid {
+        message: format!("Invalid sorted global index metadata for file '{file_name}'"),
+        source: Some(Box::new(error)),
+    })
+}
+
 /// Multivalue files use the Bitmap reader but have their own fallback threshold.
 fn apply_multivalue_options(map: &mut HashMap<String, String>) {
     if let Some(value) = map.get("multivalue-index.fallback-scan-max-size").cloned() {
@@ -318,14 +325,9 @@ impl GlobalIndexScanner {
                     row_count,
                 }
             } else {
-                GlobalIndexEntryMeta::Sorted(BTreeIndexMeta::deserialize(index_meta).map_err(
-                    |error| Error::DataInvalid {
-                        message: format!(
-                            "Invalid sorted global index metadata for file '{}'",
-                            entry.index_file.file_name
-                        ),
-                        source: Some(Box::new(error)),
-                    },
+                GlobalIndexEntryMeta::Sorted(sorted_file_meta(
+                    &entry.index_file.file_name,
+                    index_meta,
                 )?)
             };
 

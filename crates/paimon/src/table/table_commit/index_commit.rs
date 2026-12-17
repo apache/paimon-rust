@@ -21,8 +21,32 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
+use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
+use crate::table::global_index_types::{
+    global_index_identity_type, sorted_run_key, sorted_run_type,
+};
 use std::borrow::Cow;
+
+mod sorted;
+use sorted::SortedRun;
+
+// Legacy Java wrote two zero lengths and a null flag for both all-null
+// files and empty keys. Without a build schema, nonempty keys cannot be
+// safely reinterpreted after type evolution.
+pub(super) fn legacy_sorted_file(file: &IndexFileMeta) -> bool {
+    let Some(meta) = &file.global_index_meta else {
+        return false;
+    };
+    sorted_run_type(&file.index_type).is_some()
+        && meta.source_meta.is_none()
+        && matches!(
+            meta.index_meta.as_deref(),
+            Some([0, 0, 0, 0, 0, 0, 0, 0, 0 | 1])
+        )
+        && file.row_count > 0
+        && meta.row_range_end.checked_sub(meta.row_range_start) == Some(file.row_count - 1)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum IndexChanges<'a> {
@@ -46,8 +70,33 @@ pub(super) enum IndexChanges<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexDomain {
+    /// One global row range may be split across several sorted index files.
     GlobalRowIds,
+    /// Direct writes without global row IDs keep the original overlap check.
+    DisjointRanges,
+    /// PK compaction validates its level-local sources separately.
     PrimaryKeyLevel,
+}
+
+impl IndexDomain {
+    pub(super) fn index_type(self, entry: &IndexManifestEntry) -> &str {
+        let kind = &entry.index_file.index_type;
+        match self {
+            Self::GlobalRowIds => global_index_identity_type(kind),
+            Self::DisjointRanges | Self::PrimaryKeyLevel => kind,
+        }
+    }
+
+    // Java looks up factories by their lowercase identifiers. Also accept
+    // older mixed-case entries when comparing a retirement with the manifest.
+    fn canonical_file(self, entry: &IndexManifestEntry) -> Cow<'_, IndexFileMeta> {
+        let file = &entry.index_file;
+        let mut result = Cow::Borrowed(file);
+        if self.index_type(entry) != file.index_type {
+            result.to_mut().index_type.make_ascii_lowercase();
+        }
+        result
+    }
 }
 
 pub(super) struct ResolvedIndexes {
@@ -56,6 +105,14 @@ pub(super) struct ResolvedIndexes {
 }
 
 impl TableCommit {
+    pub(super) fn direct_index_domain(&self) -> IndexDomain {
+        if self.row_tracking_enabled && self.table.schema().primary_keys().is_empty() {
+            IndexDomain::GlobalRowIds
+        } else {
+            IndexDomain::DisjointRanges
+        }
+    }
+
     pub(super) async fn resolve_indexes(
         &self,
         latest_snapshot: &Option<Snapshot>,
@@ -156,7 +213,20 @@ impl TableCommit {
                 }
             }
         }
-        let merged = Self::merge_index_entries(retained, &updates, IndexDomain::GlobalRowIds)?;
+        let domain = self.direct_index_domain();
+        let sorted_runs = domain.validate_added_global_index_overlap(&updates)?;
+        let mut merged = Self::merge_index_entries(retained, &updates, domain)?;
+        if domain == IndexDomain::GlobalRowIds {
+            self.check_sorted_index_coverage(
+                sorted_runs,
+                latest_snapshot,
+                data_entries,
+                &updates,
+                &previous,
+                &mut merged,
+            )
+            .await?;
+        }
         // Direct deletes capture index removals at planning time. A fast-forward
         // can replace the index manifest without advancing the snapshot ID.
         if let IndexChanges::Direct { base, .. } = changes {
@@ -206,6 +276,7 @@ impl TableCommit {
             .filter(|entry| entry.kind == FileKind::Delete)
             .collect::<Vec<_>>();
         let mut retired_centroids = Vec::new();
+        let mut retired_runs = HashSet::new();
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -216,8 +287,8 @@ impl TableCommit {
             // removal must not discard metadata-only row-id reassignment.
             let position = all.iter().position(|entry| {
                 if global_index {
-                    entry.index_file.index_type == deletion.index_file.index_type
-                        && entry.index_file.file_name == deletion.index_file.file_name
+                    entry.index_file.file_name == deletion.index_file.file_name
+                        && domain.index_type(entry) == domain.index_type(deletion)
                 } else {
                     same_index_file_entry(entry, deletion)
                 }
@@ -227,7 +298,7 @@ impl TableCommit {
                 if global_index
                     && (!same_index_partition(&previous.partition, &deletion.partition)
                         || previous.bucket != deletion.bucket
-                        || previous.index_file != deletion.index_file)
+                        || domain.canonical_file(previous) != domain.canonical_file(deletion))
                 {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -238,10 +309,14 @@ impl TableCommit {
                     });
                 }
                 let retired = all.remove(position);
-                if domain == IndexDomain::GlobalRowIds
+                if domain != IndexDomain::PrimaryKeyLevel
                     && Descriptor::is_wrapped(&retired.index_file)
                 {
                     retired_centroids.push(retired);
+                } else if domain == IndexDomain::GlobalRowIds {
+                    if let Some(key) = sorted_run_key(deletion) {
+                        retired_runs.insert(key);
+                    }
                 }
             } else if global_index {
                 return Err(crate::Error::DataInvalid {
@@ -263,11 +338,30 @@ impl TableCommit {
         if !retired_centroids.is_empty() {
             centroid_index::check_complete_retirement(&retired_centroids, &all)?;
         }
+        // Every rotated file advertises the whole row range. Leaving one
+        // behind would hide the missing rows from both scans and rebuilds.
+        if !retired_runs.is_empty() {
+            for entry in &all {
+                if sorted_run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Cannot partially delete a sorted global index run. File '{}' would remain.",
+                            entry.index_file.file_name
+                        ),
+                        source: None,
+                    });
+                }
+            }
+        }
 
         let additions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
-            .cloned()
+            .map(|entry| IndexManifestEntry {
+                index_file: domain.canonical_file(entry).into_owned(),
+                partition: entry.partition.clone(),
+                ..*entry
+            })
             .collect::<Vec<_>>();
         let new_hash_keys: HashSet<(Vec<u8>, i32)> = additions
             .iter()
@@ -281,9 +375,8 @@ impl TableCommit {
                 true
             }
         });
-        if domain == IndexDomain::GlobalRowIds {
-            Self::validate_global_index_overlap(&all, &additions)?;
-            Self::validate_added_global_index_overlap(&additions)?;
+        if domain != IndexDomain::PrimaryKeyLevel {
+            domain.validate_global_index_overlap(&all, &additions)?;
         }
         let mut dv_files = HashSet::new();
         let mut dv_names = HashSet::new();
@@ -292,11 +385,7 @@ impl TableCommit {
             .chain(&additions)
             .filter(|entry| entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
         {
-            let partition = if is_empty_partition(&entry.partition) {
-                &[][..]
-            } else {
-                entry.partition.as_slice()
-            };
+            let partition = partition_key(&entry.partition);
             if !dv_names.insert((partition, entry.bucket, entry.index_file.file_name.as_str())) {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -320,11 +409,28 @@ impl TableCommit {
         all.extend(additions);
         Ok(all)
     }
+}
 
+impl IndexDomain {
     pub(super) fn validate_global_index_overlap(
+        self,
         retained_entries: &[IndexManifestEntry],
         added_entries: &[IndexManifestEntry],
     ) -> Result<()> {
+        // Java identifies a file by type and basename even across external
+        // directories. Only new sorted files can introduce a new conflict.
+        let mut names = HashSet::new();
+        if self == Self::GlobalRowIds {
+            for entry in added_entries {
+                let file = &entry.index_file;
+                let Some(kind) = sorted_run_type(&file.index_type) else {
+                    continue;
+                };
+                if !names.insert((kind, file.file_name.as_str())) {
+                    return Err(duplicate_sorted_file(file));
+                }
+            }
+        }
         for retained in retained_entries {
             if retained.kind == FileKind::Delete {
                 continue;
@@ -332,6 +438,12 @@ impl TableCommit {
             let Some(retained_meta) = retained.index_file.global_index_meta.as_ref() else {
                 continue;
             };
+            if names.contains(&(
+                self.index_type(retained),
+                retained.index_file.file_name.as_str(),
+            )) {
+                return Err(duplicate_sorted_file(&retained.index_file));
+            }
             for added in added_entries {
                 if added.kind == FileKind::Delete {
                     continue;
@@ -340,7 +452,7 @@ impl TableCommit {
                     continue;
                 };
                 if retained_meta.index_field_id == added_meta.index_field_id
-                    && retained.index_file.index_type == added.index_file.index_type
+                    && self.index_type(retained) == self.index_type(added)
                     && same_extra_field_ids(
                         crate::table::centroid_index::index_identity_extra_fields(
                             &retained.index_file,
@@ -369,8 +481,9 @@ impl TableCommit {
     }
 
     pub(super) fn validate_added_global_index_overlap(
+        self,
         added_entries: &[IndexManifestEntry],
-    ) -> Result<()> {
+    ) -> Result<Vec<SortedRun<'_>>> {
         let mut added_entries = added_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
@@ -386,42 +499,66 @@ impl TableCommit {
             .collect::<Vec<_>>();
         added_entries.retain(|entry| !Descriptor::is_wrapped(&entry.index_file));
         added_entries.extend(routers);
-        for (left_index, left) in added_entries.iter().enumerate() {
-            if left.kind == FileKind::Delete {
-                continue;
-            }
-            let Some(left_meta) = left.index_file.global_index_meta.as_ref() else {
+        let mut by_index = HashMap::new();
+        for entry in added_entries {
+            let file = &entry.index_file;
+            let Some(meta) = &file.global_index_meta else {
+                if self == Self::GlobalRowIds && sorted_run_type(&file.index_type).is_some() {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Missing global index metadata for sorted index file '{}'",
+                            file.file_name
+                        ),
+                        source: None,
+                    });
+                }
                 continue;
             };
-            for right in added_entries.iter().skip(left_index + 1) {
-                if right.kind == FileKind::Delete {
-                    continue;
+            let identity = (
+                self.index_type(entry),
+                meta.index_field_id,
+                centroid_index::index_identity_extra_fields(file).unwrap_or_default(),
+            );
+            by_index
+                .entry(identity)
+                .or_insert_with(Vec::new)
+                .push((entry, meta));
+        }
+
+        let mut sorted_runs = Vec::new();
+        for mut files in by_index.into_values() {
+            files.sort_unstable_by_key(|(_, meta)| (meta.row_range_start, meta.row_range_end));
+            let mut previous: Option<(&IndexManifestEntry, &GlobalIndexMeta)> = None;
+            for run in files.chunk_by(|(_, a), (_, b)| {
+                a.row_range_start == b.row_range_start && a.row_range_end == b.row_range_end
+            }) {
+                let (first, meta) = run[0];
+                if let Some((left, left_meta)) = previous {
+                    if left_meta.row_range_end >= meta.row_range_start {
+                        return Err(global_index_overlap_error(left, left_meta, first, meta));
+                    }
                 }
-                let Some(right_meta) = right.index_file.global_index_meta.as_ref() else {
-                    continue;
-                };
-                if left_meta.index_field_id == right_meta.index_field_id
-                    && left.index_file.index_type == right.index_file.index_type
-                    && same_extra_field_ids(
-                        crate::table::centroid_index::index_identity_extra_fields(&left.index_file),
-                        crate::table::centroid_index::index_identity_extra_fields(
-                            &right.index_file,
-                        ),
-                    )
-                    && ranges_overlap(
-                        left_meta.row_range_start,
-                        left_meta.row_range_end,
-                        right_meta.row_range_start,
-                        right_meta.row_range_end,
-                    )
+                if self == Self::GlobalRowIds
+                    && sorted_run_type(&first.index_file.index_type).is_some()
                 {
-                    return Err(global_index_overlap_error(
-                        left, left_meta, right, right_meta,
-                    ));
+                    sorted_runs.push(SortedRun::prepare(run)?);
+                } else if let Some(&(other, other_meta)) = run.get(1) {
+                    return Err(global_index_overlap_error(first, meta, other, other_meta));
                 }
+                previous = Some((first, meta));
             }
         }
-        Ok(())
+        Ok(sorted_runs)
+    }
+}
+
+fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: format!(
+            "Duplicate global index file '{}' of type '{}'",
+            file.file_name, file.index_type
+        ),
+        source: None,
     }
 }
 

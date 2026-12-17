@@ -3023,10 +3023,24 @@ async fn incremental_build_splits_gap_around_mid_coverage_indexed_hole() {
     let name_field_id = find_index_field(&table, "name").unwrap().id();
     let hole_start = 4;
     let hole_end = 6;
+    let path = format!("{table_path}/index/btree-synthetic-hole.index");
+    let writer = table
+        .file_io()
+        .new_output(&path)
+        .unwrap()
+        .writer()
+        .await
+        .unwrap();
+    let mut writer =
+        crate::btree::BTreeIndexWriter::new(writer, 64, crate::btree::BlockCompressionType::None);
+    for (id, key) in [b"e", b"f", b"g"].into_iter().enumerate() {
+        writer.write(Some(key), id as i64).await.unwrap();
+    }
+    let bounds = writer.finish().await.unwrap().meta;
     let synthetic = IndexFileMeta {
         index_type: BTREE_GLOBAL_INDEX_TYPE.to_string(),
         file_name: "btree-synthetic-hole.index".to_string(),
-        file_size: 1,
+        file_size: table.file_io().get_status(&path).await.unwrap().size as i64,
         row_count: (hole_end - hole_start + 1),
         deletion_vectors_ranges: None,
         external_path: None,
@@ -3035,8 +3049,12 @@ async fn incremental_build_splits_gap_around_mid_coverage_indexed_hole() {
             row_range_end: hole_end,
             index_field_id: name_field_id,
             extra_field_ids: None,
-            source_meta: None,
-            index_meta: None,
+            source_meta: Some(
+                crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                    .unwrap()
+                    .serialize(),
+            ),
+            index_meta: Some(bounds.serialize()),
         }),
     };
     let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);

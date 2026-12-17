@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::spec::{FileKind, IndexManifestEntry};
 use crate::vindex::{
     is_vindex_index_type, DISKANN_IDENTIFIER, IVF_FLAT_IDENTIFIER, IVF_PQ_IDENTIFIER,
     IVF_RQ_IDENTIFIER, IVF_SQ_IDENTIFIER,
 };
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const BTREE_GLOBAL_INDEX_TYPE: &str = "btree";
 pub(crate) const BITMAP_GLOBAL_INDEX_TYPE: &str = "bitmap";
@@ -28,16 +30,70 @@ pub(crate) const FM_GLOBAL_INDEX_TYPE: &str = "fm";
 /// Java `NativeFullTextGlobalIndexerFactory.IDENTIFIER`.
 pub(crate) const FULL_TEXT_GLOBAL_INDEX_TYPE: &str = "full-text";
 
-pub(crate) fn normalize_sorted_global_index_type(index_type: &str) -> Option<&'static str> {
+/// The sorted indexes in which each source row has exactly one key (possibly null).
+pub(super) fn sorted_run_type(index_type: &str) -> Option<&'static str> {
     if index_type.eq_ignore_ascii_case(BTREE_GLOBAL_INDEX_TYPE) {
         Some(BTREE_GLOBAL_INDEX_TYPE)
     } else if index_type.eq_ignore_ascii_case(BITMAP_GLOBAL_INDEX_TYPE) {
         Some(BITMAP_GLOBAL_INDEX_TYPE)
-    } else if index_type.eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE) {
-        Some(MULTIVALUE_GLOBAL_INDEX_TYPE)
     } else {
         None
     }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SortedRunKey {
+    kind: &'static str,
+    field: i32,
+    extra_fields: Vec<i32>,
+    pub(super) partition: Vec<u8>,
+    pub(super) bucket: i32,
+    pub(super) range: (i64, i64),
+}
+
+pub(super) fn sorted_run_key(entry: &IndexManifestEntry) -> Option<SortedRunKey> {
+    let file = &entry.index_file;
+    let meta = file.global_index_meta.as_ref()?;
+    Some(SortedRunKey {
+        kind: sorted_run_type(&file.index_type)?,
+        field: meta.index_field_id,
+        extra_fields: meta.extra_field_ids.clone().unwrap_or_default(),
+        partition: super::source::partition_key(&entry.partition).to_vec(),
+        bucket: entry.bucket,
+        range: (meta.row_range_start, meta.row_range_end),
+    })
+}
+
+/// Only the sum of all pieces tells us whether a run depends on deletions.
+pub(super) fn sparse_sorted_runs<'a>(
+    entries: impl Iterator<Item = &'a IndexManifestEntry>,
+) -> HashSet<SortedRunKey> {
+    let mut counts = HashMap::new();
+    for entry in entries.filter(|entry| entry.kind == FileKind::Add) {
+        if let Some(key) = sorted_run_key(entry) {
+            *counts.entry(key).or_insert(0i128) += i128::from(entry.index_file.row_count);
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(key, count)| {
+            (count < i128::from(key.range.1) - i128::from(key.range.0) + 1).then_some(key)
+        })
+        .collect()
+}
+
+/// Use the same identity as the scanner for rotated BTree and Bitmap files.
+/// Other index layouts keep their own identifiers.
+pub(super) fn global_index_identity_type(index_type: &str) -> &str {
+    sorted_run_type(index_type).unwrap_or(index_type)
+}
+
+pub(crate) fn normalize_sorted_global_index_type(index_type: &str) -> Option<&'static str> {
+    sorted_run_type(index_type).or_else(|| {
+        index_type
+            .eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE)
+            .then_some(MULTIVALUE_GLOBAL_INDEX_TYPE)
+    })
 }
 
 pub(crate) fn normalize_queryable_global_index_type(index_type: &str) -> Option<&'static str> {
