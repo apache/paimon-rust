@@ -111,7 +111,7 @@ async fn partial_update_aggregate_delete_state_refuses_lossy_compaction() {
     for table in [&control, &rewritten] {
         write_batch(table, &update(Some(3), Some(30), None, 0)).await;
     }
-    assert_eq!(state(&control).await, vec![(Some(3), Some(20), None)]);
+    assert_eq!(state(&control).await, vec![(Some(3), Some(30), None)]);
     assert_eq!(state(&rewritten).await, state(&control).await);
 }
 
