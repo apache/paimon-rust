@@ -178,6 +178,56 @@ async fn delete_includes_rows_outside_rtree_coverage() {
 }
 
 #[tokio::test]
+async fn spatial_predicates_include_rows_outside_rtree_coverage_in_dml() {
+    for name in ["st_intersects", "st_contains"] {
+        let hit_predicate = format!("{name}(k, ST_Point(1, 2))");
+        let unindexed_only = format!("{name}(k, ST_Point(9, 9))");
+
+        let (_tmp, ctx, _) = setup("rtree").await;
+        // Row 5 is an unindexed match; row 6 matches only by bounding box.
+        exec(
+            &ctx,
+            "INSERT INTO paimon.test_db.t (id, k, value) VALUES
+                (5, ST_Point(9, 9), 50),
+                (6, ST_GeomFromText('LINESTRING(0 0, 4 4)'), 60)",
+        )
+        .await;
+        assert_eq!(
+            collect_id_value(&ctx, &format!("{ALL_ROWS} WHERE {hit_predicate}")).await,
+            [(2, 20)]
+        );
+        assert!(
+            collect_id_value(&ctx, &format!("{ALL_ROWS} WHERE {unindexed_only}"))
+                .await
+                .is_empty()
+        );
+
+        let update_hit = format!("UPDATE paimon.test_db.t SET value = 99 WHERE {hit_predicate}");
+        assert_eq!(dml_count(&ctx, &update_hit).await, 2);
+        let update_unindexed =
+            format!("UPDATE paimon.test_db.t SET value = 55 WHERE {unindexed_only}");
+        assert_eq!(dml_count(&ctx, &update_unindexed).await, 1);
+        assert_eq!(
+            collect_id_value(&ctx, ALL_ROWS).await,
+            [(1, 10), (2, 99), (3, 99), (4, 40), (5, 55), (6, 60)]
+        );
+        assert_eq!(
+            collect_id_value(&ctx, &format!("{ALL_ROWS} WHERE {hit_predicate}")).await,
+            [(2, 99)]
+        );
+
+        let delete_unindexed = format!("DELETE FROM paimon.test_db.t WHERE {unindexed_only}");
+        assert_eq!(dml_count(&ctx, &delete_unindexed).await, 1);
+        let delete_hit = format!("DELETE FROM paimon.test_db.t WHERE {hit_predicate}");
+        assert_eq!(dml_count(&ctx, &delete_hit).await, 2);
+        assert_eq!(
+            collect_id_value(&ctx, ALL_ROWS).await,
+            [(1, 10), (4, 40), (6, 60)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn update_uses_full_coverage_only_for_the_target_scan() {
     let (_tmp, ctx, _) = setup("btree").await;
     // LIMIT must pick the unindexed row, while the subquery still sees only id 2.

@@ -459,11 +459,12 @@ edge algorithm. Assignments copy the WKB bytes. The target column supplies the
 CRS and edge algorithm, so reproject the coordinates before inserting if needed.
 Equality compares WKB bytes, even across different CRSs.
 `ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
-default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
-applies the geometry containment predicate in a shared planar CRS. A point on
-the boundary alone is outside the containment predicate. Supply untagged WKB
-in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
-by `ST_Contains`.
+default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)` tests
+geometry containment and `ST_Intersects(a, b)` tests whether the geometries
+share any point. Boundary touches satisfy `ST_Intersects` and are insufficient
+for `ST_Contains` on their own. Both predicates require a shared planar CRS
+and reject WKB with embedded SRIDs. Supply untagged WKB in the same CRS as the
+other geometry.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -2180,8 +2181,10 @@ the column's coordinate system. Touching envelopes match. Empty geometries have
 no envelope but still match `IS NOT NULL`. SQL returns null for a null argument.
 The reader and writer use the [Apache Paimon R-tree V1 footer format](https://github.com/apache/paimon/blob/0e4aa2a7b7fd48dc4287e72e93e62400f577b1c4/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1).
 Drop and rebuild R-tree indexes written with the earlier header format before
-querying them with this version. Exact shape intersection requires a separate
-geometry predicate.
+querying them with this version. On Data Evolution tables, `ST_Intersects`
+and `ST_Contains` with a constant 2D planar geometry can use R-tree global
+indexes to prune by envelope while retaining exact geometry filtering.
+The scan skips indexed rows with disjoint envelopes before evaluating either predicate.
 
 Each build shard with source rows produces one R-tree file. Null and empty
 geometries count toward the shard size. The build stages envelopes on disk and
