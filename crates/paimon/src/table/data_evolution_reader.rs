@@ -246,7 +246,7 @@ impl DataEvolutionReader {
             .filter(|f| f.name() != ROW_ID_FIELD_NAME)
             .cloned()
             .collect();
-        let output_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let output_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
 
         // Widen predicate ROW inputs as well as extra top-level columns. The
         // root positions remain stable; project_output restores the original
@@ -281,7 +281,7 @@ impl DataEvolutionReader {
             }
             None => None,
         };
-        let wide_output_schema = crate::arrow::build_read_arrow_schema(&wide_read_type)?;
+        let wide_output_schema = crate::arrow::build_target_arrow_schema(&wide_read_type)?;
 
         Ok(Self {
             file_io,
@@ -1238,7 +1238,6 @@ impl DataEvolutionReader {
             &inline,
             SourcePlanReadContext {
                 table_fields: &self.table_fields,
-                partition_fields: &self.partition_fields,
                 read_row_id: self.row_id_index.is_some(),
                 row_ranges,
                 nested_enabled: file_nested
@@ -1286,7 +1285,7 @@ impl DataEvolutionReader {
         // Match the input cap so a LIMIT cannot resolve payloads for rows that
         // are only going to be discarded from the merge output.
         let merge_batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
-        let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
 
         Ok(try_stream! {
 
@@ -2127,18 +2126,6 @@ fn open_source_stream(
             .unwrap_or(std::slice::from_ref(&expected_range));
         let uncovered_ranges =
             crate::table::source::exclude_row_ranges(selected, bunch.logical_ranges());
-        if !uncovered_ranges.is_empty()
-            && read_fields.iter().any(|field| {
-                field.id() != SEQUENCE_NUMBER_FIELD_ID && !field.data_type().is_nullable()
-            })
-        {
-            return Err(Error::DataInvalid {
-                message: format!(
-                    "Cannot NULL-fill uncovered ranges {uncovered_ranges:?} for non-nullable BLOB field"
-                ),
-                source: None,
-            });
-        }
         // Even a single version can contain placeholders. The fallback
         // reader must resolve them when this bunch provides row tracking.
         if !uncovered_ranges.is_empty()
@@ -2187,7 +2174,7 @@ fn open_source_stream(
             range,
             read_fields,
         } => {
-            let schema = crate::arrow::build_read_arrow_schema(read_fields)?;
+            let schema = crate::arrow::build_target_arrow_schema(read_fields)?;
             let mut values = update_sequences(updates.clone(), range.clone(), row_ranges);
             let batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
             Ok(try_stream! {
@@ -2274,18 +2261,6 @@ fn open_source_stream(
                     let uncovered_ranges =
                         crate::table::source::exclude_row_ranges(ranges, &covered_ranges);
                     if !uncovered_ranges.is_empty() {
-                        if source
-                            .read_fields()
-                            .iter()
-                            .any(|field| !field.data_type().is_nullable())
-                        {
-                            return Err(Error::DataInvalid {
-                                message: format!(
-                                    "Cannot NULL-fill uncovered ranges {uncovered_ranges:?} for non-nullable vector field"
-                                ),
-                                source: None,
-                            });
-                        }
                         return read_vector_bunch_with_null_gaps_stream(
                             file_reader,
                             split,
@@ -2364,7 +2339,7 @@ fn read_vector_bunch_with_null_gaps_stream(
         }
     }
 
-    let target_schema = crate::arrow::build_read_arrow_schema(read_fields)?;
+    let target_schema = crate::arrow::build_target_arrow_schema(read_fields)?;
     let null_batch_size = batch_size.unwrap_or(1024).max(1);
     let split = split.clone();
 
@@ -2809,7 +2784,6 @@ struct SourcePlan {
 /// split, including when the declared partition type is NOT NULL.
 struct SourcePlanReadContext<'a> {
     table_fields: &'a [DataField],
-    partition_fields: &'a [DataField],
     read_row_id: bool,
     row_ranges: Option<&'a [RowRange]>,
     nested_enabled: bool,
@@ -2829,7 +2803,6 @@ fn build_source_plan(
         blob_descriptor_fields,
         SourcePlanReadContext {
             table_fields: read_type,
-            partition_fields: &[],
             read_row_id: false,
             row_ranges: None,
             nested_enabled: false,
@@ -2846,7 +2819,6 @@ fn build_source_plan_with_row_id_pushdown(
 ) -> crate::Result<SourcePlan> {
     let SourcePlanReadContext {
         table_fields,
-        partition_fields,
         read_row_id,
         row_ranges,
         nested_enabled,
@@ -2857,11 +2829,6 @@ fn build_source_plan_with_row_id_pushdown(
         .files
         .iter()
         .any(is_data_evolution_normal_file);
-    // Java reads a single BLOB file without the union planner. A missing
-    // ordinary column in this delta is NULL even when it is NOT NULL in the
-    // base table. Keep resolving the payload by field ID for multi-BLOB reads.
-    let single_blob = prepared_group.files.len() == 1
-        && is_blob_or_video_file_name(&prepared_group.files[0].file_name);
     let column_sequence = column_only
         && read_type
             .iter()
@@ -3195,19 +3162,6 @@ fn build_source_plan_with_row_id_pushdown(
             let field_offset = sources[source_idx].add_read_field(source_field.clone());
             column_plan.push(Some((source_idx, field_offset)));
             nested_plan.push(None);
-        } else if !single_blob
-            && !field.data_type().is_nullable()
-            && !partition_fields
-                .iter()
-                .any(|partition| partition.id() == field.id())
-        {
-            return Err(Error::DataInvalid {
-                message: format!(
-                    "Cannot read non-nullable field '{}' without a provider",
-                    field.name()
-                ),
-                source: None,
-            });
         } else {
             column_plan.push(None);
             nested_plan.push(None);
@@ -3873,7 +3827,8 @@ mod tests {
         );
         let other = DataField::new(3, "other".into(), DataType::Int(IntType::new()));
         let fields = vec![profile.clone(), other.clone()];
-        let schema = crate::arrow::build_read_arrow_schema(std::slice::from_ref(&profile)).unwrap();
+        let schema =
+            crate::arrow::build_target_arrow_schema(std::slice::from_ref(&profile)).unwrap();
         let ArrowDataType::Struct(children) = schema.field(0).data_type() else {
             unreachable!()
         };
@@ -3895,7 +3850,7 @@ mod tests {
             (
                 "other.parquet",
                 RecordBatch::try_new(
-                    crate::arrow::build_read_arrow_schema(&[other]).unwrap(),
+                    crate::arrow::build_target_arrow_schema(&[other]).unwrap(),
                     vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
                 )
                 .unwrap(),
@@ -3969,7 +3924,7 @@ mod tests {
                     for batch in batches {
                         assert_eq!(
                             batch.schema(),
-                            crate::arrow::build_read_arrow_schema(&projected).unwrap()
+                            crate::arrow::build_target_arrow_schema(&projected).unwrap()
                         );
                         let profile_at = usize::from(row_id_at == Some(0));
                         let values = batch
@@ -5072,7 +5027,7 @@ mod tests {
     }
 
     #[test]
-    fn test_row_id_pushdown_rejects_missing_non_nullable_provider() {
+    fn test_row_id_pushdown_leaves_missing_columns_for_arrow() {
         let files = vec![data_file("data.parquet", 0, 4, 1, None)];
         let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos = vec![resolved_info(vec![1])];
@@ -5085,23 +5040,20 @@ mod tests {
             ),
         ];
 
-        let err = build_source_plan_with_row_id_pushdown(
+        let plan = build_source_plan_with_row_id_pushdown(
             &prepared_group,
             &file_infos,
             &read_type,
             &HashSet::new(),
             SourcePlanReadContext {
                 table_fields: &read_type,
-                partition_fields: &[],
                 read_row_id: false,
                 row_ranges: Some(&[RowRange::new(0, 0)]),
                 nested_enabled: false,
             },
         )
-        .unwrap_err();
-
-        assert!(matches!(err, Error::DataInvalid { message, .. }
-                if message.contains("non-nullable field 'payload'")));
+        .unwrap();
+        assert_eq!(plan.column_plan, [Some((0, 0)), None]);
     }
 
     #[test]
@@ -5230,7 +5182,6 @@ mod tests {
             &HashSet::new(),
             SourcePlanReadContext {
                 table_fields: std::slice::from_ref(&map),
-                partition_fields: &[],
                 read_row_id: false,
                 row_ranges: None,
                 nested_enabled: false,
@@ -6336,7 +6287,7 @@ mod tests {
                         assert!(result
                             .unwrap_err()
                             .to_string()
-                            .contains("non-nullable BLOB"));
+                            .contains("Column 'payload' is declared as non-nullable"));
                         continue;
                     }
                     let batches = result.unwrap();
@@ -8817,7 +8768,7 @@ mod tests {
                     assert!(matches!(error, Error::DataInvalid { .. }));
                     assert!(error
                         .to_string()
-                        .contains("do not cover the requested row-ID range"));
+                        .contains("Column 'embedding' is declared as non-nullable"));
                     continue;
                 }
                 let batches = collected.unwrap();

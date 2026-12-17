@@ -135,7 +135,10 @@ fn extraction_type() -> DataType {
     )
 }
 
-async fn sparse_float_sidecar(paths: &[(&str, &str)], nullable: bool) -> RecordBatch {
+async fn sparse_float_sidecar(
+    paths: &[(&str, &str)],
+    nullable: bool,
+) -> paimon::Result<Vec<RecordBatch>> {
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("payload", DataType::Variant(VariantType::new()))
@@ -205,20 +208,19 @@ async fn sparse_float_sidecar(paths: &[(&str, &str)], nullable: bool) -> RecordB
     io.delete_file(&f.data_file_path(&format!("{}/bucket-0", table.location())))
         .await
         .unwrap();
-    let batches = builder
-        .new_read()
-        .unwrap()
-        .to_arrow(plan.splits())
-        .unwrap()
-        .try_collect::<Vec<_>>()
+    builder
+        .new_read()?
+        .to_arrow(plan.splits())?
+        .try_collect()
         .await
-        .unwrap();
-    concat_batches(&batches[0].schema(), &batches).unwrap()
 }
 
 #[tokio::test]
 async fn sparse_float_sidecar_same_source_distinct_projections() {
-    let batch = sparse_float_sidecar(&[("x_result", "$.x"), ("y_result", "$.y")], true).await;
+    let batches = sparse_float_sidecar(&[("x_result", "$.x"), ("y_result", "$.y")], true)
+        .await
+        .unwrap();
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(batch.num_rows(), 2);
     for (col, expected) in batch.columns().iter().zip([1.0, 2.0]) {
         let parent = col.as_any().downcast_ref::<StructArray>().unwrap();
@@ -237,16 +239,15 @@ async fn sparse_float_sidecar_same_source_distinct_projections() {
 }
 
 #[tokio::test]
-async fn sparse_float_sidecar_sql_null_with_nonnullable_extraction_type() {
-    let batch = sparse_float_sidecar(&[("payload", "$.x")], false).await;
-    let parent = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap();
-    assert_eq!(parent.len(), 2);
-    assert!(parent.is_valid(0));
-    assert!(parent.is_null(1));
+async fn sparse_float_sidecar_rejects_sql_null_for_required_extraction() {
+    let err = sparse_float_sidecar(&[("payload", "$.x")], false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Column 'payload' is declared as non-nullable"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

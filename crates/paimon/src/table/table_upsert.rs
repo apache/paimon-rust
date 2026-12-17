@@ -208,10 +208,7 @@ impl TableUpsert {
         batch: RecordBatch,
         append: bool,
     ) -> crate::Result<RecordBatch> {
-        let target = crate::arrow::build_write_arrow_schema(
-            self.table.schema().fields(),
-            &self.table.schema().core_options().file_format(),
-        )?;
+        let target = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let update_fields = super::data_evolution_fields::project_by_paths(
             self.table.schema().fields(),
             &self.update_columns,

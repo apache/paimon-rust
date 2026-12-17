@@ -243,7 +243,8 @@ async fn java_string_and_timestamp_casts_preserve_old_values_across_parquet_file
         .try_collect()
         .await
         .unwrap();
-    let expected_schema = paimon::arrow::build_read_arrow_schema(latest.schema().fields()).unwrap();
+    let expected_schema =
+        paimon::arrow::build_target_arrow_schema(latest.schema().fields()).unwrap();
     let mut rows = Vec::new();
     for batch in &batches {
         assert_eq!(batch.schema(), expected_schema);

@@ -53,7 +53,7 @@ use arrow_array::{Array, BooleanArray, Int8Array, RecordBatch, RecordBatchOption
 
 use async_stream::try_stream;
 use futures::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Reads primary-key table data files using sort-merge deduplication.
@@ -85,6 +85,7 @@ pub(crate) struct KeyValueReadConfig {
     pub primary_keys: Vec<String>,
     /// Full table keys also protect partition-PK fields from aggregation.
     pub table_primary_keys: Vec<String>,
+    pub delete_not_null_fields: Option<HashSet<String>>,
     pub merge_engine: MergeEngine,
     pub sequence_fields: Vec<String>,
     pub read_batch_size: usize,
@@ -305,6 +306,22 @@ pub(super) fn key_value_fields_extractor(
             .collect::<crate::Result<Vec<_>>>()?;
         key_value_data_schema_fields(file_fields, &names, sparse_update)
     }
+}
+
+pub(super) fn use_kv_value_fields(
+    fields: &mut [DataField],
+    required: Option<&HashSet<String>>,
+) -> crate::Result<()> {
+    if let Some(required) = required {
+        for field in fields {
+            if !field.data_type().is_nullable() && !required.contains(field.name()) {
+                *field = field
+                    .clone()
+                    .with_data_type(field.data_type().copy_with_nullable(true)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn key_value_data_schema_fields(
@@ -768,6 +785,12 @@ impl KeyValueFileReader {
         internal_read_type.push(seq_field);
         internal_read_type.push(value_kind_field);
         internal_read_type.extend(user_fields.clone());
+        // DELETE payloads can be absent until the merge selects a live row.
+        // The output batch below still uses the requested table schema.
+        use_kv_value_fields(
+            &mut internal_read_type,
+            self.config.delete_not_null_fields.as_ref(),
+        )?;
         let sparse_update = self.config.merge_engine == MergeEngine::SparseUpdate;
         if sparse_update
             && !user_fields
@@ -777,7 +800,7 @@ impl KeyValueFileReader {
             internal_read_type.push(storage_field());
         }
 
-        let internal_schema = crate::arrow::build_read_arrow_schema(&internal_read_type)?;
+        let internal_schema = crate::arrow::build_target_arrow_schema(&internal_read_type)?;
         let merge_input_schema = if self.include_file_levels {
             schema_with_level(internal_schema.as_ref())?
         } else {
@@ -785,7 +808,7 @@ impl KeyValueFileReader {
         };
 
         // Output schema: user's read_type order
-        let output_schema = crate::arrow::build_read_arrow_schema(&self.config.read_type)?;
+        let output_schema = crate::arrow::build_target_arrow_schema(&self.config.read_type)?;
 
         // Indices within internal_schema (offset 2 for _SEQ and _VK).
         let seq_index = 0;
@@ -888,7 +911,7 @@ impl KeyValueFileReader {
         let mut merge_output_fields: Vec<DataField> = Vec::new();
         merge_output_fields.extend(key_fields);
         merge_output_fields.extend(value_fields);
-        let merge_output_schema = crate::arrow::build_read_arrow_schema(&merge_output_fields)?;
+        let merge_output_schema = crate::arrow::build_target_arrow_schema(&merge_output_fields)?;
 
         Ok(try_stream! {
             for split_group in &split_groups {
@@ -2456,6 +2479,7 @@ mod tests {
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
+                delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
                 sequence_fields: Vec::new(),
                 read_batch_size: core_options.read_batch_size().unwrap(),
@@ -2577,6 +2601,7 @@ mod tests {
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
+                delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
                 sequence_fields: Vec::new(),
                 read_batch_size: core_options.read_batch_size().unwrap(),
@@ -2782,6 +2807,7 @@ mod tests {
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
+                delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
                 sequence_fields: core_options
                     .sequence_fields()
@@ -2875,6 +2901,7 @@ mod tests {
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
+                    delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
                     sequence_fields: Vec::new(),
                     read_batch_size: core_options.read_batch_size().unwrap(),
@@ -3147,6 +3174,7 @@ mod tests {
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
+                    delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
                     sequence_fields: Vec::new(),
                     read_batch_size: core_options.read_batch_size().unwrap(),
@@ -3252,6 +3280,7 @@ mod tests {
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
+                delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
                 sequence_fields: Vec::new(),
                 read_batch_size: core_options.read_batch_size().unwrap(),
@@ -3652,6 +3681,7 @@ mod tests {
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
+                    delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
                     sequence_fields: Vec::new(),
                     read_batch_size: core_options.read_batch_size().unwrap(),
@@ -3721,6 +3751,7 @@ mod tests {
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
+                delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
                 sequence_fields: Vec::new(),
                 read_batch_size: core_options.read_batch_size().unwrap(),

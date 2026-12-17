@@ -31,7 +31,7 @@ use super::format_partition::FormatTablePartitionPaths;
 use super::format_table_scan::supported_format_table_extension;
 use super::table_write::take_rows;
 use super::Table;
-use crate::arrow::build_write_arrow_schema;
+use crate::arrow::build_target_arrow_schema;
 use crate::arrow::format::text::TextCompression;
 use crate::arrow::format::{create_format_writer, with_write_resources, FormatFileWriter};
 use crate::resource::ResourceContext;
@@ -105,7 +105,7 @@ impl FormatTableWriter {
                 });
             }
         }
-        let full_schema = build_write_arrow_schema(schema.fields(), &format)?;
+        let full_schema = build_target_arrow_schema(schema.fields())?;
         let defaults = ColumnDefaults::new(schema.fields(), &full_schema, true)?;
         let partition_indices = schema
             .partition_keys()
@@ -214,8 +214,8 @@ impl FormatTableWriter {
             });
         }
         // Reject schema mistakes before entering the mutation/failure path.
-        let normalized = self.check_schema(batch)?;
-        let result = self.write_inner(normalized.as_ref().unwrap_or(batch)).await;
+        self.check_schema(batch)?;
+        let result = self.write_inner(batch).await;
         if result.is_err() {
             self.failed = true;
             self.close().await;
@@ -291,7 +291,7 @@ impl FormatTableWriter {
         Ok(())
     }
 
-    fn check_schema(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+    fn check_schema(&self, batch: &RecordBatch) -> Result<()> {
         let expected = self.full_schema.fields();
         let actual = batch.schema();
         if actual.fields().len() != expected.len() {
@@ -304,26 +304,8 @@ impl FormatTableWriter {
                 source: None,
             });
         }
-        let mut normalized = None;
         for (index, field) in expected.iter().enumerate() {
             let given = actual.field(index);
-            // A .row writer accepts the declared child nullability as well as
-            // the relaxed fields used for nested values in read batches.
-            if self.extension == ".row"
-                && field.name() == given.name()
-                && field.data_type() != given.data_type()
-            {
-                let logical = self.table.schema().fields()[index].data_type();
-                if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical)? {
-                    let columns = normalized.get_or_insert_with(|| batch.columns().to_vec());
-                    columns[index] = super::write_batch_normalize::normalize_write_field(
-                        batch.column(index),
-                        field,
-                        None,
-                    )?;
-                    continue;
-                }
-            }
             if field.name() != given.name() || field.data_type() != given.data_type() {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -338,16 +320,7 @@ impl FormatTableWriter {
                 });
             }
         }
-        normalized
-            .map(|columns| {
-                RecordBatch::try_new(self.full_schema.clone(), columns).map_err(|error| {
-                    crate::Error::DataInvalid {
-                        message: format!("Cannot normalize Format Table columns: {error}"),
-                        source: Some(Box::new(error)),
-                    }
-                })
-            })
-            .transpose()
+        Ok(())
     }
 
     fn project_data_columns(&self, batch: &RecordBatch) -> Result<RecordBatch> {

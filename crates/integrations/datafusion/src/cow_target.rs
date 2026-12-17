@@ -53,7 +53,7 @@ pub(crate) struct CowTargetTable {
 
 impl CowTargetTable {
     pub(crate) fn try_new(table: &Table, files: Arc<[FileInfo]>) -> DFResult<Self> {
-        let read_schema = paimon::arrow::build_read_arrow_schema(table.schema().fields())
+        let read_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
             .map_err(to_datafusion_error)?;
         let fields = read_schema.fields().iter().cloned().chain([
             Arc::new(Field::new(FILE, DataType::Int32, false)),

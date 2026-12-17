@@ -248,10 +248,7 @@ impl DataEvolutionWriter {
         matched: Vec<RecordBatch>,
         assignments: Vec<(String, super::UpdateAssignment)>,
     ) -> Result<()> {
-        let schema = crate::arrow::build_write_arrow_schema(
-            self.table.schema().fields(),
-            &self.table.schema().core_options().file_format(),
-        )?;
+        let schema = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let matched = matched
             .into_iter()
             .filter(|batch| batch.num_rows() > 0)
@@ -363,10 +360,6 @@ impl DataEvolutionWriter {
             .cloned()
             .collect::<Vec<_>>();
 
-        let write_schema = crate::arrow::build_write_arrow_schema(
-            &normal_fields,
-            &self.table.schema().core_options().file_format(),
-        )?;
         let result = async {
             for (&file_pos, matched_rows) in &file_matches {
                 let file_range = &file_index[file_pos];
@@ -465,7 +458,6 @@ impl DataEvolutionWriter {
                     .map(|(index, field)| {
                         apply_field_updates(
                             field,
-                            write_schema.field(index).data_type(),
                             field.name(),
                             original_batch.column(index),
                             &self.update_columns,
@@ -474,10 +466,13 @@ impl DataEvolutionWriter {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let updated_batch = RecordBatch::try_new(write_schema.clone(), new_columns)
-                    .map_err(|e| crate::Error::DataInvalid {
-                        message: format!("Failed to create updated batch: {e}"),
-                        source: None,
+                let write_schema = crate::arrow::build_target_arrow_schema(&normal_fields)?;
+                let updated_batch =
+                    RecordBatch::try_new(write_schema, new_columns).map_err(|e| {
+                        crate::Error::DataInvalid {
+                            message: format!("Failed to create updated batch: {e}"),
+                            source: None,
+                        }
                     })?;
 
                 writer
@@ -928,7 +923,6 @@ fn matched_column(batch: &RecordBatch, col: &str) -> Result<ArrayRef> {
 /// leaves remain available from the read batch but are absent from this file.
 fn apply_field_updates(
     write_field: &DataField,
-    target: &ArrowDataType,
     path: &str,
     original: &ArrayRef,
     update_columns: &[String],
@@ -936,11 +930,7 @@ fn apply_field_updates(
     matches: &[(usize, usize, usize)],
 ) -> Result<ArrayRef> {
     if update_columns.iter().any(|column| column == path) {
-        let updated = interleave_updated_leaf(path, original, matched_batches, matches)?;
-        // Readers allow runtime NULLs and relax nested field nullability.
-        // Restore the declared write layout, validating only visible children,
-        // before constructing a partial-column file with the table schema.
-        return super::write_batch_normalize::normalize_write_array(&updated, target);
+        return interleave_updated_leaf(path, original, matched_batches, matches);
     }
 
     let DataType::Row(row) = write_field.data_type() else {
@@ -956,14 +946,10 @@ fn apply_field_updates(
             message: format!("Expected ROW values for nested update '{path}'"),
             source: None,
         })?;
-    let ArrowDataType::Struct(fields) = target else {
-        unreachable!("ROW type must map to Arrow Struct")
-    };
     let children =
         row.fields()
             .iter()
-            .zip(fields)
-            .map(|(child, output)| {
+            .map(|child| {
                 let child_path = format!("{path}.{}", child.name());
                 let source_child = source.column_by_name(child.name()).ok_or_else(|| {
                     crate::Error::DataInvalid {
@@ -973,7 +959,6 @@ fn apply_field_updates(
                 })?;
                 apply_field_updates(
                     child,
-                    output.data_type(),
                     &child_path,
                     source_child,
                     update_columns,
@@ -982,19 +967,22 @@ fn apply_field_updates(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+    let ArrowDataType::Struct(fields) =
+        crate::arrow::paimon_type_to_arrow(write_field.data_type())?
+    else {
+        unreachable!("ROW type must map to Arrow Struct")
+    };
     let mut valid = (0..original.len())
         .map(|row| source.is_valid(row))
         .collect::<Vec<_>>();
     for &(offset, _, _) in matches {
         valid[offset] = true;
     }
-    let struct_array =
-        StructArray::try_new(fields.clone(), children, Some(NullBuffer::from(valid))).map_err(
-            |error| crate::Error::DataInvalid {
-                message: format!("Failed to build nested update '{path}': {error}"),
-                source: None,
-            },
-        )?;
+    let struct_array = StructArray::try_new(fields, children, Some(NullBuffer::from(valid)))
+        .map_err(|error| crate::Error::DataInvalid {
+            message: format!("Failed to build nested update '{path}': {error}"),
+            source: None,
+        })?;
     Ok(Arc::new(struct_array))
 }
 
@@ -1528,10 +1516,7 @@ impl DataEvolutionPartialWriter {
 
         let mut write_sets = Vec::new();
         if !normal_fields.is_empty() {
-            let schema = crate::arrow::build_write_arrow_schema(
-                &normal_fields,
-                &core_options.file_format(),
-            )?;
+            let schema = crate::arrow::build_target_arrow_schema(&normal_fields)?;
             write_sets.push(PartialWriteSet {
                 kind: PartialFileKind::Normal,
                 target_file_size: core_options.target_file_size(),
@@ -1930,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_row_updates_restore_declared_child_nullability() {
+    fn whole_row_updates_observe_declared_child_nullability() {
         let write_field = DataField::new(
             0,
             "value".into(),
@@ -1948,7 +1933,11 @@ mod tests {
                 validity.map(NullBuffer::from),
             ))
         };
-        let original = row(vec![Some("old"), Some("keep")], None::<Vec<bool>>);
+        let original: ArrayRef = Arc::new(StructArray::new(
+            vec![arrow_schema::Field::new("text", ArrowDataType::Utf8, false)].into(),
+            vec![Arc::new(StringArray::from(vec!["old", "keep"]))],
+            None,
+        ));
         let updates = RecordBatch::try_from_iter([
             (
                 "_ROW_ID",
@@ -1960,10 +1949,8 @@ mod tests {
             ),
         ])
         .unwrap();
-        let expected = crate::arrow::paimon_type_to_arrow(write_field.data_type()).unwrap();
         let result = apply_field_updates(
             &write_field,
-            &expected,
             "value",
             &original,
             &["value".into()],
@@ -1971,6 +1958,7 @@ mod tests {
             &[(0, 0, 0), (1, 0, 1)],
         )
         .unwrap();
+        let expected = crate::arrow::paimon_type_to_arrow(write_field.data_type()).unwrap();
         assert_eq!(result.data_type(), &expected);
         let result = result.as_any().downcast_ref::<StructArray>().unwrap();
         assert!(result.is_null(0));
@@ -1983,8 +1971,7 @@ mod tests {
                 .value(1),
             "中文"
         );
-        // Required children are enforced for a visible ROW, including when
-        // Arrow's runtime read type had relaxed their nullability.
+        // Only a NULL parent may mask a NULL in a required child.
         let invalid = RecordBatch::try_from_iter([
             ("_ROW_ID", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
             ("value", row(vec![None], None::<Vec<bool>>)),
@@ -1992,7 +1979,6 @@ mod tests {
         .unwrap();
         assert!(apply_field_updates(
             &write_field,
-            &expected,
             "value",
             &original,
             &["value".into()],

@@ -411,7 +411,7 @@ pub(crate) fn build_blob_array_batch(
             });
         }
     };
-    let mut builder = ListBuilder::new(LargeBinaryBuilder::new()).with_field(element_field);
+    let mut builder = ListBuilder::new(LargeBinaryBuilder::new());
     for value in values {
         match value {
             BlobReadValue::Array(elements) => {
@@ -433,11 +433,15 @@ pub(crate) fn build_blob_array_batch(
         }
     }
 
-    let columns: Vec<ArrayRef> = vec![Arc::new(builder.finish())];
-    RecordBatch::try_new(target_schema.clone(), columns).map_err(|e| Error::UnexpectedError {
-        message: format!("Failed to build ARRAY<BLOB> RecordBatch: {e}"),
-        source: Some(Box::new(e)),
-    })
+    // ListBuilder::finish panics on a NULL in a required element field.
+    // Apply the declared field with try_new so readers return an Arrow error.
+    let (_, offsets, elements, nulls) = builder.finish().into_parts();
+    arrow_array::ListArray::try_new(element_field, offsets, elements, nulls)
+        .and_then(|list| RecordBatch::try_new(target_schema.clone(), vec![Arc::new(list)]))
+        .map_err(|e| Error::UnexpectedError {
+            message: format!("Failed to build ARRAY<BLOB> RecordBatch: {e}"),
+            source: Some(Box::new(e)),
+        })
 }
 
 pub(crate) fn build_blob_map_batch(
@@ -3275,6 +3279,19 @@ mod tests {
             second.read_positions(&[0]).await.unwrap().as_slice(),
             [BlobReadValue::Value(bytes)] if bytes.as_ref() == value
         ));
+    }
+
+    #[test]
+    fn required_blob_array_elements_return_an_error_on_null() {
+        let ty = DataType::Array(ArrayType::new(DataType::Blob(BlobType::with_nullable(
+            false,
+        ))));
+        let schema = build_target_arrow_schema(&[DataField::new(0, "blobs".into(), ty)]).unwrap();
+        let err =
+            build_blob_array_batch(&schema, vec![BlobReadValue::Array(vec![None])]).unwrap_err();
+        assert!(err.to_string().contains("Non-nullable field"), "{err}");
+        let batch = build_blob_array_batch(&schema, vec![BlobReadValue::Null]).unwrap();
+        assert!(batch.column(0).is_null(0));
     }
 
     #[tokio::test]

@@ -490,6 +490,25 @@ impl Table {
         &self.schema
     }
 
+    /// Java PrimaryKeyFileStoreTable permits deduplication DELETEs to omit
+    /// non-key values. Only the physical KV row uses this relaxed declaration.
+    fn delete_not_null_fields(&self) -> Result<Option<HashSet<String>>> {
+        let schema = self.schema();
+        let options = schema.core_options();
+        if schema.primary_keys().is_empty()
+            || options.merge_engine()? != crate::spec::MergeEngine::Deduplicate
+            || schema
+                .partition_keys()
+                .iter()
+                .any(|field| !schema.primary_keys().contains(field))
+        {
+            return Ok(None);
+        }
+        let mut fields: HashSet<_> = schema.primary_keys().iter().cloned().collect();
+        fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
+        Ok(Some(fields))
+    }
+
     pub(crate) fn data_fields_extractor(
         &self,
     ) -> impl Fn(&[DataField]) -> Result<Vec<DataField>> + Send + Sync + 'static {

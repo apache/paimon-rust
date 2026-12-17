@@ -23,7 +23,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
+
+
+def test_read_arrow_schema_preserves_declared_nullability():
+    fields = [
+        {"id": 0, "name": "id", "type": "INT NOT NULL"},
+        {"id": 1, "name": "items", "type": {"type": "ARRAY", "element": "INT NOT NULL"}},
+    ]
+    schema = read_arrow_schema(json.dumps(fields))
+    assert not schema.field("id").nullable
+    assert schema.field("items").nullable
+    assert not schema.field("items").type.value_field.nullable
 
 
 def _make_table_with_data(warehouse):

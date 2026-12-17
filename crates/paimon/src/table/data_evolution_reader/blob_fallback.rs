@@ -160,7 +160,7 @@ pub(super) fn read(
     verify_crc: bool,
     anchor_deletion_vector: Option<DeletionVectorContext>,
 ) -> crate::Result<ArrowRecordBatchStream> {
-    let output_schema = crate::arrow::build_read_arrow_schema(&read_fields)?;
+    let output_schema = crate::arrow::build_target_arrow_schema(&read_fields)?;
     let sequence_index = read_fields
         .iter()
         .position(|f| f.id() == SEQUENCE_NUMBER_FIELD_ID);
@@ -179,7 +179,7 @@ pub(super) fn read(
         });
     }
 
-    let target_schema = crate::arrow::build_read_arrow_schema(&read_fields)?;
+    let target_schema = crate::arrow::build_target_arrow_schema(&read_fields)?;
     // For metadata-only reads the BLOB index distinguishes placeholders
     // from NULLs and values, even for arrays and maps. Skip payload I/O.
     let blob_as_descriptor = blob_as_descriptor || sequence_only;

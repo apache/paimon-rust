@@ -41,7 +41,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_cast::cast;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Fields};
 
-use crate::arrow::{paimon_type_to_arrow_for_read, CastExecutor};
+use crate::arrow::{paimon_type_to_arrow, CastExecutor};
 use crate::spec::{
     is_variant_extraction_row_type, map_selected_keys, DataField, DataType, MapType, RowType,
 };
@@ -187,8 +187,7 @@ pub(crate) fn selected_map_to_row(
             field.data_type(),
         )?);
     }
-    let ArrowDataType::Struct(fields) =
-        paimon_type_to_arrow_for_read(&DataType::Row(row_type.clone()))?
+    let ArrowDataType::Struct(fields) = paimon_type_to_arrow(&DataType::Row(row_type.clone()))?
     else {
         unreachable!()
     };
@@ -259,7 +258,7 @@ pub(crate) fn evolve_column(
     if matches!(source_type, DataType::Decimal(_))
         && matches!(source.data_type(), ArrowDataType::Decimal256(_, _))
     {
-        let source_arrow = paimon_type_to_arrow_for_read(source_type)?;
+        let source_arrow = paimon_type_to_arrow(source_type)?;
         let normalized = arrow_cast::cast_with_options(
             source,
             &source_arrow,
@@ -274,7 +273,7 @@ pub(crate) fn evolve_column(
         })?;
         return evolve_column(&normalized, source_type, target_type);
     }
-    let target_arrow = paimon_type_to_arrow_for_read(target_type)?;
+    let target_arrow = paimon_type_to_arrow(target_type)?;
     // Arrow equality alone is NOT enough to skip the walk: `paimon_type_to_arrow`
     // drops field ids, so a nested child that was dropped and re-added under the
     // same name and type produces an identical Arrow struct while carrying a
@@ -580,7 +579,8 @@ fn evolve_struct(
     let mut fields: Vec<Arc<ArrowField>> = Vec::with_capacity(target_row.fields().len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_row.fields().len());
     for target_field in target_row.fields() {
-        let field = super::paimon_arrow_field(target_field.name(), target_field.data_type(), true)?;
+        let field =
+            super::paimon_type_to_arrow_field(target_field.name(), target_field.data_type())?;
 
         // Pair by id (Java: `createIndexMapping` over the ROW's fields).
         let source_field = source_row
@@ -639,7 +639,10 @@ fn evolve_list(
     let list = visible_list(source)?;
 
     let values = evolve_column(list.values(), source_element, target_element)?;
-    let element_field = Arc::new(super::paimon_arrow_field("element", target_element, true)?);
+    let element_field = Arc::new(super::paimon_type_to_arrow_field(
+        "element",
+        target_element,
+    )?);
     let evolved = ListArray::try_new(
         element_field,
         list.offsets().clone(),
@@ -841,8 +844,8 @@ fn evolve_map(
         &map,
         keys,
         values,
-        super::paimon_arrow_field("key", target_map.key_type(), true)?.with_nullable(false),
-        super::paimon_arrow_field("value", target_map.value_type(), true)?,
+        super::paimon_type_to_arrow_field("key", target_map.key_type())?.with_nullable(false),
+        super::paimon_type_to_arrow_field("value", target_map.value_type())?,
     )
 }
 
@@ -867,7 +870,7 @@ fn evolve_multiset(
         &map,
         elements,
         counts,
-        super::paimon_arrow_field("key", target_element, true)?.with_nullable(false),
+        super::paimon_type_to_arrow_field("key", target_element)?.with_nullable(false),
         ArrowField::new("value", ArrowDataType::Int32, false),
     )
 }
@@ -1130,10 +1133,7 @@ mod tests {
 
         // The rebuilt struct must match the type the read schema declares, or
         // RecordBatch assembly would reject it.
-        assert_eq!(
-            out.data_type(),
-            &paimon_type_to_arrow_for_read(&target).unwrap()
-        );
+        assert_eq!(out.data_type(), &paimon_type_to_arrow(&target).unwrap());
         let evolved = as_struct(&out);
         assert_eq!(
             evolved.column_names(),
@@ -1250,10 +1250,7 @@ mod tests {
 
         let ts6 = DataType::Timestamp(TimestampType::new(6).unwrap());
         let micros = evolve_column(&source, &source_type, &ts6).unwrap();
-        assert_eq!(
-            micros.data_type(),
-            &paimon_type_to_arrow_for_read(&ts6).unwrap()
-        );
+        assert_eq!(micros.data_type(), &paimon_type_to_arrow(&ts6).unwrap());
         let micros = micros
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
@@ -1299,7 +1296,7 @@ mod tests {
                     Some((i64::from(i32::MAX) + 3) * ticks),
                     None,
                 ]));
-                let source = cast(&raw, &paimon_type_to_arrow_for_read(&source_type).unwrap())
+                let source = cast(&raw, &paimon_type_to_arrow(&source_type).unwrap())
                     .unwrap()
                     .slice(1, 6);
                 let out =
@@ -1342,7 +1339,7 @@ mod tests {
             field(2, "text", string_type()),
         ]);
         let to = row(vec![field(1, "clock", ts.clone()), field(2, "text", ts)]);
-        let ArrowDataType::Struct(fields) = paimon_type_to_arrow_for_read(&from).unwrap() else {
+        let ArrowDataType::Struct(fields) = paimon_type_to_arrow(&from).unwrap() else {
             unreachable!()
         };
         let input: ArrayRef = Arc::new(StructArray::new(
@@ -1354,10 +1351,7 @@ mod tests {
             None,
         ));
         let result = evolve_column(&input, &from, &to).unwrap();
-        assert_eq!(
-            result.data_type(),
-            &paimon_type_to_arrow_for_read(&to).unwrap()
-        );
+        assert_eq!(result.data_type(), &paimon_type_to_arrow(&to).unwrap());
         for column in result.as_struct().columns() {
             assert_eq!(column.as_ref(), &TimestampSecondArray::from(vec![45_296]));
         }
@@ -1456,7 +1450,7 @@ mod tests {
             };
             let raw: ArrayRef =
                 Arc::new(Int64Array::from(vec![Some(i64::MAX), Some(i64::MIN), None]));
-            let source = cast(&raw, &paimon_type_to_arrow_for_read(&source_type).unwrap()).unwrap();
+            let source = cast(&raw, &paimon_type_to_arrow(&source_type).unwrap()).unwrap();
             let output =
                 evolve_column(&source, &source_type, &DataType::BigInt(BigIntType::new())).unwrap();
             assert_eq!(
@@ -1539,7 +1533,7 @@ mod tests {
                 )
             };
             let raw: ArrayRef = Arc::new(Int64Array::from(raw));
-            let leaf = cast(&raw, &paimon_type_to_arrow_for_read(&source_type).unwrap()).unwrap();
+            let leaf = cast(&raw, &paimon_type_to_arrow(&source_type).unwrap()).unwrap();
             let validity = Some(NullBuffer::from(vec![true, false, true]));
             let values = |array: &ArrayRef| {
                 cast(array, &ArrowDataType::Int64)
@@ -1553,8 +1547,7 @@ mod tests {
 
             let source_row = row(vec![field(11, "v", source_type.clone())]);
             let target_row = row(vec![field(11, "v", target_type.clone())]);
-            let ArrowDataType::Struct(fields) = paimon_type_to_arrow_for_read(&source_row).unwrap()
-            else {
+            let ArrowDataType::Struct(fields) = paimon_type_to_arrow(&source_row).unwrap() else {
                 panic!()
             };
             let source: ArrayRef = Arc::new(
@@ -1910,7 +1903,7 @@ mod tests {
 
         assert_eq!(
             out.data_type(),
-            &paimon_type_to_arrow_for_read(&target_type).unwrap()
+            &paimon_type_to_arrow(&target_type).unwrap()
         );
         let list = out
             .as_any()
@@ -1978,7 +1971,7 @@ mod tests {
 
         assert_eq!(
             out.data_type(),
-            &paimon_type_to_arrow_for_read(&target_type).unwrap()
+            &paimon_type_to_arrow(&target_type).unwrap()
         );
         let map = out
             .as_any()
@@ -2175,13 +2168,15 @@ mod tests {
     }
 
     #[test]
-    fn read_schema_allows_decimal_overflow_nulls_without_relaxing_writes() {
+    fn decimal_overflow_respects_array_element_nullability() {
         let source_type = DataType::Array(ArrayType::new(DataType::Decimal(
             DecimalType::with_nullable(false, 6, 3).unwrap(),
         )));
-        let target_type = DataType::Array(ArrayType::new(DataType::Decimal(
-            DecimalType::with_nullable(false, 3, 2).unwrap(),
-        )));
+        let target = |nullable| {
+            DataType::Array(ArrayType::new(DataType::Decimal(
+                DecimalType::with_nullable(nullable, 3, 2).unwrap(),
+            )))
+        };
         let source: ArrayRef = Arc::new(
             ListArray::try_new(
                 Arc::new(ArrowField::new(
@@ -2199,8 +2194,9 @@ mod tests {
             )
             .unwrap(),
         );
-        let output = evolve_column(&source, &source_type, &target_type).unwrap();
-        output.to_data().validate_full().unwrap();
+        let error = evolve_column(&source, &source_type, &target(false)).unwrap_err();
+        assert!(error.to_string().contains("Non-nullable field"), "{error}");
+        let output = evolve_column(&source, &source_type, &target(true)).unwrap();
         let list = output.as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(
             list.values()
@@ -2211,14 +2207,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![None, Some(100)]
         );
-        let fields = vec![field(1, "value", target_type)];
-        let read_schema = crate::arrow::build_read_arrow_schema(&fields).unwrap();
-        arrow_array::RecordBatch::try_new(read_schema, vec![output]).unwrap();
-        let write_schema = crate::arrow::build_target_arrow_schema(&fields).unwrap();
-        let ArrowDataType::List(child) = write_schema.field(0).data_type() else {
-            panic!()
-        };
-        assert!(!child.is_nullable());
     }
 
     #[test]
@@ -2268,7 +2256,7 @@ mod tests {
         ] {
             assert_eq!(
                 output.data_type(),
-                &paimon_type_to_arrow_for_read(target.data_type()).unwrap()
+                &paimon_type_to_arrow(target.data_type()).unwrap()
             );
             let rows = as_struct(&output);
             assert_eq!(
@@ -2292,7 +2280,7 @@ mod tests {
         let fresh = evolve_field(&raw, &source_field, &target).unwrap();
         assert_eq!(
             fresh.data_type(),
-            &paimon_type_to_arrow_for_read(target.data_type()).unwrap()
+            &paimon_type_to_arrow(target.data_type()).unwrap()
         );
     }
 
@@ -2355,7 +2343,7 @@ mod tests {
     fn spatial_children_only_render_when_null() {
         let geo = DataType::Geometry(crate::spec::GeometryType::new("EPSG:4326").unwrap());
         let from = row(vec![field(1, "shape", geo)]);
-        let ArrowDataType::Struct(fields) = paimon_type_to_arrow_for_read(&from).unwrap() else {
+        let ArrowDataType::Struct(fields) = paimon_type_to_arrow(&from).unwrap() else {
             unreachable!()
         };
         let input = |value| -> ArrayRef {
@@ -2391,7 +2379,7 @@ mod tests {
             DataType::BigInt(BigIntType::new()),
             string_type(),
         ));
-        let array = new_null_array(&paimon_type_to_arrow_for_read(&from).unwrap(), 1);
+        let array = new_null_array(&paimon_type_to_arrow(&from).unwrap(), 1);
         assert!(matches!(
             evolve_column(&array, &from, &to),
             Err(crate::Error::Unsupported { message }) if message.contains("key types")
@@ -2517,7 +2505,7 @@ mod tests {
 
         assert_eq!(
             out.data_type(),
-            &paimon_type_to_arrow_for_read(&target_type).unwrap()
+            &paimon_type_to_arrow(&target_type).unwrap()
         );
         let list = out
             .as_any()
@@ -2557,7 +2545,7 @@ mod tests {
 
         assert_eq!(
             out.data_type(),
-            &paimon_type_to_arrow_for_read(&source_type).unwrap(),
+            &paimon_type_to_arrow(&source_type).unwrap(),
             "the layout must be normalized to the Paimon ARRAY's Arrow type"
         );
         assert_eq!(out.len(), 2);

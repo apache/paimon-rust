@@ -1253,7 +1253,7 @@ mod tests {
             124
         );
         // Preserve the original input value type until the row-ID updater
-        // casts against the actual read layout, including its nullability.
+        // casts it to the declared type.
         assert_eq!(entries.column(1).data_type(), &DataType::Utf8);
         assert!(normalize_blob_write_field(&normalized[0].1, &expected).is_err());
     }

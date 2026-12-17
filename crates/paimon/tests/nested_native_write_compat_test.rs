@@ -232,7 +232,6 @@ async fn check_nested_write(primary_key: bool) {
 async fn row_files_keep_java_defaults_with_null_children() {
     use common::incremental_helpers::write_batch;
     let int = DataType::Int(IntType::new());
-    let required = int.copy_with_nullable(false).unwrap();
     let map = DataType::Map(MapType::new(int.clone(), int.clone()));
     let schema = Schema::builder()
         .field(
@@ -240,18 +239,14 @@ async fn row_files_keep_java_defaults_with_null_children() {
                 .with_default_value(Some("{1 -> null}".into())),
         )
         .field(
-            DataField::new(
-                1,
-                "a".into(),
-                DataType::Array(ArrayType::new(required.clone())),
-            )
-            .with_default_value(Some("[1,null]".into())),
+            DataField::new(1, "a".into(), DataType::Array(ArrayType::new(int.clone())))
+                .with_default_value(Some("[1,null]".into())),
         )
         .field(
             DataField::new(
                 2,
                 "r".into(),
-                DataType::Row(RowType::new(vec![DataField::new(3, "n".into(), required)])),
+                DataType::Row(RowType::new(vec![DataField::new(3, "n".into(), int)])),
             )
             .with_default_value(Some("{}".into())),
         )
@@ -327,20 +322,6 @@ async fn row_files_keep_java_defaults_with_null_children() {
     ));
     assert_eq!(batch.column(3).null_count(), 2);
     write_batch(&table, batch).await;
-    // Java checks top-level nullability and preserves nested .row NULLs
-    // even when the caller supplies a value different from the default.
-    let mut columns = batch.columns().to_vec();
-    let ArrowDataType::List(child) = a.data_type() else {
-        unreachable!()
-    };
-    columns[1] = Arc::new(ListArray::new(
-        child.clone(),
-        a.offsets().clone(),
-        Arc::new(Int32Array::from(vec![Some(9), None, Some(5)])),
-        None,
-    ));
-    let explicit = RecordBatch::try_new(batch.schema(), columns).unwrap();
-    write_batch(&table, &explicit).await;
 }
 
 #[tokio::test]

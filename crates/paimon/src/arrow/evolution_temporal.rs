@@ -313,7 +313,7 @@ mod tests {
                 let actual = time_to_timestamp(&time, &target, &zone).unwrap();
                 assert_eq!(
                     actual.data_type(),
-                    &crate::arrow::paimon_type_to_arrow_for_read(&target).unwrap()
+                    &crate::arrow::paimon_type_to_arrow(&target).unwrap()
                 );
                 let expected = if precision == 0 {
                     millis / 1_000

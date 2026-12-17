@@ -91,7 +91,6 @@ impl WriteProjection {
         table_fields: &[DataField],
         input_fields: &[DataField],
         defaults: &ColumnDefaults,
-        format: &str,
     ) -> Result<Self> {
         let indices = input_fields
             .iter()
@@ -122,7 +121,7 @@ impl WriteProjection {
         let mut fields = table_fields.to_vec();
         fields.push(storage_field());
         Ok(Self {
-            schema: crate::arrow::build_write_arrow_schema(&fields, format)?,
+            schema: crate::arrow::build_target_arrow_schema(&fields)?,
             input_indices,
             metadata: write_metadata(input_fields)?,
         })

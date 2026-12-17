@@ -21,11 +21,9 @@
 //! `org.apache.paimon.format.row.RowFormatWriter` in paimon-java.
 
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
-#[cfg(test)]
-use crate::arrow::build_target_arrow_schema;
 use crate::arrow::{
-    build_read_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_arrow_field,
-    paimon_type_to_arrow, variant_arrow_type,
+    build_target_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_type_to_arrow,
+    paimon_type_to_arrow_field, variant_arrow_type,
 };
 use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileFormatMetadataCacheContext, FileRead, FileWrite, OutputFile};
@@ -414,7 +412,7 @@ impl FormatFileReader for RowFormatReader {
                 FloatProjectionState::new(keys.clone(), strict.clone()),
             );
         }
-        let schema = build_read_arrow_schema(&output_fields)?;
+        let schema = build_target_arrow_schema(&output_fields)?;
         let row_type = read_fields.to_vec();
         let batch_size = batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
 
@@ -1596,7 +1594,7 @@ impl ColumnBuilder {
                     })?,
             ),
             DataType::Array(a) => Self::Array {
-                field: Arc::new(paimon_arrow_field("element", a.element_type(), true)?),
+                field: Arc::new(paimon_type_to_arrow_field("element", a.element_type())?),
                 offsets: vec![0],
                 validities: Vec::with_capacity(capacity),
                 values: Box::new(ColumnBuilder::new(a.element_type(), capacity)?),
@@ -1608,8 +1606,7 @@ impl ColumnBuilder {
                     DataType::Multiset(m) => (m.element_type(), &count),
                     _ => unreachable!(),
                 };
-                let ArrowDataType::Map(entries_field, sorted) =
-                    crate::arrow::paimon_type_to_arrow_for_read(data_type)?
+                let ArrowDataType::Map(entries_field, sorted) = paimon_type_to_arrow(data_type)?
                 else {
                     unreachable!("MAP and MULTISET use Arrow Map")
                 };
@@ -2105,7 +2102,7 @@ fn append_binary_value(
 fn arrow_fields_for_row(fields: &[DataField]) -> crate::Result<Fields> {
     let fields = fields
         .iter()
-        .map(|field| paimon_arrow_field(field.name(), field.data_type(), true).map(Arc::new))
+        .map(|field| paimon_type_to_arrow_field(field.name(), field.data_type()).map(Arc::new))
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(fields.into())
 }
@@ -3983,7 +3980,7 @@ mod tests {
             let err = decode_row_block(
                 &block,
                 fields,
-                build_read_arrow_schema(fields).unwrap(),
+                build_target_arrow_schema(fields).unwrap(),
                 &[0],
             )
             .unwrap_err();

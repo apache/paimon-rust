@@ -343,8 +343,8 @@ impl ManagedBlobReadPlan {
                     })?;
                     let source_fields = indices.iter()
                         .map(|index| self.scan_fields[*index].clone()).collect::<Vec<_>>();
-                    let schema = crate::arrow::build_read_arrow_schema(&self.output_fields)?;
-                    let schema = super::row_sidecar::propagate_blob_data(&schema, &output);
+                    let schema = crate::arrow::build_target_arrow_schema(&self.output_fields)?;
+                    let schema = super::data_file_reader::projected_schema(&schema, &output);
                     yield super::data_file_reader::project_residual_output(
                         output, &source_fields, &self.output_fields, schema,
                     )?;
@@ -901,7 +901,7 @@ mod tests {
             "profile".into(),
             DataType::Row(RowType::new(vec![label])),
         )];
-        let schema = crate::arrow::build_read_arrow_schema(&fields).unwrap();
+        let schema = crate::arrow::build_target_arrow_schema(&fields).unwrap();
         let ArrowDataType::Struct(children) = schema.field(0).data_type() else {
             unreachable!()
         };
@@ -946,7 +946,7 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(
             batch.schema(),
-            crate::arrow::build_read_arrow_schema(&output).unwrap()
+            crate::arrow::build_target_arrow_schema(&output).unwrap()
         );
         let profile = batch
             .column(0)

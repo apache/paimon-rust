@@ -572,7 +572,7 @@ impl DataFileReader {
         }
 
         let output_read_type = self.read_type.clone();
-        let output_schema = crate::arrow::build_read_arrow_schema(&output_read_type)?;
+        let output_schema = crate::arrow::build_target_arrow_schema(&output_read_type)?;
         let mut read_type = output_read_type.clone();
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
@@ -693,7 +693,7 @@ impl DataFileReader {
         let mosaic_prefetch = self.mosaic_prefetch;
         let read_timing = self.read_timing.clone();
 
-        let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         // What the reader is asked for.
         let mut projected_read_fields =
             read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
@@ -1009,7 +1009,7 @@ impl DataFileReader {
         let table_options = Arc::clone(&self.table_options);
         let mosaic_prefetch = self.mosaic_prefetch;
 
-        let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields = self.physical_data_fields(&file_meta, &file_fields, None)?;
         // What the reader is asked for.
@@ -1093,6 +1093,21 @@ impl DataFileReader {
         }
         .boxed())
     }
+}
+
+/// Filtering may have masked a column or marked a BLOB as resolved. Preserve
+/// those fields as-is unless the projection narrows a ROW to fewer children.
+pub(super) fn projected_schema(
+    target: &arrow_schema::SchemaRef,
+    batch: &RecordBatch,
+) -> arrow_schema::SchemaRef {
+    let mut fields = target.fields().to_vec();
+    for (field, input) in fields.iter_mut().zip(batch.schema_ref().fields()) {
+        if field.name() == input.name() && field.data_type() == input.data_type() {
+            *field = input.clone();
+        }
+    }
+    Arc::new(arrow_schema::Schema::new(fields))
 }
 
 /// Restore an output projection after reading complete predicate ROW inputs.
@@ -2671,7 +2686,7 @@ mod row_tests {
                 for batch in batches {
                     assert_eq!(
                         batch.schema(),
-                        crate::arrow::build_read_arrow_schema(&projected).unwrap()
+                        crate::arrow::build_target_arrow_schema(&projected).unwrap()
                     );
                     let profile = batch
                         .column(usize::from(row_id))
@@ -3113,7 +3128,7 @@ mod tests {
             ]
         };
         let read_fields = fields_at_precision(0);
-        let output_schema = crate::arrow::build_read_arrow_schema(&read_fields).unwrap();
+        let output_schema = build_target_arrow_schema(&read_fields).unwrap();
         let physical_schema = build_target_arrow_schema(&fields_at_precision(3)).unwrap();
         let ArrowDataType::List(element) = physical_schema.field(2).data_type() else {
             unreachable!()

@@ -20,8 +20,11 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    cast::AsArray, new_null_array, types::Int32Type, Array, ArrayRef, Int32Array, Int64Array,
-    ListArray, RecordBatch, TimestampSecondArray,
+    cast::AsArray,
+    new_null_array,
+    types::{Decimal128Type, Int32Type},
+    Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    TimestampSecondArray,
 };
 use futures::TryStreamExt;
 use paimon::{
@@ -29,8 +32,8 @@ use paimon::{
     catalog::{Catalog, FileSystemCatalog, Identifier},
     common::Options,
     spec::{
-        ArrayType, DataField, DataType, IntType, LocalZonedTimestampType, MapType, RowType, Schema,
-        SchemaBuilder, SchemaChange, TimestampType,
+        ArrayType, DataField, DataType, DecimalType, IntType, LocalZonedTimestampType, MapType,
+        RowType, Schema, SchemaBuilder, SchemaChange, TimestampType,
     },
     table::{
         BucketRouter, DynamicBucketAssignerRouter, ReadBuilder, Table, TableCommit,
@@ -93,18 +96,19 @@ impl Fixture {
         self.catalog.get_table(&self.id).await
     }
 
-    async fn set_default(&self, value: Option<&str>) -> Result<Table> {
+    async fn alter(&self, change: SchemaChange) -> Result<Table> {
         self.catalog
-            .alter_table(
-                &self.id,
-                vec![SchemaChange::update_column_default_value(
-                    "v".into(),
-                    value.map(str::to_owned),
-                )],
-                false,
-            )
+            .alter_table(&self.id, vec![change], false)
             .await?;
         self.table().await
+    }
+
+    async fn set_default(&self, value: Option<&str>) -> Result<Table> {
+        self.alter(SchemaChange::update_column_default_value(
+            "v".into(),
+            value.map(str::to_owned),
+        ))
+        .await
     }
 }
 
@@ -151,6 +155,111 @@ async fn timestamps(table: &Table) -> Result<Vec<i64>> {
     }
     result.sort_unstable();
     Ok(result)
+}
+
+#[tokio::test]
+async fn decimal_overflow_respects_declared_nullability() -> Result<()> {
+    for (nullable, primary_key) in [(true, false), (false, false), (false, true)] {
+        let source = DataType::Decimal(DecimalType::with_nullable(nullable, 6, 3)?);
+        let target = DataType::Decimal(DecimalType::with_nullable(nullable, 3, 2)?);
+        let schema = if primary_key {
+            columns(source).primary_key(["id"]).option("bucket", "1")
+        } else {
+            columns(source).option("bucket", "-1")
+        };
+        let fixture = Fixture::new(schema).await?;
+        let values = Decimal128Array::from(vec![9995, 1000])
+            .with_precision_and_scale(6, 3)
+            .unwrap();
+        let table = fixture.table().await?;
+        write(&table, &batch(1, Arc::new(values))).await?;
+        assert_eq!(
+            read(&table).await?[0].schema().field(1).is_nullable(),
+            nullable
+        );
+        let table = fixture
+            .alter(SchemaChange::update_column_type("v".into(), target))
+            .await?;
+        let result = read(&table).await;
+        if nullable {
+            let rows = result?;
+            let values = rows[0].column(1).as_primitive::<Decimal128Type>();
+            assert_eq!(values.iter().collect::<Vec<_>>(), [None, Some(100)]);
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Column 'v' is declared as non-nullable"),
+                "{err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_historical_column_respects_declared_nullability() -> Result<()> {
+    let fixture = Fixture::new(
+        columns(int())
+            .option("bucket", "-1")
+            .option("alter-column-null-to-not-null.disabled", "false"),
+    )
+    .await?;
+    write(
+        &fixture.table().await?,
+        &batch(1, Arc::new(Int32Array::from(vec![2]))),
+    )
+    .await?;
+    let table = fixture
+        .alter(SchemaChange::add_column("added".into(), int()))
+        .await?;
+    assert!(read(&table).await?[0].column(2).is_null(0));
+    let table = fixture
+        .alter(SchemaChange::update_column_nullability(
+            "added".into(),
+            false,
+        ))
+        .await?;
+    let err = read(&table).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Column 'added' is declared as non-nullable"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn required_elements_reject_nulls_but_allow_a_null_array() -> Result<()> {
+    let ty = DataType::Array(ArrayType::new(int().copy_with_nullable(false)?));
+    for format in ["row", "parquet"] {
+        let fixture = Fixture::new(
+            columns(ty.clone())
+                .option("file.format", format)
+                .option("bucket", "-1"),
+        )
+        .await?;
+        let table = fixture.table().await?;
+        let invalid = ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![None])]);
+        let err = write(&table, &batch(1, Arc::new(invalid)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .to_ascii_lowercase()
+                .contains("non-nullable"),
+            "{format}: {err}"
+        );
+
+        let valid = ListArray::from_iter_primitive::<Int32Type, _, _>([None, Some(vec![Some(2)])]);
+        write(&table, &batch(1, Arc::new(valid))).await?;
+        let rows = read(&table).await?;
+        let values = rows[0].column(1).as_list::<i32>();
+        assert_eq!(values.data_type(), &paimon_type_to_arrow(&ty)?);
+        assert!(values.is_null(0));
+        assert_eq!(values.values().as_primitive::<Int32Type>().value(0), 2);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -388,7 +497,7 @@ async fn row_map_update_preserves_null_values() -> Result<()> {
 
 #[tokio::test]
 async fn row_partial_update_preserves_nulls_in_untouched_rows() -> Result<()> {
-    let ty = DataType::Array(ArrayType::new(int().copy_with_nullable(false)?));
+    let ty = DataType::Array(ArrayType::new(int()));
     let fixture = Fixture::new(evolution(ty).option("file.format", "row")).await?;
     let table = fixture.table().await?;
     let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
@@ -523,16 +632,15 @@ async fn row_null_map_keys_are_valid_metadata_only() -> Result<()> {
 
 #[tokio::test]
 async fn row_preserves_nested_nulls_after_default_removal() -> Result<()> {
-    let required = int().copy_with_nullable(false)?;
     for (ty, old, other) in [
         (
-            DataType::Array(ArrayType::new(required.clone())),
+            DataType::Array(ArrayType::new(int())),
             "[1,null]",
             "[2,null]",
         ),
         (
             DataType::Row(RowType::new(vec![
-                DataField::new(2, "n".into(), required),
+                DataField::new(2, "n".into(), int()),
                 DataField::new(3, "i".into(), int()),
             ])),
             "{}",

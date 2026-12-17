@@ -145,10 +145,7 @@ pub(super) async fn update(
     let mut updater = TableUpdateByRowId::with_index(table, index)?;
     updater.with_blob_uri_reader_factory(blob_uri_reader_factory);
     let reader = read_builder.new_read()?.for_update();
-    let schema = crate::arrow::build_write_arrow_schema(
-        table.schema().fields(),
-        &table.schema().core_options().file_format(),
-    )?;
+    let schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
     let columns: Vec<_> = assignments.iter().map(|(name, _)| name.clone()).collect();
     let result = async {
         if combine_all {
