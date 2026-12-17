@@ -341,7 +341,7 @@ async fn standalone_row_id_check_rejects_logical_changes_without_deleting_staged
         .check_row_id_conflicts(&[row_id_check_message("staged.parquet", "name")], 2, 1)
         .await
         .unwrap_err();
-    assert!(matches!(error, crate::Error::DataInvalid { .. }));
+    assert!(matches!(error, crate::Error::CommitConflict { .. }));
     assert!(error.to_string().contains("multiple 'MERGE INTO'"));
     assert!(
         io.exists(path).await.unwrap(),

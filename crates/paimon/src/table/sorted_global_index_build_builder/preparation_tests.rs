@@ -675,7 +675,7 @@ async fn complete_sorted_file_requires_valid_source_and_index_metadata() {
             ));
         }
         let error = commit.commit(messages).await.unwrap_err();
-        assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+        assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
         assert!(
             error.to_string().contains("indexed values changed"),
             "{error}"

@@ -3017,12 +3017,11 @@ impl TableCommit {
             let partition = entry.partition().to_vec();
             if let Some(previous) = bucket_counts.insert(partition, entry.total_buckets()) {
                 if previous != entry.total_buckets() {
-                    return Err(crate::Error::DataInvalid {
+                    return Err(crate::Error::CommitConflict {
                         message: format!(
-                            "Fixed-bucket conflict: one partition uses different total bucket counts {previous} and {}",
-                            entry.total_buckets()
+                            "Total buckets of partition {} changed from {previous} to {} without overwrite. Give up committing.",
+                            self.partition_to_string(entry.partition()), entry.total_buckets()
                         ),
-                        source: None,
                     });
                 }
             }
@@ -3120,9 +3119,8 @@ impl TableCommit {
         }
         for key in referenced_files {
             if !active_files.contains(&key) {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
-                    source: None,
+                return Err(crate::Error::CommitConflict {
+                    message: format!("Deletion vector index conflict: Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
                 });
             }
         }
@@ -3470,9 +3468,8 @@ impl TableCommit {
                             .iter()
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
-                    return Err(crate::Error::DataInvalid {
+                    return Err(crate::Error::CommitConflict {
                         message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
-                        source: None,
                     });
                 }
             }
