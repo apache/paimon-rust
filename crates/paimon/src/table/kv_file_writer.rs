@@ -51,6 +51,9 @@ use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as Arr
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Source row indices, one list per sorted run written before the merged rows.
+type SeparateRuns = Vec<Vec<u32>>;
+
 /// Internal writer for primary-key tables that buffers data in memory,
 /// sorts by primary key on flush, and prepends `_SEQUENCE_NUMBER` and `_VALUE_KIND` columns.
 pub(crate) struct KeyValueFileWriter {
@@ -60,6 +63,7 @@ pub(crate) struct KeyValueFileWriter {
     target_file_size: i64,
     target_file_row_num: i64,
     ignore_delete: bool,
+    preserve_first_value_resets: bool,
     /// Next sequence number to assign (bucket-local, always auto-incremented).
     next_sequence_number: i64,
     /// Buffered batches (user schema).
@@ -121,12 +125,21 @@ impl KeyValueFileWriter {
         let target_file_row_num = core_options.target_file_row_num()?;
         let ignore_delete =
             config.merge_engine == MergeEngine::PartialUpdate && core_options.ignore_delete();
-        if config.merge_engine == MergeEngine::PartialUpdate {
+        let preserve_first_value_resets = if config.merge_engine == MergeEngine::PartialUpdate {
             let partial_update = PartialUpdateConfig::new(&config.table_options);
             partial_update.validate_write_mode(true, &config.table_name)?;
-            partial_update
+            let functions = partial_update
                 .validated_aggregate_functions(&config.value_fields, &config.primary_keys)?;
-        }
+            partial_update.remove_record_on_sequence_group().is_some()
+                && functions.values().any(|function| {
+                    matches!(
+                        crate::spec::canonical_aggregator_name(function),
+                        "first_value" | "first_non_null_value"
+                    )
+                })
+        } else {
+            false
+        };
 
         if config.merge_engine == MergeEngine::Aggregation {
             AggregationConfig::new(&config.table_options)
@@ -154,6 +167,7 @@ impl KeyValueFileWriter {
             target_file_size,
             target_file_row_num,
             ignore_delete,
+            preserve_first_value_resets,
             next_sequence_number,
             buffer: Vec::new(),
             buffer_bytes: 0,
@@ -335,8 +349,21 @@ impl KeyValueFileWriter {
             .merge_engine
         {
             MergeEngine::PartialUpdate => {
-                let (merged, merged_seq) =
+                let (merged, merged_seq, runs) =
                     self.merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
+                // Share each input position across keys, keeping one version
+                // per key per file. The last version goes in the main run.
+                for run in runs {
+                    let files = self
+                        .write_indexed_files(
+                            &combined,
+                            seq_array.as_ref(),
+                            &UInt32Array::from(run),
+                            false,
+                        )
+                        .await?;
+                    self.written_files.extend(files);
+                }
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
@@ -704,15 +731,15 @@ impl KeyValueFileWriter {
         Ok((merged, merged_seq))
     }
 
-    /// Merge each key group with the same function used by scans and compaction.
-    /// The buffer is already sorted by PK, user sequence, and auto sequence, so
-    /// equal-sequence MergeRows retain that established order.
+    /// Merge in the buffer's PK, user sequence and auto sequence order. Return
+    /// the merged rows, their sequences and the sorted runs of source rows
+    /// that must be written separately, in order, before those rows.
     fn merge_partial_update_rows(
         &self,
         batch: &RecordBatch,
-        seq_array: &dyn Array,
+        seq_array: &Int64Array,
         sorted_indices: &UInt32Array,
-    ) -> Result<(RecordBatch, Arc<dyn Array>)> {
+    ) -> Result<(RecordBatch, Arc<dyn Array>, SeparateRuns)> {
         let schema = batch.schema();
         let value_kind_idx = schema
             .fields()
@@ -767,6 +794,7 @@ impl KeyValueFileWriter {
         let mut merged = MergedRows::default();
         let mut merged_kinds = Vec::new();
         let mut last_indices = Vec::new();
+        let mut runs = SeparateRuns::new();
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
@@ -782,25 +810,46 @@ impl KeyValueFileWriter {
                 start = end;
                 continue;
             }
-            match merge.merge(&rows[start..end], &buffers, &output_indices, &output_schema)? {
+            let group = &rows[start..end];
+            // An earlier file can make a local DELETE stale or supply a
+            // DELETE whose sequence changes how even an add-only suffix
+            // initializes first_value. Only the bucket's initial add-only
+            // groups are independent of that state.
+            let preserve_inputs = self.preserve_first_value_resets
+                && (seq_array.value(0) != 0
+                    || group.iter().any(|row| {
+                        RowKind::from_value(row.value_kind).is_ok_and(RowKind::is_retract)
+                    }));
+            // Still validate the group with the same reducer used on read.
+            match merge.merge(group, &buffers, &output_indices, &output_schema)? {
+                _ if preserve_inputs => {
+                    for (run, &index) in sorted_indices.values()[start..end - 1].iter().enumerate()
+                    {
+                        if runs.len() == run {
+                            runs.push(Vec::new());
+                        }
+                        runs[run].push(index);
+                    }
+                    merged.keep(rows[end - 1].row_idx);
+                    merged_kinds.push(rows[end - 1].value_kind);
+                }
                 MergeResult::MaterializedRow(row) => {
                     merged.push(row);
                     merged_kinds.push(RowKind::Insert as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
                 }
                 MergeResult::MaterializedRetractRow(row, kind) => {
                     merged.push(row);
                     merged_kinds.push(kind as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
                 }
-                MergeResult::Omit => {}
+                MergeResult::Omit => {
+                    start = end;
+                    continue;
+                }
                 MergeResult::SourceRow { .. } => {
-                    return Err(crate::Error::UnexpectedError {
-                        message: "Partial-update merge returned an unmaterialized row".into(),
-                        source: None,
-                    });
+                    unreachable!("multi-row partial updates are materialized")
                 }
             }
+            last_indices.push(sorted_indices.value(end - 1));
             start = end;
         }
         let arrow_error = |e: arrow_schema::ArrowError| crate::Error::DataInvalid {
@@ -820,7 +869,7 @@ impl KeyValueFileWriter {
         let merged_seq =
             arrow_select::take::take(seq_array, &UInt32Array::from(last_indices), None)
                 .map_err(arrow_error)?;
-        Ok((merged, merged_seq))
+        Ok((merged, merged_seq, runs))
     }
 
     /// Convert the primary-key columns into arrow-row `Rows` so same-key rows
@@ -1932,9 +1981,12 @@ mod tests {
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
             let (merged, _) = match engine {
-                MergeEngine::PartialUpdate => {
-                    writer.merge_partial_update_rows(&batch, &sequence, &sorted)
-                }
+                MergeEngine::PartialUpdate => writer
+                    .merge_partial_update_rows(&batch, &sequence, &sorted)
+                    .map(|(batch, seq, deletes)| {
+                        assert!(deletes.is_empty());
+                        (batch, seq)
+                    }),
                 MergeEngine::Aggregation => {
                     writer.merge_aggregation_rows(&batch, &sequence, &sorted)
                 }
@@ -1999,9 +2051,12 @@ mod tests {
             )
             .unwrap();
             let (merged, merged_seq) = match engine {
-                MergeEngine::PartialUpdate => {
-                    writer.merge_partial_update_rows(&batch, &sequence, &sorted)
-                }
+                MergeEngine::PartialUpdate => writer
+                    .merge_partial_update_rows(&batch, &sequence, &sorted)
+                    .map(|(batch, seq, deletes)| {
+                        assert!(deletes.is_empty());
+                        (batch, seq)
+                    }),
                 MergeEngine::Aggregation => {
                     writer.merge_aggregation_rows(&batch, &sequence, &sorted)
                 }
@@ -2091,13 +2146,14 @@ mod tests {
             let writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
-            let (merged, _) = writer
+            let (merged, _, deletes) = writer
                 .merge_partial_update_rows(
                     &batch,
                     &Int64Array::from(vec![0, 1]),
                     &UInt32Array::from(vec![0, 1]),
                 )
                 .unwrap();
+            assert!(deletes.is_empty());
             assert_eq!(merged.num_rows(), 1);
             assert_eq!(
                 merged
@@ -2109,6 +2165,76 @@ mod tests {
                 expected_kind
             );
         }
+    }
+
+    fn first_value_config() -> KeyValueWriteConfig {
+        let mut config = test_write_config(MergeEngine::PartialUpdate);
+        config.write_buffer_size = i64::MAX;
+        config.input_changelog = true;
+        config.table_options.extend([
+            ("fields.seq.sequence-group".into(), "value".into()),
+            (
+                "partial-update.remove-record-on-sequence-group".into(),
+                "seq".into(),
+            ),
+            (
+                "fields.value.aggregate-function".into(),
+                "first_value".into(),
+            ),
+        ]);
+        config
+    }
+
+    #[tokio::test]
+    async fn initial_first_value_adds_merge_into_one_row() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let mut writer = KeyValueFileWriter::new(io.clone(), first_value_config(), 0).unwrap();
+        let batch = first_row_kind_batch(vec![1, 1], vec![0, 0]);
+        writer.write(&batch).await.unwrap();
+        let prepared = writer.prepare_commit().await.unwrap();
+        assert_eq!(prepared.data_files.len(), 1);
+        let values = read_kv_file(&io, &prepared.data_files[0]).await;
+        assert_eq!(
+            values.column_by_name("value").unwrap().as_ref(),
+            &Int32Array::from(vec![10]) as &dyn Array
+        );
+    }
+
+    #[tokio::test]
+    async fn first_value_inputs_share_sorted_runs_across_buffered_batches() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let mut writer = KeyValueFileWriter::new(io.clone(), first_value_config(), 100).unwrap();
+        // Keys 2 and 1 restart, key 3 is untouched, and key 4 stays deleted.
+        let batch = first_row_kind_batch(vec![2, 1, 3, 1, 2, 1, 4], vec![3, 3, 0, 2, 0, 0, 3]);
+        writer.write(&batch.slice(0, 3)).await.unwrap();
+        writer.write(&batch.slice(3, 4)).await.unwrap();
+        let prepared = writer.prepare_commit().await.unwrap();
+        assert_eq!(prepared.data_files.len(), 3);
+        // Input positions in each file, sorted by key. Key 1's UPDATE_AFTER
+        // and INSERT must retain their own kinds, sequences and values.
+        let runs = [(vec![1, 0], 2), (vec![3], 0), (vec![5, 4, 2, 6], 1)];
+        for (file, (positions, deletes)) in prepared.data_files.iter().zip(runs) {
+            assert_eq!(file.delete_row_count, Some(deletes));
+            let actual = read_kv_file(&io, file).await;
+            let sequences =
+                Int64Array::from_iter_values(positions.iter().map(|&i| 100 + i64::from(i)));
+            assert_eq!(
+                actual
+                    .column_by_name(SEQUENCE_NUMBER_FIELD_NAME)
+                    .unwrap()
+                    .as_ref(),
+                &sequences as &dyn Array
+            );
+            let expected =
+                arrow_select::take::take_record_batch(&batch, &UInt32Array::from(positions))
+                    .unwrap();
+            for (field, column) in expected.schema().fields().iter().zip(expected.columns()) {
+                assert_eq!(actual.column_by_name(field.name()).unwrap(), column);
+            }
+        }
+        assert_eq!(prepared.changelog_files.len(), 1);
+        assert_eq!(prepared.changelog_files[0].row_count, 7);
+        assert_eq!(prepared.changelog_files[0].delete_row_count, Some(3));
     }
 
     #[test]
@@ -2145,13 +2271,14 @@ mod tests {
             let writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
-            let (merged, _) = writer
+            let (merged, _, deletes) = writer
                 .merge_partial_update_rows(
                     &batch,
                     &Int64Array::from(vec![0, 1, 2]),
                     &UInt32Array::from(vec![0, 1, 2]),
                 )
                 .unwrap();
+            assert!(deletes.is_empty());
             assert_eq!(merged.num_rows(), 1);
             assert_eq!(
                 merged
@@ -2334,7 +2461,7 @@ mod tests {
         let sorted_indices = UInt32Array::from(vec![0, 1, 2, 3]);
         let seq_array = Int64Array::from(vec![1000, 1001, 1002, 1003]);
 
-        let (merged, merged_seq) = partial_update_writer()
+        let (merged, merged_seq, _) = partial_update_writer()
             .merge_partial_update_rows(&batch, &seq_array, &sorted_indices)
             .unwrap();
 
@@ -2431,7 +2558,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            let (merged, merged_seq) = writer
+            let (merged, merged_seq, _) = writer
                 .merge_partial_update_rows(
                     &batch,
                     &Int64Array::from(vec![100, 101, 102]),
@@ -2563,7 +2690,7 @@ mod tests {
             },
         ];
         let sorted_indices = lexsort_to_indices(&sort_columns, None).unwrap();
-        let (merged, merged_seq) = partial_update_writer()
+        let (merged, merged_seq, _) = partial_update_writer()
             .merge_partial_update_rows(&batch, &seq_array, &sorted_indices)
             .unwrap();
         assert_eq!(merged.num_rows(), 2, "two keys, one merged row each");
@@ -2644,7 +2771,7 @@ mod tests {
         let sorted_indices = UInt32Array::from(vec![0]);
         let seq_array = Int64Array::from(vec![1000]);
 
-        let (merged, sequence) = partial_update_writer()
+        let (merged, sequence, _) = partial_update_writer()
             .merge_partial_update_rows(&batch, &seq_array, &sorted_indices)
             .unwrap();
         assert_eq!(merged, batch);

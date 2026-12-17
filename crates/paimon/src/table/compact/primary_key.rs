@@ -213,9 +213,8 @@ impl MergeFunction for CompactReducer {
             {
                 // A partial-update reducer initializes from the first retract
                 // and then retracts its payload. Replaying an accumulated
-                // DELETE can cancel its own state. First-value aggregators
-                // also carry an initialized flag that DELETE payloads do not
-                // serialize. Keep the sources until replay is safe. An
+                // DELETE can cancel its own state. Keep the sources until
+                // replay is safe. An
                 // UPDATE_BEFORE state only comes from remove-record-on-delete
                 // without sequence groups, where a replayed UPDATE_BEFORE
                 // writes its non-null fields like an INSERT.

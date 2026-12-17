@@ -309,7 +309,9 @@ mod tests {
             new_aggregator("first_non_null_value", "v", &data_type, &options).unwrap();
         first_non_null.agg(&input, 2).unwrap();
         first_non_null.agg_reversed(&input, 3).unwrap();
-        assert!(first_non_null.result().unwrap().is_null(0));
+        let result = first_non_null.result().unwrap();
+        let result = result.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(result.is_valid(0).then(|| result.value(0)), Some(10));
     }
 
     /// Java's legacy alias must build the very same aggregator, not merely pass
