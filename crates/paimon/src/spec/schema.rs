@@ -1920,6 +1920,11 @@ impl Schema {
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
         // Deserialized schemas may not have gone through Schema::new.
+        Self::validate_column_names_and_keys(
+            self.fields(),
+            &self.partition_keys,
+            &self.primary_keys,
+        )?;
         validate_field_names(self.fields(), &[])?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
@@ -2118,6 +2123,18 @@ impl Schema {
         Ok(partition_keys.to_vec())
     }
 
+    /// Java Schema checks the top-level column list before validating individual ROWs.
+    fn validate_column_names_and_keys(
+        fields: &[DataField],
+        partition_keys: &[String],
+        primary_keys: &[String],
+    ) -> crate::Result<()> {
+        let field_names: Vec<String> = fields.iter().map(|f| f.name().to_string()).collect();
+        Self::validate_no_duplicate_fields(&field_names)?;
+        Self::validate_partition_keys(&field_names, partition_keys)?;
+        Self::validate_primary_keys(&field_names, primary_keys)
+    }
+
     /// Apply Java Schema's field and key normalization to both CREATE and ALTER.
     fn normalize_fields(
         fields: &mut [DataField],
@@ -2125,10 +2142,7 @@ impl Schema {
         primary_keys: &[String],
         options: &mut HashMap<String, String>,
     ) -> crate::Result<()> {
-        let field_names: Vec<String> = fields.iter().map(|f| f.name().to_string()).collect();
-        Self::validate_no_duplicate_fields(&field_names)?;
-        Self::validate_partition_keys(&field_names, partition_keys)?;
-        Self::validate_primary_keys(&field_names, primary_keys)?;
+        Self::validate_column_names_and_keys(fields, partition_keys, primary_keys)?;
         Self::validate_primary_keys_not_partition_only(partition_keys, primary_keys)?;
 
         if let Some(value) = options.get_mut("vector-field") {
@@ -4600,6 +4614,42 @@ mod tests {
         assert_eq!(copied.primary_keys(), table_schema.primary_keys());
         assert_eq!(copied.comment(), table_schema.comment());
         assert_eq!(copied.time_millis(), table_schema.time_millis());
+    }
+
+    #[test]
+    fn wire_schema_checks_table_columns_and_keys_before_create() {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("pt", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(schema).unwrap();
+        for (key, values, message) in [
+            ("partitionKeys", ["pt", "pt"], "Partition key constraint"),
+            ("primaryKeys", ["id", "id"], "Primary key constraint"),
+            (
+                "partitionKeys",
+                ["pt", "missing"],
+                "should include all partition",
+            ),
+            (
+                "primaryKeys",
+                ["id", "missing"],
+                "should include all primary",
+            ),
+        ] {
+            let mut wire = json.clone();
+            wire[key] = serde_json::json!(values);
+            let decoded: Schema = serde_json::from_value(wire).unwrap();
+            assert_config_invalid(decoded.validate_fields_for_create(), message);
+        }
+        let mut wire = json;
+        wire["fields"][1]["name"] = "id".into();
+        let decoded: Schema = serde_json::from_value(wire).unwrap();
+        assert_config_invalid(
+            decoded.validate_fields_for_create(),
+            "must not contain duplicate fields",
+        );
     }
 
     #[test]
