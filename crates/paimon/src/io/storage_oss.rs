@@ -62,6 +62,7 @@ pub struct OssStorageConfig {
     retry_count: usize,
     retry_interval: Duration,
     user_agent: String,
+    pub(crate) governance: super::HttpGovernanceConfig,
 }
 
 /// Parse paimon catalog options into an [`OssStorageConfig`].
@@ -75,6 +76,7 @@ pub struct OssStorageConfig {
 pub(crate) fn oss_config_parse(mut props: HashMap<String, String>) -> Result<OssStorageConfig> {
     let mut cfg = OssConfig::default();
     let user_agent = super::user_agent::oss_user_agent(&props);
+    let governance = super::HttpGovernanceConfig::from_props(&props)?;
 
     cfg.endpoint = Some(
         props
@@ -114,6 +116,7 @@ pub(crate) fn oss_config_parse(mut props: HashMap<String, String>) -> Result<Oss
         retry_count,
         retry_interval: Duration::from_millis(retry_interval_millis),
         user_agent,
+        governance,
     })
 }
 
@@ -147,7 +150,16 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
         .with_min_delay(cfg.retry_interval)
         .with_max_times(cfg.retry_count)
         .with_jitter();
-    Ok(super::with_http_transport(Operator::new(builder)?, &cfg.user_agent).layer(retry))
+    let endpoint = cfg.service.endpoint.as_deref().unwrap_or_default();
+    Ok(super::with_governed_http_transport(
+        Operator::new(builder)?,
+        &cfg.user_agent,
+        "oss",
+        endpoint,
+        bucket,
+        &cfg.governance,
+    )
+    .layer(retry))
 }
 
 #[cfg(test)]
@@ -169,6 +181,7 @@ mod tests {
             retry_count: DEFAULT_OSS_RETRY_COUNT,
             retry_interval: Duration::from_millis(1),
             user_agent: crate::io::user_agent::default_user_agent(),
+            governance: crate::io::HttpGovernanceConfig::default(),
         }
     }
 

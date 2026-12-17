@@ -44,7 +44,7 @@ use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use url::Url;
 
 use super::cache::{CachedFileReader, LocalCache};
-use super::Storage;
+use super::{HttpGovernanceConfig, Storage};
 
 #[cfg(all(test, feature = "storage-memory"))]
 mod provider_tests;
@@ -118,7 +118,10 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
 
 #[derive(Clone, Debug)]
 enum FileIOBackend {
-    Storage(Arc<Storage>),
+    Storage {
+        storage: Arc<Storage>,
+        http_governance: HttpGovernanceConfig,
+    },
     Provider {
         provider: Arc<dyn FileIOProvider>,
         requires_parent_dir: bool,
@@ -339,7 +342,7 @@ impl FileIO {
 
     pub(crate) fn requires_parent_dir_for_write(&self) -> bool {
         match &self.backend {
-            FileIOBackend::Storage(storage) => storage.requires_parent_dir_for_write(),
+            FileIOBackend::Storage { storage, .. } => storage.requires_parent_dir_for_write(),
             FileIOBackend::Provider {
                 requires_parent_dir,
                 ..
@@ -350,9 +353,10 @@ impl FileIO {
     /// Whether both handles retain the same storage or provider instance.
     pub(crate) fn shares_backend(&self, other: &Self) -> bool {
         match (&self.backend, &other.backend) {
-            (FileIOBackend::Storage(left), FileIOBackend::Storage(right)) => {
-                Arc::ptr_eq(left, right)
-            }
+            (
+                FileIOBackend::Storage { storage: left, .. },
+                FileIOBackend::Storage { storage: right, .. },
+            ) => Arc::ptr_eq(left, right),
             (
                 FileIOBackend::Provider { provider: left, .. },
                 FileIOBackend::Provider {
@@ -375,12 +379,16 @@ impl FileIO {
     }
 
     pub(crate) fn create_static(&self, path: &str) -> crate::Result<(Operator, String)> {
-        let FileIOBackend::Storage(storage) = &self.backend else {
+        let FileIOBackend::Storage {
+            storage,
+            http_governance,
+        } = &self.backend
+        else {
             return Err(Error::IoUnsupported {
                 message: "A FileIOProvider requires async path resolution".to_string(),
             });
         };
-        let (op, relative_path) = storage.create(path)?;
+        let (op, relative_path) = storage.create_with_governance(path, http_governance)?;
         Ok((op, relative_path.into_owned()))
     }
 
@@ -389,7 +397,7 @@ impl FileIO {
             FileIOBackend::Provider { provider, .. } => {
                 resolve_provider(provider.as_ref(), path).await
             }
-            FileIOBackend::Storage(_) => self.create_static(path),
+            FileIOBackend::Storage { .. } => self.create_static(path),
         }
     }
 
@@ -403,7 +411,7 @@ impl FileIO {
                     resolve_provider_with_cache_namespace(provider.as_ref(), path).await?;
                 Ok((op, relative_path, namespace))
             }
-            FileIOBackend::Storage(_) => {
+            FileIOBackend::Storage { .. } => {
                 let (op, relative_path) = self.create_static(path)?;
                 Ok((
                     op,
@@ -427,7 +435,7 @@ impl FileIO {
     fn file_source(&self, path: &str) -> crate::Result<FileSource> {
         match &self.backend {
             FileIOBackend::Provider { provider, .. } => Ok(FileSource::Provider(provider.clone())),
-            FileIOBackend::Storage(storage) => {
+            FileIOBackend::Storage { storage, .. } => {
                 let (op, relative_path) = self.create_static(path)?;
                 let namespace = self.cache_namespace_for_path(path)?;
                 let cache_path = cache_object_path(&namespace, &op, &relative_path);
@@ -450,14 +458,14 @@ impl FileIO {
 
     pub(crate) fn cache_namespace_for_path(&self, _path: &str) -> crate::Result<String> {
         #[cfg(feature = "storage-azdls")]
-        if let FileIOBackend::Storage(storage) = &self.backend {
+        if let FileIOBackend::Storage { storage, .. } = &self.backend {
             if let Storage::Azdls { config, .. } = storage.as_ref() {
                 let identity = super::azdls_operator_cache_key(config, _path)?;
                 return Ok(format!("{}\0{identity}", self.cache_namespace));
             }
         }
         #[cfg(feature = "storage-hdfs")]
-        if let FileIOBackend::Storage(storage) = &self.backend {
+        if let FileIOBackend::Storage { storage, .. } = &self.backend {
             if let Storage::Hdfs { config, .. } = storage.as_ref() {
                 let identity = super::hdfs_effective_name_node(config, _path)?;
                 return Ok(format!("{}\0{identity}", self.cache_namespace));
@@ -727,8 +735,12 @@ impl FileIO {
     /// Check for a regular file, without accepting a directory at the same path.
     pub(crate) async fn exists_file(&self, path: &str) -> Result<bool> {
         let (op, relative_path) = match &self.backend {
-            FileIOBackend::Storage(storage) => {
-                let (op, relative_path) = storage.create_for_file_stat(path)?;
+            FileIOBackend::Storage {
+                storage,
+                http_governance,
+            } => {
+                let (op, relative_path) =
+                    storage.create_for_file_stat_with_governance(path, http_governance)?;
                 (op, relative_path.into_owned())
             }
             FileIOBackend::Provider { .. } => self.create(path).await?,
@@ -1291,7 +1303,11 @@ impl FileIOBuilder {
                 requires_parent_dir: true,
             }
         } else {
-            FileIOBackend::Storage(Arc::new(Storage::build(self)?))
+            let (storage, http_governance) = Storage::build_with_http_governance(self)?;
+            FileIOBackend::Storage {
+                storage: Arc::new(storage),
+                http_governance,
+            }
         };
         Ok(FileIO {
             backend,

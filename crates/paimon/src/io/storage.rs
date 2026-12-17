@@ -148,23 +148,39 @@ pub enum Storage {
 }
 
 impl Storage {
+    #[cfg(test)]
     pub(crate) fn build(file_io_builder: FileIOBuilder) -> crate::Result<Self> {
+        Self::build_with_http_governance(file_io_builder).map(|(storage, _)| storage)
+    }
+
+    pub(crate) fn build_with_http_governance(
+        file_io_builder: FileIOBuilder,
+    ) -> crate::Result<(Self, super::HttpGovernanceConfig)> {
         let (scheme_str, props, operator) = file_io_builder.into_parts();
         if let Some(op) = operator {
-            return Ok(Self::CustomFs { op });
+            return Ok((
+                Self::CustomFs { op },
+                super::HttpGovernanceConfig::default(),
+            ));
         }
         let scheme = scheme_str.to_ascii_lowercase();
         match scheme.as_str() {
             #[cfg(feature = "storage-memory")]
-            "memory" => Ok(Self::Memory {
-                op: super::memory_config_build()?,
-            }),
+            "memory" => Ok((
+                Self::Memory {
+                    op: super::memory_config_build()?,
+                },
+                super::HttpGovernanceConfig::default(),
+            )),
             #[cfg(feature = "storage-fs")]
-            "file" | "fs" | "" => Ok(Self::LocalFs {
-                op: super::fs_config_build()?,
-                #[cfg(windows)]
-                drive_operators: Mutex::new(HashMap::new()),
-            }),
+            "file" | "fs" | "" => Ok((
+                Self::LocalFs {
+                    op: super::fs_config_build()?,
+                    #[cfg(windows)]
+                    drive_operators: Mutex::new(HashMap::new()),
+                },
+                super::HttpGovernanceConfig::default(),
+            )),
             #[cfg(feature = "storage-oss")]
             "oss" => {
                 if props
@@ -172,10 +188,13 @@ impl Storage {
                     .is_some_and(|v| v.eq_ignore_ascii_case("cpp"))
                 {
                     #[cfg(feature = "storage-oss-cpp")]
-                    return Ok(Self::OssCpp {
-                        config: Box::new(super::oss_cpp_config_parse(props)?),
-                        operators: Mutex::new(HashMap::new()),
-                    });
+                    return Ok((
+                        Self::OssCpp {
+                            config: Box::new(super::oss_cpp_config_parse(props)?),
+                            operators: Mutex::new(HashMap::new()),
+                        },
+                        super::HttpGovernanceConfig::default(),
+                    ));
                     #[cfg(not(feature = "storage-oss-cpp"))]
                     return Err(error::Error::IoUnsupported {
                         message: "OSS C++ SDK requires the storage-oss-cpp feature".to_string(),
@@ -184,10 +203,13 @@ impl Storage {
                 #[cfg(feature = "storage-jindo")]
                 if super::use_jindo(&props)? {
                     let config = super::jindo_config_parse(props)?;
-                    return Ok(Self::Jindo {
-                        config: Box::new(config),
-                        operators: Mutex::new(HashMap::new()),
-                    });
+                    return Ok((
+                        Self::Jindo {
+                            config: Box::new(config),
+                            operators: Mutex::new(HashMap::new()),
+                        },
+                        super::HttpGovernanceConfig::default(),
+                    ));
                 }
                 #[cfg(not(feature = "storage-jindo"))]
                 if props
@@ -199,66 +221,91 @@ impl Storage {
                     });
                 }
                 let config = super::oss_config_parse(props)?;
-                Ok(Self::Oss {
-                    config: Box::new(config),
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::Oss {
+                        config: Box::new(config),
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    super::HttpGovernanceConfig::default(),
+                ))
             }
             #[cfg(feature = "storage-s3")]
             "s3" | "s3a" => {
                 let config = super::s3_config_parse(props)?;
-                Ok(Self::S3 {
-                    config: Box::new(config),
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::S3 {
+                        config: Box::new(config),
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    super::HttpGovernanceConfig::default(),
+                ))
             }
             #[cfg(feature = "storage-cos")]
             "cos" | "cosn" => {
                 let user_agent = super::user_agent::storage_user_agent(&props);
+                let governance = super::HttpGovernanceConfig::from_props(&props)?;
                 let config = super::cos_config_parse(props)?;
-                Ok(Self::Cos {
-                    config: Box::new(config),
-                    user_agent,
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::Cos {
+                        config: Box::new(config),
+                        user_agent,
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    governance,
+                ))
             }
             #[cfg(feature = "storage-azdls")]
             "abfs" | "abfss" | "az" | "azdfs" | "azdls" | "azure" => {
                 let user_agent = super::user_agent::storage_user_agent(&props);
+                let governance = super::HttpGovernanceConfig::from_props(&props)?;
                 let config = super::azdls_config_parse(props)?;
-                Ok(Self::Azdls {
-                    config: Box::new(config),
-                    user_agent,
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::Azdls {
+                        config: Box::new(config),
+                        user_agent,
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    governance,
+                ))
             }
             #[cfg(feature = "storage-obs")]
             "obs" => {
                 let user_agent = super::user_agent::storage_user_agent(&props);
+                let governance = super::HttpGovernanceConfig::from_props(&props)?;
                 let config = super::obs_config_parse(props)?;
-                Ok(Self::Obs {
-                    config: Box::new(config),
-                    user_agent,
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::Obs {
+                        config: Box::new(config),
+                        user_agent,
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    governance,
+                ))
             }
             #[cfg(feature = "storage-gcs")]
             "gcs" | "gs" => {
                 let user_agent = super::user_agent::storage_user_agent(&props);
+                let governance = super::HttpGovernanceConfig::from_props(&props)?;
                 let config = super::gcs_config_parse(props)?;
-                Ok(Self::Gcs {
-                    config: Box::new(config),
-                    user_agent,
-                    operators: Mutex::new(HashMap::new()),
-                })
+                Ok((
+                    Self::Gcs {
+                        config: Box::new(config),
+                        user_agent,
+                        operators: Mutex::new(HashMap::new()),
+                    },
+                    governance,
+                ))
             }
             #[cfg(feature = "storage-hdfs")]
             "hdfs" | "hdfs-native" | "hdfs_native" => {
                 let config = super::hdfs_config_parse(props)?;
-                Ok(Self::Hdfs {
-                    config: Box::new(config),
-                    op: Mutex::new(None),
-                })
+                Ok((
+                    Self::Hdfs {
+                        config: Box::new(config),
+                        op: Mutex::new(None),
+                    },
+                    super::HttpGovernanceConfig::default(),
+                ))
             }
             _ => Err(error::Error::IoUnsupported {
                 message: "Unsupported storage feature".to_string(),
@@ -266,9 +313,10 @@ impl Storage {
         }
     }
 
-    pub(crate) fn create_for_file_stat<'a>(
+    pub(crate) fn create_for_file_stat_with_governance<'a>(
         &self,
         path: &'a str,
+        governance: &super::HttpGovernanceConfig,
     ) -> crate::Result<(Operator, Cow<'a, str>)> {
         #[cfg(feature = "storage-jindo")]
         if let Self::Jindo { config, operators } = self {
@@ -281,10 +329,19 @@ impl Storage {
             })?;
             return Ok((op, Cow::Borrowed(relative_path)));
         }
-        self.create(path)
+        self.create_with_governance(path, governance)
     }
 
+    #[cfg(test)]
     pub(crate) fn create<'a>(&self, path: &'a str) -> crate::Result<(Operator, Cow<'a, str>)> {
+        self.create_with_governance(path, &super::HttpGovernanceConfig::default())
+    }
+
+    pub(crate) fn create_with_governance<'a>(
+        &self,
+        path: &'a str,
+        _governance: &super::HttpGovernanceConfig,
+    ) -> crate::Result<(Operator, Cow<'a, str>)> {
         match self {
             Storage::CustomFs { op } => {
                 // The custom operator is a *filesystem* operator: paths resolve with the
@@ -366,8 +423,8 @@ impl Storage {
             } => {
                 let (bucket, relative_path) =
                     Self::bucket_and_relative_path(path, "COS", &["cos", "cosn"])?;
-                let op = Self::cached_operator(operators, "COS", &bucket, || {
-                    super::cos_config_build(config, path, user_agent)
+                let op = Self::cached_pid_scoped_operator(operators, "COS", &bucket, || {
+                    super::cos_config_build(config, path, user_agent, _governance)
                 })?;
                 Ok((op, Cow::Borrowed(relative_path)))
             }
@@ -379,8 +436,8 @@ impl Storage {
             } => {
                 let relative_path = super::azdls_relative_path(path)?;
                 let cache_key = super::azdls_operator_cache_key(config, path)?;
-                let op = Self::cached_operator(operators, "Azure", &cache_key, || {
-                    super::azdls_config_build(config, path, user_agent)
+                let op = Self::cached_pid_scoped_operator(operators, "Azure", &cache_key, || {
+                    super::azdls_config_build(config, path, user_agent, _governance)
                 })?;
                 Ok((op, Cow::Borrowed(relative_path)))
             }
@@ -392,8 +449,8 @@ impl Storage {
             } => {
                 let (bucket, relative_path) =
                     Self::bucket_and_relative_path(path, "OBS", &["obs"])?;
-                let op = Self::cached_operator(operators, "OBS", &bucket, || {
-                    super::obs_config_build(config, path, user_agent)
+                let op = Self::cached_pid_scoped_operator(operators, "OBS", &bucket, || {
+                    super::obs_config_build(config, path, user_agent, _governance)
                 })?;
                 Ok((op, Cow::Borrowed(relative_path)))
             }
@@ -405,8 +462,8 @@ impl Storage {
             } => {
                 let (bucket, relative_path) =
                     Self::bucket_and_relative_path(path, "GCS", &["gcs", "gs"])?;
-                let op = Self::cached_operator(operators, "GCS", &bucket, || {
-                    super::gcs_config_build(config, path, user_agent)
+                let op = Self::cached_pid_scoped_operator(operators, "GCS", &bucket, || {
+                    super::gcs_config_build(config, path, user_agent, _governance)
                 })?;
                 Ok((op, Cow::Borrowed(relative_path)))
             }
@@ -563,6 +620,27 @@ impl Storage {
         Ok(op)
     }
 
+    #[cfg(any(
+        feature = "storage-azdls",
+        feature = "storage-cos",
+        feature = "storage-gcs",
+        feature = "storage-oss",
+        feature = "storage-obs",
+        feature = "storage-s3"
+    ))]
+    fn cached_pid_scoped_operator(
+        operators: &Mutex<HashMap<String, Operator>>,
+        storage_name: &str,
+        cache_key: &str,
+        build: impl FnOnce() -> crate::Result<Operator>,
+    ) -> crate::Result<Operator> {
+        let pid_key = format!(
+            "{}:{cache_key}",
+            super::http_governance::current_process_id()
+        );
+        Self::cached_operator(operators, storage_name, &pid_key, build)
+    }
+
     #[cfg(feature = "storage-oss")]
     fn cached_oss_operator(
         config: &OssStorageConfig,
@@ -570,7 +648,7 @@ impl Storage {
         path: &str,
         bucket: &str,
     ) -> crate::Result<Operator> {
-        Self::cached_operator(operators, "OSS", bucket, || {
+        Self::cached_pid_scoped_operator(operators, "OSS", bucket, || {
             super::oss_config_build(config, path)
         })
     }
@@ -582,7 +660,7 @@ impl Storage {
         path: &str,
         bucket: &str,
     ) -> crate::Result<Operator> {
-        Self::cached_operator(operators, "S3", bucket, || {
+        Self::cached_pid_scoped_operator(operators, "S3", bucket, || {
             super::s3_config_build(config, path)
         })
     }

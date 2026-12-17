@@ -53,7 +53,12 @@ pub(crate) fn obs_config_parse(props: HashMap<String, String>) -> Result<ObsConf
     Ok(cfg)
 }
 
-pub(crate) fn obs_config_build(cfg: &ObsConfig, path: &str, user_agent: &str) -> Result<Operator> {
+pub(crate) fn obs_config_build(
+    cfg: &ObsConfig,
+    path: &str,
+    user_agent: &str,
+    governance: &super::HttpGovernanceConfig,
+) -> Result<Operator> {
     let url = Url::parse(path).map_err(|_| Error::ConfigInvalid {
         message: format!("Invalid OBS url: {path}"),
     })?;
@@ -62,10 +67,15 @@ pub(crate) fn obs_config_build(cfg: &ObsConfig, path: &str, user_agent: &str) ->
         message: format!("Invalid OBS url: {path}, missing bucket"),
     })?;
 
+    let endpoint = cfg.endpoint.as_deref().unwrap_or_default();
     let builder = cfg.clone().into_builder().bucket(bucket);
-    Ok(super::with_http_transport(
+    Ok(super::with_governed_http_transport(
         Operator::new(builder)?,
         user_agent,
+        "obs",
+        endpoint,
+        bucket,
+        governance,
     ))
 }
 
@@ -123,14 +133,25 @@ mod tests {
         let mut cfg = ObsConfig::default();
         cfg.endpoint = Some("https://obs.cn-north-4.myhuaweicloud.com".to_string());
 
-        let op = obs_config_build(&cfg, "obs://my-bucket/some/path", "paimon-rust/test").unwrap();
+        let op = obs_config_build(
+            &cfg,
+            "obs://my-bucket/some/path",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        )
+        .unwrap();
         assert_eq!(op.info().name(), "my-bucket");
     }
 
     #[test]
     fn test_obs_config_build_missing_bucket() {
         let cfg = ObsConfig::default();
-        let result = obs_config_build(&cfg, "obs:///path/without/bucket", "paimon-rust/test");
+        let result = obs_config_build(
+            &cfg,
+            "obs:///path/without/bucket",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        );
         assert!(result.is_err());
     }
 }

@@ -76,6 +76,7 @@ pub struct S3StorageConfig {
     retry_count: usize,
     retry_interval: Duration,
     user_agent: String,
+    pub(crate) governance: super::HttpGovernanceConfig,
 }
 
 /// Paimon-java config key prefixes that map to S3 configuration.
@@ -108,6 +109,7 @@ const KEY_ALIASES: &[(&str, &str)] = &[
 #[allow(clippy::field_reassign_with_default)]
 pub(crate) fn s3_config_parse(props: HashMap<String, String>) -> Result<S3StorageConfig> {
     let user_agent = super::user_agent::storage_user_agent(&props);
+    let governance = super::HttpGovernanceConfig::from_props(&props)?;
     let normalized = normalize_storage_config(props, JAVA_CONFIG_PREFIXES, "s3.", KEY_ALIASES);
 
     let mut cfg = S3Config::default();
@@ -163,6 +165,7 @@ pub(crate) fn s3_config_parse(props: HashMap<String, String>) -> Result<S3Storag
         retry_count,
         retry_interval: Duration::from_millis(retry_interval_millis),
         user_agent,
+        governance,
     })
 }
 
@@ -185,7 +188,21 @@ pub(crate) fn s3_config_build(cfg: &S3StorageConfig, path: &str) -> Result<Opera
         .with_min_delay(cfg.retry_interval)
         .with_max_times(cfg.retry_count)
         .with_jitter();
-    Ok(super::with_http_transport(Operator::new(builder)?, &cfg.user_agent).layer(retry))
+    let endpoint = cfg
+        .service
+        .endpoint
+        .as_deref()
+        .or(cfg.service.region.as_deref())
+        .unwrap_or_default();
+    Ok(super::with_governed_http_transport(
+        Operator::new(builder)?,
+        &cfg.user_agent,
+        "s3",
+        endpoint,
+        bucket,
+        &cfg.governance,
+    )
+    .layer(retry))
 }
 
 #[cfg(test)]
@@ -207,6 +224,7 @@ mod tests {
             retry_count: DEFAULT_S3_RETRY_COUNT,
             retry_interval: Duration::from_millis(1),
             user_agent: crate::io::user_agent::default_user_agent(),
+            governance: crate::io::HttpGovernanceConfig::default(),
         }
     }
 

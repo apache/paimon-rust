@@ -109,6 +109,31 @@ impl CatalogOptions {
     /// and their Roaring bitmaps (default 128 MiB).
     pub const GLOBAL_INDEX_CONTENT_CACHE_MAX_SIZE: &'static str =
         "cache.global-index-content.max-size";
+
+    // Object storage HTTP I/O governance options
+
+    /// Master switch for object storage HTTP connection pooling and concurrency/timeout governance (default: true).
+    pub const IO_HTTP_GOVERNANCE_ENABLED: &'static str = "io.http.governance.enabled";
+
+    /// Maximum in-flight HTTP read (GET/HEAD) requests per bucket and effective limit in this process (default: `0`, unlimited).
+    ///
+    /// Instances targeting the same `(scheme, endpoint, bucket)` with the same effective limit share
+    /// one process-wide semaphore; distinct custom limits on the same bucket use separate semaphores
+    /// whose capacities are additive.
+    pub const IO_HTTP_READ_MAX_CONCURRENCY: &'static str = "io.http.read-max-concurrency";
+
+    /// Maximum in-flight HTTP write/commit (PUT/POST/DELETE) requests per bucket and effective limit (default: `0`, unlimited).
+    ///
+    /// Instances targeting the same `(scheme, endpoint, bucket)` with the same effective limit share
+    /// one process-wide semaphore; distinct custom limits on the same bucket use separate semaphores
+    /// whose capacities are additive.
+    pub const IO_HTTP_WRITE_MAX_CONCURRENCY: &'static str = "io.http.write-max-concurrency";
+
+    /// Per-attempt HTTP control/header timeout (default: `300s`, `0` disables).
+    pub const IO_HTTP_TIMEOUT: &'static str = "io.http.timeout";
+
+    /// Per-chunk HTTP body I/O transfer timeout (default: `60s`, `0` disables).
+    pub const IO_HTTP_IO_TIMEOUT: &'static str = "io.http.io-timeout";
 }
 
 /// FUSE mount options shared with PyPaimon's REST catalog.

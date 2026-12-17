@@ -59,7 +59,12 @@ pub(crate) fn cos_config_parse(props: HashMap<String, String>) -> Result<CosConf
     Ok(cfg)
 }
 
-pub(crate) fn cos_config_build(cfg: &CosConfig, path: &str, user_agent: &str) -> Result<Operator> {
+pub(crate) fn cos_config_build(
+    cfg: &CosConfig,
+    path: &str,
+    user_agent: &str,
+    governance: &super::HttpGovernanceConfig,
+) -> Result<Operator> {
     let url = Url::parse(path).map_err(|_| Error::ConfigInvalid {
         message: format!("Invalid COS url: {path}"),
     })?;
@@ -68,10 +73,15 @@ pub(crate) fn cos_config_build(cfg: &CosConfig, path: &str, user_agent: &str) ->
         message: format!("Invalid COS url: {path}, missing bucket"),
     })?;
 
+    let endpoint = cfg.endpoint.as_deref().unwrap_or_default();
     let builder = cfg.clone().into_builder().bucket(bucket);
-    Ok(super::with_http_transport(
+    Ok(super::with_governed_http_transport(
         Operator::new(builder)?,
         user_agent,
+        "cos",
+        endpoint,
+        bucket,
+        governance,
     ))
 }
 
@@ -127,14 +137,25 @@ mod tests {
             ..Default::default()
         };
 
-        let op = cos_config_build(&cfg, "cosn://my-bucket/some/path", "paimon-rust/test").unwrap();
+        let op = cos_config_build(
+            &cfg,
+            "cosn://my-bucket/some/path",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        )
+        .unwrap();
         assert_eq!(op.info().name(), "my-bucket");
     }
 
     #[test]
     fn test_cos_config_build_missing_bucket() {
         let cfg = CosConfig::default();
-        let result = cos_config_build(&cfg, "cosn:///path/without/bucket", "paimon-rust/test");
+        let result = cos_config_build(
+            &cfg,
+            "cosn:///path/without/bucket",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        );
         assert!(result.is_err());
     }
 }

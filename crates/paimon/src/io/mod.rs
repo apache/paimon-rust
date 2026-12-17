@@ -17,10 +17,12 @@
 
 pub(crate) mod cache;
 mod file_io;
+pub(crate) mod http_governance;
 pub(crate) mod index_cache;
 pub(crate) mod metadata_cache;
 pub(crate) mod uri_reader;
 pub use file_io::*;
+pub use http_governance::HttpGovernanceConfig;
 pub use uri_reader::{UriInputStream, UriReader, UriReaderFactory};
 
 mod storage;
@@ -34,11 +36,20 @@ pub use storage::*;
     feature = "storage-oss",
     feature = "storage-s3"
 ))]
-fn with_http_transport(op: opendal::Operator, user_agent: &str) -> opendal::Operator {
-    use opendal::{HttpTransporter, OperationContext};
+use http_governance::with_governed_http_transport;
 
-    let transport = HttpTransporter::new(user_agent::UserAgentTransport::new(user_agent));
-    op.with_context(OperationContext::new().with_http_transport(transport))
+#[cfg(all(test, feature = "storage-oss"))]
+fn with_http_transport(op: opendal::Operator, user_agent: &str) -> opendal::Operator {
+    let scheme = op.info().scheme().to_string();
+    let bucket = op.info().name().to_string();
+    with_governed_http_transport(
+        op,
+        user_agent,
+        &scheme,
+        "",
+        &bucket,
+        &HttpGovernanceConfig::default(),
+    )
 }
 
 #[cfg(any(

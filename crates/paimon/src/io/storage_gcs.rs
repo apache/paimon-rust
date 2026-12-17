@@ -81,7 +81,12 @@ pub(crate) fn gcs_config_parse(props: HashMap<String, String>) -> Result<GcsConf
     Ok(cfg)
 }
 
-pub(crate) fn gcs_config_build(cfg: &GcsConfig, path: &str, user_agent: &str) -> Result<Operator> {
+pub(crate) fn gcs_config_build(
+    cfg: &GcsConfig,
+    path: &str,
+    user_agent: &str,
+    governance: &super::HttpGovernanceConfig,
+) -> Result<Operator> {
     let url = Url::parse(path).map_err(|_| Error::ConfigInvalid {
         message: format!("Invalid GCS url: {path}"),
     })?;
@@ -90,10 +95,15 @@ pub(crate) fn gcs_config_build(cfg: &GcsConfig, path: &str, user_agent: &str) ->
         message: format!("Invalid GCS url: {path}, missing bucket"),
     })?;
 
+    let endpoint = cfg.endpoint.as_deref().unwrap_or_default();
     let builder = cfg.clone().into_builder().bucket(bucket);
-    Ok(super::with_http_transport(
+    Ok(super::with_governed_http_transport(
         Operator::new(builder)?,
         user_agent,
+        "gcs",
+        endpoint,
+        bucket,
+        governance,
     ))
 }
 
@@ -188,14 +198,25 @@ mod tests {
     fn test_gcs_config_build_extracts_bucket() {
         let cfg = GcsConfig::default();
 
-        let op = gcs_config_build(&cfg, "gs://my-bucket/some/path", "paimon-rust/test").unwrap();
+        let op = gcs_config_build(
+            &cfg,
+            "gs://my-bucket/some/path",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        )
+        .unwrap();
         assert_eq!(op.info().name(), "my-bucket");
     }
 
     #[test]
     fn test_gcs_config_build_missing_bucket() {
         let cfg = GcsConfig::default();
-        let result = gcs_config_build(&cfg, "gs:///path/without/bucket", "paimon-rust/test");
+        let result = gcs_config_build(
+            &cfg,
+            "gs:///path/without/bucket",
+            "paimon-rust/test",
+            &crate::io::HttpGovernanceConfig::default(),
+        );
         assert!(result.is_err());
     }
 }
