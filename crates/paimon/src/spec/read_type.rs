@@ -118,6 +118,38 @@ fn project_nested_field(
     }
 }
 
+/// Read results may need to represent NULLs from casts or absent fields.
+/// Allow only widening nullability, preserving the entire logical shape,
+/// including MAP keys and nested field identities.
+pub(crate) fn matches_read_nullability(source: &DataType, requested: &DataType) -> bool {
+    if source == requested {
+        return true;
+    }
+    if source.is_nullable() && !requested.is_nullable() {
+        return false;
+    }
+    match (source, requested) {
+        (DataType::Row(a), DataType::Row(b)) => {
+            a.fields().len() == b.fields().len()
+                && a.fields().iter().zip(b.fields()).all(|(x, y)| {
+                    x.id() == y.id()
+                        && x.name() == y.name()
+                        && x.description() == y.description()
+                        && x.default_value() == y.default_value()
+                        && x.generation_expression() == y.generation_expression()
+                        && matches_read_nullability(x.data_type(), y.data_type())
+                })
+        }
+        (DataType::Array(a), DataType::Array(b)) => {
+            matches_read_nullability(a.element_type(), b.element_type())
+        }
+        (DataType::Map(a), DataType::Map(b)) => {
+            a.key_type() == b.key_type() && matches_read_nullability(a.value_type(), b.value_type())
+        }
+        _ => source.equals_ignore_nullable(requested),
+    }
+}
+
 /// Validate synthetic MAP readers against the current logical schema, before
 /// historical physical value types are reconciled. Java selected children
 /// retain the MAP value type (apart from nullability), including all ROW IDs.
@@ -139,7 +171,7 @@ pub(crate) fn validate_selected_map_fields(
                 || row
                     .fields()
                     .iter()
-                    .any(|child| !map.value_type().equals_ignore_nullable(child.data_type()))
+                    .any(|child| !matches_read_nullability(map.value_type(), child.data_type()))
             {
                 return Err(invalid(format!(
                     "Selected-key ROW '{}' must retain the STRING MAP's complete value type",
