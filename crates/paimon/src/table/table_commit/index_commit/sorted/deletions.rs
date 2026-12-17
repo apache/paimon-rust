@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::deletion_vector::DeletionVectorFactory;
-use crate::table::source::data_evolution_anchor_file;
+use crate::table::source::{data_evolution_anchor_file, is_data_evolution_normal_file};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{deletion_vector_index, merge_row_ranges, RowRange};
 
@@ -67,7 +67,7 @@ impl TableCommit {
                 partition.clear();
             }
             let key = (partition, bucket);
-            if selected.contains_key(&key) {
+            if is_data_evolution_normal_file(&file) && selected.contains_key(&key) {
                 buckets.entry(key).or_insert_with(Vec::new).push(file);
             }
         }
@@ -76,16 +76,12 @@ impl TableCommit {
             let ranges = &selected[&key];
             let mut names = HashMap::new();
             for group in group_by_overlapping_row_id(files) {
-                if !group.iter().any(|file| {
-                    file.row_id_range().is_some_and(|(start, end)| {
-                        let first = ranges.partition_point(|range| range.to() < start);
-                        ranges.get(first).is_some_and(|range| range.from() <= end)
-                    })
-                }) {
-                    continue;
-                }
                 let file = data_evolution_anchor_file(&group)?;
-                if let Some((start, end)) = file.row_id_range() {
+                let Some((start, end)) = file.row_id_range() else {
+                    continue;
+                };
+                let first = ranges.partition_point(|range| range.to() < start);
+                if ranges.get(first).is_some_and(|range| range.from() <= end) {
                     names.insert(file.file_name.clone(), (start, end, ranges.as_slice()));
                 }
             }

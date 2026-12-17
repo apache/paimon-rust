@@ -617,11 +617,11 @@ impl DataEvolutionDeleteWriter {
             let files = split
                 .data_files()
                 .iter()
-                .filter(|file| file.first_row_id.is_some())
+                .filter(|file| file.first_row_id.is_some() && is_data_evolution_normal_file(file))
                 .cloned()
                 .collect::<Vec<_>>();
 
-            for group in group_by_normal_row_id(files) {
+            for group in group_by_overlapping_row_id(files) {
                 let anchor = data_evolution_anchor_file(&group)?;
                 let first_row_id =
                     anchor
@@ -1111,23 +1111,17 @@ impl RowIdFileIndex {
                 .cloned()
                 .collect();
 
-            let groups = group_by_normal_row_id(all_files);
-            for group in groups {
-                // Compute the overall row_id range for this group.
-                // The base file has the widest range; partial-column files share it.
-                let normal = group
-                    .iter()
-                    .filter(|file| is_data_evolution_normal_file(file))
-                    .collect::<Vec<_>>();
-                let first_row_id = normal.iter().filter_map(|f| f.first_row_id).min().unwrap();
-                let last_row_id = group
-                    .iter()
-                    .filter(|file| is_data_evolution_normal_file(file))
-                    .filter_map(|f| f.row_id_range().map(|(_, end)| end))
-                    .max()
-                    .unwrap();
-                // The actual row count is the max among the group (base file's count).
-                let row_count = normal.iter().map(|f| f.row_count).max().unwrap();
+            for group in group_by_normal_row_id(all_files) {
+                // Every normal version covers the same rows. Dedicated files
+                // may extend beyond this group and never determine its bounds.
+                let (first_row_id, last_row_id) =
+                    group[0]
+                        .row_id_range()
+                        .ok_or_else(|| crate::Error::DataInvalid {
+                            message: format!("Invalid row range for {}", group[0].file_name),
+                            source: None,
+                        })?;
+                let row_count = group[0].row_count;
 
                 file_index.push(FileRowRange {
                     first_row_id,
@@ -1310,16 +1304,9 @@ pub(super) fn group_by_normal_row_id(files: Vec<DataFileMeta>) -> Vec<Vec<DataFi
     group_by_overlapping_row_id(normal)
         .into_iter()
         .map(|mut group| {
-            let first = group
-                .iter()
-                .filter_map(|file| file.first_row_id)
-                .min()
-                .unwrap();
-            let last = group
-                .iter()
-                .filter_map(|file| file.row_id_range().map(|(_, last)| last))
-                .max()
-                .unwrap();
+            let Some((first, last)) = group[0].row_id_range() else {
+                return group;
+            };
             group.extend(
                 dedicated
                     .iter()
@@ -2935,26 +2922,15 @@ mod tests {
         );
         let separate = make_test_file_meta("separate.parquet", 50, Some(200), 1, None);
 
-        let groups = group_by_overlapping_row_id(vec![base, partial1, partial2, separate]);
+        let groups = group_by_normal_row_id(vec![base, partial1, partial2, separate]);
 
         // Should produce 2 groups: [base, partial1, partial2] and [separate]
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].len(), 3);
         assert_eq!(groups[1].len(), 1);
 
-        // Build FileRowRange from first group
-        let group = &groups[0];
-        let first_row_id = group.iter().filter_map(|f| f.first_row_id).min().unwrap();
-        let last_row_id = group
-            .iter()
-            .filter_map(|f| f.row_id_range().map(|(_, end)| end))
-            .max()
-            .unwrap();
-        let row_count = group.iter().map(|f| f.row_count).max().unwrap();
-
-        assert_eq!(first_row_id, 0);
-        assert_eq!(last_row_id, 99);
-        assert_eq!(row_count, 100);
+        assert_eq!(groups[0][0].row_id_range(), Some((0, 99)));
+        assert_eq!(groups[1][0].row_id_range(), Some((200, 249)));
     }
 
     #[test]
@@ -2963,11 +2939,14 @@ mod tests {
             make_test_file_meta("first.parquet", 2, Some(0), 1, None),
             make_test_file_meta("second.parquet", 2, Some(4), 1, None),
             make_test_file_meta("payload.blob", 8, Some(0), 1, Some(vec!["payload".into()])),
+            make_test_file_meta("v.vector.parquet", 3, Some(1), 1, Some(vec!["v".into()])),
             make_test_file_meta("other.blob", 1, Some(10), 1, Some(vec!["payload".into()])),
         ]);
         assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(groups[0][2].file_name, "v.vector.parquet");
+        assert_eq!(groups[1].len(), 2);
         for (group, expected) in groups.iter().zip([(0, 1), (4, 5)]) {
-            assert_eq!(group.len(), 2);
             assert_eq!(
                 data_evolution_anchor_file(group).unwrap().row_id_range(),
                 Some(expected)

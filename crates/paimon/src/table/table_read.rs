@@ -848,14 +848,17 @@ impl<'a> PaimonTableRead<'a> {
         self.read_incremental_splits(&data_splits)
     }
 
-    /// Delta and changelog readers preserve physical primary-key events. An
-    /// append-only view still needs its column files aligned by row ID.
+    /// Delta and changelog readers preserve physical primary-key events. Append-only
+    /// Data Evolution aligns the column files within each planned split.
     fn read_incremental_splits(
         &self,
         data_splits: &[DataSplit],
     ) -> crate::Result<ArrowRecordBatchStream> {
         let append_only = self.table.schema().primary_keys().is_empty();
-        if append_only && self.reads_blob_views() {
+        if append_only
+            && (self.reads_blob_views()
+                || self.table.schema().core_options().data_evolution_enabled())
+        {
             return self.to_arrow(data_splits);
         }
         let data_splits = self.matching_splits(data_splits)?;

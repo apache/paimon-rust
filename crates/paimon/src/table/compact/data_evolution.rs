@@ -203,47 +203,19 @@ impl DataEvolutionCompactPlanner {
         // Read captured manifests rather than query providers so shadowed
         // column versions are also included in each rewrite.
         for entry in scan.plan_manifest_entries(&context.snapshot).await? {
-            if buckets.is_some_and(|buckets| {
-                !buckets.contains(&(
-                    entry.partition().to_vec(),
-                    entry.bucket(),
-                    entry.total_buckets(),
-                ))
-            }) {
+            let (partition, bucket, total_buckets, file) = entry.into_parts();
+            let key = (partition, bucket, total_buckets);
+            if buckets.is_some_and(|buckets| !buckets.contains(&key)) {
                 continue;
             }
-            if self.compact_vector && vector::is_vector(entry.file()) {
-                vectors
-                    .entry((
-                        entry.partition().to_vec(),
-                        entry.bucket(),
-                        entry.total_buckets(),
-                    ))
-                    .or_default()
-                    .push(entry.file().clone());
+            if is_data_evolution_normal_file(&file) {
+                validate_file(&file)?;
+                groups.entry(key).or_default().push(file);
+            } else if self.compact_blob && is_blob_or_video_file_name(&file.file_name) {
+                blobs.entry(key).or_default().push(file);
+            } else if self.compact_vector && vector::is_vector(&file) {
+                vectors.entry(key).or_default().push(file);
             }
-            if !is_data_evolution_normal_file(entry.file()) {
-                if self.compact_blob && is_blob_or_video_file_name(&entry.file().file_name) {
-                    blobs
-                        .entry((
-                            entry.partition().to_vec(),
-                            entry.bucket(),
-                            entry.total_buckets(),
-                        ))
-                        .or_default()
-                        .push(entry.file().clone());
-                }
-                continue;
-            }
-            validate_file(entry.file())?;
-            groups
-                .entry((
-                    entry.partition().to_vec(),
-                    entry.bucket(),
-                    entry.total_buckets(),
-                ))
-                .or_default()
-                .push(entry.file().clone());
         }
         let mut tasks = Vec::new();
         for (key, files) in groups {

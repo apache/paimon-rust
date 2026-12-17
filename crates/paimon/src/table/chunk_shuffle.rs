@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
 use crate::spec::{BinaryRow, DataField, DataFileMeta, Datum};
-use crate::table::source::{data_evolution_anchor_file, is_data_evolution_normal_file};
+use crate::table::source::{
+    column_update_range, data_evolution_anchor_file, is_data_evolution_normal_file,
+};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile, RowRange, Table};
 
@@ -131,7 +133,15 @@ pub(crate) async fn chunk_shuffle_splits(
                         is_data_evolution_normal_file(&right.file)
                             .cmp(&is_data_evolution_normal_file(&left.file))
                     })
-                    .then_with(|| left.file.file_name.cmp(&right.file.file_name))
+                    // In a column delta the original order of tied files
+                    // determines which colliding BLOB field supplies metadata.
+                    .then_with(|| {
+                        if group.is_streaming {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            left.file.file_name.cmp(&right.file.file_name)
+                        }
+                    })
             });
             chunks.extend(evolution_chunks(table, group, config.chunk_size).await?);
         } else {
@@ -249,9 +259,10 @@ async fn append_chunks(
 
     let inputs = std::mem::take(&mut group.files);
     for input in inputs {
-        let mut slicer = match live_row_slicer(table, &input).await? {
-            Some(slicer) => slicer,
-            None => continue,
+        let Some(mut slicer) =
+            live_row_slicer(table, input.file.row_count, input.deletion_file.as_ref()).await?
+        else {
+            continue;
         };
         loop {
             if current_rows == chunk_size {
@@ -329,10 +340,10 @@ async fn evolution_chunks(
     if group
         .files
         .iter()
-        .any(|input| input.file.first_row_id.is_none())
+        .any(|input| input.file.row_id_range().is_none())
     {
         return Err(crate::Error::DataInvalid {
-            message: "chunk_shuffle for data evolution requires first_row_id on every file"
+            message: "chunk_shuffle for data evolution requires a valid first_row_id and row count on every file"
                 .to_string(),
             source: None,
         });
@@ -349,61 +360,25 @@ async fn evolution_chunks(
     let mut current_rows = 0;
 
     for files in aligned_groups {
-        let from = files
-            .iter()
-            .filter_map(|file| file.first_row_id)
-            .min()
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: "data evolution chunk group has no first_row_id".to_string(),
-                source: None,
-            })?;
-        let to = files
-            .iter()
-            .filter_map(DataFileMeta::row_id_range)
-            .map(|(_, to)| to)
-            .max()
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: "data evolution chunk group has no row range".to_string(),
-                source: None,
-            })?;
-        let anchor = data_evolution_anchor_file(&files)?;
-        let anchor_deletion = deletion_by_name.get(&anchor.file_name).cloned().flatten();
-        let (first_row_id, physical_count) = if anchor_deletion.is_some() {
-            let (anchor_from, anchor_to) = anchor.row_id_range().unwrap();
-            if anchor_from > from || anchor_to < to {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "data evolution anchor range [{anchor_from}, {anchor_to}] does not contain group [{from}, {to}]"
-                    ),
-                    source: None,
-                });
-            }
-            (anchor_from, anchor.row_count)
+        // Normal versions share one range and only the anchor carries a DV.
+        // A streaming group of dedicated updates has its own coverage.
+        let (first_row_id, slicer) = if group.is_streaming
+            && !files.iter().any(is_data_evolution_normal_file)
+            && files
+                .iter()
+                .all(|file| deletion_by_name[&file.file_name].is_none())
+        {
+            let range = column_update_range(&files)?;
+            (range.from(), LiveRowSlicer::new(range.count(), Vec::new())?)
         } else {
-            (from, to - from + 1)
+            let anchor = data_evolution_anchor_file(&files)?;
+            let deletion = deletion_by_name[&anchor.file_name].as_ref();
+            (
+                anchor.first_row_id.expect("validated before grouping"),
+                live_row_slicer(table, anchor.row_count, deletion).await?,
+            )
         };
-        let anchor_input = InputFile {
-            file: anchor.clone(),
-            deletion_file: anchor_deletion.clone(),
-        };
-        let slicer = if anchor_deletion.is_some() {
-            live_row_slicer(table, &anchor_input).await?
-        } else {
-            LiveRowSlicer::new(physical_count, Vec::new())?
-        };
-        let mut slicer = match slicer {
-            Some(slicer) => slicer,
-            None => continue,
-        };
-        if slicer.physical_count != physical_count {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "data evolution anchor row count {} does not match group row count {physical_count}",
-                    slicer.physical_count
-                ),
-                source: None,
-            });
-        }
+        let Some(mut slicer) = slicer else { continue };
         let inputs: Vec<_> = files
             .into_iter()
             .map(|file| InputFile {
@@ -460,7 +435,7 @@ fn build_evolution_split(
     if deletion_files.iter().any(Option::is_some) {
         builder = builder.with_data_deletion_files(deletion_files);
     }
-    builder.build()
+    Ok(builder.build()?.with_column_update_selection(None))
 }
 
 fn base_builder(group: &InputGroup, files: Vec<DataFileMeta>, raw: bool) -> DataSplitBuilder {
@@ -575,19 +550,23 @@ impl LiveRowSlicer {
     }
 }
 
-async fn live_row_slicer(table: &Table, input: &InputFile) -> crate::Result<Option<LiveRowSlicer>> {
-    let Some(deletion_file) = &input.deletion_file else {
-        return LiveRowSlicer::new(input.file.row_count, Vec::new());
+async fn live_row_slicer(
+    table: &Table,
+    row_count: i64,
+    deletion_file: Option<&DeletionFile>,
+) -> crate::Result<Option<LiveRowSlicer>> {
+    let Some(deletion_file) = deletion_file else {
+        return LiveRowSlicer::new(row_count, Vec::new());
     };
     if deletion_file.cardinality() == Some(0) {
-        return LiveRowSlicer::new(input.file.row_count, Vec::new());
+        return LiveRowSlicer::new(row_count, Vec::new());
     }
     if let Some(cardinality) = deletion_file.cardinality() {
-        if cardinality < 0 || cardinality > input.file.row_count {
+        if cardinality < 0 || cardinality > row_count {
             return Err(crate::Error::DataInvalid {
                 message: format!(
                     "deletion vector cardinality {cardinality} is outside [0, {}]",
-                    input.file.row_count
+                    row_count
                 ),
                 source: None,
             });
@@ -596,7 +575,7 @@ async fn live_row_slicer(table: &Table, input: &InputFile) -> crate::Result<Opti
     let vector = DeletionVectorFactory::read(table.file_io(), deletion_file).await?;
     validate_cardinality(deletion_file, &vector)?;
     let deleted = vector.iter().map(|position| position as i64).collect();
-    LiveRowSlicer::new(input.file.row_count, deleted)
+    LiveRowSlicer::new(row_count, deleted)
 }
 
 fn validate_cardinality(file: &DeletionFile, vector: &DeletionVector) -> crate::Result<()> {
@@ -988,6 +967,19 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("missing first_row_id"));
+    }
+
+    #[tokio::test]
+    async fn data_evolution_chunks_reject_overflowing_anchor() {
+        let err = chunk_shuffle_splits(
+            &test_table(true),
+            vec![split(vec![file("base.parquet", 2, Some(i64::MAX))], false)],
+            &ChunkShuffle::from_decimal_seed("0", 2).unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::Error::DataInvalid { .. }));
     }
 
     #[tokio::test]
