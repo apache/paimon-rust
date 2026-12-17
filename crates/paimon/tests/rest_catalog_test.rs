@@ -1075,7 +1075,7 @@ async fn filesystem_blob_view_resolves_after_pk_merge_and_before_payload_filter(
 #[tokio::test]
 async fn test_blob_view_limit_only_resolves_selected_references() {
     let tmp = tempfile::tempdir().unwrap();
-    let warehouse = format!("file://{}", tmp.path().display());
+    let warehouse = tmp.path().to_string_lossy().into_owned();
 
     let mut fs_options = Options::new();
     fs_options.set(CatalogOptions::WAREHOUSE, &warehouse);
@@ -1093,7 +1093,7 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     let payload_path = tmp.path().join("descriptor-payload");
     std::fs::write(&payload_path, &first_payload).unwrap();
     let first_input = paimon::spec::BlobDescriptor::new(
-        format!("file://{}", payload_path.display()),
+        payload_path.to_string_lossy().into_owned(),
         0,
         first_payload.len() as i64,
     )
@@ -1158,7 +1158,7 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     defaults.insert("prefix".to_string(), prefix.to_string());
     let server = start_mock_server(
         "test_warehouse".to_string(),
-        warehouse.clone(),
+        warehouse,
         ConfigResponse::new(defaults),
         vec!["default".to_string()],
     )
