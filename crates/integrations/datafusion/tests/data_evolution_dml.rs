@@ -22,6 +22,44 @@ use paimon_datafusion::SQLContext;
 
 const ALL_ROWS: &str = "SELECT id, value FROM paimon.test_db.t";
 
+#[tokio::test]
+async fn merge_matches_existing_rows_outside_the_scan_window() {
+    for properties in [
+        "",
+        "WITH ('row-tracking.enabled'='true', 'data-evolution.enabled'='true')",
+    ] {
+        let (_tmp, ctx) = setup_sql_context().await;
+        exec(
+            &ctx,
+            &format!("CREATE TABLE paimon.test_db.t (id INT, value INT) {properties}"),
+        )
+        .await;
+        exec(
+            &ctx,
+            "INSERT INTO paimon.test_db.t (id, value) VALUES (1, 10)",
+        )
+        .await;
+        exec(
+            &ctx,
+            "INSERT INTO paimon.test_db.t (id, value) VALUES (2, 20)",
+        )
+        .await;
+
+        // The source contains a key from the first commit. A windowed target
+        // would treat it as missing and insert a second copy.
+        exec(&ctx, "SET 'paimon.incremental-between' = '1,2'").await;
+        exec(
+            &ctx,
+            "MERGE INTO paimon.test_db.t t USING (VALUES (1, 11)) s(id, v)
+            ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.v
+            WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.v)",
+        )
+        .await;
+        exec(&ctx, "RESET 'paimon.incremental-between'").await;
+        assert_eq!(collect_id_value(&ctx, ALL_ROWS).await, [(1, 11), (2, 20)]);
+    }
+}
+
 async fn setup(index: &str) -> (tempfile::TempDir, SQLContext, &'static str) {
     let (tmp, ctx) = setup_sql_context().await;
     let (key_type, hit, miss, predicate) = match index {

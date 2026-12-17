@@ -2578,6 +2578,98 @@ mod vector_search_tests {
             .contains("Search column 'missing_embedding' does not exist"));
     }
 
+    async fn window_search_context() -> (SQLContext, tempfile::TempDir) {
+        let (tmp, warehouse) = extract_test_warehouse("test_java_vindex_vector.tar.gz");
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, warehouse);
+        let catalog = Arc::new(FileSystemCatalog::new(options).unwrap());
+        let mut ctx = SQLContext::new();
+        ctx.register_catalog("paimon", catalog).await.unwrap();
+        let batch = build_vector_batch(vec![10], vec![vec![1.0, 0.0, 0.0, 0.0]]);
+        let queries = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        ctx.register_temp_table("paimon.default.queries", Arc::new(queries))
+            .unwrap();
+        (ctx, tmp)
+    }
+
+    async fn search_ids(ctx: &SQLContext, sql: &str) -> Result<Vec<i32>, String> {
+        let batches = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(extract_ids_in_order(&batches))
+    }
+
+    const VECTOR_SQL: &str = "SELECT id FROM vector_search( \
+        'paimon.default.test_java_vindex_vector', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 1)";
+    const LATERAL_SQL: &str = "SELECT r.id FROM paimon.default.queries q \
+        CROSS JOIN LATERAL vector_search( \
+        'paimon.default.test_java_vindex_vector', 'embedding', q.embedding, 1) AS r";
+    const BASE_SQL: &str = "SELECT id FROM paimon.default.test_java_vindex_vector";
+
+    #[tokio::test]
+    async fn test_data_evolution_search_reads_hits_from_the_index_snapshot() {
+        let (ctx, _tmp) = window_search_context().await;
+        let hybrid = "SELECT id FROM hybrid_search( \
+            'paimon.default.test_java_vindex_vector', \
+            array(named_struct('field', 'embedding', 'query_vector', array(1.0, 0.0, 0.0, 0.0), \
+                'limit', 3, 'weight', 1.0)), array(), 3, 'rrf')";
+        let expected = search_ids(&ctx, hybrid).await.unwrap();
+        assert!(!expected.is_empty());
+        for (key, value) in [
+            ("incremental-between", "1,1"),
+            ("scan.file-creation-time-millis", "9223372036854775807"),
+        ] {
+            ctx.sql(&format!("SET 'paimon.{key}' = '{value}'"))
+                .await
+                .unwrap();
+            assert!(search_ids(&ctx, BASE_SQL).await.unwrap().is_empty());
+            for sql in [
+                VECTOR_SQL,
+                LATERAL_SQL,
+                &format!("{LATERAL_SQL} WHERE r.id = 0"),
+            ] {
+                assert_eq!(search_ids(&ctx, sql).await.unwrap(), [0], "{sql}");
+            }
+            assert_eq!(search_ids(&ctx, hybrid).await.unwrap(), expected);
+            ctx.sql(&format!("RESET 'paimon.{key}'")).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_data_evolution_full_text_search_uses_the_index_snapshot() {
+        let (ctx, _tmp) = window_search_context().await;
+        for sql in [
+            "CREATE TABLE paimon.default.ft_build (id INT, name VARCHAR(100)) WITH ( \
+             'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true', \
+             'global-index.enabled' = 'true', 'global-index.row-count-per-shard' = '2')",
+            "INSERT INTO paimon.default.ft_build (id, name) VALUES \
+             (1, 'apache paimon lake'), (2, 'rust engine'), (3, NULL), (4, 'paimon rust reader')",
+            "CALL sys.create_global_index(table => 'default.ft_build', \
+             index_column => 'name', index_type => 'Full-Text')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let query = "CALL sys.full_text_search(table => 'default.ft_build', \
+            column => 'name', query => 'paimon', top_k => 10, projection => 'id, name')";
+        let mut ids = search_ids(&ctx, query).await.unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4]);
+        ctx.sql("SET 'paimon.incremental-between' = '1,1'")
+            .await
+            .unwrap();
+        assert!(search_ids(&ctx, "SELECT id FROM paimon.default.ft_build")
+            .await
+            .unwrap()
+            .is_empty());
+        let mut actual = search_ids(&ctx, query).await.unwrap();
+        actual.sort_unstable();
+        assert_eq!(actual, ids);
+    }
+
     #[tokio::test]
     async fn test_vector_search_java_vindex_table() {
         let (ctx, _catalog, _tmp) = create_java_vindex_vector_search_context().await;

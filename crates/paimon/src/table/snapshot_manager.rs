@@ -281,6 +281,13 @@ impl SnapshotManager {
         Ok(ids)
     }
 
+    /// Exclude old branch files left behind by fast-forward before searching by time.
+    pub(super) async fn retained_ids(&self, first: i64, last: i64) -> crate::Result<Vec<i64>> {
+        let mut ids = self.list_all_ids().await?;
+        ids.retain(|&id| first <= id && id <= last);
+        Ok(ids)
+    }
+
     /// List all snapshots sorted by id ascending.
     ///
     /// Reads snapshot files with bounded concurrency and skips snapshots that
@@ -362,6 +369,24 @@ impl SnapshotManager {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Expiration may remove the earliest snapshot between checking the hint
+    /// and opening the file. Never advance beyond the scan's captured head.
+    pub(super) async fn earliest_snapshot_through(
+        &self,
+        head: i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        let Some(mut id) = self.earliest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        while id <= head {
+            match self.get_snapshot(id).await {
+                Err(crate::Error::SnapshotNotExist { .. }) if id < head => id += 1,
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
     }
 
     /// Get a snapshot by id.
@@ -523,6 +548,14 @@ impl SnapshotManager {
         timestamp_millis: i64,
     ) -> crate::Result<Option<i64>> {
         let ids = self.list_all_ids().await?;
+        self.first_id_at_or_after_in(&ids, timestamp_millis).await
+    }
+
+    pub(super) async fn first_id_at_or_after_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
         let Some(&latest) = ids.last() else {
             return Ok(None);
         };
@@ -620,6 +653,15 @@ impl SnapshotManager {
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
         let ids = self.list_all_ids().await?;
+        self.earlier_or_equal_in(&ids, timestamp_millis).await
+    }
+
+    /// Search an already captured, ascending set of snapshot IDs.
+    pub(super) async fn earlier_or_equal_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<Snapshot>> {
         if ids.is_empty() {
             return Ok(None);
         }

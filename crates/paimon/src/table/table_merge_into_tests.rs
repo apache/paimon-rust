@@ -705,6 +705,47 @@ async fn core_merge_empty_table_source_keeps_no_match_assignments_lazy() {
 }
 
 #[tokio::test]
+async fn core_merge_scans_the_source_window_against_the_target_snapshot() {
+    let source = table_at("window_source");
+    seed(&source, &batch(vec![Some(1)], vec![Some(11)])).await;
+    seed(&source, &batch(vec![Some(2)], vec![Some(22)])).await;
+    let target = table_at("window_target");
+    seed(
+        &target,
+        &batch(vec![Some(1), Some(2)], vec![Some(10), Some(20)]),
+    )
+    .await;
+    let window = source.copy_with_options(std::collections::HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]));
+    let messages = target
+        .copy_with_options(std::collections::HashMap::from([(
+            "scan.file-creation-time-millis".into(),
+            i64::MAX.to_string(),
+        )]))
+        .new_write_builder()
+        .new_update()
+        .unwrap()
+        .merge_into(
+            MergeSource::Table(Arc::new(window)),
+            vec![("id".into(), "id".into())],
+            vec![update(None)],
+            vec![],
+        )
+        .await
+        .unwrap();
+    TableCommit::new(target.clone(), "merge".into())
+        .commit(messages)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&target).await,
+        [(Some(1), Some(10)), (Some(2), Some(22))]
+    );
+}
+
+#[tokio::test]
 async fn core_merge_full_startup_modes_select_source_snapshot() {
     for mode in ["latest", "latest-full", "from-snapshot-full"] {
         let target = table_at(&format!("target_full_{mode}"));

@@ -217,7 +217,7 @@ impl CopyOnWriteMergeWriter {
             None
         };
         let scan = TableScan::new(table, partition_filter, vec![], None, None, None);
-        let plan = scan.plan().await?;
+        let (plan, _) = scan.plan_full_snapshot().await?;
 
         let mut file_index = Vec::new();
         for split in plan.splits() {

@@ -59,7 +59,8 @@ use crate::table::{
 use crate::table_function_args::{
     extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
 };
-use crate::table_loader::load_data_table_for_read;
+use crate::table_loader::load_search_table;
+use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "hybrid_search";
 const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
@@ -69,6 +70,15 @@ pub fn register_hybrid_search(
     catalog: Arc<dyn Catalog>,
     default_database: &str,
 ) {
+    register_hybrid_search_with_dynamic_options(ctx, catalog, default_database, Default::default());
+}
+
+pub(crate) fn register_hybrid_search_with_dynamic_options(
+    ctx: &SessionContext,
+    catalog: Arc<dyn Catalog>,
+    default_database: &str,
+    dynamic_options: DynamicOptions,
+) {
     ctx.register_udf(
         datafusion::functions_nested::make_array::make_array_udf()
             .as_ref()
@@ -77,13 +87,18 @@ pub fn register_hybrid_search(
     );
     ctx.register_udtf(
         FUNCTION_NAME,
-        Arc::new(HybridSearchFunction::new(catalog, default_database)),
+        Arc::new(HybridSearchFunction::new_with_dynamic_options(
+            catalog,
+            default_database,
+            dynamic_options,
+        )),
     );
 }
 
 pub struct HybridSearchFunction {
     catalog: Arc<dyn Catalog>,
     default_database: String,
+    dynamic_options: DynamicOptions,
 }
 
 impl Debug for HybridSearchFunction {
@@ -96,9 +111,18 @@ impl Debug for HybridSearchFunction {
 
 impl HybridSearchFunction {
     pub fn new(catalog: Arc<dyn Catalog>, default_database: &str) -> Self {
+        Self::new_with_dynamic_options(catalog, default_database, Default::default())
+    }
+
+    fn new_with_dynamic_options(
+        catalog: Arc<dyn Catalog>,
+        default_database: &str,
+        dynamic_options: DynamicOptions,
+    ) -> Self {
         Self {
             catalog,
             default_database: default_database.to_string(),
+            dynamic_options,
         }
     }
 }
@@ -132,8 +156,11 @@ impl TableFunctionImpl for HybridSearchFunction {
         let identifier =
             parse_table_identifier(FUNCTION_NAME, &table_name, &self.default_database)?;
         let catalog = Arc::clone(&self.catalog);
+        let dynamic_options = self.dynamic_options.read().unwrap().clone();
         let table = block_on_with_runtime(
-            async move { load_data_table_for_read(&catalog, &identifier, FUNCTION_NAME).await },
+            async move {
+                load_search_table(&catalog, &identifier, FUNCTION_NAME, dynamic_options).await
+            },
             "hybrid_search: catalog access thread panicked",
         )?;
 

@@ -396,6 +396,12 @@ impl<'a> TableRead<'a> {
         );
         let mut builder = self.table().new_read_builder();
         builder.with_read_type(fields);
+        // A key predicate can prune even overlapping runs when only one
+        // of them contains the requested key. Replay the reader's pruning
+        // under the same masking rules when proving merge inputs.
+        if !self.table().schema().primary_keys().is_empty() && !self.data_predicates().is_empty() {
+            builder.with_filter(Predicate::and(self.data_predicates().to_vec()));
+        }
         let grant = restored
             .iter()
             .find_map(DataSplit::query_auth_grant)

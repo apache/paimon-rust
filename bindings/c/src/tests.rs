@@ -340,8 +340,10 @@ unsafe fn collect_rows(reader: *mut paimon_record_batch_reader) -> Vec<(i32, Str
 unsafe fn read_rows_ffi(table: *const paimon_table) -> Vec<(i32, String)> {
     let rb_result = paimon_table_new_read_builder(table);
     assert!(rb_result.error.is_null());
-    let rb = rb_result.read_builder;
+    read_rows_from_builder_ffi(rb_result.read_builder)
+}
 
+unsafe fn read_rows_from_builder_ffi(rb: *mut paimon_read_builder) -> Vec<(i32, String)> {
     let scan_result = paimon_read_builder_new_scan(rb);
     assert!(scan_result.error.is_null());
     let scan = scan_result.scan;
@@ -1313,6 +1315,36 @@ fn test_read_with_data() {
         vec![(1, "a".into()), (2, "b".into()), (3, "c".into())]
     );
     unsafe { unwrap_table(handle) };
+}
+
+#[test]
+fn test_read_incremental_between_excludes_start_snapshot() {
+    let path = "memory:/read_incremental";
+    let file_io = memory_file_io();
+    setup_table_dirs(&file_io, path);
+    let table = Table::new(
+        file_io,
+        Identifier::new("default", "test"),
+        path.into(),
+        simple_table_schema(),
+        None,
+    );
+    write_data_rust(&table, &[make_batch(vec![1], vec!["a"])]);
+    write_data_rust(&table, &[make_batch(vec![2], vec!["b"])]);
+    let option = paimon_option {
+        key: c"incremental-between".as_ptr(),
+        value: c"1,2".as_ptr(),
+    };
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_read_builder_with_options(handle, &option, 1);
+        assert!(builder.error.is_null());
+        assert_eq!(
+            read_rows_from_builder_ffi(builder.read_builder),
+            [(2, "b".into())]
+        );
+        unwrap_table(handle);
+    }
 }
 
 #[test]

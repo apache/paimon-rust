@@ -710,6 +710,39 @@ async fn test_partitions_system_table_shows_unreported_statistics_as_null() {
 }
 
 #[tokio::test]
+async fn creation_time_scan_keeps_catalog_partition_metadata() {
+    let (_tmp, file_catalog) = create_test_env();
+    let catalog = Arc::new(PartitionCatalog::new(file_catalog));
+    let mut ctx = SQLContext::new();
+    ctx.register_catalog("paimon", catalog.clone())
+        .await
+        .unwrap();
+    for key in [
+        "scan.file-creation-time-millis",
+        "scan.creation-time-millis",
+    ] {
+        let name = if key.starts_with("scan.file") {
+            "file_time"
+        } else {
+            "creation_time"
+        };
+        let sql = format!("CREATE TABLE paimon.default.{name} (id INT, name STRING) PARTITIONED BY (id) WITH ('{key}' = '0')");
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let sql = format!("INSERT INTO paimon.default.{name} VALUES (1, 'a')");
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        catalog.take_partition_identifiers();
+        catalog.set_unknown_statistics(true);
+        let sql = format!("SELECT record_count FROM paimon.default.{name}$partitions");
+        let rows = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            catalog.take_partition_identifiers(),
+            vec![Identifier::new("default", name)]
+        );
+        assert!(rows[0].column(0).is_null(0));
+    }
+}
+
+#[tokio::test]
 async fn test_branch_partitions_system_table_reads_branch_snapshot() {
     let (_tmp, file_catalog) = create_test_env();
     let catalog = Arc::new(PartitionCatalog::new(file_catalog.clone()));
