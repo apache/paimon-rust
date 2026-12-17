@@ -41,6 +41,7 @@ impl TableCommit {
         base: &[ManifestEntry],
         entries: &[ManifestEntry],
         check_from: Option<i64>,
+        retries: &mut CommitRetries,
     ) -> Result<Option<Vec<ManifestEntry>>> {
         let (Some(snapshot), Some(source)) = (latest, check_from) else {
             return Ok(None);
@@ -110,18 +111,34 @@ impl TableCommit {
             return Ok(None);
         }
 
-        // Physical changes alone are recoverable. Validate the original
-        // columns and history before reading staged files or producing output.
-        self.check_row_id_from_snapshot(latest, entries, check_from)
-            .await?;
-        let Some(splits) = self.rewrite_inputs(snapshot, base, ranges)? else {
+        // Preserve the original existence conflict if an overwrite removed
+        // the rows. Its deletes would otherwise look like concurrent updates.
+        let Some((splits, size)) = self.rewrite_inputs(snapshot, base, ranges)? else {
             return Ok(None);
         };
+        self.check_row_id_from_snapshot(latest, entries, check_from)
+            .await?;
+        if size > self.row_id_rewrite_limit {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Row ID existence conflict: rewriting {size} bytes exceeds \
+                     'data-evolution.row-id-conflict-rewrite.max-size'={} bytes.",
+                    self.row_id_rewrite_limit
+                ),
+                source: None,
+            });
+        }
+        let Some(groups) = rewrite_groups(schema, by_column) else {
+            return Ok(None);
+        };
+        // A replacement needs another attempt to publish. Check before doing
+        // data I/O, and again in the retry loop to include time spent here.
+        self.check_retry_budget(retries, snapshot.id() + 1)?;
         let table = self.table.copy_with_pinned_snapshot(latest);
         let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
         let mut updater = TableUpdateByRowId::with_index(&table, index)?;
         let read_table = rewrite_read_table(&table);
-        for (files, columns) in rewrite_groups(schema, by_column) {
+        for (files, columns) in groups {
             let staged = files.into_iter().map(|i| &entries[i]);
             let batches = self
                 .read_staged_updates(&read_table, snapshot, &columns, staged)
@@ -137,7 +154,7 @@ impl TableCommit {
         snapshot: &Snapshot,
         base: &[ManifestEntry],
         ranges: HashMap<(&[u8], i32), Vec<RowRange>>,
-    ) -> Result<Option<Vec<DataSplit>>> {
+    ) -> Result<Option<(Vec<DataSplit>, i64)>> {
         let mut by_bucket = HashMap::<_, Vec<_>>::new();
         for entry in base {
             let key = (entry.partition(), entry.bucket());
@@ -175,17 +192,7 @@ impl TableCommit {
             }
             splits.push(self.rewrite_split(snapshot, partition, bucket, files)?);
         }
-        if size > self.row_id_rewrite_limit {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Row ID existence conflict: rewriting {size} bytes exceeds \
-                     'data-evolution.row-id-conflict-rewrite.max-size'={} bytes.",
-                    self.row_id_rewrite_limit
-                ),
-                source: None,
-            });
-        }
-        Ok(Some(splits))
+        Ok(Some((splits, size)))
     }
 
     async fn read_staged_updates<'a>(
@@ -257,26 +264,40 @@ impl TableCommit {
 fn rewrite_groups(
     schema: &TableSchema,
     mut by_column: IndexMap<String, Vec<usize>>,
-) -> IndexMap<Vec<usize>, Vec<String>> {
+) -> Option<IndexMap<Vec<usize>, Vec<String>>> {
     // A whole ROW and one of its children may also share a new range.
     // Split the ROW only when a child is supplied separately.
     if schema.core_options().data_evolution_nested_field_enabled() {
+        // RowType.projectByPaths prefers exact top-level names, even when
+        // they contain dots. Only a genuine nested write requires a split.
+        let top_level = schema
+            .fields()
+            .iter()
+            .map(|f| f.name())
+            .collect::<HashSet<_>>();
         for field in schema.fields() {
             let DataType::Row(row) = field.data_type() else {
                 continue;
             };
-            if !by_column.contains_key(field.name()) {
+            if field.name().contains('.') || !by_column.contains_key(field.name()) {
                 continue;
             }
             let children = row
                 .fields()
                 .iter()
-                .map(|child| format!("{}.{}", field.name(), child.name()));
-            if !children.clone().any(|path| by_column.contains_key(&path)) {
+                .map(|child| (child, format!("{}.{}", field.name(), child.name())));
+            if !children.clone().any(|(_, path)| {
+                by_column.contains_key(&path) && !top_level.contains(path.as_str())
+            }) {
                 continue;
             }
             let whole = by_column.shift_remove(field.name()).unwrap();
-            for path in children {
+            for (child, path) in children {
+                // As in RowType.collectLeafPaths, every generated path must
+                // unambiguously identify the same child when read back.
+                if child.name().contains('.') || top_level.contains(path.as_str()) {
+                    return None;
+                }
                 let files = by_column.entry(path).or_default();
                 files.extend_from_slice(&whole);
                 files.sort_unstable();
@@ -287,5 +308,5 @@ fn rewrite_groups(
     for (column, files) in by_column {
         groups.entry(files).or_default().push(column);
     }
-    groups
+    Some(groups)
 }

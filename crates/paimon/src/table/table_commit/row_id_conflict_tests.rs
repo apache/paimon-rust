@@ -201,25 +201,91 @@ async fn row_id_update_retry_reloads_base_after_overwrite() {
     assert_eq!(active_entries(&io, path, &latest).await, reassigned);
 }
 
+async fn append_rewrite_row(table: &Table, id: i32) -> Result<()> {
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
+        ("name", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+    ])
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write()?;
+    writer.write_arrow_batch(&batch).await?;
+    builder
+        .new_commit()
+        .commit(writer.prepare_commit().await?)
+        .await
+}
+
+async fn compacted_row_id_update(io: &FileIO, path: &str) -> Result<(TableCommit, Vec<CommitMessage>)> {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+
+    setup_dirs(io, path).await;
+    let table = test_data_evolution_table(io, path).copy_with_options(HashMap::from([(
+        "compaction.min.file-num".into(),
+        "2".into(),
+    )]));
+    io.new_output(&format!("{path}/schema/schema-0"))?
+        .write(serde_json::to_vec(table.schema()).unwrap().into())
+        .await?;
+    append_rewrite_row(&table, 0).await?;
+    append_rewrite_row(&table, 1).await?;
+    let write = table.new_write_builder();
+    let update = RecordBatch::try_from_iter([
+        ("_ROW_ID", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ("name", Arc::new(StringArray::from(vec!["b"])) as ArrayRef),
+    ])
+    .unwrap();
+    let messages = write
+        .new_update()?
+        .with_update_type(vec!["name".into()])?
+        .update_by_arrow_with_row_id(vec![update])
+        .await?;
+    let compact = table.new_compact_builder();
+    let plan = compact.new_planner()?.plan().await?;
+    let result = compact.new_executor()?.execute(&plan.tasks()[0]).await?;
+    compact.new_commit()?.commit_compact(vec![result]).await?;
+    Ok((write.new_commit().with_row_id_conflict_rewrite()?, messages))
+}
+
+#[tokio::test]
+async fn recovery_rechecks_checkpoint_after_row_id_rewrite() -> Result<()> {
+    for same_user in [true, false] {
+        let io = test_file_io();
+        let path = "memory:/row-id-rewrite-recovery";
+        let (commit, messages) = compacted_row_id_update(&io, path).await?;
+        let bucket = commit.bucket_path(&messages[0].partition, messages[0].bucket)?;
+        let before = io.list_status(&bucket).await?.len();
+        let mut recovery = Box::pin(commit.filter_and_commit_with_identifier(messages.clone(), 7));
+
+        // Stop polling recovery once it has written its replacement. Publish
+        // the original checkpoint before letting recovery retry against it.
+        tokio::select! {
+            result = &mut recovery => panic!("recovery finished before the rewrite: {result:?}"),
+            _ = async {
+                while io.list_status(&bucket).await.unwrap().len() == before {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let mut publisher = commit.clone();
+        if !same_user {
+            publisher.commit_user = "other-writer".into();
+        }
+        publisher.commit_with_identifier(messages, 7).await?;
+        if same_user {
+            recovery.await?;
+        } else {
+            assert!(recovery.await.unwrap_err().to_string().contains("MERGE INTO"));
+        }
+        assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 4);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn row_id_rewrite_shares_retries_with_publication() -> Result<()> {
-    use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
-
-    async fn append(table: &Table, id: i32) -> Result<()> {
-        let batch = RecordBatch::try_from_iter([
-            ("id", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
-            ("name", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
-        ])
-        .unwrap();
-        let builder = table.new_write_builder();
-        let mut writer = builder.new_write()?;
-        writer.write_arrow_batch(&batch).await?;
-        builder
-            .new_commit()
-            .commit(writer.prepare_commit().await?)
-            .await
-    }
-
     struct AppendBeforePublish(Table);
 
     #[async_trait::async_trait]
@@ -232,7 +298,7 @@ async fn row_id_rewrite_shares_retries_with_publication() -> Result<()> {
             _: &[PartitionStatistics],
         ) -> Result<bool> {
             if snapshot.id() == 4 {
-                append(&self.0, 2).await?;
+                append_rewrite_row(&self.0, 2).await?;
                 return Ok(false);
             }
             self.0.snapshot_manager().commit_snapshot(snapshot).await
@@ -242,44 +308,18 @@ async fn row_id_rewrite_shares_retries_with_publication() -> Result<()> {
     for (retries, lost_response) in [(1, false), (2, false), (2, true)] {
         let io = test_file_io();
         let path = "memory:/row-id-rewrite-retry";
-        setup_dirs(&io, path).await;
-        let table = test_data_evolution_table(&io, path).copy_with_options(HashMap::from([(
-            "compaction.min.file-num".into(),
-            "2".into(),
-        )]));
-        io.new_output(&format!("{path}/schema/schema-0"))?
-            .write(serde_json::to_vec(table.schema()).unwrap().into())
-            .await?;
-        append(&table, 0).await?;
-        append(&table, 1).await?;
-        let write = table.new_write_builder();
-        let update = RecordBatch::try_from_iter([
-            ("_ROW_ID", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
-            ("name", Arc::new(StringArray::from(vec!["b"])) as ArrayRef),
-        ])
-        .unwrap();
-        let messages = write
-            .new_update()?
-            .with_update_type(vec!["name".into()])?
-            .update_by_arrow_with_row_id(vec![update])
-            .await?;
-        let compact = table.new_compact_builder();
-        let plan = compact.new_planner()?.plan().await?;
-        let result = compact.new_executor()?.execute(&plan.tasks()[0]).await?;
-        compact.new_commit()?.commit_compact(vec![result]).await?;
-
-        let mut commit = write.new_commit().with_row_id_conflict_rewrite()?;
+        let (mut commit, messages) = compacted_row_id_update(&io, path).await?;
         commit.commit_max_retries = retries;
         commit.commit_min_retry_wait_ms = 0;
         commit.commit_max_retry_wait_ms = 0;
         commit.snapshot_commit = if lost_response {
             Arc::new(LostResponseCommit {
-                manager: table.snapshot_manager(),
+                manager: commit.snapshot_manager.clone(),
                 calls: AtomicUsize::new(0),
                 publish_first: false,
             })
         } else {
-            Arc::new(AppendBeforePublish(table.clone()))
+            Arc::new(AppendBeforePublish(commit.table.clone()))
         };
         let result = commit.commit(messages).await;
         let latest = latest_snapshot(&io, path).await.unwrap();

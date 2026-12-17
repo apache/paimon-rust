@@ -193,7 +193,7 @@ impl TableCommit {
                     check_from_snapshot: None,
                 };
                 let resolved = match commit
-                    .resolve_commit(&mut plan, &latest, None, false, false)
+                    .resolve_commit(&mut plan, &latest, None, false, None)
                     .await
                 {
                     Ok(CommitResolution::Ready(resolved)) => resolved,

@@ -95,8 +95,9 @@ def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
     compact(table)
     before = table.latest_snapshot().id()
     if other_id == 0:
-        with pytest.raises(ValueError, match='MERGE INTO'):
+        with pytest.raises((ValueError, RuntimeError), match='MERGE INTO') as exc:
             commit.commit(messages)
+        assert not isinstance(exc.value, RowIdExistenceConflict)
         assert table.latest_snapshot().id() == before
         assert rows(table) == [{'id': 1, 'v': 88}, {'id': 2, 'v': 20}]
     else:
@@ -107,8 +108,21 @@ def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
         assert rows(table) == [{'id': 1, 'v': 99}, {'id': 2, 'v': 88}]
 
 
+def test_overwrite_removing_rows_keeps_existence_conflict(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(table, id=ints(1, 2), v=ints(10, 20))
+    commit, messages = stage(table, (0, {'v': ints(99)}))
+    table.new_batch_write_builder().with_overwrite().new_commit().commit([])
+    append(table, id=ints(3), v=ints(30))
+    before = table.latest_snapshot().id()
+    with pytest.raises(RowIdExistenceConflict, match='firstRowId=0, rowCount=2'):
+        commit.commit(messages)
+    assert table.latest_snapshot().id() == before
+    assert rows(table) == [{'id': 3, 'v': 30}]
+
+
 @pytest.mark.parametrize('retries', [0, 1])
-def test_rewrite_respects_commit_retry_limit(catalog, retries):
+def test_rewrite_respects_commit_retry_limit(catalog, tmp_path, retries):
     table = make_table(catalog, {'id': 'INT', 'v': 'INT'}, {'commit.max-retries': str(retries)})
     append(table, id=ints(1), v=ints(10))
     append(table, id=ints(2), v=ints(20))
@@ -116,8 +130,11 @@ def test_rewrite_respects_commit_retry_limit(catalog, retries):
     compact(table)
     before = table.latest_snapshot().id()
     if retries == 0:
+        files = set(tmp_path.rglob('*.parquet'))
+        assert files
         with pytest.raises(ValueError, match='with 0 retries'):
             commit.commit(messages)
+        assert set(tmp_path.rglob('*.parquet')) == files
         assert table.latest_snapshot().id() == before
         assert rows(table) == [{'id': 1, 'v': 10}, {'id': 2, 'v': 20}]
     else:
@@ -219,6 +236,44 @@ def test_rewrite_nested_leaf_preserves_siblings_and_nulls(catalog, whole_row):
         {'age': None, 'score': 15}, None,
         {'age': 7, 'score': 8} if whole_row else {'age': 5, 'score': 15}, None,
     ]
+
+
+def test_rewrite_keeps_dotted_top_level_columns_separate(catalog):
+    response = dict(type='ROW', fields=[dict(id=3, name='status', type='INT')])
+    table = make_table(catalog, {'id': 'INT', 'http.response': response, 'http.response.status': 'INT'},
+                       {'data-evolution.nested-field.enabled': 'true'})
+
+    def status(value):
+        return pa.StructArray.from_arrays([ints(value)], names=['status'])
+
+    for i in range(2):
+        append(table, id=ints(i), **{'http.response': status(10 + i), 'http.response.status': ints(20 + i)})
+    commit, messages = stage(table, (0, {'http.response': status(90)}), (1, {'http.response.status': ints(80)}))
+    compact(table)
+    commit.commit(messages)
+    assert rows(table) == [
+        {'id': 0, 'http.response': {'status': 90}, 'http.response.status': 20},
+        {'id': 1, 'http.response': {'status': 11}, 'http.response.status': 80},
+    ]
+
+
+def test_rewrite_skips_ambiguous_row_expansion(catalog):
+    profile = dict(type='ROW', fields=[dict(id=3, name='age', type='INT'),
+                                       dict(id=4, name='score.more', type='INT')])
+    table = make_table(catalog, {'id': 'INT', 'profile': profile, 'profile.score.more': 'INT'},
+                       {'data-evolution.nested-field.enabled': 'true'})
+
+    def value(age, score):
+        return pa.StructArray.from_arrays([ints(age), ints(score)], names=['age', 'score.more'])
+
+    for i in range(2):
+        append(table, id=ints(i), profile=value(5, 15), **{'profile.score.more': ints(150 + i)})
+    commit, messages = stage(table, (0, {'profile': value(90, 91)}), (1, {'profile.age': ints(71)}))
+    compact(table)
+    before = rows(table)
+    with pytest.raises(RowIdExistenceConflict):
+        commit.commit(messages)
+    assert rows(table) == before
 
 
 def test_rewrite_overlapping_column_sets_from_adjacent_ranges(catalog):
