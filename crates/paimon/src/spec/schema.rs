@@ -985,10 +985,10 @@ impl TableSchema {
             }
         }
         // Java rebuilds Schema after ALTER, including keys supplied as options.
-        new_schema.primary_keys =
-            Schema::normalize_primary_keys(&new_schema.primary_keys, &mut new_schema.options)?;
         new_schema.partition_keys =
             Schema::normalize_partition_keys(&new_schema.partition_keys, &mut new_schema.options)?;
+        new_schema.primary_keys =
+            Schema::normalize_primary_keys(&new_schema.primary_keys, &mut new_schema.options)?;
         Schema::normalize_fields(
             &mut fields,
             &new_schema.partition_keys,
@@ -1892,8 +1892,8 @@ impl Schema {
         mut options: HashMap<String, String>,
         comment: Option<String>,
     ) -> crate::Result<Self> {
-        let primary_keys = Self::normalize_primary_keys(&primary_keys, &mut options)?;
         let partition_keys = Self::normalize_partition_keys(&partition_keys, &mut options)?;
+        let primary_keys = Self::normalize_primary_keys(&primary_keys, &mut options)?;
         Self::normalize_column_directives(&mut fields, &mut options)?;
         Self::normalize_fields(&mut fields, &partition_keys, &primary_keys, &mut options)?;
         Self::validate_final_schema(&fields, &[], &partition_keys, &primary_keys, &options)?;
@@ -1919,12 +1919,11 @@ impl Schema {
     }
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
-        // Deserialized schemas may not have gone through Schema::new.
-        Self::validate_column_names_and_keys(
-            self.fields(),
-            &self.partition_keys,
-            &self.primary_keys,
-        )?;
+        // Resolve keys as Java Schema does, without consuming options from the REST payload.
+        let mut options = self.options.clone();
+        let partition_keys = Self::normalize_partition_keys(&self.partition_keys, &mut options)?;
+        let primary_keys = Self::normalize_primary_keys(&self.primary_keys, &mut options)?;
+        Self::validate_column_names_and_keys(self.fields(), &partition_keys, &primary_keys)?;
         validate_field_names(self.fields(), &[])?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
@@ -2094,8 +2093,9 @@ impl Schema {
             }
             return Ok(pk
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(java_trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .collect());
         }
         Ok(primary_keys.to_vec())
@@ -2116,8 +2116,9 @@ impl Schema {
             }
             return Ok(part
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(java_trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .collect());
         }
         Ok(partition_keys.to_vec())
@@ -4650,6 +4651,20 @@ mod tests {
             decoded.validate_fields_for_create(),
             "must not contain duplicate fields",
         );
+    }
+
+    #[test]
+    fn key_options_follow_java_string_trim() {
+        // String.trim() removes control characters but preserves non-breaking spaces.
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("pt\u{00a0}", DataType::Int(IntType::new()))
+            .option(PARTITION_OPTION, " pt\u{00a0} ,")
+            .option(PRIMARY_KEY_OPTION, "\u{001c}id, , pt\u{00a0}")
+            .build()
+            .unwrap();
+        assert_eq!(schema.partition_keys(), &["pt\u{00a0}"]);
+        assert_eq!(schema.primary_keys(), &["id", "pt\u{00a0}"]);
     }
 
     #[test]
