@@ -239,8 +239,7 @@ impl TableUpsert {
                 && !inline.contains(logical.name())
                 && (append || matches!(logical.data_type(), crate::spec::DataType::Map(_)))
             {
-                // Named-row Blob maps carry nullable keys and decimal text in
-                // their dedicated physical layout. Keep that transport intact.
+                // Named-row Blob map keys can arrive as decimal text.
                 if append {
                     normalize_blob_write_field(column, field)
                 } else {
@@ -472,7 +471,12 @@ impl TableUpsert {
     ) -> crate::Result<Plan> {
         // Mutation lookups must include unindexed rows even when queries use
         // fast mode, or a matching target would incorrectly become an insert.
-        let lookup_options = HashMap::from([("scalar-index.search-mode".into(), "full".into())]);
+        // The source key contains a serialized BlobViewStruct. Match its
+        // identity even when the referenced row currently contains NULL.
+        let lookup_options = HashMap::from([
+            ("scalar-index.search-mode".into(), "full".into()),
+            ("blob-view.resolve.enabled".into(), "false".into()),
+        ]);
         let mut lookup_table = self.table.copy_with_options(lookup_options);
         if lookup_table.schema().core_options().global_index_enabled() {
             let snapshot = super::time_travel::resolve_snapshot(&lookup_table).await?;

@@ -160,18 +160,22 @@ fn decode_manifest_entry_with<'a, T>(
     Ok(Some((fields, file.ok_or_else(missing_file_metadata)?)))
 }
 
-/// Borrowed view of the manifest-entry fields needed to count rows per partition.
-/// Everything else (key/value stats, min/max keys, ...) is skipped in place, so
-/// decoding never materializes the per-file statistics that dominate manifest size.
-/// Ordinary files allocate nothing; files with `extra_files` allocate only that list.
+/// Borrowed view of the manifest-entry fields needed for metadata-only partition
+/// scans and aggregations. Everything else (key/value stats, min/max keys, ...)
+/// is skipped in place, so decoding never materializes the per-file statistics
+/// that dominate manifest size. Ordinary files allocate nothing; files with
+/// `extra_files` allocate only that list.
 #[derive(Debug)]
 pub(crate) struct SlimManifestEntry<'a> {
     pub kind: FileKind,
     pub partition: &'a [u8],
     pub bucket: i32,
+    pub total_buckets: i32,
     pub level: i32,
     pub file_name: &'a str,
+    pub file_size: i64,
     pub row_count: i64,
+    pub creation_time: Option<DateTime<Utc>>,
     pub first_row_id: Option<i64>,
     pub extra_files: Vec<&'a str>,
     pub embedded_index: Option<&'a [u8]>,
@@ -195,6 +199,7 @@ pub(crate) fn decode_slim_manifest_entry<'a>(
     entry.kind = fields.kind.unwrap_or(FileKind::Add);
     entry.partition = fields.partition();
     entry.bucket = fields.bucket.unwrap_or(0);
+    entry.total_buckets = fields.total_buckets.unwrap_or(0);
     Ok(entry)
 }
 
@@ -206,9 +211,12 @@ fn decode_slim_data_file<'a>(
         kind: FileKind::Add,
         partition: EMPTY_PARTITION,
         bucket: 0,
+        total_buckets: 0,
         level: 0,
         file_name: "",
+        file_size: 0,
         row_count: DataFileMeta::ROW_COUNT_UNKNOWN,
+        creation_time: None,
         first_row_id: None,
         extra_files: Vec::new(),
         embedded_index: None,
@@ -221,6 +229,7 @@ fn decode_slim_data_file<'a>(
                     entry.file_name = cursor.read_string()?;
                 }
             }
+            "_FILE_SIZE" => entry.file_size = read_long_field(cursor, file_field.nullable)?,
             "_ROW_COUNT" => {
                 entry.row_count = decode_nullable_long(cursor, file_field.nullable)?
                     .unwrap_or(DataFileMeta::ROW_COUNT_UNKNOWN)
@@ -228,6 +237,9 @@ fn decode_slim_data_file<'a>(
             "_LEVEL" => entry.level = read_int_field(cursor, file_field.nullable)?,
             "_EXTRA_FILES" => {
                 entry.extra_files = decode_borrowed_string_array(cursor, file_field.nullable)?
+            }
+            "_CREATION_TIME" => {
+                entry.creation_time = decode_nullable_timestamp_millis(cursor, file_field.nullable)?
             }
             "_EMBEDDED_FILE_INDEX" => {
                 entry.embedded_index = decode_nullable_bytes_ref(cursor, file_field.nullable)?

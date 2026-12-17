@@ -27,6 +27,7 @@ pub(super) struct PlanContext {
     pub(super) column: String,
     pub(super) filter: Option<Predicate>,
     pub(super) include_row_ids: Option<RoaringTreemap>,
+    pub(super) row_range: Option<RowRange>,
     pub(super) primary_key_field_id: Option<i32>,
 }
 
@@ -82,7 +83,18 @@ impl PlanContext {
         let primary_key_field_id =
             resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
                 .then_some(field.id());
-        if primary_key_field_id.is_some() && config.include_row_ids.is_some() {
+        if config
+            .row_range
+            .as_ref()
+            .is_some_and(|range| range.from() < 0 || range.to() < range.from())
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Full-text search requires a nonnegative global row-ID interval".into(),
+            });
+        }
+        if primary_key_field_id.is_some()
+            && (config.include_row_ids.is_some() || config.row_range.is_some())
+        {
             return Err(crate::Error::Unsupported {
                 message:
                     "primary-key full-text search uses physical file positions, not global row IDs"
@@ -93,6 +105,7 @@ impl PlanContext {
             column: column.into(),
             filter: config.filter.clone(),
             include_row_ids: config.include_row_ids.clone(),
+            row_range: config.row_range.clone(),
             primary_key_field_id,
         })
     }
@@ -198,15 +211,12 @@ impl FullTextScan {
     pub async fn scan(&self) -> crate::Result<FullTextScanPlan> {
         CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
         let (partition_filter, _) = bind_filters(&self.table, self.context.filter.as_ref())?;
-        let Some(snapshot) = crate::table::time_travel::resolve_snapshot(&self.table).await? else {
-            return FullTextScanPlan::new(None, vec![]);
-        };
-        // Pin only the data: a schema-only rename does not create a snapshot.
-        let table = self.table.copy_with_pinned_snapshot(Some(&snapshot));
-        let splits = if let Some(field_id) = self.context.primary_key_field_id {
-            PrimaryKeyFullTextScan::new(&table, field_id, self.context.filter.clone())
-                .plan()
-                .await?
+        if let Some(field_id) = self.context.primary_key_field_id {
+            let (plan, snapshot) =
+                PrimaryKeyFullTextScan::new(&self.table, field_id, self.context.filter.clone())
+                    .plan()
+                    .await?;
+            let splits = plan
                 .splits
                 .into_iter()
                 .map(|split| crate::table::SearchScanSplit::PrimaryKey {
@@ -215,8 +225,15 @@ impl FullTextScan {
                     uncovered_data_files: split.uncovered_data_files,
                     row_ranges_by_file: Default::default(),
                 })
-                .collect()
-        } else {
+                .collect();
+            return FullTextScanPlan::new(snapshot, splits);
+        }
+        let Some(snapshot) = crate::table::time_travel::resolve_snapshot(&self.table).await? else {
+            return FullTextScanPlan::new(None, vec![]);
+        };
+        // Pin only the data: a schema-only rename does not create a snapshot.
+        let table = self.table.copy_with_pinned_snapshot(Some(&snapshot));
+        let splits = {
             let mut entries = if let Some(name) = snapshot.index_manifest() {
                 let path = table.snapshot_manager().manifest_path(name);
                 IndexManifest::read(table.file_io(), &path).await?

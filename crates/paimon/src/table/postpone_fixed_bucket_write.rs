@@ -484,7 +484,8 @@ mod tests {
             .commit(stale_messages)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Fixed-bucket conflict"));
+        assert!(matches!(error, crate::Error::CommitConflict { .. }));
+        assert!(error.to_string().contains("Total buckets of partition"));
         assert_eq!(
             read_id_value_rows(&table).await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40)]
@@ -1213,7 +1214,8 @@ mod tests {
             .commit(messages.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("different total bucket counts"));
+        assert!(matches!(error, crate::Error::CommitConflict { .. }));
+        assert!(error.to_string().contains("Total buckets of partition"));
         builder.new_commit().abort(&messages).await.unwrap();
     }
 

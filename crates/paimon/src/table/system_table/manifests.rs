@@ -118,28 +118,26 @@ pub(super) async fn read(
 
 async fn collect_manifests(table: &Table) -> crate::Result<Vec<ManifestFileMeta>> {
     let file_io = table.file_io();
-    let manifest_sm =
-        crate::table::SnapshotManager::new(file_io.clone(), table.location().to_string());
+    let manifest_sm = table.snapshot_manager();
     let Some(snapshot) = table.resolve_read_snapshot().await? else {
         return Ok(Vec::new());
     };
 
-    let base_path = manifest_sm.manifest_path(snapshot.base_manifest_list());
-    let delta_path = manifest_sm.manifest_path(snapshot.delta_manifest_list());
-    let changelog_path = snapshot
-        .changelog_manifest_list()
-        .map(|c| manifest_sm.manifest_path(c));
-    let base_fut = ManifestList::read(file_io, &base_path);
-    let delta_fut = ManifestList::read(file_io, &delta_path);
     let changelog_fut = async {
-        match &changelog_path {
-            Some(p) => ManifestList::read(file_io, p).await,
+        match snapshot.changelog_manifest_list() {
+            Some(name) => {
+                ManifestList::read_with_size(
+                    file_io,
+                    &manifest_sm.manifest_path(name),
+                    snapshot.changelog_manifest_list_size(),
+                )
+                .await
+            }
             None => Ok(Vec::new()),
         }
     };
-    let (base, delta, changelog) = futures::try_join!(base_fut, delta_fut, changelog_fut)?;
-    let mut metas = base;
-    metas.extend(delta);
+    let (mut metas, changelog) =
+        futures::try_join!(manifest_sm.read_data_manifests(&snapshot), changelog_fut)?;
     metas.extend(changelog);
     Ok(metas)
 }

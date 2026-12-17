@@ -241,6 +241,9 @@ impl SearchTask {
             .copy_with_pinned_snapshot(self.snapshot.as_ref());
         let payload = match self.kind.as_str() {
             "vector-index"
+            | "vector-range-index"
+            | "vector-range-index-centroid-bitmap"
+            | "vector-range-rows"
             | "vector-index-filtered"
             | "vector-index-centroid"
             | "vector-index-centroid-bitmap"

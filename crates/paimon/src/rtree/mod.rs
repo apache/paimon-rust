@@ -21,18 +21,20 @@
 //! Use `PredicateBuilder::bbox_intersects` for inclusive XY envelope intersection.
 
 mod bounds;
+mod cache;
 mod format;
 mod options;
 mod reader;
 mod sort;
 mod writer;
 
+pub(crate) use cache::PageLoads;
 pub(crate) use format::Metadata;
-pub(crate) use options::RTreeReadContext;
 
 pub use bounds::BoundingBox;
+pub use cache::RTreePageCache;
 pub use format::RTreeFileMeta;
-pub use reader::{RTreeFileSource, RTreeIndexReader, RTreePageCache};
+pub use reader::{RTreeFileSource, RTreeIndexReader};
 pub use writer::{RTreeIndexWriter, RTreeOutput};
 
 use std::io;

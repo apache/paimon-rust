@@ -114,10 +114,24 @@ async fn clear_filters_ids_and_preserves_exceptions_other_files_and_branches() {
     }
     assert_sql_error(
         &context,
-        "CALL sys.clear_consumers(table => 'test_db.events$branch_dev')",
+        "CALL sys.clear_consumers(table => 'test_db.events$branch_missing')",
         "does not exist",
     )
     .await;
+    assert_eq!(table_files(&root), expected);
+
+    assert_ok(
+        &context,
+        "CALL sys.clear_consumers(table => 'test_db.events$branch_dev')",
+    )
+    .await;
+    expected
+        .remove(&root.join("branch/branch-dev/consumer/consumer-job-old"))
+        .unwrap();
+    assert_eq!(
+        branch.consumer_manager().get("job-old").await.unwrap(),
+        None
+    );
     assert_eq!(table_files(&root), expected);
 }
 

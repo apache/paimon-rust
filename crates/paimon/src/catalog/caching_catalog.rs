@@ -102,6 +102,19 @@ impl Catalog for CachingCatalog {
             .with_tag_cache(Some(self.tags.clone())))
     }
 
+    #[cfg(feature = "internal-api")]
+    async fn table_from_rest_response(
+        &self,
+        identifier: &Identifier,
+        response: crate::api::GetTableResponse,
+        token: Option<super::RESTToken>,
+    ) -> Result<Table> {
+        self.wrapped
+            .table_from_rest_response(identifier, response, token)
+            .await
+            .map(|table| table.with_tag_cache(Some(self.tags.clone())))
+    }
+
     async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
         let loaded = self.wrapped.load_table(identifier).await?;
         Ok(match loaded {

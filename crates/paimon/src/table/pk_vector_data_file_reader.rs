@@ -32,8 +32,9 @@ use std::collections::BinaryHeap;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array, ListArray};
 use futures::TryStreamExt;
+use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr};
 
-use crate::spec::{DataField, DataType};
+use crate::spec::DataField;
 use crate::table::data_file_reader::DataFileReader;
 use crate::table::source::{DataSplit, RowRange};
 use crate::vindex::pkvector::bucket::BucketActiveFile;
@@ -62,29 +63,21 @@ pub(crate) struct DataFilePkVectorReaderFactory {
 }
 
 impl DataFilePkVectorReaderFactory {
-    /// Configure `reader` to project the vector column only and capture the
-    /// vector dimension from the schema field. The field must be a fixed-length
-    /// `Vector` type; anything else is rejected as invalid.
+    /// Use the same dimension as query validation. For ARRAY<FLOAT> it comes
+    /// from the index options, and each non-null row must have that length.
     pub(crate) fn new(
         reader: DataFileReader,
         data_split: DataSplit,
         vector_field: DataField,
-    ) -> crate::Result<Self> {
-        let dimension = match vector_field.data_type() {
-            DataType::Vector(vector_type) => vector_type.length() as usize,
-            other => {
-                return Err(data_invalid(format!(
-                    "PK-vector reader requires a fixed-length Vector field, got {other:?}"
-                )));
-            }
-        };
+        dimension: usize,
+    ) -> Self {
         let reader = reader.with_read_type(vec![vector_field.clone()]);
-        Ok(Self {
+        Self {
             reader,
             data_split,
             vector_field,
             dimension,
-        })
+        }
     }
 
     /// Stream the vector column of `file` one Arrow batch at a time and return one
@@ -111,10 +104,12 @@ impl DataFilePkVectorReaderFactory {
         file: &BucketActiveFile,
         queries: &[&[f32]],
         metric: VectorSearchMetric,
-        exact_limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
         is_excluded: &(dyn Fn(i64) -> bool + Sync),
         allowed_rows: Option<&[RowRange]>,
     ) -> crate::Result<Vec<Vec<PkVectorSearchResult>>> {
+        let target = target.into();
+        let exact_limit = target.limit;
         if exact_limit == 0 {
             return Err(data_invalid("vector search limit must be positive"));
         }
@@ -123,6 +118,9 @@ impl DataFilePkVectorReaderFactory {
         for query in queries {
             validate_query(query, self.dimension)?;
         }
+        let mut range_cosine = (target.range.is_some() && metric == VectorSearchMetric::Cosine)
+            .then(|| crate::vector_search::RangeCosine::new(queries.iter().copied()))
+            .transpose()?;
         let prepared_queries: Vec<_> = queries
             .iter()
             .map(|query| metric.prepare_query(query))
@@ -180,7 +178,7 @@ impl DataFilePkVectorReaderFactory {
         };
 
         let mut heaps: Vec<BinaryHeap<WorstFirst>> = (0..queries.len())
-            .map(|_| BinaryHeap::with_capacity(exact_limit + 1))
+            .map(|_| BinaryHeap::with_capacity(exact_limit.min(1024)))
             .collect();
         // One reused buffer per batch; a NULL row leaves it untouched (and is not
         // scored) but still consumes its physical position.
@@ -205,11 +203,35 @@ impl DataFilePkVectorReaderFactory {
                 if is_excluded(pos) {
                     continue;
                 }
-                for (query, heap) in prepared_queries.iter().zip(heaps.iter_mut()) {
+                if let Some(cosine) = &mut range_cosine {
+                    cosine.set_row(vector)?;
+                }
+                for (index, (query, heap)) in
+                    prepared_queries.iter().zip(heaps.iter_mut()).enumerate()
+                {
+                    let distance = if let Some(range) = target.range {
+                        // Inclusive endpoints must use the index's accumulation order.
+                        let distance = match metric {
+                            VectorSearchMetric::L2 => fvec_l2sqr(queries[index], vector),
+                            VectorSearchMetric::InnerProduct => {
+                                -fvec_inner_product(queries[index], vector)
+                            }
+                            VectorSearchMetric::Cosine => range_cosine
+                                .as_ref()
+                                .expect("prepared cosine range")
+                                .distance(index),
+                        };
+                        if !range.matches_exact(distance, metric == VectorSearchMetric::L2)? {
+                            continue;
+                        }
+                        distance
+                    } else {
+                        query.compute_distance(vector)
+                    };
                     let candidate = PkVectorSearchResult {
                         data_file_name: file.file_name.clone(),
                         row_position: pos,
-                        distance: query.compute_distance(vector),
+                        distance,
                     };
                     push_bounded(heap, candidate, exact_limit);
                 }
@@ -312,7 +334,7 @@ mod integration_tests {
     use crate::arrow::format::{FormatFileWriter, ParquetFormatWriter};
     use crate::io::FileIOBuilder;
     use crate::spec::stats::BinaryTableStats;
-    use crate::spec::{DataFileMeta, FloatType, VectorType};
+    use crate::spec::{DataFileMeta, DataType, FloatType, VectorType};
     use crate::table::schema_manager::SchemaManager;
     use crate::table::source::DataSplitBuilder;
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
@@ -460,7 +482,7 @@ mod integration_tests {
             read_fields.clone(),
             Vec::new(),
         );
-        let factory = DataFilePkVectorReaderFactory::new(reader, data_split, field).unwrap();
+        let factory = DataFilePkVectorReaderFactory::new(reader, data_split, field, 2);
         (factory, file_name.to_string())
     }
 

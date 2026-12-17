@@ -395,6 +395,18 @@ pub(crate) async fn resolve_descriptor_column(
     file_io: &FileIO,
     limiter: BlobReadLimiter,
 ) -> Result<LargeBinaryArray> {
+    resolve_blob_column(col, file_io, limiter, None).await
+}
+
+/// A deferred Data Evolution scalar still belongs to a framed .blob file.
+/// Preserve the normal format checks while batching only selected ranges.
+pub(super) async fn resolve_blob_column(
+    col: &LargeBinaryArray,
+    file_io: &FileIO,
+    limiter: BlobReadLimiter,
+    managed_crc: Option<bool>,
+) -> Result<LargeBinaryArray> {
+    use crate::arrow::format::blob::{decode_blob_entry, managed_entry_range};
     if col.null_count() == col.len() {
         return Ok(col.clone());
     }
@@ -404,14 +416,20 @@ pub(crate) async fn resolve_descriptor_column(
     for (row, value) in col.iter().enumerate() {
         let Some(value) = value else { continue };
         let desc = BlobDescriptor::deserialize(value)?;
-        let range = desc.range_spec()?;
+        let (offset, length) = if managed_crc.is_some() {
+            let range = managed_entry_range(&desc)?;
+            (range.start, Some(range.end - range.start))
+        } else {
+            let range = desc.range_spec()?;
+            (range.offset(), range.length())
+        };
         requests_by_uri
             .entry(desc.uri().to_string())
             .or_default()
             .push(BlobReadRequestSpec {
                 row,
-                offset: range.offset(),
-                length: range.length(),
+                offset,
+                length,
             });
     }
 
@@ -426,8 +444,14 @@ pub(crate) async fn resolve_descriptor_column(
 
     let mut value_capacity = 0usize;
     for resolved in read_blob_groups(read_groups, limiter).await? {
-        value_capacity = value_capacity.saturating_add(resolved.data.len());
-        cells[resolved.row] = Some(resolved.data);
+        let data = if let Some(verify_crc) = managed_crc {
+            let range = resolved.offset..resolved.offset + resolved.data.len() as u64;
+            decode_blob_entry(resolved.data, range, verify_crc)?
+        } else {
+            resolved.data
+        };
+        value_capacity = value_capacity.saturating_add(data.len());
+        cells[resolved.row] = Some(data);
     }
 
     let mut builder = LargeBinaryBuilder::with_capacity(col.len(), value_capacity);
@@ -461,6 +485,7 @@ struct MergedBlobRead {
 
 struct ResolvedBlobRead {
     row: usize,
+    offset: u64,
     data: Bytes,
 }
 
@@ -627,6 +652,7 @@ async fn read_merged_blob_ranges(
                         };
                         Ok(ResolvedBlobRead {
                             row: request.row,
+                            offset: request.offset,
                             data: value,
                         })
                     })

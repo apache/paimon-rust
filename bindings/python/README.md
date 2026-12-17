@@ -23,6 +23,11 @@ This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.o
 
 ## Usage
 
+Import native catalog, table, read, write and search APIs directly from
+`pypaimon_rust`. Use `pypaimon_rust.datafusion` for SQL contexts, SQL options
+and Python UDFs. Existing imports of native types from
+`pypaimon_rust.datafusion` continue to work.
+
 ```python
 import pyarrow as pa
 from pypaimon_rust.datafusion import SQLContext
@@ -132,7 +137,8 @@ Time travel is supported via the `options` dict on `new_read_builder`.
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import SQLContext, PaimonCatalog
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 WAREHOUSE = "/tmp/paimon-warehouse"
 
@@ -216,7 +222,7 @@ available from `plan.snapshot_id()`.
 `RowIdPlan` provides pure routing for distributed Data Evolution operations:
 
 ```python
-from pypaimon_rust.datafusion import RowIdPlan
+from pypaimon_rust import RowIdPlan
 
 routing = RowIdPlan(table.new_read_builder().new_scan().plan_all())
 first_row_ids = routing.route(row_ids)  # row_ids is an Arrow Int64Array
@@ -259,12 +265,16 @@ Transport the snapshot ID together with the picklable splits, then reconstruct
 `Plan` in the worker:
 
 ```python
-from pypaimon_rust.datafusion import Plan
+from pypaimon_rust import Plan
 
 worker_plan = Plan(captured_snapshot_id, assigned_complete_splits)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```
+
+When exchanging pickled splits, upgrade workers before the coordinator.
+New workers can read the old `pypaimon_rust.datafusion` class names. Older
+workers cannot resolve the new `pypaimon_rust` class names.
 
 Keep every group's normal and partial-column files and deletion metadata.
 Selected row ranges, scores and incremental/streaming splits are not mutation
@@ -379,7 +389,7 @@ The Python binding follows Java's batch/stream builder structure. Use
 Both create writers and committers with the same commit identity.
 
 ```python
-from pypaimon_rust.datafusion import CommitMessage
+from pypaimon_rust import CommitMessage
 
 builder = table.new_stream_write_builder().with_commit_user("ingest-job")
 committer = builder.new_commit()
@@ -447,7 +457,7 @@ array in input order. It accepts reordered columns and ignores unused payload
 fields. It performs no catalog access or file writes:
 
 ```python
-from pypaimon_rust.datafusion import BucketRouter, PostponeBucketPlanner
+from pypaimon_rust import BucketRouter, PostponeBucketPlanner
 
 buckets = BucketRouter(table.schema()).route(batch)  # Fixed-bucket table
 ```
@@ -476,7 +486,7 @@ For HASH_DYNAMIC primary-key inputs (`bucket=-1`), route rows to assigners
 before allocating buckets:
 
 ```python
-from pypaimon_rust.datafusion import DynamicBucketAssigner, DynamicBucketAssignerRouter
+from pypaimon_rust import DynamicBucketAssigner, DynamicBucketAssignerRouter
 
 routing = DynamicBucketAssignerRouter(table.schema(), num_channels=4, num_assigners=4).route(batch)
 # Group rows and key_hash by routing's assigner column, then on that worker:
@@ -529,13 +539,52 @@ outputs that have not been handed off to the caller.
 Compact increments remain
 unsupported by the Rust committer and are rejected.
 
+### Reusing a catalog from a Python client
+
+Keep a `PaimonCatalog` for the lifetime of a client. Tables obtained from it
+share the catalog's FileIO caches. Each lookup can still see a new schema or
+snapshot. `table.schema_json()` returns the resolved Java TableSchema including
+field IDs and schema version. `table.uuid()` returns the catalog registration
+UUID, including for REST external tables. For filesystem tables it joins the
+full table name and the earliest schema file's modification time in milliseconds
+with a dot, matching Java `AbstractFileStoreTable.uuid()`.
+
+Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
+the bucket count and last file creation time. A filesystem catalog returns one
+page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
+the catalog manages the table's partitions.
+
+A REST client that needs to inspect table type, path or audit fields can use a
+single metadata request before choosing its table implementation.
+
+```python
+response = catalog.get_table_response(("db", "events"))
+table = catalog.table_from_rest_response(("db", "events"), response)
+```
+
+The returned table keeps the catalog's REST client, FileIO, tag cache and token
+refresh path. `initial_data_token=(properties, expires_at_millis)` lets a client
+reuse a valid data token. `rest_options()` returns the effective properties after
+server configuration. Use `config_required=False` with those merged properties
+when recreating a worker's catalog.
+
+For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
+schema_json, branch=None)` restores the captured schema using that catalog's
+FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+functions and persistent SQL views delegate to core. See the
+[Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
+and the JSON parameters of the Java REST objects.
+
 ### Tables resolved outside the Rust catalog
 
 `Table.from_resolved_schema(location, schema_json, *, database="default",
-table="table", branch="main", options=None)` accepts a Java-format TableSchema
+table="table", branch=None, options=None)` accepts a Java-format TableSchema
 JSON document. It preserves the supplied fields, field IDs and complete table
 options, including removed options, without reloading a catalog schema.
-`options` configures FileIO; `branch` selects the snapshot/schema/tag namespace.
+`options` configures FileIO. Both filesystem constructors infer the branch from
+a `$branch_<name>` suffix and default to `main` for an unqualified name.
+An explicit `branch` selects the snapshot, schema and tag namespace and must
+match any suffix.
 
 Use `new_read_builder()` without extra options to keep that resolved schema.
 Snapshot selectors in the schema's options still select the requested snapshot.
@@ -554,11 +603,14 @@ without reading a branch schema file. Omit it to retain the original branch.
 Cached time-travel resolution is discarded so the supplied options select the
 snapshot, with the externally resolved fields preserved.
 
-REST catalogs also expose `create_branch(identifier, branch, from_tag=None)`,
+Both catalogs expose `create_branch(identifier, branch, from_tag=None)`,
 `drop_branch(identifier, branch)`, `fast_forward(identifier, branch)` and
-`list_branches(identifier)`. These delegate to core REST catalog operations and
-release the GIL while waiting for requests. Creation without a tag creates an
-empty branch, as in Java. REST branch rename is unsupported.
+`list_branches(identifier)`. Creation without a tag creates an empty branch.
+Filesystem fast-forward copies the source branch's schemas, snapshots and tags
+into the identifier's current branch. When histories diverge it replaces the
+target history from the source's earliest snapshot onward. Run it without
+concurrent writes to the target. REST catalogs delegate to the server and do
+not support branch rename.
 
 REST authentication also supports explicit `dlf.signing-algorithm=openapi-v4`.
 Rust core signs ACS4-HMAC-SHA256 requests with the same canonical request,

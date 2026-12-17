@@ -189,7 +189,6 @@ pub(super) async fn matching_indexed_rows(
             evaluation.table_path,
             core.global_index_thread_num()?,
             core.btree_index_fallback_scan_max_size()?,
-            core.btree_index_data_block_cache_size()?,
             core.bitmap_index_fallback_scan_max_size()?,
             &scalar_entries,
             evaluation.schema_fields,

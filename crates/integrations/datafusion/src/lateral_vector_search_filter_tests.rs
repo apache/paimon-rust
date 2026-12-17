@@ -228,12 +228,7 @@ async fn exact_scalar_index_is_read_once_across_lateral_batches() {
     let (exec, batch) = filtered_exec(table, filter);
     let pinned = OnceCell::new();
     assert_eq!(
-        result_id(
-            &exec
-                .process_batch(batch.clone(), Some(&pinned))
-                .await
-                .unwrap()
-        ),
+        result_id(&exec.process_batch(batch.clone(), &pinned).await.unwrap()),
         1
     );
     assert!(pinned.get().unwrap().prepared.is_some());
@@ -243,7 +238,7 @@ async fn exact_scalar_index_is_read_once_across_lateral_batches() {
         "the first batch must read the actual BTree payload"
     );
     assert_eq!(
-        result_id(&exec.process_batch(batch, Some(&pinned)).await.unwrap()),
+        result_id(&exec.process_batch(batch, &pinned).await.unwrap()),
         1
     );
     assert_eq!(
@@ -268,12 +263,7 @@ async fn unindexed_lateral_filter_keeps_candidate_reads_scoped() {
     let pinned = OnceCell::new();
     for _ in 0..2 {
         assert_eq!(
-            result_id(
-                &exec
-                    .process_batch(batch.clone(), Some(&pinned))
-                    .await
-                    .unwrap()
-            ),
+            result_id(&exec.process_batch(batch.clone(), &pinned).await.unwrap()),
             0
         );
     }

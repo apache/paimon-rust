@@ -103,7 +103,6 @@ pub(super) async fn search_indexes(
     table: &Table,
     plans: Vec<FullTextIndexSearchPlan>,
     query: &str,
-    top_k: Option<usize>,
     executor: &dyn SearchTaskExecutor,
 ) -> crate::Result<Vec<SearchResult>> {
     let mut plans = plans.into_iter();
@@ -121,7 +120,7 @@ pub(super) async fn search_indexes(
                     encode(IndexWork {
                         entry: plan.entry,
                         query: query.to_string(),
-                        top_k,
+                        top_k: plan.top_k,
                         local_filter: plan.local_filter.as_ref().map(encode_bitmap).transpose()?,
                     })?,
                 )

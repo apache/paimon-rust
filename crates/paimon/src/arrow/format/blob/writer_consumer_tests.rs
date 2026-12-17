@@ -223,9 +223,9 @@ async fn collection_consumer_skips_null_elements_and_flushes_after_trailer() {
     for keys in [
         None,
         Some(vec![
-            Some(b"key-a".to_vec()),
-            Some(b"key-null".to_vec()),
-            Some(b"key-b".to_vec()),
+            b"key-a".to_vec(),
+            b"key-null".to_vec(),
+            b"key-b".to_vec(),
         ]),
     ] {
         let output = Arc::new(Mutex::new(OutputState::default()));

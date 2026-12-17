@@ -354,7 +354,14 @@ impl CompactPlanner {
             reader.new_scan()
         }
         .with_scan_all_files();
-        let (source, selected_snapshot) = scan.plan_all_with_snapshot().await?;
+        let (source, snapshot) = scan.plan_full_snapshot().await?;
+        let Some(snapshot) = snapshot else {
+            return Ok(CompactPlan {
+                snapshot_id: None,
+                tasks: vec![],
+            });
+        };
+        let snapshot_id = snapshot.id();
         let source = source.map_splits(|splits| {
             Ok(splits
                 .into_iter()
@@ -369,21 +376,6 @@ impl CompactPlanner {
                 })
                 .collect())
         })?;
-        let Some(snapshot_id) = source.snapshot_id() else {
-            return Ok(CompactPlan {
-                snapshot_id: None,
-                tasks: vec![],
-            });
-        };
-        let snapshot = match selected_snapshot {
-            Some(snapshot) if snapshot.id() == snapshot_id => snapshot,
-            _ => {
-                self.table
-                    .snapshot_manager()
-                    .get_snapshot(snapshot_id)
-                    .await?
-            }
-        };
         validate_snapshot_indexes(&self.table, &snapshot).await?;
         validate_dv_schemas(
             &self.table,
@@ -1530,8 +1522,7 @@ fn validate_file(file: &DataFileMeta, primary_key: bool) -> Result<()> {
         || file
             .delete_row_count
             .is_some_and(|count| count < 0 || (!primary_key && count != 0))
-        || file.file_name.contains(".vector.")
-        || super::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
+        || !super::source::is_data_evolution_normal_file(file)
     {
         return Err(Error::Unsupported {
             message: "Compaction requires complete data files with known row counts".into(),

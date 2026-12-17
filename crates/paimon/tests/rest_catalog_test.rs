@@ -1003,9 +1003,79 @@ async fn test_blob_budget_skips_splits_without_rest_view() {
 }
 
 #[tokio::test]
+async fn filesystem_blob_view_resolves_after_pk_merge_and_before_payload_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = Options::new();
+    options.set(CatalogOptions::WAREHOUSE, root.path().to_string_lossy());
+    let catalog = FileSystemCatalog::new(options).unwrap();
+    catalog
+        .create_database("db", false, HashMap::new())
+        .await
+        .unwrap();
+    let id = Identifier::new("db", "source");
+    catalog
+        .create_table(&id, blob_schema(&[]), false)
+        .await
+        .unwrap();
+    let source = catalog.get_table(&id).await.unwrap();
+    write_batch(
+        &source,
+        blob_batch(vec![1], vec!["value"], vec![b"kept".to_vec()]),
+        "source",
+    )
+    .await;
+    let view_id = Identifier::new("db", "view");
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column("name", DataType::VarChar(VarCharType::new(255).unwrap()))
+        .column("picture", DataType::Blob(BlobType::new()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("blob-view-field", "picture")
+        .build()
+        .unwrap();
+    catalog.create_table(&view_id, schema, false).await.unwrap();
+    let view = catalog.get_table(&view_id).await.unwrap();
+    let reference = |row| {
+        BlobViewStruct::new(id.clone(), source.schema().fields()[2].id(), row)
+            .serialize()
+            .unwrap()
+    };
+    // Neither the overwritten reference nor the one beyond LIMIT can resolve.
+    write_batch(
+        &view,
+        blob_batch(vec![1], vec!["old"], vec![reference(99)]),
+        "v1",
+    )
+    .await;
+    write_batch(
+        &view,
+        blob_batch(
+            vec![1, 2],
+            vec!["new", "later"],
+            vec![reference(0), reference(99)],
+        ),
+        "v2",
+    )
+    .await;
+    let mut read = view.new_read_builder();
+    read.with_limit(1);
+    assert_eq!(
+        collect_blob_rows(&read_all(&read).await.unwrap()),
+        vec![(1, "new".to_string(), Some(b"kept".to_vec()))]
+    );
+    read.with_projection(&["id"]).unwrap().with_filter(
+        PredicateBuilder::new(view.schema().fields())
+            .is_not_null("picture")
+            .unwrap(),
+    );
+    assert_eq!(ids(&read_all(&read).await.unwrap()), [1]);
+}
+
+#[tokio::test]
 async fn test_blob_view_limit_only_resolves_selected_references() {
     let tmp = tempfile::tempdir().unwrap();
-    let warehouse = format!("file://{}", tmp.path().display());
+    let warehouse = tmp.path().to_string_lossy().into_owned();
 
     let mut fs_options = Options::new();
     fs_options.set(CatalogOptions::WAREHOUSE, &warehouse);
@@ -1023,7 +1093,7 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     let payload_path = tmp.path().join("descriptor-payload");
     std::fs::write(&payload_path, &first_payload).unwrap();
     let first_input = paimon::spec::BlobDescriptor::new(
-        format!("file://{}", payload_path.display()),
+        payload_path.to_string_lossy().into_owned(),
         0,
         first_payload.len() as i64,
     )
@@ -1088,7 +1158,7 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     defaults.insert("prefix".to_string(), prefix.to_string());
     let server = start_mock_server(
         "test_warehouse".to_string(),
-        warehouse.clone(),
+        warehouse,
         ConfigResponse::new(defaults),
         vec!["default".to_string()],
     )
@@ -1110,24 +1180,32 @@ async fn test_blob_view_limit_only_resolves_selected_references() {
     let read_via = paimon::api::RESTUtil::encode_string(&serde_json::to_string(&view_id).unwrap());
     server.require_table_read_via("default", "blob_source", read_via);
     let rest_view = rest_catalog.get_table(&view_id).await.unwrap();
-    let predicate = PredicateBuilder::new(rest_view.schema().fields())
-        .equal("id", Datum::Int(1))
-        .unwrap();
-    let mut read_builder = rest_view.new_read_builder();
-    read_builder.with_filter(predicate);
-    let plan = read_builder.new_scan().plan().await.unwrap();
-    let read = read_builder.new_read().unwrap();
-    let batches = read
-        .to_arrow(plan.splits())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    // Both issuing catalogs resolve upstream references after filtering.
+    // REST also has to preserve the dependency's read-via context.
+    let raw = view.copy_with_options(HashMap::from([(
+        "data-evolution.enabled".into(),
+        "false".into(),
+    )]));
+    for current in [&view, &raw, &rest_view] {
+        let predicate = PredicateBuilder::new(current.schema().fields())
+            .equal("id", Datum::Int(1))
+            .unwrap();
+        let mut read_builder = current.new_read_builder();
+        read_builder.with_filter(predicate);
+        let plan = read_builder.new_scan().plan().await.unwrap();
+        let read = read_builder.new_read().unwrap();
+        let batches = read
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
 
-    assert_eq!(
-        collect_blob_rows(&batches),
-        vec![(1, "Kept".to_string(), Some(b"bob".to_vec()))]
-    );
+        assert_eq!(
+            collect_blob_rows(&batches),
+            vec![(1, "Kept".to_string(), Some(b"bob".to_vec()))]
+        );
+    }
 
     let descriptor_view = rest_view.copy_with_options(HashMap::from([
         ("blob-as-descriptor".into(), "true".into()),

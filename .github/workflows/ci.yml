@@ -76,6 +76,7 @@ jobs:
             bindings/go/NOTICE \
             ':(glob)bindings/go/THIRD-PARTY-LICENSES.*.html' \
             bindings/python/licenses \
+            bindings/python/pyproject.toml \
             bindings/python/THIRD-PARTY-LICENSES.html \
             scripts/release_licenses.py \
             third-party-licenses \

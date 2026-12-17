@@ -66,7 +66,7 @@ async fn collect_branches(table: &Table) -> crate::Result<(Vec<String>, Vec<i64>
     let names = bm.list_all().await?;
     let mut create_times = Vec::with_capacity(names.len());
     for name in &names {
-        let status = file_io.get_status(&bm.branch_path(name)).await?;
+        let status = file_io.get_status(&bm.branch_dir(name)).await?;
         create_times.push(
             status
                 .last_modified

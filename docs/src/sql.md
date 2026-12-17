@@ -459,11 +459,12 @@ edge algorithm. Assignments copy the WKB bytes. The target column supplies the
 CRS and edge algorithm, so reproject the coordinates before inserting if needed.
 Equality compares WKB bytes, even across different CRSs.
 `ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
-default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
-applies the geometry containment predicate in a shared planar CRS. A point on
-the boundary alone is outside the containment predicate. Supply untagged WKB
-in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
-by `ST_Contains`.
+default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)` tests
+geometry containment and `ST_Intersects(a, b)` tests whether the geometries
+share any point. Boundary touches satisfy `ST_Intersects` and are insufficient
+for `ST_Contains` on their own. Both predicates require a shared planar CRS
+and reject WKB with embedded SRIDs. Supply untagged WKB in the same CRS as the
+other geometry.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -600,11 +601,10 @@ SELECT
 FROM paimon.my_db.assets;
 ```
 
-By default, RESTCatalog-backed reads resolve Blob View fields to the upstream
-BLOB value by reusing the table's REST environment. Other catalog types
-currently preserve the raw serialized `BlobViewStruct` bytes. Set the dynamic
-option `paimon.blob-view.resolve.enabled` to `false` to preserve raw references
-even for RESTCatalog-backed reads:
+By default, tables opened through `RESTCatalog` or `FileSystemCatalog` use the
+same catalog to resolve Blob View fields to upstream BLOB values. Standalone
+tables without a catalog return serialized `BlobViewStruct` references.
+To copy references between tables, disable resolution for the read.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';
@@ -2134,6 +2134,30 @@ into one range query; contradictory bounds produce no indexed candidates
 without opening index files. Unindexed-tail handling and residual filtering
 continue to follow the selected global-index search mode.
 
+Repeated scans within one catalog can reuse decoded blocks from immutable
+global-index files, even when the local disk cache already holds the file
+bytes. BTree caches the footer, index block and data blocks. Bitmap and
+multivalue indexes cache footers, dictionary indexes, dictionary blocks
+and decoded Roaring bitmaps. A repeated lookup can reuse a matching
+bitmap without reading or decoding it again.
+Each catalog has its own caches. Readers without a stable file identity
+skip reuse across scans. If a storage provider supplies no namespace,
+the full path and size identify the immutable file.
+
+The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
+control two independent byte-bounded LRUs for global indexes.
+
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits footers,
+  index directories, FM partition metadata and R-tree branch pages.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded
+  BTree data blocks and FM blocks. Dictionary blocks and Roaring bitmaps
+  from Bitmap and multivalue indexes share this budget and eviction order
+  with R-tree leaf pages and serialized row-ID bitmaps.
+
+Each cache serves all index types. Setting a size to `0` disables only
+that cache. Disabling the content cache also disables FM suffix location.
+Table and column options still control scan fallback thresholds.
+
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the
 Java-compatible partitioned V1 format. `sorted-index.records-per-range` bounds
@@ -2143,10 +2167,13 @@ Build options are
 `fm-index.partition-size`, `fm-index.partition-row-count`,
 `fm-index.sa-sample-rate`, `fm-index.compression`, and
 `fm-index.compression-level`. Scan-time table options are
-`fm-index.read-cache-size`, `fm-index.demand-page-size`, and
+`fm-index.demand-page-size` and
 `fm-index.locate-cost-ratio`. When locating a dense result would cost more than
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
+
+FM scans also include the manifest metadata in the cache key for partition
+directories and decoded blocks.
 
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
@@ -2154,12 +2181,23 @@ the column's coordinate system. Touching envelopes match. Empty geometries have
 no envelope but still match `IS NOT NULL`. SQL returns null for a null argument.
 The reader and writer use the [Apache Paimon R-tree V1 footer format](https://github.com/apache/paimon/blob/0e4aa2a7b7fd48dc4287e72e93e62400f577b1c4/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1).
 Drop and rebuild R-tree indexes written with the earlier header format before
-querying them with this version. Exact shape intersection requires a separate
-geometry predicate.
+querying them with this version. On Data Evolution tables, `ST_Intersects`
+and `ST_Contains` with a constant 2D planar geometry can use R-tree global
+indexes to prune by envelope while retaining exact geometry filtering.
+The scan skips indexed rows with disjoint envelopes before evaluating either predicate.
 
 Each build shard with source rows produces one R-tree file. Null and empty
 geometries count toward the shard size. The build stages envelopes on disk and
 spills the Hilbert sort when it exceeds `write-buffer-size`.
+
+R-tree scans in the same catalog reuse verified blocks through the two global
+index caches. Closing a reader leaves those blocks available to other scans.
+Concurrent queries can share an in-flight range read even when the pages are
+too large to retain. Each batch covers up to 64 consecutive missing pages
+within a 512 KiB aligned window and a single local cache block. A page
+spanning a boundary is handled separately. A local cache hit loads the
+whole disk block. Adjacent batches in the same traversal can share one
+read of the selected portion of that block, up to the 1 MiB traversal budget.
 
 A bbox lookup in `fast` mode returns matches from indexed ranges. In `full` and
 `detail`, the scan also checks original geometries in uncovered ranges. A covered
@@ -3685,8 +3723,8 @@ SELECT * FROM paimon.my_db.assets;
 RESET 'paimon.blob-as-descriptor';
 ```
 
-Example — preserve Blob View references instead of resolving upstream BLOB
-values on RESTCatalog-backed reads:
+The following example preserves Blob View references on reads through
+`RESTCatalog` or `FileSystemCatalog`.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';
@@ -4313,14 +4351,11 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `multivalue-index.compression-level` | `1` | Multivalue compression level (used by codecs that support levels). |
 | `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per R-tree shard and file. |
 | `rtree-index.block-size` | `64 KiB` | Maximum size of a leaf or branch page. The minimum is 92 bytes. |
-| `rtree-index.cache-size` | `128 MiB` | Shared block cache budget. Zero disables the shared cache. |
-| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 | `fm-index.partition-size` | `16mb` | Maximum encoded symbol count targeted by each FM partition. A single encoded value must be smaller than this limit. |
 | `fm-index.partition-row-count` | `100000` | Maximum row count per FM partition. |
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |
 | `fm-index.compression` | `lz4` | FM block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `fm-index.compression-level` | `1` | FM compression level (used by codecs that support levels). |
-| `fm-index.read-cache-size` | `64mb` | Scan-scoped decoded FM block cache size. |
 | `fm-index.demand-page-size` | `512kb` | Target compressed-block read-ahead size for FM demand paging. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated locate work as a fraction of indexed text; denser matches fall back to the source scan. |
 | `btree-index.fallback-scan-max-size` | `256mb` | Maximum total size of BTree global-index files requiring fallback scans for range/between and suffix/contains/complex LIKE predicates; files proven to match completely by metadata need no scan and are excluded. `0` disables BTree fallback index scans. |

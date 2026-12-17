@@ -27,7 +27,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon_rust.data import VideoFormatWriter, VideoFrameDescriptor
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 from test_blob_uri_reader import ReaderFactory
 
 

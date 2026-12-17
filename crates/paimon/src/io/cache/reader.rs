@@ -61,6 +61,10 @@ impl CachedFileReader {
         }
     }
 
+    pub(in crate::io) fn block_size(&self) -> u64 {
+        self.cache.block_size()
+    }
+
     /// Cache a prefix at its own size while reusing any ordinary cached blocks that cover it.
     pub(in crate::io) async fn read_prefix(&self, length: u64) -> crate::Result<Bytes> {
         if length == 0 {
@@ -312,6 +316,9 @@ impl CachedFileReader {
                             .put_block(&key, Bytes::copy_from_slice(block), &self.read_token)
                             .await;
                     }
+                    self.cache
+                        .put_file_size(&self.path, self.file_size, &self.read_token)
+                        .await;
                     Ok(payload)
                 }
                 Ok(payload) => Err(crate::Error::DataInvalid {
@@ -366,10 +373,6 @@ impl CachedFileReader {
 
 #[async_trait::async_trait]
 impl FileRead for CachedFileReader {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        self.delegate.check_shared_metadata_access().await
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         if range.start > range.end || range.end > self.file_size {
             return self.delegate.read(range).await;
@@ -1287,7 +1290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cached_range_reader_rejects_logically_short_block() {
+    async fn test_cached_reader_rejects_short_reads() {
         let directory = tempfile::tempdir().unwrap();
         let cache = Arc::new(
             LocalCache::new(LocalCacheConfig {
@@ -1303,6 +1306,10 @@ mod tests {
         let reader = CachedFileReader::new(Arc::new(ShortReader), "snapshot-1", 8, cache);
 
         assert!(reader.read(2..4).await.is_err());
+        assert!(matches!(
+            reader.read_full().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
     }
 
     #[tokio::test]

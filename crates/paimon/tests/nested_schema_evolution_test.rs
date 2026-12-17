@@ -30,12 +30,22 @@
 // tests the same way.
 #![cfg(not(windows))]
 
-use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray, StructArray};
+use arrow_array::{
+    cast::AsArray, new_null_array, types::Int32Type, types::Time32MillisecondType, Array, ArrayRef,
+    Int32Array, RecordBatch, StringArray, StructArray, Time32MillisecondArray,
+    TimestampMillisecondArray,
+};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::TryStreamExt;
-use paimon::catalog::Identifier;
+use paimon::arrow::variant_arrow_type;
+use paimon::catalog::{Catalog, FileSystemCatalog, Identifier};
+use paimon::common::Options;
 use paimon::io::{FileIO, FileIOBuilder};
+use paimon::spec::{
+    DataField, DataType, DoubleType, IntType, RowType, Schema, SchemaChange, TimeType,
+    TimestampType, VarCharType, VariantType,
+};
 use paimon::table::{SchemaManager, Table, TableCommit};
 use std::sync::Arc;
 
@@ -153,6 +163,230 @@ async fn commit(table: &Table, batch: &RecordBatch) {
         .commit(messages)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn java_string_and_timestamp_casts_preserve_old_values_across_parquet_files() {
+    use arrow_array::{BinaryArray, TimestampSecondArray};
+    use paimon::spec::{Datum, PredicateBuilder, VarBinaryType};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut options = Options::new();
+    options.set("warehouse", format!("file://{}", tmp.path().display()));
+    let catalog = FileSystemCatalog::new(options).unwrap();
+    catalog
+        .create_database("db", false, Default::default())
+        .await
+        .unwrap();
+    let id = Identifier::new("db", "mixed_casts");
+    let bytes = DataType::VarBinary(VarBinaryType::new(VarBinaryType::MAX_LENGTH).unwrap());
+    let schema = Schema::builder()
+        .column(
+            "v",
+            DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), bytes)])),
+        )
+        .column("clock", DataType::Time(TimeType::new(3).unwrap()))
+        .option("file.format", "parquet")
+        .build()
+        .unwrap();
+    catalog.create_table(&id, schema, false).await.unwrap();
+    let original = catalog.get_table(&id).await.unwrap();
+    let v = StructArray::from(vec![(
+        Arc::new(ArrowField::new("n", ArrowDataType::Binary, true)),
+        Arc::new(BinaryArray::from(vec![&[0xff, b'a'][..]])) as ArrayRef,
+    )]);
+    let old = RecordBatch::try_from_iter([
+        ("v", Arc::new(v) as ArrayRef),
+        (
+            "clock",
+            Arc::new(Time32MillisecondArray::from(vec![45_296_123])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    commit(&original, &old).await;
+
+    catalog
+        .alter_table(
+            &id,
+            vec![
+                SchemaChange::update_column_type(
+                    "v".into(),
+                    DataType::VarChar(VarCharType::string_type()),
+                ),
+                SchemaChange::update_column_type(
+                    "clock".into(),
+                    DataType::Timestamp(TimestampType::new(0).unwrap()),
+                ),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let latest = catalog.get_table(&id).await.unwrap();
+    let new = RecordBatch::try_new(
+        paimon::arrow::build_target_arrow_schema(latest.schema().fields()).unwrap(),
+        vec![
+            Arc::new(StringArray::from(vec!["new"])),
+            Arc::new(TimestampSecondArray::from(vec![7])),
+        ],
+    )
+    .unwrap();
+    commit(&latest, &new).await;
+
+    let reader = latest.new_read_builder();
+    let plan = reader.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = reader
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let expected_schema =
+        paimon::arrow::build_target_arrow_schema(latest.schema().fields()).unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        assert_eq!(batch.schema(), expected_schema);
+        let rendered = batch.column(0).as_string::<i32>();
+        let clock = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((clock.value(i), rendered.value(i)));
+        }
+    }
+    rows.sort_unstable();
+    // The Java Arrow writer exposes both the evolved TIME and new values in seconds.
+    assert_eq!(rows, [(7, "new"), (45_296, "{�a}")]);
+
+    // A predicate on the evolved column must see the same seconds,
+    // even when only the string is projected.
+    let predicates = PredicateBuilder::new(latest.schema().fields());
+    for (millis, count) in [(45_296_000, 1), (45_297_000, 0)] {
+        let mut reader = latest.new_read_builder();
+        reader
+            .with_filter(
+                predicates
+                    .equal("clock", Datum::Timestamp { millis, nanos: 0 })
+                    .unwrap(),
+            )
+            .with_projection(&["v"])
+            .unwrap();
+        let plan = reader.new_scan().plan().await.unwrap();
+        let filtered = reader
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            count,
+            "millis={millis}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_alter_checks_casts_before_commit_and_reads_old_parquet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut options = Options::new();
+    options.set("warehouse", format!("file://{}", tmp.path().display()));
+    let catalog = FileSystemCatalog::new(options).unwrap();
+    catalog
+        .create_database("db", false, Default::default())
+        .await
+        .unwrap();
+    let id = Identifier::new("db", "nested_casts");
+    let string = DataType::VarChar(VarCharType::string_type());
+    let timestamp = DataType::Timestamp(TimestampType::new(3).unwrap());
+    let variant = DataType::Variant(VariantType::new());
+    let v = RowType::new(vec![
+        DataField::new(1, "ts".into(), timestamp),
+        DataField::new(2, "clock".into(), string.clone()),
+    ]);
+    let payload = RowType::new(vec![DataField::new(4, "data".into(), variant)]);
+    let schema = Schema::builder()
+        .column("v", DataType::Row(v))
+        .column("payload", DataType::Row(payload))
+        .option("file.format", "parquet")
+        .build()
+        .unwrap();
+    catalog.create_table(&id, schema, false).await.unwrap();
+    let table = catalog.get_table(&id).await.unwrap();
+    let child = |name: &str, array: ArrayRef| {
+        (
+            Arc::new(ArrowField::new(name, array.data_type().clone(), true)),
+            array,
+        )
+    };
+    let v = StructArray::from(vec![
+        child(
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![12_345])),
+        ),
+        child("clock", Arc::new(StringArray::from(vec!["12:34:56"]))),
+    ]);
+    // The ROW is present, but its VARIANT child has no value to convert.
+    let payload = StructArray::from(vec![child(
+        "data",
+        new_null_array(&variant_arrow_type(), 1),
+    )]);
+    let batch = RecordBatch::try_from_iter([
+        ("v", Arc::new(v) as ArrayRef),
+        ("payload", Arc::new(payload) as ArrayRef),
+    ])
+    .unwrap();
+    commit(&table, &batch).await;
+
+    let change = |name: &str, new_data_type| SchemaChange::UpdateColumnType {
+        field_names: vec!["v".into(), name.into()],
+        new_data_type,
+        keep_nullability: false,
+    };
+    let rejected = vec![
+        SchemaChange::update_column_comment("v".into(), "uncommitted".into()),
+        change("ts", DataType::Double(DoubleType::new())),
+    ];
+    assert!(matches!(
+        catalog.alter_table(&id, rejected, false).await,
+        Err(paimon::Error::Unsupported { message }) if message.contains("v.ts")
+    ));
+    let unchanged = catalog.get_table(&id).await.unwrap();
+    assert_eq!(unchanged.schema().id(), 0);
+    assert_eq!(unchanged.schema().fields(), table.schema().fields());
+
+    let changes = vec![
+        change("ts", DataType::Int(IntType::new())),
+        change("clock", DataType::Time(TimeType::new(0).unwrap())),
+        SchemaChange::update_column_type("payload".into(), string),
+    ];
+    catalog.alter_table(&id, changes, false).await.unwrap();
+    let latest = catalog.get_table(&id).await.unwrap();
+    assert_eq!(latest.schema().id(), 1);
+    let builder = latest.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let stream = builder.new_read().unwrap().to_arrow(plan.splits()).unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    let row = batches[0].column(0).as_struct();
+    assert_eq!(
+        row.column(0).as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![12])
+    );
+    assert_eq!(
+        row.column(1).as_primitive::<Time32MillisecondType>(),
+        &Time32MillisecondArray::from(vec![45_296_000])
+    );
+    assert_eq!(
+        batches[0].column(1).as_string::<i32>(),
+        &StringArray::from(vec!["{null}"])
+    );
 }
 
 #[tokio::test]

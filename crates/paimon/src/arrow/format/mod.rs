@@ -19,7 +19,6 @@ mod avro;
 mod avro_write;
 pub(crate) mod blob;
 mod delta_varint;
-mod metadata_cache;
 mod mosaic;
 mod mosaic_write;
 mod orc;
@@ -589,7 +588,7 @@ pub(crate) fn create_format_writer_factory(
     // drop a requested MAP layout when selecting an unsupported format.
     if let (Some(fields), Some(options)) = (write_fields, format_options) {
         if !crate::arrow::shredding::map::detect_map_shredding_fields(fields, options)?.is_empty() {
-            crate::spec::map_shredding::validate_format("file.format", file_format)?;
+            crate::spec::map_shredding::validate_write_format("file.format", file_format)?;
         }
     }
     if file_format.eq_ignore_ascii_case("blob") {
@@ -724,7 +723,7 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
             #[cfg(feature = "vortex")]
             if lower.ends_with(".vortex") {
                 return Ok(Box::new(
-                    vortex::VortexFormatWriter::new(output, schema).await?,
+                    vortex::VortexFormatWriter::new(output, schema, format_options).await?,
                 ));
             }
             Err(Error::Unsupported {
@@ -782,6 +781,39 @@ fn timestamp_millis_data_type(data_type: &arrow_schema::DataType) -> arrow_schem
         }
         _ => data_type.clone(),
     }
+}
+
+#[cfg(test)]
+fn test_map_array(
+    offsets: Vec<i32>,
+    validities: Vec<bool>,
+    value_nullable: bool,
+    keys: Vec<&str>,
+    values: Vec<Option<i32>>,
+) -> arrow_array::MapArray {
+    use arrow_array::{Array, Int32Array, MapArray, StringArray, StructArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field};
+
+    let entries = StructArray::new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, value_nullable),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Int32Array::from(values)),
+        ],
+        None,
+    );
+    MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        OffsetBuffer::new(offsets.into()),
+        entries,
+        Some(NullBuffer::from(validities)),
+        false,
+    )
 }
 
 #[cfg(test)]

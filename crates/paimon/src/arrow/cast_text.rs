@@ -281,6 +281,10 @@ pub(crate) fn parse_timestamp(
         return Err(invalid(text));
     }
     if hour == 24 && complete_date {
+        // SMART resolves midnight to the next day, which must fit LocalDate.
+        if (year, month, day) == (999_999_999, 12, 31) {
+            return Err(invalid(text));
+        }
         epoch_day += 1;
     }
     let seconds = epoch_day * 86_400 + i64::from(hour % 24 * 3600 + minute * 60 + second);

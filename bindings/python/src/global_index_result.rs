@@ -27,7 +27,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
-#[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
 pub struct PyGlobalIndexResult {
     pub(crate) inner: GlobalIndexResult,
 }
@@ -123,10 +123,7 @@ impl PyGlobalIndexResult {
     }
 }
 
-#[pyclass(
-    name = "GlobalIndexResultReadBuilder",
-    module = "pypaimon_rust.datafusion"
-)]
+#[pyclass(name = "GlobalIndexResultReadBuilder", module = "pypaimon_rust")]
 pub struct PyGlobalIndexResultReadBuilder {
     result: GlobalIndexResult,
     projection: Option<Vec<String>>,

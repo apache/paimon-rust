@@ -75,6 +75,21 @@ const OPERATIONS: &[(&str, &str, &str)] = &[
         "CommitTable",
     ),
     (
+        "POST",
+        "/v1/{prefix}/databases/{database}/tables/{table}/commit-lock",
+        "AcquireCommitLock",
+    ),
+    (
+        "POST",
+        "/v1/{prefix}/databases/{database}/tables/{table}/commit-lock/renew",
+        "RenewCommitLock",
+    ),
+    (
+        "POST",
+        "/v1/{prefix}/databases/{database}/tables/{table}/commit-lock/release",
+        "ReleaseCommitLock",
+    ),
+    (
         "GET",
         "/v1/{prefix}/databases/{database}/tables/{table}/token",
         "GetTableToken",
@@ -316,6 +331,19 @@ mod tests {
                 Some(*action),
                 "{method} {path}"
             );
+        }
+    }
+
+    #[test]
+    fn commit_lease_actions_match_java_on_branches() {
+        for (suffix, action) in [
+            ("", "AcquireCommitLock"),
+            ("/renew", "RenewCommitLock"),
+            ("/release", "ReleaseCommitLock"),
+        ] {
+            let path =
+                format!("/v1/catalog/databases/db/tables/t%24branch_dev/commit-lock{suffix}");
+            assert_eq!(resolve_action("POST", &path), Some(action));
         }
     }
 

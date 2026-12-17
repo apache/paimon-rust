@@ -386,21 +386,16 @@ fn without_delete_row(file: &DataFileMeta) -> bool {
 ///   are bin-packed; a group is raw convertible only when it holds exactly
 ///   one file without delete rows.
 ///
-/// `file_keys_unique` is a deliberate deviation from Java: raw convertibility
-/// additionally assumes a file never holds two rows of one key. Java's
-/// `MergeTreeWriter#flushWriteBuffer` runs the merge function before flushing,
-/// so that holds for every engine; the Rust writer only deduplicates at flush
-/// for deduplicate/first-row, while partial-update keeps all rows for
-/// read-side field-wise merge (`kv_file_writer.rs`, `select_flush_indices`).
-/// Callers pass `false` for engines without that write-time guarantee, forcing
-/// every group non-raw-convertible. Can be relaxed once the writer merges on
-/// flush like Java.
+/// Event scans use Java's raw-convertibility rules. Snapshot scans must also
+/// guarantee unique keys per file. The Rust writer only deduplicates at flush
+/// for deduplicate/first-row, so other engines disable the raw fast path for
+/// snapshots and merge repeated keys on read.
 pub(crate) fn merge_tree_split_for_batch(
     files: Vec<DataFileMeta>,
     comparator: &KeyComparator,
     target_split_size: i64,
     open_file_cost: i64,
-    file_keys_unique: bool,
+    allow_raw: bool,
 ) -> Vec<SplitGroup> {
     let raw_convertible = files.iter().all(|f| f.level != 0 && without_delete_row(f));
     let one_level = {
@@ -419,7 +414,7 @@ pub(crate) fn merge_tree_split_for_batch(
         .into_iter()
         .map(|files| SplitGroup {
             files,
-            raw_convertible: file_keys_unique,
+            raw_convertible: allow_raw,
         })
         .collect();
     }
@@ -431,7 +426,7 @@ pub(crate) fn merge_tree_split_for_batch(
     )
     .into_iter()
     .map(|files| {
-        let raw_convertible = file_keys_unique && files.len() == 1 && without_delete_row(&files[0]);
+        let raw_convertible = allow_raw && files.len() == 1 && without_delete_row(&files[0]);
         SplitGroup {
             files,
             raw_convertible,

@@ -146,12 +146,21 @@ pub(super) fn delta_batch(
     } else {
         row_count
     };
-    let target = update_arrow_type(field, batches)?;
-    let mut arrays = vec![arrow_array::new_null_array(&target, 1)];
+    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(field))?;
+    let target = schema.field(0);
+    let mut arrays = vec![arrow_array::new_null_array(target.data_type(), 1)];
     for batch in batches {
+        let mut input = matched_column(batch, field.name())?;
+        if matches!(target.data_type(), arrow_schema::DataType::Map(..))
+            && matches!(input.data_type(), arrow_schema::DataType::List(entry)
+                if matches!(entry.data_type(), arrow_schema::DataType::Struct(_)))
+        {
+            input =
+                super::super::write_batch_normalize::normalize_blob_update_field(&input, target)?.1;
+        }
         arrays.push(super::super::update_input::cast_update_value(
-            &matched_column(batch, field.name())?,
-            &target,
+            &input,
+            target.data_type(),
             super::super::update_input::CastMode::RowUpdate,
         )?);
     }
@@ -198,13 +207,8 @@ pub(super) fn delta_batch(
     })?;
     // Unchanged positions are NULL in Arrow and placeholders on disk, even
     // for a non-nullable logical Blob column.
-    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(field))?;
     let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-        vec![schema
-            .field(0)
-            .clone()
-            .with_data_type(target)
-            .with_nullable(true)],
+        vec![target.clone().with_nullable(true)],
         schema.metadata().clone(),
     ));
     let batch =
@@ -216,30 +220,4 @@ pub(super) fn delta_batch(
         batch,
         has_baseline.then(|| matches.iter().map(|(offset, _, _)| *offset).collect()),
     ))
-}
-
-/// Preserve Java's nullable map keys through a list of key/value structs.
-/// This representation is used only by the row-aware Blob update transport.
-fn update_arrow_type(field: &DataField, batches: &[RecordBatch]) -> Result<arrow_schema::DataType> {
-    use arrow_schema::DataType;
-    let target = crate::arrow::paimon_type_to_arrow(field.data_type())?;
-    let DataType::Map(_, _) = &target else {
-        return Ok(target);
-    };
-    let list_input = batches
-        .iter()
-        .map(|batch| matched_column(batch, field.name()))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .any(|array| {
-            matches!(array.data_type(), DataType::List(entry)
-            if matches!(entry.data_type(), DataType::Struct(fields) if fields.len() == 2))
-        });
-    if !list_input {
-        return Ok(target);
-    }
-    Ok(
-        super::super::write_batch_normalize::blob_map_row_type(&target)
-            .expect("logical Blob maps have key/value entries"),
-    )
 }

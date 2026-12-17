@@ -59,7 +59,7 @@ pub unsafe extern "C" fn paimon_table_export_audit_arrow_schema(
         Ok(fields) => fields,
         Err(error) => return paimon_error::from_paimon(error),
     };
-    let exported = paimon::arrow::build_read_arrow_schema(&fields).and_then(|schema| {
+    let exported = paimon::arrow::build_target_arrow_schema(&fields).and_then(|schema| {
         FFI_ArrowSchema::try_from(schema.as_ref()).map_err(|error| paimon::Error::DataInvalid {
             message: format!("Failed to export audit schema: {error}"),
             source: Some(Box::new(error)),

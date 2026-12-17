@@ -721,6 +721,63 @@ pub(crate) fn reorder_and_strip_position(
     Ok(vec![projected])
 }
 
+/// Java VectorRangeRead validates the effective options before pinning a
+/// snapshot. An explicitly pinned reader already has its complete input.
+pub(super) fn validate_range_scan_options(
+    table: &Table,
+    query: &HashMap<String, String>,
+    prepared: bool,
+) -> crate::Result<()> {
+    // A snapshot cached by table time travel still accepts query options.
+    // Only a prepared search already owns its complete selection.
+    if prepared {
+        return Ok(());
+    }
+    let mut effective = table.schema().options().clone();
+    effective.extend(query.clone());
+    let core = CoreOptions::new(&effective);
+    let unsupported = |key: &str| crate::Error::DataInvalid {
+        message: format!("Vector range search does not support '{key}'"),
+        source: None,
+    };
+    if let Some(key) = core.incremental_or_creation_time_option() {
+        return Err(unsupported(key));
+    }
+    for key in ["scan.bounded.watermark", crate::spec::SCAN_BUCKET_OPTION] {
+        if effective.contains_key(key) {
+            return Err(unsupported(key));
+        }
+    }
+    for (key, allowed) in [
+        ("incremental-between-tag-to-snapshot", &["false"][..]),
+        ("batch-scan-mode", &["none"][..]),
+        ("stream-scan-mode", &["none", "file-monitor"][..]),
+    ] {
+        if effective
+            .get(key)
+            .is_some_and(|value| !allowed.iter().any(|mode| value.eq_ignore_ascii_case(mode)))
+        {
+            return Err(unsupported(key));
+        }
+    }
+    core.validate_scan_options()
+}
+
+/// Unlike Top-K, range reads include unindexed rows by default.
+pub(super) fn range_search_options(
+    table: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut options = query.clone();
+    if !["vector-index.search-mode", "global-index.search-mode"]
+        .iter()
+        .any(|&key| table.contains_key(key) || query.contains_key(key))
+    {
+        options.insert("vector-index.search-mode".into(), "detail".into());
+    }
+    options
+}
+
 pub(super) fn indexed_search_limit(limit: usize, refine_factor: usize) -> crate::Result<usize> {
     if refine_factor == 0 {
         return Ok(limit);

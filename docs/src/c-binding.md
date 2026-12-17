@@ -532,7 +532,70 @@ and ranges. Combine predicates with `paimon_predicate_and`,
     A predicate that has not been consumed must be released with
     `paimon_predicate_free`.
 
+## Scored full-text search
+
+Use `paimon_table_new_full_text_search_builder` with a positive snapshot ID.
+The builder pins that snapshot's data and keeps the input table's read schema
+and options. It owns its table handle, so the caller can release the original
+table after creation. Set a character column, a JSON query and a positive
+limit before executing.
+
+```c
+#include "paimon.h"
+
+paimon_result_record_batch_reader search_body(const paimon_table *table,
+                                              int64_t snapshot_id) {
+    paimon_result_full_text_search_builder created =
+        paimon_table_new_full_text_search_builder(table, snapshot_id);
+    paimon_result_record_batch_reader result = {NULL, created.error};
+    if (result.error != NULL) {
+        return result;
+    }
+
+    paimon_full_text_search_builder *b = created.builder;
+    result.error = paimon_full_text_search_builder_with_query(
+        b, "body", "{\"match\":{\"query\":\"lakehouse\"}}");
+    if (result.error == NULL) {
+        result.error = paimon_full_text_search_builder_with_limit(b, 10);
+    }
+    if (result.error == NULL) {
+        result.error = paimon_full_text_search_builder_with_row_range(b, 100, 199);
+    }
+    if (result.error == NULL) {
+        result = paimon_full_text_search_builder_execute_scored(b);
+    }
+    paimon_full_text_search_builder_free(b);
+    return result;
+}
+```
+
+The caller owns the returned error or reader. Free the error with
+`paimon_error_free`. On success, use `paimon_record_batch_reader_next` to
+consume `row_id` (Int64) and `score` (Float32) in relevance order, free each
+batch with `paimon_arrow_batch_free` and release the reader with
+`paimon_record_batch_reader_free`. A primary-key result with physical file
+positions cannot be returned as global row IDs.
+
+`paimon_full_text_search_builder_with_include_row_ids` copies an array of
+nonnegative global IDs. Passing `NULL, 0` selects no rows. The list and the
+inclusive range each replace their previous value and intersect with each
+other and any scalar predicate before the final Top-K. The order of the two
+setters does not matter. `paimon_full_text_search_builder_with_filter` takes
+ownership of a predicate only on success. Repeated predicates are combined
+with AND.
+
+The Rust equivalent, `FullTextSearchBuilder::with_row_range`, uses the same
+inclusive bounds. A search skips disjoint index shards and can read extra
+candidates from partially covered shards. The range does not change the
+document corpus used to calculate raw BM25 scores.
+
 ## Vector Scan, Plan, and Read
+
+Use `paimon_vector_search_builder_with_include_row_ids` to restrict the
+vector search to explicit global IDs, for example the IDs from a full-text
+search on the same snapshot. The builder copies the array and intersects it
+with the row range. An empty array selects no candidates. These global ID
+filters are unsupported for primary-key file positions.
 
 `paimon_vector_search_builder_execute_scored` returns global row IDs and scores
 as Arrow Int64 and Float32 columns named `row_id` and `score`. An inclusive
@@ -545,21 +608,49 @@ exist in the interval. Use
 specific metric. Scored execution requires global row IDs and returns an error
 for primary-key vector results, which use file-local positions.
 
+### Distance ranges
+
+For both primary-key (PK) and Data Evolution (DE) tables, call
+`paimon_vector_search_builder_with_distance_range` before executing a search
+or creating the scan and reader. The builder copies each supplied `double`. Pass `NULL`
+for either missing endpoint. Bounds must be finite, ordered and inclusive.
+They apply to squared L2, cosine distance (1 minus cosine similarity), or
+negative inner product, before conversion to `__paimon_search_score`.
+
+```c
+double min_distance = 1.0, max_distance = 9.0;
+paimon_error *err = paimon_vector_search_builder_with_distance_range(
+    builder, &min_distance, &max_distance);
+if (err != NULL) {
+    return err;
+}
+```
+
+Omit `with_limit` to collect all matching hits in memory or set a limit to
+keep the nearest K **within** the interval. Use `execute_read` for projected
+rows and scores on either table type. DE also supports combining distance
+bounds with `with_row_range` and reading row IDs via `execute_scored`.
+
+### Planning and reading
+
 DE and primary-key vector searches use the same execution API:
 
-1. Configure a `paimon_vector_search_builder` with the column, query, limit,
+1. Configure a `paimon_vector_search_builder` with the column, query, limit or distance range,
    options, predicate, and output projection.
 2. Call `paimon_vector_search_builder_new_scan` and
    `paimon_vector_search_builder_new_read` to create independent owned handles.
-   Creating a scan only requires the column; query validation happens when
-   creating the reader.
+   A scan can be created without a query vector or limit. For DE range
+   queries, set the range before creating the scan so planning considers
+   eligible unindexed files.
 3. Call `paimon_vector_scan_plan` to resolve the source snapshot and search work.
 4. Pass the reader and plan to `paimon_vector_read_read`. It returns the usual
    Arrow record-batch reader with projected columns and `__paimon_search_score`.
 
 `paimon_vector_search_builder_execute_read` remains the convenience operation
 for local planning and reading. A plan can also be reused with different query
-vectors or limits. Its table, column, and pre-filter must match the reader.
+vectors, limits or distance endpoints. Its table, column, and pre-filter
+must match the reader. Switching between ordinary Top-K and range search
+on DE tables requires a new plan.
 
 For Java-planned PK bucket work, decode each standalone
 `BucketVectorSearchSplit.serialize` buffer using

@@ -129,12 +129,11 @@ struct FileRow {
 }
 
 async fn collect_file_rows(table: &Table, include_stats: bool) -> crate::Result<Vec<FileRow>> {
-    let scan = table
-        .new_read_builder()
-        .new_scan()
-        .with_scan_all_files()
-        .plan()
-        .await?;
+    let mut scan = table.new_read_builder().new_scan().with_scan_all_files();
+    if let Some(bucket) = table.schema().core_options().scan_bucket()? {
+        scan = scan.with_bucket(bucket)?;
+    }
+    let scan = scan.plan().await?;
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
     schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
@@ -464,31 +463,12 @@ fn java_file_path(path: &str) -> String {
 }
 
 fn data_file_format_identifier(file_name: &str) -> crate::Result<String> {
-    let Some(dot) = file_name.rfind('.') else {
-        return Err(crate::Error::DataInvalid {
+    crate::table::data_file_path_factory::data_file_format_identifier(file_name)
+        .map(str::to_owned)
+        .ok_or_else(|| crate::Error::DataInvalid {
             message: format!("{file_name} is not a legal file name."),
             source: None,
-        });
-    };
-
-    let extension = &file_name[dot + 1..];
-    if is_hadoop_compression_extension(extension) {
-        let Some(second_dot) = file_name[..dot].rfind('.') else {
-            return Err(crate::Error::DataInvalid {
-                message: format!("{file_name} is not a legal file name."),
-                source: None,
-            });
-        };
-        return Ok(file_name[second_dot + 1..dot].to_string());
-    }
-
-    Ok(extension.to_string())
-}
-
-fn is_hadoop_compression_extension(extension: &str) -> bool {
-    ["gz", "bz2", "deflate", "snappy", "lz4", "zst"]
-        .iter()
-        .any(|known| extension.eq_ignore_ascii_case(known))
+        })
 }
 
 fn file_source_to_string(file_source: Option<i32>) -> Option<String> {

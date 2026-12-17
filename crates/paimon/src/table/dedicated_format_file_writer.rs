@@ -25,8 +25,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) fn is_blob_or_video_file_name(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower.ends_with(".blob") || lower.ends_with(".video")
+    file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("blob") || ext.eq_ignore_ascii_case("video")
+    })
 }
 
 struct BlobFieldWriter {

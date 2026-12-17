@@ -22,7 +22,20 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, Split, SQLContext
+from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust.data import read_arrow_schema
+from pypaimon_rust.datafusion import SQLContext
+
+
+def test_read_arrow_schema_preserves_declared_nullability():
+    fields = [
+        {"id": 0, "name": "id", "type": "INT NOT NULL"},
+        {"id": 1, "name": "items", "type": {"type": "ARRAY", "element": "INT NOT NULL"}},
+    ]
+    schema = read_arrow_schema(json.dumps(fields))
+    assert not schema.field("id").nullable
+    assert schema.field("items").nullable
+    assert not schema.field("items").type.value_field.nullable
 
 
 def _make_table_with_data(warehouse):
@@ -1439,12 +1452,18 @@ def test_time_travel_unresolved_watermark_raises():
             table.new_read_builder({"scan.watermark": "1"}).new_scan()
 
 
-def test_unsupported_scan_option_raises_not_implemented():
+@pytest.mark.parametrize("mode", [None, "incremental"])
+def test_incremental_between_reads_only_changes_after_start(mode):
     with tempfile.TemporaryDirectory() as warehouse:
         _make_two_snapshot_table(warehouse)
         table = PaimonCatalog({"warehouse": warehouse}).get_table("tdb.t")
-        with pytest.raises(NotImplementedError):
-            table.new_read_builder({"incremental-between": "1,2"})
+        options = {"incremental-between": "1,2"}
+        if mode is not None:
+            options["scan.mode"] = mode
+        builder = table.new_read_builder(options)
+        splits = builder.new_scan().plan().splits()
+        batches = builder.new_read().read(splits)
+        assert pa.Table.from_batches(batches).column("id").to_pylist() == [2, 3]
 
 
 def test_explicit_scan_mode_with_matching_selector_reads_snapshot():
@@ -1467,7 +1486,7 @@ def test_explicit_scan_mode_without_selector_raises():
             table.new_read_builder({"scan.mode": "from-snapshot"})
 
 
-def test_incremental_scan_mode_requires_timestamp_window():
+def test_incremental_scan_mode_requires_window():
     with tempfile.TemporaryDirectory() as warehouse:
         _make_two_snapshot_table(warehouse)
         table = PaimonCatalog({"warehouse": warehouse}).get_table("tdb.t")

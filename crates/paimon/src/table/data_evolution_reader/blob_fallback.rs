@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    blob_file_row_range, row_range_overlaps_any, selected_absolute_row_ranges_for_file, BlobBunch,
-    DeletionVectorContext,
+    dedicated_file_row_range, row_range_overlaps_any, selected_absolute_row_ranges_for_file,
+    BlobBunch, DeletionVectorContext,
 };
 #[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
@@ -27,10 +27,10 @@ use crate::arrow::format::blob::{
 };
 use crate::arrow::format::video::IndexedVideoReader;
 use crate::io::FileIO;
-use crate::spec::{DataField, DataType};
+use crate::spec::{DataField, DataType, SEQUENCE_NUMBER_FIELD_ID};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::{DataSplit, Error};
-use arrow_array::RecordBatch;
+use arrow_array::{Int64Array, RecordBatch};
 use async_stream::try_stream;
 use futures::StreamExt;
 use std::collections::VecDeque;
@@ -44,6 +44,7 @@ struct LazyBlobFile {
     path: String,
     file_size: i64,
     row_count: i64,
+    sequence: i64,
     reader: Option<IndexedDedicatedReader>,
 }
 
@@ -80,7 +81,7 @@ impl LazyBlobFile {
                 source: Some(Box::new(e)),
             })?;
             let input = file_io.new_input(&self.path)?;
-            let reader = input.reader().await?;
+            let reader = input.reader_with_size(file_size).await?;
             let reader = if self.file_name.to_ascii_lowercase().ends_with(".video") {
                 if !matches!(field_kind, BlobFieldKind::Scalar) {
                     return Err(Error::DataInvalid {
@@ -150,7 +151,7 @@ impl LazyBlobFile {
 pub(super) fn read(
     split: &DataSplit,
     bunch: BlobBunch,
-    read_fields: Vec<DataField>,
+    mut read_fields: Vec<DataField>,
     row_ranges: Option<Vec<RowRange>>,
     batch_size: Option<usize>,
     file_io: FileIO,
@@ -159,7 +160,17 @@ pub(super) fn read(
     verify_crc: bool,
     anchor_deletion_vector: Option<DeletionVectorContext>,
 ) -> crate::Result<ArrowRecordBatchStream> {
-    if read_fields.len() != 1 || !read_fields[0].data_type().is_blob_file_field() {
+    let output_schema = crate::arrow::build_target_arrow_schema(&read_fields)?;
+    let sequence_index = read_fields
+        .iter()
+        .position(|f| f.id() == SEQUENCE_NUMBER_FIELD_ID);
+    if let Some(index) = sequence_index {
+        read_fields.remove(index);
+    }
+    let sequence_only = sequence_index.is_some() && read_fields.is_empty();
+    if !sequence_only
+        && (read_fields.len() != 1 || !read_fields[0].data_type().is_blob_file_field())
+    {
         return Err(Error::DataInvalid {
             message:
                 "Blob bunch should provide exactly one BLOB, ARRAY<BLOB>, or MAP<X, BLOB> field"
@@ -168,11 +179,14 @@ pub(super) fn read(
         });
     }
 
-    let target_schema = crate::arrow::build_read_arrow_schema(&read_fields)?;
-    let field_kind = match read_fields[0].data_type() {
-        DataType::Blob(_) => BlobFieldKind::Scalar,
-        DataType::Array(_) => BlobFieldKind::Array,
-        DataType::Map(map) => BlobFieldKind::Map(map.key_type().clone()),
+    let target_schema = crate::arrow::build_target_arrow_schema(&read_fields)?;
+    // For metadata-only reads the BLOB index distinguishes placeholders
+    // from NULLs and values, even for arrays and maps. Skip payload I/O.
+    let blob_as_descriptor = blob_as_descriptor || sequence_only;
+    let field_kind = match read_fields.first().map(DataField::data_type) {
+        None | Some(DataType::Blob(_)) => BlobFieldKind::Scalar,
+        Some(DataType::Array(_)) => BlobFieldKind::Array,
+        Some(DataType::Map(map)) => BlobFieldKind::Map(map.key_type().clone()),
         _ => unreachable!("validated as a blob file field"),
     };
     let batch_size = batch_size.unwrap_or(BATCH_SIZE).max(1);
@@ -194,7 +208,7 @@ pub(super) fn read(
         for files in bunch.into_sequence_groups() {
             let mut group = VecDeque::with_capacity(files.len());
             for file in files {
-                let range = blob_file_row_range(&file)?;
+                let range = dedicated_file_row_range(&file)?;
                 if !row_range_overlaps_any(&range, &selected_ranges) {
                     continue;
                 }
@@ -205,6 +219,7 @@ pub(super) fn read(
                     path,
                     file_size: file.file_size,
                     row_count: file.row_count,
+                    sequence: file.max_sequence_number,
                     reader: None,
                 });
             }
@@ -217,7 +232,9 @@ pub(super) fn read(
 
         let mut row_cursor = RowIdBatchCursor::new(selected_ranges, batch_size);
         while let Some(row_ids) = row_cursor.next_batch() {
-            yield resolve_batch(
+            // Java's BlobFallbackRecordReader uses -1 when no version resolves the row.
+            let mut sequences = sequence_index.map(|_| vec![-1; row_ids.len()]);
+            let batch = resolve_batch(
                 &mut sequence_groups,
                 &row_ids,
                 target_schema.clone(),
@@ -226,7 +243,14 @@ pub(super) fn read(
                 blob_parallelism,
                 verify_crc,
                 &field_kind,
+                sequences.as_deref_mut(),
             ).await?;
+            yield match (sequence_index, sequences) {
+                (Some(index), Some(values)) => super::insert_column_at(
+                    batch, Arc::new(Int64Array::from(values)), index, &output_schema,
+                )?,
+                _ => batch,
+            };
         }
     }
     .boxed())
@@ -262,6 +286,7 @@ async fn resolve_batch(
     blob_parallelism: usize,
     verify_crc: bool,
     field_kind: &BlobFieldKind,
+    mut sequences: Option<&mut [i64]>,
 ) -> crate::Result<RecordBatch> {
     let mut resolved = (0..row_ids.len())
         .map(|_| BlobReadValue::Placeholder)
@@ -320,6 +345,9 @@ async fn resolve_batch(
                     .await?;
                 for (output_position, value) in output_positions.into_iter().zip(values) {
                     if !matches!(&value, BlobReadValue::Placeholder) {
+                        if let Some(sequences) = sequences.as_deref_mut() {
+                            sequences[output_position] = file.sequence;
+                        }
                         resolved[output_position] = value;
                         unresolved_count -= 1;
                     }
@@ -345,6 +373,9 @@ async fn resolve_batch(
         }
     }
 
+    if target_schema.fields().is_empty() {
+        return Ok(RecordBatch::new_empty(target_schema));
+    }
     match field_kind {
         BlobFieldKind::Scalar => build_blob_batch(&target_schema, resolved),
         BlobFieldKind::Array => build_blob_array_batch(&target_schema, resolved),
@@ -460,6 +491,7 @@ mod tests {
                 path: file_name.to_string(),
                 file_size: i64::try_from(file_size).unwrap(),
                 row_count: i64::try_from(values.len()).unwrap(),
+                sequence: 1,
                 reader: Some(IndexedDedicatedReader::Blob(reader)),
             },
             ranges,
@@ -495,6 +527,7 @@ mod tests {
                 1,
                 true,
                 &BlobFieldKind::Scalar,
+                None,
             )
             .await
             .unwrap();
@@ -533,6 +566,7 @@ mod tests {
             1,
             true,
             &BlobFieldKind::Scalar,
+            None,
         )
         .await
         .unwrap();
@@ -563,6 +597,7 @@ mod tests {
                 path: path.to_str().unwrap().to_string(),
                 file_size: bytes.len() as i64,
                 row_count: 1,
+                sequence: 1,
                 reader: None,
             };
             let result = file
@@ -585,9 +620,9 @@ mod tests {
     async fn test_resolve_batch_skips_payloads_for_resolved_rows() {
         use BlobFixtureValue::{Null, Placeholder, Value};
 
-        let (latest, latest_ranges) =
+        let (mut latest, latest_ranges) =
             tracking_blob_file("latest.blob", 0, &[Value(b"new-0"), Null, Placeholder]).await;
-        let (older, older_ranges) = tracking_blob_file(
+        let (mut older, older_ranges) = tracking_blob_file(
             "older.blob",
             0,
             &[
@@ -616,6 +651,9 @@ mod tests {
         )])
         .unwrap();
 
+        latest.sequence = 3;
+        older.sequence = 2;
+        let mut sequences = [-1; 4];
         let mut groups = vec![
             VecDeque::from([latest]),
             VecDeque::from([older]),
@@ -633,6 +671,7 @@ mod tests {
             crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM,
             true,
             &BlobFieldKind::Scalar,
+            Some(&mut sequences),
         )
         .await
         .unwrap();
@@ -642,6 +681,7 @@ mod tests {
             .downcast_ref::<LargeBinaryArray>()
             .unwrap();
 
+        assert_eq!(sequences, [3, 3, 2, 2]);
         assert_eq!(values.value(0), b"new-0");
         assert!(values.is_null(1));
         assert_eq!(values.value(2), b"old-2");

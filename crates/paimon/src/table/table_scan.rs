@@ -29,6 +29,10 @@ use super::global_index_types::normalize_queryable_global_index_type;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
+use super::source::{
+    data_evolution_anchor_index, is_data_evolution_normal_file as is_normal_data_file,
+    is_vector_store_file_name,
+};
 use super::stats_filter::{
     data_evolution_group_matches_predicates_for_table, data_file_matches_predicates_for_table,
     data_file_matches_predicates_with_key_stats, group_by_overlapping_row_id, ResolvedStatsSchema,
@@ -38,9 +42,9 @@ use crate::io::FileIO;
 use crate::spec::{
     avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
     DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
-    ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot,
-    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
-    VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
+    Manifest, ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate,
+    Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID,
+    SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bin_pack::{pack_for_ordered, split_for_batch};
 use crate::table::index_file_path::IndexFileLocation;
@@ -104,6 +108,7 @@ async fn read_manifest_list(
     file_io: &FileIO,
     table_path: &str,
     list_name: &str,
+    size: Option<i64>,
 ) -> crate::Result<Vec<crate::spec::ManifestFileMeta>> {
     if list_name.is_empty() {
         return Ok(Vec::new());
@@ -114,9 +119,7 @@ async fn read_manifest_list(
         MANIFEST_DIR,
         list_name
     );
-    let input = file_io.new_input(&path)?;
-    let bytes = input.read().await?;
-    crate::spec::avro::from_avro_bytes_fast::<crate::spec::ManifestFileMeta>(&bytes)
+    crate::spec::ManifestList::read_with_size(file_io, &path, size).await
 }
 
 struct ManifestSidecarPruning<'a> {
@@ -147,8 +150,9 @@ async fn read_manifest_bytes_with_sidecar(
     enabled: bool,
     pruning: ManifestSidecarPruning<'_>,
 ) -> crate::Result<bytes::Bytes> {
+    let read_full = || Manifest::read_bytes(file_io, path, Some(manifest.file_size()));
     if !enabled || !pruning.has_filter() {
-        return file_io.new_input(path)?.read().await;
+        return read_full().await;
     }
 
     let ManifestSidecarPruning {
@@ -201,7 +205,7 @@ async fn read_manifest_bytes_with_sidecar(
 
     match selection.as_ref() {
         Some(selection) => selection.read_bytes(file_io, path).await,
-        None => file_io.new_input(path)?.read().await,
+        None => read_full().await,
     }
 }
 
@@ -228,13 +232,14 @@ enum IncrementalSplitMode {
 }
 
 enum ManifestListSource<'a> {
-    Snapshot(&'a Snapshot),
-    IncrementalLists(Vec<String>),
-    IncrementalList(&'a str),
+    /// A full snapshot with an optional inclusive file creation time lower bound.
+    Snapshot(&'a Snapshot, Option<i64>),
+    IncrementalLists(Vec<(String, Option<i64>)>),
+    IncrementalList(&'a str, Option<i64>),
     /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
     /// DELTA mode, its DELETE entries are netted and the remaining ADD files
     /// are read.
-    OverwriteList(&'a str),
+    OverwriteList(&'a str, Option<i64>),
 }
 
 /// Reads all manifest entries for a snapshot (base + delta manifest lists, then each manifest file).
@@ -259,6 +264,7 @@ async fn read_all_manifest_entries(
     key_fields: &[String],
     bucket_selector: Option<&BucketSelector>,
     selected_bucket: Option<i32>,
+    restored_buckets: Option<&HashMap<Vec<u8>, HashSet<i32>>>,
     row_range_index: Option<&RowRangeIndex>,
     manifest_sidecar_enabled: bool,
     manifest_parallelism: usize,
@@ -270,20 +276,37 @@ async fn read_all_manifest_entries(
     let bucket_key_fields = bucket_selector.map_or(&[][..], BucketSelector::bucket_fields);
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
-    let incremental = !matches!(&source, ManifestListSource::Snapshot(_));
-    let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
+    let incremental = !matches!(&source, ManifestListSource::Snapshot(..));
+    let created_since = match &source {
+        ManifestListSource::Snapshot(_, since) => *since,
+        _ => None,
+    };
+    let overwrite = matches!(&source, ManifestListSource::OverwriteList(..));
     let (mut manifest_files, delta) = match source {
-        ManifestListSource::Snapshot(snapshot) => futures::try_join!(
-            read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
-            read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
+        ManifestListSource::Snapshot(snapshot, _) => futures::try_join!(
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size()
+            ),
+            read_manifest_list(
+                file_io,
+                table_path,
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size()
+            ),
         )?,
-        ManifestListSource::IncrementalList(name) | ManifestListSource::OverwriteList(name) => (
+        ManifestListSource::IncrementalList(name, size)
+        | ManifestListSource::OverwriteList(name, size) => (
             Vec::new(),
-            read_manifest_list(file_io, table_path, name).await?,
+            read_manifest_list(file_io, table_path, name, size).await?,
         ),
         ManifestListSource::IncrementalLists(names) => {
             let delta = futures::stream::iter(names)
-                .map(|name| async move { read_manifest_list(file_io, table_path, &name).await })
+                .map(|(name, size)| async move {
+                    read_manifest_list(file_io, table_path, &name, size).await
+                })
                 .buffered(manifest_parallelism)
                 .try_fold(Vec::new(), |mut files, next| async move {
                     files.extend(next);
@@ -306,6 +329,7 @@ async fn read_all_manifest_entries(
     scan_stats.manifest_files_after_partition_pruning = manifest_files.len();
 
     // Incremental validation must see DELETE entries before physical bucket selection.
+    let restored_buckets = restored_buckets.filter(|_| created_since.is_some());
     let manifest_bucket = selected_bucket.filter(|_| !incremental);
     retain_manifest_buckets(
         &mut manifest_files,
@@ -323,6 +347,8 @@ async fn read_all_manifest_entries(
     }
 
     let manifest_path_prefix = format!("{}/{}", table_path.trim_end_matches('/'), MANIFEST_DIR);
+    let zone = created_since.map(|_| jiff::tz::TimeZone::system());
+    let creation_filter = created_since.zip(zone.as_ref());
     let shared_cache = SharedSchemaCache::new();
     let (all_entries, mut counters) = futures::stream::iter(manifest_files)
         .map(|meta| {
@@ -359,6 +385,11 @@ async fn read_all_manifest_entries(
                         // Bucket filter (negative bucket = unassigned)
                         if (has_primary_keys && !scan_all_files && bucket < 0)
                             || manifest_bucket.is_some_and(|id| id != bucket)
+                            || restored_buckets.is_some_and(|buckets| {
+                                !buckets
+                                    .get(partition_bytes)
+                                    .is_some_and(|ids| ids.contains(&bucket))
+                            })
                         {
                             counters.pruned_by_bucket += 1;
                             return false;
@@ -389,6 +420,22 @@ async fn read_all_manifest_entries(
                     if skip_level_zero && has_primary_keys && entry.file().level == 0 {
                         counters.pruned_by_level += 1;
                         continue;
+                    }
+                    // Java applies the manifest entry filter before file statistics.
+                    if let Some((since, zone)) = creation_filter {
+                        let file = entry.file();
+                        let time =
+                            file.creation_time_epoch_millis_in_zone(zone)?
+                                .ok_or_else(|| crate::Error::DataInvalid {
+                                    message: format!(
+                                        "Missing creation time for data file '{}'",
+                                        file.file_name
+                                    ),
+                                    source: None,
+                                })?;
+                        if time < since {
+                            continue;
+                        }
                     }
                     if (!data_predicates.is_empty() || !key_predicates.is_empty())
                         && !super::stats_filter::predicates_reference_unwritten_partitions(
@@ -713,7 +760,10 @@ fn build_deletion_files_map(
             Some(r) if !r.is_empty() => r,
             _ => continue,
         };
-        let key = PartitionBucket::new(entry.partition.clone(), entry.bucket);
+        let key = PartitionBucket::new(
+            super::source::partition_key(&entry.partition).to_vec(),
+            entry.bucket,
+        );
         let per_bucket = map.entry(key).or_default();
         for (data_file_name, meta) in ranges {
             per_bucket.insert(
@@ -802,7 +852,7 @@ impl LimitPushdownAccumulator {
             return true;
         }
 
-        if let Some(merged_count) = split.merged_row_count() {
+        if let Some(merged_count) = split.row_count_for_limit() {
             self.fallback_splits.push(split.clone());
             self.limited_splits.push(split);
             self.scanned_row_count += merged_count;
@@ -920,36 +970,10 @@ fn is_system_field_name(name: &str) -> bool {
     )
 }
 
-fn is_vector_store_file_name(file_name: &str) -> bool {
-    file_name.to_ascii_lowercase().contains(".vector.")
-}
-
-fn is_normal_data_file(file: &DataFileMeta) -> bool {
-    !crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
-        && !is_vector_store_file_name(&file.file_name)
-}
-
 type DataFileFieldIdsCache = HashMap<(i64, Option<Vec<String>>), HashSet<i32>>;
 
 fn data_evolution_representative_file(group: &[DataFileMeta]) -> crate::Result<usize> {
-    let mut representative: Option<usize> = None;
-    for (idx, file) in group.iter().enumerate() {
-        if !is_normal_data_file(file) {
-            continue;
-        }
-        let should_replace = match representative {
-            None => true,
-            Some(current_idx) => {
-                let current = &group[current_idx];
-                (file.max_sequence_number, file.file_name.as_str())
-                    < (current.max_sequence_number, current.file_name.as_str())
-            }
-        };
-        if should_replace {
-            representative = Some(idx);
-        }
-    }
-    representative.ok_or_else(|| crate::Error::DataInvalid {
+    data_evolution_anchor_index(group).ok_or_else(|| crate::Error::DataInvalid {
         message: "Data-evolution row range group requires at least one normal data file."
             .to_string(),
         source: None,
@@ -1018,10 +1042,17 @@ async fn data_file_field_ids(
     Ok(field_ids)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionAnchor {
+    Normal,
+    DeletionVector,
+    ColumnUpdate,
+}
+
 async fn prune_data_evolution_group_by_read_fields(
     group: Vec<DataFileMeta>,
     read_field_ids: &HashSet<i32>,
-    deletion_vectors_enabled: bool,
+    anchor: ProjectionAnchor,
     table_schema_id: i64,
     table_fields: &[DataField],
     schema_manager: &SchemaManager,
@@ -1031,12 +1062,14 @@ async fn prune_data_evolution_group_by_read_fields(
         return Ok(group);
     }
 
-    let anchor_idx = if deletion_vectors_enabled {
+    let anchor_idx = if anchor == ProjectionAnchor::DeletionVector {
         Some(data_evolution_representative_file(&group)?)
     } else {
         None
     };
-    let sequence_idx = if read_field_ids.contains(&SEQUENCE_NUMBER_FIELD_ID) {
+    let sequence_idx = if anchor != ProjectionAnchor::ColumnUpdate
+        && read_field_ids.contains(&SEQUENCE_NUMBER_FIELD_ID)
+    {
         Some(data_evolution_sequence_file_index(&group)?)
     } else {
         None
@@ -1070,15 +1103,13 @@ async fn prune_data_evolution_group_by_read_fields(
         }
     }
 
-    if keep.is_empty() {
-        keep.push(data_evolution_representative_file(&group)?);
-    } else if keep.iter().any(|idx| !is_normal_data_file(&group[*idx]))
-        && !keep.iter().any(|idx| is_normal_data_file(&group[*idx]))
-    {
-        let representative_idx = data_evolution_representative_file(&group)?;
-        if !keep.contains(&representative_idx) {
-            keep.push(representative_idx);
+    if anchor == ProjectionAnchor::ColumnUpdate {
+        // With no physical projection, keep the evidence of changed rows.
+        if keep.is_empty() {
+            return Ok(group);
         }
+    } else if !keep.iter().any(|idx| is_normal_data_file(&group[*idx])) {
+        keep.push(data_evolution_representative_file(&group)?);
     }
 
     if sequence_idx.is_some() {
@@ -1400,7 +1431,8 @@ impl<'a> TableScan<'a> {
                     mode: Some(ScanSplitMode::ChunkShuffle(config)),
                     shard: scan.shard(),
                     bucket_filter: scan.bucket_filter().cloned(),
-                    selected_bucket: scan.selected_bucket(),
+                    selected_bucket: scan.selected_bucket()?,
+                    restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
@@ -1451,7 +1483,7 @@ impl<'a> TableScan<'a> {
         }
         match &mut self.0 {
             TableScanKind::Paimon(scan) => {
-                if scan.selected_bucket().is_some() {
+                if scan.selected_bucket()?.is_some() {
                     return Err(bucket_shard_conflict());
                 }
                 if scan.row_position_selection().is_some() {
@@ -1470,6 +1502,7 @@ impl<'a> TableScan<'a> {
                             shard: Some((index, count)),
                             bucket_filter: None,
                             selected_bucket: None,
+                            restored_buckets: None,
                             only_real_buckets: false,
                             snapshot_mode: None,
                             snapshot_levels: None,
@@ -1544,7 +1577,8 @@ impl<'a> TableScan<'a> {
                     mode: Some(ScanSplitMode::RowPosition(selection)),
                     shard: None,
                     bucket_filter: scan.bucket_filter().cloned(),
-                    selected_bucket: scan.selected_bucket(),
+                    selected_bucket: scan.selected_bucket()?,
+                    restored_buckets: None,
                     only_real_buckets: scan.only_real_buckets(),
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
@@ -1589,12 +1623,62 @@ impl<'a> TableScan<'a> {
         let mut source = self.clone();
         if let TableScanKind::Paimon(scan) = &mut source.0 {
             scan.projected_read_field_ids = None;
+            if let Some(bucket) = scan.selected_bucket()? {
+                scan.split_selection
+                    .get_or_insert_with(Default::default)
+                    .selected_bucket = Some(bucket);
+            }
         }
         let source = source.authorize_all_files().await?.with_scan_all_files();
         match &source.0 {
-            TableScanKind::Paimon(scan) => Box::pin(scan.plan_with_snapshot()).await,
+            TableScanKind::Paimon(scan) => {
+                scan.validate_global_index_result()?;
+                Box::pin(scan.plan_authorized_with_snapshot()).await
+            }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
         }
+    }
+
+    /// Bucket statistics, compaction and copy-on-write matching need the
+    /// selected snapshot's full file set, including L0.
+    pub(super) async fn plan_full_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+        if let TableScanKind::Format(scan) = &self.0 {
+            return Ok((scan.plan().await?, None));
+        }
+        let scan = self.authorize_all_files().await?;
+        let Some(snapshot) = scan.snapshot_table().resolve_read_snapshot().await? else {
+            return Ok((Plan::new(Vec::new()), None));
+        };
+        let plan = scan
+            .plan_selected_snapshot(snapshot.clone(), SnapshotScanMode::All)
+            .await?;
+        Ok((plan, Some(snapshot)))
+    }
+
+    /// Primary-key index searches use the batch scan's actual file selection.
+    /// Empty event plans may have an end ID without carrying snapshot metadata.
+    pub(super) async fn plan_for_pk_search(
+        &self,
+        search: &str,
+    ) -> crate::Result<Option<(Snapshot, Vec<DataSplit>)>> {
+        let (plan, snapshot) = self.plan_all_with_snapshot().await?;
+        if plan.splits().iter().any(DataSplit::is_streaming) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Primary-key {search} search requires a batch split"),
+                source: None,
+            });
+        }
+        let snapshot = match (snapshot, plan.snapshot_id()) {
+            (Some(snapshot), _) => snapshot,
+            (None, Some(id)) => {
+                self.snapshot_table()
+                    .snapshot_manager()
+                    .get_snapshot(id)
+                    .await?
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some((snapshot, plan.into_splits())))
     }
 
     /// Mutation predicates can refer to canonical row-tracking metadata only
@@ -1657,7 +1741,7 @@ impl<'a> TableScan<'a> {
     pub(crate) async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         match &self.0 {
@@ -1751,6 +1835,7 @@ struct ScanSplitSelection {
     shard: Option<(usize, usize)>,
     bucket_filter: Option<BucketFilter>,
     selected_bucket: Option<i32>,
+    restored_buckets: Option<Arc<HashMap<Vec<u8>, HashSet<i32>>>>,
     only_real_buckets: bool,
     snapshot_mode: Option<SnapshotScanMode>,
     snapshot_levels: Option<std::ops::RangeInclusive<i32>>,
@@ -1841,13 +1926,13 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    fn supplied_split_plan(&self) -> Option<Plan> {
+    fn supplied_split_plan(&self, selected_bucket: Option<i32>) -> Option<Plan> {
         if self.table.schema().core_options().query_auth_enabled() {
             return None;
         }
         let result = self.global_index_result()?;
         let mut splits = result.splits().ok()?.to_vec();
-        if let Some(bucket) = self.selected_bucket() {
+        if let Some(bucket) = selected_bucket {
             splits.retain(|split| split.bucket() == bucket);
         }
         let mut plan = Plan::new(splits);
@@ -1878,10 +1963,18 @@ impl<'a> PaimonTableScan<'a> {
             .is_some_and(|selection| selection.only_real_buckets)
     }
 
-    fn selected_bucket(&self) -> Option<i32> {
-        self.split_selection
+    fn selected_bucket(&self) -> crate::Result<Option<i32>> {
+        // Explicit with_bucket takes precedence. Internal scans used for
+        // overwrite, compaction and writer restore must see all buckets.
+        let explicit = self
+            .split_selection
             .as_deref()
-            .and_then(|s| s.selected_bucket)
+            .and_then(|s| s.selected_bucket);
+        if explicit.is_some() || self.scan_all_files {
+            Ok(explicit)
+        } else {
+            self.table.schema().core_options().scan_bucket()
+        }
     }
 
     fn bucket_filter(&self) -> Option<&BucketFilter> {
@@ -2000,19 +2093,66 @@ impl<'a> PaimonTableScan<'a> {
     /// - `scan.timestamp` → parse in the local time zone, then resolve like `scan.timestamp-millis`
     /// - `scan.watermark` → find the earliest snapshot with watermark >= that
     ///   value (snapshots without a watermark are skipped)
+    /// - `scan.file-creation-time-millis` → filter files in the latest snapshot
+    /// - `scan.creation-time-millis` → select the first snapshot at or after the
+    ///   timestamp within retained history, or filter files outside it
     /// - otherwise → read the latest snapshot
     ///
     /// Reference: [TimeTravelUtil.tryTravelToSnapshot](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/table/source/snapshot/TimeTravelUtil.java)
     /// for `scan.version`; the strict selectors mirror Java's typed
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     pub async fn plan(&self) -> crate::Result<Plan> {
-        self.plan_with_snapshot().await.map(|(plan, _)| plan)
+        let scan = self.authorized_scan().await?;
+        let (plan, _) = scan.plan_authorized_with_snapshot().await?;
+        self.attach_index_scores(plan)
     }
 
-    async fn plan_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+    /// Mirror AbstractDataTableScan.createCreationTimestampStartingScanner.
+    /// A creation timestamp inside the retained history selects the first
+    /// snapshot at or after it. Outside that history it filters files at HEAD.
+    async fn batch_snapshot(&self) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        let latest = super::time_travel::resolve_snapshot(&self.table).await?;
+        self.batch_snapshot_at(latest).await
+    }
+
+    async fn batch_snapshot_at(
+        &self,
+        latest: Option<Snapshot>,
+    ) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        let options = self.table.schema().core_options();
+        let Some(time) = options.scan_creation_time_millis()? else {
+            return Ok((latest, options.scan_file_creation_time_millis()?));
+        };
+        let Some(head) = latest else {
+            return Ok((None, None));
+        };
+        if (head.time_millis() as i64) < time {
+            return Ok((Some(head), Some(time)));
+        }
+        let manager = self.table.snapshot_manager();
+        let Some(earliest) = manager.earliest_snapshot_through(head.id()).await? else {
+            return Ok((Some(head), Some(time)));
+        };
+        if (earliest.time_millis() as i64) > time {
+            return Ok((Some(head), Some(time)));
+        }
+        if earliest.time_millis() as i64 == time {
+            return Ok((Some(earliest), None));
+        }
+        let ids = manager.retained_ids(earliest.id(), head.id()).await?;
+        if let Some(id) = manager
+            .first_id_at_or_after_in(&ids, time)
+            .await?
+            .filter(|id| *id <= head.id())
+        {
+            return Ok((Some(manager.get_snapshot(id).await?), None));
+        }
+        Ok((Some(head), Some(time)))
+    }
+
+    async fn plan_authorized_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut stats = ScanStats::default();
         let (plan, snapshot) = self.plan_selection_with_snapshot(&mut stats).await?;
-        let plan = self.attach_index_scores(plan)?;
         Ok((plan.with_scan_stats(stats), snapshot))
     }
 
@@ -2029,30 +2169,37 @@ impl<'a> PaimonTableScan<'a> {
         &self,
         stats: &mut ScanStats,
     ) -> crate::Result<(Plan, Option<Snapshot>)> {
-        let scan = self.authorized_scan().await?;
-        stats.limit = scan.limit;
-        if let Some(plan) = scan.supplied_split_plan() {
+        stats.limit = self.limit;
+        if let Some(plan) = self.supplied_split_plan(self.selected_bucket()?) {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
-        if let Some((start, end)) = scan
-            .table
-            .schema()
-            .core_options()
-            .incremental_timestamp_window()?
-        {
-            return Ok((scan.plan_timestamp_window(start, end, stats).await?, None));
+        if self.table.schema().core_options().has_incremental_scan() {
+            let Some(incremental) = self.configured_incremental_scan().await? else {
+                return Ok((Plan::new(Vec::new()), None));
+            };
+            if let Some(end) = incremental.empty_event_end() {
+                return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
+            }
+            let (end, lists) = incremental.selected_event_manifest_lists().await?;
+            let plan = self.plan_incremental_lists(&end, lists, stats).await?;
+            return Ok((self.finish_plan(plan).await?, None));
         }
-        let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
-        let snapshot = super::time_travel::resolve_snapshot(&scan.table).await?;
+        let data_evolution_read_field_ids = self.projected_read_field_ids()?;
+        let (snapshot, since) = self.batch_snapshot().await?;
         let plan = match &snapshot {
             Some(snapshot) => {
-                scan.plan_snapshot(snapshot, data_evolution_read_field_ids.as_ref(), stats)
-                    .await?
+                self.plan_snapshot_from_lists(
+                    snapshot,
+                    ManifestListSource::Snapshot(snapshot, since),
+                    data_evolution_read_field_ids.as_ref(),
+                    stats,
+                )
+                .await?
             }
             None => Plan::new(Vec::new()),
         };
-        Ok((scan.finish_plan(plan).await?, snapshot))
+        Ok((self.finish_plan(plan).await?, snapshot))
     }
 
     /// Keep pruning off masked columns and apply limits after row filtering.
@@ -2164,29 +2311,13 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    async fn plan_timestamp_window(
+    async fn configured_incremental_scan(
         &self,
-        start: i64,
-        end: i64,
-        scan_stats: &mut ScanStats,
-    ) -> crate::Result<Plan> {
-        let Some((start, end)) = super::incremental_scan::timestamp_snapshot_range(
-            &self.table.snapshot_manager(),
-            start,
-            end,
-        )
-        .await?
-        else {
-            return Ok(Plan::new(Vec::new()));
-        };
-        super::IncrementalScan::new(
+    ) -> crate::Result<Option<super::IncrementalScan<'_>>> {
+        super::IncrementalScan::from_options(
             &self.table,
             TableScan(TableScanKind::Paimon(self.clone())),
-            super::IncrementalScanMode::Auto,
-            start,
-            end,
         )
-        .plan_combined_inner(scan_stats)
         .await
     }
 
@@ -2212,8 +2343,6 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn authorized_scan(&self) -> crate::Result<Cow<'_, Self>> {
         self.validate_global_index_result()?;
-        // Timestamp-window planning delegates to combined incremental planning
-        // within the same operation. Reuse its scope, not another REST request.
         if self.query_auth_grant.is_some() {
             self.validate_read_options()?;
             return Ok(Cow::Borrowed(self));
@@ -2340,6 +2469,13 @@ impl<'a> PaimonTableScan<'a> {
         options.validate_data_file_path_directory()
     }
 
+    fn can_shard_pk_files(&self) -> crate::Result<bool> {
+        let options = self.table.schema().core_options();
+        let engine = options.merge_engine()?;
+        Ok(engine != crate::spec::MergeEngine::SparseUpdate
+            && (options.deletion_vectors_enabled() || engine == crate::spec::MergeEngine::FirstRow))
+    }
+
     /// Filter before split grouping and LIMIT. In particular, file-name shards
     /// cannot be selected from packed splits: one split can contain files owned
     /// by several workers. Keep chunk-shuffle input complete until shuffling.
@@ -2362,11 +2498,7 @@ impl<'a> PaimonTableScan<'a> {
         // Follow-up physical events and ordinary raw scans retain Java's
         // SplitGenerator.alwaysRawConvertible file-name distribution.
         let by_file_name = if has_primary_keys {
-            !initial_state
-                && !includes_level_zero
-                && options.merge_engine()? != crate::spec::MergeEngine::SparseUpdate
-                && (options.deletion_vectors_enabled()
-                    || options.merge_engine()? == crate::spec::MergeEngine::FirstRow)
+            !initial_state && !includes_level_zero && self.can_shard_pk_files()?
         } else {
             !options.data_evolution_enabled()
         };
@@ -2464,7 +2596,7 @@ impl<'a> PaimonTableScan<'a> {
         snapshot: &Snapshot,
     ) -> crate::Result<Vec<ManifestEntry>> {
         self.read_filtered_manifest_entries(
-            ManifestListSource::Snapshot(snapshot),
+            ManifestListSource::Snapshot(snapshot, None),
             None,
             &mut ScanStats::default(),
         )
@@ -2527,7 +2659,10 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().fields(),
             &key_fields,
             bucket_selector.as_ref(),
-            self.selected_bucket(),
+            self.selected_bucket()?,
+            self.split_selection
+                .as_deref()
+                .and_then(|s| s.restored_buckets.as_deref()),
             row_range_index,
             core_options.manifest_sidecar_enabled(),
             core_options.scan_manifest_parallelism()?,
@@ -2610,12 +2745,11 @@ impl<'a> PaimonTableScan<'a> {
                 deletion_vectors_needed,
                 self.partition_filter.as_ref(),
                 &predicate_field_ids,
-            )? && index_schema.compatible(&entry.index_file).await
-            {
+            )? {
                 entries.push(entry);
             }
         }
-        Ok(Some(entries))
+        Ok(Some(index_schema.filter_entries(entries).await))
     }
 
     async fn evaluate_global_index_row_ranges(
@@ -2641,7 +2775,6 @@ impl<'a> PaimonTableScan<'a> {
                 search_mode: settings.search_mode,
                 global_index_thread_num: settings.thread_num,
                 btree_fallback_scan_max_size: core_options.btree_index_fallback_scan_max_size()?,
-                btree_data_block_cache_size: core_options.btree_index_data_block_cache_size()?,
                 bitmap_fallback_scan_max_size: core_options
                     .bitmap_index_fallback_scan_max_size()?,
                 fm_read_options: if index_entries
@@ -2790,9 +2923,9 @@ impl<'a> PaimonTableScan<'a> {
         let source = if snapshot.commit_kind() == &CommitKind::OVERWRITE
             && streams_append_overwrite(self.table.schema())
         {
-            ManifestListSource::OverwriteList(list)
+            ManifestListSource::OverwriteList(list, snapshot.delta_manifest_list_size())
         } else {
-            ManifestListSource::IncrementalList(list)
+            ManifestListSource::IncrementalList(list, snapshot.delta_manifest_list_size())
         };
         scan.plan_snapshot_from_lists(
             snapshot,
@@ -2809,7 +2942,7 @@ impl<'a> PaimonTableScan<'a> {
     async fn plan_incremental_lists(
         &self,
         end_snapshot: &Snapshot,
-        manifest_lists: Vec<String>,
+        manifest_lists: Vec<(String, Option<i64>)>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         self.validate_read_options()?;
@@ -2860,7 +2993,10 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
             snapshot,
-            ManifestListSource::IncrementalList(manifest_list_name),
+            ManifestListSource::IncrementalList(
+                manifest_list_name,
+                snapshot.changelog_manifest_list_size(),
+            ),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -2906,14 +3042,14 @@ impl<'a> PaimonTableScan<'a> {
         let mut after_stats = ScanStats::default();
         let before_entries = full_state_scan
             .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(before),
+                ManifestListSource::Snapshot(before, None),
                 None,
                 &mut before_stats,
             )
             .await?;
         let after_entries = full_state_scan
             .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(after),
+                ManifestListSource::Snapshot(after, None),
                 None,
                 &mut after_stats,
             )
@@ -2986,7 +3122,7 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
             snapshot,
-            ManifestListSource::Snapshot(snapshot),
+            ManifestListSource::Snapshot(snapshot, None),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -3089,13 +3225,26 @@ impl<'a> PaimonTableScan<'a> {
         // ranges, before group stats, projection or DVs change visible rows.
         // Ordinary append positions are selected from completed splits below,
         // after stats pruning and packing establish their physical order.
-        let effective_row_ranges =
-            if let Some(selection) = row_position_selection.filter(|_| data_evolution_enabled) {
-                Some(selection.select(&entries, effective_row_ranges.as_deref())?)
-            } else {
-                effective_row_ranges
-            };
-        if effective_row_ranges.as_ref().is_some_and(Vec::is_empty) {
+        let positional_ranges = row_position_selection
+            .filter(|_| data_evolution_enabled)
+            .map(|selection| selection.select(&entries, effective_row_ranges.as_deref()))
+            .transpose()?;
+        let requested_row_ranges = effective_row_ranges.as_deref();
+        // The early manifest filter was deferred until positions were
+        // assigned. Now remove files outside the user selection, but keep
+        // files outside an internal slice for sequence planning.
+        if positional_ranges.is_some() && self.is_streaming() {
+            if let Some(ranges) = requested_row_ranges {
+                let before = entries.len();
+                entries = retain_manifest_entry_row_ranges(
+                    entries,
+                    &RowRangeIndex::create(ranges.to_vec()),
+                );
+                scan_stats.manifest_entries_pruned_by_row_ranges += before - entries.len();
+            }
+        }
+        let effective_row_ranges = positional_ranges.as_deref().or(requested_row_ranges);
+        if effective_row_ranges.is_some_and(<[RowRange]>::is_empty) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
@@ -3203,7 +3352,7 @@ impl<'a> PaimonTableScan<'a> {
         // Positional distribution precedes LIMIT. Building too few ordinary
         // append splits here could starve a later slice or shard.
         let can_push_down_limit = append_row_position_selection.is_none()
-            && self.can_push_down_limit_hint(effective_row_ranges.as_deref());
+            && self.can_push_down_limit_hint(effective_row_ranges);
         let mut limit_accumulator = match self.limit {
             Some(limit) if limit > 0 && can_push_down_limit => {
                 Some(LimitPushdownAccumulator::new(limit))
@@ -3227,10 +3376,13 @@ impl<'a> PaimonTableScan<'a> {
                 index_file_in_data_file_dir,
             };
 
-            // Original `partition` Vec consumed by PartitionBucket for DV map lookup.
-            let per_bucket_deletion_map = deletion_files_map
-                .as_ref()
-                .and_then(|map| map.get(&PartitionBucket::new(partition, bucket)));
+            // Java and native writers may use different empty partition bytes.
+            let per_bucket_deletion_map = deletion_files_map.as_ref().and_then(|map| {
+                map.get(&PartitionBucket::new(
+                    super::source::partition_key(&partition).to_vec(),
+                    bucket,
+                ))
+            });
 
             // Data-evolution reads merge overlapping row-id groups column-wise.
             let file_groups: Vec<SplitGroup> = if self.incremental_split_mode
@@ -3244,7 +3396,7 @@ impl<'a> PaimonTableScan<'a> {
                 }]
             } else if data_evolution_enabled {
                 let (row_id_groups, groups_pruned_by_row_ranges) =
-                    data_evolution_row_range_groups(data_files, effective_row_ranges.as_deref())?;
+                    data_evolution_row_range_groups(data_files, effective_row_ranges)?;
                 scan_stats.data_evolution_groups_before_stats += row_id_groups.len();
                 scan_stats.data_evolution_groups_pruned_by_row_ranges +=
                     groups_pruned_by_row_ranges;
@@ -3277,11 +3429,26 @@ impl<'a> PaimonTableScan<'a> {
                     } else {
                         let mut pruned = Vec::with_capacity(row_id_groups.len());
                         for group in row_id_groups {
+                            let anchor = if !group.iter().any(is_normal_data_file) {
+                                // Java prunes each streaming commit by its read type.
+                                // A combined delta or file window retains every update.
+                                if self.incremental_split_mode
+                                    != Some(IncrementalSplitMode::Streaming)
+                                {
+                                    pruned.push(group);
+                                    continue;
+                                }
+                                ProjectionAnchor::ColumnUpdate
+                            } else if deletion_vectors_enabled {
+                                ProjectionAnchor::DeletionVector
+                            } else {
+                                ProjectionAnchor::Normal
+                            };
                             pruned.push(
                                 prune_data_evolution_group_by_read_fields(
                                     group,
                                     read_field_ids,
-                                    deletion_vectors_enabled,
+                                    anchor,
                                     table_schema_id,
                                     table_fields,
                                     schema_manager,
@@ -3296,8 +3463,27 @@ impl<'a> PaimonTableScan<'a> {
                     row_id_groups
                 };
 
-                if self.row_position_selection().is_some() {
-                    // Positional scans promise row-id order across groups. A
+                // A newer vector segment can supersede a whole older file.
+                // Its range union is still useful metadata, but is not a
+                // lower bound on rows emitted by a tracking-only read.
+                if self.is_streaming()
+                    && limit_accumulator.is_some()
+                    && row_id_groups.iter().any(|group| {
+                        group
+                            .windows(2)
+                            .any(|pair| pair[0].row_id_range() != pair[1].row_id_range())
+                            && group
+                                .iter()
+                                .all(|file| is_vector_store_file_name(&file.file_name))
+                    })
+                {
+                    if let Some(accumulator) = limit_accumulator.take() {
+                        splits.extend(accumulator.finish().splits);
+                    }
+                }
+
+                if self.row_position_selection().is_some() || self.is_streaming() {
+                    // Java packs incremental ranges in row-ID order too. A
                     // projected group can become a singleton, so moving all
                     // multi-file groups first would change which rows a limit
                     // returns after slicing. Pack complete groups in order.
@@ -3371,23 +3557,20 @@ impl<'a> PaimonTableScan<'a> {
                     })
                     .collect()
             } else if let Some(ref comparator) = pk_comparator {
-                // Merge-tree path: keep key-overlapping files in one split and
-                // mark which splits the sort-merge reader can skip (mirrors
-                // Java MergeTreeSplitGenerator#splitForBatch). Only engines
-                // whose writer deduplicates at flush guarantee a file never
-                // holds two rows of one key, so only they may mark groups raw
-                // convertible; see merge_tree_split_for_batch.
-                let file_keys_unique = matches!(
-                    core_options.merge_engine(),
-                    Ok(crate::spec::MergeEngine::Deduplicate)
-                        | Ok(crate::spec::MergeEngine::FirstRow)
-                );
+                // Batch events preserve every change, including repeated keys.
+                // Only snapshot reads need the writer's key uniqueness guarantee.
+                let allow_raw = self.incremental_split_mode == Some(IncrementalSplitMode::Batch)
+                    || matches!(
+                        core_options.merge_engine(),
+                        Ok(crate::spec::MergeEngine::Deduplicate)
+                            | Ok(crate::spec::MergeEngine::FirstRow)
+                    );
                 merge_tree_split_for_batch(
                     data_files,
                     comparator,
                     target_split_size,
                     open_file_cost,
-                    file_keys_unique,
+                    allow_raw,
                 )
             } else {
                 split_for_batch(data_files, target_split_size, open_file_cost)
@@ -3416,7 +3599,7 @@ impl<'a> PaimonTableScan<'a> {
                 });
 
                 let split_row_ranges =
-                    split_row_ranges_for_files(effective_row_ranges.as_deref(), &file_group)?;
+                    split_row_ranges_for_files(effective_row_ranges, &file_group)?;
                 if split_row_ranges
                     .as_deref()
                     .is_some_and(<[RowRange]>::is_empty)
@@ -3439,7 +3622,12 @@ impl<'a> PaimonTableScan<'a> {
                 if let Some(row_ranges) = split_row_ranges {
                     builder = builder.with_row_ranges(row_ranges);
                 }
-                let split = builder.build()?;
+                let mut split = builder.build()?;
+                if positional_ranges.is_some() && self.is_streaming() {
+                    let requested =
+                        split_row_ranges_for_files(requested_row_ranges, split.data_files())?;
+                    split = split.with_column_update_selection(requested);
+                }
                 if let Some(accumulator) = limit_accumulator.as_mut() {
                     if accumulator.push(split) {
                         break 'groups;
@@ -3499,7 +3687,7 @@ mod tests {
         retain_index_manifest_entry, retain_index_manifest_entry_for_scan, retain_manifest_buckets,
         retain_manifest_entry_row_ranges, retain_manifest_row_ranges, scan_predicate_field_ids,
         should_skip_level_zero_for_scan, split_row_ranges_for_files, LimitPushdownAccumulator,
-        ManifestSidecarPruning, PaimonTableScan, RowRangeIndex, TableScan,
+        ManifestSidecarPruning, PaimonTableScan, ProjectionAnchor, RowRangeIndex, TableScan,
     };
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
@@ -5114,6 +5302,230 @@ mod tests {
         assert_eq!(delta_files, vec!["a-new", "a-old"]);
     }
 
+    #[cfg(all(feature = "storage-oss", feature = "storage-fs"))]
+    #[tokio::test]
+    async fn test_full_manifest_reads_use_recorded_size_without_head() {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, Method, Response, Uri};
+        use axum::Router;
+        use opendal::Configurator;
+        use std::sync::{Arc, Mutex};
+
+        const LARGE_SIZE: usize = 64 * 1024 * 1024 + 1;
+        type Requests = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+        async fn read_manifest(
+            State((requests, list)): State<(Requests, Bytes)>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Response<Body> {
+            let range = headers
+                .get(header::RANGE)
+                .map(|value| value.to_str().unwrap().to_string());
+            let ranged = range.is_some();
+            requests.lock().unwrap().push((method.clone(), range));
+            let bytes = if uri.path().contains("manifest-list-") {
+                list
+            } else if uri.path().ends_with("manifest-large") {
+                Bytes::from(vec![0; LARGE_SIZE])
+            } else {
+                Bytes::from_static(b"manifest")
+            };
+            let len = bytes.len();
+            let response =
+                Response::builder().header(header::LAST_MODIFIED, "Wed, 01 Jan 2025 00:00:00 GMT");
+            if method == Method::HEAD {
+                response
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::empty())
+                    .unwrap()
+            } else if ranged {
+                response
+                    .status(206)
+                    .header(header::CONTENT_RANGE, format!("bytes 0-{}/{len}", len - 1))
+                    .body(Body::from(bytes))
+                    .unwrap()
+            } else {
+                // A gateway may stream full GETs without Content-Length.
+                let stream = futures::stream::iter([Ok::<_, std::io::Error>(bytes)]);
+                response.body(Body::from_stream(stream)).unwrap()
+            }
+        }
+
+        let manifest = ManifestFileMeta::new(
+            "manifest-test".to_string(),
+            8,
+            1,
+            0,
+            BinaryTableStats::empty(),
+            0,
+        );
+        let list = crate::spec::to_avro_bytes(
+            crate::spec::MANIFEST_FILE_META_SCHEMA,
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        let list_size = list.len();
+        let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(read_manifest)
+            .with_state((requests.clone(), Bytes::from(list)));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = opendal_service_oss::OssConfig::default();
+        config.endpoint = Some(format!("http://{address}"));
+        config.bucket = "bucket".to_string();
+        config.addressing_style = Some("path".to_string());
+        config.skip_signature = true;
+        let operator = opendal::Operator::new(config.into_builder())
+            .unwrap()
+            .with_context(opendal::OperationContext::new().with_http_transport(
+                opendal::HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                ),
+            ));
+        let rows = RowRangeIndex::create(vec![RowRange::new(0, 0)]);
+        for (cached, disk_cache) in [(false, false), (true, false), (true, true)] {
+            for block_size in [4, 16] {
+                requests.lock().unwrap().clear();
+                let directory = tempfile::tempdir().unwrap();
+                let mut builder = FileIOBuilder::new("file")
+                    .with_fs_operator(operator.clone())
+                    .with_prop("local-cache.enabled", cached.to_string())
+                    .with_prop("local-cache.block-size", block_size.to_string());
+                if disk_cache {
+                    builder =
+                        builder.with_prop("local-cache.dir", directory.path().to_str().unwrap());
+                }
+                let file_io = builder.build().unwrap();
+                for (enabled, row_range_index) in [(false, None), (true, None), (true, Some(&rows))]
+                {
+                    let bytes = read_manifest_bytes_with_sidecar(
+                        &file_io,
+                        "file:///manifest-test",
+                        &manifest,
+                        enabled,
+                        ManifestSidecarPruning {
+                            row_range_index,
+                            partition_filter: None,
+                            partition_arity: 0,
+                            bucket_predicate: None,
+                            bucket_key_fields: &[],
+                            bucket_function_type: BucketFunctionType::Default,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                if cached {
+                    let bytes = file_io
+                        .new_input("file:///manifest-test")
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), b"manifest");
+                }
+                {
+                    let mut requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), if cached { 1 } else { 3 });
+                    assert!(requests.iter().all(|(method, range)| {
+                        *method == Method::GET && range.as_deref() == Some("bytes=0-7")
+                    }));
+                    requests.clear();
+                }
+            }
+        }
+
+        let io = FileIOBuilder::new("file")
+            .with_fs_operator(operator.clone())
+            .with_prop("local-cache.enabled", "true")
+            .build()
+            .unwrap();
+        let large = io.new_input("file:///manifest-large").unwrap();
+        let bytes = large.read_with_size(LARGE_SIZE as u64).await.unwrap();
+        assert_eq!(bytes.len(), LARGE_SIZE);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(Method::GET, Some(format!("bytes=0-{}", LARGE_SIZE - 1)))]
+        );
+
+        // Check aligned and multi-block lists, including snapshots without a size.
+        for block_size in [list_size, 512] {
+            let directory = tempfile::tempdir().unwrap();
+            let io = FileIOBuilder::new("file")
+                .with_fs_operator(operator.clone())
+                .with_prop("local-cache.enabled", "true")
+                .with_prop("local-cache.shared", "true")
+                .with_prop("local-cache.max-size", "16 mb")
+                .with_prop("local-cache.dir", directory.path().to_str().unwrap())
+                .with_prop("local-cache.block-size", block_size.to_string())
+                .build()
+                .unwrap();
+            for (name, size) in [
+                ("manifest-list-new", Some(list_size as i64)),
+                ("manifest-list-legacy", None),
+            ] {
+                requests.lock().unwrap().clear();
+                for _ in 0..2 {
+                    let files = super::read_manifest_list(&io, "file:///table", name, size)
+                        .await
+                        .unwrap();
+                    assert_eq!(files, std::slice::from_ref(&manifest));
+                }
+                let mut expected = Vec::new();
+                if size.is_none() {
+                    expected.push((Method::HEAD, None));
+                }
+                expected.push((Method::GET, Some(format!("bytes=0-{}", list_size - 1))));
+                assert_eq!(*requests.lock().unwrap(), expected);
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_full_manifest_reads_fall_back_when_recorded_size_is_unknown() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/unknown_manifest_size/manifest-test";
+        file_io
+            .new_output(path)
+            .unwrap()
+            .write(Bytes::from_static(b"manifest"))
+            .await
+            .unwrap();
+        for size in [-1, 0] {
+            let manifest = ManifestFileMeta::new(
+                "manifest-test".to_string(),
+                size,
+                1,
+                0,
+                BinaryTableStats::empty(),
+                0,
+            );
+            let bytes = read_manifest_bytes_with_sidecar(
+                &file_io,
+                path,
+                &manifest,
+                false,
+                ManifestSidecarPruning {
+                    row_range_index: None,
+                    partition_filter: None,
+                    partition_arity: 0,
+                    bucket_predicate: None,
+                    bucket_key_fields: &[],
+                    bucket_function_type: BucketFunctionType::Default,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes.as_ref(), b"manifest");
+        }
+    }
+
     #[tokio::test]
     async fn test_manifest_sidecar_read_uses_full_file_only_for_dense_selection() {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
@@ -5432,7 +5844,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5458,7 +5870,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            true,
+            ProjectionAnchor::DeletionVector,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5489,7 +5901,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5947,7 +6359,7 @@ mod tests {
                 file,
             ],
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -5973,7 +6385,7 @@ mod tests {
         let pruned = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -6004,7 +6416,7 @@ mod tests {
         let err = prune_data_evolution_group_by_read_fields(
             files,
             &read_field_ids,
-            false,
+            ProjectionAnchor::Normal,
             table.schema().id(),
             table.schema().fields(),
             table.schema_manager(),
@@ -8165,6 +8577,254 @@ mod tests {
         assert_eq!(empty.snapshot_id(), Some(1));
     }
     #[tokio::test]
+    async fn file_creation_time_requires_a_timestamp_only_when_filtering() {
+        let table = scan_stats_test_table("memory:/missing_creation_time");
+        setup_scan_stats_dirs(&table).await;
+        let mut file = stats_test_file("missing.parquet", 1, 2);
+        file.creation_time = None;
+        TableCommit::new(table.clone(), "missing-time".into())
+            .commit(vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                vec![file],
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .new_read_builder()
+                .new_scan()
+                .plan()
+                .await
+                .unwrap()
+                .splits()
+                .len(),
+            1
+        );
+        let filtered = table.copy_with_options(HashMap::from([(
+            "scan.file-creation-time-millis".into(),
+            "100".into(),
+        )]));
+        let scan = filtered.new_read_builder().new_scan();
+        assert!(
+            matches!(scan.plan().await, Err(crate::Error::DataInvalid { message, .. }) if message.contains("missing.parquet"))
+        );
+        assert!(matches!(
+            scan.plan_files().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_creation_time_selects_snapshots_or_filters_live_files_in_both_plans() {
+        let table = scan_stats_test_table("memory:/creation_time");
+        setup_scan_stats_dirs(&table).await;
+        let partition = BinaryRowBuilder::new(0).build_serialized();
+        let mut old = stats_test_file("old.parquet", 1, 2);
+        let mut new = stats_test_file("new.parquet", 3, 4);
+        old.creation_time = chrono::DateTime::from_timestamp_millis(1_000_000_000_000);
+        new.creation_time = chrono::DateTime::from_timestamp_millis(1_000_000_010_000);
+        let boundary = new.creation_time_epoch_millis().unwrap().unwrap();
+        let commit = TableCommit::new(table.clone(), "creation-time".into());
+        for file in [old, new] {
+            commit
+                .commit(vec![CommitMessage::new(partition.clone(), 0, vec![file])])
+                .await
+                .unwrap();
+        }
+        let first = table
+            .snapshot_manager()
+            .get_snapshot(1)
+            .await
+            .unwrap()
+            .time_millis() as i64;
+        let last = table
+            .snapshot_manager()
+            .get_snapshot(2)
+            .await
+            .unwrap()
+            .time_millis() as i64;
+        for (mode, key, time, id, expected) in [
+            (
+                "default",
+                "scan.file-creation-time-millis",
+                boundary,
+                2,
+                vec!["new.parquet"],
+            ),
+            (
+                "from-file-creation-time",
+                "scan.file-creation-time-millis",
+                boundary + 1,
+                2,
+                vec![],
+            ),
+            (
+                "from-creation-timestamp",
+                "scan.creation-time-millis",
+                first,
+                1,
+                vec!["old.parquet"],
+            ),
+            (
+                "default",
+                "scan.creation-time-millis",
+                boundary,
+                2,
+                vec!["new.parquet"],
+            ),
+            ("default", "scan.creation-time-millis", last + 1, 2, vec![]),
+        ] {
+            let view = table.copy_with_options(HashMap::from([
+                ("scan.mode".into(), mode.into()),
+                (key.into(), time.to_string()),
+            ]));
+            let scan = view.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            assert_eq!(files.snapshot_id(), Some(id));
+            assert_eq!(
+                files
+                    .files()
+                    .iter()
+                    .map(|e| e.file().file_name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let plan = scan.plan().await.unwrap();
+            assert_eq!(plan.snapshot_id(), Some(id));
+            assert_eq!(
+                plan.splits()
+                    .iter()
+                    .flat_map(|s| s.data_files())
+                    .map(|f| f.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_delta_uses_only_the_head_append_for_rows_and_files() {
+        let table = scan_stats_test_table("memory:/latest_delta");
+        setup_scan_stats_dirs(&table).await;
+        let view =
+            table.copy_with_options(HashMap::from([("scan.mode".into(), "LATEST-DELTA".into())]));
+        let scan = view.new_read_builder().new_scan();
+        let rows = scan.plan().await.unwrap();
+        assert!(rows.splits().is_empty());
+        assert_eq!(rows.snapshot_id(), None);
+        assert_eq!(scan.plan_files().await.unwrap().snapshot_id(), None);
+        let commit = TableCommit::new(table.clone(), "delta".into());
+        let messages = |id| {
+            vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                vec![stats_test_file(&format!("{id}.parquet"), id, id)],
+            )]
+        };
+        for id in 1..=2 {
+            commit.commit(messages(id)).await.unwrap();
+            let rows = scan.plan().await.unwrap();
+            let files = scan.plan_files().await.unwrap();
+            assert_eq!(rows.snapshot_id(), Some(i64::from(id)));
+            assert_eq!(files.snapshot_id(), Some(i64::from(id)));
+            assert_eq!(files.files().len(), 1);
+            assert_eq!(files.files()[0].file().file_name, format!("{id}.parquet"));
+            assert_eq!(rows.splits().len(), 1);
+            assert!(rows.splits()[0].is_streaming());
+            assert_eq!(rows.splits()[0].data_files().len(), 1);
+            assert_eq!(
+                rows.splits()[0].data_files()[0].file_name,
+                format!("{id}.parquet")
+            );
+        }
+        commit.overwrite(messages(3), None).await.unwrap();
+        let rows = scan.plan().await.unwrap();
+        let files = scan.plan_files().await.unwrap();
+        assert_eq!(rows.snapshot_id(), Some(3));
+        assert_eq!(files.snapshot_id(), Some(3));
+        assert!(rows.splits().is_empty() && files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_snapshot_and_tag_windows_select_the_same_events_in_both_plans() {
+        let table = scan_stats_test_table("memory:/snapshot_windows");
+        setup_scan_stats_dirs(&table).await;
+        let commit = TableCommit::new(table.clone(), "windows".into());
+        for id in 1..=3 {
+            let file = stats_test_file(&format!("{id}.parquet"), id, id);
+            commit
+                .commit(vec![CommitMessage::new(
+                    BinaryRowBuilder::new(0).build_serialized(),
+                    0,
+                    vec![file],
+                )])
+                .await
+                .unwrap();
+        }
+        let view = |range: &str, mode: &str| {
+            table.copy_with_options(HashMap::from([
+                ("incremental-between".into(), range.into()),
+                ("incremental-between-scan-mode".into(), mode.into()),
+                ("incremental-between-tag-to-snapshot".into(), "true".into()),
+            ]))
+        };
+        let empty = view("99,99", "delta")
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
+        assert!(empty.splits().is_empty());
+        assert_eq!(empty.snapshot_id(), None);
+        for invalid in ["2,1", "0,4", "tag,2"] {
+            assert!(view(invalid, "auto")
+                .new_read_builder()
+                .new_scan()
+                .plan()
+                .await
+                .is_err());
+        }
+        let plan = view("1,2", "auto")
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
+        assert_eq!(plan.snapshot_id(), Some(2));
+        for (tag, id) in [("1", 2), ("2", 3), ("same", 2)] {
+            let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
+            table.tag_manager().create(tag, &snapshot).await.unwrap();
+        }
+        // Tag events go straight to the delta scanner, even for an empty range.
+        for range in ["1,same", "2,1"] {
+            let selected = view(range, "delta");
+            let scan = selected.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            let rows = scan.plan().await.unwrap();
+            assert!(files.files().is_empty() && rows.splits().is_empty());
+            assert_eq!(
+                (files.snapshot_id(), rows.snapshot_id()),
+                (Some(2), Some(2))
+            );
+        }
+        for mode in ["auto", "delta", "changelog"] {
+            let selected = view("1,2", mode);
+            let scan = selected.new_read_builder().new_scan();
+            let files = scan.plan_files().await.unwrap();
+            let plan = scan.plan().await.unwrap();
+            assert_eq!(plan.snapshot_id(), Some(3));
+            assert_eq!(files.snapshot_id(), Some(3));
+            if mode == "changelog" {
+                assert!(files.files().is_empty() && plan.splits().is_empty());
+            } else {
+                assert_eq!(files.files()[0].file().file_name, "3.parquet");
+                assert_eq!(plan.splits()[0].data_files()[0].file_name, "3.parquet");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_file_scan_merges_files_before_limits_and_distribution() {
         let table = scan_stats_test_table("memory:/file_scan_merged");
         setup_scan_stats_dirs(&table).await;
@@ -8239,8 +8899,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_file_scan_level_and_pending_bucket_policies_are_independent() {
+    async fn file_scan_policy_table() -> Table {
         let schema = PaimonSchema::builder()
             .column("id", DataType::Int(IntType::new()))
             .primary_key(["id"])
@@ -8256,26 +8915,68 @@ mod tests {
             None,
         );
         setup_scan_stats_dirs(&table).await;
-        let file = |name: &str, level| {
+        let file = |name: &str, level, creation_time| {
             let mut file = make_evo_file(name, 128, 2, 1, None);
+            file.creation_time = creation_time;
             file.level = level;
             file
         };
+        let created = DateTime::<Utc>::from_timestamp(1_000_000_000, 0);
         let mut real = CommitMessage::new(
             BinaryRowBuilder::new(0).build_serialized(),
             0,
-            vec![file("real-l0.parquet", 0), file("real-l1.parquet", 1)],
+            vec![
+                file("real-l0.parquet", 0, created),
+                file("real-l1.parquet", 1, created),
+            ],
         );
         real.total_buckets = Some(2);
         let pending = CommitMessage::new(
             BinaryRowBuilder::new(0).build_serialized(),
             -2,
-            vec![file("pending-l0.parquet", 0), file("pending-l1.parquet", 1)],
+            vec![
+                file("pending-l0.parquet", 0, None),
+                file("pending-l1.parquet", 1, None),
+            ],
         );
         TableCommit::new(table.clone(), "file-policies".into())
             .commit(vec![real, pending])
             .await
             .unwrap();
+        table
+    }
+
+    #[tokio::test]
+    async fn file_scan_skips_pending_buckets_before_checking_creation_time() {
+        let table = file_scan_policy_table()
+            .await
+            .copy_with_options(HashMap::from([(
+                "scan.file-creation-time-millis".into(),
+                "1".into(),
+            )]));
+        let scan = table
+            .new_read_builder()
+            .new_scan()
+            .with_file_filters(false, true)
+            .unwrap();
+        let rows = scan.plan().await.unwrap();
+        assert!(!rows.splits().is_empty());
+        assert!(rows.splits().iter().all(|split| split.bucket() == 0));
+        let files = scan.plan_files().await.unwrap();
+        assert_eq!(files.files().len(), 2);
+        assert!(files.files().iter().all(|entry| entry.bucket() == 0));
+        // The missing creation times are still errors when pending files are requested.
+        assert!(scan
+            .with_file_filters(false, false)
+            .unwrap()
+            .plan_files()
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_file_scan_level_and_pending_bucket_policies_are_independent() {
+        let table = file_scan_policy_table().await;
         let builder = table.new_read_builder();
         let mut scan = builder.new_scan();
         assert_eq!(scan.plan_files().await.unwrap().files().len(), 4);

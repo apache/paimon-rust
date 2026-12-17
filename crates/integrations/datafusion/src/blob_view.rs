@@ -30,12 +30,11 @@ use datafusion::logical_expr::{
     Volatility,
 };
 use datafusion::prelude::SessionContext;
-use paimon::catalog::Catalog;
+use paimon::catalog::{Catalog, Identifier};
 use paimon::spec::BlobViewStruct;
 
 use crate::error::to_datafusion_error;
 use crate::runtime::block_on_with_runtime;
-use crate::table_function_args::parse_table_identifier;
 use crate::table_loader::load_data_table_for_read;
 
 const FUNCTION_NAME: &str = "blob_view";
@@ -44,6 +43,7 @@ pub fn register_blob_view(ctx: &SessionContext, catalog: Arc<dyn Catalog>, defau
     ctx.register_udf(ScalarUDF::from(BlobViewFunc::new(
         catalog,
         default_database,
+        ctx.catalog_names(),
     )));
 }
 
@@ -51,22 +51,43 @@ pub fn register_blob_view(ctx: &SessionContext, catalog: Arc<dyn Catalog>, defau
 struct BlobViewFunc {
     catalog: Arc<dyn Catalog>,
     default_database: String,
+    catalog_names: Vec<String>,
     signature: Signature,
     aliases: Vec<String>,
 }
 
 impl BlobViewFunc {
-    fn new(catalog: Arc<dyn Catalog>, default_database: &str) -> Self {
+    fn new(
+        catalog: Arc<dyn Catalog>,
+        default_database: &str,
+        mut catalog_names: Vec<String>,
+    ) -> Self {
+        catalog_names.sort_unstable();
         Self {
             catalog,
             default_database: default_database.to_string(),
+            catalog_names,
             signature: Signature::any(3, Volatility::Immutable),
             aliases: vec!["sys.blob_view".to_string()],
         }
     }
 
+    fn identifier(&self, name: &str) -> Identifier {
+        // Java splits at the first dot. Only strip a DataFusion catalog
+        // qualifier if the prefix actually names a registered catalog.
+        let Some((database, object)) = name.split_once('.') else {
+            return Identifier::new(&self.default_database, name);
+        };
+        if self.catalog_names.iter().any(|catalog| catalog == database) {
+            if let Some((database, object)) = object.split_once('.') {
+                return Identifier::new(database, object);
+            }
+        }
+        Identifier::new(database, object)
+    }
+
     fn field_id(&self, table_name: &str, field_name: &str) -> DFResult<i32> {
-        let identifier = parse_table_identifier(FUNCTION_NAME, table_name, &self.default_database)?;
+        let identifier = self.identifier(table_name);
         let catalog = Arc::clone(&self.catalog);
         let table = block_on_with_runtime(
             async move { load_data_table_for_read(&catalog, &identifier, FUNCTION_NAME).await },
@@ -104,6 +125,7 @@ impl std::fmt::Debug for BlobViewFunc {
 impl PartialEq for BlobViewFunc {
     fn eq(&self, other: &Self) -> bool {
         self.default_database == other.default_database
+            && self.catalog_names == other.catalog_names
             && Arc::ptr_eq(&self.catalog, &other.catalog)
     }
 }
@@ -114,6 +136,7 @@ impl Hash for BlobViewFunc {
     fn hash<H: Hasher>(&self, state: &mut H) {
         FUNCTION_NAME.hash(state);
         self.default_database.hash(state);
+        self.catalog_names.hash(state);
         let ptr = Arc::as_ptr(&self.catalog) as *const () as usize;
         ptr.hash(state);
     }
@@ -200,8 +223,7 @@ impl ScalarUDFImpl for BlobViewFunc {
                 }
             };
 
-            let identifier =
-                parse_table_identifier(FUNCTION_NAME, &table_name, &self.default_database)?;
+            let identifier = self.identifier(&table_name);
             let value = BlobViewStruct::new(identifier, field_id, row_id)
                 .serialize()
                 .map_err(to_datafusion_error)?;

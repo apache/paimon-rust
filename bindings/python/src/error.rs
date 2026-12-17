@@ -73,6 +73,66 @@ pub(crate) fn to_catalog_py_err(error: paimon::Error) -> PyErr {
             Some(branch_name.as_str()),
             error.to_string(),
         ),
+        Error::DatabaseNotExist { database } => (
+            404,
+            Some("DATABASE"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::DatabaseAlreadyExist { database } => (
+            409,
+            Some("DATABASE"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::DatabaseNotEmpty { database } => (
+            409,
+            Some("DATABASE_NOT_EMPTY"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::TableAlreadyExist { full_name } => (
+            409,
+            Some("TABLE"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ColumnAlreadyExist { column, .. } => (
+            409,
+            Some("COLUMN"),
+            Some(column.as_str()),
+            error.to_string(),
+        ),
+        Error::ColumnNotExist { column, .. } => (
+            404,
+            Some("COLUMN"),
+            Some(column.as_str()),
+            error.to_string(),
+        ),
+        Error::FunctionNotExist { full_name } => (
+            404,
+            Some("FUNCTION"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::FunctionAlreadyExist { full_name } => (
+            409,
+            Some("FUNCTION"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ViewNotExist { full_name } => (
+            404,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ViewAlreadyExist { full_name } => (
+            409,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
         Error::TableNotExist { full_name } => (
             404,
             Some("TABLE"),
@@ -172,6 +232,7 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
+        paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
     };
     with_diagnostic_code(exception, diagnostic_code)
@@ -216,6 +277,17 @@ fn with_diagnostic_code(exception: PyErr, diagnostic_code: Option<&str>) -> PyEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_index_conflicts_are_not_retryable_row_id_rewrites() {
+        Python::attach(|py| {
+            let error = to_py_err(paimon::Error::CommitConflict {
+                message: "stale index source".into(),
+            });
+            assert!(error.is_instance_of::<PyRuntimeError>(py));
+            assert!(!error.is_instance_of::<RowIdExistenceConflict>(py));
+        });
+    }
 
     #[test]
     fn row_id_existence_error_preserves_structured_layout() {

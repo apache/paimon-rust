@@ -250,7 +250,9 @@ pub(super) async fn execute_work(
                     message: "'centroid.nprobe' must be a positive integer".into(),
                 })
         })
-        .transpose()?;
+        .transpose()?
+        // Range queries probe all centers unless the user restricts them.
+        .or_else(|| work.queries[0].distance_range.map(|_| nlist));
     if work.entry.index_file.index_type == "diskann"
         && configuration.options.contains_key("ivf.nprobe")
     {

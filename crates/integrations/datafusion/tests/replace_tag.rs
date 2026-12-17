@@ -395,7 +395,7 @@ async fn replace_tag_propagates_invalid_live_snapshot_instead_of_using_a_tag() {
 }
 
 #[tokio::test]
-async fn replace_tag_preserves_other_branches_and_existing_name_resolution() {
+async fn replace_tag_resolves_branch_suffix_and_preserves_other_branches() {
     let (tmp, context, table) = setup().await;
     BranchManager::new(table.file_io().clone(), table.location().to_string())
         .create_branch_from_tag("dev", "release")
@@ -404,9 +404,10 @@ async fn replace_tag_preserves_other_branches_and_existing_name_resolution() {
     let branch = table.copy_with_branch("dev").await.unwrap();
     branch
         .tag_manager()
-        .create(
+        .create_with_retention(
             "release",
             &table.snapshot_manager().get_snapshot(1).await.unwrap(),
+            Some("1d"),
         )
         .await
         .unwrap();
@@ -417,11 +418,32 @@ async fn replace_tag_preserves_other_branches_and_existing_name_resolution() {
     let original = table_files(&root);
     assert_sql_error(
         &context,
-        "CALL sys.replace_tag(table => 'test_db.events$branch_dev', tag => 'release')",
+        "CALL sys.replace_tag(table => 'test_db.events$branch_missing', tag => 'release')",
         "does not exist",
     )
     .await;
     assert_eq!(table_files(&root), original);
+
+    assert_ok(
+        &context,
+        "table => 'test_db.events$branch_dev', tag => 'release'",
+    )
+    .await;
+    // The branch latest snapshot is 1, while main has advanced to 2.
+    let (snapshot, created, retention) = branch
+        .tag_manager()
+        .get_with_metadata("release")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.id(), 1);
+    assert_eq!((created, retention), (None, None));
+    let mut expected = original;
+    expected.insert(
+        root.join("branch/branch-dev/tag/tag-release"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    );
+    assert_eq!(table_files(&root), expected);
 }
 
 #[tokio::test]
