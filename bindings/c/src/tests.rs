@@ -4510,6 +4510,16 @@ fn vector_search_pk_distance_range_before_limit_and_invalid_bounds() {
 
 #[test]
 fn vector_search_de_distance_range_scored_and_planned_reads() {
+    check_de_distance_range_reads(None, &[2, 4]);
+}
+
+#[test]
+fn vector_search_de_distance_range_intersects_row_range_and_explicit_ids() {
+    // The row range excludes 0, the explicit IDs exclude 2, and the distance excludes 3.
+    check_de_distance_range_reads(Some(&[0, 3, 4]), &[4]);
+}
+
+fn check_de_distance_range_reads(include_row_ids: Option<&[i64]>, expected: &[i64]) {
     let table = build_append_vector_table("memory:/de_distance_range");
     unsafe {
         let handle = wrap_table(table);
@@ -4519,12 +4529,17 @@ fn vector_search_de_distance_range_scored_and_planned_reads() {
         let top_k_plan = paimon_vector_scan_plan(top_k_scan.scan);
         assert!(top_k_plan.error.is_null());
         paimon_vector_scan_free(top_k_scan.scan);
-        // Negative inner product. Row 0 is outside the row-ID interval.
+        // Rows 0, 2 and 4 have a negative inner product at or below -0.75.
         assert!(
             paimon_vector_search_builder_with_distance_range(builder, ptr::null(), &-0.75)
                 .is_null()
         );
         assert!(paimon_vector_search_builder_with_row_range(builder, 1, 5).is_null());
+        if let Some(ids) = include_row_ids {
+            let error =
+                paimon_vector_search_builder_with_include_row_ids(builder, ids.as_ptr(), ids.len());
+            assert!(error.is_null());
+        }
         let result = paimon_vector_search_builder_execute_scored(builder);
         assert!(result.error.is_null());
         let next = paimon_record_batch_reader_next(result.reader);
@@ -4537,7 +4552,9 @@ fn vector_search_de_distance_range_scored_and_planned_reads() {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        assert_eq!(ids.values().as_ref(), &[2, 4]);
+        assert_eq!(ids.values().as_ref(), expected);
+        let eof = paimon_record_batch_reader_next(result.reader);
+        assert!(eof.error.is_null() && eof.batch.array.is_null());
         paimon_record_batch_reader_free(result.reader);
 
         let scan = paimon_vector_search_builder_new_scan(builder);
@@ -4553,7 +4570,10 @@ fn vector_search_de_distance_range_scored_and_planned_reads() {
         let plan = paimon_vector_scan_plan(scan.scan);
         assert!(plan.error.is_null());
         let hits = vector_plan_pairs(paimon_vector_read_read(read.read, plan.plan));
-        assert_eq!(hits.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(
+            hits.iter().map(|p| i64::from(p.0)).collect::<Vec<_>>(),
+            expected
+        );
         paimon_vector_plan_free(plan.plan);
         paimon_vector_scan_free(scan.scan);
         paimon_vector_read_free(read.read);
