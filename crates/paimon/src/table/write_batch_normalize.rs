@@ -77,6 +77,38 @@ pub(super) fn normalize_write_field(
     normalize_visible_array(array, expected.data_type(), parent_nulls)
 }
 
+/// Row writers send MAP<K, BLOB> as pairs. Only the dedicated Blob file
+/// writer can represent Java's null key tag. Never make an Arrow Map key
+/// nullable, or change the schema of ordinary Arrow inputs.
+pub(super) fn blob_input_field<'a>(
+    expected: &Field,
+    logical: &crate::spec::DataType,
+    inputs: impl IntoIterator<Item = &'a ArrayRef>,
+) -> Field {
+    let (DataType::Map(entry, _), crate::spec::DataType::Map(map)) =
+        (expected.data_type(), logical)
+    else {
+        return expected.clone();
+    };
+    let is_pair_list = |input: &ArrayRef| matches!(input.data_type(), DataType::List(item) if matches!(item.data_type(), DataType::Struct(_)));
+    if !map.key_type().is_nullable() || !inputs.into_iter().any(is_pair_list) {
+        return expected.clone();
+    }
+    let DataType::Struct(fields) = entry.data_type() else {
+        unreachable!("Arrow MAP entries have a struct type")
+    };
+    let pairs = DataType::Struct(
+        vec![
+            Arc::new(fields[0].as_ref().clone().with_nullable(true)),
+            fields[1].clone(),
+        ]
+        .into(),
+    );
+    expected.clone().with_data_type(DataType::List(Arc::new(
+        entry.as_ref().clone().with_data_type(pairs),
+    )))
+}
+
 pub(super) fn normalize_blob_write_field(
     array: &ArrayRef,
     expected: &Field,
@@ -108,11 +140,15 @@ fn normalize_blob_field(
     expected: &Field,
     normalize_values: bool,
 ) -> Result<(Field, ArrayRef)> {
-    let DataType::Map(child, sorted) = expected.data_type() else {
-        return Ok((
-            expected.clone(),
-            normalize_write_array(array, expected.data_type())?,
-        ));
+    let (child, sorted) = match expected.data_type() {
+        DataType::Map(child, sorted) => (child, Some(*sorted)),
+        DataType::List(child) if matches!(child.data_type(), DataType::Struct(_)) => (child, None),
+        _ => {
+            return Ok((
+                expected.clone(),
+                normalize_write_array(array, expected.data_type())?,
+            ))
+        }
     };
     let (entries, offsets, nulls) = match array.data_type() {
         DataType::Map(_, _) => {
@@ -152,8 +188,7 @@ fn normalize_blob_field(
     let DataType::Struct(fields) = child.data_type() else {
         unreachable!("Arrow MAP entries have a struct type")
     };
-    // Row bridges may supply named pairs and decimal text. Convert them
-    // to the same MapArray as native inputs before buffering or updating.
+    // Row bridges may supply named pairs and decimal text.
     let (keys, values) = if normalize_values {
         (
             normalize_blob_map_key(entries.column(0), fields[0].data_type())?,
@@ -182,11 +217,19 @@ fn normalize_blob_field(
             .clone()
             .with_data_type(entries.data_type().clone()),
     );
-    let map = MapArray::try_new(child, offsets, entries, nulls.cloned(), *sorted)
-        .map_err(normalization_error)?;
+    let column: ArrayRef = match sorted {
+        Some(sorted) => Arc::new(
+            MapArray::try_new(child, offsets, entries, nulls.cloned(), sorted)
+                .map_err(normalization_error)?,
+        ),
+        None => Arc::new(
+            ListArray::try_new(child, offsets, Arc::new(entries), nulls.cloned())
+                .map_err(normalization_error)?,
+        ),
+    };
     Ok((
-        expected.clone().with_data_type(map.data_type().clone()),
-        Arc::new(map),
+        expected.clone().with_data_type(column.data_type().clone()),
+        column,
     ))
 }
 
@@ -1017,11 +1060,34 @@ mod tests {
     }
 
     #[test]
-    fn blob_map_rejects_null_keys_on_write_and_update() {
+    fn blob_row_pairs_preserve_only_declared_nullable_keys() {
+        use crate::spec::{BlobType, DataType as PaimonType, MapType, VarCharType};
+        let logical = |nullable| {
+            PaimonType::Map(MapType::new(
+                PaimonType::VarChar(VarCharType::with_nullable(nullable, 32).unwrap()),
+                PaimonType::Blob(BlobType::new()),
+            ))
+        };
         let input = blob_map_rows(vec![None], vec![Some(b"value")], vec![0, 1], None, None);
         let field = blob_map_field(true);
+        assert_eq!(blob_input_field(&field, &logical(false), [&input]), field);
         assert!(normalize_blob_write_field(&input, &field).is_err());
         assert!(normalize_blob_update_field(&input, &field).is_err());
+
+        let target = blob_input_field(&field, &logical(true), [&input]);
+        for normalize in [normalize_blob_write_field, normalize_blob_update_field] {
+            let (actual, output) = normalize(&input, &target).unwrap();
+            assert_eq!(actual, target);
+            output.to_data().validate_full().unwrap();
+            let entries = output.as_list::<i32>().values().as_struct();
+            assert!(entries.column(0).is_null(0));
+            assert_eq!(entries.column(1).as_binary::<i64>().value(0), b"value");
+        }
+        let valid = blob_map_rows(vec![Some("")], vec![None], vec![0, 1], None, None);
+        let (_, map) = normalize_blob_write_field(&valid, &field).unwrap();
+        assert_eq!(blob_input_field(&field, &logical(true), [&map]), field);
+        let mixed = blob_input_field(&field, &logical(true), [&map, &input]);
+        assert_eq!(normalize_blob_update_field(&map, &mixed).unwrap().0, target);
     }
 
     #[test]

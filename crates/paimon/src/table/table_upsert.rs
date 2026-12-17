@@ -239,11 +239,15 @@ impl TableUpsert {
                 && !inline.contains(logical.name())
                 && (append || matches!(logical.data_type(), crate::spec::DataType::Map(_)))
             {
-                // Named-row Blob map keys can arrive as decimal text.
+                let target = super::write_batch_normalize::blob_input_field(
+                    field,
+                    logical.data_type(),
+                    [column],
+                );
                 if append {
-                    normalize_blob_write_field(column, field)
+                    normalize_blob_write_field(column, &target)
                 } else {
-                    super::write_batch_normalize::normalize_blob_update_field(column, field)
+                    super::write_batch_normalize::normalize_blob_update_field(column, &target)
                 }
             } else if append {
                 normalize_write_field(column, field, None)

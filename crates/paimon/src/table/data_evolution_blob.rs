@@ -22,6 +22,7 @@ use crate::spec::{CoreOptions, DataField, DataFileMeta};
 use crate::table::Table;
 use crate::Result;
 use arrow_array::RecordBatch;
+use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -147,16 +148,28 @@ pub(super) fn delta_batch(
         row_count
     };
     let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(field))?;
-    let target = schema.field(0);
+    let inputs = batches
+        .iter()
+        .map(|batch| matched_column(batch, field.name()))
+        .collect::<Result<Vec<_>>>()?;
+    // One layout for interleave, including mixed Arrow and row updates.
+    let target = super::super::write_batch_normalize::blob_input_field(
+        schema.field(0),
+        field.data_type(),
+        &inputs,
+    );
     let mut arrays = vec![arrow_array::new_null_array(target.data_type(), 1)];
-    for batch in batches {
-        let mut input = matched_column(batch, field.name())?;
-        if matches!(target.data_type(), arrow_schema::DataType::Map(..))
-            && matches!(input.data_type(), arrow_schema::DataType::List(entry)
-                if matches!(entry.data_type(), arrow_schema::DataType::Struct(_)))
-        {
+    for mut input in inputs {
+        let row_pairs = matches!(input.data_type(), DataType::List(entry)
+            if matches!(entry.data_type(), DataType::Struct(_)));
+        let map_to_pairs = matches!(
+            (input.data_type(), target.data_type()),
+            (DataType::Map(..), DataType::List(_))
+        );
+        if matches!(schema.field(0).data_type(), DataType::Map(..)) && (row_pairs || map_to_pairs) {
             input =
-                super::super::write_batch_normalize::normalize_blob_update_field(&input, target)?.1;
+                super::super::write_batch_normalize::normalize_blob_update_field(&input, &target)?
+                    .1;
         }
         arrays.push(super::super::update_input::cast_update_value(
             &input,
@@ -208,7 +221,7 @@ pub(super) fn delta_batch(
     // Unchanged positions are NULL in Arrow and placeholders on disk, even
     // for a non-nullable logical Blob column.
     let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-        vec![target.clone().with_nullable(true)],
+        vec![target.with_nullable(true)],
         schema.metadata().clone(),
     ));
     let batch =
