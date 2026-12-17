@@ -17,10 +17,9 @@
 
 //! Java CSV and JSON share the same local timestamp and special float literals.
 
-use crate::arrow::cast_executor::timestamp_ticks;
 use crate::arrow::evolution_temporal::timestamp_parts;
 use crate::arrow::parse_java_timestamp;
-use crate::common::date_time::{format_epoch_timestamp, local_offset};
+use crate::common::date_time::{format_epoch_timestamp, local_offset, local_to_utc_seconds};
 use crate::common::number::format_java_float;
 use crate::spec::DataType as PaimonType;
 use arrow_array::types::{
@@ -46,37 +45,19 @@ fn precision(unit: &TimeUnit, logical: Option<&PaimonType>) -> u32 {
     }
 }
 
-/// StringToTimestampCastRule resolves wall times in the system zone. Preserve
-/// explicit offsets on ISO timestamps from older Rust files.
+/// StringToTimestampCastRule resolves wall times in the system zone. Keep Java
+/// parsing separate from conversion to Arrow's narrower storage range.
 pub(super) fn parse_ltz(
     text: &str,
-    target: &DataType,
-    logical: Option<&PaimonType>,
-    zone: &TimeZone,
-) -> crate::Result<i64> {
-    let DataType::Timestamp(unit, Some(_)) = target else {
-        unreachable!()
-    };
-    let precision = precision(unit, logical);
-    let (millis, nanos) = if let Ok(date) = chrono::DateTime::parse_from_rfc3339(text) {
-        let quantum = 10_u32.pow(9 - precision);
-        let nanos = date.timestamp_subsec_nanos() / quantum * quantum;
-        (
-            date.timestamp() * 1000 + i64::from(nanos / 1_000_000),
-            nanos % 1_000_000,
-        )
-    } else {
-        parse_java_timestamp(text, precision, Some(zone))?
-    };
-    timestamp_ticks(millis, nanos, target)
-}
-
-pub(super) fn format_ltz(
-    ticks: i64,
     unit: &TimeUnit,
     logical: Option<&PaimonType>,
     zone: &TimeZone,
-) -> crate::Result<String> {
+) -> crate::Result<(i64, u32)> {
+    parse_java_timestamp(text, precision(unit, logical), Some(zone))
+}
+
+/// UTC seconds, local seconds and the common fractional part.
+fn ltz_parts(ticks: i64, unit: &TimeUnit, zone: &TimeZone) -> crate::Result<(i64, i64, u32)> {
     let (millis, nanos) = timestamp_parts(ticks, unit);
     let seconds = if *unit == TimeUnit::Second {
         ticks
@@ -93,11 +74,59 @@ pub(super) fn format_ltz(
         });
     }
     let nanos = (millis.rem_euclid(1000) * 1_000_000 + nanos) as u32;
+    Ok((seconds, local, nanos))
+}
+
+pub(super) fn format_ltz(
+    ticks: i64,
+    unit: &TimeUnit,
+    logical: Option<&PaimonType>,
+    zone: &TimeZone,
+) -> crate::Result<String> {
+    let (_, local, nanos) = ltz_parts(ticks, unit, zone)?;
     Ok(format_epoch_timestamp(
         local,
         nanos,
         precision(unit, logical),
     ))
+}
+
+/// Text carries no offset. Java reads an overlapping wall time at the earlier
+/// offset, so a rewrite must not copy the later instant as that same text.
+pub(super) fn validate_ltz_rewrite(array: &dyn Array, zone: &TimeZone) -> crate::Result<()> {
+    match array.data_type() {
+        DataType::Timestamp(unit, Some(_)) => {
+            for row in 0..array.len() {
+                if array.is_null(row) {
+                    continue;
+                }
+                let (utc, local, _) = ltz_parts(ticks(array, unit, row), unit, zone)?;
+                if local_to_utc_seconds(local, zone)? != utc {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Cannot rewrite ambiguous TIMESTAMP_LTZ losslessly in {zone:?}"
+                        ),
+                        source: None,
+                    });
+                }
+            }
+        }
+        DataType::Struct(_) => {
+            for child in array.as_struct().flatten().1 {
+                validate_ltz_rewrite(child.as_ref(), zone)?;
+            }
+        }
+        DataType::List(_) => {
+            let list = crate::arrow::visible_generic_list(array.as_list::<i32>())?;
+            validate_ltz_rewrite(list.values().as_ref(), zone)?;
+        }
+        DataType::Map(_, _) => {
+            let map = crate::arrow::visible_map(array.as_map())?;
+            validate_ltz_rewrite(map.values().as_ref(), zone)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn ticks(array: &dyn Array, unit: &TimeUnit, row: usize) -> i64 {
@@ -176,17 +205,13 @@ mod tests {
     use crate::spec::LocalZonedTimestampType;
 
     #[test]
-    fn local_timestamps_resolve_java_wall_time_and_preserve_old_offsets() {
+    fn local_timestamps_resolve_java_wall_time() {
         let zone = TimeZone::get("Asia/Shanghai").unwrap();
         let unit = TimeUnit::Microsecond;
-        let target = DataType::Timestamp(unit, Some("UTC".into()));
-        for text in [
-            "1970-01-01 07:59:59.999999",
-            "1969-12-31T23:59:59.999999Z",
-            "1970-01-01T01:59:59.999999+02:00",
-        ] {
-            assert_eq!(parse_ltz(text, &target, None, &zone).unwrap(), -1, "{text}");
-        }
+        assert_eq!(
+            parse_ltz("1970-01-01 07:59:59.999999", &unit, None, &zone).unwrap(),
+            (-1, 999_000)
+        );
         assert_eq!(
             format_ltz(-1, &unit, None, &zone).unwrap(),
             "1970-01-01 07:59:59.999999"
@@ -200,16 +225,45 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_only_accepts_the_instant_java_will_read_back() {
+        use arrow_array::{ListArray, TimestampMicrosecondArray};
+        use std::sync::Arc;
+
+        let zone = TimeZone::get("America/New_York").unwrap();
+        // Both instants are written as 2024-11-03 01:30 in New York.
+        let first = 1_730_611_800_000_000;
+        let second = 1_730_615_400_000_000;
+        let values = TimestampMicrosecondArray::from(vec![Some(first), None, Some(second)])
+            .with_timezone("UTC");
+        validate_ltz_rewrite(&values.slice(0, 2), &zone).unwrap();
+        validate_ltz_rewrite(&values, &TimeZone::UTC).unwrap();
+        assert!(validate_ltz_rewrite(&values, &zone).is_err());
+
+        // JSON also converts timestamps in nested collections.
+        let lists = ListArray::new(
+            Arc::new(arrow_schema::Field::new(
+                "item",
+                values.data_type().clone(),
+                true,
+            )),
+            arrow_buffer::OffsetBuffer::new(vec![0, 2, 3].into()),
+            Arc::new(values),
+            None,
+        );
+        validate_ltz_rewrite(&lists.slice(0, 1), &zone).unwrap();
+        assert!(validate_ltz_rewrite(&lists, &zone).is_err());
+    }
+
+    #[test]
     fn local_timestamps_use_declared_precision_and_java_dst_resolution() {
         let zone = TimeZone::get("America/New_York").unwrap();
         let unit = TimeUnit::Microsecond;
-        let target = DataType::Timestamp(unit, Some("UTC".into()));
         let ty = PaimonType::LocalZonedTimestamp(LocalZonedTimestampType::new(4).unwrap());
         // LocalDateTime.atZone selects the earlier instant in an overlap.
-        let first = parse_ltz("2024-11-03 01:30:00.123456", &target, Some(&ty), &zone).unwrap();
-        assert_eq!(first, 1_730_611_800_123_400);
+        let first = parse_ltz("2024-11-03 01:30:00.123456", &unit, Some(&ty), &zone).unwrap();
+        assert_eq!(first, (1_730_611_800_123, 400_000));
         assert_eq!(
-            format_ltz(first, &unit, Some(&ty), &zone).unwrap(),
+            format_ltz(1_730_611_800_123_400, &unit, Some(&ty), &zone).unwrap(),
             "2024-11-03 01:30:00.1234"
         );
         assert_eq!(

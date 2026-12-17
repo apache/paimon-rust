@@ -95,12 +95,51 @@ def rewrite_text_column(catalog, tmp_path, fmt, kind, dtype, neighbors, update):
     files = set(tmp_path.rglob(f'data-*.{fmt}'))
     commit.commit(messages)
 
-    # Rust also accepts timestamps ending in Z and CSV inf. Check the expanded
-    # partial file against Java's text representation before reading it back.
+    # Check the expanded partial file against Java's text representation.
     (replacement,) = set(tmp_path.rglob(f'data-*.{fmt}')) - files
-    lines = replacement.read_text().splitlines()[1:]
+    lines = replacement.read_text().removesuffix('\n').split('\n')[1:]
     tokens = [json.loads(line)['v'] for line in lines] if fmt == 'json' else lines
     return tokens, [row['v'] for row in rows(table)]
+
+
+def test_rewrite_quotes_blank_csv_values(catalog, tmp_path):
+    # The id keeps the original CSV line non-blank. The partial file only contains v.
+    neighbors = ['  ', '\t', '\u001c', '', None]
+    tokens, values = rewrite_text_column(catalog, tmp_path, 'csv', 'STRING', pa.string(),
+                                         neighbors, 'new')
+    assert tokens == ['"  "', '"\t"', '"\u001c"', '""', '']
+    assert values == ['new', *neighbors]
+
+
+@pytest.mark.parametrize('neighbor,delimiter,lossless', [
+    ('abc\ndef', '\n', False), ('abc\rdef', '\n', False), (None, '\n', False),
+    ('a||b', '||', False), ('a|', '||', False), ('abc\ndef', '||', True), ('', '\n', True),
+])
+def test_rewrite_text_neighbors(catalog, neighbor, delimiter, lossless):
+    table = make_table(catalog, {'id': 'INT', 'v': 'STRING'}, {'text.line-delimiter': delimiter})
+    append(table, id=ints(1), v=pa.array(['old']))
+    append(table, id=ints(2, 3), v=pa.array([neighbor, 'xyz']))
+    writer = table.copy({'file.format': 'text', 'file.compression': 'none'})
+    commit, messages = stage(writer, (0, {'v': pa.array(['new'])}))
+    compact(table)
+    before = table.latest_snapshot().id()
+    if lossless:
+        commit.commit(messages)
+        assert [row['v'] for row in rows(table)] == ['new', neighbor, 'xyz']
+    else:
+        with pytest.raises(ValueError, match='TEXT'):
+            commit.commit(messages)
+        assert table.latest_snapshot().id() == before
+        assert [row['v'] for row in rows(table)] == ['old', neighbor, 'xyz']
+
+
+def test_staging_preserves_neighbors_already_in_the_same_group(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'STRING'})
+    append(table, id=ints(1, 2), v=pa.array(['old', None]))
+    writer = table.copy({'file.format': 'text', 'file.compression': 'none'})
+    with pytest.raises(ValueError, match='TEXT'):
+        stage(writer, (0, {'v': pa.array(['new'])}))
+    assert [row['v'] for row in rows(table)] == ['old', None]
 
 
 @pytest.mark.parametrize('fmt', ['csv', 'json'])
