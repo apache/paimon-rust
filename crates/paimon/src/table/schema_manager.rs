@@ -176,46 +176,6 @@ impl SchemaManager {
         }
     }
 
-    /// Resolve a table handle without changing the cost of metadata-only
-    /// latest() lookups, such as the schema check at commit time.
-    pub(crate) async fn latest_for_table(&self) -> crate::Result<Option<TableSchema>> {
-        let ids = self.list_all_ids().await?;
-        let Some(&id) = ids.last() else {
-            return Ok(None);
-        };
-        let mut schema = self.schema(id).await?.as_ref().clone();
-        self.load_row_maps(&mut schema, Some(ids)).await;
-        Ok(Some(schema))
-    }
-
-    /// A compacted file can still contain values from an earlier default even
-    /// after the original files have expired. Determine one layout for all
-    /// splits of the read schema, scoped to this branch and schema version.
-    pub(super) async fn load_row_maps(&self, schema: &mut TableSchema, ids: Option<Vec<i64>>) {
-        use futures::{stream, StreamExt};
-        if !schema.needs_row_map_history() || schema.core_options().query_auth_enabled() {
-            return;
-        }
-        // Some catalogs expose just the resolved schema. Optional layout
-        // hints must not make opening a table depend on old metadata.
-        let ids = match ids {
-            Some(ids) => ids,
-            None => self.list_all_ids().await.unwrap_or_default(),
-        };
-        let current = schema.id();
-        let mut previous = stream::iter(ids.into_iter().rev().filter(|id| *id < current))
-            .map(|id| self.schema(id))
-            .buffered(8);
-        while let Some(old) = previous.next().await {
-            if let Ok(old) = old {
-                schema.inherit_row_maps(&old);
-                if !schema.needs_row_map_history() {
-                    break;
-                }
-            }
-        }
-    }
-
     /// Load a schema by ID. Returns cached version if available.
     ///
     /// The cache is shared across all clones of this `SchemaManager`, so loading

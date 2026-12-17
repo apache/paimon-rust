@@ -78,6 +78,78 @@ impl RowFormatReader {
         }
     }
 
+    /// A Java .row file stores MAP key validity only in its data blocks.
+    /// Cache one flag per physical MAP alongside the immutable file index.
+    /// Format tables may replace files in place and bypass both caches.
+    pub(crate) async fn resolve_map_keys(
+        &self,
+        reader: Box<dyn FileRead>,
+        size: u64,
+        fields: &mut [DataField],
+    ) -> crate::Result<()> {
+        struct MapKeys(Vec<bool>);
+        let cache = self.metadata_cache(reader.as_ref());
+        let key = cache
+            .as_ref()
+            .and_then(|c| c.format_file_key(reader.as_ref()));
+        let load = || async {
+            let mut observed = fields.to_vec();
+            for field in &mut observed {
+                field.visit_map_keys(&mut |nullable| *nullable = false);
+            }
+            let mut batches = self
+                .read_batch_stream(reader, size, fields, None, None, None)
+                .await?;
+            while let Some(batch) = batches.next().await {
+                let batch = batch?;
+                for ((field, source), values) in
+                    observed.iter_mut().zip(fields.iter()).zip(batch.columns())
+                {
+                    if field.needs_map_layout() {
+                        field.observe_map_keys(source, &values.to_data());
+                    }
+                }
+                if !observed.iter().any(DataField::needs_map_layout) {
+                    break;
+                }
+            }
+            let mut flags = Vec::new();
+            for field in &mut observed {
+                field.visit_map_keys(&mut |nullable| flags.push(*nullable));
+            }
+            Ok::<_, Error>(Arc::new(MapKeys(flags)))
+        };
+        let layout = match (cache, key) {
+            (Some(cache), Some(file)) => {
+                let bytes = file.capacity();
+                cache
+                    .get_or_try_insert_with(
+                        Some(FormatKey::Row { file, size }),
+                        bytes,
+                        load,
+                        |flags| std::mem::size_of::<MapKeys>() + flags.0.capacity(),
+                    )
+                    .await?
+            }
+            _ => load().await?,
+        };
+        let mut flags = layout.0.iter();
+        for field in fields {
+            field.visit_map_keys(&mut |nullable| *nullable = flags.next().copied().unwrap_or(true));
+        }
+        Ok(())
+    }
+
+    fn metadata_cache(&self, reader: &dyn FileRead) -> Option<Arc<FileMetadataCache<FormatKey>>> {
+        if !self.metadata_cache_enabled {
+            return None;
+        }
+        reader
+            .file_format_metadata_cache()
+            .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
+            .and_then(FileFormatMetadataCacheContext::metadata_cache)
+    }
+
     pub(crate) fn for_sidecar(
         options: &HashMap<String, String>,
         physical: &[DataField],
@@ -376,15 +448,7 @@ impl FormatFileReader for RowFormatReader {
             });
         }
 
-        let cache = if self.metadata_cache_enabled {
-            reader
-                .file_format_metadata_cache()
-                .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
-                .and_then(FileFormatMetadataCacheContext::metadata_cache)
-        } else {
-            None
-        };
-        let metadata = match cache {
+        let metadata = match self.metadata_cache(reader.as_ref()) {
             Some(cache) => {
                 load_cached_row_file_metadata(&cache, reader.as_ref(), file_size).await?
             }

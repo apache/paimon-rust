@@ -242,14 +242,13 @@ impl DataEvolutionWriter {
         matched: Vec<RecordBatch>,
         assignments: Vec<(String, super::UpdateAssignment)>,
     ) -> Result<()> {
-        // Assignments still interpret untyped integers in the public schema's units.
-        let schema = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
+        let schema = self.table.schema();
         let matched = matched
             .into_iter()
             .filter(|batch| batch.num_rows() > 0)
             .map(super::update_input::normalize_row_ids)
             .collect::<Result<Vec<_>>>()?;
-        let batches = super::update_assignment::assigned_batches(&matched, assignments, schema)?;
+        let batches = super::update_assignment::table_assignments(&matched, assignments, schema)?;
         // Validate the entire assignment before mutating the staged batches.
         for batch in &batches {
             validate_row_id_not_null(row_id_column(batch)?)?;
@@ -355,6 +354,10 @@ impl DataEvolutionWriter {
             .cloned()
             .collect::<Vec<_>>();
 
+        let write_schema = crate::arrow::build_write_arrow_schema(
+            &normal_fields,
+            &self.table.schema().core_options().file_format(),
+        )?;
         let result = async {
             for (&file_pos, matched_rows) in &file_matches {
                 let file_range = &file_index[file_pos];
@@ -405,7 +408,7 @@ impl DataEvolutionWriter {
                     file_range.first_row_id,
                     file_range.last_row_id,
                 )]);
-                let read = rb.new_read()?.for_update();
+                let read = rb.new_read()?.for_partial_update();
 
                 // Base + partial-column files share row-id ranges, so physical
                 // row counts overcount the group's logical rows.
@@ -453,6 +456,7 @@ impl DataEvolutionWriter {
                     .map(|(index, field)| {
                         apply_field_updates(
                             field,
+                            write_schema.field(index).data_type(),
                             field.name(),
                             original_batch.column(index),
                             &self.update_columns,
@@ -461,13 +465,10 @@ impl DataEvolutionWriter {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let write_schema = crate::arrow::build_storage_arrow_schema(&normal_fields)?;
-                let updated_batch =
-                    RecordBatch::try_new(write_schema, new_columns).map_err(|e| {
-                        crate::Error::DataInvalid {
-                            message: format!("Failed to create updated batch: {e}"),
-                            source: None,
-                        }
+                let updated_batch = RecordBatch::try_new(write_schema.clone(), new_columns)
+                    .map_err(|e| crate::Error::DataInvalid {
+                        message: format!("Failed to create updated batch: {e}"),
+                        source: None,
                     })?;
 
                 writer
@@ -918,21 +919,8 @@ fn cast_row_update(
     field: &DataField,
     target: &ArrowDataType,
 ) -> Result<ArrayRef> {
-    use super::update_input::{cast_update_value, decode_dictionary, CastMode};
-    use arrow_schema::TimeUnit;
-    // Int64 encodes ticks in the declared unit. A typed timestamp already
-    // carries its own unit, including milliseconds preserved by an evolved read.
-    if matches!(target, ArrowDataType::Timestamp(TimeUnit::Millisecond, _)) {
-        let declared = crate::arrow::paimon_type_to_arrow(field.data_type())?;
-        if matches!(declared, ArrowDataType::Timestamp(TimeUnit::Second, _)) {
-            let decoded = decode_dictionary(input)?;
-            if decoded.data_type() == &ArrowDataType::Int64 {
-                let seconds = cast_update_value(&decoded, &declared, CastMode::RowUpdate)?;
-                return cast_update_value(&seconds, target, CastMode::Assignment);
-            }
-        }
-    }
-    cast_update_value(input, target, CastMode::RowUpdate)
+    use super::update_input::{cast_table_value, CastMode};
+    cast_table_value(input, field, target, CastMode::RowUpdate)
 }
 
 /// Apply matched values to one projected field. The projection may be a ROW
@@ -940,6 +928,7 @@ fn cast_row_update(
 /// leaves remain available from the read batch but are absent from this file.
 fn apply_field_updates(
     write_field: &DataField,
+    target: &ArrowDataType,
     path: &str,
     original: &ArrayRef,
     update_columns: &[String],
@@ -952,8 +941,7 @@ fn apply_field_updates(
         // Readers allow runtime NULLs and relax nested field nullability.
         // Restore the storage layout, validating only visible children,
         // before constructing a partial-column file with the table schema.
-        let target = crate::arrow::storage_arrow_type(write_field.data_type())?;
-        return super::write_batch_normalize::normalize_write_array(&updated, &target);
+        return super::write_batch_normalize::normalize_write_array(&updated, target);
     }
 
     let DataType::Row(row) = write_field.data_type() else {
@@ -969,10 +957,14 @@ fn apply_field_updates(
             message: format!("Expected ROW values for nested update '{path}'"),
             source: None,
         })?;
+    let ArrowDataType::Struct(fields) = target else {
+        unreachable!("ROW type must map to Arrow Struct")
+    };
     let children =
         row.fields()
             .iter()
-            .map(|child| {
+            .zip(fields)
+            .map(|(child, output)| {
                 let child_path = format!("{path}.{}", child.name());
                 let source_child = source.column_by_name(child.name()).ok_or_else(|| {
                     crate::Error::DataInvalid {
@@ -982,6 +974,7 @@ fn apply_field_updates(
                 })?;
                 apply_field_updates(
                     child,
+                    output.data_type(),
                     &child_path,
                     source_child,
                     update_columns,
@@ -990,21 +983,19 @@ fn apply_field_updates(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-    let ArrowDataType::Struct(fields) = crate::arrow::storage_arrow_type(write_field.data_type())?
-    else {
-        unreachable!("ROW type must map to Arrow Struct")
-    };
     let mut valid = (0..original.len())
         .map(|row| source.is_valid(row))
         .collect::<Vec<_>>();
     for &(offset, _, _) in matches {
         valid[offset] = true;
     }
-    let struct_array = StructArray::try_new(fields, children, Some(NullBuffer::from(valid)))
-        .map_err(|error| crate::Error::DataInvalid {
-            message: format!("Failed to build nested update '{path}': {error}"),
-            source: None,
-        })?;
+    let struct_array =
+        StructArray::try_new(fields.clone(), children, Some(NullBuffer::from(valid))).map_err(
+            |error| crate::Error::DataInvalid {
+                message: format!("Failed to build nested update '{path}': {error}"),
+                source: None,
+            },
+        )?;
     Ok(Arc::new(struct_array))
 }
 
@@ -1535,7 +1526,10 @@ impl DataEvolutionPartialWriter {
 
         let mut write_sets = Vec::new();
         if !normal_fields.is_empty() {
-            let schema = crate::arrow::build_storage_arrow_schema(&normal_fields)?;
+            let schema = crate::arrow::build_write_arrow_schema(
+                &normal_fields,
+                &core_options.file_format(),
+            )?;
             write_sets.push(PartialWriteSet {
                 kind: PartialFileKind::Normal,
                 target_file_size: core_options.target_file_size(),
@@ -1964,8 +1958,10 @@ mod tests {
             ),
         ])
         .unwrap();
+        let expected = crate::arrow::paimon_type_to_arrow(write_field.data_type()).unwrap();
         let result = apply_field_updates(
             &write_field,
+            &expected,
             "value",
             &original,
             &["value".into()],
@@ -1973,7 +1969,6 @@ mod tests {
             &[(0, 0, 0), (1, 0, 1)],
         )
         .unwrap();
-        let expected = crate::arrow::paimon_type_to_arrow(write_field.data_type()).unwrap();
         assert_eq!(result.data_type(), &expected);
         let result = result.as_any().downcast_ref::<StructArray>().unwrap();
         assert!(result.is_null(0));
@@ -1995,6 +1990,7 @@ mod tests {
         .unwrap();
         assert!(apply_field_updates(
             &write_field,
+            &expected,
             "value",
             &original,
             &["value".into()],

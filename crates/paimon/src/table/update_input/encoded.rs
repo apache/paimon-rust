@@ -30,7 +30,7 @@ use super::invalid;
 pub(in crate::table) fn construct_dictionary(
     array: &ArrayRef,
     target: &DataType,
-    convert: fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
+    convert: impl Fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
 ) -> crate::Result<ArrayRef> {
     let dictionary = array.as_any_dictionary();
     let keys = arrow_cast::cast(dictionary.keys(), &DataType::UInt64)
@@ -46,7 +46,7 @@ pub(super) fn construct_selected(
     array: &ArrayRef,
     indices: &UInt64Array,
     target: &DataType,
-    convert: fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
+    convert: impl Fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
 ) -> crate::Result<ArrayRef> {
     let mut selected = Vec::new();
     let restore = indices
@@ -86,7 +86,7 @@ pub(super) fn construct_selected(
 pub(in crate::table) fn construct_union(
     array: &ArrayRef,
     target: &DataType,
-    convert: fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
+    convert: impl Fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
 ) -> crate::Result<ArrayRef> {
     let input = array.as_any().downcast_ref::<UnionArray>().unwrap();
     construct_union_rows(input, 0..input.len(), target, convert)
@@ -96,7 +96,7 @@ fn construct_union_rows(
     input: &UnionArray,
     rows: impl ExactSizeIterator<Item = usize>,
     target: &DataType,
-    convert: fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
+    convert: impl Fn(&ArrayRef, &DataType) -> crate::Result<ArrayRef>,
 ) -> crate::Result<ArrayRef> {
     if rows.len() == 0 {
         return Ok(arrow_array::new_empty_array(target));

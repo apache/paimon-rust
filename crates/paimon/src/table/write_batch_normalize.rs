@@ -446,7 +446,10 @@ fn normalize_visible_array(
         // Arrow input is still a MapArray, including inside other collections.
         (DataType::Map(_, _), DataType::Map(expected_entries, _))
         | (DataType::Map(_, _), DataType::List(expected_entries))
-            if matches!(expected, DataType::Map(..)) || expected_entries.name() == "item" =>
+            if matches!(expected, DataType::Map(..))
+                || expected_entries
+                    .metadata()
+                    .contains_key(crate::arrow::ROW_MAP_ENTRIES) =>
         {
             let map = array.as_any().downcast_ref::<MapArray>().unwrap();
             let nulls = NullBuffer::union(map.nulls(), parent_nulls);

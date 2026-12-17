@@ -56,16 +56,9 @@ impl PostponeBucketPlan {
             )));
         }
 
-        let expected = crate::arrow::build_target_arrow_schema(&partition_fields)?;
+        let expected = crate::arrow::build_storage_arrow_schema(&partition_fields)?;
         let actual = batch.schema();
-        if !expected
-            .fields()
-            .iter()
-            .zip(actual.fields())
-            .all(|(expected, actual)| {
-                actual.name() == expected.name() && actual.data_type() == expected.data_type()
-            })
-        {
+        if !matches_plan_fields(&expected, &actual, &partition_fields)? {
             return Err(data_invalid(
                 "Postpone bucket plan partition fields do not match the table schema",
             ));
@@ -126,7 +119,7 @@ impl PostponeBucketPlan {
     /// A configured default is not an existing partition and is not exported.
     pub fn to_arrow(&self, schema: &TableSchema) -> Result<RecordBatch> {
         let partition_fields = schema.partition_fields();
-        let mut fields = crate::arrow::build_target_arrow_schema(&partition_fields)?
+        let mut fields = crate::arrow::build_storage_arrow_schema(&partition_fields)?
             .fields()
             .to_vec();
         fields.push(Arc::new(Field::new(
@@ -216,6 +209,27 @@ impl PostponeBucketPlan {
     }
 }
 
+// Plans and statistics carry the exact BinaryRow timestamp. Accept the
+// declared seconds layout of TIMESTAMP(0) produced by older workers too.
+pub(super) fn matches_plan_fields(
+    expected: &Schema,
+    actual: &Schema,
+    partitions: &[DataField],
+) -> Result<bool> {
+    for (i, field) in expected.fields().iter().enumerate() {
+        let input = actual.field(i);
+        if input.name() != field.name()
+            || (input.data_type() != field.data_type()
+                && (i >= partitions.len()
+                    || input.data_type()
+                        != &crate::arrow::paimon_type_to_arrow(partitions[i].data_type())?))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Decode the common partition prefix of plans and input statistics.
 pub(super) fn serialized_partition_columns(
     fields: &[DataField],
@@ -233,7 +247,7 @@ pub(super) fn serialized_partition_columns(
             Ok(row)
         })
         .collect::<Result<Vec<_>>>()?;
-    let schema = crate::arrow::build_target_arrow_schema(fields)?;
+    let schema = crate::arrow::build_storage_arrow_schema(fields)?;
     fields
         .iter()
         .enumerate()
@@ -241,7 +255,12 @@ pub(super) fn serialized_partition_columns(
             let arrays = rows
                 .iter()
                 .map(|row| {
-                    crate::arrow::partition::partition_array(row, index, field.data_type(), 1)
+                    crate::arrow::partition::storage_partition_array(
+                        row,
+                        index,
+                        field.data_type(),
+                        1,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             if arrays.is_empty() {

@@ -315,8 +315,15 @@ impl FormatTableWriter {
         for (index, field) in expected.iter().enumerate() {
             let given = actual.field(index);
             if field.name() == given.name() && field.data_type() != given.data_type() {
-                let logical = self.table.schema().fields()[index].data_type();
-                if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical)? {
+                let logical = &self.table.schema().fields()[index];
+                if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical.data_type())?
+                    || self.extension.ends_with(".row")
+                        && (logical.needs_map_layout()
+                            || given.data_type()
+                                == &crate::arrow::paimon_type_to_arrow_for_read(
+                                    logical.data_type(),
+                                )?)
+                {
                     let columns = normalized.get_or_insert_with(|| batch.columns().to_vec());
                     columns[index] = super::write_batch_normalize::normalize_write_field(
                         batch.column(index),

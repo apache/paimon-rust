@@ -145,19 +145,6 @@ impl TableSchema {
         self
     }
 
-    pub(crate) fn inherit_row_maps(&mut self, schema: &TableSchema) {
-        DataField::bind_row_maps(&schema.fields, &mut self.fields);
-    }
-
-    pub(crate) fn needs_row_map_history(&self) -> bool {
-        self.id > 0
-            && self.core_options().file_format() == "row"
-            && self
-                .fields
-                .iter()
-                .any(|f| any_map(&f.typ, |m| !m.row_nullable_key))
-    }
-
     /// Convert this `TableSchema` into a [`Schema`], preserving field IDs,
     /// partition keys, primary keys, options, and comment.
     ///
@@ -664,75 +651,60 @@ impl TableSchema {
                     };
                     let owner = &field_names[..field_names.len() - depth];
                     let (fields, name) = column_parent(&mut fields, owner)?;
-                    if field_names.len() > 1 {
-                        // Rebuilding a nested ROW validates its names immediately.
-                        // Top-level names are validated after all changes.
-                        if owner.len() > 1 {
-                            validate_field_name(&new_name)?;
-                        }
-                        let idx = column_index(fields, name, owner)?;
-                        if field_index(fields, &new_name).is_some() {
-                            let mut target = field_names;
-                            *target.last_mut().unwrap() = new_name;
-                            return Err(crate::Error::ColumnAlreadyExist {
-                                full_name: full_name.to_string(),
-                                column: target.join("."),
+                    let top_level = field_names.len() == 1;
+                    if top_level {
+                        if new_schema.partition_keys.iter().any(|k| k == name) {
+                            return Err(crate::Error::Unsupported {
+                                message: format!("Cannot rename partition column: [{name}]"),
                             });
                         }
-                        if owner.len() == 1 {
-                            renamed_collections.insert(name.to_owned());
-                        }
-                        fields[idx].name = new_name;
-                        continue;
+                        assert_not_updating_primary_key_index_column(self, name, "rename")?;
+                    } else if owner.len() > 1 {
+                        // Java rebuilds nested ROWs immediately. Top-level
+                        // names are validated after the whole ALTER.
+                        validate_field_name(&new_name)?;
                     }
-                    // Existing partition data is laid out with the old key name
-                    // in paths and metadata; renaming would break resolution.
-                    if new_schema.partition_keys.iter().any(|k| k == name) {
-                        return Err(crate::Error::Unsupported {
-                            message: format!("Cannot rename partition column: [{name}]"),
-                        });
-                    }
-                    assert_not_updating_primary_key_index_column(self, name, "rename")?;
-                    let idx =
-                        field_index(fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
-                    if fields[idx].data_type().is_blob_file_field() {
+                    let idx = column_index(fields, name, owner)?;
+                    if top_level && fields[idx].data_type().is_blob_file_field() {
                         return Err(crate::Error::Unsupported {
                             message: format!("Cannot rename BLOB column: [{name}]"),
                         });
                     }
-                    if new_name != name && field_index(fields, &new_name).is_some() {
+                    if field_index(fields, &new_name).is_some() {
+                        let mut target = field_names;
+                        *target.last_mut().unwrap() = new_name;
                         return Err(crate::Error::ColumnAlreadyExist {
                             full_name: full_name.to_string(),
-                            column: new_name,
+                            column: target.join("."),
                         });
                     }
-                    if name != new_name {
-                        if let Some(sequence_fields) = &mut renamed_sequence_fields {
-                            rename_in_keys(sequence_fields, name, &new_name);
-                        } else {
-                            let core_options = new_schema.core_options();
-                            let sequence_fields = core_options.sequence_fields();
-                            if sequence_fields.contains(&name) {
-                                let mut sequence_fields = sequence_fields
-                                    .into_iter()
-                                    .map(str::to_owned)
-                                    .collect::<Vec<_>>();
-                                rename_in_keys(&mut sequence_fields, name, &new_name);
-                                renamed_sequence_fields = Some(sequence_fields);
-                            }
+                    fields[idx].name = new_name.clone();
+                    if !top_level {
+                        if owner.len() == 1 {
+                            renamed_collections.insert(name.to_owned());
                         }
-                        // Preserve the spelling of renamed entries that still resolve to the same field.
-                        if let Some(value) = new_schema.options.get(SEQUENCE_FIELD_OPTION) {
-                            let entries = renamed_sequence_entries.get_or_insert_with(|| {
-                                value.split(',').map(str::to_owned).collect()
-                            });
-                            rename_in_keys(entries, name, &new_name);
+                        continue;
+                    }
+                    if let Some(sequence_fields) = &mut renamed_sequence_fields {
+                        rename_in_keys(sequence_fields, name, &new_name);
+                    } else {
+                        let core_options = new_schema.core_options();
+                        let sequence_fields = core_options.sequence_fields();
+                        if sequence_fields.contains(&name) {
+                            let mut sequence_fields = sequence_fields
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>();
+                            rename_in_keys(&mut sequence_fields, name, &new_name);
+                            renamed_sequence_fields = Some(sequence_fields);
                         }
                     }
-                    fields[idx] = fields[idx].clone().with_name(new_name.clone());
+                    // Preserve the spelling of renamed entries that still resolve to the same field.
+                    if let Some(value) = new_schema.options.get(SEQUENCE_FIELD_OPTION) {
+                        let entries = renamed_sequence_entries
+                            .get_or_insert_with(|| value.split(',').map(str::to_owned).collect());
+                        rename_in_keys(entries, name, &new_name);
+                    }
                     key_renames.insert(name.to_string(), new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
                     // Keep parsed names through the whole ALTER. A temporary name may
@@ -1015,11 +987,12 @@ impl TableSchema {
         // SchemaValidation.validateFieldsPrefix sees the final ALTER result.
         // Do not reject unrelated options from older tables.
         for name in renamed_collections {
-            if field_index(&fields, &name).is_none()
+            if name != "default-aggregate-function"
+                && field_index(&fields, &name).is_none()
                 && new_schema.options.keys().any(|key| {
                     key.strip_prefix("fields.")
-                        .and_then(|rest| rest.split_once('.'))
-                        .is_some_and(|(names, _)| names.split(',').any(|field| field == name))
+                        .and_then(|rest| rest.split('.').next())
+                        .is_some_and(|names| names.split(',').any(|field| field == name))
                 })
             {
                 return Err(crate::Error::ConfigInvalid {
@@ -1821,8 +1794,7 @@ fn bind_row_maps(target: &mut DataType, source: &DataType, value: Option<&arrow_
     match (target, source) {
         (DataType::Map(to), DataType::Map(from)) => {
             let entries = value.map(|v| v.child_data()[0].child_data());
-            to.row_nullable_key |=
-                from.row_nullable_key || entries.is_some_and(|e| e[0].null_count() > 0);
+            to.row_nullable_key |= entries.map_or(from.row_nullable_key, |e| e[0].null_count() > 0);
             bind_row_maps(&mut to.key_type, from.key_type(), entries.map(|e| &e[0]));
             bind_row_maps(
                 &mut to.value_type,
@@ -1873,6 +1845,35 @@ pub struct DataField {
 }
 
 impl DataField {
+    pub(crate) fn needs_map_layout(&self) -> bool {
+        any_map(&self.typ, |m| !m.row_nullable_key)
+    }
+
+    // Physical MAPs in file order, including MAP keys and values nested
+    // in collections. Only their key nullability is layout dependent.
+    pub(crate) fn visit_map_keys(&mut self, f: &mut impl FnMut(&mut bool)) {
+        fn visit(ty: &mut DataType, f: &mut impl FnMut(&mut bool)) {
+            match ty {
+                DataType::Map(map) => {
+                    f(&mut map.row_nullable_key);
+                    visit(&mut map.key_type, f);
+                    visit(&mut map.value_type, f);
+                }
+                DataType::Array(array) => visit(&mut array.element_type, f),
+                DataType::Row(row) => row
+                    .fields
+                    .iter_mut()
+                    .for_each(|field| field.visit_map_keys(f)),
+                _ => {}
+            }
+        }
+        visit(&mut self.typ, f);
+    }
+
+    pub(crate) fn observe_map_keys(&mut self, source: &DataField, value: &arrow_data::ArrayData) {
+        bind_row_maps(&mut self.typ, &source.typ, Some(value));
+    }
+
     pub(crate) fn bind_row_maps(sources: &[DataField], fields: &mut [DataField]) {
         for old in sources
             .iter()
@@ -3711,6 +3712,16 @@ mod tests {
             assert!(
                 matches!(table.apply_changes(vec![rename("x")]), Err(crate::Error::ConfigInvalid { message }) if message.contains("Field v"))
             );
+            assert!(matches!(
+                table.apply_changes(vec![SchemaChange::rename_column("v".into(), "v".into())]),
+                Err(crate::Error::ColumnAlreadyExist { .. })
+            ));
+            let mut bare = table.clone();
+            bare.options = HashMap::from([("fields.v".into(), "true".into())]);
+            assert!(matches!(
+                bare.apply_changes(vec![rename("x")]),
+                Err(crate::Error::ConfigInvalid { .. })
+            ));
             let direct = table
                 .apply_changes(vec![SchemaChange::rename_column("v".into(), "x".into())])
                 .unwrap();

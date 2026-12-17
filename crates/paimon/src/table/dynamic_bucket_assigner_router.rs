@@ -107,8 +107,8 @@ impl DynamicBucketAssignerRouter {
         let key_indices = indices(&keys)?;
         let partition_fields = schema.partition_fields();
         Ok(Self {
-            arrow_schema: crate::arrow::build_target_arrow_schema(&fields)?,
-            partition_schema: crate::arrow::build_target_arrow_schema(&partition_fields)?,
+            arrow_schema: crate::arrow::build_storage_arrow_schema(&fields)?,
+            partition_schema: crate::arrow::build_storage_arrow_schema(&partition_fields)?,
             fields,
             partition_fields,
             partition_indices,

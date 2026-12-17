@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    cast::AsArray, new_null_array, types::Int32Type, Array, ArrayRef, Int32Array, RecordBatch,
-    TimestampMillisecondArray, TimestampSecondArray,
+    cast::AsArray, new_null_array, types::Int32Type, Array, ArrayRef, Int32Array, Int64Array,
+    ListArray, RecordBatch, TimestampMillisecondArray, TimestampSecondArray,
 };
 use futures::TryStreamExt;
 use paimon::{
@@ -30,9 +30,12 @@ use paimon::{
     common::Options,
     spec::{
         ArrayType, DataField, DataType, IntType, LocalZonedTimestampType, MapType, RowType, Schema,
-        SchemaBuilder, SchemaChange, TimestampType,
+        SchemaBuilder, SchemaChange, TableSchema, TimestampType,
     },
-    table::{BucketRouter, ReadBuilder, Table, TableCommit},
+    table::{
+        BucketRouter, DynamicBucketAssignerRouter, PostponeBucketPlan, PostponeBucketPlanner,
+        ReadBuilder, Table, TableCommit, UpdateAssignment,
+    },
     Result,
 };
 
@@ -209,6 +212,68 @@ async fn postpone_routes_timestamp_bucket_keys_and_planned_partitions() -> Resul
     Ok(())
 }
 
+#[test]
+fn postpone_plan_keeps_partition_milliseconds_and_accepts_legacy_seconds() -> Result<()> {
+    for ltz in [false, true] {
+        let schema = TableSchema::new(
+            0,
+            &columns(timestamp(ltz))
+                .partition_keys(["v"])
+                .primary_key(["id", "v"])
+                .option("bucket", "-2")
+                .build()?,
+        );
+        let mut planner = PostponeBucketPlanner::new(&schema, Default::default())?;
+        // Grouping the partitions by whole second would merge the first two.
+        let input = batch(1, millis(vec![7000, 7123, -123], ltz));
+        let stats = planner.input_statistics(&input)?;
+        let plan = planner.plan(&stats)?.to_arrow(&schema)?;
+        assert_eq!(plan.num_rows(), 3);
+        let route = |plan| {
+            BucketRouter::new(&schema)?
+                .with_bucket_plan(plan)?
+                .route(&input)
+        };
+        route(PostponeBucketPlan::from_arrow(&schema, &plan)?)?;
+
+        let stats = RecordBatch::try_from_iter([
+            ("v", seconds(9, ltz)),
+            ("row_count", Arc::new(Int64Array::from(vec![1]))),
+            ("data_size", Arc::new(Int64Array::from(vec![8]))),
+        ])
+        .unwrap();
+        planner.plan(&stats)?;
+        let plan = RecordBatch::try_from_iter([
+            ("v", seconds(7, ltz)),
+            ("total_buckets", Arc::new(Int32Array::from(vec![1]))),
+        ])
+        .unwrap();
+        PostponeBucketPlan::from_arrow(&schema, &plan)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_router_accepts_the_scanned_partition_and_key() -> Result<()> {
+    for schema in [
+        columns(timestamp(false))
+            .partition_keys(["v"])
+            .primary_key(["id", "v"]),
+        columns(timestamp(false)).primary_key(["v"]),
+    ] {
+        let fixture = Fixture::new(schema.option("bucket", "-1")).await?;
+        let table = fixture.table().await?;
+        let router = DynamicBucketAssignerRouter::new(table.schema(), 2, 2)?;
+        let input = batch(1, seconds(7, false));
+        write(&table, &input).await?;
+        assert_eq!(
+            router.route(&input)?.assigners,
+            router.route(&read(&table).await?[0])?.assigners
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fixed_router_accepts_declared_and_scanned_timestamp_columns() -> Result<()> {
     for ltz in [false, true] {
@@ -237,20 +302,21 @@ async fn fixed_router_accepts_declared_and_scanned_timestamp_columns() -> Result
     Ok(())
 }
 
+fn evolution(ty: DataType) -> SchemaBuilder {
+    columns(ty)
+        .option("bucket", "-1")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+}
+
 #[tokio::test]
 async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> {
     for ltz in [false, true] {
-        let fixture = Fixture::new(
-            columns(timestamp(ltz))
-                .option("bucket", "-1")
-                .option("row-tracking.enabled", "true")
-                .option("data-evolution.enabled", "true"),
-        )
-        .await?;
+        let fixture = Fixture::new(evolution(timestamp(ltz))).await?;
         let table = fixture.table().await?;
         write(
             &table,
-            &batch(1, millis(vec![7000, 8000, 9000, 10123], ltz)),
+            &batch(1, millis(vec![7000, 8000, 9000, 10000, 10123], ltz)),
         )
         .await?;
         let rows = collect(
@@ -263,7 +329,8 @@ async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> 
         update.with_update_type(vec!["v".to_owned()])?;
         let updates = [
             seconds(9, ltz),
-            Arc::new(arrow_array::Int64Array::from(vec![11])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![11])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![12])),
             millis(vec![12345], ltz),
         ]
         .into_iter()
@@ -277,8 +344,108 @@ async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> 
         TableCommit::new(table.clone(), "update".into())
             .commit(messages)
             .await?;
-        assert_eq!(timestamps(&table).await?, [9000, 10123, 11000, 12345]);
+        assert_eq!(
+            timestamps(&table).await?,
+            [9000, 10123, 11000, 12000, 12345]
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upsert_and_predicate_update_accept_their_own_timestamps() -> Result<()> {
+    let fixture = Fixture::new(evolution(timestamp(false))).await?;
+    let table = fixture.table().await?;
+    write(&table, &batch(1, seconds(7, false))).await?;
+    let commit = TableCommit::new(table.clone(), "update".into());
+    // Matching uses the same unit on both sides. A miss appends a scanned column.
+    for (key, field, value) in [
+        ("v", "id", seconds(7, false)),
+        ("id", "v", millis(vec![7123], false)),
+    ] {
+        let mut update = table.new_write_builder().new_update()?;
+        update.with_update_type(vec![field.into()])?;
+        let id = if key == "v" { 2 } else { 3 };
+        let messages = update
+            .upsert_by_arrow_with_key(vec![batch(id, value)], vec![key.into()])
+            .await?;
+        commit.commit(messages).await?;
+    }
+    let mut update = table.new_write_builder().new_update()?;
+    update.with_update_type(vec!["v".into()])?;
+    let identity = UpdateAssignment::Function(Arc::new(|rows| {
+        Ok(rows
+            .iter()
+            .map(|b| b.column_by_name("v").unwrap().clone())
+            .collect())
+    }));
+    let messages = update
+        .update_by_predicate(None, vec![("v".into(), identity)], vec!["v".into()])
+        .await?;
+    commit.commit(messages).await?;
+    assert_eq!(timestamps(&table).await?, [7000, 7123]);
+    let mut ids = read(&table)
+        .await?
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3]);
+    Ok(())
+}
+
+async fn update_first_row(table: &Table, value: ArrayRef) -> Result<()> {
+    let rows = collect(table.new_read_builder().with_projection(&["_ROW_ID"])?).await?;
+    let input =
+        RecordBatch::try_from_iter([("v", value), ("_ROW_ID", rows[0].column(0).slice(0, 1))])
+            .unwrap();
+    let mut update = table.new_write_builder().new_update()?;
+    update.with_update_type(vec!["v".into()])?;
+    let messages = update.update_by_arrow_with_row_id(vec![input]).await?;
+    TableCommit::new(table.clone(), "update".into())
+        .commit(messages)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn row_update_can_introduce_the_first_null_map_key() -> Result<()> {
+    let fixture = Fixture::new(evolution(map()).option("file.format", "row")).await?;
+    let table = fixture.table().await?;
+    let ordinary = row_seed(map(), "{2 -> 2}").await?;
+    write(&table, &read(&ordinary.table().await?).await?[0]).await?;
+    let source = row_seed(map(), "{null -> 7}").await?;
+    let value = read(&source.table().await?).await?[0].column(1).clone();
+    update_first_row(&table, value).await?;
+    assert_eq!(map_entry(read(&table).await?[0].column(1)), Some((None, 7)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn row_partial_update_preserves_nulls_in_untouched_rows() -> Result<()> {
+    let ty = DataType::Array(ArrayType::new(int().copy_with_nullable(false)?));
+    let fixture = Fixture::new(evolution(ty).option("file.format", "row")).await?;
+    let table = fixture.table().await?;
+    let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1)]),
+        Some(vec![None, Some(3)]),
+    ]);
+    write(&table, &batch(1, Arc::new(values))).await?;
+    let value = ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![Some(2)])]);
+    update_first_row(&table, Arc::new(value)).await?;
+    let rows = read(&table).await?;
+    let actual = rows[0]
+        .column(1)
+        .as_list::<i32>()
+        .values()
+        .as_primitive::<Int32Type>();
+    assert_eq!(actual.iter().collect::<Vec<_>>(), [Some(2), None, Some(3)]);
     Ok(())
 }
 
@@ -362,7 +529,15 @@ async fn old_map_defaults_survive_alter_and_compaction() -> Result<()> {
             .unwrap();
         let pinned = reopened.copy_with_resolved_snapshot(&snapshot).await?;
         assert_eq!(pinned.schema().id(), table.schema().id());
-        for view in [&pinned, &reopened] {
+        let schema = serde_json::from_value(serde_json::to_value(table.schema()).unwrap()).unwrap();
+        let resolved = Table::from_resolved_schema(
+            table.file_io().clone(),
+            table.identifier().clone(),
+            table.location().to_owned(),
+            schema,
+            "main",
+        )?;
+        for view in [&pinned, &reopened, &resolved] {
             let mut values = Vec::new();
             for b in read(view).await? {
                 let ids = b.column(0).as_primitive::<Int32Type>();
@@ -385,6 +560,74 @@ async fn old_map_defaults_survive_alter_and_compaction() -> Result<()> {
             4
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_map_default_keeps_ordinary_arrow_map() -> Result<()> {
+    let fixture = Fixture::new(
+        columns(map())
+            .option("file.format", "row")
+            .option("bucket", "-1"),
+    )
+    .await?;
+    fixture.set_default(Some("{null -> 7}")).await?;
+    let table = fixture.set_default(Some("{1 -> 9}")).await?;
+    write_null(&table, 1).await?;
+    let rows = read(&table).await?;
+    assert_eq!(rows[0].column(1).as_map().keys().null_count(), 0);
+    let target = table.copy_with_options([("file.format".into(), "parquet".into())].into());
+    write(&target, &rows[0]).await
+}
+
+#[tokio::test]
+async fn row_keys_do_not_depend_on_schema_defaults_or_current_format() -> Result<()> {
+    // Explicit values can contain a NULL key even without a current or former default.
+    let source = row_seed(map(), "{null -> 7}").await?;
+    let batch = read(&source.table().await?).await?;
+    let external = Fixture::new(
+        columns(map())
+            .option("type", "format-table")
+            .option("file.format", "row"),
+    )
+    .await?;
+    let external = external.table().await?;
+    write(&external, &batch[0]).await?;
+    assert_eq!(
+        map_entry(read(&external).await?[0].column(1)),
+        Some((None, 7))
+    );
+
+    let fixture = Fixture::new(
+        columns(map())
+            .option("file.format", "row")
+            .option("bucket", "-1")
+            .option("write-only", "true"),
+    )
+    .await?;
+    write(&fixture.table().await?, &batch[0]).await?;
+    fixture
+        .catalog
+        .alter_table(
+            &fixture.id,
+            vec![
+                SchemaChange::set_option("file.format".into(), "parquet".into()),
+                SchemaChange::update_column_default_value("v".into(), Some("{1 -> 9}".into())),
+            ],
+            false,
+        )
+        .await?;
+    let table = fixture.table().await?;
+    write_null(&table, 2).await?;
+    let rows = read(&table).await?;
+    let mut values = Vec::new();
+    for row in rows {
+        for i in 0..row.num_rows() {
+            values.push(map_entry(&row.column(1).slice(i, 1)));
+        }
+    }
+    values.sort_unstable();
+    assert_eq!(values, [Some((None, 7)), Some((Some(1), 9))]);
     Ok(())
 }
 

@@ -1112,9 +1112,6 @@ impl Table {
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
         let schema = self.schema_manager.schema(id).await?;
         self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
-        self.schema_manager
-            .load_row_maps(&mut self.schema, None)
-            .await;
         Ok(())
     }
 
