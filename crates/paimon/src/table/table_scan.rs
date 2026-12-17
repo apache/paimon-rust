@@ -8704,6 +8704,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn latest_delta_uses_only_the_head_append_for_rows_and_files() {
+        let table = scan_stats_test_table("memory:/latest_delta");
+        setup_scan_stats_dirs(&table).await;
+        let view =
+            table.copy_with_options(HashMap::from([("scan.mode".into(), "LATEST-DELTA".into())]));
+        let scan = view.new_read_builder().new_scan();
+        let rows = scan.plan().await.unwrap();
+        assert!(rows.splits().is_empty());
+        assert_eq!(rows.snapshot_id(), None);
+        assert_eq!(scan.plan_files().await.unwrap().snapshot_id(), None);
+        let commit = TableCommit::new(table.clone(), "delta".into());
+        let messages = |id| {
+            vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                vec![stats_test_file(&format!("{id}.parquet"), id, id)],
+            )]
+        };
+        for id in 1..=2 {
+            commit.commit(messages(id)).await.unwrap();
+            let rows = scan.plan().await.unwrap();
+            let files = scan.plan_files().await.unwrap();
+            assert_eq!(rows.snapshot_id(), Some(i64::from(id)));
+            assert_eq!(files.snapshot_id(), Some(i64::from(id)));
+            assert_eq!(files.files().len(), 1);
+            assert_eq!(files.files()[0].file().file_name, format!("{id}.parquet"));
+            assert_eq!(rows.splits().len(), 1);
+            assert!(rows.splits()[0].is_streaming());
+            assert_eq!(rows.splits()[0].data_files().len(), 1);
+            assert_eq!(
+                rows.splits()[0].data_files()[0].file_name,
+                format!("{id}.parquet")
+            );
+        }
+        commit.overwrite(messages(3), None).await.unwrap();
+        let rows = scan.plan().await.unwrap();
+        let files = scan.plan_files().await.unwrap();
+        assert_eq!(rows.snapshot_id(), Some(3));
+        assert_eq!(files.snapshot_id(), Some(3));
+        assert!(rows.splits().is_empty() && files.files().is_empty());
+    }
+
+    #[tokio::test]
     async fn batch_snapshot_and_tag_windows_select_the_same_events_in_both_plans() {
         let table = scan_stats_test_table("memory:/snapshot_windows");
         setup_scan_stats_dirs(&table).await;

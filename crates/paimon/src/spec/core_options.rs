@@ -158,6 +158,7 @@ const INCREMENTAL_BETWEEN_OPTION: &str = "incremental-between";
 const INCREMENTAL_BETWEEN_TIMESTAMP_OPTION: &str = "incremental-between-timestamp";
 const INCREMENTAL_TO_AUTO_TAG_OPTION: &str = "incremental-to-auto-tag";
 const INCREMENTAL_BETWEEN_SCAN_MODE_OPTION: &str = "incremental-between-scan-mode";
+const INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION: &str = "incremental-between-tag-to-snapshot";
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
 pub(crate) const SCAN_BUCKET_OPTION: &str = "scan.bucket";
@@ -616,6 +617,18 @@ impl<'a> CoreOptions<'a> {
                 });
             }
             match key {
+                SCAN_MODE_OPTION => {
+                    for option in [
+                        INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
+                        INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
+                    ] {
+                        if self.options.contains_key(option) {
+                            return Err(invalid(format!(
+                                "scan.mode=latest-delta cannot be used with {option}"
+                            )));
+                        }
+                    }
+                }
                 INCREMENTAL_TO_AUTO_TAG_OPTION => {
                     return Err(crate::Error::Unsupported {
                         message: format!("Scan option '{key}' is not supported"),
@@ -642,7 +655,7 @@ impl<'a> CoreOptions<'a> {
                     message: "Full-snapshot startup modes require a Paimon table".into(),
                 });
             }
-            "latest" | "latest-full" | "full" => &[],
+            "latest" | "latest-full" | "full" | "latest-delta" => &[],
             "incremental" => &[
                 INCREMENTAL_BETWEEN_OPTION,
                 INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
@@ -687,7 +700,13 @@ impl<'a> CoreOptions<'a> {
         self.parse_i64_option(SCAN_CREATION_TIME)
     }
 
-    /// Whether a batch scan requests changes between two bounds, including
+    pub(crate) fn latest_delta(&self) -> bool {
+        self.options
+            .get(SCAN_MODE_OPTION)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("latest-delta"))
+    }
+
+    /// Whether a batch scan requests changes from the latest commit or an interval, including
     /// malformed windows that must be reported by the scanner.
     pub fn has_incremental_scan(&self) -> bool {
         self.incremental_scan_option().is_some()
@@ -701,6 +720,7 @@ impl<'a> CoreOptions<'a> {
         ]
         .into_iter()
         .find(|key| self.options.contains_key(*key))
+        .or_else(|| self.latest_delta().then_some(SCAN_MODE_OPTION))
     }
 
     /// Returns the configured incremental or creation-time scan option key.
@@ -749,7 +769,7 @@ impl<'a> CoreOptions<'a> {
 
     /// Java reads this boolean only after both bounds resolve to tags.
     pub(crate) fn incremental_between_tag_to_snapshot(&self) -> crate::Result<bool> {
-        const KEY: &str = "incremental-between-tag-to-snapshot";
+        const KEY: &str = INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION;
         match self.options.get(KEY) {
             None => Ok(false),
             Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
@@ -4412,12 +4432,34 @@ mod tests {
         let ok = HashMap::from([("scan.mode".to_string(), "default".to_string())]);
         assert!(CoreOptions::new(&ok).validate_scan_options().is_ok());
         // unimplemented modes Unsupported
-        for mode in ["compacted-full", "latest-delta", "unknown"] {
+        for mode in ["compacted-full", "unknown"] {
             let bad = HashMap::from([("scan.mode".to_string(), mode.to_string())]);
             let err = CoreOptions::new(&bad).validate_scan_options().unwrap_err();
             assert!(
                 matches!(err, crate::Error::Unsupported { message } if message.contains("scan.mode")),
                 "scan.mode={mode} should be Unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_delta_rejects_companion_options() {
+        for key in SCAN_SELECTORS
+            .iter()
+            .copied()
+            .filter(|k| *k != SCAN_MODE_OPTION)
+            .chain([
+                INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
+                INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
+            ])
+        {
+            let options = HashMap::from([
+                ("scan.mode".into(), "latest-delta".into()),
+                (key.into(), "1".into()),
+            ]);
+            assert!(
+                CoreOptions::new(&options).validate_scan_options().is_err(),
+                "{key}"
             );
         }
     }
