@@ -384,6 +384,7 @@ pub(crate) struct VectorSearchState {
     pub filter: Option<Predicate>,
     pub row_range: Option<(i64, i64)>,
     pub include_row_ids: Option<roaring::RoaringTreemap>,
+    pub distance_range: Option<paimon::table::VectorDistanceRange>,
     pub distance_metric: Option<String>,
     // Optional column projection applied by `execute_read` (plus the always-appended
     // `__paimon_search_score`). `None` materializes every user column.
