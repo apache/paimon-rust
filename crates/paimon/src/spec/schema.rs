@@ -102,8 +102,7 @@ impl<'de> Deserialize<'de> for TableSchema {
             options,
             comment: stored.comment,
             time_millis: stored.time_millis,
-        }
-        .with_map_layouts())
+        })
     }
 }
 
@@ -128,21 +127,6 @@ impl TableSchema {
             comment: schema.comment().map(|s| s.to_string()),
             time_millis: chrono::Utc::now().timestamp_millis(),
         }
-        .with_map_layouts()
-    }
-
-    // Only a MAP containing a NULL key needs a list of pairs in Arrow.
-    // The physical layout never enters schema JSON.
-    fn with_map_layouts(mut self) -> Self {
-        if self.core_options().file_format() == "row" {
-            for field in self.fields.iter_mut().filter(|f| any_map(&f.typ, |_| true)) {
-                if let Some(value) = crate::table::row_map_default(field) {
-                    let source = field.typ.clone();
-                    bind_row_maps(&mut field.typ, &source, Some(&value.to_data()));
-                }
-            }
-        }
-        self
     }
 
     /// Convert this `TableSchema` into a [`Schema`], preserving field IDs,
@@ -290,7 +274,7 @@ impl TableSchema {
         self.retain_immutable_options(&mut extra);
         let mut new_schema = self.clone();
         new_schema.options.extend(extra);
-        new_schema.with_map_layouts()
+        new_schema
     }
 
     /// REST returns a Schema without its creation timestamp. Independently
@@ -357,7 +341,7 @@ impl TableSchema {
     pub fn copy_with_replaced_options(&self, options: HashMap<String, String>) -> Self {
         let mut new_schema = self.clone();
         new_schema.options = options;
-        new_schema.with_map_layouts()
+        new_schema
     }
 
     /// Validate the structural invariants of an externally supplied, already
@@ -1047,7 +1031,7 @@ impl TableSchema {
             &new_schema.primary_keys,
             &new_schema.options,
         )?;
-        Ok(new_schema.with_map_layouts())
+        Ok(new_schema)
     }
 
     pub fn comment(&self) -> Option<&str> {
@@ -1777,54 +1761,6 @@ pub(crate) fn is_row_tracking_column(name: &str) -> bool {
 /// Must match Java Paimon's `SpecialFields.ROW_KIND` (Integer.MAX_VALUE - 4).
 pub const ROW_KIND_FIELD_ID: i32 = i32::MAX - 4;
 
-fn any_map(ty: &DataType, predicate: fn(&MapType) -> bool) -> bool {
-    match ty {
-        DataType::Map(m) => {
-            predicate(m) || any_map(m.key_type(), predicate) || any_map(m.value_type(), predicate)
-        }
-        DataType::Array(a) => any_map(a.element_type(), predicate),
-        DataType::Row(r) => r.fields().iter().any(|f| any_map(&f.typ, predicate)),
-        _ => false,
-    }
-}
-
-// Bind the same MAP nodes when a projected or historical schema has
-// reordered, renamed or dropped fields. ROW children match by field ID.
-fn bind_row_maps(target: &mut DataType, source: &DataType, value: Option<&arrow_data::ArrayData>) {
-    match (target, source) {
-        (DataType::Map(to), DataType::Map(from)) => {
-            let entries = value.map(|v| v.child_data()[0].child_data());
-            to.row_nullable_key |= entries.map_or(from.row_nullable_key, |e| e[0].null_count() > 0);
-            bind_row_maps(&mut to.key_type, from.key_type(), entries.map(|e| &e[0]));
-            bind_row_maps(
-                &mut to.value_type,
-                from.value_type(),
-                entries.map(|e| &e[1]),
-            );
-        }
-        (DataType::Array(to), DataType::Array(from)) => {
-            bind_row_maps(
-                &mut to.element_type,
-                from.element_type(),
-                value.map(|v| &v.child_data()[0]),
-            );
-        }
-        (DataType::Row(to), DataType::Row(from)) => {
-            for field in &mut to.fields {
-                if let Some((i, old)) = from
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.id == field.id)
-                {
-                    bind_row_maps(&mut field.typ, &old.typ, value.map(|v| &v.child_data()[i]));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// A field in a Paimon table schema.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -1845,46 +1781,6 @@ pub struct DataField {
 }
 
 impl DataField {
-    pub(crate) fn needs_map_layout(&self) -> bool {
-        any_map(&self.typ, |m| !m.row_nullable_key)
-    }
-
-    // Physical MAPs in file order, including MAP keys and values nested
-    // in collections. Only their key nullability is layout dependent.
-    pub(crate) fn visit_map_keys(&mut self, f: &mut impl FnMut(&mut bool)) {
-        fn visit(ty: &mut DataType, f: &mut impl FnMut(&mut bool)) {
-            match ty {
-                DataType::Map(map) => {
-                    f(&mut map.row_nullable_key);
-                    visit(&mut map.key_type, f);
-                    visit(&mut map.value_type, f);
-                }
-                DataType::Array(array) => visit(&mut array.element_type, f),
-                DataType::Row(row) => row
-                    .fields
-                    .iter_mut()
-                    .for_each(|field| field.visit_map_keys(f)),
-                _ => {}
-            }
-        }
-        visit(&mut self.typ, f);
-    }
-
-    pub(crate) fn observe_map_keys(&mut self, source: &DataField, value: &arrow_data::ArrayData) {
-        bind_row_maps(&mut self.typ, &source.typ, Some(value));
-    }
-
-    pub(crate) fn bind_row_maps(sources: &[DataField], fields: &mut [DataField]) {
-        for old in sources
-            .iter()
-            .filter(|f| any_map(&f.typ, |m| m.row_nullable_key))
-        {
-            if let Some(field) = fields.iter_mut().find(|f| f.id == old.id) {
-                bind_row_maps(&mut field.typ, &old.typ, None);
-            }
-        }
-    }
-
     pub fn new(id: i32, name: String, typ: DataType) -> Self {
         Self {
             id,

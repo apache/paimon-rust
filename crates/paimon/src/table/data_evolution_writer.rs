@@ -408,7 +408,7 @@ impl DataEvolutionWriter {
                     file_range.first_row_id,
                     file_range.last_row_id,
                 )]);
-                let read = rb.new_read()?.for_partial_update();
+                let read = rb.new_read()?.for_update();
 
                 // Base + partial-column files share row-id ranges, so physical
                 // row counts overcount the group's logical rows.

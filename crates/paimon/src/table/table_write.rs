@@ -1208,19 +1208,6 @@ impl TableWrite {
         let mut normalized_fields = Vec::with_capacity(actual_field_count);
         for (index, expected_field) in expected_schema.fields().iter().enumerate() {
             let actual_field = actual_schema.field(index);
-            // A list of pairs returned by a .row scan can only stand in
-            // for the same MAP, including after ALTER drops and reuses a name.
-            if matches!(expected_field.data_type(), arrow_schema::DataType::List(child)
-                if child.metadata().contains_key(crate::arrow::ROW_MAP_ENTRIES))
-                && matches!(actual_field.data_type(), arrow_schema::DataType::List(_))
-                && crate::arrow::arrow_field_id(actual_field)
-                    .is_some_and(|id| Some(id) != crate::arrow::arrow_field_id(expected_field))
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("MAP field id changed for '{}'", actual_field.name()),
-                    source: None,
-                });
-            }
             let normalized = if blob_maps.contains(expected_field.name().as_str()) {
                 normalize_blob_write_field(batch.column(index), expected_field)
             } else {

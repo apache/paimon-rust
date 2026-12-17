@@ -1061,7 +1061,7 @@ fn mosaic_read_error(error: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrow::format::{FilePredicates, FormatFileReader};
+    use crate::arrow::format::{test_map_array, FilePredicates, FormatFileReader};
     use crate::spec::{
         ArrayType, BigIntType, BooleanType, DataType, DateType, Datum, DecimalType, DoubleType,
         FloatType, IntType, LocalZonedTimestampType, MapType, Predicate, PredicateBuilder, RowType,
@@ -1070,7 +1070,7 @@ mod tests {
     use arrow_array::{
         Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
         Int16Array, Int32Array, Int64Array, Int8Array, ListArray, MapArray, StringArray,
-        StructArray, Time32MillisecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        Time32MillisecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
         TimestampNanosecondArray,
     };
     use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
@@ -1228,41 +1228,6 @@ mod tests {
 
     fn field(id: i32, name: &str, data_type: DataType) -> DataField {
         DataField::new(id, name.to_string(), data_type)
-    }
-
-    fn test_map_array(
-        offsets: Vec<i32>,
-        validities: Vec<bool>,
-        key_nullable: bool,
-        value_nullable: bool,
-        keys: Vec<Option<&str>>,
-        values: Vec<Option<i32>>,
-    ) -> MapArray {
-        let entries = StructArray::try_new(
-            vec![
-                Arc::new(Field::new("key", ArrowDataType::Utf8, key_nullable)),
-                Arc::new(Field::new("value", ArrowDataType::Int32, value_nullable)),
-            ]
-            .into(),
-            vec![
-                Arc::new(StringArray::from(keys)),
-                Arc::new(Int32Array::from(values)),
-            ],
-            None,
-        )
-        .unwrap();
-        MapArray::try_new(
-            Arc::new(Field::new(
-                "entries",
-                ArrowDataType::Struct(entries.fields().clone()),
-                false,
-            )),
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            entries,
-            Some(NullBuffer::new(BooleanBuffer::from(validities))),
-            false,
-        )
-        .unwrap()
     }
 
     fn arrow_schema() -> SchemaRef {
@@ -2618,9 +2583,8 @@ mod tests {
         let labels = test_map_array(
             vec![0, 2, 2, 3],
             vec![true, false, true],
-            false,
             true,
-            vec![Some("a"), Some("b"), Some("c")],
+            vec!["a", "b", "c"],
             vec![Some(10), None, Some(30)],
         );
         let batch = RecordBatch::try_new(schema, vec![Arc::new(nums), Arc::new(labels)]).unwrap();

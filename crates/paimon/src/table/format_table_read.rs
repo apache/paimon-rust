@@ -47,11 +47,10 @@ pub(crate) struct FormatTableRead<'a> {
 impl<'a> FormatTableRead<'a> {
     pub(crate) fn new(
         table: &'a Table,
-        mut read_type: Vec<DataField>,
+        read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
         limit: Option<usize>,
     ) -> Self {
-        DataField::bind_row_maps(table.schema().fields(), &mut read_type);
         Self {
             table,
             read_type,
@@ -132,44 +131,51 @@ impl<'a> FormatTableRead<'a> {
         // silently ignore the filter. Guard on the read path, not the builder:
         // `TableRead` is public and can be constructed and filtered directly.
         super::row_id_predicate::reject_row_id_filter(&self.data_predicates, "format tables")?;
-        let mut read_type = self.read_type.clone();
+        let read_type = self.read_type.clone();
+        let output_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
         let partition_keys = self.table.schema().partition_keys().to_vec();
         let partition_fields = self.table.schema().partition_fields();
+        let (data_read_type, data_columns, partition_columns) =
+            split_format_read_type(&read_type, &partition_keys);
         let table_fields = self.table.schema().fields().to_vec();
         let (data_table_fields, data_predicates) =
             split_format_table_fields(&table_fields, &partition_keys, &self.data_predicates);
         let splits = data_splits.to_vec();
+        let file_io = self.table.file_io().clone();
+        let schema_manager = self.table.schema_manager().clone();
+        let schema_id = self.table.schema().id();
         let mut remaining = self.limit;
-        let mut reader = DataFileReader::new(
-            self.table.file_io().clone(),
-            self.table.schema_manager().clone(),
-            self.table.schema().id(),
-            data_table_fields,
-            |fields| Ok(fields.to_vec()),
-            vec![],
-            data_predicates,
-        )
-        .with_batch_size(Some(core_options.read_batch_size()?))
-        .with_blob_parallelism(self.blob_parallelism)
-        .with_parquet_read_budget(Some(self.parquet_read_budget()?))
-        .with_table_options(self.table.schema().options().clone())
-        .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?);
-        if let Some(factory) = &self.row_filter_factory {
-            reader = reader.with_row_filter_factory(Arc::clone(factory));
-        }
+        let batch_size = Some(core_options.read_batch_size()?);
+        let mosaic_prefetch = configured_mosaic_prefetch(self.table)?;
+        let row_filter_factory = self.row_filter_factory.clone();
+        let parquet_read_budget = Some(self.parquet_read_budget()?);
+        let table_options = self.table.schema().options().clone();
+        let blob_parallelism = self.blob_parallelism;
+
         Ok(try_stream! {
-            if remaining != Some(0) && read_type.iter().any(DataField::needs_map_layout) {
-                reader.resolve_row_maps(&splits, &mut read_type).await?;
-            }
-            let output_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
-            let (data_read_type, data_columns, partition_columns) =
-                split_format_read_type(&read_type, &partition_keys);
-            let reader = reader.with_read_type(data_read_type);
             for split in splits {
                 if matches!(remaining, Some(0)) {
                     break;
                 }
-                let mut stream = reader.clone().read(std::slice::from_ref(&split))?;
+
+                let mut reader = DataFileReader::new(
+                    file_io.clone(),
+                    schema_manager.clone(),
+                    schema_id,
+                    data_table_fields.clone(),
+                    |fields| Ok(fields.to_vec()),
+                    data_read_type.clone(),
+                    data_predicates.clone(),
+                )
+                .with_batch_size(batch_size)
+                .with_blob_parallelism(blob_parallelism)
+                .with_parquet_read_budget(parquet_read_budget.clone())
+                .with_table_options(table_options.clone())
+                .with_mosaic_prefetch(mosaic_prefetch);
+                if let Some(factory) = &row_filter_factory {
+                    reader = reader.with_row_filter_factory(Arc::clone(factory));
+                }
+                let mut stream = reader.read(std::slice::from_ref(&split))?;
 
                 while let Some(batch) = stream.next().await {
                     if matches!(remaining, Some(0)) {

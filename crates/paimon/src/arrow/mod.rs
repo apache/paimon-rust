@@ -79,17 +79,13 @@ enum ArrowLayout {
     Storage,
     /// Evolved reads also allow missing or overflowed fields to be NULL.
     Read,
-    /// Internal .row values allow NULL keys, independently of the current default.
-    RowValue,
     /// Java TableWriteImpl checks top-level columns. Nested .row values
     /// carry their own NULL bits, just as they do on read.
     RowWrite,
 }
 
 fn paimon_arrow_type(dt: &PaimonDataType, layout: ArrowLayout) -> crate::Result<ArrowDataType> {
-    let layout = if layout == ArrowLayout::RowWrite && !dt.is_blob_file_field() {
-        ArrowLayout::RowValue
-    } else if layout == ArrowLayout::RowWrite {
+    let layout = if layout == ArrowLayout::RowWrite {
         ArrowLayout::Read
     } else {
         layout
@@ -131,31 +127,20 @@ fn paimon_arrow_type(dt: &PaimonDataType, layout: ArrowLayout) -> crate::Result<
         PaimonDataType::Array(a) => {
             ArrowDataType::List(Arc::new(field("element", a.element_type())?))
         }
-        PaimonDataType::Map(m) => {
-            let pairs = layout == ArrowLayout::RowValue
-                || (m.row_nullable_key && layout == ArrowLayout::Read);
-            let mut entries = ArrowField::new(
-                if pairs { "item" } else { "entries" },
+        PaimonDataType::Map(m) => ArrowDataType::Map(
+            Arc::new(ArrowField::new(
+                "entries",
                 ArrowDataType::Struct(
                     vec![
-                        field("key", m.key_type())?.with_nullable(pairs),
+                        field("key", m.key_type())?.with_nullable(false),
                         field("value", m.value_type())?,
                     ]
                     .into(),
                 ),
                 false,
-            );
-            if layout == ArrowLayout::RowValue {
-                entries
-                    .metadata_mut()
-                    .insert(ROW_MAP_ENTRIES.into(), "true".into());
-            }
-            if pairs {
-                ArrowDataType::List(Arc::new(entries))
-            } else {
-                ArrowDataType::Map(Arc::new(entries), false)
-            }
-        }
+            )),
+            false,
+        ),
         PaimonDataType::Multiset(m) => ArrowDataType::Map(
             Arc::new(ArrowField::new(
                 "entries",
@@ -440,10 +425,6 @@ pub(crate) fn storage_arrow_type(dt: &PaimonDataType) -> crate::Result<ArrowData
     paimon_arrow_type(dt, ArrowLayout::Storage)
 }
 
-pub(crate) fn row_default_type(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
-    paimon_arrow_type(dt, ArrowLayout::RowValue)
-}
-
 pub(crate) fn build_write_arrow_schema(
     fields: &[DataField],
     format: &str,
@@ -467,8 +448,6 @@ pub(crate) fn paimon_type_to_arrow_for_read(dt: &PaimonDataType) -> crate::Resul
 /// Build the nullable runtime schema used by table readers.
 /// TIMESTAMP(0) and TIMESTAMP_LTZ(0) use milliseconds on read so that
 /// schema evolution can preserve Java TIME values. Writes accept both units.
-/// A .row MAP with a NULL-key default uses a list of key/value pairs, since
-/// Arrow forbids NULL keys in MapArray.
 pub fn build_read_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
     build_arrow_schema(fields, ArrowLayout::Read)
 }
@@ -489,9 +468,6 @@ fn build_arrow_schema(
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
-
-// Only used inside .row write schemas, never persisted in table metadata.
-pub(crate) const ROW_MAP_ENTRIES: &str = "paimon:mapEntries";
 
 pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
 
@@ -522,7 +498,7 @@ fn paimon_arrow_field(
     let mut field = ArrowField::new(
         name,
         paimon_arrow_type(ty, layout)?,
-        matches!(layout, ArrowLayout::Read | ArrowLayout::RowValue) || ty.is_nullable(),
+        layout == ArrowLayout::Read || ty.is_nullable(),
     );
     let (crs, edges) = match ty {
         PaimonDataType::Geometry(g) => (g.crs(), None),

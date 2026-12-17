@@ -237,7 +237,7 @@ async fn row_files_keep_java_defaults_with_null_children() {
     let schema = Schema::builder()
         .field(
             DataField::new(0, "m".into(), map.clone())
-                .with_default_value(Some("{null -> 7, 2 -> 4}".into())),
+                .with_default_value(Some("{1 -> null}".into())),
         )
         .field(
             DataField::new(
@@ -301,18 +301,10 @@ async fn row_files_keep_java_defaults_with_null_children() {
     assert_eq!(output.len(), 1);
     let batch = &output[0];
     assert_eq!(batch.num_rows(), 2);
-    let m = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .unwrap();
-    assert_eq!(m.value_offsets(), &[0, 2, 3]);
-    let entries = m.values().as_any().downcast_ref::<StructArray>().unwrap();
-    assert_eq!(
-        entries.column(0).as_ref(),
-        &Int32Array::from(vec![None, Some(2), Some(3)])
-    );
-    assert_eq!(entries.column(1).as_ref(), &Int32Array::from(vec![7, 4, 9]));
+    let m = batch.column(0).as_any().downcast_ref::<MapArray>().unwrap();
+    assert_eq!(m.value_offsets(), &[0, 1, 2]);
+    assert_eq!(m.keys().as_ref(), &Int32Array::from(vec![1, 3]));
+    assert_eq!(m.values().as_ref(), &Int32Array::from(vec![None, Some(9)]));
     let a = batch
         .column(1)
         .as_any()
@@ -352,14 +344,20 @@ async fn row_files_keep_java_defaults_with_null_children() {
 }
 
 #[tokio::test]
-async fn parquet_keeps_explicit_maps_when_the_default_has_a_null_key() {
+async fn explicit_maps_do_not_materialize_a_default_with_a_null_key() {
+    for format in ["parquet", "row"] {
+        check_explicit_map(format).await;
+    }
+}
+
+async fn check_explicit_map(format: &str) {
     use common::incremental_helpers::write_batch;
     let int = DataType::Int(IntType::new());
     let field = DataField::new(0, "m".into(), DataType::Map(MapType::new(int.clone(), int)))
         .with_default_value(Some("{null -> 7}".into()));
     let schema = Schema::builder()
         .field(field.clone())
-        .option("file.format", "parquet")
+        .option("file.format", format)
         .option("bucket", "-1")
         .option("write-only", "false")
         .option("compaction.min.file-num", "2")
@@ -376,7 +374,9 @@ async fn parquet_keeps_explicit_maps_when_the_default_has_a_null_key() {
     let missing = arrow_array::new_null_array(explicit.data_type(), 1);
     let invalid = RecordBatch::try_new(declared.clone(), vec![missing]).unwrap();
     let mut writer = table.new_write_builder().new_write().unwrap();
-    assert!(writer.write_arrow_batch(&invalid).await.is_err());
+    let err = writer.write_arrow_batch(&invalid).await.unwrap_err();
+    assert!(err.to_string().contains("null MAP key"), "{err}");
+    writer.close().await;
     let input = RecordBatch::try_new(declared, vec![explicit]).unwrap();
     write_batch(&table, &input).await;
     for count in [1, 2] {

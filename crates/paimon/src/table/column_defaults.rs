@@ -182,20 +182,6 @@ impl ColumnDefaults {
     }
 }
 
-// Probe all MAPs as lists. A NULL MAP, a NULL value and the string "null"
-// as a key must not change the public representation of an ordinary map.
-pub(crate) fn row_map_default(field: &DataField) -> Option<ArrayRef> {
-    let text = field.default_value()?;
-    let ty = crate::arrow::row_default_type(field.data_type()).ok()?;
-    parse_default(
-        field,
-        text,
-        &ArrowField::new(field.name(), ty, true),
-        DefaultParsing::Java,
-    )
-    .ok()?
-}
-
 pub(crate) fn validate_default_value(field: &DataField) -> Result<()> {
     if let Some(text) = field.default_value() {
         let arrow_field =
@@ -344,10 +330,8 @@ fn cast_default(
                     1,
                 )));
             }
-            let (entries_field, sorted) = match arrow_field.data_type() {
-                ArrowDataType::Map(field, sorted) => (field, Some(*sorted)),
-                ArrowDataType::List(field) => (field, None),
-                _ => return Err(cast_error("MAP default has a non-map Arrow field")),
+            let ArrowDataType::Map(entries_field, sorted) = arrow_field.data_type() else {
+                return Err(cast_error("MAP default has a non-map Arrow field"));
             };
             let ArrowDataType::Struct(entry_fields) = entries_field.data_type() else {
                 return Err(cast_error("MAP default entries are not a struct"));
@@ -429,20 +413,12 @@ fn cast_default(
                 ],
                 None,
             )?;
-            let Some(sorted) = sorted else {
-                return Ok(Some(Arc::new(ListArray::try_new(
-                    entries_field.clone(),
-                    single_offset(count)?,
-                    Arc::new(entries),
-                    None,
-                )?)));
-            };
             Ok(Some(Arc::new(MapArray::try_new(
                 Arc::clone(entries_field),
                 single_offset(count)?,
                 entries,
                 None,
-                sorted,
+                *sorted,
             )?)))
         }
         _ => cast_scalar_default(data_type, text, arrow_field.data_type(), parsing).map(Some),

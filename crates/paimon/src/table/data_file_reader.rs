@@ -196,64 +196,12 @@ impl DataFileReader {
         file_fields: &[DataField],
         supplied_fields: Option<&[DataField]>,
     ) -> crate::Result<Vec<DataField>> {
-        let mut fields = data_schema_fields_for_file(
+        data_schema_fields_for_file(
             file_fields,
             file_meta.write_cols.as_deref(),
             supplied_fields,
             self.fields_extractor.as_ref(),
-        )?;
-        if file_meta.file_name.ends_with(".row") {
-            // The decoder reads the whole positional row, including unprojected columns.
-            for field in &mut fields {
-                field.visit_map_keys(&mut |nullable| *nullable = true);
-            }
-        }
-        Ok(fields)
-    }
-
-    /// Arrow MAP cannot encode a NULL key. Resolve a single output type
-    /// across the selected files before starting independent split readers.
-    /// Only .row can carry these keys, even after switching the table format.
-    pub(super) async fn resolve_row_maps(
-        &self,
-        splits: &[DataSplit],
-        fields: &mut [DataField],
-    ) -> crate::Result<()> {
-        let reader = crate::arrow::format::row::RowFormatReader::with_options(&self.table_options);
-        for split in splits {
-            for file in split
-                .data_files()
-                .iter()
-                .filter(|f| f.file_name.ends_with(".row"))
-            {
-                if !fields.iter().any(DataField::needs_map_layout) {
-                    return Ok(());
-                }
-                let old = self.derive_data_fields(file).await?;
-                let mut physical = self.physical_data_fields(
-                    file,
-                    old.as_deref().unwrap_or(&self.table_fields),
-                    None,
-                )?;
-                if !fields
-                    .iter()
-                    .any(|f| f.needs_map_layout() && physical.iter().any(|p| p.id() == f.id()))
-                {
-                    continue;
-                }
-                let size = file.file_size as u64;
-                let input = self.file_io.new_input(&split.data_file_path(file))?;
-                reader
-                    .resolve_map_keys(
-                        Box::new(input.reader_with_size(size).await?),
-                        size,
-                        &mut physical,
-                    )
-                    .await?;
-                DataField::bind_row_maps(&physical, fields);
-            }
-        }
-        Ok(())
+        )
     }
 
     pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
@@ -1420,10 +1368,11 @@ fn prune_data_type(
                 nested_field_enabled,
             )?;
             Ok(key.zip(value).map(|(key, value)| {
-                let mut map =
-                    crate::spec::MapType::with_nullable(data_type.is_nullable(), key, value);
-                map.row_nullable_key = data_map.row_nullable_key;
-                DataType::Map(map)
+                DataType::Map(crate::spec::MapType::with_nullable(
+                    data_type.is_nullable(),
+                    key,
+                    value,
+                ))
             }))
         }
         DataType::Row(read_row) if is_variant_extraction_row_type(read_type) => {

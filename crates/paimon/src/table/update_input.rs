@@ -194,7 +194,7 @@ fn input_tick_type(
             | LargeListView(a)
             | FixedSizeList(a, _)
             | Map(a, _),
-            List(d) | Map(d, _),
+            List(d),
             List(t),
         ) => List(child(a, d, t)),
         (Map(a, _), Map(d, _), Map(t, sorted)) => Map(child(a, d, t), *sorted),

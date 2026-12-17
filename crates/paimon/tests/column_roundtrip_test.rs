@@ -25,7 +25,7 @@ use arrow_array::{
 };
 use futures::TryStreamExt;
 use paimon::{
-    arrow::{build_target_arrow_schema, paimon_type_to_arrow},
+    arrow::paimon_type_to_arrow,
     catalog::{Catalog, FileSystemCatalog, Identifier},
     common::Options,
     spec::{
@@ -68,7 +68,7 @@ fn millis(values: Vec<i64>, ltz: bool) -> ArrayRef {
 }
 
 // Reopen through a catalog so that table handles cannot share runtime-only
-// state across ALTER, compaction and reads of historical .row files.
+// state across ALTER and reads of historical .row files.
 struct Fixture {
     _dir: tempfile::TempDir,
     catalog: FileSystemCatalog,
@@ -415,15 +415,18 @@ async fn update_first_row(table: &Table, value: ArrayRef) -> Result<()> {
 }
 
 #[tokio::test]
-async fn row_update_can_introduce_the_first_null_map_key() -> Result<()> {
+async fn row_map_update_preserves_null_values() -> Result<()> {
     let fixture = Fixture::new(evolution(map()).option("file.format", "row")).await?;
     let table = fixture.table().await?;
-    let ordinary = row_seed(map(), "{2 -> 2}").await?;
-    write(&table, &read(&ordinary.table().await?).await?[0]).await?;
-    let source = row_seed(map(), "{null -> 7}").await?;
-    let value = read(&source.table().await?).await?[0].column(1).clone();
-    update_first_row(&table, value).await?;
-    assert_eq!(map_entry(read(&table).await?[0].column(1)), Some((None, 7)));
+    write_null(&table, 1).await?;
+    let value = paimon::table::column_default_value(
+        &table.schema().fields()[1]
+            .clone()
+            .with_default_value(Some("{2 -> null}".into())),
+    )?
+    .unwrap();
+    update_first_row(&table, value.clone()).await?;
+    assert_eq!(read(&table).await?[0].column(1), &value);
     Ok(())
 }
 
@@ -474,8 +477,7 @@ async fn row_seed(ty: DataType, literal: &str) -> Result<Fixture> {
         columns(ty)
             .option("file.format", "row")
             .option("bucket", "-1")
-            .option("write-only", "true")
-            .option("compaction.min.file-num", "2"),
+            .option("write-only", "true"),
     )
     .await?;
     let table = fixture.set_default(Some(literal)).await?;
@@ -486,81 +488,6 @@ async fn row_seed(ty: DataType, literal: &str) -> Result<Fixture> {
 async fn write_null(table: &Table, id: i32) -> Result<()> {
     let ty = paimon_type_to_arrow(table.schema().fields()[1].data_type())?;
     write(table, &batch(id, new_null_array(&ty, 1))).await
-}
-
-fn map_entry(value: &ArrayRef) -> Option<(Option<i32>, i32)> {
-    if value.is_null(0) {
-        return None;
-    }
-    let entries = value.as_list::<i32>().value(0);
-    let pairs = entries.as_struct();
-    assert_eq!(pairs.len(), 1);
-    let key = pairs.column(0).as_primitive::<Int32Type>();
-    let value = pairs.column(1).as_primitive::<Int32Type>();
-    assert!(value.is_valid(0));
-    Some((key.is_valid(0).then(|| key.value(0)), value.value(0)))
-}
-
-#[tokio::test]
-async fn old_map_defaults_survive_alter_and_compaction() -> Result<()> {
-    for (next, expected) in [
-        (None, None),
-        (Some("{1 -> 9}"), Some((Some(1), 9))),
-        (Some("{null -> 8}"), Some((None, 8))),
-    ] {
-        let fixture = row_seed(map(), "{null -> 7}").await?;
-        let table = fixture.set_default(next).await?;
-        let old = read(&table).await?;
-        assert_eq!(map_entry(old[0].column(1)), Some((None, 7)));
-        write_null(&table, 2).await?;
-
-        let builder = table.new_compact_builder();
-        let plan = builder.new_planner()?.plan().await?;
-        assert_eq!(plan.tasks().len(), 1);
-        let result = builder.new_executor()?.execute(&plan.tasks()[0]).await?;
-        builder.new_commit()?.commit_compact(vec![result]).await?;
-
-        // A later schema reads the compacted file under an intermediate ID.
-        let reopened = fixture.set_default(Some("{2 -> 10}")).await?;
-        let snapshot = table
-            .snapshot_manager()
-            .get_latest_snapshot()
-            .await?
-            .unwrap();
-        let pinned = reopened.copy_with_resolved_snapshot(&snapshot).await?;
-        assert_eq!(pinned.schema().id(), table.schema().id());
-        let schema = serde_json::from_value(serde_json::to_value(table.schema()).unwrap()).unwrap();
-        let resolved = Table::from_resolved_schema(
-            table.file_io().clone(),
-            table.identifier().clone(),
-            table.location().to_owned(),
-            schema,
-            "main",
-        )?;
-        for view in [&pinned, &reopened, &resolved] {
-            let mut values = Vec::new();
-            for b in read(view).await? {
-                let ids = b.column(0).as_primitive::<Int32Type>();
-                for i in 0..b.num_rows() {
-                    values.push((ids.value(i), map_entry(&b.column(1).slice(i, 1))));
-                }
-            }
-            values.sort_unstable();
-            assert_eq!(values, [(1, Some((None, 7))), (2, expected)]);
-        }
-        for b in read(&reopened).await? {
-            write(&reopened, &b).await?;
-        }
-        assert_eq!(
-            read(&reopened)
-                .await?
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
-            4
-        );
-    }
-    Ok(())
 }
 
 #[tokio::test]
@@ -581,80 +508,9 @@ async fn unused_map_default_keeps_ordinary_arrow_map() -> Result<()> {
 }
 
 #[tokio::test]
-async fn row_keys_do_not_depend_on_schema_defaults_or_current_format() -> Result<()> {
-    // Explicit values can contain a NULL key even without a current or former default.
-    let source = row_seed(map(), "{null -> 7}").await?;
-    let batch = read(&source.table().await?).await?;
-    let external = Fixture::new(
-        columns(map())
-            .option("type", "format-table")
-            .option("file.format", "row"),
-    )
-    .await?;
-    let external = external.table().await?;
-    write(&external, &batch[0]).await?;
-    assert_eq!(
-        map_entry(read(&external).await?[0].column(1)),
-        Some((None, 7))
-    );
-
-    let fixture = Fixture::new(
-        columns(map())
-            .option("file.format", "row")
-            .option("bucket", "-1")
-            .option("write-only", "true"),
-    )
-    .await?;
-    write(&fixture.table().await?, &batch[0]).await?;
-    fixture
-        .catalog
-        .alter_table(
-            &fixture.id,
-            vec![
-                SchemaChange::set_option("file.format".into(), "parquet".into()),
-                SchemaChange::update_column_default_value("v".into(), Some("{1 -> 9}".into())),
-            ],
-            false,
-        )
-        .await?;
-    let table = fixture.table().await?;
-    write_null(&table, 2).await?;
-    let rows = read(&table).await?;
-    let mut values = Vec::new();
-    for row in rows {
-        for i in 0..row.num_rows() {
-            values.push(map_entry(&row.column(1).slice(i, 1)));
-        }
-    }
-    values.sort_unstable();
-    assert_eq!(values, [Some((None, 7)), Some((Some(1), 9))]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn row_projection_rebinds_layout_after_field_serialization() -> Result<()> {
-    let fixture = row_seed(map(), "{null -> 7}").await?;
-    let table = fixture.table().await?;
-    let fields: Vec<DataField> =
-        serde_json::from_value(serde_json::to_value(table.schema().fields()).unwrap()).unwrap();
-    assert_eq!(fields, table.schema().fields());
-    assert_eq!(
-        build_target_arrow_schema(&fields)?,
-        build_target_arrow_schema(table.schema().fields())?
-    );
-    let rows = collect(table.new_read_builder().with_read_type(fields)).await?;
-    assert_eq!(map_entry(rows[0].column(1)), Some((None, 7)));
-    let overridden = table.copy_with_options([("file.format".into(), "parquet".into())].into());
-    assert_eq!(
-        map_entry(read(&overridden).await?[0].column(1)),
-        Some((None, 7))
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn nested_null_key_defaults_only_change_the_affected_map() -> Result<()> {
+async fn row_null_map_keys_are_valid_metadata_only() -> Result<()> {
     for (ty, literal) in [
+        (map(), "{null -> 7}"),
         (DataType::Array(ArrayType::new(map())), "[{null -> 7}]"),
         (
             DataType::Row(RowType::new(vec![DataField::new(2, "m".into(), map())])),
@@ -665,25 +521,19 @@ async fn nested_null_key_defaults_only_change_the_affected_map() -> Result<()> {
             "{1 -> {null -> 7}}",
         ),
     ] {
-        let fixture = row_seed(ty, literal).await?;
-        let table = fixture.table().await?;
-        let rows = read(&table).await?;
-        let v = rows[0].column(1);
-        let inner = match literal {
-            "[{null -> 7}]" => v.as_list::<i32>().values(),
-            "{{null -> 7}}" => v.as_struct().column(0),
-            _ => v.as_map().values(),
-        };
-        assert_eq!(map_entry(inner), Some((None, 7)));
-        write(&table, &rows[0]).await?;
-        assert_eq!(
-            read(&table)
-                .await?
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
-            2
-        );
+        let fixture = Fixture::new(
+            columns(ty)
+                .option("file.format", "row")
+                .option("bucket", "-1"),
+        )
+        .await?;
+        let table = fixture.set_default(Some(literal)).await?;
+        assert_eq!(table.schema().fields()[1].default_value(), Some(literal));
+        let err = write_null(&table, 1).await.unwrap_err();
+        assert!(err.to_string().contains("null MAP key"), "{err}");
+        let cleared = fixture.set_default(None).await?;
+        write_null(&cleared, 2).await?;
+        assert!(read(&cleared).await?[0].column(1).is_null(0));
     }
     Ok(())
 }
@@ -705,7 +555,7 @@ async fn row_preserves_nested_nulls_after_default_removal() -> Result<()> {
             "{}",
             "{null,1}",
         ),
-        (map(), "{null -> 7}", "{null -> 9}"),
+        (map(), "{7 -> null}", "{9 -> null}"),
     ] {
         let fixture = row_seed(ty.clone(), old).await?;
         let table = fixture.set_default(None).await?;
@@ -717,34 +567,5 @@ async fn row_preserves_nested_nulls_after_default_removal() -> Result<()> {
         let all = read(&table).await?;
         assert!(all.iter().any(|b| b.column(1) == explicit[0].column(1)));
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reused_name_does_not_inherit_the_old_fields_map_layout() -> Result<()> {
-    let fixture = row_seed(map(), "{null -> 7}").await?;
-    let old = fixture.table().await?;
-    fixture
-        .catalog
-        .alter_table(
-            &fixture.id,
-            vec![
-                SchemaChange::drop_column("v".into()),
-                SchemaChange::add_column("v".into(), map()),
-            ],
-            false,
-        )
-        .await?;
-    let table = fixture.table().await?;
-    assert_ne!(
-        old.schema().fields()[1].id(),
-        table.schema().fields()[1].id()
-    );
-    let rows = read(&table).await?;
-    assert!(rows[0].column(1).as_map().is_null(0));
-    let old_rows = read(&old).await?;
-    let mut writer = table.new_write_builder().new_write()?;
-    assert!(writer.write_arrow_batch(&old_rows[0]).await.is_err());
-    writer.close().await;
     Ok(())
 }

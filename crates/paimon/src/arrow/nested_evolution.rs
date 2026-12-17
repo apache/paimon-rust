@@ -140,8 +140,7 @@ pub(crate) fn selected_map_to_row(
     row_type: &RowType,
     keys: &[String],
 ) -> crate::Result<ArrayRef> {
-    let map = map_entries(source)?;
-    let pairs = map.values().as_struct();
+    let map = as_map_array(source, "MAP")?;
     if !matches!(
         map_type.key_type(),
         DataType::Char(_) | DataType::VarChar(_)
@@ -151,7 +150,7 @@ pub(crate) fn selected_map_to_row(
         });
     }
     let normalized_keys = evolve_column(
-        pairs.column(0),
+        map.keys(),
         map_type.key_type(),
         &DataType::VarChar(crate::spec::VarCharType::string_type()),
     )?;
@@ -176,7 +175,7 @@ pub(crate) fn selected_map_to_row(
             })
             .collect();
         let values =
-            arrow_select::take::take(pairs.column(1).as_ref(), &indices, None).map_err(|e| {
+            arrow_select::take::take(map.values().as_ref(), &indices, None).map_err(|e| {
                 crate::Error::UnexpectedError {
                     message: "Failed to gather selected MAP values".into(),
                     source: Some(Box::new(e)),
@@ -511,10 +510,9 @@ fn render_string_values(
                 .collect())
         }
         DataType::Map(map_type) => {
-            let rows = visible_generic_list(&map_entries(source)?)?;
-            let pairs = rows.values().as_struct();
-            let keys = render_string_values(pairs.column(0), map_type.key_type())?;
-            let values = render_string_values(pairs.column(1), map_type.value_type())?;
+            let rows = visible_map(as_map_array(source, "MAP")?)?;
+            let keys = render_string_values(rows.keys(), map_type.key_type())?;
+            let values = render_string_values(rows.values(), map_type.value_type())?;
             let offsets = rows.value_offsets();
             Ok((0..rows.len())
                 .map(|index| {
@@ -833,19 +831,6 @@ pub fn visible_map(map: &MapArray) -> crate::Result<MapArray> {
     })
 }
 
-/// A .row MAP with a nullable key default uses the underlying list of
-/// key/value pairs. Arrow MapArray shares the same offsets and buffers.
-fn map_entries(source: &ArrayRef) -> crate::Result<ListArray> {
-    if let Some(list) = source.as_any().downcast_ref::<ListArray>() {
-        if matches!(list.values().data_type(), ArrowDataType::Struct(fields) if fields.len() == 2)
-            && list.values().null_count() == 0
-        {
-            return Ok(list.clone());
-        }
-    }
-    Ok(ListArray::from(as_map_array(source, "MAP")?.clone()))
-}
-
 /// Rebuild a MAP whose value type evolved, reusing the source offsets and
 /// validity. Mirrors Java `SchemaEvolutionUtil.createMapCastExecutor`.
 fn evolve_map(
@@ -861,11 +846,10 @@ fn evolve_map(
             message: format!("Cannot cast MAP with different key types: {from} and {to}"),
         });
     }
-    let map = visible_generic_list(&map_entries(source)?)?;
-    let pairs = map.values().as_struct();
-    let keys = evolve_column(pairs.column(0), from, to)?;
+    let map = visible_map(as_map_array(source, "MAP")?)?;
+    let keys = evolve_column(map.keys(), from, to)?;
     let values = evolve_column(
-        pairs.column(1),
+        map.values(),
         source_map.value_type(),
         target_map.value_type(),
     )?;
@@ -874,7 +858,7 @@ fn evolve_map(
         keys,
         values,
         super::paimon_arrow_field("key", target_map.key_type(), ArrowLayout::Read)?
-            .with_nullable(target_map.row_nullable_key),
+            .with_nullable(false),
         super::paimon_arrow_field("value", target_map.value_type(), ArrowLayout::Read)?,
     )
 }
@@ -897,7 +881,7 @@ fn evolve_multiset(
     let elements = evolve_column(map.keys(), source_element, target_element)?;
     let counts = map.values().clone();
     rebuild_map(
-        &ListArray::from(map),
+        &map,
         elements,
         counts,
         super::paimon_arrow_field("key", target_element, ArrowLayout::Read)?.with_nullable(false),
@@ -922,7 +906,7 @@ fn as_map_array<'a>(source: &'a ArrayRef, kind: &str) -> crate::Result<&'a MapAr
 /// source offsets and validity and the entries layout `paimon_type_to_arrow`
 /// produces, so the rebuilt array's type matches the read schema exactly.
 fn rebuild_map(
-    map: &ListArray,
+    map: &MapArray,
     keys: ArrayRef,
     values: ArrayRef,
     key_field: ArrowField,
@@ -932,29 +916,12 @@ fn rebuild_map(
     let entries = StructArray::try_new(
         entry_fields.clone(),
         vec![keys, values],
-        map.values().nulls().cloned(),
+        map.entries().nulls().cloned(),
     )
     .map_err(|e| crate::Error::DataInvalid {
         message: format!("failed to build schema-evolved map entries: {e}"),
         source: None,
     })?;
-    if entry_fields[0].is_nullable() {
-        return ListArray::try_new(
-            Arc::new(ArrowField::new(
-                "item",
-                ArrowDataType::Struct(entry_fields),
-                false,
-            )),
-            map.offsets().clone(),
-            Arc::new(entries),
-            map.nulls().cloned(),
-        )
-        .map(|array| Arc::new(array) as ArrayRef)
-        .map_err(|e| crate::Error::DataInvalid {
-            message: format!("failed to build MAP with nullable keys: {e}"),
-            source: None,
-        });
-    }
     let evolved = MapArray::try_new(
         Arc::new(ArrowField::new(
             "entries",

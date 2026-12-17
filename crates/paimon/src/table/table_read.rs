@@ -97,20 +97,6 @@ impl<'a> TableRead<'a> {
         self
     }
 
-    /// A partial .row rewrite can introduce the first NULL key in a file.
-    /// Interleave old and new values in the writer's nullable layout.
-    pub(super) fn for_partial_update(self) -> Self {
-        let mut read = self.for_update();
-        if let TableReadKind::Paimon(inner) = &mut read.kind {
-            if inner.table.schema().core_options().file_format() == "row" {
-                for field in &mut inner.read_type {
-                    field.visit_map_keys(&mut |nullable| *nullable = true);
-                }
-            }
-        }
-        read
-    }
-
     /// Create a new TableRead with a specific read type (projected fields).
     pub fn new(
         table: &'a Table,
@@ -560,10 +546,9 @@ impl<'a> PaimonTableRead<'a> {
     /// Create a new TableRead with a specific read type (projected fields).
     pub fn new(
         table: &'a Table,
-        mut read_type: Vec<DataField>,
+        read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
     ) -> Self {
-        DataField::bind_row_maps(table.schema().fields(), &mut read_type);
         Self {
             table,
             read_type,
@@ -695,55 +680,24 @@ impl<'a> PaimonTableRead<'a> {
         let blob_parallelism = self
             .blob_parallelism
             .min((MAX_TOTAL_BLOB_READS / workers).max(1));
-        let probe = if self.limit != Some(0)
-            && grant.is_none()
-            && self.read_type.iter().any(DataField::needs_map_layout)
-            && splits
-                .iter()
-                .any(|s| s.data_files().iter().any(|f| f.file_name.ends_with(".row")))
-        {
-            Some(self.new_data_file_reader()?)
-        } else {
-            None
-        };
         let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
-        let mut fields = self.read_type.clone();
-        let limit = self.limit;
-        let splits = if file_groups.is_some() && probe.is_none() {
-            Vec::new()
-        } else {
-            splits.into_owned()
-        };
-        let start = move |fields, splits| {
-            let factory = factory(fields);
-            match file_groups {
-                Some(groups) => super::read_execution::execute_file_groups(
-                    groups,
-                    ordered,
-                    limit,
-                    factory,
-                    blob_output_budget,
-                ),
-                None => super::read_execution::execute(
-                    splits,
-                    parallelism,
-                    ordered,
-                    limit,
-                    factory,
-                    blob_output_budget,
-                ),
-            }
-        };
-        let Some(probe) = probe else {
-            return Ok(start(fields, splits));
-        };
-        Ok(Box::pin(async_stream::try_stream! {
-            probe.resolve_row_maps(&splits, &mut fields).await?;
-            let mut stream = start(fields, splits);
-            while let Some(batch) = stream.next().await {
-                yield batch?;
-            }
-        }))
+        Ok(match file_groups {
+            Some(groups) => super::read_execution::execute_file_groups(
+                groups,
+                ordered,
+                self.limit,
+                factory,
+                blob_output_budget,
+            ),
+            None => super::read_execution::execute(
+                splits.into_owned(),
+                parallelism,
+                ordered,
+                self.limit,
+                factory,
+                blob_output_budget,
+            ),
+        })
     }
 
     fn execution_factory(
@@ -751,38 +705,37 @@ impl<'a> PaimonTableRead<'a> {
         include_row_kind: bool,
         budget: Arc<ReadBudget>,
         blob_parallelism: usize,
-    ) -> impl FnOnce(Vec<DataField>) -> super::read_execution::SplitReader + use<> {
+    ) -> super::read_execution::SplitReader {
         // The returned streams own their table/configuration; neither this
         // TableRead nor its caller needs to outlive asynchronous execution.
         let table = self.table.clone();
+        let read_type = self.read_type.clone();
         let data_predicates = self.data_predicates.clone();
         let partition_predicate = self.partition_predicate.clone();
         let row_filter_factory = self.row_filter_factory.clone();
         let data_file_read_timing = self.data_file_read_timing.clone();
         let update_read = self.update_read;
-        move |read_type| {
-            Arc::new(move |splits, limit| {
-                let read = PaimonTableRead {
-                    table: &table,
-                    read_type: read_type.clone(),
-                    data_predicates: data_predicates.clone(),
-                    partition_predicate: partition_predicate.clone(),
-                    row_filter_factory: row_filter_factory.clone(),
-                    parquet_read_budget: Some(Arc::clone(&budget)),
-                    // The shared budget already carries this read's resources.
-                    resources: None,
-                    data_file_read_timing: data_file_read_timing.clone(),
-                    blob_parallelism,
-                    limit,
-                    update_read,
-                };
-                if include_row_kind {
-                    read.to_arrow_with_row_kind(splits)
-                } else {
-                    read.to_arrow(splits)
-                }
-            })
-        }
+        Arc::new(move |splits, limit| {
+            let read = PaimonTableRead {
+                table: &table,
+                read_type: read_type.clone(),
+                data_predicates: data_predicates.clone(),
+                partition_predicate: partition_predicate.clone(),
+                row_filter_factory: row_filter_factory.clone(),
+                parquet_read_budget: Some(Arc::clone(&budget)),
+                // The shared budget already carries this read's resources.
+                resources: None,
+                data_file_read_timing: data_file_read_timing.clone(),
+                blob_parallelism,
+                limit,
+                update_read,
+            };
+            if include_row_kind {
+                read.to_arrow_with_row_kind(splits)
+            } else {
+                read.to_arrow(splits)
+            }
+        })
     }
 
     /// Schema (fields) that this read will produce.
