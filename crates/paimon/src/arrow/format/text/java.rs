@@ -35,6 +35,7 @@ use jiff::tz::TimeZone;
 // standalone Arrow writers without table fields need the unit as a fallback.
 fn precision(unit: &TimeUnit, logical: Option<&PaimonType>) -> u32 {
     match logical {
+        Some(PaimonType::Timestamp(t)) => t.precision(),
         Some(PaimonType::LocalZonedTimestamp(t)) => t.precision(),
         _ => match unit {
             TimeUnit::Second => 0,
@@ -45,31 +46,38 @@ fn precision(unit: &TimeUnit, logical: Option<&PaimonType>) -> u32 {
     }
 }
 
-/// StringToTimestampCastRule resolves wall times in the system zone. Keep Java
-/// parsing separate from conversion to Arrow's narrower storage range.
-pub(super) fn parse_ltz(
+/// StringToTimestampCastRule uses the system zone only for TIMESTAMP_LTZ.
+/// Keep Java parsing separate from conversion to Arrow's narrower range.
+pub(super) fn parse_timestamp(
     text: &str,
     unit: &TimeUnit,
     logical: Option<&PaimonType>,
-    zone: &TimeZone,
+    zone: Option<&TimeZone>,
 ) -> crate::Result<(i64, u32)> {
-    parse_java_timestamp(text, precision(unit, logical), Some(zone))
+    parse_java_timestamp(text, precision(unit, logical), zone)
 }
 
-/// UTC seconds, local seconds and the common fractional part.
-fn ltz_parts(ticks: i64, unit: &TimeUnit, zone: &TimeZone) -> crate::Result<(i64, i64, u32)> {
+/// Epoch seconds, wall-clock seconds and the common fractional part.
+fn text_parts(
+    ticks: i64,
+    unit: &TimeUnit,
+    zone: Option<&TimeZone>,
+) -> crate::Result<(i64, i64, u32)> {
     let (millis, nanos) = timestamp_parts(ticks, unit);
     let seconds = if *unit == TimeUnit::Second {
         ticks
     } else {
         millis.div_euclid(1000)
     };
-    let local = seconds.saturating_add(i64::from(local_offset(seconds, zone)));
-    // DateTimeUtils prints exactly four year digits, and the Java reader
-    // only accepts years starting at 0001. Never wrap 10000 to 0000.
-    if !(-62_135_596_800..253_402_300_800).contains(&local) {
+    let local = match zone {
+        Some(zone) => seconds.saturating_add(i64::from(local_offset(seconds, zone))),
+        None => seconds,
+    };
+    // Java parses a positive year of era. The LTZ formatter additionally
+    // prints exactly four year digits, wrapping 10000 to 0000.
+    if local < -62_135_596_800 || (zone.is_some() && local >= 253_402_300_800) {
         return Err(crate::Error::DataInvalid {
-            message: format!("TIMESTAMP_LTZ outside Java text year range 0001..9999 in {zone:?}"),
+            message: "TIMESTAMP outside the Java text year range".into(),
             source: None,
         });
     }
@@ -83,7 +91,7 @@ pub(super) fn format_ltz(
     logical: Option<&PaimonType>,
     zone: &TimeZone,
 ) -> crate::Result<String> {
-    let (_, local, nanos) = ltz_parts(ticks, unit, zone)?;
+    let (_, local, nanos) = text_parts(ticks, unit, Some(zone))?;
     Ok(format_epoch_timestamp(
         local,
         nanos,
@@ -91,16 +99,32 @@ pub(super) fn format_ltz(
     ))
 }
 
-/// Text carries no offset. Java reads an overlapping wall time at the earlier
-/// offset, so a rewrite must not copy the later instant as that same text.
-pub(super) fn validate_ltz_rewrite(array: &dyn Array, zone: &TimeZone) -> crate::Result<()> {
-    match array.data_type() {
-        DataType::Timestamp(unit, Some(_)) => {
+/// Java truncates text timestamps to the declared precision and resolves
+/// overlapping local times to the earlier instant. Preserve staged values.
+pub(super) fn validate_timestamp_rewrite(
+    array: &dyn Array,
+    logical: &PaimonType,
+    zone: &TimeZone,
+) -> crate::Result<()> {
+    match (array.data_type(), logical) {
+        (DataType::Timestamp(unit, timezone), _) => {
+            let zone = timezone.as_ref().map(|_| zone);
+            let precision = precision(unit, Some(logical));
+            let quantum = 10_u32.pow(9 - precision);
             for row in 0..array.len() {
                 if array.is_null(row) {
                     continue;
                 }
-                let (utc, local, _) = ltz_parts(ticks(array, unit, row), unit, zone)?;
+                let (utc, local, nanos) = text_parts(ticks(array, unit, row), unit, zone)?;
+                if !nanos.is_multiple_of(quantum) {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Cannot rewrite TIMESTAMP losslessly at precision {precision}"
+                        ),
+                        source: None,
+                    });
+                }
+                let Some(zone) = zone else { continue };
                 if local_to_utc_seconds(local, zone)? != utc {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -111,18 +135,18 @@ pub(super) fn validate_ltz_rewrite(array: &dyn Array, zone: &TimeZone) -> crate:
                 }
             }
         }
-        DataType::Struct(_) => {
-            for child in array.as_struct().flatten().1 {
-                validate_ltz_rewrite(child.as_ref(), zone)?;
+        (DataType::Struct(_), PaimonType::Row(row)) => {
+            for (child, field) in array.as_struct().flatten().1.iter().zip(row.fields()) {
+                validate_timestamp_rewrite(child.as_ref(), field.data_type(), zone)?;
             }
         }
-        DataType::List(_) => {
+        (DataType::List(_), PaimonType::Array(a)) => {
             let list = crate::arrow::visible_generic_list(array.as_list::<i32>())?;
-            validate_ltz_rewrite(list.values().as_ref(), zone)?;
+            validate_timestamp_rewrite(list.values().as_ref(), a.element_type(), zone)?;
         }
-        DataType::Map(_, _) => {
+        (DataType::Map(_, _), PaimonType::Map(m)) => {
             let map = crate::arrow::visible_map(array.as_map())?;
-            validate_ltz_rewrite(map.values().as_ref(), zone)?;
+            validate_timestamp_rewrite(map.values().as_ref(), m.value_type(), zone)?;
         }
         _ => {}
     }
@@ -209,7 +233,7 @@ mod tests {
         let zone = TimeZone::get("Asia/Shanghai").unwrap();
         let unit = TimeUnit::Microsecond;
         assert_eq!(
-            parse_ltz("1970-01-01 07:59:59.999999", &unit, None, &zone).unwrap(),
+            parse_timestamp("1970-01-01 07:59:59.999999", &unit, None, Some(&zone)).unwrap(),
             (-1, 999_000)
         );
         assert_eq!(
@@ -235,9 +259,10 @@ mod tests {
         let second = 1_730_615_400_000_000;
         let values = TimestampMicrosecondArray::from(vec![Some(first), None, Some(second)])
             .with_timezone("UTC");
-        validate_ltz_rewrite(&values.slice(0, 2), &zone).unwrap();
-        validate_ltz_rewrite(&values, &TimeZone::UTC).unwrap();
-        assert!(validate_ltz_rewrite(&values, &zone).is_err());
+        let ty = PaimonType::LocalZonedTimestamp(LocalZonedTimestampType::new(6).unwrap());
+        validate_timestamp_rewrite(&values.slice(0, 2), &ty, &zone).unwrap();
+        validate_timestamp_rewrite(&values, &ty, &TimeZone::UTC).unwrap();
+        assert!(validate_timestamp_rewrite(&values, &ty, &zone).is_err());
 
         // JSON also converts timestamps in nested collections.
         let lists = ListArray::new(
@@ -250,8 +275,9 @@ mod tests {
             Arc::new(values),
             None,
         );
-        validate_ltz_rewrite(&lists.slice(0, 1), &zone).unwrap();
-        assert!(validate_ltz_rewrite(&lists, &zone).is_err());
+        let ty = PaimonType::Array(crate::spec::ArrayType::new(ty));
+        validate_timestamp_rewrite(&lists.slice(0, 1), &ty, &zone).unwrap();
+        assert!(validate_timestamp_rewrite(&lists, &ty, &zone).is_err());
     }
 
     #[test]
@@ -260,7 +286,8 @@ mod tests {
         let unit = TimeUnit::Microsecond;
         let ty = PaimonType::LocalZonedTimestamp(LocalZonedTimestampType::new(4).unwrap());
         // LocalDateTime.atZone selects the earlier instant in an overlap.
-        let first = parse_ltz("2024-11-03 01:30:00.123456", &unit, Some(&ty), &zone).unwrap();
+        let first =
+            parse_timestamp("2024-11-03 01:30:00.123456", &unit, Some(&ty), Some(&zone)).unwrap();
         assert_eq!(first, (1_730_611_800_123, 400_000));
         assert_eq!(
             format_ltz(1_730_611_800_123_400, &unit, Some(&ty), &zone).unwrap(),

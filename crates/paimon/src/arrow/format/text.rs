@@ -564,7 +564,7 @@ struct TextOptions {
     escape: u8,
     header: bool,
     null_literal: String,
-    // The Arrow time unit alone does not convey the declared LTZ precision.
+    // The Arrow time unit alone does not convey the declared timestamp precision.
     fields: Arc<[DataField]>,
 }
 
@@ -573,6 +573,34 @@ impl TextOptions {
     // which treats CR, LF and CRLF as record boundaries.
     fn standard_lines(&self) -> bool {
         matches!(self.line_delimiter.as_str(), "\n" | "\r" | "\r\n")
+    }
+
+    fn quoting_enabled(&self) -> bool {
+        // CsvParser still treats a single NUL quote or escape as CSV syntax.
+        self.quote != 0 || self.escape != 0
+    }
+
+    fn finish_line(&self, out: &mut Vec<u8>, start: usize, format: &str) -> crate::Result<()> {
+        let end = out.len();
+        let delimiter = self.line_delimiter.as_bytes();
+        out.extend_from_slice(delimiter);
+        let split = if self.standard_lines() {
+            out[start..end].iter().any(|b| matches!(b, b'\r' | b'\n'))
+        } else {
+            // Java's CustomLineReader takes the first match, even if it starts
+            // inside the encoded row and ends in the appended delimiter.
+            out[start..]
+                .windows(delimiter.len())
+                .position(|w| w == delimiter)
+                != Some(end - start)
+        };
+        if split {
+            return Err(Error::DataInvalid {
+                message: format!("{format} row contains the row separator"),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     fn new(kind: TextKind, options: &HashMap<String, String>) -> crate::Result<Self> {
@@ -950,6 +978,7 @@ fn validate_text_schema(schema: &SchemaRef) -> crate::Result<()> {
 /// file. Every copied value must survive a read with Java's line reader.
 pub(crate) fn validate_rewrite(
     batch: &RecordBatch,
+    fields: &[DataField],
     options: &HashMap<String, String>,
 ) -> crate::Result<()> {
     match CoreOptions::new(options).file_format().as_str() {
@@ -984,8 +1013,8 @@ pub(crate) fn validate_rewrite(
         }
         "csv" | "json" => {
             let zone = TimeZone::system();
-            for column in batch.columns() {
-                java::validate_ltz_rewrite(column.as_ref(), &zone)?;
+            for (column, field) in batch.columns().iter().zip(fields) {
+                java::validate_timestamp_rewrite(column.as_ref(), field.data_type(), &zone)?;
             }
         }
         _ => {}
@@ -1066,7 +1095,7 @@ fn parse_csv_line(line: &str, options: &TextOptions) -> crate::Result<Vec<Option
     let mut position = 0;
     let mut fields = Vec::new();
     loop {
-        let quoted = bytes.get(position) == Some(&options.quote);
+        let quoted = options.quoting_enabled() && bytes.get(position) == Some(&options.quote);
         if quoted {
             position += 1;
         }
@@ -1131,14 +1160,14 @@ fn csv_cast_column(
     target: &DataType,
     logical: Option<&PaimonType>,
 ) -> crate::Result<ArrayRef> {
-    if let DataType::Timestamp(unit, Some(_)) = target {
-        let zone = TimeZone::system();
+    if let DataType::Timestamp(unit, timezone) = target {
+        let zone = timezone.as_ref().map(|_| TimeZone::system());
         let strings = column.as_any().downcast_ref::<StringArray>().unwrap();
         let mut ticks = Int64Array::builder(strings.len());
         for text in strings {
             // Java's permissive CSV mode nulls malformed fields. A valid Java
             // timestamp that overflows Arrow must fail the read instead.
-            match text.and_then(|s| java::parse_ltz(s, unit, logical, &zone).ok()) {
+            match text.and_then(|s| java::parse_timestamp(s, unit, logical, zone.as_ref()).ok()) {
                 Some((millis, nanos)) => {
                     ticks.append_value(timestamp_ticks(millis, nanos, target)?)
                 }
@@ -1288,7 +1317,7 @@ fn transform_json_value(
                     message: "Expected a Java TIMESTAMP_LTZ string in JSON".into(),
                     source: None,
                 })?;
-                let (millis, nanos) = java::parse_ltz(text, unit, logical, zone)?;
+                let (millis, nanos) = java::parse_timestamp(text, unit, logical, Some(zone))?;
                 *value = timestamp_ticks(millis, nanos, data_type)?.into();
             }
         }
@@ -1427,7 +1456,7 @@ impl FormatFileWriter for TextFormatWriter {
                 let zone = TimeZone::system();
                 if self.options.header && !self.header_written {
                     let names = self.schema.fields().iter().map(|f| Some(f.name().as_str()));
-                    append_csv_row(&mut bytes, names, &self.options)?;
+                    append_csv_row(&mut bytes, names, &self.options, true)?;
                     self.header_written = true;
                 }
                 for row in 0..batch.num_rows() {
@@ -1450,6 +1479,7 @@ impl FormatFileWriter for TextFormatWriter {
                         &mut bytes,
                         values.iter().map(|v| v.as_deref()),
                         &self.options,
+                        false,
                     )?;
                 }
             }
@@ -1463,13 +1493,13 @@ impl FormatFileWriter for TextFormatWriter {
                 drop(writer);
                 bytes = transform_json_lines(&bytes, &self.schema, &self.options.fields, true)?;
                 if self.options.line_delimiter != "\n" {
-                    bytes = String::from_utf8(bytes)
-                        .map_err(|e| Error::DataInvalid {
-                            message: e.to_string(),
-                            source: Some(Box::new(e)),
-                        })?
-                        .replace('\n', &self.options.line_delimiter)
-                        .into_bytes();
+                    let mut output = Vec::with_capacity(bytes.len());
+                    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                        let start = output.len();
+                        output.extend_from_slice(line);
+                        self.options.finish_line(&mut output, start, "JSON")?;
+                    }
+                    bytes = output;
                 }
             }
             TextKind::Text => {
@@ -1521,11 +1551,14 @@ fn append_csv_row<'a>(
     out: &mut Vec<u8>,
     values: impl ExactSizeIterator<Item = Option<&'a str>> + Clone,
     options: &TextOptions,
+    header: bool,
 ) -> crate::Result<()> {
+    let start = out.len();
     // CsvParser turns a whitespace-only line into an all-null row. A value
     // that was safe alongside an id can become the entire partial file row.
     let blank = |byte: u8| is_java_whitespace_only(char::from(byte).encode_utf8(&mut [0; 4]));
-    let blank_row = (values.len() == 1 || blank(options.field_delimiter))
+    let blank_row = !header
+        && (values.len() == 1 || blank(options.field_delimiter))
         && values
             .clone()
             .all(|v| is_java_whitespace_only(v.unwrap_or(&options.null_literal)));
@@ -1534,47 +1567,60 @@ fn append_csv_row<'a>(
             out.push(options.field_delimiter);
         }
         let Some(value) = value else {
-            out.extend_from_slice(options.null_literal.as_bytes());
+            // Java recognizes the null literal only as a single unquoted field.
+            let literal = options.null_literal.as_bytes();
+            if literal.contains(&options.field_delimiter)
+                || (options.quoting_enabled() && literal.first() == Some(&options.quote))
+            {
+                return Err(Error::DataInvalid {
+                    message: "CSV null literal cannot be written as an unquoted field".into(),
+                    source: None,
+                });
+            }
+            out.extend_from_slice(literal);
             continue;
         };
-        if blank_row && (blank(options.quote) || (options.quote == 0 && options.escape == 0)) {
-            return Err(Error::DataInvalid {
-                message: "CSV cannot quote a blank row with these quote and escape characters"
-                    .into(),
-                source: None,
-            });
-        }
-        if value.contains(&options.line_delimiter)
-            || (options.standard_lines() && value.contains(['\r', '\n']))
-        {
+        if !options.standard_lines() && value.contains(&options.line_delimiter) {
             return Err(Error::DataInvalid {
                 message: "CSV value contains the row separator".into(),
                 source: None,
             });
         }
-        let quoted = blank_row
-            || value.as_bytes().contains(&options.field_delimiter)
-            || value.as_bytes().contains(&options.quote)
-            || value.as_bytes().contains(&options.escape)
-            || value
-                .as_bytes()
-                .contains(&options.line_delimiter.as_bytes()[0])
-            || value == options.null_literal;
-        if quoted {
-            out.push(options.quote);
+        // Readers skip the header without interpreting null literals.
+        let bytes = value.as_bytes();
+        let needs_quotes = blank_row
+            || (!header && value == options.null_literal)
+            || bytes.contains(&options.field_delimiter);
+        if (needs_quotes && !options.quoting_enabled()) || (blank_row && blank(options.quote)) {
+            return Err(Error::DataInvalid {
+                message: if blank_row {
+                    "CSV cannot quote a blank row with these quote and escape characters"
+                } else {
+                    "CSV cannot quote a field delimiter or null literal when quoting is disabled"
+                }
+                .into(),
+                source: None,
+            });
         }
+        let quoted = options.quoting_enabled()
+            && (needs_quotes
+                || bytes.contains(&options.quote)
+                || bytes.contains(&options.escape)
+                || bytes.contains(&options.line_delimiter.as_bytes()[0]));
+        if !quoted {
+            out.extend_from_slice(bytes);
+            continue;
+        }
+        out.push(options.quote);
         for byte in value.bytes() {
-            if quoted && (byte == options.quote || byte == options.escape) {
+            if byte == options.quote || byte == options.escape {
                 out.push(options.escape);
             }
             out.push(byte);
         }
-        if quoted {
-            out.push(options.quote);
-        }
+        out.push(options.quote);
     }
-    out.extend_from_slice(options.line_delimiter.as_bytes());
-    Ok(())
+    options.finish_line(out, start, "CSV")
 }
 
 #[cfg(test)]
@@ -1587,7 +1633,7 @@ mod tests {
         let mut options = TextOptions::new(TextKind::Csv, &HashMap::new()).unwrap();
         let encode = |values: &[&str], options: &TextOptions| {
             let mut out = Vec::new();
-            append_csv_row(&mut out, values.iter().copied().map(Some), options)?;
+            append_csv_row(&mut out, values.iter().copied().map(Some), options, false)?;
             Ok::<_, Error>(out)
         };
         options.field_delimiter = b'\t';
@@ -1599,20 +1645,74 @@ mod tests {
             assert_eq!(encode(&["1", "  "], &options).unwrap(), b"1,  \n");
             assert!(encode(&["  "], &options).is_err());
         }
+        for (quote, escape) in [(0, b'\\'), (b'"', 0)] {
+            options.quote = quote;
+            options.escape = escape;
+            let bytes = encode(&["a,b"], &options).unwrap();
+            assert_eq!(bytes, [quote, b'a', b',', b'b', quote, b'\n']);
+            let line = std::str::from_utf8(&bytes[..bytes.len() - 1]).unwrap();
+            assert_eq!(
+                parse_csv_line(line, &options).unwrap(),
+                [Some("a,b".into())]
+            );
+        }
         options.line_delimiter = "\r\n".into();
         assert!(encode(&["one\ntwo"], &options).is_err());
+    }
+
+    #[test]
+    fn csv_disabled_quoting_preserves_literal_nuls() {
+        let mut options = TextOptions::new(TextKind::Csv, &HashMap::new()).unwrap();
+        options.quote = 0;
+        options.escape = 0;
+        options.null_literal = "NULL".into();
+        let fields = [Some("\0start"), Some("a\0b"), None];
+        let mut out = Vec::new();
+        append_csv_row(&mut out, fields.into_iter(), &options, false).unwrap();
+        assert_eq!(out, b"\0start,a\0b,NULL\n");
+        assert_eq!(
+            parse_csv_line("\0start,a\0b,NULL", &options).unwrap(),
+            fields.map(|value| value.map(str::to_owned))
+        );
+        for value in ["NULL", "a,b", " "] {
+            assert!(
+                append_csv_row(&mut Vec::new(), [Some(value)].into_iter(), &options, false)
+                    .is_err()
+            );
+        }
+        options.line_delimiter = "||".into();
+        assert!(
+            append_csv_row(&mut Vec::new(), [Some("a|")].into_iter(), &options, false).is_err()
+        );
     }
 
     #[test]
     fn csv_rejects_unrepresentable_java_timestamps() {
         // Java stores millis and sub-millisecond nanos separately. The date is
         // valid, but its epoch nanoseconds do not fit in an Arrow i64.
-        let input: ArrayRef = Arc::new(StringArray::from(vec!["2500-01-01 00:00:00.123456"]));
-        let target = |unit| DataType::Timestamp(unit, Some("UTC".into()));
-        let micros = csv_cast_column(&input, &target(TimeUnit::Microsecond), None).unwrap();
-        assert!(micros.is_valid(0));
-        let err = csv_cast_column(&input, &target(TimeUnit::Nanosecond), None).unwrap_err();
-        assert!(err.to_string().contains("cannot be represented"));
+        let input: ArrayRef = Arc::new(StringArray::from(vec!["2500-01-01T00:00:00.123456"]));
+        for zone in [None, Some("UTC".into())] {
+            let target = |unit| DataType::Timestamp(unit, zone.clone());
+            let micros = csv_cast_column(&input, &target(TimeUnit::Microsecond), None).unwrap();
+            assert!(micros.is_valid(0));
+            let err = csv_cast_column(&input, &target(TimeUnit::Nanosecond), None).unwrap_err();
+            assert!(err.to_string().contains("cannot be represented"));
+        }
+    }
+
+    #[test]
+    fn csv_plain_timestamp_uses_declared_precision_without_a_zone() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            "1969-12-31 23:59:59.999999",
+            "invalid",
+        ]));
+        let logical = PaimonType::Timestamp(crate::spec::TimestampType::new(4).unwrap());
+        let target = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let result = csv_cast_column(&input, &target, Some(&logical)).unwrap();
+        let ticks = arrow_cast::cast(&result, &DataType::Int64).unwrap();
+        let ticks = ticks.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ticks.value(0), -100);
+        assert!(ticks.is_null(1));
     }
 
     #[test]

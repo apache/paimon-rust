@@ -111,15 +111,28 @@ def test_rewrite_quotes_blank_csv_values(catalog, tmp_path):
     assert values == ['new', *neighbors]
 
 
-@pytest.mark.parametrize('neighbor,delimiter,lossless', [
-    ('abc\ndef', '\n', False), ('abc\rdef', '\n', False), (None, '\n', False),
-    ('a||b', '||', False), ('a|', '||', False), ('abc\ndef', '||', True), ('', '\n', True),
+CSV_NO_QUOTES = {'csv.quote-character': '\0', 'csv.escape-character': '\0'}
+
+
+@pytest.mark.parametrize('fmt,options,neighbor,lossless', [
+    ('text', {}, 'abc\ndef', False), ('text', {}, 'abc\rdef', False), ('text', {}, None, False),
+    ('text', {'text.line-delimiter': '||'}, 'a||b', False),
+    ('text', {'text.line-delimiter': '||'}, 'a|', False),
+    ('text', {'text.line-delimiter': '||'}, 'abc\ndef', True), ('text', {}, '', True),
+    ('csv', CSV_NO_QUOTES, 'a,b', False), ('csv', CSV_NO_QUOTES, '\0start', True),
+    ('csv', {**CSV_NO_QUOTES, 'csv.null-literal': 'N,A'}, None, False),
+    ('csv', {**CSV_NO_QUOTES, 'csv.null-literal': 'N\nA'}, None, False),
+    ('csv', {**CSV_NO_QUOTES, 'csv.null-literal': 'v', 'csv.include-header': 'true'}, 'ok', True),
+    ('json', {'json.line-delimiter': '||'}, 'a||b', False),
+    ('json', {'json.line-delimiter': '||'}, 'a|', True),
+    # The first match can start in the JSON string and end in the appended separator.
+    ('json', {'json.line-delimiter': 'a"}a"}'}, 'a', False),
 ])
-def test_rewrite_text_neighbors(catalog, neighbor, delimiter, lossless):
-    table = make_table(catalog, {'id': 'INT', 'v': 'STRING'}, {'text.line-delimiter': delimiter})
+def test_rewrite_text_neighbors(catalog, fmt, options, neighbor, lossless):
+    table = make_table(catalog, {'id': 'INT', 'v': 'STRING'}, options)
     append(table, id=ints(1), v=pa.array(['old']))
     append(table, id=ints(2, 3), v=pa.array([neighbor, 'xyz']))
-    writer = table.copy({'file.format': 'text', 'file.compression': 'none'})
+    writer = table.copy({'file.format': fmt, 'file.compression': 'none'})
     commit, messages = stage(writer, (0, {'v': pa.array(['new'])}))
     compact(table)
     before = table.latest_snapshot().id()
@@ -127,10 +140,40 @@ def test_rewrite_text_neighbors(catalog, neighbor, delimiter, lossless):
         commit.commit(messages)
         assert [row['v'] for row in rows(table)] == ['new', neighbor, 'xyz']
     else:
-        with pytest.raises(ValueError, match='TEXT'):
+        with pytest.raises(ValueError, match=fmt.upper()):
             commit.commit(messages)
         assert table.latest_snapshot().id() == before
         assert [row['v'] for row in rows(table)] == ['old', neighbor, 'xyz']
+
+
+@pytest.mark.parametrize('fmt,kind,values,lossless', [
+    ('text', 'STRING', pa.array(['abc\ndef', 'tail']), False),
+    ('text', 'STRING', pa.array([None, 'tail']), False),
+    ('csv', 'TIMESTAMP(4)', pa.array([123456, 0], pa.timestamp('us')), False),
+    ('json', 'TIMESTAMP_LTZ(4)', pa.array([123456, 0], pa.timestamp('us', tz='UTC')), False),
+    ('csv', 'TIMESTAMP(6)', pa.array([-62135596800000001, 0], pa.timestamp('us')), False),
+    ('csv', 'TIMESTAMP(4)', pa.array([123400, 0], pa.timestamp('us')), True),
+])
+def test_rewrite_validates_fully_staged_rows_after_format_change(catalog, fmt, kind, values, lossless):
+    table = make_table(catalog, {'id': 'INT', 'v': kind}, {'file.format': 'parquet', 'file.compression': 'none'})
+    for i in (1, 2):
+        append(table, id=ints(i), v=pa.nulls(1, values.type))
+    worker = table.new_batch_write_builder().with_commit_user('worker')
+    updater = worker.new_update().new_update_by_row_id()
+    messages = updater.update_columns(pa.table({'_ROW_ID': [0, 1], 'v': values}), ['v'])
+    compact(table)
+    before = table.latest_snapshot().id()
+    # Every row was staged in Parquet. Recovery must re-encode both in the committer's format.
+    writer = table.copy({'file.format': fmt})
+    commit = writer.new_batch_write_builder().with_commit_user('worker').new_commit()
+    if lossless:
+        commit.commit(messages)
+        assert [row['v'] for row in rows(table)] == values.to_pylist()
+    else:
+        with pytest.raises(ValueError, match='TEXT|TIMESTAMP'):
+            commit.commit(messages)
+        assert table.latest_snapshot().id() == before
+        assert [row['v'] for row in rows(table)] == [None, None]
 
 
 def test_staging_preserves_neighbors_already_in_the_same_group(catalog):

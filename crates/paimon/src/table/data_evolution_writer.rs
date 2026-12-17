@@ -504,11 +504,12 @@ impl DataEvolutionWriter {
                         }
                     })?;
 
-                // Both staging and conflict recovery can copy untouched rows
-                // into a different format when rewriting a file group.
-                if sorted_matches.len() < row_count {
+                // Staging can copy untouched rows. Conflict recovery re-encodes
+                // the staged values too, possibly in a different file format.
+                if self.projected_input.is_some() || sorted_matches.len() < row_count {
                     crate::arrow::format::text::validate_rewrite(
                         &updated_batch,
+                        &normal_fields,
                         self.table.schema().options(),
                     )?;
                 }
