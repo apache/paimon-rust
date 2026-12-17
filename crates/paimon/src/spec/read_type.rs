@@ -144,7 +144,9 @@ pub(crate) fn matches_read_nullability(source: &DataType, requested: &DataType) 
             matches_read_nullability(a.element_type(), b.element_type())
         }
         (DataType::Map(a), DataType::Map(b)) => {
-            a.key_type() == b.key_type() && matches_read_nullability(a.value_type(), b.value_type())
+            a.key_type().is_nullable() == b.key_type().is_nullable()
+                && matches_read_nullability(a.key_type(), b.key_type())
+                && matches_read_nullability(a.value_type(), b.value_type())
         }
         _ => source.equals_ignore_nullable(requested),
     }

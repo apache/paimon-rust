@@ -828,7 +828,10 @@ fn evolve_map(
     // The read schema may project a subset of a ROW key. Compare the
     // projected file type so pruning is allowed but key casts are not.
     let (from, to) = (source_map.key_type(), target_map.key_type());
-    if from != to && &projected_source_type(from, to) != to {
+    if from != to
+        && (from.is_nullable() != to.is_nullable()
+            || !crate::spec::matches_read_nullability(&projected_source_type(from, to), to))
+    {
         return Err(crate::Error::Unsupported {
             message: format!("Cannot cast MAP with different key types: {from} and {to}"),
         });
@@ -2370,6 +2373,29 @@ mod tests {
             render_string_values(&variant_array("123"), &typ),
             Err(crate::Error::Unsupported { message }) if message.contains("VARIANT")
         ));
+    }
+
+    #[test]
+    fn required_map_key_can_have_nullable_projected_children() {
+        let map = |nullable| {
+            DataType::Map(MapType::new(
+                DataType::Row(RowType::with_nullable(
+                    false,
+                    vec![DataField::new(
+                        3,
+                        "part".into(),
+                        DataType::Int(IntType::with_nullable(nullable)),
+                    )],
+                )),
+                string_type(),
+            ))
+        };
+        let source = map(false);
+        let target = map(true);
+        let input = new_null_array(&paimon_type_to_arrow(&source).unwrap(), 1);
+        let output = evolve_column(&input, &source, &target).unwrap();
+        assert_eq!(output.data_type(), &paimon_type_to_arrow(&target).unwrap());
+        output.to_data().validate_full().unwrap();
     }
 
     #[test]
