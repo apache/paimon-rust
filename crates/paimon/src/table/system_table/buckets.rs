@@ -75,14 +75,14 @@ struct BucketRow {
 }
 
 async fn collect_bucket_rows(table: &Table) -> crate::Result<Vec<BucketRow>> {
-    let scan = table
+    let (plan, _) = table
         .new_read_builder()
         .new_scan()
         .with_scan_all_files()
-        .plan()
+        .plan_full_snapshot()
         .await?;
     let partition_fields = table.schema().partition_fields();
-    aggregate_bucket_rows(scan.splits(), &partition_fields)
+    aggregate_bucket_rows(plan.splits(), &partition_fields)
 }
 
 /// Aggregate splits into one row per (partition, bucket).

@@ -129,12 +129,11 @@ struct FileRow {
 }
 
 async fn collect_file_rows(table: &Table, include_stats: bool) -> crate::Result<Vec<FileRow>> {
-    let scan = table
-        .new_read_builder()
-        .new_scan()
-        .with_scan_all_files()
-        .plan()
-        .await?;
+    let mut scan = table.new_read_builder().new_scan().with_scan_all_files();
+    if let Some(bucket) = table.schema().core_options().scan_bucket()? {
+        scan = scan.with_bucket(bucket)?;
+    }
+    let scan = scan.plan().await?;
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
     schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));

@@ -55,12 +55,15 @@ fn read_key(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
     Ok(key.to_vec())
 }
 
-/// Index meta for each BTree index file.
+/// Index meta for each BTree index file. Use [`Self::new`] for known bounds.
+/// For metadata read from a manifest, use [`Self::only_nulls`] to distinguish
+/// all-null files from legacy files with ambiguous bounds.
 #[derive(Debug, Clone)]
 pub struct BTreeIndexMeta {
     pub first_key: Option<Vec<u8>>,
     pub last_key: Option<Vec<u8>>,
     pub has_nulls: bool,
+    ambiguous_null_bounds: bool,
 }
 
 impl BTreeIndexMeta {
@@ -69,11 +72,17 @@ impl BTreeIndexMeta {
             first_key,
             last_key,
             has_nulls,
+            ambiguous_null_bounds: false,
         }
     }
 
     pub fn only_nulls(&self) -> bool {
-        self.first_key.is_none() && self.last_key.is_none()
+        !self.ambiguous_null_bounds && self.first_key.is_none() && self.last_key.is_none()
+    }
+
+    /// Legacy zero-length bounds can mean either all nulls or empty keys plus nulls.
+    pub fn has_ambiguous_null_bounds(&self) -> bool {
+        self.ambiguous_null_bounds
     }
 
     /// File-level pruning: check if this BTree file may contain matching keys.
@@ -208,8 +217,11 @@ impl BTreeIndexMeta {
 
         // has_nulls
         buf.push(if self.has_nulls { 1 } else { 0 });
-        buf.push(FORMAT_VERSION_WITH_NULL_FLAGS);
-        buf.push(null_key_flags);
+        // Preserve unknown legacy bounds when serializing metadata again.
+        if !self.ambiguous_null_bounds {
+            buf.push(FORMAT_VERSION_WITH_NULL_FLAGS);
+            buf.push(null_key_flags);
+        }
 
         buf
     }
@@ -256,15 +268,15 @@ impl BTreeIndexMeta {
             && last_key.as_ref().is_some_and(Vec::is_empty)
             && has_nulls
         {
-            first_key = None;
-            last_key = None;
+            return Ok(Self {
+                first_key: None,
+                last_key: None,
+                has_nulls,
+                ambiguous_null_bounds: true,
+            });
         }
 
-        Ok(Self {
-            first_key,
-            last_key,
-            has_nulls,
-        })
+        Ok(Self::new(first_key, last_key, has_nulls))
     }
 }
 
@@ -290,6 +302,26 @@ mod tests {
         let decoded = BTreeIndexMeta::deserialize(&encoded).unwrap();
         assert!(decoded.only_nulls());
         assert!(decoded.has_nulls);
+    }
+
+    #[test]
+    fn legacy_zero_length_bounds_with_nulls_stay_ambiguous() {
+        let bytes = [0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let meta = BTreeIndexMeta::deserialize(&bytes).unwrap();
+        assert!(meta.has_ambiguous_null_bounds());
+        assert!(!meta.only_nulls());
+        assert_eq!(meta.serialize(), bytes);
+        let cmp = |a: &[u8], b: &[u8]| Ok(a.cmp(b));
+        assert!(meta.may_match(PredicateOperator::IsNotNull, &[], &cmp));
+        assert!(meta.may_match(PredicateOperator::Eq, &[vec![]], &cmp));
+        assert!(meta.may_match_between(b"", b"a", &cmp));
+
+        for bound in [None, Some(vec![])] {
+            let current = BTreeIndexMeta::new(bound.clone(), bound.clone(), true);
+            let decoded = BTreeIndexMeta::deserialize(&current.serialize()).unwrap();
+            assert!(!decoded.has_ambiguous_null_bounds());
+            assert_eq!(decoded.only_nulls(), bound.is_none());
+        }
     }
 
     #[test]

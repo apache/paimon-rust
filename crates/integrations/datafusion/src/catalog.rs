@@ -441,6 +441,10 @@ impl PaimonCatalogProvider {
         self
     }
 
+    pub(crate) fn schema_force_view_types(&self) -> bool {
+        self.schema_force_view_types
+    }
+
     /// Register an engine for a table type the Paimon reader cannot serve
     /// (e.g. [`PaimonTableType::IcebergTable`]); everything else takes the
     /// Paimon path unchanged. Kept inside the provider so the registered

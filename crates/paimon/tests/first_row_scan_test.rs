@@ -168,11 +168,7 @@ async fn materialized_dv_files_use_raw_size_packing_across_levels() {
             for (target_size, expected_splits) in [("1b", 2), ("1mb", 1)] {
                 let path =
                     format!("memory:/materialized_dv/{engine}/{merge_on_read}/{target_size}");
-                // Model Java-created clustering metadata. Rust's create-time
-                // validation still rejects first-row DVs; resolved table reads
-                // must nevertheless support this Java-valid combination.
-                let schema = pk_schema(&[("merge-engine", engine)]);
-                let options = [
+                let schema = pk_schema(&[
                     ("merge-engine", engine),
                     ("deletion-vectors.enabled", "true"),
                     ("deletion-vectors.merge-on-read", merge_on_read),
@@ -180,10 +176,7 @@ async fn materialized_dv_files_use_raw_size_packing_across_levels() {
                     ("clustering.columns", "value"),
                     ("source.split.target-size", target_size),
                     ("source.split.open-file-cost", "1b"),
-                ]
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()));
-                let schema = schema.copy_with_options(options.collect());
+                ]);
                 let (io, table) = memory_table(&path, schema);
                 setup_dirs(&io, &path).await;
                 persist_table_schema(&io, &path, table.schema()).await;

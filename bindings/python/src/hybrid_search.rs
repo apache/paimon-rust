@@ -35,11 +35,7 @@ use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[pyclass(
-    name = "HybridSearchWeightedResult",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "HybridSearchWeightedResult", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchWeightedResult {
     inner: HybridSearchWeightedResult,
 }
@@ -63,11 +59,7 @@ impl PyHybridSearchWeightedResult {
     }
 }
 
-#[pyclass(
-    name = "HybridSearchRanker",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "HybridSearchRanker", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchRanker {
     inner: HybridSearchRanker,
 }
@@ -103,11 +95,7 @@ impl PyHybridSearchRanker {
 }
 
 /// Immutable route configuration; constructors and validation belong to core.
-#[pyclass(
-    name = "HybridSearchRoute",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "HybridSearchRoute", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchRoute {
     inner: HybridSearchRoute,
 }
@@ -187,11 +175,7 @@ impl PyHybridSearchRoute {
 }
 
 /// A core-owned route sharing the snapshot captured by route_builders().
-#[pyclass(
-    name = "HybridSearchRouteBuilder",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "HybridSearchRouteBuilder", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchRouteBuilder {
     inner: HybridSearchRouteBuilder,
     search_builder: Py<PyAny>,
@@ -241,11 +225,7 @@ impl PyHybridSearchRouteBuilder {
     }
 }
 
-#[pyclass(
-    name = "HybridSearchRouteResult",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "HybridSearchRouteResult", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchRouteResult {
     inner: HybridSearchRouteResult,
 }
@@ -270,7 +250,7 @@ impl PyHybridSearchRouteResult {
     }
 }
 
-#[pyclass(name = "HybridSearchBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "HybridSearchBuilder", module = "pypaimon_rust")]
 pub struct PyHybridSearchBuilder {
     table: Arc<Table>,
     routes: Vec<HybridSearchRoute>,
@@ -493,7 +473,7 @@ mod tests {
             .unwrap()
             .set_item("pypaimon_rust", &package)
             .unwrap();
-        package.getattr("datafusion").unwrap().cast_into().unwrap()
+        package
     }
 
     fn table() -> Arc<Table> {

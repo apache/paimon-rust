@@ -20,7 +20,9 @@ use std::future::Future;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use super::{prepare_results, CompactExecutor, CompactPlan, CompactRound, PreparedCompact};
+use super::{
+    prepare_results, CompactExecutor, CompactPlan, CompactResult, CompactRound, PreparedCompact,
+};
 use crate::table::{Table, TableCommit};
 use crate::{Error, Result};
 #[cfg(test)]
@@ -31,7 +33,7 @@ pub(in crate::table) async fn execute_auto_plan(
     plan: &CompactPlan,
     executor: &CompactExecutor,
     parallelism: usize,
-) -> Result<PreparedCompact> {
+) -> Result<(PreparedCompact, Vec<CompactResult>)> {
     // Total-bucket metadata can change, but tasks writing one physical bucket
     // still run in order. Append/DE may produce several tasks for that bucket.
     let mut buckets = BTreeMap::<_, Vec<_>>::new();
@@ -64,7 +66,7 @@ pub(in crate::table) async fn execute_auto_plan(
             .abort_compact(&results)
             .await;
     }
-    prepared
+    prepared.map(|prepared| (prepared, results))
 }
 
 async fn run_buckets<T, R, F, Fut>(

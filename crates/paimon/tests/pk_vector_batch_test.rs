@@ -693,6 +693,78 @@ async fn empty_snapshot_still_rejects_malformed_query() {
     );
 }
 
+#[cfg(not(windows))]
+async fn commit_unindexed_array(table: &Table, vector: &[f32]) {
+    use arrow_array::builder::ListBuilder;
+
+    let element = Arc::new(ArrowField::new("element", ArrowDataType::Float32, true));
+    let mut vectors = ListBuilder::new(Float32Builder::new()).with_field(element);
+    vectors.values().append_slice(vector);
+    vectors.append(true);
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int32Array::from(vec![0])) as ArrayRef, false),
+        (VECTOR_COLUMN, Arc::new(vectors.finish()) as ArrayRef, true),
+    ])
+    .unwrap();
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let mut messages = writer.prepare_commit().await.unwrap();
+    // As in build_table, mark the file as compacted, here without an ANN segment.
+    let meta = &mut messages[0].new_files[0];
+    meta.level = 1;
+    meta.file_source = Some(1);
+    meta.first_row_id = Some(0);
+    TableCommit::new(table.clone(), "pkvector-array".to_string())
+        .commit(messages)
+        .await
+        .unwrap();
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn distance_range_pk_array_fallback_uses_declared_dimension() {
+    use paimon::table::VectorDistanceRange;
+
+    let (_tmp, table) = build_empty_array_table().await;
+    commit_unindexed_array(&table, &[1., 0., 0., 0.]).await;
+    let range = VectorDistanceRange::closed(1., 1.).unwrap();
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vector(vec![0.; DIM])
+        .with_distance_range(range);
+    let hit = search.execute().await.unwrap();
+    let rows = hit.positions().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row_position, 0);
+    let (ids, scores) = drain_ids_and_scores(hit.new_read_builder().read().await.unwrap()).await;
+    assert_eq!(ids, [0]);
+    assert_eq!(scores, [0.5]);
+
+    search.with_options(HashMap::from([(
+        "vector-index.search-mode".into(),
+        "fast".into(),
+    )]));
+    assert!(search.execute().await.unwrap().is_empty());
+
+    let (_tmp, malformed) = build_empty_array_table().await;
+    commit_unindexed_array(&malformed, &[1., 0., 0.]).await;
+    let error = malformed
+        .new_batch_vector_search_builder()
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vectors(vec![vec![0.; DIM]])
+        .with_distance_range(range)
+        .execute()
+        .await
+        .expect_err("wrong stored length");
+    assert!(
+        error
+            .to_string()
+            .contains("3 elements, expected dimension 4"),
+        "{error}"
+    );
+}
+
 /// ARRAY<FLOAT> is a valid PK-vector column. Batch query validation must still
 /// reject NaN/Inf before planning, otherwise an empty snapshot would mask the bad
 /// input by returning normal empty streams.

@@ -710,6 +710,39 @@ async fn test_partitions_system_table_shows_unreported_statistics_as_null() {
 }
 
 #[tokio::test]
+async fn creation_time_scan_keeps_catalog_partition_metadata() {
+    let (_tmp, file_catalog) = create_test_env();
+    let catalog = Arc::new(PartitionCatalog::new(file_catalog));
+    let mut ctx = SQLContext::new();
+    ctx.register_catalog("paimon", catalog.clone())
+        .await
+        .unwrap();
+    for key in [
+        "scan.file-creation-time-millis",
+        "scan.creation-time-millis",
+    ] {
+        let name = if key.starts_with("scan.file") {
+            "file_time"
+        } else {
+            "creation_time"
+        };
+        let sql = format!("CREATE TABLE paimon.default.{name} (id INT, name STRING) PARTITIONED BY (id) WITH ('{key}' = '0')");
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let sql = format!("INSERT INTO paimon.default.{name} VALUES (1, 'a')");
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        catalog.take_partition_identifiers();
+        catalog.set_unknown_statistics(true);
+        let sql = format!("SELECT record_count FROM paimon.default.{name}$partitions");
+        let rows = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            catalog.take_partition_identifiers(),
+            vec![Identifier::new("default", name)]
+        );
+        assert!(rows[0].column(0).is_null(0));
+    }
+}
+
+#[tokio::test]
 async fn test_branch_partitions_system_table_reads_branch_snapshot() {
     let (_tmp, file_catalog) = create_test_env();
     let catalog = Arc::new(PartitionCatalog::new(file_catalog.clone()));
@@ -1960,6 +1993,58 @@ async fn test_alter_table_update_column_type_and_nullability() {
 }
 
 #[tokio::test]
+async fn test_alter_bucket_key_rename() {
+    assert_bucket_key_rename("RENAME COLUMN b TO c").await;
+}
+
+#[tokio::test]
+async fn test_alter_bucket_key_rename_with_name_reuse() {
+    assert_bucket_key_rename("RENAME COLUMN b TO c, RENAME COLUMN other TO b").await;
+}
+
+async fn assert_bucket_key_rename(renames: &str) {
+    fn bucket_key_ids(schema: &paimon::spec::TableSchema) -> Vec<i32> {
+        let fields = schema.fields();
+        schema
+            .bucket_keys()
+            .iter()
+            .map(|key| fields.iter().find(|f| f.name() == key).unwrap().id())
+            .collect()
+    }
+
+    for keys in ["a,b", "a, b"] {
+        let (_tmp, catalog) = create_test_env();
+        let ctx = create_sql_context(catalog.clone()).await;
+        common::exec(&ctx, "CREATE SCHEMA paimon.db").await;
+        common::exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE paimon.db.t (
+                    a INT, b INT, other INT, v INT, PRIMARY KEY (a, b, other)
+                ) WITH ('bucket' = '4', 'bucket-key' = '{keys}')"
+            ),
+        )
+        .await;
+        common::exec(&ctx, "INSERT INTO paimon.db.t VALUES (1, 2, 8, 100)").await;
+        let id = Identifier::new("db", "t");
+        let original = catalog.get_table(&id).await.unwrap();
+        assert_eq!(bucket_key_ids(original.schema()), [0, 1]);
+        common::exec(&ctx, &format!("ALTER TABLE paimon.db.t {renames}")).await;
+
+        // With four buckets, (1, 2) and (1, 8) route the same primary key to different buckets.
+        let reopened = create_sql_context(catalog.clone()).await;
+        let table = catalog.get_table(&id).await.unwrap();
+        common::exec(&reopened, "INSERT INTO paimon.db.t VALUES (1, 2, 8, 999)").await;
+        let values = collect_ids(&reopened, "SELECT v AS id FROM paimon.db.t").await;
+        assert_eq!(
+            (bucket_key_ids(table.schema()), values),
+            (bucket_key_ids(original.schema()), vec![999]),
+            "bucket-key = '{keys}', {renames}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_alter_column_preserves_quoted_identifier() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
@@ -1997,6 +2082,257 @@ async fn test_alter_column_preserves_quoted_identifier() {
         .find(|field| field.name() == "MixedCase")
         .expect("quoted column should retain its exact name");
     assert!(matches!(field.data_type(), DataType::BigInt(_)));
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename() {
+    assert_sequence_field_rename("RENAME COLUMN ts TO stamp").await;
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename_with_name_reuse() {
+    assert_sequence_field_rename("RENAME COLUMN ts TO stamp, RENAME COLUMN other_ts TO ts").await;
+}
+
+async fn assert_sequence_field_rename(renames: &str) {
+    for sequence_fields in ["t0,ts", "t0, ts"] {
+        let (_tmp, catalog) = create_test_env();
+        let ctx = create_sql_context(catalog.clone()).await;
+        create_sequence_field_test_table(&ctx, "ts INT, other_ts INT", sequence_fields).await;
+        common::exec(&ctx, &format!("ALTER TABLE paimon.db.events {renames}")).await;
+
+        let reopened = create_sql_context(catalog.clone()).await;
+        let batches = reopened
+            .sql("SELECT stamp, amount FROM paimon.db.events")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+--------+",
+                "| stamp | amount |",
+                "+-------+--------+",
+                "| 10    | 100    |",
+                "+-------+--------+"
+            ],
+            &batches
+        );
+
+        let table = catalog
+            .get_table(&Identifier::new("db", "events"))
+            .await
+            .unwrap();
+        assert_eq!(table.schema().id(), 1);
+        assert_eq!(table.schema().options()["sequence.field"], "t0,stamp");
+    }
+}
+
+async fn create_sequence_field_test_table(ctx: &SQLContext, columns: &str, sequence_fields: &str) {
+    common::exec(ctx, "CREATE SCHEMA paimon.db").await;
+    common::exec(
+        ctx,
+        &format!(
+            "CREATE TABLE paimon.db.events (
+                id INT, t0 INT, {columns}, amount INT, PRIMARY KEY (id)
+            ) WITH ('bucket'='1', 'merge-engine'='partial-update',
+                    'sequence.field'='{sequence_fields}')"
+        ),
+    )
+    .await;
+    common::exec(
+        ctx,
+        "INSERT INTO paimon.db.events VALUES (1, 5, 10, 1, 100)",
+    )
+    .await;
+    common::exec(
+        ctx,
+        "INSERT INTO paimon.db.events VALUES (1, 5, 9, 99, 900)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename_through_empty_alias() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    create_sequence_field_test_table(&ctx, "ts INT, other_ts INT", "t0,").await;
+
+    // Both rows have t0 = 5. Adding ts as a tie-breaker would select amount = 100.
+    common::exec(
+        &ctx,
+        r#"ALTER TABLE paimon.db.events RENAME COLUMN ts TO "", RENAME COLUMN "" TO stamp"#,
+    )
+    .await;
+    let table = catalog
+        .get_table(&Identifier::new("db", "events"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().core_options().sequence_fields(), ["t0"]);
+
+    let reopened = create_sql_context(catalog).await;
+    let batches = reopened
+        .sql("SELECT stamp, amount FROM paimon.db.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+--------+",
+            "| stamp | amount |",
+            "+-------+--------+",
+            "| 9     | 900    |",
+            "+-------+--------+"
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename_preserves_nbsp_bindings() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    let nbsp_ts = "\u{a0}ts";
+    let nbsp_stamp = "\u{a0}stamp";
+    let sequence_fields = format!("t0,{nbsp_ts}");
+    create_sequence_field_test_table(
+        &ctx,
+        &format!("\"{nbsp_ts}\" INT, ts INT"),
+        &sequence_fields,
+    )
+    .await;
+
+    let identifier = Identifier::new("db", "events");
+    // Java String.trim keeps NBSP, so renaming the plain column cannot change the binding.
+    common::exec(
+        &ctx,
+        "ALTER TABLE paimon.db.events RENAME COLUMN ts TO stamp",
+    )
+    .await;
+    let table = catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.schema().id(), 1);
+    assert_eq!(table.schema().options()["sequence.field"], sequence_fields);
+
+    common::exec(
+        &ctx,
+        &format!("ALTER TABLE paimon.db.events RENAME COLUMN \"{nbsp_ts}\" TO \"{nbsp_stamp}\""),
+    )
+    .await;
+    let table = catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.schema().id(), 2);
+    assert_eq!(
+        table.schema().options()["sequence.field"],
+        format!("t0,{nbsp_stamp}")
+    );
+
+    let reopened = create_sql_context(catalog).await;
+    let batches = reopened
+        .sql(&format!(
+            "SELECT \"{nbsp_stamp}\" AS seq, stamp, amount FROM paimon.db.events"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+-----+-------+--------+",
+            "| seq | stamp | amount |",
+            "+-----+-------+--------+",
+            "| 10  | 1     | 100    |",
+            "+-----+-------+--------+"
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename_rejects_java_control_character() {
+    for other_column in ["other_ts", "stamp"] {
+        let (_tmp, catalog) = create_test_env();
+        let ctx = create_sql_context(catalog.clone()).await;
+        create_sequence_field_test_table(&ctx, &format!("ts INT, {other_column} INT"), "t0, ts")
+            .await;
+
+        // Java trims U+001C, so it would see a missing column or the other field.
+        assert_sql_error_contains(
+            &ctx,
+            "ALTER TABLE paimon.db.events RENAME COLUMN ts TO \"\u{1c}stamp\"",
+            "Cannot represent column '\u{1c}stamp' in 'sequence.field'",
+        )
+        .await;
+        let table = catalog
+            .get_table(&Identifier::new("db", "events"))
+            .await
+            .unwrap();
+        assert_eq!(table.schema().id(), 0);
+        assert_eq!(table.schema().options()["sequence.field"], "t0, ts");
+
+        let reopened = create_sql_context(catalog).await;
+        let batches = reopened
+            .sql("SELECT ts, amount FROM paimon.db.events")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+----+--------+",
+                "| ts | amount |",
+                "+----+--------+",
+                "| 10 | 100    |",
+                "+----+--------+"
+            ],
+            &batches
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_alter_sequence_field_rename_preserves_nested_key() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.db").await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.db.events (
+            id INT, t0 INT, ts INT, items ARRAY<STRUCT<ts INT, stamp INT>>, PRIMARY KEY (id)
+        ) WITH ('bucket'='1', 'merge-engine'='aggregation', 'sequence.field'='t0, ts',
+                'fields.items.aggregate-function'='nested_update', 'fields.items.nested-key'='ts')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.db.events VALUES (1, 0, 10, ARRAY[NAMED_STRUCT('ts', 7, 'stamp', 100)])",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.db.events VALUES (1, 0, 11, ARRAY[NAMED_STRUCT('ts', 7, 'stamp', 200)])",
+    )
+    .await;
+
+    let query = "SELECT items FROM paimon.db.events";
+    let before = ctx.sql(query).await.unwrap().collect().await.unwrap();
+    common::exec(
+        &ctx,
+        "ALTER TABLE paimon.db.events RENAME COLUMN ts TO stamp",
+    )
+    .await;
+
+    let table = catalog
+        .get_table(&Identifier::new("db", "events"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().options()["fields.items.nested-key"], "ts");
+    let reopened = create_sql_context(catalog).await;
+    let after = reopened.sql(query).await.unwrap().collect().await.unwrap();
+    assert_eq!(after, before);
 }
 
 #[tokio::test]

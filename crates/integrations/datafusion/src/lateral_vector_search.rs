@@ -752,7 +752,7 @@ impl LateralVectorSearchExec {
     async fn process_batch(
         &self,
         batch: RecordBatch,
-        prepared_filter: Option<&OnceCell<PinnedFilter>>,
+        target: &OnceCell<PinnedFilter>,
     ) -> DFResult<RecordBatch> {
         if batch.num_rows() == 0 {
             return empty_batch(self.output_schema.clone());
@@ -767,41 +767,33 @@ impl LateralVectorSearchExec {
             return empty_batch(self.output_schema.clone());
         }
 
-        let prepared_filter = match &self.filter {
-            Some(filter) => {
-                let prepared_filter = prepared_filter.ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "filtered lateral vector search is missing execution state".to_string(),
-                    )
-                })?;
-                let prepared = prepared_filter
-                    .get_or_try_init(|| async {
-                        let snapshot = self.target_table.resolve_read_snapshot().await?;
-                        let table = self
-                            .target_table
-                            .copy_with_pinned_snapshot(snapshot.as_ref());
-                        let prepared = table
+        // Search and row retrieval must use the same snapshot, including
+        // when no scalar filter was pushed into the lateral join.
+        let pinned = target
+            .get_or_try_init(|| async {
+                let snapshot = self.target_table.resolve_read_snapshot().await?;
+                let table = self
+                    .target_table
+                    .copy_with_pinned_snapshot(snapshot.as_ref());
+                let prepared = match &self.filter {
+                    Some(filter) => {
+                        table
                             .try_prepare_indexed_vector_search_filter(filter.clone())
-                            .await?;
-                        Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
-                    })
-                    .await
-                    .map_err(|error| {
-                        to_datafusion_table_error(error, self.target_table.identifier())
-                    })?;
-                Some(prepared)
-            }
-            None => None,
-        };
-        let target_table = prepared_filter
-            .map(|pinned| &pinned.table)
-            .unwrap_or(&self.target_table);
+                            .await?
+                    }
+                    None => None,
+                };
+                Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
+            })
+            .await
+            .map_err(|error| to_datafusion_table_error(error, self.target_table.identifier()))?;
+        let target_table = &pinned.table;
         let mut builder = target_table.new_batch_vector_search_builder();
         builder
             .with_vector_column(&self.target_column)
             .with_query_vectors(query_vectors)
             .with_limit(self.limit);
-        if let Some(prepared) = prepared_filter.and_then(|pinned| pinned.prepared.as_ref()) {
+        if let Some(prepared) = pinned.prepared.as_ref() {
             builder.with_prepared_filter(prepared.clone());
         } else if let Some(filter) = &self.filter {
             builder.with_filter(filter.clone());
@@ -925,38 +917,27 @@ impl ExecutionPlan for LateralVectorSearchExec {
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let input = self.input.execute(partition, Arc::clone(&context))?;
-        let prepared_filter = self.filter.as_ref().map(|_| {
-            self.prepared_filter_cache.for_execution(
-                &context,
-                partition,
-                self.input.output_partitioning().partition_count(),
-            )
-        });
-        let prepared_filter_cell = prepared_filter
-            .as_ref()
-            .map(|lease| Arc::clone(&lease.prepared_filter));
+        let lease = self.prepared_filter_cache.for_execution(
+            &context,
+            partition,
+            self.input.output_partitioning().partition_count(),
+        );
+        let target = Arc::clone(&lease.prepared_filter);
         let exec = self.clone();
         let stream = input.then(move |batch| {
             let exec = exec.clone();
-            let prepared_filter_cell = prepared_filter_cell.clone();
-            async move {
-                let batch = batch?;
-                exec.process_batch(batch, prepared_filter_cell.as_deref())
-                    .await
-            }
+            let target = Arc::clone(&target);
+            async move { exec.process_batch(batch?, &target).await }
         });
-        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
             Box::pin(stream),
         ));
-        Ok(match prepared_filter {
-            Some(lease) => Box::pin(ExecutionScopedStream::new(
-                self.output_schema.clone(),
-                stream,
-                lease,
-            )),
-            None => stream,
-        })
+        Ok(Box::pin(ExecutionScopedStream::new(
+            self.output_schema.clone(),
+            stream,
+            lease,
+        )))
     }
 
     fn statistics_from_inputs(

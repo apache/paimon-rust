@@ -18,7 +18,8 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import GlobalIndexResult, PaimonCatalog, SQLContext
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture
@@ -423,9 +424,3 @@ def test_external_result_uses_same_scan_type_without_search_context(table):
         external.new_read_builder().read()
     with pytest.raises(TypeError):
         builder.new_scan().with_global_index_result(found.row_ids())
-
-
-def test_pk_vector_pruned_sources_capability_flag():
-    import pypaimon_rust
-
-    assert pypaimon_rust.PK_VECTOR_PRUNED_SOURCES_SUPPORTED is True

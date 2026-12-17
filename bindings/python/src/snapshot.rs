@@ -21,7 +21,7 @@ use paimon::spec::Snapshot;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[pyclass(name = "Snapshot", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Snapshot", module = "pypaimon_rust")]
 pub struct PySnapshot {
     pub(crate) inner: Snapshot,
 }

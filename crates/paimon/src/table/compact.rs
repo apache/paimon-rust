@@ -354,7 +354,14 @@ impl CompactPlanner {
             reader.new_scan()
         }
         .with_scan_all_files();
-        let (source, selected_snapshot) = scan.plan_all_with_snapshot().await?;
+        let (source, snapshot) = scan.plan_full_snapshot().await?;
+        let Some(snapshot) = snapshot else {
+            return Ok(CompactPlan {
+                snapshot_id: None,
+                tasks: vec![],
+            });
+        };
+        let snapshot_id = snapshot.id();
         let source = source.map_splits(|splits| {
             Ok(splits
                 .into_iter()
@@ -369,21 +376,6 @@ impl CompactPlanner {
                 })
                 .collect())
         })?;
-        let Some(snapshot_id) = source.snapshot_id() else {
-            return Ok(CompactPlan {
-                snapshot_id: None,
-                tasks: vec![],
-            });
-        };
-        let snapshot = match selected_snapshot {
-            Some(snapshot) if snapshot.id() == snapshot_id => snapshot,
-            _ => {
-                self.table
-                    .snapshot_manager()
-                    .get_snapshot(snapshot_id)
-                    .await?
-            }
-        };
         validate_snapshot_indexes(&self.table, &snapshot).await?;
         validate_dv_schemas(
             &self.table,

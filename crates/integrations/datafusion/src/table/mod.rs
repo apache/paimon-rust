@@ -34,7 +34,8 @@ use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::{
-    BigIntType, CoreOptions, DataField, DataType, Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
+    BigIntType, CoreOptions, DataField, DataType, Predicate, PredicateOperator, Snapshot,
+    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
@@ -208,6 +209,14 @@ impl PaimonTableProvider {
 
     pub(crate) fn with_pinned_snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.table = self.table.copy_with_pinned_snapshot(Some(snapshot));
+        self
+    }
+
+    pub(crate) fn with_full_scalar_index_search(mut self) -> Self {
+        self.table = self.table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            "FULL".into(),
+        )]));
         self
     }
 
@@ -496,6 +505,31 @@ impl PaimonScanBuilder<'_> {
     }
 }
 
+// The reader checks upstream validity exactly. Keeping a redundant DataFusion
+// residual would project and download the payload. This is a read-time filter,
+// so it cannot make the split row counts exact.
+pub(crate) fn is_exact_read_filter(table: &Table, predicate: &Predicate) -> bool {
+    if table.new_read_builder().is_exact_filter_pushdown(predicate) {
+        return true;
+    }
+    match predicate {
+        Predicate::Leaf {
+            column,
+            op: PredicateOperator::IsNull | PredicateOperator::IsNotNull,
+            ..
+        } => {
+            let options = table.schema().core_options();
+            !options.query_auth_enabled()
+                && options.blob_view_resolve_enabled()
+                && options.blob_view_fields().contains(column)
+        }
+        Predicate::And(children) => children
+            .iter()
+            .all(|child| is_exact_read_filter(table, child)),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl TableProvider for PaimonTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
@@ -646,13 +680,11 @@ impl TableProvider for PaimonTableProvider {
         // SQL reads resolve columns case-sensitively (see `scan`), so classify
         // pushdown the same way.
         let case_sensitive = true;
-        let read_builder = self.table.new_read_builder();
-
         Ok(filters
             .iter()
             .map(|filter| {
                 classify_filter_pushdown(filter, &fields, case_sensitive, |predicate| {
-                    read_builder.is_exact_filter_pushdown(predicate)
+                    is_exact_read_filter(&self.table, predicate)
                 })
             })
             .collect())

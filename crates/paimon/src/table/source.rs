@@ -35,11 +35,16 @@ pub(crate) fn is_data_evolution_normal_file(file: &DataFileMeta) -> bool {
         && !is_vector_store_file_name(&file.file_name)
 }
 
+/// Java DataEvolutionUtils.retrieveAnchorFile orders normal files by sequence and name.
+pub(crate) fn data_evolution_anchor_key(file: &DataFileMeta) -> (i64, &str) {
+    (file.max_sequence_number, file.file_name.as_str())
+}
+
 pub(crate) fn data_evolution_anchor_file(files: &[DataFileMeta]) -> crate::Result<&DataFileMeta> {
     files
         .iter()
         .filter(|file| is_data_evolution_normal_file(file))
-        .min_by_key(|file| (file.max_sequence_number, file.file_name.as_str()))
+        .min_by_key(|file| data_evolution_anchor_key(file))
         .ok_or_else(|| crate::Error::DataInvalid {
             message: "Data-evolution deletion vectors require a normal anchor file in each row range group.".to_string(),
             source: None,
@@ -477,6 +482,22 @@ impl DeletionFile {
 }
 
 // ======================= PartitionBucket ===============================
+
+// Native writers and Java commit messages can encode the same empty BinaryRow
+// differently. Keep wire bytes intact and use one key for commits and scans.
+pub(super) fn partition_key(partition: &[u8]) -> &[u8] {
+    if is_empty_partition(partition) {
+        &[]
+    } else {
+        partition
+    }
+}
+
+pub(super) fn is_empty_partition(partition: &[u8]) -> bool {
+    partition.is_empty()
+        || partition == crate::spec::EMPTY_SERIALIZED_ROW.as_slice()
+        || partition == [0, 0, 0, 0]
+}
 
 /// Key for grouping splits by partition and bucket: (partition bytes, bucket id).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

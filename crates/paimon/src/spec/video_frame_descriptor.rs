@@ -145,6 +145,16 @@ impl VideoFrameDescriptor {
     }
 }
 
+impl std::fmt::Display for VideoFrameDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "VideoFrameDescriptor{{payload={}, frameIndex={}}}",
+            self.payload, self.frame_index
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

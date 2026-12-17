@@ -47,6 +47,7 @@ video = [
 ]
 
 [tool.maturin]
+features = ["vortex"]
 module-name = "pypaimon_rust.pypaimon_rust"
 python-source = "python"
 include = [

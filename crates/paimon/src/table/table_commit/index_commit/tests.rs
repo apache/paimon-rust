@@ -22,7 +22,7 @@ use crate::spec::{
 
 fn entry(domain: IndexDomain, name: &str, field: i32, level: i32) -> IndexManifestEntry {
     let source_meta = match domain {
-        IndexDomain::GlobalRowIds => None,
+        IndexDomain::GlobalRowIds | IndexDomain::DisjointRanges => None,
         IndexDomain::PrimaryKeyLevel => Some(
             PrimaryKeyIndexSourceMeta::new(
                 level,
@@ -55,6 +55,49 @@ fn entry(domain: IndexDomain, name: &str, field: i32, level: i32) -> IndexManife
         },
         version: 1,
     }
+}
+
+#[test]
+fn external_basename_must_be_unique_across_live_ranges() {
+    let domain = IndexDomain::GlobalRowIds;
+    let mut first = entry(domain, "part-0.index", 0, 1);
+    first.index_file.external_path = Some("a/part-0.index".into());
+    let mut next = first.clone();
+    next.index_file.index_type = "BTREE".into();
+    next.index_file.external_path = Some("b/part-0.index".into());
+    let meta = next.index_file.global_index_meta.as_mut().unwrap();
+    meta.row_range_start = 10;
+    meta.row_range_end = 19;
+    for split in [0, 1] {
+        let files = [first.clone(), next.clone()];
+        let error =
+            TableCommit::merge_index_entries(files[..split].to_vec(), &files[split..], domain)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate global index file"),
+            "{error}"
+        );
+    }
+    // Existing entries do not prevent unrelated writes or repairs.
+    TableCommit::merge_index_entries(vec![first.clone(), next.clone()], &[], domain).unwrap();
+    let mut retired = first.clone();
+    retired.kind = FileKind::Delete;
+    TableCommit::merge_index_entries(vec![first], &[retired, next], domain).unwrap();
+}
+
+#[test]
+fn only_global_sorted_runs_can_share_a_range() {
+    let domain = IndexDomain::DisjointRanges;
+    let first = entry(domain, "first.index", 0, 1);
+    let second = entry(domain, "second.index", 0, 1);
+    // Tables without global row IDs do not supply DE index metadata.
+    assert!(domain
+        .validate_added_global_index_overlap(std::slice::from_ref(&first))
+        .unwrap()
+        .is_empty());
+    assert!(domain
+        .validate_added_global_index_overlap(&[first, second])
+        .is_err());
 }
 
 #[test]
@@ -135,12 +178,15 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     let router = centroid_entry("router.index", 0, Role::Router(2), Some(b"l2"));
     let first = centroid_entry("first.index", 6, Role::Shard(0), None);
     let second = centroid_entry("second.index", 4, Role::Shard(1), None);
-    let error = TableCommit::merge_index_entries(vec![], std::slice::from_ref(&router), domain)
+    let error = IndexDomain::GlobalRowIds
+        .validate_added_global_index_overlap(std::slice::from_ref(&router))
         .expect_err("a nonempty router requires a populated shard");
     assert!(error
         .to_string()
         .contains("Incomplete or conflicting centroid"));
-    TableCommit::merge_index_entries(vec![], &[router.clone(), first.clone()], domain).unwrap();
+    IndexDomain::GlobalRowIds
+        .validate_added_global_index_overlap(&[router.clone(), first.clone()])
+        .unwrap();
 
     let unrelated = entry(domain, "unrelated.index", 1, 1);
     let generation = [router, first, second];
@@ -186,16 +232,26 @@ fn pk_level_ordinals_can_overlap_while_global_row_id_ranges_cannot() {
     .unwrap();
     assert_eq!(merged, vec![first, second]);
     let first = entry(IndexDomain::GlobalRowIds, "global-1.index", 0, 1);
-    let second = entry(IndexDomain::GlobalRowIds, "global-2.index", 0, 2);
+    let mut second = entry(IndexDomain::GlobalRowIds, "global-2.index", 0, 2);
+    let meta = second.index_file.global_index_meta.as_mut().unwrap();
+    meta.source_meta = Some(
+        crate::spec::DataEvolutionIndexSourceMeta::new(1)
+            .unwrap()
+            .serialize(),
+    );
+    meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
     for retained in [true, false] {
         let (previous, additions) = if retained {
             (vec![first.clone()], vec![second.clone()])
         } else {
             (vec![], vec![first.clone(), second.clone()])
         };
-        let error =
-            TableCommit::merge_index_entries(previous, &additions, IndexDomain::GlobalRowIds)
-                .expect_err("global indexes cannot overlap within or across commits");
+        let error = IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&additions)
+            .and_then(|_| {
+                TableCommit::merge_index_entries(previous, &additions, IndexDomain::GlobalRowIds)
+            })
+            .expect_err("global indexes cannot overlap within or across commits");
         assert!(
             error.to_string().contains("overlapping row range"),
             "{error}"

@@ -20,6 +20,62 @@ use paimon::spec::{should_read_pk_index_source, IndexManifest, PrimaryKeyIndexSo
 use std::collections::HashSet;
 
 #[tokio::test]
+async fn pk_full_text_uses_the_original_batch_selection() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha"])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    async fn scan(view: &Table) -> paimon::Result<paimon::table::FullTextScanPlan> {
+        view.new_full_text_search_builder()
+            .with_query("text", r#"{"match":{"query":"alpha"}}"#)
+            .with_limit(1)
+            .new_scan()?
+            .scan()
+            .await
+    }
+    assert_eq!(scan(&table).await.unwrap().splits().len(), 1);
+    let view = |k: &str, v: &str| table.copy_with_options(HashMap::from([(k.into(), v.into())]));
+    let empty = scan(&view("incremental-between", "1,1")).await.unwrap();
+    assert!(empty.splits().is_empty());
+    assert_eq!(empty.snapshot_id(), None);
+    assert!(matches!(
+        scan(&view("incremental-between", "0,1")).await,
+        Err(paimon::Error::DataInvalid { .. })
+    ));
+    let changelog = view("incremental-between", "0,1").copy_with_options(HashMap::from([(
+        "incremental-between-scan-mode".into(),
+        "changelog".into(),
+    )]));
+    let empty = scan(&changelog).await.unwrap();
+    assert_eq!(empty.snapshot_id(), Some(1));
+    assert!(empty.splits().is_empty());
+    let future = view("scan.file-creation-time-millis", &i64::MAX.to_string());
+    assert!(scan(&future).await.unwrap().splits().is_empty());
+}
+
+#[tokio::test]
 async fn unified_index_config_drives_pk_compaction_and_ranked_reads() {
     use paimon::spec::{ArrayType, FloatType};
     use paimon_vindex_core::distance::MetricType;

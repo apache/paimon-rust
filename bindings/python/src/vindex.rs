@@ -66,10 +66,7 @@ impl SeekRead for PythonIndexInput {
 }
 
 /// The input only supplies positional I/O; core owns query and score semantics.
-#[pyclass(
-    name = "VindexVectorGlobalIndexReader",
-    module = "pypaimon_rust.datafusion"
-)]
+#[pyclass(name = "VindexVectorGlobalIndexReader", module = "pypaimon_rust")]
 pub struct PyVindexVectorGlobalIndexReader {
     reader: Mutex<Option<VindexVectorGlobalIndexReader>>,
     metric: String,

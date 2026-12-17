@@ -305,6 +305,7 @@ let catalog = CatalogFactory::create(options).await?;
 // Alibaba Cloud OSS
 let mut options = Options::new();
 options.set(CatalogOptions::WAREHOUSE, "oss://bucket/warehouse");
+// Omit both key options to use OpenDAL's credential chain, for example an ECS RAM role.
 options.set("fs.oss.accessKeyId", "your-access-key-id");
 options.set("fs.oss.accessKeySecret", "your-access-key-secret");
 options.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
@@ -422,6 +423,11 @@ backend supports stat, reads and listings, with 8 concurrent requests per
 operator by default. OpenDAL remains the default backend.
 See the [build instructions and options](https://github.com/apache/paimon-rust/tree/main/integrations/oss-cpp).
 
+For OSS writes, set `fs.oss.impl=legacy` on the catalog to select OpenDAL
+explicitly. REST data tokens can still supply and refresh the OSS credentials
+and endpoint. A `jindo` or `cpp` setting in a token cannot replace this explicit
+choice with a read-only backend.
+
 Supported metastore types:
 
 | Metastore Type | Description                      |
@@ -486,20 +492,33 @@ unsupported. After failed invalidation or rename, verify storage state and use
 a fresh cache directory before resuming sharing. Allow disk headroom for up to
 eight staged 1-MiB writes per cache instance beyond `local-cache.max-size`.
 
-### Parsed Parquet Metadata Cache
+### In-memory metadata and global index caches
 
-Set `file-format.metadata-cache.shared=true` to reuse parsed Parquet metadata
-across read contexts in one process (default `false`). Only equal budgets share
-a pool; this is not a process-wide memory limit. Shared hits perform an uncached
-one-byte storage-access check; readers without that check reload metadata.
-ROW metadata and BLOB indexes remain context-local. This is independent of
-`local-cache.shared`, which shares disk blocks across processes.
+Each catalog owns three in-memory caches that serve all its tables. Each
+cache has its own byte limit and LRU eviction order. Set the limits when
+creating a catalog. A limit of `0` disables that cache.
 
-### BLOB Index Cache
+| Catalog option | Default | Behavior |
+| --- | --- | --- |
+| `cache.global-index-metadata.max-size` | `32 MiB` | Limit global index footers and directories, FM partition metadata and R-tree branch pages. |
+| `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks, Bitmap/multivalue dictionary blocks and Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
 
-Decoded `.blob` indexes are cached per catalog. Set
-`cache.blob-index.max-size` to control the budget (default `64 MiB`; `0`
-disables caching). BLOB payloads are not cached.
+The caches grow on demand. The default budgets add up to 224 MiB per
+catalog. Any index family can use the full capacity of either index cache.
+Reading many distinct data blocks cannot evict the index directories.
+Bitmap and multivalue queries load matching Roaring bitmaps on demand.
+These bitmaps share the content LRU with their dictionary blocks.
+BLOB payloads are read on demand and stay outside the metadata cache.
+
+Entries match by storage location, immutable file path and file size.
+When a provider supplies no storage namespace, the in-memory caches use
+the full path and size of each immutable data or index file. The local
+block cache stays disabled for that provider. Parquet entries also
+include the page index policies. Cache hits can skip a storage request,
+so use a separate catalog for readers with different access permissions.
+
+The separate `local-cache.shared` option controls disk block sharing across processes.
 
 ### Manage Databases
 
@@ -622,6 +641,67 @@ while let Some(batch) = stream.next().await {
     println!("RecordBatch: {batch:#?}");
 }
 ```
+
+### Vector distance range search
+
+Use `with_distance_range` on a single-vector column of a Data Evolution (DE)
+table or a primary-key (PK) table configured for vector search. Both endpoints
+are inclusive. For example, the following query excludes the nearest rows if
+their squared L2 distance is less than 1 and returns up to ten of the remaining
+matches per query.
+
+```rust
+use paimon::table::VectorDistanceRange;
+
+let results = table
+    .new_batch_vector_search_builder()
+    .with_vector_column("embedding")
+    .with_query_vectors(vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+    .with_distance_range(VectorDistanceRange::closed(1.0, 4.0)?)
+    .with_limit(10)
+    .execute()
+    .await?;
+
+let matches = table
+    .new_vector_search_builder()
+    .with_vector_column("embedding")
+    .with_query_vector(vec![1.0, 0.0])
+    .with_distance_range(VectorDistanceRange::at_most(4.0)?)
+    .execute()
+    .await?;
+let rows = matches.new_read_builder().with_projection(&["id"]).read().await?;
+```
+
+Use `at_least(min)` for a lower bound alone. Bounds must be finite and use
+the index metric's distance units. L2 uses squared Euclidean distance, cosine
+uses one minus cosine similarity, and inner product uses the negative dot
+product. Results carry the usual higher-is-better scores. Use `row_ids()?` for
+DE results or `positions()?` for PK results. Batch results follow query order.
+Raw files, IVF-Flat and exhaustive DiskANN scans with `diskann.raw-vector-encoding=f32`
+use the same float32 distance calculations for all three metrics, including
+cosine normalization. The reader compares each distance with the supplied
+float64 bounds. Rounding can differ across CPU architectures.
+
+When planning DE reads separately, call `with_distance_range` before
+`new_scan()`. Range searches can need additional unindexed data. A range
+plan can be reused with other vectors, endpoints and limits. Switching
+between ordinary Top-K and range search requires a new DE plan. Replan
+older serialized DE plans before a range read. They remain valid for Top-K.
+Explicit split lists created with `VectorScanPlan::new` retain their exact
+sources across serialization. Distributed DE range queries require workers
+that support range tasks. Older workers reject these tasks.
+
+Without a limit, the Rust builder materializes all matches in memory. A positive
+limit keeps the best K within the range. The default search covers every
+centroid shard and IVF list, uses exhaustive DiskANN search and checks eligible
+unindexed files. PK search only considers compacted files above level 0.
+For PK `ARRAY<FLOAT>` columns, each non-null array in an unindexed file
+must match the configured vector dimension.
+Set `vector-index.search-mode` to `fast` to search indexed data only.
+Setting `centroid.nprobe`, `ivf.nprobe` or `diskann.l_search` can reduce recall.
+Quantized indexes and DiskANN with float16 vectors use approximate distances,
+so rows near a boundary can be included or missed. Top-K refinement factors
+do not apply to range queries.
 
 ## Building from Source
 
