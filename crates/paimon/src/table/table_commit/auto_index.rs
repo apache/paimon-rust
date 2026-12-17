@@ -196,7 +196,8 @@ impl TableCommit {
                     .resolve_commit(&mut plan, &latest, None, false, false)
                     .await
                 {
-                    Ok(resolved) => resolved,
+                    Ok(CommitResolution::Ready(resolved)) => resolved,
+                    Ok(CommitResolution::Rewritten(_)) => unreachable!("index-only commit"),
                     Err(error) => {
                         let _ = commit.abort(&messages).await;
                         return Err(error);

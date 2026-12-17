@@ -372,7 +372,6 @@ impl TableCommit {
             Some(check_from_snapshot),
         )
         .await
-        .map(|_| ())
     }
 
     /// Attach caller properties to snapshots published by this committer.
@@ -1196,7 +1195,6 @@ impl TableCommit {
         let mut retry_count = 0u32;
         let mut duplicate_check_start_snapshot_id: Option<i64> = None;
         let mut retry_state: Option<Box<RetryState>> = None;
-        let mut row_id_source = None;
         let start_time_ms = current_time_millis();
         // Java records static overwrite/truncate operations even when no files
         // match. Dynamic empty overwrite exits before constructing this plan.
@@ -1280,7 +1278,8 @@ impl TableCommit {
                         retry_state = None;
                     }
                 }
-                let mut resolved = self
+                let next_snapshot_id = latest_snapshot.as_ref().map_or(1, |s| s.id() + 1);
+                match self
                     .resolve_commit(
                         &mut plan,
                         &latest_snapshot,
@@ -1288,64 +1287,64 @@ impl TableCommit {
                         check_append_files,
                         !publication_uncertain,
                     )
-                    .await?;
-
-                // A fast-forward can also replace the source itself. Reusing
-                // the same row IDs on another branch does not identify the
-                // rows against which the original update was prepared.
-                if let Some(source) = resolved.row_id_source.take() {
-                    if row_id_source
-                        .as_deref()
-                        .is_some_and(|old| !source.has_same_read_metadata(old))
-                    {
-                        return Err(crate::Error::DataInvalid {
-                            message: format!(
-                                "Row-ID update source snapshot {} was replaced",
-                                source.id()
-                            ),
-                            source: None,
-                        });
-                    }
-                    row_id_source = Some(source);
-                }
-
-                if resolved.entries.is_empty()
-                    && resolved.changelog_entries.is_empty()
-                    && !resolved.index_manifest_changed
-                    && !commit_empty_overwrite
-                    && !commit_empty_append
+                    .await?
                 {
-                    break CommitOutcome::Empty;
-                }
-
-                let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
-                    .await?;
-
-                match result {
-                    CommitAttemptResult::Success(snapshot) => {
-                        break CommitOutcome::Published(snapshot)
+                    CommitResolution::Rewritten(entries) => {
+                        // The original ranges passed the history check. Like PyPaimon,
+                        // reuse the replacement on retries and check any newer changes
+                        // to the expanded ranges from the snapshot we just read.
+                        plan = CommitEntriesPlan::Direct {
+                            entries,
+                            changelog_entries: vec![],
+                            new_index_entries: vec![],
+                            check_from_snapshot: latest_snapshot.as_ref().map(Snapshot::id),
+                        };
+                        retry_state = None;
+                        Lease::close(&mut lease).await;
                     }
-                    CommitAttemptResult::LeaseLost(error) => {
-                        // Nothing was published. Retain the previous conflict
-                        // scan and any uncertain publication for duplicate checks.
-                        last_error.get_or_insert(error);
-                    }
-                    CommitAttemptResult::Retry(mut state) => {
-                        if let Some(error) = state.publication_error.take() {
-                            publication_uncertain = true;
-                            last_error = Some(error);
+                    CommitResolution::Ready(resolved) => {
+                        if resolved.entries.is_empty()
+                            && resolved.changelog_entries.is_empty()
+                            && !resolved.index_manifest_changed
+                            && !commit_empty_overwrite
+                            && !commit_empty_append
+                        {
+                            break CommitOutcome::Empty;
                         }
-                        duplicate_check_start_snapshot_id.get_or_insert_with(|| {
-                            latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
-                        });
-                        retry_state = Some(state);
+
+                        let result = self
+                            .try_commit_once(
+                                resolved,
+                                &latest_snapshot,
+                                commit_identifier,
+                                &mut lease,
+                            )
+                            .await?;
+
+                        match result {
+                            CommitAttemptResult::Success(snapshot) => {
+                                break CommitOutcome::Published(snapshot)
+                            }
+                            CommitAttemptResult::LeaseLost(error) => {
+                                // Nothing was published. Retain the previous conflict
+                                // scan and any uncertain publication for duplicate checks.
+                                last_error.get_or_insert(error);
+                            }
+                            CommitAttemptResult::Retry(mut state) => {
+                                if let Some(error) = state.publication_error.take() {
+                                    publication_uncertain = true;
+                                    last_error = Some(error);
+                                }
+                                duplicate_check_start_snapshot_id.get_or_insert(next_snapshot_id);
+                                retry_state = Some(state);
+                            }
+                        }
                     }
                 }
 
                 let elapsed_ms = current_time_millis() - start_time_ms;
                 if elapsed_ms > self.commit_timeout_ms || retry_count >= self.commit_max_retries {
-                    let snap_id = duplicate_check_start_snapshot_id.unwrap_or(1);
+                    let snap_id = duplicate_check_start_snapshot_id.unwrap_or(next_snapshot_id);
                     return Err(crate::Error::DataInvalid {
                         message: format!(
                             "Commit failed for snapshot {} after {} millis with {} retries, \
@@ -1356,8 +1355,12 @@ impl TableCommit {
                     });
                 }
 
+                // Only a failed publication requires the REST commit lease.
+                let retry_lock = lock
+                    .as_ref()
+                    .filter(|_| duplicate_check_start_snapshot_id.is_some());
                 lease = self
-                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .wait_for_commit_retry(retry_lock, &mut retry_count)
                     .await?;
             };
 
@@ -2093,7 +2096,7 @@ impl TableCommit {
         retry_state: Option<&RetryState>,
         check_append_files: bool,
         allow_rewrite: bool,
-    ) -> Result<ResolvedCommit> {
+    ) -> Result<CommitResolution> {
         match plan {
             CommitEntriesPlan::Compact {
                 entries,
@@ -2295,10 +2298,9 @@ impl TableCommit {
                         },
                     )
                     .await?;
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     entries: entries.clone(),
                     update_files: vec![],
-                    row_id_source: None,
                     changelog_entries: changelog_entries.clone(),
                     deletion_vector_updates: deletion_vector_updates.to_vec(),
                     kind: CommitKind::COMPACT,
@@ -2306,7 +2308,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
             CommitEntriesPlan::Direct {
                 entries,
@@ -2336,15 +2338,12 @@ impl TableCommit {
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
-                let mut rewritten = None;
-                let (base_data_files, row_id_source) = if detect_conflicts {
+                let mut updates = self.row_id_update_candidates(entries, next_row_id);
+                let base_data_files = if detect_conflicts {
                     // A fast-forward can replace an earlier snapshot in the retry
-                    // history. Deltas alone cannot establish the current row-ID
-                    // layout for a rewrite or retained index coverage for a delete.
+                    // history. Check retained index coverage against the same
+                    // snapshot as the index manifest, even after a lost commit.
                     let retry_state = retry_state.filter(|_| {
-                        if self.data_evolution_enabled && check_from_snapshot.is_some() {
-                            return false;
-                        }
                         latest_snapshot
                             .as_ref()
                             .and_then(Snapshot::index_manifest)
@@ -2354,7 +2353,7 @@ impl TableCommit {
                     let base = self
                         .resolve_conflict_base_entries(latest_snapshot, retry_state, entries)
                         .await?;
-                    let mut check = self
+                    if let Err(error) = self
                         .check_commit_conflicts(
                             latest_snapshot.as_ref(),
                             &base,
@@ -2362,8 +2361,8 @@ impl TableCommit {
                             &kind,
                             *check_from_snapshot,
                         )
-                        .await;
-                    if let Err(error) = check {
+                        .await
+                    {
                         if !allow_rewrite
                             || !matches!(error, crate::Error::RowIdExistenceConflict { .. })
                             || kind != CommitKind::APPEND
@@ -2372,8 +2371,6 @@ impl TableCommit {
                         {
                             return Err(error);
                         }
-                        // Keep the original plan across publication retries. An expanded
-                        // file must never overwrite another writer's intervening rows.
                         // Keep the reader and writer futures off the stack of
                         // ordinary commits, including nested compaction commits.
                         let Some(replacement) = Box::pin(self.rewrite_row_id_conflict(
@@ -2386,31 +2383,18 @@ impl TableCommit {
                         else {
                             return Err(error);
                         };
-                        check = self
-                            .check_commit_conflicts(
-                                latest_snapshot.as_ref(),
-                                &base,
-                                &replacement,
-                                &kind,
-                                *check_from_snapshot,
-                            )
-                            .await;
-                        rewritten = Some(replacement);
+                        return Ok(CommitResolution::Rewritten(replacement));
                     }
-                    (Some(base), check?)
+                    Some(base)
                 } else {
-                    (None, None)
-                };
-                let entries = rewritten.as_ref().unwrap_or(entries);
-                let mut updates = self.row_id_update_candidates(entries, next_row_id);
-                if !detect_conflicts {
                     if self.row_tracking_enabled {
                         self.validate_row_id_alignment(&mut updates, latest_snapshot)
                             .await?;
                     }
                     self.validate_deleted_files(entries, latest_snapshot)
                         .await?;
-                }
+                    None
+                };
 
                 let indexes = self
                     .resolve_indexes(
@@ -2425,10 +2409,9 @@ impl TableCommit {
                     )
                     .await?;
 
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     entries: entries.clone(),
                     update_files: self.row_id_update_files(&updates, next_row_id),
-                    row_id_source,
                     changelog_entries: changelog_entries.clone(),
                     deletion_vector_updates: vec![],
                     kind,
@@ -2436,7 +2419,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
             CommitEntriesPlan::Overwrite { .. } => {
                 let entries = self
@@ -2483,9 +2466,8 @@ impl TableCommit {
 
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
                 let updates = self.row_id_update_candidates(&entries, next_row_id);
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     update_files: self.row_id_update_files(&updates, next_row_id),
-                    row_id_source: None,
                     entries,
                     changelog_entries: vec![],
                     deletion_vector_updates: vec![],
@@ -2494,7 +2476,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
         }
     }
@@ -2981,7 +2963,7 @@ impl TableCommit {
         delta_entries: &[ManifestEntry],
         commit_kind: &CommitKind,
         check_from_snapshot: Option<i64>,
-    ) -> Result<Option<Box<Snapshot>>> {
+    ) -> Result<()> {
         self.check_delete_entries_against_base(base_entries, delta_entries)?;
         validate_file_entries(base_entries.iter().chain(delta_entries))?;
 
@@ -3001,7 +2983,7 @@ impl TableCommit {
         .await?;
 
         if !self.data_evolution_enabled {
-            return Ok(None);
+            return Ok(());
         }
 
         let next_row_id = latest_snapshot.and_then(Snapshot::next_row_id);
@@ -3486,17 +3468,17 @@ impl TableCommit {
         latest_snapshot: Option<&Snapshot>,
         delta_entries: &[ManifestEntry],
         check_from_snapshot: Option<i64>,
-    ) -> Result<Option<Box<Snapshot>>> {
+    ) -> Result<()> {
         let Some(check_from_snapshot) = check_from_snapshot else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(latest_snapshot) = latest_snapshot else {
-            return Ok(None);
+            return Ok(());
         };
 
         let write_ranges = self.build_row_id_write_ranges(delta_entries).await?;
         if write_ranges.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let source_snapshot = if check_from_snapshot == latest_snapshot.id() {
             latest_snapshot.clone()
@@ -3552,7 +3534,7 @@ impl TableCommit {
                 }
             }
         }
-        Ok(Some(Box::new(source_snapshot)))
+        Ok(())
     }
 
     async fn build_row_id_write_ranges(
@@ -4189,10 +4171,15 @@ fn direct_commit_kind(
     }
 }
 
+enum CommitResolution {
+    Ready(ResolvedCommit),
+    /// Retry with the same timeout, backoff and retry count as a failed CAS.
+    Rewritten(Vec<ManifestEntry>),
+}
+
 /// Fully resolved commit ready for writing.
 struct ResolvedCommit {
     entries: Vec<ManifestEntry>,
-    row_id_source: Option<Box<Snapshot>>,
     // Existing-row writes identified before automatic row ID assignment.
     update_files: Vec<DataFileMeta>,
     changelog_entries: Vec<ManifestEntry>,

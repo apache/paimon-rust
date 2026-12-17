@@ -410,7 +410,7 @@ pub(super) fn validate_task(task: &CompactTask) -> Result<()> {
     }
 }
 
-pub(in crate::table) fn normal_fields(schema: &crate::spec::TableSchema) -> Vec<DataField> {
+fn normal_fields(schema: &crate::spec::TableSchema) -> Vec<DataField> {
     let options = schema.core_options();
     let inline = options.blob_inline_fields();
     schema

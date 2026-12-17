@@ -83,37 +83,61 @@ def rows(table):
     return pa.Table.from_batches(list(stream)).sort_by('id').to_pylist()
 
 
-def test_rewrite_uses_widened_type_for_compacted_rows(catalog):
-    old = make_table(catalog, {'id': 'INT', 'v': 'INT'})
-    append(old, id=ints(1, 2), v=ints(10, 20))
-    commit, messages = stage(old, (0, {'v': ints(99)}))
+@pytest.mark.parametrize('other_id', [0, 1])
+def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2), v=ints(20))
+    commit, messages = stage(table, (0, {'v': ints(99)}))
 
-    change = dict(action='updateColumnType', fieldNames=['v'], newDataType='BIGINT', keepNullability=False)
-    catalog.alter_table('d.t', json.dumps([change]))
-    current = catalog.get_table('d.t')
-    large = (1 << 32) + 1
-    append(current, id=ints(3, 4), v=pa.array([large, 333], pa.int64()))
-    compact(current)
-    commit.commit(messages)
-    assert [r['v'] for r in rows(current)] == [99, 20, large, 333]
-
-
-def test_rewrite_rejects_reused_column_name(catalog):
-    old = make_table(catalog, {'id': 'INT', 'v': 'INT'})
-    append(old, id=ints(1), v=ints(10))
-    commit, messages = stage(old, (0, {'v': ints(99)}))
-    catalog.alter_table('d.t', json.dumps([
-        dict(action='dropColumn', fieldNames=['v']),
-        dict(action='addColumn', fieldNames=['v'], dataType='INT'),
-    ]))
-    current = catalog.get_table('d.t')
-    append(current, id=ints(2), v=ints(20))
-    compact(current)
-    before = current.latest_snapshot().id()
-    with pytest.raises(RowIdExistenceConflict):
+    other, changes = stage(table, (other_id, {'v': ints(88)}))
+    other.commit(changes)
+    compact(table)
+    before = table.latest_snapshot().id()
+    if other_id == 0:
+        with pytest.raises(ValueError, match='MERGE INTO'):
+            commit.commit(messages)
+        assert table.latest_snapshot().id() == before
+        assert rows(table) == [{'id': 1, 'v': 88}, {'id': 2, 'v': 20}]
+    else:
+        # Compaction adds the second row to the new file. Its value comes
+        # from the compacted snapshot and must survive the first row's update.
         commit.commit(messages)
-    assert current.latest_snapshot().id() == before
-    assert [r['v'] for r in rows(current)] == [None, 20]
+        assert table.latest_snapshot().id() == before + 1
+        assert rows(table) == [{'id': 1, 'v': 99}, {'id': 2, 'v': 88}]
+
+
+@pytest.mark.parametrize('retries', [0, 1])
+def test_rewrite_respects_commit_retry_limit(catalog, retries):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'}, {'commit.max-retries': str(retries)})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2), v=ints(20))
+    commit, messages = stage(table, (0, {'v': ints(99)}))
+    compact(table)
+    before = table.latest_snapshot().id()
+    if retries == 0:
+        with pytest.raises(ValueError, match='with 0 retries'):
+            commit.commit(messages)
+        assert table.latest_snapshot().id() == before
+        assert rows(table) == [{'id': 1, 'v': 10}, {'id': 2, 'v': 20}]
+    else:
+        commit.commit(messages)
+        assert table.latest_snapshot().id() == before + 1
+        assert rows(table) == [{'id': 1, 'v': 99}, {'id': 2, 'v': 20}]
+
+
+def test_rewrite_respects_commit_timeout(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'}, {'commit.timeout': '1 ms'})
+    # Make the file rewrite span multiple batches and exceed the retry deadline.
+    for start in (0, 20_000):
+        values = pa.array(range(start, start + 20_000), pa.int32())
+        append(table, id=values, v=values)
+    commit, messages = stage(table, (0, {'v': ints(99)}))
+    compact(table)
+    before = table.latest_snapshot().id()
+    with pytest.raises(ValueError, match='with 0 retries'):
+        commit.commit(messages)
+    assert table.latest_snapshot().id() == before
 
 
 def test_rewrite_preserves_blob_view_pointing_to_null(catalog):

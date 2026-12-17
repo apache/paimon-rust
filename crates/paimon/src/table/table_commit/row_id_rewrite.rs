@@ -17,7 +17,6 @@
 
 use super::*;
 use crate::spec::TableSchema;
-use crate::table::compact::data_evolution::normal_fields;
 use crate::table::data_evolution_fields::project_by_paths;
 use crate::table::data_evolution_writer::{rewrite_read_table, RowIdFileIndex};
 use crate::table::{DataSplit, TableUpdateByRowId};
@@ -50,7 +49,6 @@ impl TableCommit {
             || self.deletion_vectors_enabled
             || self.table.schema().core_options().query_auth_enabled()
             || source >= snapshot.id()
-            || snapshot.schema_id() < self.table.schema().id()
             || entries.iter().any(|e| *e.kind() != FileKind::Add)
         {
             return Ok(None);
@@ -84,14 +82,12 @@ impl TableCommit {
                 keep.push(entry.clone());
                 continue;
             }
-            if file.schema_id != schema.id() {
-                return Ok(None);
-            }
             // DataEvolutionUtils.partialFileWriteCols: omitted write columns
             // describe the normal fields when dedicated columns are separate.
             let columns = match &file.write_cols {
                 Some(columns) => columns.clone(),
                 None => {
+                    let schema = self.row_id_file_schema(file).await?;
                     let fields = schema.data_file_fields(None);
                     if fields.len() == schema.fields().len() {
                         return Ok(None);
@@ -121,20 +117,7 @@ impl TableCommit {
         let Some(splits) = self.rewrite_inputs(snapshot, base, ranges)? else {
             return Ok(None);
         };
-        // Read both sides with the checked snapshot's schema. Keeping the
-        // caller's older type could narrow untouched rows after compaction.
-        if snapshot.schema_id() != schema.id() {
-            // REST may store the new schema only in the catalog. Resolve and
-            // cache it before opening the snapshot's read view.
-            let current = self.latest_row_id_schema().await?;
-            let paths = by_column.keys().cloned().collect::<Vec<_>>();
-            if current.id() != snapshot.schema_id()
-                || !compatible_write_paths(schema, &current, &paths)?
-            {
-                return Ok(None);
-            }
-        }
-        let table = self.table.copy_with_resolved_snapshot(snapshot).await?;
+        let table = self.table.copy_with_pinned_snapshot(latest);
         let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
         let mut updater = TableUpdateByRowId::with_index(&table, index)?;
         let read_table = rewrite_read_table(&table);
@@ -177,9 +160,6 @@ impl TableCommit {
                 };
                 if !wanted.intersects(start, end) {
                     continue;
-                }
-                if file.schema_id > snapshot.schema_id() {
-                    return Ok(None);
                 }
                 covered.push(RowRange::new(start, end));
                 size = size.saturating_add(file.file_size);
@@ -269,29 +249,6 @@ impl TableCommit {
             .with_data_files(files)
             .build()
     }
-}
-
-fn compatible_write_paths(
-    staged: &TableSchema,
-    current: &TableSchema,
-    paths: &[String],
-) -> Result<bool> {
-    let old = project_by_paths(staged.fields(), paths)?;
-    // A layout change can move a formerly inline field to dedicated storage.
-    let Ok(new) = project_by_paths(&normal_fields(current), paths) else {
-        return Ok(false);
-    };
-    // A reused name must not redirect a write. A changed ROW can contain
-    // newly added children absent from the staged file.
-    Ok(old.len() == new.len()
-        && old.iter().zip(&new).all(|(old, new)| {
-            let (from, to) = (old.data_type(), new.data_type());
-            old.id() == new.id()
-                && (from == to
-                    || (!from.contains_row_type()
-                        && !to.contains_row_type()
-                        && crate::spec::supports_cast(from, to, false)))
-        }))
 }
 
 /// Compaction can combine ranges that wrote [x] and [x, y]. Replay x once

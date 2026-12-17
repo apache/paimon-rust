@@ -202,28 +202,8 @@ async fn row_id_update_retry_reloads_base_after_overwrite() {
 }
 
 #[tokio::test]
-async fn row_id_rewrite_retry_reloads_replaced_snapshot() -> Result<()> {
+async fn row_id_rewrite_shares_retries_with_publication() -> Result<()> {
     use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
-
-    struct FastForwardOnPublish(Table);
-
-    #[async_trait::async_trait]
-    impl SnapshotCommit for FastForwardOnPublish {
-        async fn commit(
-            &self,
-            _: Option<&str>,
-            snapshot: &Snapshot,
-            _: &str,
-            _: &[PartitionStatistics],
-        ) -> Result<bool> {
-            if snapshot.id() == 4 {
-                // Replace compacted snapshot 3 and publish 4 before the CAS.
-                self.0.fast_forward_from_filesystem("dev").await?;
-                return Ok(false);
-            }
-            self.0.snapshot_manager().commit_snapshot(snapshot).await
-        }
-    }
 
     async fn append(table: &Table, id: i32) -> Result<()> {
         let batch = RecordBatch::try_from_iter([
@@ -240,26 +220,28 @@ async fn row_id_rewrite_retry_reloads_replaced_snapshot() -> Result<()> {
             .await
     }
 
-    async fn compact(table: &Table) -> Result<()> {
-        let builder = table.new_compact_builder();
-        let plan = builder.new_planner()?.plan().await?;
-        let result = builder.new_executor()?.execute(&plan.tasks()[0]).await?;
-        builder.new_commit()?.commit_compact(vec![result]).await?;
-        Ok(())
+    struct AppendBeforePublish(Table);
+
+    #[async_trait::async_trait]
+    impl SnapshotCommit for AppendBeforePublish {
+        async fn commit(
+            &self,
+            _: Option<&str>,
+            snapshot: &Snapshot,
+            _: &str,
+            _: &[PartitionStatistics],
+        ) -> Result<bool> {
+            if snapshot.id() == 4 {
+                append(&self.0, 2).await?;
+                return Ok(false);
+            }
+            self.0.snapshot_manager().commit_snapshot(snapshot).await
+        }
     }
 
-    enum Race {
-        UndoCompaction,
-        ReplaceWithCompaction,
-        ReplaceSource,
-    }
-    for race in [
-        Race::UndoCompaction,
-        Race::ReplaceWithCompaction,
-        Race::ReplaceSource,
-    ] {
+    for (retries, lost_response) in [(1, false), (2, false), (2, true)] {
         let io = test_file_io();
-        let path = "memory:/row-id-rewrite-fast-forward";
+        let path = "memory:/row-id-rewrite-retry";
         setup_dirs(&io, path).await;
         let table = test_data_evolution_table(&io, path).copy_with_options(HashMap::from([(
             "compaction.min.file-num".into(),
@@ -281,65 +263,37 @@ async fn row_id_rewrite_retry_reloads_replaced_snapshot() -> Result<()> {
             .with_update_type(vec!["name".into()])?
             .update_by_arrow_with_row_id(vec![update])
             .await?;
+        let compact = table.new_compact_builder();
+        let plan = compact.new_planner()?.plan().await?;
+        let result = compact.new_executor()?.execute(&plan.tasks()[0]).await?;
+        compact.new_commit()?.commit_compact(vec![result]).await?;
 
-        // Compact on main, then choose whether the branch retains that
-        // snapshot, the original pair of files, or just the first file.
-        compact(&table).await?;
-        let fork = match race {
-            Race::UndoCompaction => 2,
-            Race::ReplaceWithCompaction => 3,
-            Race::ReplaceSource => 1,
-        };
-        let base = table.snapshot_manager().get_snapshot(fork).await?;
-        table.tag_manager().create("base", &base).await?;
-        table.create_branch("dev", Some("base")).await?;
-        let branch = table.copy_with_branch("dev").await?;
-        if matches!(race, Race::ReplaceSource) {
-            // The same row ID now identifies a different logical row.
-            append(&branch, 100).await?;
-        }
-
-        let mut commit = write.new_commit();
-        if matches!(race, Race::ReplaceWithCompaction) {
-            // Roll main back to the original pair. The retry must reject
-            // the compacted layout even with rewriting disabled.
-            table.snapshot_manager().delete_snapshot(3).await?;
-            table.snapshot_manager().write_latest_hint(2).await?;
-            append(&table, 2).await?;
-        } else {
-            append(&branch, 2).await?;
-            commit = commit.with_row_id_conflict_rewrite()?;
-        }
-        append(&branch, 3).await?;
-        commit.snapshot_commit = Arc::new(FastForwardOnPublish(table.clone()));
+        let mut commit = write.new_commit().with_row_id_conflict_rewrite()?;
+        commit.commit_max_retries = retries;
         commit.commit_min_retry_wait_ms = 0;
         commit.commit_max_retry_wait_ms = 0;
-        let result = commit.commit(messages.clone()).await;
+        commit.snapshot_commit = if lost_response {
+            Arc::new(LostResponseCommit {
+                manager: table.snapshot_manager(),
+                calls: AtomicUsize::new(0),
+                publish_first: false,
+            })
+        } else {
+            Arc::new(AppendBeforePublish(table.clone()))
+        };
+        let result = commit.commit(messages).await;
         let latest = latest_snapshot(&io, path).await.unwrap();
-        match race {
-            Race::UndoCompaction => {
-                result?;
-                // Applying just snapshot 4's delta to the old base would
-                // incorrectly publish a two-row replacement.
-                assert_eq!(latest.id(), 5);
-                let delta = commit.read_delta_entries(None, &latest).await?;
-                assert_eq!(
-                    delta[0].file().file_name,
-                    messages[0].new_files[0].file_name
-                );
-                assert_eq!(delta[0].file().row_id_range(), Some((1, 1)));
-            }
-            Race::ReplaceWithCompaction => {
-                assert!(matches!(
-                    result,
-                    Err(crate::Error::RowIdExistenceConflict { .. })
-                ));
-                assert_eq!(latest.id(), 4);
-            }
-            Race::ReplaceSource => {
-                assert!(result.unwrap_err().to_string().contains("source snapshot"));
-                assert_eq!(latest.id(), 4);
-            }
+        // One retry for the rewrite, one for the failed publication. The
+        // second publication must reuse the prepared files in both cases.
+        if retries == 1 {
+            assert!(result.unwrap_err().to_string().contains("with 1 retries"));
+            assert_eq!(latest.id(), 4);
+        } else {
+            result?;
+            assert_eq!(latest.id(), if lost_response { 4 } else { 5 });
+            let delta = commit.read_delta_entries(None, &latest).await?;
+            assert_eq!(delta.len(), 1);
+            assert_eq!(delta[0].file().row_id_range(), Some((0, 1)));
         }
     }
     Ok(())
