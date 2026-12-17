@@ -31,13 +31,8 @@ import pyarrow as pa
 import pytest
 from datafusion import SessionContext
 
-from pypaimon_rust.datafusion import (
-    PaimonCatalog,
-    PythonScalarUDF,
-    SQLContext,
-    SQLOptions,
-    udf,
-)
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import PythonScalarUDF, SQLContext, SQLOptions, udf
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +75,47 @@ def test_golden_warehouse_with_legacy_tarfile(monkeypatch, tmp_path_factory):
     warehouse = golden_warehouse.__wrapped__(tmp_path_factory)
     catalog = PaimonCatalog({"warehouse": warehouse})
     assert catalog.get_table("default.simple_log_table").latest_snapshot().id() == 1
+
+
+@pytest.mark.parametrize(
+    ("selector", "message"),
+    [
+        ("VERSION AS OF 9999", "Snapshot 9999 does not exist"),
+        ("TIMESTAMP AS OF '2000-01-01 00:00:00'", "No snapshot found with timestamp"),
+        ("VERSION AS OF 'watermark-9223372036854775807'", "no snapshot later than"),
+    ],
+)
+def test_missing_sql_snapshot_has_diagnostic(golden_warehouse, selector, message):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": golden_warehouse})
+
+    with pytest.raises(ValueError, match=message) as failure:
+        ctx.sql(f"SELECT * FROM paimon.default.simple_log_table {selector}")
+
+    assert failure.value.paimon_error_code == "PAIMON_SNAPSHOT_NOT_FOUND"
+    assert "default.simple_log_table" in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    ("projection", "suffix"),
+    [
+        ("COUNT(*)", ""),
+        ("*", "$partitions"),
+        ("*", "$files"),
+        ("*", "$audit_log"),
+    ],
+)
+def test_missing_snapshot_in_other_sql_scans_has_diagnostic(tmp_path, projection, suffix):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.events (id INT, dt STRING) PARTITIONED BY (dt)")
+    ctx.sql("INSERT INTO paimon.default.events VALUES (1, '2026-01-01')")
+
+    with pytest.raises(ValueError, match="Snapshot 9999 does not exist") as failure:
+        ctx.sql(f"SELECT {projection} FROM paimon.default.events{suffix} VERSION AS OF 9999")
+
+    assert failure.value.paimon_error_code == "PAIMON_SNAPSHOT_NOT_FOUND"
+    assert "default.events" in str(failure.value)
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"

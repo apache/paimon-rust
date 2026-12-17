@@ -34,10 +34,12 @@ use crate::table::commit_callback::{CommitCallback, CommitCallbackContext};
 use crate::table::commit_message::CommitMessage;
 use crate::table::format_table_commit::FormatTableCommit;
 use crate::table::global_index_build_common::same_extra_field_ids;
+use crate::table::global_index_scanner::RowRangeIndex;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
-use crate::table::{SnapshotManager, Table, TableScan};
+use crate::table::source::{is_empty_partition, partition_key};
+use crate::table::{RowRange, SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
 use std::collections::{HashMap, HashSet};
@@ -49,15 +51,19 @@ const BATCH_COMMIT_IDENTIFIER: i64 = i64::MAX;
 /// Java RollingFileWriter.CHECK_ROLLING_RECORD_CNT.
 const CHECK_ROLLING_RECORD_COUNT: usize = 1000;
 
+#[cfg(test)]
+mod auto_compaction_tests;
 mod auto_index;
 #[cfg(test)]
 mod auto_index_tests;
 mod auto_maintenance;
 mod global_index_source_check;
 mod index_commit;
+mod rest_lease;
 mod row_id_fields;
 
 use index_commit::IndexChanges;
+use rest_lease::{CommitLock, Lease};
 mod row_tracking;
 
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
@@ -305,7 +311,7 @@ impl TableCommit {
     ///
     /// Both snapshot IDs are resolved through this table's snapshot manager.
     /// Files retain their historical field identities across compatible schema
-    /// changes. Written fields must still exist in the current schema, even
+    /// changes. Updated fields must still exist in the current schema, even
     /// when DDL has not published a new data snapshot.
     /// Like Java's `checkRowIdFromSnapshot(..., false)`, COMPACT snapshots are
     /// excluded: the caller may rewrite physical layouts only after this check
@@ -325,7 +331,7 @@ impl TableCommit {
                 source: None,
             });
         }
-        if Self::check_from_snapshot(messages)? != Some(check_from_snapshot) {
+        if self.check_from_snapshot(messages)? != Some(check_from_snapshot) {
             return Err(crate::Error::DataInvalid {
                 message: "Row-ID conflict check baseline must match the commit messages".into(),
                 source: None,
@@ -347,14 +353,16 @@ impl TableCommit {
                 .get_snapshot(check_from_snapshot)
                 .await?;
         }
-        let schema = self.latest_row_id_schema().await?;
         let files = messages
             .iter()
             .flat_map(|message| &message.new_files)
-            .filter(|file| file.first_row_id.is_some())
+            .filter(|file| Self::references_existing_rows(file, latest.next_row_id()))
             .cloned()
             .collect::<Vec<_>>();
-        self.validate_row_id_update_fields(&schema, &files).await?;
+        if !files.is_empty() {
+            let schema = self.latest_row_id_schema().await?;
+            self.validate_row_id_update_fields(&schema, &files).await?;
+        }
         self.check_row_id_from_snapshot(
             Some(&latest),
             &self.messages_to_entries(messages),
@@ -380,6 +388,11 @@ impl TableCommit {
         &self,
         mut commits: Vec<(i64, Vec<CommitMessage>)>,
     ) -> Result<usize> {
+        if self.table.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Format Table commits have no checkpoint identifiers".into(),
+            });
+        }
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         commits.sort_by_key(|(id, _)| *id);
         for pair in commits.windows(2) {
@@ -414,15 +427,19 @@ impl TableCommit {
         }
         // Java checks every pending checkpoint before publishing any snapshot.
         // Filtered checkpoints may reference files already expired by retention.
-        for (_, messages) in &pending {
-            self.check_recovery_files(messages).await?;
+        // A lone checkpoint checks its files in try_commit if no maintenance
+        // can publish a snapshot before it.
+        if pending.len() > 1 || !recovered.is_empty() {
+            for (_, messages) in &pending {
+                self.check_recovery_files(messages).await?;
+            }
         }
         let count = pending.len();
         for (id, kind) in recovered {
             self.recover_maintenance_after_write(id, &kind).await?;
         }
         for (id, messages) in pending {
-            self.filter_and_commit_with_identifier(messages, id).await?;
+            self.commit_with_identifier_impl(messages, id, true).await?;
         }
         Ok(count)
     }
@@ -472,6 +489,7 @@ impl TableCommit {
                     schema_id: prepared.schema_id,
                     read_snapshot: prepared.read_snapshot,
                     planned_snapshot_id: prepared.snapshot_id,
+                    automatic: None,
                 },
                 None,
                 BATCH_COMMIT_IDENTIFIER,
@@ -554,8 +572,11 @@ impl TableCommit {
         commit_messages: Vec<CommitMessage>,
         commit_identifier: i64,
     ) -> Result<()> {
-        self.commit_with_identifier_impl(commit_messages, commit_identifier, true)
+        // Filter before inspecting row-id baselines. Older checkpoints may
+        // already have been published with different snapshots per writer.
+        self.filter_and_commit(vec![(commit_identifier, commit_messages)])
             .await
+            .map(|_| ())
     }
 
     async fn commit_with_identifier_impl(
@@ -564,11 +585,6 @@ impl TableCommit {
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<()> {
-        if self.table.is_format_table() {
-            return Err(crate::Error::Unsupported {
-                message: "Format Table commits have no checkpoint identifiers".into(),
-            });
-        }
         // A commit validates against the existing snapshot.
         // A refusal here must not clean up: a retry with an identifier that
         // already committed names files a snapshot references.
@@ -584,7 +600,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         // Never delete CommitMessage files on failure. A previous attempt may
         // have published them even when the caller received an exception.
         self.commit_with_maintenance(
@@ -633,7 +649,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
         self.commit_with_maintenance(
             CommitEntriesPlan::Direct {
                 entries,
@@ -741,7 +757,7 @@ impl TableCommit {
             }
         }
 
-        let check_from_snapshot = Self::check_from_snapshot(&commit_messages)?;
+        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
 
         self.commit_with_maintenance(
             CommitEntriesPlan::Overwrite {
@@ -1186,7 +1202,9 @@ impl TableCommit {
         let mut filter_committed = filter_committed;
 
         let mut publication_uncertain = false;
-        let mut last_publication_error = None;
+        let mut last_error = None;
+        let lock = CommitLock::new(self, &self.commit_user)?;
+        let mut lease = None;
         let result = async {
             let outcome = loop {
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
@@ -1221,6 +1239,7 @@ impl TableCommit {
                         )
                         .await?
                     {
+                        Lease::close(&mut lease).await;
                         if !self.commit_callbacks.is_empty() {
                             let entries = self.read_delta_entries(None, &snapshot).await?;
                             self.notify_commit_callbacks(snapshot.clone(), entries)
@@ -1230,6 +1249,32 @@ impl TableCommit {
                     }
                 }
                 validate_expected_latest_snapshot(expected_snapshot_id, &latest_snapshot)?;
+                // Resolve duplicates before checking inputs that a successful
+                // publication may itself have removed. A replacement plan uses
+                // this attempt's head and the same CAS retry budget.
+                if let (
+                    CommitEntriesPlan::Compact {
+                        automatic: Some(automatic),
+                        entries,
+                        ..
+                    },
+                    Some(latest),
+                ) = (&mut plan, &latest_snapshot)
+                {
+                    if let Some(buckets) = automatic
+                        .check_inputs(self, entries, latest, publication_uncertain)
+                        .await?
+                    {
+                        let table = self.table.copy_with_pinned_snapshot(Some(latest));
+                        let Some(replanned) =
+                            self.prepare_auto_compaction(&table, buckets, None).await?
+                        else {
+                            break CommitOutcome::Empty;
+                        };
+                        plan = replanned;
+                        retry_state = None;
+                    }
+                }
                 let resolved = self
                     .resolve_commit(
                         &mut plan,
@@ -1249,17 +1294,22 @@ impl TableCommit {
                 }
 
                 let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier)
+                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
                     .await?;
 
                 match result {
                     CommitAttemptResult::Success(snapshot) => {
                         break CommitOutcome::Published(snapshot)
                     }
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // Nothing was published. Retain the previous conflict
+                        // scan and any uncertain publication for duplicate checks.
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(mut state) => {
                         if let Some(error) = state.publication_error.take() {
                             publication_uncertain = true;
-                            last_publication_error = Some(error);
+                            last_error = Some(error);
                         }
                         duplicate_check_start_snapshot_id.get_or_insert_with(|| {
                             latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
@@ -1277,17 +1327,19 @@ impl TableCommit {
                          there may exist commit conflicts between multiple jobs.",
                             snap_id, elapsed_ms, retry_count
                         ),
-                        source: last_publication_error.map(|error| Box::new(error) as _),
+                        source: last_error.map(|error| Box::new(error) as _),
                     });
                 }
 
-                self.commit_retry_wait(retry_count).await;
-                retry_count += 1;
+                lease = self
+                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .await?;
             };
 
             Ok(outcome)
         }
         .await;
+        Lease::close(&mut lease).await;
         match result {
             Err(error) if publication_uncertain => Err(crate::Error::UnexpectedError {
                 message: "Commit outcome may be unknown; retain prepared files and retry with the same commit identifier".into(),
@@ -1373,12 +1425,19 @@ impl TableCommit {
         Ok(())
     }
 
+    async fn clean_unpublished_files(&self, created_files: Vec<String>) {
+        for path in created_files {
+            let _ = self.snapshot_manager.file_io().delete_file(&path).await;
+        }
+    }
+
     /// Single commit attempt.
     async fn try_commit_once(
         &self,
         mut resolved: ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
         commit_identifier: i64,
+        lease: &mut Option<Lease>,
     ) -> Result<CommitAttemptResult> {
         let mut created_files = Vec::new();
         let prepared = self
@@ -1392,16 +1451,21 @@ impl TableCommit {
         let (snapshot, statistics) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                for path in created_files {
-                    let _ = self.snapshot_manager.file_io().delete_file(&path).await;
-                }
+                self.clean_unpublished_files(created_files).await;
                 return Err(error);
             }
         };
+        if let Some(held) = lease.as_ref() {
+            if let Err(error) = held.check() {
+                Lease::close(lease).await;
+                self.clean_unpublished_files(created_files).await;
+                return Ok(CommitAttemptResult::LeaseLost(error));
+            }
+        }
         // Once publication starts its outcome may be unknown. These files must
         // remain available even if the response is lost or a later retry fails.
         let base_snapshot_uuid = latest_snapshot.as_ref().and_then(Snapshot::uuid);
-        let publication_error = match self
+        let published = self
             .snapshot_commit
             .commit(
                 base_snapshot_uuid,
@@ -1409,8 +1473,9 @@ impl TableCommit {
                 self.table.branch(),
                 &statistics,
             )
-            .await
-        {
+            .await;
+        Lease::close(lease).await;
+        let publication_error = match published {
             Ok(true) => {
                 if !self.commit_callbacks.is_empty() {
                     self.notify_commit_callbacks(snapshot.clone(), resolved.entries)
@@ -1469,23 +1534,7 @@ impl TableCommit {
         created_files: &mut Vec<String>,
     ) -> Result<(Snapshot, Vec<PartitionStatistics>)> {
         let new_snapshot_id = latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1);
-
-        // Capture existing-row updates before assigning IDs to new appends.
-        // A mixed update/delete can be an OVERWRITE through deletion vectors.
-        let update_files = if self.data_evolution_enabled
-            && matches!(resolved.kind, CommitKind::APPEND | CommitKind::OVERWRITE)
-        {
-            resolved
-                .entries
-                .iter()
-                .filter(|entry| {
-                    *entry.kind() == FileKind::Add && entry.file().first_row_id.is_some()
-                })
-                .map(|entry| entry.file().clone())
-                .collect::<Vec<_>>()
-        } else {
-            vec![]
-        };
+        let previous_next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
 
         if self.deletion_vectors_enabled && resolved.kind == CommitKind::COMPACT {
             if let Some(snapshot) = latest_snapshot {
@@ -1512,15 +1561,9 @@ impl TableCommit {
         // Row tracking
         let mut next_row_id: Option<i64> = None;
         if self.row_tracking_enabled {
-            let first_row_id_start = latest_snapshot
-                .as_ref()
-                .and_then(|s| s.next_row_id())
-                .unwrap_or(0);
+            let first_row_id_start = previous_next_row_id.unwrap_or(0);
             if resolved.entries.is_empty() {
-                next_row_id = latest_snapshot
-                    .as_ref()
-                    .and_then(|s| s.next_row_id())
-                    .or(Some(first_row_id_start));
+                next_row_id = Some(first_row_id_start);
             } else {
                 let mut entries = std::mem::take(&mut resolved.entries);
                 if CoreOptions::new(self.table.schema().options())
@@ -1565,7 +1608,7 @@ impl TableCommit {
 
         // Write delta manifest list
         created_files.push(delta_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let delta_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &delta_manifest_list_path,
             &new_manifest_file_metas,
@@ -1587,14 +1630,13 @@ impl TableCommit {
                     )
                     .await?;
                 created_files.push(changelog_manifest_list_path.clone());
-                ManifestList::write_with_compression(
+                let size = ManifestList::write_with_size(
                     file_io,
                     &changelog_manifest_list_path,
                     &changelog_manifest_file_metas,
                     &self.manifest_compression,
                 )
                 .await?;
-                let status = file_io.get_status(&changelog_manifest_list_path).await?;
                 (
                     Some(
                         resolved
@@ -1603,29 +1645,23 @@ impl TableCommit {
                             .map(|entry| entry.file().row_count)
                             .sum(),
                     ),
-                    Some(status.size as i64),
+                    Some(size),
                 )
             };
 
         // Read existing manifests (base + delta from previous snapshot) and write base manifest list
         let mut total_record_count: i64 = 0;
         let existing_manifest_files = if let Some(snap) = latest_snapshot {
-            let base_path = format!("{manifest_dir}/{}", snap.base_manifest_list());
-            let delta_path = format!("{manifest_dir}/{}", snap.delta_manifest_list());
-            let base_files = ManifestList::read(file_io, &base_path).await?;
-            let delta_files = ManifestList::read(file_io, &delta_path).await?;
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
-            let mut all = base_files;
-            all.extend(delta_files);
-            all
+            self.snapshot_manager.read_data_manifests(snap).await?
         } else {
             vec![]
         };
 
         created_files.push(base_manifest_list_path.clone());
-        ManifestList::write_with_compression(
+        let base_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &base_manifest_list_path,
             &existing_manifest_files,
@@ -1648,13 +1684,13 @@ impl TableCommit {
                 .write_index_manifest(file_io, &manifest_dir, entries, created_files)
                 .await?;
         }
-        let schema_id = if update_files.is_empty() {
+        let schema_id = if resolved.update_files.is_empty() {
             self.latest_schema_id().await?
         } else {
             // Every CAS retry resolves the schema again. Validate against the
             // same schema recorded by this attempt, including catalog-only DDL.
             let schema = self.latest_row_id_schema().await?;
-            self.validate_row_id_update_fields(&schema, &update_files)
+            self.validate_row_id_update_fields(&schema, &resolved.update_files)
                 .await?;
             schema.id()
         };
@@ -1667,7 +1703,9 @@ impl TableCommit {
             .id(new_snapshot_id)
             .schema_id(schema_id)
             .base_manifest_list(base_manifest_list_name)
+            .base_manifest_list_size(Some(base_manifest_list_size))
             .delta_manifest_list(delta_manifest_list_name)
+            .delta_manifest_list_size(Some(delta_manifest_list_size))
             .commit_user(self.commit_user.clone())
             .commit_identifier(commit_identifier)
             .commit_kind(resolved.kind.clone())
@@ -2039,6 +2077,7 @@ impl TableCommit {
                 schema_id,
                 read_snapshot,
                 planned_snapshot_id,
+                ..
             } => {
                 if latest_snapshot
                     .as_ref()
@@ -2232,6 +2271,7 @@ impl TableCommit {
                     .await?;
                 Ok(ResolvedCommit {
                     entries: entries.clone(),
+                    update_files: vec![],
                     changelog_entries: changelog_entries.clone(),
                     deletion_vector_updates: deletion_vector_updates.to_vec(),
                     kind: CommitKind::COMPACT,
@@ -2257,12 +2297,30 @@ impl TableCommit {
                     && entries.iter().any(|entry| {
                         *entry.kind() == FileKind::Add && entry.bucket() == POSTPONE_BUCKET
                     });
+                // Java also checks appended files when publishing a global index.
+                // Index-only commits validate their source partitions in resolve_indexes.
+                let adds_global_index = new_index_entries.iter().any(|entry| {
+                    entry.kind == FileKind::Add && entry.index_file.global_index_meta.is_some()
+                });
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
-                    || (check_from_snapshot.is_some() && !entries.is_empty())
+                    || (!entries.is_empty()
+                        && (check_from_snapshot.is_some() || adds_global_index))
                     || has_partition_bucket_counts
                     || has_postpone_entries;
+                let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
+                let mut updates = self.row_id_update_candidates(entries, next_row_id);
                 let base_data_files = if detect_conflicts {
+                    // A fast-forward can replace an earlier snapshot in the retry
+                    // history. Check retained index coverage against the same
+                    // snapshot as the index manifest, even after a lost commit.
+                    let retry_state = retry_state.filter(|_| {
+                        latest_snapshot
+                            .as_ref()
+                            .and_then(Snapshot::index_manifest)
+                            .is_none()
+                            || !entries.iter().any(deletes_tracked_rows)
+                    });
                     self.detect_commit_conflicts(
                         latest_snapshot,
                         retry_state,
@@ -2273,7 +2331,7 @@ impl TableCommit {
                     .await?
                 } else {
                     if self.row_tracking_enabled {
-                        self.validate_row_id_alignment(entries, latest_snapshot)
+                        self.validate_row_id_alignment(&mut updates, latest_snapshot)
                             .await?;
                     }
                     self.validate_deleted_files(entries, latest_snapshot)
@@ -2286,7 +2344,9 @@ impl TableCommit {
                         latest_snapshot,
                         entries,
                         IndexChanges::Direct {
+                            base: base_data_files.as_deref().unwrap_or_default(),
                             entries: new_index_entries,
+                            row_id_updates: &updates,
                             check_from_snapshot: *check_from_snapshot,
                         },
                     )
@@ -2294,6 +2354,7 @@ impl TableCommit {
 
                 Ok(ResolvedCommit {
                     entries: entries.clone(),
+                    update_files: self.row_id_update_files(&updates, next_row_id),
                     changelog_entries: changelog_entries.clone(),
                     deletion_vector_updates: vec![],
                     kind,
@@ -2346,7 +2407,10 @@ impl TableCommit {
                     )
                     .await?;
 
+                let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
+                let updates = self.row_id_update_candidates(&entries, next_row_id);
                 Ok(ResolvedCommit {
+                    update_files: self.row_id_update_files(&updates, next_row_id),
                     entries,
                     changelog_entries: vec![],
                     deletion_vector_updates: vec![],
@@ -2363,7 +2427,7 @@ impl TableCommit {
     async fn global_index_update_entries(
         &self,
         previous_entries: &[IndexManifestEntry],
-        commit_entries: &[ManifestEntry],
+        updates: &[&ManifestEntry],
         new_index_entries: &[IndexManifestEntry],
     ) -> Result<Vec<IndexManifestEntry>> {
         if !previous_entries
@@ -2375,16 +2439,25 @@ impl TableCommit {
         let action =
             CoreOptions::new(self.table.schema().options()).global_index_column_update_action()?;
         let ignore = action == GlobalIndexColumnUpdateAction::Ignore;
+        // An explicit retirement must match the same sorted files here and
+        // when merging the manifest, including mixed-case writer identifiers.
+        let domain = self.direct_index_domain();
+        let explicitly_deleted = |entry: &IndexManifestEntry| {
+            new_index_entries.iter().any(|deleted| {
+                deleted.kind == FileKind::Delete
+                    && entry.index_file.file_name == deleted.index_file.file_name
+                    && entry.bucket == deleted.bucket
+                    && same_index_partition(&entry.partition, &deleted.partition)
+                    && domain.index_type(entry) == domain.index_type(deleted)
+            })
+        };
         let retained_bitmaps = if ignore {
             previous_entries
                 .iter()
                 .filter(|entry| {
                     entry.kind == FileKind::Add
                         && super::centroid_index::Descriptor::has_bitmaps(&entry.index_file)
-                        && !new_index_entries.iter().any(|deleted| {
-                            deleted.kind == FileKind::Delete
-                                && same_index_file_entry(entry, deleted)
-                        })
+                        && !explicitly_deleted(entry)
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -2396,22 +2469,8 @@ impl TableCommit {
         let mut updated_cols = HashSet::new();
         let mut updated_field_ids = HashSet::new();
         let mut written_partitions: Vec<Vec<u8>> = Vec::new();
-        for entry in commit_entries
-            .iter()
-            .filter(|entry| *entry.kind() == FileKind::Add)
-        {
+        for entry in updates {
             let file = entry.file();
-            // Dedicated normal/vector/blob INSERT files also carry write_cols.
-            // Only files targeting existing row IDs can invalidate an existing index.
-            if file.first_row_id.is_none()
-                && !file.write_cols.as_ref().is_some_and(|columns| {
-                    columns
-                        .iter()
-                        .any(|col| col == crate::spec::ROW_ID_FIELD_NAME)
-                })
-            {
-                continue;
-            }
             let overlapping_bitmaps = if ignore {
                 // Unlike the partition-wide drop policy, IGNORE protects only
                 // retained Bitmap generations covering the updated row IDs.
@@ -2499,9 +2558,7 @@ impl TableCommit {
         let mut conflicted_cols = HashSet::new();
         for entry in previous_entries {
             if entry.kind != FileKind::Add
-                || new_index_entries.iter().any(|deleted| {
-                    deleted.kind == FileKind::Delete && same_index_file_entry(entry, deleted)
-                })
+                || explicitly_deleted(entry)
                 || !written_partitions
                     .iter()
                     .any(|partition| same_index_partition(partition, &entry.partition))
@@ -2696,11 +2753,15 @@ impl TableCommit {
         let file_io = self.snapshot_manager.file_io();
         let manifest_dir = self.snapshot_manager.manifest_dir();
         let delta_path = format!("{manifest_dir}/{}", snapshot.delta_manifest_list());
-        let manifest_files = ManifestList::read(file_io, &delta_path).await?;
+        let manifest_files =
+            ManifestList::read_with_size(file_io, &delta_path, snapshot.delta_manifest_list_size())
+                .await?;
         let mut entries = Vec::new();
         for manifest in manifest_files {
             let path = format!("{manifest_dir}/{}", manifest.file_name());
-            for entry in Manifest::read(file_io, &path).await? {
+            for entry in
+                Manifest::read_with_size(file_io, &path, Some(manifest.file_size())).await?
+            {
                 if let Some(filter) = partition_filter {
                     if !filter.matches_entry(entry.partition())? {
                         continue;
@@ -3139,6 +3200,13 @@ impl TableCommit {
         Ok(())
     }
 
+    /// Only IDs below the previous snapshot's nextRowId can refer to existing rows.
+    fn references_existing_rows(file: &DataFileMeta, next_row_id: Option<i64>) -> bool {
+        file.first_row_id
+            .zip(next_row_id)
+            .is_some_and(|(first, next)| first < next)
+    }
+
     fn check_row_id_existence(
         &self,
         base_entries: &[ManifestEntry],
@@ -3172,18 +3240,11 @@ impl TableCommit {
                 }
             }
         }
-        let Some(next_row_id) = next_row_id else {
-            return Ok(());
-        };
-
         let files_to_check = delta_entries
             .iter()
             .filter(|entry| {
                 *entry.kind() == FileKind::Add
-                    && entry
-                        .file()
-                        .first_row_id
-                        .is_some_and(|first_row_id| first_row_id < next_row_id)
+                    && Self::references_existing_rows(entry.file(), next_row_id)
             })
             .collect::<Vec<_>>();
         if files_to_check.is_empty() {
@@ -3410,7 +3471,7 @@ impl TableCommit {
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
                     return Err(crate::Error::DataInvalid {
-                        message: "For Data Evolution table, multiple MERGE INTO operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
+                        message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
                         source: None,
                     });
                 }
@@ -3489,49 +3550,60 @@ impl TableCommit {
         Ok(ids)
     }
 
-    /// Validate that files with pre-assigned `first_row_id` (e.g. partial-column
-    /// files from MERGE INTO) still match existing files in the current snapshot.
-    ///
-    /// When MERGE INTO and COMPACT run concurrently, compaction may rewrite the
-    /// original files that partial-column files reference. If the original file's
-    /// row ID range no longer exists, the partial-column files become invalid and
-    /// the commit must be rejected.
+    fn row_id_update_candidates<'a>(
+        &self,
+        entries: &'a [ManifestEntry],
+        next_row_id: Option<i64>,
+    ) -> Vec<&'a ManifestEntry> {
+        entries
+            .iter()
+            .filter(|entry| *entry.kind() == FileKind::Add)
+            .filter(|entry| {
+                let file = entry.file();
+                // Files carrying explicit _ROW_ID values, and tables without
+                // an allocator, also need the existing index checks.
+                Self::references_existing_rows(file, next_row_id)
+                    || (!self.row_tracking_enabled && file.first_row_id.is_some())
+                    || file.write_cols.as_ref().is_some_and(|columns| {
+                        columns
+                            .iter()
+                            .any(|col| col == crate::spec::ROW_ID_FIELD_NAME)
+                    })
+            })
+            .collect()
+    }
+
+    fn row_id_update_files(
+        &self,
+        updates: &[&ManifestEntry],
+        next_row_id: Option<i64>,
+    ) -> Vec<DataFileMeta> {
+        if !self.data_evolution_enabled {
+            return vec![];
+        }
+        updates
+            .iter()
+            .filter(|e| Self::references_existing_rows(e.file(), next_row_id))
+            .map(|e| e.file().clone())
+            .collect()
+    }
+
+    /// Direct appends can import disjoint ranges in any order. Keep the
+    /// alignment checks for writes overlapping an existing normal file.
     async fn validate_row_id_alignment(
         &self,
-        commit_entries: &[ManifestEntry],
+        updates: &mut Vec<&ManifestEntry>,
         latest_snapshot: &Option<Snapshot>,
     ) -> Result<()> {
-        // Collect files that already have first_row_id assigned (pre-set by writer).
-        let files_to_check: Vec<_> = commit_entries
-            .iter()
-            .filter(|e| *e.kind() == FileKind::Add && e.file().first_row_id.is_some())
-            .collect();
-
-        if files_to_check.is_empty() {
+        let Some(snap) = latest_snapshot else {
+            return Ok(());
+        };
+        if updates.is_empty() {
             return Ok(());
         }
 
-        let snap = match latest_snapshot {
-            Some(s) => s,
-            None => {
-                // No existing snapshot means no existing files — any pre-assigned
-                // first_row_id cannot match anything.
-                let entry = &files_to_check[0];
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Row ID conflict: file '{}' has pre-assigned first_row_id={} \
-                         but no snapshot exists. The referenced files may have been removed \
-                         by a concurrent compaction.",
-                        entry.file().file_name,
-                        entry.file().first_row_id.unwrap(),
-                    ),
-                    source: None,
-                });
-            }
-        };
-
         // Read current files from the latest snapshot, filtered by partitions.
-        let partition_filter = self.build_entries_partition_filter(&files_to_check)?;
+        let partition_filter = self.build_entries_partition_filter(updates)?;
         let scan = TableScan::new(&self.table, partition_filter, vec![], None, None, None)
             .with_scan_all_files();
         let existing_entries = scan.plan_manifest_entries(snap).await?;
@@ -3551,7 +3623,13 @@ impl TableCommit {
             })
             .collect();
 
-        for entry in &files_to_check {
+        // Build the range index lazily. Exact updates need only the hash
+        // lookup, even when a commit contains many thousands of files.
+        let mut occupied = None;
+        for entry in updates.iter() {
+            if !Self::references_existing_rows(entry.file(), snap.next_row_id()) {
+                continue;
+            }
             let fid = entry.file().first_row_id.unwrap();
             let key = (
                 entry.partition(),
@@ -3572,6 +3650,22 @@ impl TableCommit {
                         })
                 });
             if !existing_index.contains(&key) && !covered_dedicated {
+                let ranges = occupied.get_or_insert_with(|| {
+                    RowRangeIndex::create(
+                        existing_entries
+                            .iter()
+                            .filter_map(|e| e.file().row_id_range())
+                            .map(|(start, end)| RowRange::new(start, end))
+                            .collect(),
+                    )
+                });
+                if entry
+                    .file()
+                    .row_id_range()
+                    .is_some_and(|(start, end)| !ranges.intersects(start, end))
+                {
+                    continue;
+                }
                 return Err(crate::Error::DataInvalid {
                     message: format!(
                         "Row ID conflict: file '{}' references first_row_id={}, row_count={} \
@@ -3589,6 +3683,14 @@ impl TableCommit {
             }
         }
 
+        if let Some(ranges) = occupied {
+            updates.retain(|e| {
+                !Self::references_existing_rows(e.file(), snap.next_row_id())
+                    || e.file()
+                        .row_id_range()
+                        .is_none_or(|(start, end)| ranges.intersects(start, end))
+            });
+        }
         Ok(())
     }
 
@@ -3785,8 +3887,10 @@ impl TableCommit {
         Ok(stats_map.into_values().collect())
     }
 
-    /// Check conflicts from the earliest writer snapshot, validating row-id baselines.
-    fn check_from_snapshot(messages: &[CommitMessage]) -> Result<Option<i64>> {
+    /// Java's configureRowIdCheckFromMessages requires one Data Evolution
+    /// baseline. An earlier snapshot's nextRowId would hide concurrent writes
+    /// to rows first seen by a later writer.
+    fn check_from_snapshot(&self, messages: &[CommitMessage]) -> Result<Option<i64>> {
         let mut check_from_snapshot: Option<i64> = None;
         for message in messages {
             let Some(snapshot) = message.check_from_snapshot else {
@@ -3798,13 +3902,36 @@ impl TableCommit {
                     source: None,
                 });
             }
-            check_from_snapshot =
-                Some(check_from_snapshot.map_or(snapshot, |previous| previous.min(snapshot)));
+            if let Some(previous) = check_from_snapshot {
+                if self.data_evolution_enabled && previous != snapshot {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Commit messages have different row-id check snapshots: {previous} and {snapshot}"
+                        ),
+                        source: None,
+                    });
+                }
+                check_from_snapshot = Some(previous.min(snapshot));
+            } else {
+                check_from_snapshot = Some(snapshot);
+            }
         }
-        if check_from_snapshot.is_some() {
+        if self.data_evolution_enabled && check_from_snapshot.is_some() {
             for message in messages {
                 if message.check_from_snapshot.is_some() {
                     continue;
+                }
+                // An unrelated tagged message cannot establish when a
+                // source-less legacy index was built.
+                if message
+                    .new_index_files
+                    .iter()
+                    .any(index_commit::legacy_sorted_file)
+                {
+                    return Err(crate::Error::DataInvalid {
+                        message: "A legacy sorted index is missing its check-from snapshot in a mixed commit.".into(),
+                        source: None,
+                    });
                 }
                 if message
                     .new_files
@@ -3929,6 +4056,7 @@ enum CommitEntriesPlan {
         schema_id: i64,
         read_snapshot: Option<Box<Snapshot>>,
         planned_snapshot_id: i64,
+        automatic: Option<auto_maintenance::AutomaticCompaction>,
     },
     /// Caller-provided entries. May contain `FileKind::Delete` entries from CoW
     /// rewrites, in which case `resolve_commit` auto-promotes to `CommitKind::OVERWRITE`.
@@ -3965,6 +4093,10 @@ impl CommitEntriesPlan {
     }
 }
 
+fn deletes_tracked_rows(entry: &ManifestEntry) -> bool {
+    *entry.kind() == FileKind::Delete && entry.file().first_row_id.is_some()
+}
+
 fn direct_commit_kind(
     entries: &[ManifestEntry],
     index_entries: &[IndexManifestEntry],
@@ -3985,6 +4117,8 @@ fn direct_commit_kind(
 /// Fully resolved commit ready for writing.
 struct ResolvedCommit {
     entries: Vec<ManifestEntry>,
+    // Existing-row writes identified before automatic row ID assignment.
+    update_files: Vec<DataFileMeta>,
     changelog_entries: Vec<ManifestEntry>,
     deletion_vector_updates: Vec<super::compact::deletion_vectors::DeletionVectorUpdate>,
     kind: CommitKind,
@@ -4003,6 +4137,7 @@ enum CommitOutcome {
 enum CommitAttemptResult {
     Success(Box<Snapshot>),
     Retry(Box<RetryState>),
+    LeaseLost(crate::Error),
 }
 
 struct RetryState {
@@ -4107,13 +4242,7 @@ fn same_index_file_entry(left: &IndexManifestEntry, right: &IndexManifestEntry) 
 }
 
 fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
-    left == right || (is_empty_partition(left) && is_empty_partition(right))
-}
-
-fn is_empty_partition(partition: &[u8]) -> bool {
-    partition.is_empty()
-        || partition == EMPTY_SERIALIZED_ROW.as_slice()
-        || partition == [0, 0, 0, 0]
+    partition_key(left) == partition_key(right)
 }
 
 fn validate_expected_latest_snapshot(
@@ -4162,6 +4291,7 @@ fn rand_f64() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::index_commit::IndexDomain;
     use super::*;
 
     mod parity {
@@ -4195,40 +4325,48 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     #[test]
-    fn check_from_snapshot_uses_minimum_baseline() {
+    fn check_from_snapshot_uses_minimum_baseline_without_data_evolution() {
+        let commit = setup_row_tracking_commit(&test_file_io(), "memory:/minimum-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         assert_eq!(
-            TableCommit::check_from_snapshot(&[tagged.clone()]).unwrap(),
+            commit.check_from_snapshot(&[tagged.clone()]).unwrap(),
             Some(7)
         );
-        assert_eq!(TableCommit::check_from_snapshot(&[]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[]).unwrap(), None);
 
         let mut different = tagged.clone();
         different.check_from_snapshot = Some(8);
-        let untagged = CommitMessage::new(Vec::new(), 0, Vec::new());
+        let mut copied = test_data_file("copied.parquet", 2);
+        copied.first_row_id = Some(10);
+        let untagged = CommitMessage::new(Vec::new(), 0, vec![copied]);
         for messages in [
             vec![tagged.clone(), different.clone(), untagged.clone()],
             vec![different, untagged.clone(), tagged.clone()],
         ] {
-            assert_eq!(
-                TableCommit::check_from_snapshot(&messages).unwrap(),
-                Some(7)
-            );
+            assert_eq!(commit.check_from_snapshot(&messages).unwrap(), Some(7));
         }
-        assert_eq!(TableCommit::check_from_snapshot(&[untagged]).unwrap(), None);
+        assert_eq!(commit.check_from_snapshot(&[untagged]).unwrap(), None);
     }
 
     #[test]
     fn check_from_snapshot_rejects_invalid_or_missing_baselines() {
+        let commit = setup_data_evolution_commit(&test_file_io(), "memory:/row-id-baseline");
         let mut tagged = CommitMessage::new(Vec::new(), 0, Vec::new());
         tagged.check_from_snapshot = Some(7);
         let mut negative = tagged.clone();
         negative.check_from_snapshot = Some(-1);
-        assert!(TableCommit::check_from_snapshot(&[negative]).is_err());
+        assert!(commit.check_from_snapshot(&[negative]).is_err());
+        let append = CommitMessage::new(Vec::new(), 0, vec![test_data_file("append", 1)]);
+        assert_eq!(
+            commit
+                .check_from_snapshot(&[tagged.clone(), append])
+                .unwrap(),
+            Some(7)
+        );
         let mut missing = CommitMessage::new(Vec::new(), 0, vec![test_data_file("x", 1)]);
         missing.new_files[0].first_row_id = Some(1);
-        assert!(TableCommit::check_from_snapshot(&[tagged, missing]).is_err());
+        assert!(commit.check_from_snapshot(&[tagged, missing]).is_err());
     }
 
     #[test]
@@ -5584,7 +5722,8 @@ mod tests {
         btree.index_type = "btree".to_string();
         let retained = vec![add_index_entry(diskann)];
         let added = vec![add_index_entry(btree)];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("different index types on the same field must coexist");
     }
 
@@ -5606,7 +5745,8 @@ mod tests {
             5,
             14,
         ))];
-        TableCommit::validate_global_index_overlap(&retained, &added)
+        IndexDomain::GlobalRowIds
+            .validate_global_index_overlap(&retained, &added)
             .expect("same field but different extra_field_ids must coexist");
     }
 
@@ -5626,13 +5766,92 @@ mod tests {
             5,
             14,
         ))];
-        let result = TableCommit::validate_global_index_overlap(&retained, &added);
+        let result = IndexDomain::GlobalRowIds.validate_global_index_overlap(&retained, &added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(
             err_msg.contains("overlapping row range"),
             "expected overlap error, got: {err_msg}"
         );
+    }
+
+    #[test]
+    fn test_sorted_index_run_can_span_multiple_files_in_one_commit() {
+        use crate::btree::BTreeIndexMeta;
+        use crate::spec::DataEvolutionIndexSourceMeta;
+
+        for index_type in ["btree", "bitmap"] {
+            let mut left = test_global_index_file("part-0.index", 0, 0, 9);
+            left.index_type = index_type.to_string();
+            left.row_count = 5;
+            let left_meta = left.global_index_meta.as_mut().unwrap();
+            left_meta.source_meta = Some(
+                DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                    .unwrap()
+                    .serialize(),
+            );
+            // Java may rotate in the middle of a repeated key.
+            left_meta.index_meta =
+                Some(BTreeIndexMeta::new(Some(vec![1]), Some(vec![1]), false).serialize());
+            let mut right = left.clone();
+            right.file_name = "part-1.index".into();
+            right.global_index_meta.as_mut().unwrap().extra_field_ids = Some(vec![]);
+            let left = add_index_entry(left);
+            let mut right = add_index_entry(right);
+            right.partition = EMPTY_SERIALIZED_ROW.to_vec();
+            let additions = [left, right];
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&additions)
+                .unwrap();
+            assert!(IndexDomain::GlobalRowIds
+                .validate_global_index_overlap(&additions[..1], &additions[1..])
+                .is_err());
+            fn meta(entry: &mut IndexManifestEntry) -> &mut GlobalIndexMeta {
+                entry.index_file.global_index_meta.as_mut().unwrap()
+            }
+
+            let mut single = additions[0].clone();
+            single.index_file.row_count = 10;
+            meta(&mut single).index_meta = None;
+            assert!(IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&[single])
+                .is_err());
+
+            let mut nulls = additions.clone();
+            for entry in &mut nulls {
+                meta(entry).index_meta = Some(BTreeIndexMeta::new(None, None, true).serialize());
+            }
+            IndexDomain::GlobalRowIds
+                .validate_added_global_index_overlap(&nulls)
+                .unwrap();
+
+            let reject = |change: fn(&mut IndexManifestEntry, &mut IndexManifestEntry)| {
+                let [mut left, mut right] = additions.clone();
+                change(&mut left, &mut right);
+                IndexDomain::GlobalRowIds
+                    .validate_added_global_index_overlap(&[left, right])
+                    .unwrap_err();
+            };
+            reject(|a, b| b.index_file.file_name.clone_from(&a.index_file.file_name));
+            reject(|_, b| meta(b).row_range_start = 5);
+            reject(|_, b| b.partition = partition_bytes("other"));
+            reject(|_, b| b.bucket = 1);
+            reject(|_, b| b.index_file.row_count = i64::MAX);
+            reject(|a, b| {
+                a.index_file.row_count = 10;
+                b.index_file.row_count = 0;
+            });
+            reject(|_, b| meta(b).index_meta = None);
+            reject(|_, b| meta(b).index_meta = Some(vec![1]));
+            reject(|_, b| {
+                meta(b).source_meta =
+                    Some(DataEvolutionIndexSourceMeta::new(2).unwrap().serialize())
+            });
+            reject(|a, b| {
+                meta(a).source_meta = Some(vec![1]);
+                meta(b).source_meta = Some(vec![1]);
+            });
+        }
     }
 
     #[test]
@@ -5643,8 +5862,16 @@ mod tests {
         let diskann = test_global_index_file("diskann-0.index", 0, 0, 9);
         let mut btree = test_global_index_file("btree-0.index", 0, 5, 14);
         btree.index_type = "btree".to_string();
+        let meta = btree.global_index_meta.as_mut().unwrap();
+        meta.source_meta = Some(
+            crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                .unwrap()
+                .serialize(),
+        );
+        meta.index_meta = Some(crate::btree::BTreeIndexMeta::new(None, None, true).serialize());
         let added = vec![add_index_entry(diskann), add_index_entry(btree)];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("different index types on the same field must coexist within a commit");
     }
 
@@ -5669,7 +5896,8 @@ mod tests {
                 14,
             )),
         ];
-        TableCommit::validate_added_global_index_overlap(&added)
+        IndexDomain::GlobalRowIds
+            .validate_added_global_index_overlap(&added)
             .expect("same field but different extra_field_ids must coexist within a commit");
     }
 
@@ -5681,7 +5909,7 @@ mod tests {
             add_index_entry(test_global_index_file("diskann-0.index", 0, 0, 9)),
             add_index_entry(test_global_index_file("diskann-1.index", 0, 5, 14)),
         ];
-        let result = TableCommit::validate_added_global_index_overlap(&added);
+        let result = IndexDomain::GlobalRowIds.validate_added_global_index_overlap(&added);
         let err_msg = result.expect_err("same-identity overlap must be rejected");
         let err_msg = err_msg.to_string();
         assert!(
@@ -5815,7 +6043,7 @@ mod tests {
                     let entries =
                         commit.messages_to_entries(&[CommitMessage::new(vec![], 0, vec![file])]);
                     let result = commit
-                        .global_index_update_entries(&previous, &entries, &[])
+                        .global_index_update_entries(&previous, &[&entries[0]], &[])
                         .await;
                     if mode == "drop_readd" || action == "IGNORE" {
                         assert!(result.unwrap().is_empty(), "{mode}/{action}/{extra_field}");
@@ -5876,7 +6104,7 @@ mod tests {
                 let entries =
                     commit.messages_to_entries(&[CommitMessage::new(vec![], 0, vec![update])]);
                 let result = commit
-                    .global_index_update_entries(&previous, &entries, &deletions)
+                    .global_index_update_entries(&previous, &[&entries[0]], &deletions)
                     .await;
                 if action == "THROW_ERROR" && deleted == "other" {
                     assert!(
@@ -6796,18 +7024,29 @@ mod tests {
         second_partial.write_cols = Some(vec!["name".to_string()]);
         let mut second_message = CommitMessage::new(partition.clone(), 0, vec![second_partial]);
         second_message.check_from_snapshot = Some(1);
-        // A newer writer in the same commit must not hide the stale update.
+        // Even a plain append must agree with the update if it supplies a baseline.
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
         fresh_message.check_from_snapshot = Some(2);
         fresh_message.new_files[0].file_source = Some(0);
-
+        let error = commit
+            .commit(vec![fresh_message.clone(), second_message.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different row-id check snapshots"),
+            "{error}"
+        );
+        // An untagged append must not hide the stale same-column update.
+        fresh_message.check_from_snapshot = None;
         let result = commit.commit(vec![fresh_message, second_message]).await;
 
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("multiple MERGE INTO operations have encountered conflicts"),
+            err_msg.contains("multiple 'MERGE INTO' operations have encountered conflicts"),
             "expected row-id/column conflict, got: {err_msg}"
         );
         assert_eq!(latest_snapshot(&file_io, table_path).await.unwrap().id(), 2);
@@ -6851,7 +7090,7 @@ mod tests {
         id_message.check_from_snapshot = Some(1);
         let mut fresh_message =
             CommitMessage::new(partition, 0, vec![test_data_file("fresh.parquet", 1)]);
-        fresh_message.check_from_snapshot = Some(2);
+        fresh_message.check_from_snapshot = Some(1);
         fresh_message.new_files[0].file_source = Some(0);
 
         commit
@@ -6867,34 +7106,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_row_id_conflict_no_snapshot_rejects() {
-        // Committing a file with pre-assigned first_row_id when no snapshot exists
-        // should be rejected.
-        let file_io = test_file_io();
-        let table_path = "memory:/test_row_id_no_snap";
-        setup_dirs(&file_io, table_path).await;
+    async fn test_row_tracking_reserves_preassigned_ids_without_data_evolution() {
+        // Java also reserves copied files on tables without Data Evolution.
+        let io = test_file_io();
+        let path = "memory:/row-tracking-copied-files";
+        setup_dirs(&io, path).await;
+        let commit = setup_row_tracking_commit(&io, path);
+        for (first, write_cols) in [(0, None), (5, Some(vec!["name".to_string()]))] {
+            let mut auto = test_data_file(&format!("auto-{first}.parquet"), 1);
+            auto.file_source = Some(0);
+            let mut copied = test_data_file(&format!("copied-{first}.parquet"), 2);
+            copied.file_source = Some(0);
+            copied.first_row_id = Some(first);
+            copied.write_cols = write_cols;
+            commit
+                .commit(vec![CommitMessage::new(
+                    EMPTY_SERIALIZED_ROW.clone(),
+                    0,
+                    vec![auto, copied],
+                )])
+                .await
+                .unwrap();
 
-        let commit = setup_row_tracking_commit(&file_io, table_path);
-
-        let mut partial_file = test_data_file("partial-0.parquet", 100);
-        partial_file.first_row_id = Some(0);
-        partial_file.file_source = Some(0);
-        partial_file.write_cols = Some(vec!["name".to_string()]);
-
-        let result = commit
-            .commit(vec![CommitMessage::new(
-                vec![0, 0, 0, 0],
-                0,
-                vec![partial_file],
-            )])
-            .await;
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("Row ID conflict"),
-            "Expected 'Row ID conflict' error, got: {err_msg}"
-        );
+            let snapshot = latest_snapshot(&io, path).await.unwrap();
+            assert_eq!(snapshot.next_row_id(), Some(first + 3));
+            let entries = commit.read_delta_entries(None, &snapshot).await.unwrap();
+            assert_eq!(entries[0].file().first_row_id, Some(first + 2));
+            assert_eq!(entries[1].file().first_row_id, Some(first));
+        }
     }
 
     #[tokio::test]
@@ -7052,7 +7291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_commit_writes_changelog_manifest_list_size() {
+    async fn test_commit_records_encoded_manifest_list_sizes() {
         let file_io = test_file_io();
         let table_path = "memory:/test_changelog_manifest_list_size";
         setup_dirs(&file_io, table_path).await;
@@ -7066,7 +7305,28 @@ mod tests {
         let snapshot = snap_manager.get_latest_snapshot().await.unwrap().unwrap();
         assert_eq!(snapshot.changelog_record_count(), Some(3));
         assert!(snapshot.changelog_manifest_list().is_some());
-        assert!(snapshot.changelog_manifest_list_size().unwrap() > 0);
+        for (list, size) in [
+            (
+                snapshot.base_manifest_list(),
+                snapshot.base_manifest_list_size(),
+            ),
+            (
+                snapshot.delta_manifest_list(),
+                snapshot.delta_manifest_list_size(),
+            ),
+            (
+                snapshot.changelog_manifest_list().unwrap(),
+                snapshot.changelog_manifest_list_size(),
+            ),
+        ] {
+            let length = file_io
+                .get_status(&snap_manager.manifest_path(list))
+                .await
+                .unwrap()
+                .size;
+            assert!(length > 0);
+            assert_eq!(size, Some(length as i64));
+        }
 
         let manifest_dir = format!("{table_path}/manifest");
         let changelog_manifest_list = snapshot.changelog_manifest_list().unwrap();

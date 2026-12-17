@@ -20,10 +20,12 @@
 //! from current data, atomically retiring their old payloads.
 
 use super::*;
+use crate::spec::GlobalIndexColumnUpdateAction;
 use crate::table::global_index_build_common::{
     resolve_index_fields, GlobalIndexBuildView, IndexColumns,
 };
 use crate::table::global_index_schema::GlobalIndexSchema;
+use crate::table::global_index_types::global_index_identity_type;
 use crate::table::index_build::full_text::{full_text_config, native_full_text_options};
 use crate::table::source::exclude_row_ranges;
 use crate::table::universal_compaction::{Run, UniversalCompaction};
@@ -122,13 +124,10 @@ async fn plan_impl(
     options.extend(definition.options.clone());
     let core = CoreOptions::new(&options);
     let strategy = UniversalCompaction::from_options(&options, "global-index.")?;
-    let width = if matches!(
-        definition.index_type.as_str(),
-        "btree" | "bitmap" | "multivalue" | "fm" | "rtree"
-    ) {
-        core.sorted_index_records_per_range()?
-    } else {
-        core.global_index_row_count_per_shard()?
+    let width = match definition.index_type.as_str() {
+        "rtree" => core.rtree_index_records_per_file()?,
+        "btree" | "bitmap" | "multivalue" | "fm" => core.sorted_index_records_per_range()?,
+        _ => core.global_index_row_count_per_shard()?,
     };
     let fields = resolve_index_fields(
         table,
@@ -218,7 +217,8 @@ async fn plan_impl(
         .iter()
         .filter(|entry| {
             entry.kind == FileKind::Add
-                && (entry.index_file.index_type == definition.index_type
+                && (global_index_identity_type(&entry.index_file.index_type)
+                    == definition.index_type
                     || vector_options.is_some()
                         && crate::vindex::is_vindex_index_type(&entry.index_file.index_type))
                 && entry
@@ -231,13 +231,24 @@ async fn plan_impl(
                     })
         })
         .collect::<Vec<_>>();
+    let stale = if definition.index_type == "rtree"
+        && table.schema().core_options().data_evolution_enabled()
+        && core.global_index_column_update_action()? == GlobalIndexColumnUpdateAction::Ignore
+    {
+        crate::table::global_index_freshness::stale_rtree_files(table, data, &selected, fields[0])
+            .await?
+    } else {
+        HashSet::new()
+    };
     let mut current: HashMap<UnitKey, Vec<&IndexManifestEntry>> = HashMap::new();
     let mut replaced = HashSet::new();
     let mut index_schema = GlobalIndexSchema::new(table);
     let mut vector_candidates = Vec::new();
     for entry in selected.iter().copied() {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-        if !index_schema.compatible(&entry.index_file).await {
+        if stale.contains(entry.index_file.file_name.as_str())
+            || !index_schema.compatible(&entry.index_file).await
+        {
             replaced.insert(index_file_key(entry));
             continue;
         }
@@ -339,10 +350,6 @@ async fn plan_impl(
             // Increasing row IDs act as append sequence: newest runs first, as
             // in PK L0 selection. Only adjacent ranges of one group may merge.
             runs.sort_by_key(|run| std::cmp::Reverse(run.range.from()));
-            if definition.index_type == "rtree" {
-                // All physical files in one shard form a single maintenance run.
-                runs.dedup_by(|a, b| a.range == b.range);
-            }
             let candidates = runs
                 .iter()
                 .map(|run| Run {
@@ -354,16 +361,7 @@ async fn plan_impl(
             if let Some(count) = strategy.pick(&candidates, 0).filter(|&count| count >= 2) {
                 for run in &runs[..count] {
                     if let Some(entry) = run.index {
-                        if definition.index_type == "rtree" {
-                            replaced.extend(
-                                existing
-                                    .iter()
-                                    .filter(|part| index_range(part) == run.range)
-                                    .map(|part| index_file_key(part)),
-                            );
-                        } else {
-                            replaced.insert(index_file_key(entry));
-                        }
+                        replaced.insert(index_file_key(entry));
                     }
                     pending.push(run.range.clone());
                 }
@@ -439,12 +437,7 @@ fn retire_overlaps(files: &mut Vec<&IndexManifestEntry>, replaced: &mut HashSet<
             end = end.max(index_range(files[next]).to());
             next += 1;
         }
-        if next > first + 1
-            && !(files[first].index_file.index_type == "rtree"
-                && files[first..next]
-                    .iter()
-                    .all(|f| index_range(f) == index_range(files[first])))
-        {
+        if next > first + 1 {
             replaced.extend(files[first..next].iter().map(|entry| index_file_key(entry)));
         }
         first = next;

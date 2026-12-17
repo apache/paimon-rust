@@ -20,10 +20,12 @@ use super::delta_varint::{
 };
 #[cfg(test)]
 use super::delta_varint::{decode_varint, encode_varint};
-use super::metadata_cache::FileMetadataCache;
 use super::{FilePredicates, FormatFileReader};
 use crate::arrow::build_target_arrow_schema;
-use crate::io::{BlobIndexCacheContext, FileRead};
+#[cfg(test)]
+use crate::io::metadata_cache::FileMetadataCache;
+use crate::io::metadata_cache::FormatKey;
+use crate::io::{FileFormatMetadataCacheContext, FileRead};
 use crate::spec::{BlobDescriptor, DataField, DataType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
@@ -361,7 +363,19 @@ pub(crate) fn build_blob_batch(
     target_schema: &Arc<arrow_schema::Schema>,
     values: Vec<BlobReadValue>,
 ) -> crate::Result<RecordBatch> {
-    let mut builder = LargeBinaryBuilder::new();
+    // All values are already loaded; reserve their combined payload size so a
+    // large media batch does not retain geometric buffer growth slack.
+    let data_capacity = values.iter().try_fold(0usize, |size, value| match value {
+        BlobReadValue::Value(bytes) => {
+            size.checked_add(bytes.len())
+                .ok_or_else(|| Error::DataInvalid {
+                    message: "Scalar BLOB batch byte length exceeds usize".to_string(),
+                    source: None,
+                })
+        }
+        _ => Ok(size),
+    })?;
+    let mut builder = LargeBinaryBuilder::with_capacity(values.len(), data_capacity);
     for value in values {
         match value {
             BlobReadValue::Value(bytes) => builder.append_value(bytes.as_ref()),
@@ -883,6 +897,23 @@ fn blob_entry_range(payload_range: &Range<u64>) -> Range<u64> {
     payload_range.start - BLOB_INLINE_HEADER_SIZE..payload_range.end + BLOB_TRAILER_SIZE
 }
 
+/// Restore the entry boundaries omitted by a scalar descriptor produced
+/// by `build_descriptor_values`. External descriptors have no such framing.
+pub(crate) fn managed_entry_range(descriptor: &BlobDescriptor) -> crate::Result<Range<u64>> {
+    let range = descriptor.range_spec()?;
+    let start = range.offset();
+    let end = range.length().and_then(|length| start.checked_add(length));
+    match end {
+        Some(end) if start >= BLOB_INLINE_HEADER_SIZE && end <= u64::MAX - BLOB_TRAILER_SIZE => {
+            Ok(blob_entry_range(&(start..end)))
+        }
+        _ => Err(Error::DataInvalid {
+            message: "Invalid managed BLOB entry range".into(),
+            source: None,
+        }),
+    }
+}
+
 async fn read_blob_entry(
     reader: &dyn FileRead,
     entry_range: Range<u64>,
@@ -892,7 +923,7 @@ async fn read_blob_entry(
     decode_blob_entry(entry, entry_range, verify_crc)
 }
 
-fn decode_blob_entry(
+pub(crate) fn decode_blob_entry(
     entry: Bytes,
     entry_range: Range<u64>,
     verify_crc: bool,
@@ -1747,51 +1778,36 @@ async fn read_blob_range(reader: &dyn FileRead, range: Range<u64>) -> crate::Res
     Ok(bytes)
 }
 
-type BlobIndexLoadResult = Result<Arc<BlobFileIndex>, Arc<Error>>;
-
-struct BlobIndexCache {
-    entries: FileMetadataCache<String, BlobIndexLoadResult>,
-}
-
-impl BlobIndexCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            entries: FileMetadataCache::new(max_bytes, usize::MAX),
-        }
-    }
-}
-
 impl BlobFileIndex {
     async fn load_cached(reader: &dyn FileRead, file_size: u64) -> crate::Result<Arc<Self>> {
-        let Some(context) = reader
-            .blob_index_cache()
-            .and_then(|cache| cache.downcast_ref::<BlobIndexCacheContext>())
+        let Some(cache) = reader
+            .file_format_metadata_cache()
+            .and_then(|cache| cache.downcast_ref::<FileFormatMetadataCacheContext>())
+            .and_then(FileFormatMetadataCacheContext::metadata_cache)
         else {
             return Ok(Arc::new(Self::load(reader, file_size).await?));
         };
-        if !context.belongs_to_current_process() {
-            return Ok(Arc::new(Self::load(reader, file_size).await?));
-        }
-        let cache = context.get_or_init(BlobIndexCache::new);
-        let cache_key = reader.cache_key().map(ToOwned::to_owned);
-        let key_heap_bytes = cache_key.as_ref().map_or(0, String::capacity);
+        let file = cache.format_file_key(reader);
+        let key_heap_bytes = file.as_ref().map_or(0, String::capacity);
+        let key = file.map(|file| FormatKey::Blob {
+            file,
+            size: file_size,
+        });
+        // Concurrent readers see the same result, but only successful loads enter the LRU.
         let load = cache
-            .entries
             .get_or_try_insert_with_admission(
-                cache_key,
+                key,
                 key_heap_bytes,
                 || async {
-                    Ok::<_, std::convert::Infallible>(Arc::new(
-                        Self::load(reader, file_size)
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new),
-                    ))
+                    let index = Self::load(reader, file_size).await.map(Arc::new);
+                    Ok::<_, std::convert::Infallible>(Arc::new(index.map_err(Arc::new)))
                 },
                 |load| {
-                    load.as_ref()
-                        .ok()
-                        .map(|index| index.estimated_cache_bytes())
+                    let index = load.as_ref().ok()?;
+                    // The cached Result has its own Arc with strong and weak counts.
+                    let result_bytes =
+                        std::mem::size_of_val(load) + 2 * std::mem::size_of::<usize>();
+                    Some(index.estimated_cache_bytes().saturating_add(result_bytes))
                 },
             )
             .await
@@ -2142,7 +2158,7 @@ mod tests {
     use crate::io::FileIOCacheContext;
     #[cfg(feature = "storage-oss")]
     use crate::io::FileIOProvider;
-    use crate::io::{BlobIndexCacheContext, FileIO, FileIOBuilder};
+    use crate::io::{FileFormatMetadataCacheContext, FileIO, FileIOBuilder};
     use crate::spec::{ArrayType, BlobType, MapType, VarCharType};
     use arrow_array::Array;
     #[cfg(feature = "storage-oss")]
@@ -2218,7 +2234,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct ForkBoundBlobRead {
         parent_pid: u32,
-        cache: Arc<BlobIndexCacheContext>,
+        cache: Arc<FileFormatMetadataCacheContext>,
         started: Arc<tokio::sync::Notify>,
     }
 
@@ -2239,7 +2255,7 @@ mod tests {
             Some("fork-pending-blob")
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             Some(self.cache.as_ref())
         }
     }
@@ -2516,6 +2532,79 @@ mod tests {
         assert_eq!((requests, bytes, legacy_bytes), (16, 65536, 24680));
     }
 
+    #[test]
+    fn test_scalar_blob_batch_does_not_retain_geometric_capacity_slack() {
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "payload".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        let first = Bytes::from(vec![17; 65_537]);
+        let second = Bytes::from(vec![39; 31_337]);
+        let payload_bytes = first.len() + second.len();
+        let batch = build_blob_batch(
+            &schema,
+            vec![
+                BlobReadValue::Value(first.clone()),
+                BlobReadValue::Null,
+                BlobReadValue::Value(Bytes::new()),
+                BlobReadValue::Value(second.clone()),
+                BlobReadValue::Placeholder,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            collect_binary_values(&batch),
+            vec![
+                Some(first.to_vec()),
+                None,
+                Some(Vec::new()),
+                Some(second.to_vec()),
+                None
+            ]
+        );
+        let output = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        // Retained capacity should follow the known payload size, allowing
+        // allocator alignment rather than geometric growth of a large buffer.
+        assert!(
+            output.values().capacity() <= payload_bytes + 64,
+            "retained {} bytes for {} payload bytes",
+            output.values().capacity(),
+            payload_bytes
+        );
+    }
+
+    #[test]
+    fn test_scalar_blob_batch_empty_null_and_invalid_values() {
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "payload".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        assert!(collect_binary_values(&build_blob_batch(&schema, Vec::new()).unwrap()).is_empty());
+        let nulls = build_blob_batch(
+            &schema,
+            vec![BlobReadValue::Null, BlobReadValue::Placeholder],
+        )
+        .unwrap();
+        assert_eq!(collect_binary_values(&nulls), vec![None, None]);
+        for invalid in [
+            BlobReadValue::Array(Vec::new()),
+            BlobReadValue::Map(Vec::new()),
+        ] {
+            assert!(matches!(
+                build_blob_batch(&schema, vec![invalid]),
+                Err(Error::UnexpectedError { .. })
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn test_blob_reader_reads_inline_bytes_and_selection() {
         let read_fields = vec![DataField::new(
@@ -2757,6 +2846,7 @@ mod tests {
         let file_bytes = blob_test_utils::build_blob_file_bytes(&[None, None]);
         let max_bytes = blob_index_cache_entry_weight(first_key, 2);
         let cache = blob_index_cache(&max_bytes.to_string());
+        let entries = cache.metadata_cache().unwrap();
         let first = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(file_bytes.clone()))
@@ -2777,6 +2867,7 @@ mod tests {
             )
             .await
             .unwrap();
+            assert_eq!(entries.retained_bytes(), max_bytes);
         }
 
         assert_eq!(first.ranges().len(), 1);
@@ -2855,8 +2946,8 @@ mod tests {
             .unwrap();
 
         assert!(!Arc::ptr_eq(
-            &first_io.blob_index_cache(),
-            &second_io.blob_index_cache()
+            &first_io.file_format_metadata_cache(),
+            &second_io.file_format_metadata_cache()
         ));
 
         assert_eq!(
@@ -3021,7 +3112,7 @@ mod tests {
         let first_bytes = blob_test_utils::build_blob_file_bytes(&[None, Some(value)]);
         let second_bytes = blob_test_utils::build_blob_file_bytes(&[Some(value), None]);
         assert_eq!(first_bytes.len(), second_bytes.len());
-        let cache = first_io.blob_index_cache();
+        let cache = first_io.file_format_metadata_cache();
         let first = TrackingFileRead::new(Bytes::from(first_bytes.clone()))
             .with_blob_index_cache(first_key, cache.clone());
         let second = TrackingFileRead::new(Bytes::from(second_bytes.clone()))
@@ -4792,9 +4883,9 @@ mod tests {
         std::fs::read(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"))
     }
 
-    fn blob_index_cache(max_size: &str) -> Arc<BlobIndexCacheContext> {
-        BlobIndexCacheContext::from_props(&std::collections::HashMap::from([(
-            CatalogOptions::BLOB_INDEX_CACHE_MAX_SIZE.to_string(),
+    fn blob_index_cache(max_size: &str) -> Arc<FileFormatMetadataCacheContext> {
+        FileFormatMetadataCacheContext::from_props(&std::collections::HashMap::from([(
+            CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.to_string(),
             max_size.to_string(),
         )]))
         .unwrap()
@@ -4804,9 +4895,11 @@ mod tests {
         let index = BlobFileIndex {
             entries: vec![BlobEntry::Null; rows],
         };
-        FileMetadataCache::<String, BlobFileIndex>::entry_weight(
+        let result_bytes = std::mem::size_of::<Result<Arc<BlobFileIndex>, Arc<Error>>>()
+            + 2 * std::mem::size_of::<usize>();
+        FileMetadataCache::<FormatKey>::entry_weight(
             key.len(),
-            index.estimated_cache_bytes(),
+            index.estimated_cache_bytes() + result_bytes,
         )
     }
 
@@ -4875,7 +4968,7 @@ mod tests {
     struct TrackingFileRead {
         bytes: Bytes,
         cache_key: Option<String>,
-        blob_index_cache: Option<Arc<BlobIndexCacheContext>>,
+        blob_index_cache: Option<Arc<FileFormatMetadataCacheContext>>,
         fail: bool,
         io_fail: bool,
         in_flight: Arc<AtomicUsize>,
@@ -4900,7 +4993,7 @@ mod tests {
         fn with_blob_index_cache(
             mut self,
             cache_key: impl Into<String>,
-            cache: Arc<BlobIndexCacheContext>,
+            cache: Arc<FileFormatMetadataCacheContext>,
         ) -> Self {
             self.cache_key = Some(cache_key.into());
             self.blob_index_cache = Some(cache);
@@ -4956,7 +5049,7 @@ mod tests {
             self.cache_key.as_deref()
         }
 
-        fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
             self.blob_index_cache
                 .as_deref()
                 .map(|cache| cache as &(dyn std::any::Any + Send + Sync))

@@ -138,8 +138,12 @@ impl RelationPlanner for PaimonRelationPlanner {
             async move { table.copy_with_time_travel(extra_options).await },
             "paimon time travel resolution thread panicked",
         )
-        .map_err(crate::to_datafusion_error)?;
-        let new_provider = PaimonTableProvider::try_new(new_table)?;
+        .map_err(|error| {
+            crate::to_datafusion_error(error)
+                .context(format!("Resolving time travel for {table_ref}"))
+        })?;
+        let new_provider = PaimonTableProvider::try_new(new_table)?
+            .with_schema_force_view_types(paimon_provider.schema_force_view_types())?;
         plan_scan(relation, table_ref, Arc::new(new_provider))
     }
 }

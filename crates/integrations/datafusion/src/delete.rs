@@ -23,13 +23,14 @@ use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{Delete, FromTable, TableFactor};
 
+use futures::TryStreamExt;
 use paimon::spec::{CoreOptions, RowKind};
 use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
 use crate::merge_into::TempTableTracker;
 use crate::merge_into::{
-    build_dml_selection_clause, build_partition_set_from_where, dml_table_alias,
+    build_dml_selection_clause, collect_data_evolution_rows, dml_table_alias,
     extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
     register_cow_target_table, retry_on_conflict,
 };
@@ -178,7 +179,7 @@ async fn execute_data_evolution_delete_once(
         delete.limit.as_ref(),
     );
     let query_sql = format!("SELECT \"_ROW_ID\" FROM {table_ref}{selection_clause}");
-    let batches = ctx.ctx().sql(&query_sql).await?.collect().await?;
+    let batches = collect_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
 
     let total_count: u64 = batches.iter().map(|batch| batch.num_rows() as u64).sum();
     if total_count == 0 {
@@ -223,31 +224,16 @@ async fn execute_cow_delete_once(
     table: &Table,
     table_ref: &str,
 ) -> DFResult<DataFrame> {
-    let where_str = delete.selection.as_ref().map(|e| e.to_string());
-    let partition_set =
-        build_partition_set_from_where(ctx, table, table_ref, where_str.as_deref()).await?;
-
-    let mut writer = CopyOnWriteMergeWriter::new(table, vec![], partition_set)
+    let mut writer = CopyOnWriteMergeWriter::new(table, vec![], None)
         .await
         .map_err(to_datafusion_error)?;
 
     let mut temp_tracker = TempTableTracker::new(ctx);
-    let (has_data, cow_table_name) =
-        register_cow_target_table(ctx, table, &writer, &mut temp_tracker).await?;
-    if !has_data {
-        return ok_result(ctx.ctx(), 0);
-    }
+    let cow_table_name = register_cow_target_table(ctx, table, &writer, &mut temp_tracker)?;
 
-    let cow_target_qualified = cow_table_name;
-    let result = execute_cow_delete_inner(
-        ctx.ctx(),
-        &cow_target_qualified,
-        table_ref,
-        delete,
-        &mut writer,
-    )
-    .await;
-    let total_count = result?;
+    let total_count =
+        execute_cow_delete_inner(ctx.ctx(), &cow_table_name, table_ref, delete, &mut writer)
+            .await?;
 
     let messages = writer.prepare_commit().await.map_err(to_datafusion_error)?;
     if !messages.is_empty() {
@@ -278,15 +264,15 @@ async fn execute_cow_delete_inner(
         "SELECT \"__paimon_file_idx\", \"__paimon_row_offset\" \
          FROM {cow_table_name} AS {alias}{selection_clause}"
     );
-    let batches = ctx.sql(&query_sql).await?.collect().await?;
+    let mut batches = ctx.sql(&query_sql).await?.execute_stream().await?;
 
     let mut total_count: u64 = 0;
-    for batch in &batches {
+    while let Some(batch) = batches.try_next().await? {
         if batch.num_rows() == 0 {
             continue;
         }
 
-        let (file_idx_col, row_offset_col) = extract_tracking_columns(batch)?;
+        let (file_idx_col, row_offset_col) = extract_tracking_columns(&batch)?;
 
         for row in 0..batch.num_rows() {
             let file_idx = file_idx_col.value(row) as usize;

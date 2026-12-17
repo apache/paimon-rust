@@ -110,10 +110,22 @@ impl TagManager {
 
     /// Read the current tag file, or return `None` if it does not exist.
     pub async fn get(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
-        self.read_tag_file(tag_name)
+        Ok(self
+            .get_with_bytes(tag_name)
             .await?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
-            .transpose()
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Return the exact tag bytes that selected this snapshot, including retention metadata.
+    pub(super) async fn get_with_bytes(
+        &self,
+        tag_name: &str,
+    ) -> crate::Result<Option<(Snapshot, bytes::Bytes)>> {
+        let Some(bytes) = self.read_tag_file(tag_name).await? else {
+            return Ok(None);
+        };
+        let snapshot = serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e))?;
+        Ok(Some((snapshot, bytes)))
     }
 
     /// Resolve a scan's tag selector using the cache for this loaded branch.
@@ -301,7 +313,7 @@ impl TagManager {
         }
         .map_err(serialize_error)?;
         let _invalidate = self.invalidate_on_write();
-        self.file_io.mkdirs(&self.tag_directory()).await?;
+        self.file_io.mkdirs_for_write(&self.tag_directory()).await?;
         let output = self.file_io.new_output(&path)?;
         output.write(bytes::Bytes::from(json)).await
     }
@@ -346,15 +358,13 @@ impl TagManager {
         let src = self.tag_path(tag_name);
         let dst = self.tag_path(target_tag_name);
         if !self.file_io.new_input(&src)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' does not exist"),
-                source: None,
+            return Err(crate::Error::TagNotExist {
+                tag_name: tag_name.to_owned(),
             });
         }
         if self.file_io.new_input(&dst)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{target_tag_name}' already exists"),
-                source: None,
+            return Err(crate::Error::TagAlreadyExist {
+                tag_name: target_tag_name.to_owned(),
             });
         }
         let _invalidate = self.invalidate_on_write();
@@ -711,9 +721,15 @@ mod tests {
         assert_eq!(after_retained, before_retained);
 
         // A missing source or an existing target is rejected.
-        assert!(tm.rename("missing", "whatever").await.is_err());
+        assert!(matches!(
+            tm.rename("missing", "whatever").await,
+            Err(crate::Error::TagNotExist { tag_name }) if tag_name == "missing"
+        ));
         tm.create("other", &test_snapshot(8)).await.unwrap();
-        assert!(tm.rename("release", "other").await.is_err());
+        assert!(matches!(
+            tm.rename("release", "other").await,
+            Err(crate::Error::TagAlreadyExist { tag_name }) if tag_name == "other"
+        ));
     }
 
     #[tokio::test]

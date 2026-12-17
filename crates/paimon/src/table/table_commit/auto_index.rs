@@ -56,10 +56,23 @@ impl TableCommit {
     }
 
     async fn try_index_after_write(&self, written: &Snapshot) -> Result<()> {
+        let mut lease = None;
+        let result = self.try_index_with_lease(written, &mut lease).await;
+        Lease::close(&mut lease).await;
+        result
+    }
+
+    async fn try_index_with_lease(
+        &self,
+        written: &Snapshot,
+        lease: &mut Option<Lease>,
+    ) -> Result<()> {
         let commit_user = self.auto_index_user(written);
+        let lock = CommitLock::new(self, &commit_user)?;
         let start = current_time_millis();
-        let mut retries = 0u64;
-        let mut publication_error = None;
+        let mut retries = 0u32;
+        let mut last_error = None;
+        let mut check_only = false;
         loop {
             let latest = self.snapshot_manager.get_latest_snapshot().await?;
             let snapshot = latest
@@ -83,12 +96,11 @@ impl TableCommit {
             {
                 return Ok(());
             }
-            if retries > u64::from(self.commit_max_retries)
-                || (retries > 0 && current_time_millis() - start > self.commit_timeout_ms)
+            if check_only || (retries > 0 && current_time_millis() - start > self.commit_timeout_ms)
             {
                 return Err(crate::Error::DataInvalid {
-                    message: format!("Automatic index build exhausted the commit retry budget after {retries} conflicts"),
-                    source: publication_error.map(|error| Box::new(error) as _),
+                    message: format!("Automatic index build exhausted the commit retry budget after {retries} retries"),
+                    source: last_error.map(|error| Box::new(error) as _),
                 });
             }
             if table.schema().core_options().write_only()? {
@@ -190,10 +202,16 @@ impl TableCommit {
                 // One atomic attempt: a definite CAS conflict requires a fresh
                 // coverage plan, rather than rebasing overlapping index files.
                 match commit
-                    .try_commit_once(resolved, &latest, written.id())
+                    .try_commit_once(resolved, &latest, written.id(), lease)
                     .await?
                 {
                     CommitAttemptResult::Success(_) => return Ok(()),
+                    CommitAttemptResult::LeaseLost(error) => {
+                        // This round never entered the publisher. Its private
+                        // index payloads are separate from the prepared manifests.
+                        let _ = commit.abort(&messages).await;
+                        last_error.get_or_insert(error);
+                    }
                     CommitAttemptResult::Retry(state) => match state.publication_error {
                         None => {
                             let _ = commit.abort(&messages).await;
@@ -201,14 +219,28 @@ impl TableCommit {
                         Some(error) => {
                             // Publication is uncertain. Retain every submitted
                             // file, and probe the stable identity on the next pass.
-                            publication_error = Some(error);
+                            last_error = Some(error);
                         }
                     },
                 }
             }
-            self.commit_retry_wait(retries.min(u64::from(u32::MAX)) as u32)
-                .await;
-            retries += 1;
+            Lease::close(lease).await;
+            // A lost response can still be confirmed without another attempt.
+            // Never prepare or publish without the required lease on this pass.
+            if retries >= self.commit_max_retries {
+                check_only = true;
+                continue;
+            }
+            match self
+                .wait_for_commit_retry(lock.as_ref(), &mut retries)
+                .await
+            {
+                Ok(next) => *lease = next,
+                Err(error) => {
+                    last_error.get_or_insert(error);
+                    check_only = true;
+                }
+            }
         }
     }
 }

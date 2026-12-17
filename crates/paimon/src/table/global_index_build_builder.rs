@@ -23,7 +23,7 @@ use super::global_index_build_common::{resolve_index_fields, GlobalIndexBuildVie
 use super::global_index_build_plan::{GlobalIndexBuildPlan, GlobalIndexBuildShard};
 use super::global_index_types::{
     normalize_global_index_type, normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE,
-    FULL_TEXT_GLOBAL_INDEX_TYPE,
+    FULL_TEXT_GLOBAL_INDEX_TYPE, RTREE_GLOBAL_INDEX_TYPE,
 };
 use super::sorted_global_index_build_builder::SortedGlobalIndexBuildBuilder;
 use super::vindex_index_build_builder::timing::{
@@ -106,7 +106,10 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     }
 
     fn configured_table(&self, columns: &[&str], index_type: &str) -> Result<Table> {
-        if columns.len() != 1 || crate::vindex::is_vindex_index_type(index_type) {
+        if columns.len() != 1
+            || index_type == RTREE_GLOBAL_INDEX_TYPE
+            || crate::vindex::is_vindex_index_type(index_type)
+        {
             return Ok(self.table.clone());
         }
         // Native vector builders keep declarations in their own option layer.
@@ -295,20 +298,22 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         let columns = fields.iter().map(|field| field.name()).collect::<Vec<_>>();
         let table = self.configured_table(&columns, index_type)?;
         if normalize_queryable_global_index_type(index_type).is_some() {
+            let options = if index_type == RTREE_GLOBAL_INDEX_TYPE {
+                // Java resolves R-tree field options after merging table and procedure options.
+                let mut merged = table.schema().options().clone();
+                merged.extend(self.options.clone());
+                CoreOptions::new(&merged).global_index_options(index_type, columns[0])?
+            } else if columns.len() == 1 {
+                super::global_index_options::build_options(&self.options, columns[0], index_type)?
+            } else {
+                self.options.clone()
+            };
             let mut builder = SortedGlobalIndexBuildBuilder::new(&table);
             builder.view = view;
             builder
                 .with_index_columns(&columns)
                 .with_index_type(index_type)
-                .with_options(if columns.len() == 1 {
-                    super::global_index_options::build_options(
-                        &self.options,
-                        columns[0],
-                        index_type,
-                    )?
-                } else {
-                    self.options.clone()
-                });
+                .with_options(options);
             if let Some(filter) = &self.partition_filter {
                 builder.with_partition_filter(filter.clone())?;
             }

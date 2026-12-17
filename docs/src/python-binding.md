@@ -34,12 +34,25 @@ pip install pypaimon-rust pyarrow
 
 The pre-built native library is embedded in the package and automatically loaded at runtime — no manual build step is needed. [PyArrow](https://arrow.apache.org/docs/python/) is a required peer dependency and must be installed separately.
 
+Import native APIs such as `PaimonCatalog`, `Table`, and `Split` from
+`pypaimon_rust`. Use `pypaimon_rust.datafusion` for `SQLContext`, `SQLOptions`,
+and Python UDFs. Older imports of native types from `pypaimon_rust.datafusion`
+remain supported.
+
+## Vortex compatibility
+
+The wheels include Vortex for regular data files and dedicated vector files.
+As in Java, `vortex.write.edition` defaults to `core2025.10.0` for
+compatibility with Paimon 2.0 and 2.1. Select a newer edition only after all
+readers have been upgraded. Set `vortex.compact-encodings` to `true` to favor
+smaller files over read throughput.
+
 ## Creating a Catalog
 
 Use `PaimonCatalog` with a dictionary of options to create a catalog. The catalog type is determined by the `metastore` option (default: `filesystem`).
 
 ```python
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 # Local filesystem
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
@@ -120,6 +133,13 @@ stream.
 not statements Paimon handles itself, such as `DELETE`, `UPDATE`, or `DROP TABLE`
 on a Paimon table.
 
+### SQL Error Codes
+
+SQL errors can carry a `paimon_error_code` attribute. The binding exposes
+`PAIMON_STORAGE_PERMISSION_DENIED`, `PAIMON_INVALID_CONFIGURATION`,
+`PAIMON_SNAPSHOT_NOT_FOUND`, and `PAIMON_VIEW_SCHEMA_MISMATCH` when the
+underlying query error identifies one of those causes.
+
 ### Reading Files
 
 `SQLContext` also provides the Databricks-style `read_files` SQL table function.
@@ -169,7 +189,7 @@ Paimon Python uses a **scan-then-read** pattern: first scan the table to produce
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
 table = catalog.get_table("default.my_table")
@@ -322,7 +342,7 @@ Paimon Python uses a **write-then-commit** pattern: write PyArrow RecordBatches 
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog
+from pypaimon_rust import PaimonCatalog
 
 catalog = PaimonCatalog({"warehouse": "/path/to/warehouse"})
 table = catalog.get_table("default.my_table")
@@ -658,7 +678,7 @@ REST Catalog also supports paged listing and rollback. These require
 before deleting it:
 
 ```python
-from pypaimon_rust.datafusion import Instant, PaimonCatalog
+from pypaimon_rust import Instant, PaimonCatalog
 
 catalog = PaimonCatalog({
     "metastore": "rest",
@@ -843,7 +863,8 @@ for batch in batches:
 
 ```python
 import pyarrow as pa
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 # 1. Write data via SQL
 ctx = SQLContext()

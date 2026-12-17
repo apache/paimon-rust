@@ -494,6 +494,19 @@ async fn test_query_auth_explain_shows_the_restriction_but_not_the_files() {
     .to_string();
     assert!(plan.contains("query-auth=restricted"), "{plan}");
     assert!(!plan.contains("files="), "{plan}");
+
+    let analyzed = datafusion::arrow::util::pretty::pretty_format_batches(
+        &query(
+            &context,
+            &format!("EXPLAIN ANALYZE SELECT id, name FROM {TABLE} WHERE name = 'grace'"),
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    for metric in ["planned_files", "planned_file_bytes", "planned_splits"] {
+        assert!(!analyzed.contains(metric), "{analyzed}");
+    }
 }
 
 /// Pruning can leave no split to carry the grant; the counts and statistics still precede the rules.

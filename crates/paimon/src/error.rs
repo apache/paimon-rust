@@ -209,7 +209,59 @@ impl From<opendal::Error> for Error {
     }
 }
 
+#[derive(Debug, Snafu)]
+#[snafu(display("No snapshot matches the time-travel selector"))]
+struct SnapshotSelectionNotFound;
+
 impl Error {
+    pub(crate) fn snapshot_selection_not_found(message: String) -> Self {
+        Self::DataInvalid {
+            message,
+            source: Some(Box::new(SnapshotSelectionNotFound)),
+        }
+    }
+
+    /// Machine-readable category for failures a query client can diagnose.
+    pub fn diagnostic_code(&self) -> Option<&'static str> {
+        let mut error: &(dyn std::error::Error + 'static) = self;
+        loop {
+            if let Some(paimon_error) = error.downcast_ref::<Self>() {
+                match paimon_error {
+                    Error::ConfigInvalid { .. } => return Some("PAIMON_INVALID_CONFIGURATION"),
+                    Error::SnapshotNotExist { .. } => return Some("PAIMON_SNAPSHOT_NOT_FOUND"),
+                    Error::IoUnexpected { source, .. } => {
+                        error = source.as_ref();
+                        continue;
+                    }
+                    Error::UnexpectedError { source, .. } => {
+                        error = source.as_deref()?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if error.is::<SnapshotSelectionNotFound>() {
+                return Some("PAIMON_SNAPSHOT_NOT_FOUND");
+            }
+            if let Some(storage_error) = error.downcast_ref::<opendal::Error>() {
+                match storage_error.kind() {
+                    opendal::ErrorKind::PermissionDenied => {
+                        return Some("PAIMON_STORAGE_PERMISSION_DENIED");
+                    }
+                    opendal::ErrorKind::ConfigInvalid => {
+                        return Some("PAIMON_INVALID_CONFIGURATION");
+                    }
+                    _ => {}
+                }
+            }
+            // `std::io::Error::other` keeps its custom error in `get_ref()`.
+            error = match error.downcast_ref::<std::io::Error>() {
+                Some(io_error) => io_error.get_ref()?,
+                None => error.source()?,
+            };
+        }
+    }
+
     pub(crate) fn from_opendal_with_context(
         source: opendal::Error,
         message: impl Into<String>,

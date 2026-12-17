@@ -73,6 +73,66 @@ pub(crate) fn to_catalog_py_err(error: paimon::Error) -> PyErr {
             Some(branch_name.as_str()),
             error.to_string(),
         ),
+        Error::DatabaseNotExist { database } => (
+            404,
+            Some("DATABASE"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::DatabaseAlreadyExist { database } => (
+            409,
+            Some("DATABASE"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::DatabaseNotEmpty { database } => (
+            409,
+            Some("DATABASE_NOT_EMPTY"),
+            Some(database.as_str()),
+            error.to_string(),
+        ),
+        Error::TableAlreadyExist { full_name } => (
+            409,
+            Some("TABLE"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ColumnAlreadyExist { column, .. } => (
+            409,
+            Some("COLUMN"),
+            Some(column.as_str()),
+            error.to_string(),
+        ),
+        Error::ColumnNotExist { column, .. } => (
+            404,
+            Some("COLUMN"),
+            Some(column.as_str()),
+            error.to_string(),
+        ),
+        Error::FunctionNotExist { full_name } => (
+            404,
+            Some("FUNCTION"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::FunctionAlreadyExist { full_name } => (
+            409,
+            Some("FUNCTION"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ViewNotExist { full_name } => (
+            404,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
+        Error::ViewAlreadyExist { full_name } => (
+            409,
+            Some("VIEW"),
+            Some(full_name.as_str()),
+            error.to_string(),
+        ),
         Error::TableNotExist { full_name } => (
             404,
             Some("TABLE"),
@@ -167,22 +227,27 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
         })
         .unwrap_or_else(|error| error);
     }
-    match err {
+    let diagnostic_code = err.diagnostic_code();
+    let exception = match err {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
-    }
+    };
+    with_diagnostic_code(exception, diagnostic_code)
 }
 
 pub fn df_to_py_err(err: datafusion::error::DataFusionError) -> PyErr {
     let mut causes: Vec<&(dyn std::error::Error + 'static)> = vec![&err];
+    let mut diagnostic_code = None;
     while let Some(cause) = causes.pop() {
-        if cause
-            .downcast_ref::<paimon::Error>()
-            .is_some_and(paimon::Error::is_process_fork_unsupported)
-        {
-            return ForkSafetyError::new_err(err.to_string());
+        if let Some(paimon_error) = cause.downcast_ref::<paimon::Error>() {
+            if paimon_error.is_process_fork_unsupported() {
+                return ForkSafetyError::new_err(err.to_string());
+            }
+            diagnostic_code = diagnostic_code.or_else(|| paimon_error.diagnostic_code());
+        } else if cause.is::<paimon_datafusion::ViewSchemaMismatch>() {
+            diagnostic_code = diagnostic_code.or(Some(paimon_datafusion::ViewSchemaMismatch::CODE));
         }
         if let Some(datafusion::error::DataFusionError::Collection(errors)) =
             cause.downcast_ref::<datafusion::error::DataFusionError>()
@@ -196,7 +261,16 @@ pub fn df_to_py_err(err: datafusion::error::DataFusionError) -> PyErr {
             causes.push(source);
         }
     }
-    PyValueError::new_err(err.to_string())
+    with_diagnostic_code(PyValueError::new_err(err.to_string()), diagnostic_code)
+}
+
+fn with_diagnostic_code(exception: PyErr, diagnostic_code: Option<&str>) -> PyErr {
+    if let Some(code) = diagnostic_code {
+        Python::attach(|py| {
+            let _ = exception.value(py).setattr("paimon_error_code", code);
+        });
+    }
+    exception
 }
 
 #[cfg(test)]
@@ -408,6 +482,48 @@ mod tests {
         Python::attach(|py| {
             let error = datafusion::error::DataFusionError::Plan("invalid SQL".to_string());
             assert!(df_to_py_err(error).is_instance_of::<PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn datafusion_context_preserves_paimon_diagnostic_code() {
+        Python::attach(|py| {
+            let error = paimon_datafusion::to_datafusion_error(paimon::Error::SnapshotNotExist {
+                snapshot_id: 42,
+            })
+            .context("Resolving time travel for demo.events");
+            let error = df_to_py_err(error);
+            assert!(error.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("paimon_error_code")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PAIMON_SNAPSHOT_NOT_FOUND"
+            );
+            assert!(error.to_string().contains("demo.events"));
+            assert!(error.to_string().contains("Snapshot 42 does not exist"));
+        });
+    }
+
+    #[test]
+    fn catalog_initialization_preserves_paimon_diagnostic_code() {
+        let error = to_py_err(paimon::Error::ConfigInvalid {
+            message: "Missing required OSS config: oss.endpoint".to_string(),
+        });
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("paimon_error_code")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PAIMON_INVALID_CONFIGURATION"
+            );
         });
     }
 }

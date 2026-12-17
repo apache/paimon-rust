@@ -32,6 +32,7 @@ use super::sort_merge::{
     PartialUpdateMergeFunction, QueryReducerMergeFunction, SortMergeReaderBuilder,
     CHANGELOG_BATCH_METADATA_KEY,
 };
+use super::sparse_update::{storage_field, SparseUpdateMergeFunction};
 use crate::arrow::format::MosaicPrefetchOptions;
 use crate::arrow::shredding::variant::assemble_variant_extraction_array;
 use crate::arrow::ReadBudget;
@@ -42,8 +43,8 @@ use crate::io::FileIO;
 use crate::spec::{
     is_variant_extraction_row, BigIntType, CoreOptions, DataField, DataFileMeta,
     DataType as PaimonDataType, MergeEngine, PartialUpdateConfig, Predicate, RowKind, TinyIntType,
-    KEY_FIELD_ID_START, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID,
-    VALUE_KIND_FIELD_NAME,
+    KEY_FIELD_ID_START, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
+    SPARSE_UPDATE_FIELD_ID, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::schema_manager::SchemaManager;
 use crate::table::ArrowRecordBatchStream;
@@ -273,6 +274,7 @@ fn repeats_a_key(
 pub(super) fn key_value_fields_extractor(
     table_fields: &[DataField],
     primary_keys: &[String],
+    sparse_update: bool,
 ) -> impl Fn(&[DataField]) -> crate::Result<Vec<DataField>> + Send + Sync + 'static {
     let key_ids = primary_keys
         .iter()
@@ -301,13 +303,14 @@ pub(super) fn key_value_fields_extractor(
                     })
             })
             .collect::<crate::Result<Vec<_>>>()?;
-        key_value_data_schema_fields(file_fields, &names)
+        key_value_data_schema_fields(file_fields, &names, sparse_update)
     }
 }
 
 pub(super) fn key_value_data_schema_fields(
     file_fields: &[DataField],
     trimmed_primary_keys: &[String],
+    sparse_update: bool,
 ) -> crate::Result<Vec<DataField>> {
     let mut physical = Vec::with_capacity(trimmed_primary_keys.len() + 2 + file_fields.len());
     for name in trimmed_primary_keys {
@@ -336,6 +339,9 @@ pub(super) fn key_value_data_schema_fields(
         PaimonDataType::TinyInt(TinyIntType::new()),
     ));
     physical.extend_from_slice(file_fields);
+    if sparse_update {
+        physical.push(storage_field());
+    }
     Ok(physical)
 }
 
@@ -438,7 +444,9 @@ impl KeyValueFileReader {
             || config
                 .table_options
                 .get("changelog-producer")
-                .is_some_and(|value| value.eq_ignore_ascii_case("lookup"));
+                .is_some_and(|value| value.eq_ignore_ascii_case("lookup"))
+            || (config.merge_engine == MergeEngine::SparseUpdate
+                && super::sparse_update::uses_lookup(&config.table_options));
         Self {
             file_io,
             config,
@@ -456,6 +464,11 @@ impl KeyValueFileReader {
     ) -> Self {
         self.include_file_levels |= lookup.is_some();
         self.lookup = lookup;
+        self
+    }
+
+    pub(super) fn with_file_levels(mut self) -> Self {
+        self.include_file_levels = true;
         self
     }
 
@@ -486,11 +499,15 @@ impl KeyValueFileReader {
             let keys = old.as_ref().map(|s| s.trimmed_primary_keys());
             let data_schema = key_value_data_schema_fields(
                 fields, keys.as_deref().unwrap_or(&config.primary_keys),
+                config.merge_engine == MergeEngine::SparseUpdate,
             )?;
             let reader = DataFileReader::new(
                 self.file_io, config.schema_manager.clone(), config.table_schema_id,
                 config.table_fields.clone(),
-                key_value_fields_extractor(&config.table_fields, &config.primary_keys),
+                key_value_fields_extractor(
+                    &config.table_fields, &config.primary_keys,
+                    config.merge_engine == MergeEngine::SparseUpdate,
+                ),
                 config.read_type, vec![],
             )
             .with_batch_size(Some(config.read_batch_size))
@@ -531,10 +548,9 @@ impl KeyValueFileReader {
         let inner = Self::new_unwrapped_merge_function(config, merge_output_fields)?;
         Ok(
             if config.merge_engine != MergeEngine::FirstRow
-                && config
-                    .table_options
-                    .get("changelog-producer")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("lookup"))
+                && (reduces_singletons(&config.table_options)
+                    || (config.merge_engine == MergeEngine::SparseUpdate
+                        && super::sparse_update::uses_lookup(&config.table_options)))
             {
                 Box::new(QueryReducerMergeFunction(Box::new(LookupMergeFunction(
                     inner,
@@ -560,6 +576,10 @@ impl KeyValueFileReader {
                     &config.primary_keys,
                 )?))
             }
+            MergeEngine::SparseUpdate => Ok(Box::new(SparseUpdateMergeFunction::new(
+                merge_output_fields,
+                super::sparse_update::uses_lookup(&config.table_options),
+            ))),
             MergeEngine::FirstRow => Ok(Box::new(FirstRowMergeFunction {
                 ignore_delete: CoreOptions::new(&config.table_options).ignore_delete(),
             })),
@@ -748,6 +768,14 @@ impl KeyValueFileReader {
         internal_read_type.push(seq_field);
         internal_read_type.push(value_kind_field);
         internal_read_type.extend(user_fields.clone());
+        let sparse_update = self.config.merge_engine == MergeEngine::SparseUpdate;
+        if sparse_update
+            && !user_fields
+                .iter()
+                .any(|field| field.id() == SPARSE_UPDATE_FIELD_ID)
+        {
+            internal_read_type.push(storage_field());
+        }
 
         let internal_schema = crate::arrow::build_read_arrow_schema(&internal_read_type)?;
         let merge_input_schema = if self.include_file_levels {
@@ -786,7 +814,7 @@ impl KeyValueFileReader {
             .enumerate()
             .filter(|(index, field)| {
                 !key_names.contains(field.name())
-                    && (*index >= 2
+                    && ((*index >= 2 && field.id() != SPARSE_UPDATE_FIELD_ID)
                         || (needs_sequence && field.id() == SEQUENCE_NUMBER_FIELD_ID)
                         || self
                             .config
@@ -924,6 +952,7 @@ impl KeyValueFileReader {
                             MergeEngine::Aggregation | MergeEngine::PartialUpdate => {
                                 !reduces_singletons(&config.table_options)
                             }
+                            MergeEngine::SparseUpdate => !super::sparse_update::uses_lookup(&config.table_options),
                         };
                     let reject_retracts = config.merge_engine == MergeEngine::FirstRow
                         && !CoreOptions::new(&config.table_options).ignore_delete();
@@ -934,7 +963,9 @@ impl KeyValueFileReader {
                             config.schema_manager.clone(),
                             table_schema_id,
                             config.table_fields.clone(),
-                            key_value_fields_extractor(&config.table_fields, &config.primary_keys),
+                            key_value_fields_extractor(
+                                &config.table_fields, &config.primary_keys, sparse_update,
+                            ),
                             internal_read_type.clone(),
                             pushdown_predicates.clone(),
                         )
@@ -965,7 +996,7 @@ impl KeyValueFileReader {
                                     .map(|schema| schema.trimmed_primary_keys());
                                 let key_names = file_key_names.as_deref().unwrap_or(&run_primary_keys);
                                 let data_schema_fields =
-                                    key_value_data_schema_fields(file_fields, key_names)?;
+                                    key_value_data_schema_fields(file_fields, key_names, sparse_update)?;
                                 // Only the PK-only predicate projection may run before
                                 // sort-merge. A value index can match an old version of
                                 // a key, so it must not prune merge inputs here.
@@ -1119,6 +1150,7 @@ impl KeyValueFileReader {
                             merge_function(&config, &merge_output_fields)?,
                         )
                         .with_lookup(lookup.clone())
+                        .with_lookup_sequence_order(sparse_update)
                         .with_user_sequence_descending(
                             !CoreOptions::new(&config.table_options)
                                 .sequence_field_sort_order_is_ascending(),
@@ -1442,7 +1474,8 @@ mod tests {
                 .with_description(Some("sort key".to_string())),
             DataField::new(1, "value".to_string(), DataType::Int(IntType::new())),
         ];
-        let physical = key_value_data_schema_fields(&fields, &["old_id".to_string()]).unwrap();
+        let physical =
+            key_value_data_schema_fields(&fields, &["old_id".to_string()], false).unwrap();
         assert_eq!(
             physical.iter().map(DataField::name).collect::<Vec<_>>(),
             vec![
@@ -1456,7 +1489,7 @@ mod tests {
         assert_eq!(physical[0].id(), i32::MAX / 2);
         assert_eq!(physical[0].description(), Some("sort key"));
         assert_eq!(&physical[3..], fields);
-        assert!(key_value_data_schema_fields(&fields, &["id".to_string()]).is_err());
+        assert!(key_value_data_schema_fields(&fields, &["id".to_string()], false).is_err());
     }
 
     #[tokio::test]
@@ -1493,9 +1526,12 @@ mod tests {
         );
         write_schema_file(&table, &old_schema).await;
 
-        let physical =
-            key_value_data_schema_fields(old_schema.fields(), &old_schema.trimmed_primary_keys())
-                .unwrap();
+        let physical = key_value_data_schema_fields(
+            old_schema.fields(),
+            &old_schema.trimmed_primary_keys(),
+            false,
+        )
+        .unwrap();
         let schema = build_target_arrow_schema(&physical).unwrap();
         let batch = RecordBatch::try_new(
             schema.clone(),

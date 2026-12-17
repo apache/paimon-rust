@@ -43,7 +43,7 @@ impl FileType {
 
     /// Keeps metadata/index classification ahead of dedicated data detection.
     pub(super) fn classify(path: &str) -> Self {
-        let mut segments = path.rsplit('/');
+        let mut segments = reverse_path_segments(path);
         let name = unwrap_temp_file_name(segments.next().unwrap_or(path));
 
         if name.starts_with("snapshot-")
@@ -94,7 +94,7 @@ impl FileType {
     }
 
     pub(super) fn is_mutable(path: &str) -> bool {
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = reverse_path_segments(path).next().unwrap_or(path);
         // Iceberg-compatible `version-hint.text`, `retire-pending` and `v{N}.metadata.json`
         // (on tag changes) are rewritten in place.
         matches!(
@@ -140,6 +140,13 @@ impl FileType {
     }
 }
 
+fn reverse_path_segments(path: &str) -> impl Iterator<Item = &str> {
+    // Match FileIO's local path handling. Backslashes are literal in object keys and POSIX paths.
+    let windows_path = crate::io::looks_like_windows_drive_path(path)
+        || (cfg!(windows) && path.starts_with("file:/"));
+    path.rsplit(move |c| c == '/' || (windows_path && c == '\\'))
+}
+
 /// Returns `originalName` for a Java temp name `.{originalName}.{uuid}.tmp`, else `name`.
 fn unwrap_temp_file_name(name: &str) -> &str {
     let bytes = name.as_bytes();
@@ -161,6 +168,12 @@ mod tests {
     fn test_file_type_classifies_paimon_paths() {
         let cases = [
             ("s3://bucket/table/snapshot/snapshot-42", FileType::Meta),
+            (r"C:\warehouse\snapshot\snapshot-1", FileType::Meta),
+            (r"C:\warehouse\changelog/changelog-1", FileType::Meta),
+            #[cfg(windows)]
+            (r"file:/C:\warehouse\snapshot\snapshot-1", FileType::Meta),
+            (r"s3://bucket/key\snapshot-1", FileType::StructuredData),
+            (r"/tmp/key\snapshot-1", FileType::StructuredData),
             ("s3://bucket/table/schema/schema-3", FileType::Meta),
             ("s3://bucket/table/manifest/stat-1", FileType::Meta),
             (
@@ -220,6 +233,7 @@ mod tests {
     #[test]
     fn test_file_type_classifies_mutable_markers_as_meta() {
         for path in [
+            r"C:\warehouse\snapshot\LATEST",
             "s3://bucket/table/snapshot/LATEST",
             "s3://bucket/table/snapshot/EARLIEST",
             "s3://bucket/table/changelog/LATEST",

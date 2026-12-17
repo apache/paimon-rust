@@ -84,6 +84,10 @@ Arrow buffers unchanged and releases its working reservation when its decoder is
 dropped, including cancellation. Metadata, merge state, transient batches and
 allocation overhead are not fully accounted, so the pool is not an RSS limit.
 
+`EXPLAIN ANALYZE` reports `planned_splits`, `planned_files`, and
+`planned_file_bytes` for unrestricted Paimon scans. The file-byte count uses
+the sizes in metadata after scan planning and before reader-side pruning.
+
 ## REST Catalog views and SQL functions
 
 `SQLContext` can read, execute, create, and drop persistent views and SQL scalar functions in a Paimon REST Catalog:

@@ -101,7 +101,7 @@ pub(crate) struct MergeRow {
 }
 
 impl MergeRow {
-    fn source_batch<'a>(
+    pub(super) fn source_batch<'a>(
         &self,
         batch_buffer: &'a [BufferedBatch],
     ) -> crate::Result<&'a RecordBatch> {
@@ -173,7 +173,7 @@ pub(crate) enum PickedMerge {
 
 /// Java's reducer wrapper returns its first KeyValue unchanged when no
 /// second version arrives. The user-row reader drops a lone retract.
-fn singleton_reducer_result(rows: &[MergeRow]) -> crate::Result<Option<MergeResult>> {
+pub(super) fn singleton_reducer_result(rows: &[MergeRow]) -> crate::Result<Option<MergeResult>> {
     let [row] = rows else {
         return Ok(None);
     };
@@ -346,12 +346,16 @@ impl MergeFunction for QueryReducerMergeFunction {
 pub(crate) struct DeduplicateMergeFunction;
 
 pub(super) fn compare_sequence_order(lhs: &MergeRow, rhs: &MergeRow) -> Ordering {
-    lhs.user_sequence
-        .cmp(&rhs.user_sequence)
-        .then_with(|| lhs.sequence_number.cmp(&rhs.sequence_number))
+    compare_sequence_fields(lhs, rhs)
         // Java SortMergeReader compares isAdd() after equal sequence numbers:
         // retracts come first, adds last.
         .then_with(|| matches!(lhs.value_kind, 0 | 2).cmp(&matches!(rhs.value_kind, 0 | 2)))
+}
+
+fn compare_sequence_fields(lhs: &MergeRow, rhs: &MergeRow) -> Ordering {
+    lhs.user_sequence
+        .cmp(&rhs.user_sequence)
+        .then_with(|| lhs.sequence_number.cmp(&rhs.sequence_number))
 }
 
 impl MergeFunction for DeduplicateMergeFunction {
@@ -1661,6 +1665,7 @@ pub(crate) struct SortMergeReaderBuilder {
     merge_function: Box<dyn MergeFunction>,
     batch_size: usize,
     lookup: Option<Arc<dyn LookupProvider>>,
+    order_lookup_by_sequence: bool,
 }
 
 impl SortMergeReaderBuilder {
@@ -1689,11 +1694,17 @@ impl SortMergeReaderBuilder {
             merge_function,
             batch_size: 1024,
             lookup: None,
+            order_lookup_by_sequence: false,
         }
     }
 
     pub(crate) fn with_lookup(mut self, lookup: Option<Arc<dyn LookupProvider>>) -> Self {
         self.lookup = lookup;
+        self
+    }
+
+    pub(super) fn with_lookup_sequence_order(mut self, enabled: bool) -> Self {
+        self.order_lookup_by_sequence = enabled;
         self
     }
 
@@ -1760,7 +1771,8 @@ impl SortMergeReaderBuilder {
             self.output_schema,
             self.merge_function,
             self.batch_size,
-            self.lookup.map(|lookup| (lookup, self.input_schema)),
+            self.lookup
+                .map(|lookup| (lookup, self.input_schema, self.order_lookup_by_sequence)),
         )
     }
 }
@@ -1834,7 +1846,7 @@ fn sort_merge_stream(
     output_schema: SchemaRef,
     merge_function: Box<dyn MergeFunction>,
     batch_size: usize,
-    lookup: Option<(Arc<dyn LookupProvider>, SchemaRef)>,
+    lookup: Option<(Arc<dyn LookupProvider>, SchemaRef, bool)>,
 ) -> crate::Result<ArrowRecordBatchStream> {
     let num_streams = streams.len();
     if num_streams == 0 {
@@ -1985,7 +1997,7 @@ fn sort_merge_stream(
                 tree.update(|a, b| compare_cursors(&cursors, a, b).then_with(|| a.cmp(&b)).is_gt());
             }
 
-            if let Some((lookup, schema)) = &lookup {
+            if let Some((lookup, schema, order_lookup_by_sequence)) = &lookup {
                 let mut has_base = false;
                 for row in &same_key_rows {
                     if row.level(&batch_buffer)? > 0 {
@@ -2009,8 +2021,18 @@ fn sort_merge_stream(
                             .ok_or_else(|| Error::DataInvalid { message: "Invalid lookup row kind".into(), source: None })?.value(0);
                         let batch_idx = batch_buffer.len();
                         batch_buffer.push(BufferedBatch::Source(batch));
-                        same_key_rows.insert(0, MergeRow { batch_idx, row_idx: 0, sequence_number, value_kind,
-                            user_sequence: user.map(|rows| rows.row(0).owned()) });
+                        let row = MergeRow { batch_idx, row_idx: 0, sequence_number, value_kind,
+                            user_sequence: user.map(|rows| rows.row(0).owned()) };
+                        // Java's KeyValueBuffer inserts lookup history after
+                        // equal sequences; sparse ties depend on visitation order.
+                        let position = if *order_lookup_by_sequence {
+                            same_key_rows.iter()
+                                .position(|other| compare_sequence_fields(other, &row).is_gt())
+                                .unwrap_or(same_key_rows.len())
+                        } else {
+                            0
+                        };
+                        same_key_rows.insert(position, row);
                     }
                 }
             }

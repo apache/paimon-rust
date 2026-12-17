@@ -17,7 +17,7 @@
 
 //! DataFusion adaptation of core read-only system tables.
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
@@ -26,17 +26,20 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
+use paimon::catalog::Identifier;
 use paimon::table::{SystemRead, Table};
 use std::sync::Arc;
 
 pub(super) fn build(table: Table, name: &str) -> Result<Arc<dyn TableProvider>> {
     Ok(Arc::new(MetadataTableProvider {
+        identifier: table.identifier().clone(),
         read: table.new_system_read(name).map_err(to_datafusion_error)?,
     }))
 }
 
 #[derive(Debug)]
 pub(super) struct MetadataTableProvider {
+    identifier: Identifier,
     read: SystemRead,
 }
 
@@ -78,7 +81,7 @@ impl TableProvider for MetadataTableProvider {
         let schema = read.schema();
         let batch = crate::runtime::await_with_runtime(read.read())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, &self.identifier))?;
         Ok(MemorySourceConfig::try_new_exec(
             &[vec![batch]],
             schema,

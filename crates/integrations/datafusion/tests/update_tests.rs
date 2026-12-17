@@ -121,6 +121,14 @@ async fn test_update_rejects_unsupported_clauses_before_writing() {
                 "OUTPUT is not supported in UPDATE",
             ),
             (
+                "UPDATE OR IGNORE paimon.test_db.t SET age = 99 WHERE id = 1",
+                "OR IGNORE is not supported in UPDATE",
+            ),
+            (
+                "UPDATE OR REPLACE paimon.test_db.t SET age = 99 WHERE id = 1",
+                "OR REPLACE is not supported in UPDATE",
+            ),
+            (
                 "UPDATE paimon.test_db.t SET age = 99 FROM (SELECT 1 WHERE FALSE) AS empty_source",
                 "UPDATE ... FROM is not supported",
             ),

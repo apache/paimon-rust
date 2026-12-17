@@ -457,8 +457,13 @@ Supply WKB bytes in the column's declared CRS on insert. Direct projections
 return Arrow binary fields with the `geoarrow.wkb` extension, CRS, and geography
 edge algorithm. Assignments copy the WKB bytes. The target column supplies the
 CRS and edge algorithm, so reproject the coordinates before inserting if needed.
-Equality compares WKB bytes, even across different CRSs. Spatial functions
-such as `ST_Intersects` require a separate spatial function provider.
+Equality compares WKB bytes, even across different CRSs.
+`ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
+default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
+applies the geometry containment predicate in a shared planar CRS. A point on
+the boundary alone is outside the containment predicate. Supply untagged WKB
+in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
+by `ST_Contains`.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -595,11 +600,10 @@ SELECT
 FROM paimon.my_db.assets;
 ```
 
-By default, RESTCatalog-backed reads resolve Blob View fields to the upstream
-BLOB value by reusing the table's REST environment. Other catalog types
-currently preserve the raw serialized `BlobViewStruct` bytes. Set the dynamic
-option `paimon.blob-view.resolve.enabled` to `false` to preserve raw references
-even for RESTCatalog-backed reads:
+By default, tables opened through `RESTCatalog` or `FileSystemCatalog` use the
+same catalog to resolve Blob View fields to upstream BLOB values. Standalone
+tables without a catalog return serialized `BlobViewStruct` references.
+To copy references between tables, disable resolution for the read.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';
@@ -2129,6 +2133,30 @@ into one range query; contradictory bounds produce no indexed candidates
 without opening index files. Unindexed-tail handling and residual filtering
 continue to follow the selected global-index search mode.
 
+Repeated scans within one catalog can reuse decoded blocks from immutable
+global-index files, even when the local disk cache already holds the file
+bytes. BTree caches the footer, index block and data blocks. Bitmap and
+multivalue indexes cache footers, dictionary indexes, dictionary blocks
+and decoded Roaring bitmaps. A repeated lookup can reuse a matching
+bitmap without reading or decoding it again.
+Each catalog has its own caches. Readers without a stable file identity
+skip reuse across scans. If a storage provider supplies no namespace,
+the full path and size identify the immutable file.
+
+The [catalog options](getting-started.md#in-memory-metadata-and-global-index-caches)
+control two independent byte-bounded LRUs for global indexes.
+
+- `cache.global-index-metadata.max-size` (default `32 MiB`) limits footers,
+  index directories, FM partition metadata and R-tree branch pages.
+- `cache.global-index-content.max-size` (default `128 MiB`) limits decoded
+  BTree data blocks and FM blocks. Dictionary blocks and Roaring bitmaps
+  from Bitmap and multivalue indexes share this budget and eviction order
+  with R-tree leaf pages and serialized row-ID bitmaps.
+
+Each cache serves all index types. Setting a size to `0` disables only
+that cache. Disabling the content cache also disables FM suffix location.
+Table and column options still control scan fallback thresholds.
+
 FM global indexes support character-string columns and exact byte-substring
 `contains`, `IS NULL`, and `IS NOT NULL` predicates. They use the
 Java-compatible partitioned V1 format. `sorted-index.records-per-range` bounds
@@ -2138,21 +2166,43 @@ Build options are
 `fm-index.partition-size`, `fm-index.partition-row-count`,
 `fm-index.sa-sample-rate`, `fm-index.compression`, and
 `fm-index.compression-level`. Scan-time table options are
-`fm-index.read-cache-size`, `fm-index.demand-page-size`, and
+`fm-index.demand-page-size` and
 `fm-index.locate-cost-ratio`. When locating a dense result would cost more than
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
+
+FM scans also include the manifest metadata in the cache key for partition
+directories and decoded blocks.
 
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
 the column's coordinate system. Touching envelopes match. Empty geometries have
 no envelope but still match `IS NOT NULL`. SQL returns null for a null argument.
-The reader and writer use the [Apache Paimon R-tree V1 file format](https://github.com/apache/paimon/blob/79b8ec4788e2cd8ed87b1745d5ca54aa8db0e293/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1). Exact shape intersection
-requires a separate geometry predicate.
+The reader and writer use the [Apache Paimon R-tree V1 footer format](https://github.com/apache/paimon/blob/0e4aa2a7b7fd48dc4287e72e93e62400f577b1c4/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1).
+Drop and rebuild R-tree indexes written with the earlier header format before
+querying them with this version. Exact shape intersection requires a separate
+geometry predicate.
+
+Each build shard with source rows produces one R-tree file. Null and empty
+geometries count toward the shard size. The build stages envelopes on disk and
+spills the Hilbert sort when it exceeds `write-buffer-size`.
+
+R-tree scans in the same catalog reuse verified blocks through the two global
+index caches. Closing a reader leaves those blocks available to other scans.
+Concurrent queries can share an in-flight range read even when the pages are
+too large to retain. Each batch covers up to 64 consecutive missing pages
+within a 512 KiB aligned window and a single local cache block. A page
+spanning a boundary is handled separately. A local cache hit loads the
+whole disk block. Adjacent batches in the same traversal can share one
+read of the selected portion of that block, up to the 1 MiB traversal budget.
 
 A bbox lookup in `fast` mode returns matches from indexed ranges. In `full` and
 `detail`, the scan also checks original geometries in uncovered ranges. A covered
 range with zero matches needs no additional scan.
+
+For manually managed indexes, run the R-tree build again after changing an
+indexed geometry with `global-index.column-update-action=IGNORE`. The build
+refreshes the affected ranges.
 
 Full-text global indexes support character-string columns and serve the
 [`full_text_search`](#full-text-search) function. The build splits the table's
@@ -2836,15 +2886,32 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `typeof(value)` | Returns SQL-style names for common scalar, array, map, struct and Variant types, including typed NULLs. Other Arrow types retain their Arrow type labels. |
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
+| `aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `aes_decrypt(input, key[, mode[, padding[, aad]]])` | Read and write Spark AES ciphertext. GCM is the default. CBC and ECB use PKCS padding. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
+| `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length, one-dimensional numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
+| `year(value)`, `month(value)` | Extract an INT calendar year or month. Timestamp instants use the session time zone. For text, Spark date conversion uses the date written in the input, including abbreviated dates such as `2024-02`. |
+| `unix_timestamp([value[, pattern]])`, `to_unix_timestamp(value[, pattern])` | Convert to Unix seconds. Text must match the supplied Spark datetime pattern or the default `yyyy-MM-dd HH:mm:ss`. An unparsable value returns NULL. Dates use the start of day in the session time zone. |
+| `timestampdiff(unit, start, end)` | Return elapsed whole units as BIGINT. Use a unit keyword such as `SECOND`, `DAY`, or `MONTH`. Both operands use the local calendar in the session time zone. Dates use the start of day. Timestamp strings can carry an offset or a named zone. Nonexistent local times advance by the length of the daylight-saving gap. |
+| `from_timestamp(value, pattern)`, `from_unixtime(seconds, pattern)` | Format a timestamp or Unix seconds in the session time zone. Patterns support common datetime fields such as `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss` and `SSS`, offsets such as `XXX`, and optional sections such as `[.SSS]`. `from_unixtime(seconds)` and `from_unixtime(seconds, zone)` return native DataFusion timestamps when the second argument is omitted or a constant time zone. |
 
 Except for `typeof` and `size`, NULL inputs produce NULL. SIZE returns -1 for
 NULL collections. Empty collections have size zero.
-These functions are registered locally and do not require REST function metadata.
+These functions are implemented locally. For `cosine_similarity`, SQLContext
+resolves a registered or REST catalog function of the same name first.
 Split patterns follow the same Rust regex restrictions as the other regex
 compatibility functions. SQLContext's `date` alias follows native DataFusion
 behavior when session configuration changes.
+
+AES accepts binary values or UTF-8 text for the input, key, IV, and AAD. Keys
+must contain 16, 24, or 32 bytes. GCM uses a 12-byte IV and CBC uses a 16-byte
+IV. In either mode, omit the IV or pass an empty value to generate one
+automatically. Use a unique IV for each encryption with a given GCM key.
+ECB requires the IV to be omitted or empty. Nonempty AAD is supported only
+in GCM and must match during encryption and decryption.
+Pass the full ciphertext to `aes_decrypt`, including the IV and authentication
+tag when present. Both functions return binary values with 64-bit Arrow offsets
+(`LargeBinary`).
 
 ### Column Projection
 
@@ -2872,6 +2939,11 @@ An explicit AS list must have the matching number of column names. A NULL array
 element remains an element with its position. Outer expansion of an empty or
 NULL collection emits one row with NULL positions and values; ordinary
 expansion emits no rows. Empty parent inputs emit no rows in either mode.
+
+A SELECT projection can also contain one top-level `explode(array)`. It
+expands the array to rows under the supplied alias or the default `col` name.
+To use window functions or another projection generator, expand the array in
+a subquery first or use `LATERAL VIEW`.
 
 Multiple lateral views can reference columns produced by earlier views.
 Qualified/quoted aliases, joins, filters, subqueries and set operations retain
@@ -3011,19 +3083,20 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', 'query_vector_json', limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector_json` | STRING | JSON vector, or a matrix of floats for an embedding-list column |
+| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
 | `limit` | INT | Maximum number of results (top-k) |
 
-Example:
+The same query can pass its vector as a SQL array or JSON string.
 
 ```sql
+SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10);
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
@@ -3248,7 +3321,8 @@ distances or Top-K order across the two runtimes.
 
 ### Lateral Joins
 
-Use `CROSS JOIN LATERAL` when query vectors come from another relation. In this mode, the third `vector_search` argument is a column reference from the left side of the join instead of a JSON literal:
+Use `CROSS JOIN LATERAL` when query vectors come from another relation. The
+third `vector_search` argument can reference the vector column on the left.
 
 ```sql
 SELECT q.id AS query_id, r.id AS result_id
@@ -3646,8 +3720,8 @@ SELECT * FROM paimon.my_db.assets;
 RESET 'paimon.blob-as-descriptor';
 ```
 
-Example — preserve Blob View references instead of resolving upstream BLOB
-values on RESTCatalog-backed reads:
+The following example preserves Blob View references on reads through
+`RESTCatalog` or `FileSystemCatalog`.
 
 ```sql
 SET 'paimon.blob-view.resolve.enabled' = 'false';
@@ -4081,7 +4155,28 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'merge-engine' = 'deduplicate'` | Deduplicate engine (default for PK tables), last write wins |
 | `'merge-engine' = 'first-row'` | Keeps the first written row |
 | `'merge-engine' = 'partial-update'` | Basic partial-update engine for PK tables |
+| `'merge-engine' = 'sparse-update'` | Replaces supplied fields, including explicit NULLs |
 | `'merge-engine' = 'aggregation'` | Basic aggregation engine for PK tables |
+
+Use `sparse-update` on a primary-key table when writes supply different sets
+of top-level columns. An omitted column keeps its stored value for an existing
+key. For a new key it gets its declared default, or NULL if it is nullable and
+has no default. An explicit NULL writes NULL to a nullable column.
+
+```sql
+CREATE TABLE paimon.default.profiles (
+    id INT, city STRING, score INT DEFAULT 0, PRIMARY KEY (id)
+) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update');
+INSERT INTO paimon.default.profiles VALUES (1, 'London', 25);
+INSERT INTO paimon.default.profiles (id, city) VALUES (1, NULL), (2, 'Paris');
+```
+
+The result is `(1, NULL, 25)` and `(2, 'Paris', 0)`. Arrow writers select
+the input columns and their order with `TableWrite::with_write_type`.
+Supply the key and routing columns and any non-nullable column without a default.
+SQL `VALUES` can use `DEFAULT` for stored defaults that can be expressed as
+scalar SQL literals.
+Use `changelog-producer=lookup` or `full-compaction` for merged changes.
 
 For deletion-vector-enabled primary-key tables using the default `deduplicate`
 engine, batch scans hide uncompacted level-0 files by default. Set
@@ -4239,7 +4334,7 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `fields.<column>.global-index.vector.index-type` | required for declared vector columns | Vector algorithm, such as `diskann` or `ivf-flat`. Changes replace incompatible payloads atomically during maintenance. |
 | `fields.<column>.global-index.vector.distance-metric` | `inner_product` | Vector distance metric for builds and FULL/DETAIL raw fallback: `inner_product`, `cosine`, or `l2`. Changes replace incompatible payloads atomically during maintenance. |
 | `global-index.row-count-per-shard` | `100000` | Maximum row count per vector global-index shard. |
-| `sorted-index.records-per-range` | `100000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard; falls back to legacy `btree-index.records-per-range`. |
+| `sorted-index.records-per-file` | `25000000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard. The fallback keys are `sorted-index.records-per-range` and `btree-index.records-per-range`. |
 | `btree-index.block-size` | `64kb` | Target BTree data-block size. |
 | `btree-index.file-version` | `1` | BTree file version to write: `1` or `2`. V2 uses adaptive postings and requires V2-capable readers. |
 | `btree-index.bloom-filter.enabled` | `false` | Writes a Bloom filter used to avoid BTree data-block reads for missing equality and `IN` keys. |
@@ -4251,17 +4346,13 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `multivalue-index.dictionary-block-size` | `16kb` | Target multivalue dictionary-block size. |
 | `multivalue-index.compression` | `none` | Multivalue dictionary/index block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `multivalue-index.compression-level` | `1` | Multivalue compression level (used by codecs that support levels). |
-| `rtree-index.page-size` | `256` | Entries per packed page (2 to 4096). |
-| `rtree-index.partition-row-count` | `65536` | Source rows per physical R-tree file (1 to 1048576). |
-| `rtree-index.read-cache-size` | `8 MiB` | Shared page-cache budget. Zero disables caching. |
-| `rtree-index.read-batch-size` | `1 MiB` | Maximum bytes per coalesced read (4 KiB to 16 MiB, with at least one page per read). |
-| `rtree-index.read-file-concurrency` | `4` | Maximum concurrent file traversals sharing an index read context. |
+| `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per R-tree shard and file. |
+| `rtree-index.block-size` | `64 KiB` | Maximum size of a leaf or branch page. The minimum is 92 bytes. |
 | `fm-index.partition-size` | `16mb` | Maximum encoded symbol count targeted by each FM partition. A single encoded value must be smaller than this limit. |
 | `fm-index.partition-row-count` | `100000` | Maximum row count per FM partition. |
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |
 | `fm-index.compression` | `lz4` | FM block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `fm-index.compression-level` | `1` | FM compression level (used by codecs that support levels). |
-| `fm-index.read-cache-size` | `64mb` | Scan-scoped decoded FM block cache size. |
 | `fm-index.demand-page-size` | `512kb` | Target compressed-block read-ahead size for FM demand paging. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated locate work as a fraction of indexed text; denser matches fall back to the source scan. |
 | `btree-index.fallback-scan-max-size` | `256mb` | Maximum total size of BTree global-index files requiring fallback scans for range/between and suffix/contains/complex LIKE predicates; files proven to match completely by metadata need no scan and are excluded. `0` disables BTree fallback index scans. |

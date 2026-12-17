@@ -30,6 +30,9 @@ The XZ Utils 5.8.3 license is read from the locked `liblzma-sys` crate at
 `c62e0df1f9dcc2cc1e014711c5aa4561ae260538`. It covers `jieba-rs` 0.10.3 and
 `jieba-macros` 0.10.3.
 
+`i_key_sort-0.10.3.LICENSE` is the upstream workspace MIT license at
+commit `10a9a72f0cdae785dd2185896eed138b09945515`.
+
 Target-specific Python and Go reports are generated in their binary build jobs.
 They are intentionally not committed or included in the ASF source archive.
 
@@ -38,3 +41,4 @@ Sources:
 - <https://github.com/openssl/openssl/blob/OpenSSL_1_1_1k/LICENSE>
 - <https://github.com/openssl/openssl/blob/OpenSSL_1_1_1w/LICENSE>
 - <https://github.com/messense/jieba-rs/blob/c62e0df1f9dcc2cc1e014711c5aa4561ae260538/LICENSE>
+- <https://github.com/iShape-Rust/iKeySort/blob/10a9a72f0cdae785dd2185896eed138b09945515/LICENSE>

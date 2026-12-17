@@ -44,8 +44,6 @@ pub(crate) const INDEX_FILE_IN_DATA_FILE_DIR_OPTION: &str = "index-file-in-data-
 const SORTED_INDEX_RECORDS_PER_FILE_OPTION: &str = "sorted-index.records-per-file";
 const SORTED_INDEX_RECORDS_PER_RANGE_OPTION: &str = "sorted-index.records-per-range";
 const BTREE_INDEX_RECORDS_PER_RANGE_OPTION: &str = "btree-index.records-per-range";
-const BTREE_INDEX_CACHE_SIZE_OPTION: &str = "btree-index.cache-size";
-const BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION: &str = "btree-index.high-priority-pool-ratio";
 const BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION: &str = "btree-index.fallback-scan-max-size";
 const BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION: &str = "bitmap-index.fallback-scan-max-size";
 const SOURCE_SPLIT_TARGET_SIZE_OPTION: &str = "source.split.target-size";
@@ -96,6 +94,7 @@ const STATS_MODE_SUFFIX: &str = "stats-mode";
 const ROW_TRACKING_ENABLED_OPTION: &str = "row-tracking.enabled";
 const ROW_TRACKING_PARTITION_GROUP_ON_COMMIT_OPTION: &str =
     "row-tracking.partition-group-on-commit";
+const PK_CLUSTERING_OVERRIDE_OPTION: &str = "pk-clustering-override";
 const CLUSTERING_INCREMENTAL_OPTION: &str = "clustering.incremental";
 const COMPACTION_MIN_FILE_NUM_OPTION: &str = "compaction.min.file-num";
 const COMPACTION_SMALL_FILE_RATIO_OPTION: &str = "compaction.small-file-ratio";
@@ -131,6 +130,7 @@ pub(crate) const CHANGELOG_PRODUCER_OPTION: &str = "changelog-producer";
 const ROWKIND_FIELD_OPTION: &str = "rowkind.field";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";
 const IGNORE_UPDATE_BEFORE_OPTION: &str = "ignore-update-before";
+const STREAMING_READ_APPEND_OVERWRITE_OPTION: &str = "streaming-read-append-overwrite";
 pub(super) const IGNORE_DELETE_FALLBACK_KEYS: &[&str] = &[
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
@@ -189,8 +189,7 @@ const MAX_GLOBAL_INDEX_THREAD_NUM: i64 = {
     }
 };
 const DEFAULT_GLOBAL_INDEX_FALLBACK_SCAN_MAX_SIZE: i64 = 256 * 1024 * 1024;
-const DEFAULT_BTREE_INDEX_CACHE_SIZE: i64 = 128 * 1024 * 1024;
-const DEFAULT_BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO: f64 = 0.1;
+
 const BLOB_AS_DESCRIPTOR_OPTION: &str = "blob-as-descriptor";
 const BLOB_READ_VERIFY_CRC_OPTION: &str = "blob.read.verify-crc";
 pub(crate) const BLOB_FIELD_OPTION: &str = "blob-field";
@@ -209,6 +208,8 @@ pub enum MergeEngine {
     Deduplicate,
     /// Merge same-key rows field-by-field, usually keeping non-null updates.
     PartialUpdate,
+    /// Update supplied fields, including explicit nulls.
+    SparseUpdate,
     /// Keep the first row for each key (ignore later updates).
     FirstRow,
     /// Apply per-field aggregate functions across rows sharing the same key.
@@ -339,6 +340,11 @@ pub(crate) fn first_row_supports_changelog_producer(producer: ChangelogProducer)
         producer,
         ChangelogProducer::None | ChangelogProducer::Lookup
     )
+}
+
+// Java String.trim() strips U+0000 through U+0020, leaving non-breaking spaces intact.
+pub(super) fn java_trim(name: &str) -> &str {
+    name.trim_matches(|ch| ch <= ' ')
 }
 
 /// Format the bucket directory name for a given bucket number.
@@ -803,10 +809,16 @@ impl<'a> CoreOptions<'a> {
     /// When set, the values of these columns are used as `_SEQUENCE_NUMBER` instead of auto-increment.
     /// Multiple fields can be comma-separated (e.g. `"col_a,col_b"`).
     pub fn sequence_fields(&self) -> Vec<&str> {
-        self.options
-            .get(SEQUENCE_FIELD_OPTION)
-            .map(|s| s.split(',').map(str::trim).collect())
-            .unwrap_or_default()
+        let Some(value) = self.options.get(SEQUENCE_FIELD_OPTION) else {
+            return Vec::new();
+        };
+        // Java String.split(",") drops trailing empty tokens before trimming.
+        // An interior empty token must still fail schema validation.
+        let names = value.trim_end_matches(',');
+        if names.is_empty() && !value.is_empty() {
+            return Vec::new();
+        }
+        names.split(',').map(java_trim).collect()
     }
 
     /// User sequence fields sort ascending unless explicitly configured descending.
@@ -825,6 +837,7 @@ impl<'a> CoreOptions<'a> {
             Some(v) => match v.to_ascii_lowercase().as_str() {
                 "deduplicate" => Ok(MergeEngine::Deduplicate),
                 "partial-update" => Ok(MergeEngine::PartialUpdate),
+                "sparse-update" => Ok(MergeEngine::SparseUpdate),
                 "first-row" => Ok(MergeEngine::FirstRow),
                 "aggregation" => Ok(MergeEngine::Aggregation),
                 other => Err(crate::Error::Unsupported {
@@ -887,6 +900,14 @@ impl<'a> CoreOptions<'a> {
     pub fn ignore_update_before(&self) -> bool {
         self.options
             .get(IGNORE_UPDATE_BEFORE_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether streaming reads of an append table emit the files that
+    /// `OVERWRITE` commits add. Disabled by default, as in Java.
+    pub fn streaming_read_append_overwrite(&self) -> bool {
+        self.options
+            .get(STREAMING_READ_APPEND_OVERWRITE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
@@ -1281,6 +1302,18 @@ impl<'a> CoreOptions<'a> {
         Ok(value)
     }
 
+    pub(crate) fn rtree_index_records_per_file(&self) -> crate::Result<i64> {
+        let option = "rtree-index.records-per-file";
+        match self.parse_i64_option(option)? {
+            Some(value) if value > 0 => Ok(value),
+            Some(value) => Err(crate::Error::DataInvalid {
+                message: format!("Option '{option}' must be greater than 0, got: {value}"),
+                source: None,
+            }),
+            None => self.sorted_index_records_per_range(),
+        }
+    }
+
     /// Write buffer budget, matching Java `CoreOptions.WRITE_BUFFER_SIZE`.
     /// Sorted global-index builds use it for retained serialized sort keys,
     /// excluding the active Arrow batch, writer buffers and disk-merge keys.
@@ -1302,70 +1335,6 @@ impl<'a> CoreOptions<'a> {
 
     pub fn btree_index_fallback_scan_max_size(&self) -> crate::Result<i64> {
         self.fallback_scan_max_size(BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION)
-    }
-
-    pub fn btree_index_cache_size(&self) -> crate::Result<usize> {
-        let value = match self.options.get(BTREE_INDEX_CACHE_SIZE_OPTION) {
-            Some(raw) => parse_memory_size(raw).ok_or_else(|| crate::Error::DataInvalid {
-                message: format!(
-                    "Option '{}' must be a valid memory size, got: {}",
-                    BTREE_INDEX_CACHE_SIZE_OPTION, raw
-                ),
-                source: None,
-            })?,
-            None => DEFAULT_BTREE_INDEX_CACHE_SIZE,
-        };
-        if value < 0 {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Option '{}' must be greater than or equal to 0, got: {}",
-                    BTREE_INDEX_CACHE_SIZE_OPTION, value
-                ),
-                source: None,
-            });
-        }
-        usize::try_from(value).map_err(|_| crate::Error::DataInvalid {
-            message: format!(
-                "Option '{}' is too large: {}",
-                BTREE_INDEX_CACHE_SIZE_OPTION, value
-            ),
-            source: None,
-        })
-    }
-
-    pub fn btree_index_high_priority_pool_ratio(&self) -> crate::Result<f64> {
-        let value = match self
-            .options
-            .get(BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION)
-        {
-            Some(raw) => raw
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| crate::Error::DataInvalid {
-                    message: format!(
-                        "Option '{}' must be a valid number, got: {}",
-                        BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION, raw
-                    ),
-                    source: None,
-                })?,
-            None => DEFAULT_BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO,
-        };
-        if !(0.0..1.0).contains(&value) {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Option '{}' must be in the range [0, 1), got: {}",
-                    BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION, value
-                ),
-                source: None,
-            });
-        }
-        Ok(value)
-    }
-
-    pub fn btree_index_data_block_cache_size(&self) -> crate::Result<usize> {
-        let total = self.btree_index_cache_size()?;
-        let high_priority_ratio = self.btree_index_high_priority_pool_ratio()?;
-        Ok((total as f64 * (1.0 - high_priority_ratio)) as usize)
     }
 
     pub fn bitmap_index_fallback_scan_max_size(&self) -> crate::Result<i64> {
@@ -1644,6 +1613,64 @@ impl<'a> CoreOptions<'a> {
             .get(ROW_TRACKING_PARTITION_GROUP_ON_COMMIT_OPTION)
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(true)
+    }
+
+    /// Whether clustering replaces the primary-key sort order.
+    pub fn pk_clustering_override(&self) -> bool {
+        self.options
+            .get(PK_CLUSTERING_OVERRIDE_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Java CoreOptions.clusteringColumns uses the legacy key only when the
+    /// canonical key is absent. String.split(",") drops trailing empty tokens
+    /// before String.trim() strips characters through U+0020.
+    pub(super) fn clustering_columns(&self) -> Vec<&str> {
+        let columns = self
+            .options
+            .get("clustering.columns")
+            .or_else(|| self.options.get("sink.clustering.by-columns"))
+            .map_or("", |s| s.trim_end_matches(','));
+        if columns.is_empty() {
+            return Vec::new();
+        }
+        columns
+            .split(',')
+            .map(|name| name.trim_matches(|c| c <= ' '))
+            .collect()
+    }
+
+    pub(super) fn validate_clustering_flags(&self, has_primary_keys: bool) -> crate::Result<()> {
+        // Java parses these flags strictly when validating a table schema.
+        let flag = |key: &str, default| match self.options.get(key) {
+            None => Ok(default),
+            Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+            Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+            Some(v) => Err(crate::Error::ConfigInvalid {
+                message: format!("Option '{key}' must be true or false, got '{v}'"),
+            }),
+        };
+        if !flag(PK_CLUSTERING_OVERRIDE_OPTION, false)? {
+            return Ok(());
+        }
+        let deletion_vectors = flag(DELETION_VECTORS_ENABLED_OPTION, false)?;
+        if !flag(CLUSTERING_INCREMENTAL_OPTION, false)? {
+            return Ok(());
+        }
+        let message = if has_primary_keys {
+            "Cannot define primary-key for incremental clustering table."
+        } else if self.bucket() == -1 {
+            return Ok(());
+        } else if flag("bucket-append-ordered", true)? {
+            "bucket-append-ordered must be false for incremental clustering table."
+        } else if deletion_vectors {
+            "Cannot enable deletion-vectors for incremental clustering table which bucket is not -1."
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::ConfigInvalid {
+            message: message.into(),
+        })
     }
 
     /// Whether incremental clustering is enabled. Default is false.
@@ -2204,16 +2231,18 @@ impl<'a> CoreOptions<'a> {
         }
     }
 
-    /// Comma-separated BLOB field names stored in dedicated `.blob` files.
-    ///
-    /// Fields listed in `blob-descriptor-field` or `blob-view-field` are also
-    /// treated as BLOB fields, matching Java Paimon's `blob-field` semantics.
+    /// All declared BLOB fields, including inline and video fields.
     pub fn blob_fields(&self) -> HashSet<String> {
-        let mut fields = self.parse_csv_set(BLOB_FIELD_OPTION);
+        let mut fields = self.explicit_blob_fields();
         fields.extend(self.blob_descriptor_fields());
         fields.extend(self.blob_view_fields());
         fields.extend(self.video_frame_fields());
         fields
+    }
+
+    /// Only the columns explicitly listed in `blob-field`.
+    pub(crate) fn explicit_blob_fields(&self) -> HashSet<String> {
+        self.parse_csv_set(BLOB_FIELD_OPTION)
     }
 
     /// Scalar BLOB columns stored as logical frame runs in packed `.video` files.
@@ -3113,74 +3142,6 @@ mod tests {
     }
 
     #[test]
-    fn test_btree_index_cache_size_matches_java_default_and_validates_values() {
-        assert_eq!(
-            CoreOptions::new(&HashMap::new())
-                .btree_index_cache_size()
-                .unwrap(),
-            128 * 1024 * 1024
-        );
-
-        let disabled =
-            HashMap::from([(BTREE_INDEX_CACHE_SIZE_OPTION.to_string(), "0".to_string())]);
-        assert_eq!(
-            CoreOptions::new(&disabled)
-                .btree_index_cache_size()
-                .unwrap(),
-            0
-        );
-
-        for value in ["-1", "invalid"] {
-            let options =
-                HashMap::from([(BTREE_INDEX_CACHE_SIZE_OPTION.to_string(), value.to_string())]);
-            let error = CoreOptions::new(&options)
-                .btree_index_cache_size()
-                .expect_err("invalid BTree cache size should fail");
-            assert!(error.to_string().contains(BTREE_INDEX_CACHE_SIZE_OPTION));
-        }
-    }
-
-    #[test]
-    fn test_btree_index_data_block_cache_size_matches_java_pool_split() {
-        let empty = HashMap::new();
-        let defaults = CoreOptions::new(&empty);
-        assert_eq!(
-            defaults.btree_index_data_block_cache_size().unwrap(),
-            (128.0 * 1024.0 * 1024.0 * 0.9) as usize
-        );
-
-        let options = HashMap::from([
-            (
-                BTREE_INDEX_CACHE_SIZE_OPTION.to_string(),
-                (128 * 1024 * 1024).to_string(),
-            ),
-            (
-                BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION.to_string(),
-                "0.9".to_string(),
-            ),
-        ]);
-        assert_eq!(
-            CoreOptions::new(&options)
-                .btree_index_data_block_cache_size()
-                .unwrap(),
-            (128.0 * 1024.0 * 1024.0 * 0.1) as usize
-        );
-
-        for value in ["-0.1", "1", "NaN", "invalid"] {
-            let options = HashMap::from([(
-                BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION.to_string(),
-                value.to_string(),
-            )]);
-            let error = CoreOptions::new(&options)
-                .btree_index_data_block_cache_size()
-                .expect_err("invalid BTree cache ratio should fail");
-            assert!(error
-                .to_string()
-                .contains(BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO_OPTION));
-        }
-    }
-
-    #[test]
     fn test_file_formats_are_normalized_to_lowercase() {
         // Java routes every file-format option through
         // `CoreOptions.normalizeFileFormat`, which lowercases it. The value ends
@@ -3675,6 +3636,26 @@ mod tests {
                 assert!(message.contains(SCAN_TIMESTAMP_MILLIS_OPTION));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequence_fields_drop_only_trailing_empty_tokens() {
+        for (value, expected) in [
+            ("ts,", vec!["ts"]),
+            ("ts, ver,,", vec!["ts", "ver"]),
+            ("ts,,ver", vec!["ts", "", "ver"]),
+            ("ts, ", vec!["ts", ""]),
+            ("\u{1c}ts, \u{a0}ts", vec!["ts", "\u{a0}ts"]),
+            (",,", vec![]),
+            ("", vec![""]),
+        ] {
+            let options = HashMap::from([(SEQUENCE_FIELD_OPTION.into(), value.into())]);
+            assert_eq!(
+                CoreOptions::new(&options).sequence_fields(),
+                expected,
+                "{value:?}"
+            );
         }
     }
 

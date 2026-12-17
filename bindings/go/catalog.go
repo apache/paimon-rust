@@ -93,6 +93,21 @@ func (c *Catalog) CreateTable(id Identifier, schemaJSON []byte, ignoreIfExists b
 	return ffiCatalogCreateTable.symbol(c.ctx)(c.inner, cID, schemaJSON, ignoreIfExists)
 }
 
+// AlterTable applies an ordered JSON array of Paimon schema changes in one call.
+// Pass the changes field of a REST AlterTableRequest. When ignoreIfNotExists
+// is true, a missing table is accepted.
+func (c *Catalog) AlterTable(id Identifier, changesJSON []byte, ignoreIfNotExists bool) error {
+	if c.inner == nil {
+		return ErrClosed
+	}
+	cID, err := c.newIdentifier(id)
+	if err != nil {
+		return err
+	}
+	defer ffiIdentifierFree.symbol(c.ctx)(cID)
+	return ffiCatalogAlterTable.symbol(c.ctx)(c.inner, cID, changesJSON, ignoreIfNotExists)
+}
+
 // GetTable retrieves a table from the catalog using the given identifier.
 func (c *Catalog) GetTable(id Identifier) (*Table, error) {
 	if c.inner == nil {
@@ -278,32 +293,37 @@ var ffiCatalogCreateDatabase = newFFI(ffiOpts{
 	}
 })
 
-var ffiCatalogCreateTable = newFFI(ffiOpts{
-	sym:    "paimon_catalog_create_table",
-	rType:  &ffi.TypePointer,
-	aTypes: []*ffi.Type{&ffi.TypePointer, &ffi.TypePointer, &ffi.TypePointer, &ffi.TypeUint8},
-}, func(ctx context.Context, ffiCall ffiCall) func(*paimonCatalog, *paimonIdentifier, []byte, bool) error {
-	return func(catalog *paimonCatalog, id *paimonIdentifier, schemaJSON []byte, ignoreIfExists bool) error {
-		schemaPtr, err := bytePtrFromString(string(schemaJSON))
-		if err != nil {
-			return err
+var ffiCatalogCreateTable = catalogJSONChangeFFI("paimon_catalog_create_table")
+var ffiCatalogAlterTable = catalogJSONChangeFFI("paimon_catalog_alter_table")
+
+func catalogJSONChangeFFI(symbol contextKey) *FFI[func(*paimonCatalog, *paimonIdentifier, []byte, bool) error] {
+	return newFFI(ffiOpts{
+		sym:    symbol,
+		rType:  &ffi.TypePointer,
+		aTypes: []*ffi.Type{&ffi.TypePointer, &ffi.TypePointer, &ffi.TypePointer, &ffi.TypeUint8},
+	}, func(ctx context.Context, ffiCall ffiCall) func(*paimonCatalog, *paimonIdentifier, []byte, bool) error {
+		return func(catalog *paimonCatalog, id *paimonIdentifier, payload []byte, ignore bool) error {
+			jsonPtr, err := bytePtrFromString(string(payload))
+			if err != nil {
+				return err
+			}
+			flag := uint8(0)
+			if ignore {
+				flag = 1
+			}
+			var ffiError *paimonError
+			ffiCall(
+				unsafe.Pointer(&ffiError),
+				unsafe.Pointer(&catalog),
+				unsafe.Pointer(&id),
+				unsafe.Pointer(&jsonPtr),
+				unsafe.Pointer(&flag),
+			)
+			runtime.KeepAlive(jsonPtr)
+			return parseError(ctx, ffiError)
 		}
-		ignore := uint8(0)
-		if ignoreIfExists {
-			ignore = 1
-		}
-		var ffiError *paimonError
-		ffiCall(
-			unsafe.Pointer(&ffiError),
-			unsafe.Pointer(&catalog),
-			unsafe.Pointer(&id),
-			unsafe.Pointer(&schemaPtr),
-			unsafe.Pointer(&ignore),
-		)
-		runtime.KeepAlive(schemaPtr)
-		return parseError(ctx, ffiError)
-	}
-})
+	})
+}
 
 var ffiCatalogGetTable = newFFI(ffiOpts{
 	sym:    "paimon_catalog_get_table",

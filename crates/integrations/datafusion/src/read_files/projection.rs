@@ -45,15 +45,37 @@ pub(crate) fn sql<'a>(
     sql: &'a str,
     options: SQLOptions,
 ) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+    sql_impl(ctx, sql, options, None)
+}
+
+/// Plan SQL with the same wildcard handling, then adjust the logical plan
+/// before execution or registration of a prepared statement.
+pub(crate) fn sql_with_plan<'a>(
+    ctx: &'a SessionContext,
+    sql: &'a str,
+    options: SQLOptions,
+    rewrite: impl FnOnce(&mut LogicalPlan) -> Result<()> + Send + 'a,
+) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+    sql_impl(ctx, sql, options, Some(Box::new(rewrite)))
+}
+
+type PlanRewrite<'a> = Box<dyn FnOnce(&mut LogicalPlan) -> Result<()> + Send + 'a>;
+
+fn sql_impl<'a>(
+    ctx: &'a SessionContext,
+    sql: &'a str,
+    options: SQLOptions,
+    rewrite: Option<PlanRewrite<'a>>,
+) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
     // Keep this additional planning layer off SQLContext's already large future.
     Box::pin(async move {
         // The AST check below is authoritative; this avoids reparsing ordinary SQL.
         if !sql.to_ascii_lowercase().contains("read_files") {
-            return ctx.sql_with_options(sql, options).await;
+            return execute_sql_plan(ctx, ctx, sql, options, rewrite).await;
         }
         let mut statements = Parser::parse_sql(&GenericDialect, sql)?;
         let [statement] = statements.as_mut_slice() else {
-            return ctx.sql_with_options(sql, options).await;
+            return execute_sql_plan(ctx, ctx, sql, options, rewrite).await;
         };
         struct FindSource;
         impl VisitorMut for FindSource {
@@ -76,11 +98,11 @@ pub(crate) fn sql<'a>(
             }
         }
         if statement.visit(&mut FindSource).is_continue() {
-            return ctx.sql_with_options(sql, options).await;
+            return execute_sql_plan(ctx, ctx, sql, options, rewrite).await;
         }
         let mut state = ctx.state();
         let Some(function) = state.table_functions().get("read_files").cloned() else {
-            return ctx.sql_with_options(sql, options).await;
+            return execute_sql_plan(ctx, ctx, sql, options, rewrite).await;
         };
         // Bind each source once for both schema planning and execution. The cache
         // belongs to this statement's cloned state, never to the shared session.
@@ -100,9 +122,42 @@ pub(crate) fn sql<'a>(
         if let ControlFlow::Break(error) = statement.visit(&mut rewriter) {
             return Err(*error);
         }
-        SessionContext::new_with_state(state)
-            .sql_with_options(&statement.to_string(), options)
-            .await
+        execute_sql_plan(
+            ctx,
+            &SessionContext::new_with_state(state),
+            &statement.to_string(),
+            options,
+            rewrite,
+        )
+        .await
+    })
+}
+
+fn execute_sql_plan<'a>(
+    ctx: &'a SessionContext,
+    planning_ctx: &'a SessionContext,
+    sql: &'a str,
+    options: SQLOptions,
+    rewrite: Option<PlanRewrite<'a>>,
+) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+    let Some(rewrite) = rewrite else {
+        return Box::pin(planning_ctx.sql_with_options(sql, options));
+    };
+    Box::pin(async move {
+        let mut plan = planning_ctx.state().create_logical_plan(sql).await?;
+        options.verify_plan(&plan)?;
+        rewrite(&mut plan)?;
+        // The logical plan retains the resolved source. Register PREPARE on
+        // the original session so a later EXECUTE can find it.
+        let execution_ctx = if matches!(
+            plan,
+            LogicalPlan::Statement(datafusion::logical_expr::Statement::Prepare(_))
+        ) {
+            ctx
+        } else {
+            planning_ctx
+        };
+        execution_ctx.execute_logical_plan(plan).await
     })
 }
 

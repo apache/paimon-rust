@@ -15,16 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::common::{DataFusionError, Result};
+use datafusion::arrow::array::timezone::Tz;
+use datafusion::common::{tree_node::TreeNode, DFSchema, DataFusionError, Result};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::Volatility;
+use datafusion::functions::datetime::from_unixtime::FromUnixtimeFunc;
+use datafusion::logical_expr::{simplify::SimplifyContext, Expr as LogicalExpr, Volatility};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
-    visit_expressions, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, Ident, NullTreatment, ObjectName, Select,
-    SelectItem, Statement, Value, VisitMut, VisitorMut,
+    visit_expressions, visit_expressions_mut, Array, DuplicateTreatment, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, NullTreatment,
+    ObjectName, Query, Select, SelectItem, SetExpr, Statement, Value, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use crate::compat_functions::{COSINE_SIMILARITY, COSINE_SIMILARITY_UDF};
 
 pub(crate) fn is_aggregate(name: &str) -> bool {
     matches!(
@@ -67,6 +75,92 @@ fn arguments(call: &Function) -> Result<Vec<Expr>> {
         })
         .collect()
 }
+
+fn resolve_from_unixtime(call: &Function, state: &SessionState) -> Option<Expr> {
+    let mut lowered = call.clone();
+    let FunctionArguments::List(args) = &mut lowered.args else {
+        return None;
+    };
+    let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(format))] = args.args.as_mut_slice() else {
+        return None;
+    };
+    let mut value = &*format;
+    while let Expr::Nested(inner) = value {
+        value = inner;
+    }
+    if let Expr::Value(value) = value {
+        if value
+            .clone()
+            .into_string()
+            .is_some_and(|text| text.parse::<Tz>().is_ok())
+        {
+            return None;
+        }
+    } else if let Some(zone) = constant_time_zone(value, state) {
+        // The native function needs the zone literal when inferring its timestamp type.
+        *format = Expr::Value(Value::SingleQuotedString(zone).into());
+        return Some(Expr::Function(lowered));
+    }
+    lowered.name = ObjectName::from(vec![Ident::new(
+        crate::datetime_compat::FORMAT_UNIXTIME_FUNCTION,
+    )]);
+    Some(Expr::Function(lowered))
+}
+
+fn constant_time_zone(expr: &Expr, state: &SessionState) -> Option<String> {
+    let schema = Arc::new(DFSchema::empty());
+    let expr = state.create_logical_expr(&expr.to_string(), &schema).ok()?;
+    let non_constant = expr
+        .exists(|expr| {
+            Ok(match expr {
+                LogicalExpr::ScalarFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                LogicalExpr::HigherOrderFunction(call) => {
+                    call.func.signature().volatility != Volatility::Immutable
+                }
+                _ => false,
+            })
+        })
+        .ok()?;
+    if non_constant {
+        return None;
+    }
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(state.config_options().clone())
+            .build(),
+    );
+    let expr = simplifier.coerce(expr, &schema).ok()?;
+    let LogicalExpr::Literal(value, _) = simplifier.simplify(expr).ok()? else {
+        return None;
+    };
+    let zone = value.try_as_str().flatten()?;
+    zone.parse::<Tz>().ok()?;
+    Some(zone.to_string())
+}
+
+fn lower_timestampdiff_unit(call: &Function) -> Option<Expr> {
+    let mut lowered = call.clone();
+    let FunctionArguments::List(args) = &mut lowered.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(unit)), _, _] = args.args.as_mut_slice() else {
+        return None;
+    };
+    let Expr::Identifier(identifier) = unit else {
+        return None;
+    };
+    if identifier.quote_style.is_some()
+        || !crate::scalar_extra::is_timestampdiff_unit(&identifier.value)
+    {
+        return None;
+    }
+    *unit = Expr::Value(Value::SingleQuotedString(identifier.value.clone()).into());
+    Some(Expr::Function(lowered))
+}
+
 fn set_args(call: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut call.args {
         list.args = args
@@ -75,6 +169,256 @@ fn set_args(call: &mut Function, args: Vec<Expr>) {
             .collect();
     }
 }
+
+fn has_function_name(call: &Function, expected: &str) -> bool {
+    let [name] = call.name.0.as_slice() else {
+        return false;
+    };
+    name.as_ident().is_some_and(|name| {
+        if name.quote_style.is_some() {
+            name.value == expected
+        } else {
+            name.value.eq_ignore_ascii_case(expected)
+        }
+    })
+}
+
+fn projected_expr(item: &SelectItem) -> Option<(&Expr, Option<&Ident>)> {
+    let (mut expr, alias) = match item {
+        SelectItem::UnnamedExpr(expr) => (expr, None),
+        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+        _ => return None,
+    };
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    Some((expr, alias))
+}
+
+fn projection_explode(item: &SelectItem) -> Option<(&Function, Option<&Ident>)> {
+    let (expr, alias) = projected_expr(item)?;
+    let Expr::Function(call) = expr else {
+        return None;
+    };
+    has_function_name(call, "explode").then_some((call, alias))
+}
+
+fn generator_marker(mut call: Function) -> Expr {
+    call.name = ObjectName::from(vec![Ident::new(
+        crate::lateral_views::EXPLODE_ARRAY_FUNCTION,
+    )]);
+    Expr::Array(Array {
+        elem: vec![Expr::Function(call)],
+        named: false,
+    })
+}
+
+fn has_generator_arguments(call: &Function, count: usize) -> bool {
+    has_function_name(call, crate::lateral_views::EXPLODE_ARRAY_FUNCTION)
+        && matches!(&call.args, FunctionArguments::List(args) if args.args.len() == count)
+}
+
+pub(crate) fn bind_native_unnests(statement: &mut Statement, native: &[&str]) -> Result<()> {
+    if native.is_empty() {
+        return Ok(());
+    }
+    let result = visit_expressions_mut(statement, |expr| {
+        let Expr::Function(call) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(&name) = native.iter().find(|name| has_function_name(call, name)) else {
+            return ControlFlow::Continue(());
+        };
+        let FunctionArguments::List(args) = &call.args else {
+            return ControlFlow::Break(error(format!("{name} requires exactly one argument")));
+        };
+        let [arg] = args.args.as_slice() else {
+            return ControlFlow::Break(error(format!("{name} requires exactly one argument")));
+        };
+        let argument = match arg {
+            FunctionArg::Unnamed(arg)
+            | FunctionArg::Named { arg, .. }
+            | FunctionArg::ExprNamed { arg, .. } => arg,
+        };
+        let FunctionArgExpr::Expr(argument) = argument else {
+            return ControlFlow::Break(error(format!("{name} requires an expression")));
+        };
+        let mut bound = call.clone();
+        set_args(
+            &mut bound,
+            vec![
+                argument.clone(),
+                Expr::Value(Value::Boolean(name == "unnest_outer").into()),
+            ],
+        );
+        *expr = generator_marker(bound);
+        ControlFlow::Continue(())
+    });
+    match result {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+pub(crate) fn has_projection_explode(statement: &Statement) -> bool {
+    struct FindExplode;
+    impl Visitor for FindExplode {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+            if select
+                .projection
+                .iter()
+                .any(|item| projection_explode(item).is_some())
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    statement.visit(&mut FindExplode).is_break()
+}
+
+fn lower_explode_projection(select: &mut Select) -> Result<bool> {
+    let mut generator = None;
+    for (index, item) in select.projection.iter().enumerate() {
+        let Some((call, alias)) = projection_explode(item) else {
+            continue;
+        };
+        if generator.replace((index, call, alias)).is_some() {
+            return Err(error(
+                "SELECT supports one explode generator; use LATERAL VIEW to chain generators",
+            ));
+        }
+    }
+    let Some((index, call, alias)) = generator else {
+        return Ok(false);
+    };
+    let FunctionArguments::List(args) = &call.args else {
+        return Err(error("explode expects one array"));
+    };
+    if !matches!(
+        args.args.as_slice(),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))]
+    ) || args.duplicate_treatment.is_some()
+        || !args.clauses.is_empty()
+        || call.filter.is_some()
+        || call.over.is_some()
+        || !call.within_group.is_empty()
+        || call.null_treatment.is_some()
+        || !matches!(call.parameters, FunctionArguments::None)
+        || call.uses_odbc_syntax
+    {
+        return Err(error(
+            "explode expects one positional array without function modifiers",
+        ));
+    }
+    // The expression planner recognizes the marker in a singleton array literal.
+    // The public UNNEST name can resolve to a user-defined function.
+    select.projection[index] = SelectItem::ExprWithAlias {
+        expr: generator_marker(call.clone()),
+        alias: alias.cloned().unwrap_or_else(|| Ident::new("col")),
+    };
+    Ok(true)
+}
+
+fn validate_explode_projection(
+    select: &Select,
+    state: &SessionState,
+    order_by_has_window: bool,
+) -> Result<()> {
+    let has_explode_marker = select.projection.iter().any(|item| {
+        let Some((Expr::Array(array), _)) = projected_expr(item) else {
+            return false;
+        };
+        matches!(
+            array.elem.as_slice(),
+            [Expr::Function(call)] if has_generator_arguments(call, 1)
+        )
+    });
+    if !has_explode_marker {
+        return Ok(());
+    }
+    let operations = SelectOperations::inspect(select, state);
+    if operations.window || order_by_has_window {
+        return Err(error(
+            "explode in SELECT cannot share a query block with a window function; use LATERAL VIEW or expand in a subquery",
+        ));
+    }
+    if operations.unnest {
+        return Err(error(
+            "explode in SELECT cannot share a query block with UNNEST; use LATERAL VIEW or expand in separate subqueries",
+        ));
+    }
+    Ok(())
+}
+
+struct SelectOperations<'a> {
+    state: &'a SessionState,
+    nested_queries: usize,
+    window: bool,
+    unnest: bool,
+}
+
+impl<'a> SelectOperations<'a> {
+    fn inspect(node: &impl Visit, state: &'a SessionState) -> Self {
+        let mut operations = Self {
+            state,
+            nested_queries: 0,
+            window: false,
+            unnest: false,
+        };
+        let _ = node.visit(&mut operations);
+        operations
+    }
+}
+
+impl Visitor for SelectOperations<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.nested_queries == 0 {
+            if let Expr::Function(call) = expr {
+                self.window |= call.over.is_some();
+                self.unnest |= has_generator_arguments(call, 2);
+                if let [name] = call.name.0.as_slice() {
+                    self.unnest |= name.as_ident().is_some_and(|name| {
+                        let name = IdentNormalizer::default().normalize(name.clone());
+                        matches!(name.as_str(), "unnest" | "unnest_outer")
+                            && !self.state.scalar_functions().contains_key(&name)
+                            && !self.state.higher_order_functions().contains_key(&name)
+                    });
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+pub(crate) fn registered_function(state: &SessionState, name: &str) -> bool {
+    state.scalar_functions().contains_key(name)
+        || state.aggregate_functions().contains_key(name)
+        || state.window_functions().contains_key(name)
+        || state.higher_order_functions().contains_key(name)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayFallbacks {
+    pub projection_explode: bool,
+    pub cosine_similarity: bool,
+    pub defer_generator_validation: bool,
+}
+
 fn lower_aggregate(call: &Function, name: &str, state: &SessionState) -> Result<Expr> {
     if name == "group_concat" {
         return lower_group_concat(call, state);
@@ -336,11 +680,29 @@ fn lower_group_concat(call: &Function, state: &SessionState) -> Result<Expr> {
 
 struct Rewriter<'a> {
     state: &'a SessionState,
+    resolve_from_unixtime: bool,
     changed: bool,
     projections: Vec<Vec<(usize, Expr)>>,
+    order_by_has_window: Vec<bool>,
+    array_fallbacks: ArrayFallbacks,
 }
 impl VisitorMut for Rewriter<'_> {
     type Break = DataFusionError;
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.order_by_has_window.push(
+            !self.array_fallbacks.defer_generator_validation
+                && matches!(query.body.as_ref(), SetExpr::Select(_))
+                && query
+                    .order_by
+                    .as_ref()
+                    .is_some_and(|order_by| SelectOperations::inspect(order_by, self.state).window),
+        );
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.order_by_has_window.pop();
+        ControlFlow::Continue(())
+    }
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
         self.projections.push(
             select
@@ -356,6 +718,19 @@ impl VisitorMut for Rewriter<'_> {
         ControlFlow::Continue(())
     }
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        if self.array_fallbacks.projection_explode && !registered_function(self.state, "explode") {
+            match lower_explode_projection(select) {
+                Ok(changed) => self.changed |= changed,
+                Err(error) => return ControlFlow::Break(error),
+            }
+        }
+        if !self.array_fallbacks.defer_generator_validation {
+            let order_by_has_window = self.order_by_has_window.last().copied().unwrap_or(false);
+            if let Err(error) = validate_explode_projection(select, self.state, order_by_has_window)
+            {
+                return ControlFlow::Break(error);
+            }
+        }
         for (index, original) in self.projections.pop().unwrap() {
             if let SelectItem::UnnamedExpr(current) = &select.projection[index] {
                 if current != &original {
@@ -378,12 +753,35 @@ impl VisitorMut for Rewriter<'_> {
                         } else {
                             id.value.to_ascii_lowercase()
                         };
-                        let registered = self.state.scalar_functions().contains_key(&name)
-                            || self.state.aggregate_functions().contains_key(&name)
-                            || self.state.window_functions().contains_key(&name)
-                            || self.state.higher_order_functions().contains_key(&name);
-                        if is_aggregate(&name) && !registered {
+                        if is_aggregate(&name) && !registered_function(self.state, &name) {
                             return lower_aggregate(call, &name, self.state).map(Some);
+                        }
+                        let scalar = self.state.scalar_functions().get(&name);
+                        if self.resolve_from_unixtime
+                            && name == "from_unixtime"
+                            && scalar
+                                .is_some_and(|function| function.inner().is::<FromUnixtimeFunc>())
+                        {
+                            return Ok(resolve_from_unixtime(call, self.state));
+                        }
+                        if name == "timestampdiff"
+                            && id.quote_style.is_none()
+                            && scalar.is_some_and(|function| {
+                                crate::scalar_extra::is_timestampdiff(function)
+                            })
+                        {
+                            return Ok(lower_timestampdiff_unit(call));
+                        }
+                        if self.array_fallbacks.cosine_similarity
+                            && name == COSINE_SIMILARITY
+                            && self
+                                .state
+                                .scalar_functions()
+                                .contains_key(COSINE_SIMILARITY_UDF)
+                            && !registered_function(self.state, &name)
+                        {
+                            call.name = ObjectName::from(vec![Ident::new(COSINE_SIMILARITY_UDF)]);
+                            self.changed = true;
                         }
                     }
                 }
@@ -449,12 +847,33 @@ impl VisitorMut for Rewriter<'_> {
     }
 }
 pub(crate) fn rewrite(statement: &mut Statement, state: &SessionState) -> Result<bool> {
+    rewrite_with_array_fallbacks(
+        statement,
+        state,
+        ArrayFallbacks {
+            projection_explode: true,
+            cosine_similarity: true,
+            defer_generator_validation: false,
+        },
+        true,
+    )
+}
+
+pub(crate) fn rewrite_with_array_fallbacks(
+    statement: &mut Statement,
+    state: &SessionState,
+    array_fallbacks: ArrayFallbacks,
+    resolve_from_unixtime: bool,
+) -> Result<bool> {
     let mut rewriter = Rewriter {
         state,
+        resolve_from_unixtime,
         changed: false,
         projections: Vec::new(),
+        order_by_has_window: Vec::new(),
+        array_fallbacks,
     };
-    match statement.visit(&mut rewriter) {
+    match VisitMut::visit(statement, &mut rewriter) {
         ControlFlow::Break(error) => Err(error),
         _ => Ok(rewriter.changed),
     }

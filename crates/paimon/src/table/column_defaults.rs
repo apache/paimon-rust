@@ -100,6 +100,10 @@ impl ColumnDefaults {
             .map(|value| value.value(0))
     }
 
+    pub(super) fn value(&self, name: &str) -> Option<&ArrayRef> {
+        self.values.get(name)
+    }
+
     pub(super) fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         self.apply_to_rows(batch, |_| true)
     }
@@ -159,11 +163,16 @@ impl ColumnDefaults {
 }
 
 pub(crate) fn validate_default_value(field: &DataField) -> Result<()> {
+    column_default_value(field).map(|_| ())
+}
+
+/// Decode a stored column default as a one-element Arrow array.
+pub fn column_default_value(field: &DataField) -> Result<Option<ArrayRef>> {
     let Some(text) = field.default_value() else {
-        return Ok(());
+        return Ok(None);
     };
     let arrow_field = crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
-    parse_default(field, text, &arrow_field, DefaultParsing::Java).map(|_| ())
+    parse_default(field, text, &arrow_field, DefaultParsing::Java).map(Some)
 }
 
 fn parse_default(

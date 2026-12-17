@@ -27,12 +27,14 @@
 //! Reference: [org.apache.paimon.io.KeyValueDataFileWriterImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/io/KeyValueDataFileWriterImpl.java)
 
 use super::kv_data_file_writer::{KeyValueFileOptions, KeyValueRollingWriter};
+use super::sparse_update::SparseUpdateMergeFunction;
 use crate::arrow::arrow_fields_to_paimon;
 use crate::io::FileIO;
 use crate::resource::{MemoryReservation, ResourceContext};
 use crate::spec::{
     AggregationConfig, CoreOptions, DataField, DataFileMeta, DataType, MergeEngine,
-    PartialUpdateConfig, RowKind, SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_NAME,
+    PartialUpdateConfig, RowKind, TinyIntType, SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID,
+    VALUE_KIND_FIELD_NAME,
 };
 use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::managed_blob_writer::ManagedBlobWriteState;
@@ -281,8 +283,7 @@ impl KeyValueFileWriter {
         let start_seq = self.next_sequence_number;
         let end_seq = start_seq + num_rows as i64 - 1;
         self.next_sequence_number = end_seq + 1;
-        let seq_array: Arc<dyn arrow_array::Array> =
-            Arc::new(Int64Array::from((start_seq..=end_seq).collect::<Vec<_>>()));
+        let seq_array = Arc::new(Int64Array::from_iter_values(start_seq..=end_seq));
 
         // Sort by: primary key columns + sequence field columns + auto-increment seq.
         let mut sort_columns: Vec<SortColumn> = Vec::new();
@@ -327,8 +328,12 @@ impl KeyValueFileWriter {
         //   Deduplicate   → keep last row per key group (highest seq)
         //   FirstRow      → keep first row per key group (lowest seq)
         //   PartialUpdate → per column, keep the latest non-null value
+        //   SparseUpdate  → per column, keep the latest supplied value
         //   Aggregation   → apply per-field aggregators in sequence order
-        let (data_batch, data_seq, data_indices) = match self.config.merge_engine {
+        let (data_batch, data_seq, data_indices): (_, Arc<dyn Array>, _) = match self
+            .config
+            .merge_engine
+        {
             MergeEngine::PartialUpdate => {
                 let (merged, merged_seq) =
                     self.merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
@@ -342,6 +347,13 @@ impl KeyValueFileWriter {
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
+            }
+            MergeEngine::SparseUpdate => {
+                let (merged, merged_seq) =
+                    self.merge_sparse_update_rows(&combined, &seq_array, &sorted_indices)?;
+                let identity =
+                    UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
+                (merged, Arc::new(merged_seq), identity)
             }
             MergeEngine::Deduplicate | MergeEngine::FirstRow => {
                 let selected = self.select_flush_indices(&combined, &sorted_indices)?;
@@ -515,13 +527,71 @@ impl KeyValueFileWriter {
             MergeEngine::Deduplicate | MergeEngine::FirstRow => {
                 self.dedup_sorted_indices(batch, sorted_indices)
             }
-            MergeEngine::PartialUpdate => {
-                unreachable!("partial-update merges rows at flush via merge_partial_update_rows")
-            }
-            MergeEngine::Aggregation => {
-                unreachable!("aggregation merges rows at flush via merge_aggregation_rows")
+            MergeEngine::PartialUpdate | MergeEngine::Aggregation | MergeEngine::SparseUpdate => {
+                unreachable!("field-wise engines merge rows at flush")
             }
         }
+    }
+
+    fn merge_sparse_update_rows(
+        &self,
+        batch: &RecordBatch,
+        sequences: &Int64Array,
+        indices: &UInt32Array,
+    ) -> Result<(RecordBatch, Int64Array)> {
+        let schema = batch.schema();
+        let kinds = batch
+            .column_by_name(VALUE_KIND_FIELD_NAME)
+            .and_then(|column| column.as_any().downcast_ref::<Int8Array>())
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: "Sparse write requires _VALUE_KIND".into(),
+                source: None,
+            })?;
+        let mut fields = self.config.value_fields.clone();
+        fields.push(DataField::new(
+            VALUE_KIND_FIELD_ID,
+            VALUE_KIND_FIELD_NAME.into(),
+            DataType::TinyInt(TinyIntType::new()),
+        ));
+        let columns = (0..batch.num_columns()).collect::<Vec<_>>();
+        let buffers = [BufferedBatch::Source(batch.clone())];
+        let merge = SparseUpdateMergeFunction::new(&fields, true);
+        let keys = self.convert_key_rows(batch)?;
+        let mut merged = MergedRows::default();
+        let mut merged_sequences = Vec::new();
+        let mut rows = Vec::new();
+        for group in indices
+            .values()
+            .chunk_by(|&left, &right| keys.row(left as usize) == keys.row(right as usize))
+        {
+            if let &[index] = group {
+                merged.keep(index as usize);
+                merged_sequences.push(sequences.value(index as usize));
+                continue;
+            }
+            rows.clear();
+            rows.extend(group.iter().map(|&index| MergeRow {
+                batch_idx: 0,
+                row_idx: index as usize,
+                sequence_number: sequences.value(index as usize),
+                value_kind: kinds.value(index as usize),
+                user_sequence: None,
+            }));
+            let MergeResult::MaterializedRow(row) =
+                merge.merge(&rows, &buffers, &columns, &schema)?
+            else {
+                unreachable!("Sparse update of multiple rows always produces an INSERT");
+            };
+            merged.push(row);
+            merged_sequences.push(rows.iter().map(|row| row.sequence_number).max().unwrap());
+        }
+        let batch = merged.finish(batch, &columns, &schema).map_err(|source| {
+            crate::Error::DataInvalid {
+                message: "Cannot assemble merged sparse update batch".into(),
+                source: Some(Box::new(source)),
+            }
+        })?;
+        Ok((batch, Int64Array::from(merged_sequences)))
     }
 
     fn merge_aggregation_rows(
@@ -858,7 +928,9 @@ impl KeyValueFileWriter {
                         }
                     }
                 }
-                MergeEngine::PartialUpdate | MergeEngine::Aggregation => unreachable!(
+                MergeEngine::PartialUpdate
+                | MergeEngine::Aggregation
+                | MergeEngine::SparseUpdate => unreachable!(
                     "{:?} should use select_flush_indices and skip dedup",
                     self.config.merge_engine
                 ),
@@ -996,6 +1068,9 @@ mod tests {
             }
             MergeEngine::Aggregation => {
                 table_options.insert("merge-engine".to_string(), "aggregation".to_string());
+            }
+            MergeEngine::SparseUpdate => {
+                table_options.insert("merge-engine".to_string(), "sparse-update".to_string());
             }
             MergeEngine::Deduplicate | MergeEngine::FirstRow => {}
         }

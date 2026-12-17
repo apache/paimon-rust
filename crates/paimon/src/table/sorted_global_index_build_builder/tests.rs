@@ -68,7 +68,6 @@ async fn direct_scalar_builder_normalizes_native_type_and_manifest_together() {
             table.location(),
             1,
             i64::MAX,
-            128 * 1024 * 1024,
             i64::MAX,
             &entries,
             table.schema().fields(),
@@ -354,6 +353,42 @@ fn test_planner_keeps_partial_file_in_read_group_without_expanding_coverage() {
     assert_eq!(shards.len(), 1);
     assert_eq!((shards[0].row_range_start, shards[0].row_range_end), (0, 4));
     assert_eq!(shards[0].files.len(), 2);
+}
+
+#[test]
+fn test_planner_keeps_only_the_source_files_that_overlap_each_shard() {
+    let shards = plan(
+        vec![
+            manifest_entry(data_file("b", Some(10), 5)),
+            manifest_entry(partial_file("sidecar.blob", Some(8), 2)),
+            manifest_entry(data_file("a", Some(0), 10)),
+            manifest_entry(data_file("c", Some(20), 5)),
+            manifest_entry(partial_file("partial", Some(0), 10)),
+        ],
+        5,
+    )
+    .unwrap();
+
+    assert_eq!(
+        shards
+            .iter()
+            .map(|shard| (
+                shard.row_range_start,
+                shard.row_range_end,
+                shard
+                    .files
+                    .iter()
+                    .map(|file| file.file_name.as_str())
+                    .collect::<Vec<_>>(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 4, vec!["a", "partial"]),
+            (5, 9, vec!["a", "partial", "sidecar.blob"]),
+            (10, 14, vec!["b"]),
+            (20, 24, vec!["c"]),
+        ]
+    );
 }
 
 #[test]
@@ -1026,7 +1061,6 @@ async fn assert_btree_build_version(version: u32, budget: &str) {
         search_mode: GlobalIndexSearchMode::Fast,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: crate::fm_index::FMReadOptions::default(),
         next_row_id: snapshot.next_row_id(),
@@ -1302,7 +1336,10 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
             DataType::Geometry(GeometryType::new("EPSG:3857").unwrap()),
         )
         .options(table_options("4"))
-        .option("rtree-index.partition-row-count", "2")
+        .option(
+            "fields.geom.index-options",
+            r#"{"records-per-file": 2, "block-size": "132 B"}"#,
+        )
         .build()
         .unwrap();
     let table = Table::new(
@@ -1373,7 +1410,13 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
     assert!(predicates.bbox_intersects("id", 0., 0., 2., 2.).is_err());
     assert!(predicates.bbox_intersects("geom", 2., 2., 1., 1.).is_err());
     let mut build = table.new_global_index_build_builder();
-    build.with_index_type("rtree").with_index_column("geom");
+    build
+        .with_index_type("rtree")
+        .with_index_column("geom")
+        .with_options(HashMap::from([
+            ("rtree-index.records-per-file".into(), "4".into()),
+            ("rtree-index.block-size".into(), "172 B".into()),
+        ]));
     build.execute().await.unwrap();
     assert_eq!(build.execute().await.unwrap(), 0);
     let snap = table
@@ -1393,19 +1436,15 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
         .map(|e| {
             let f = &e.index_file;
             let m = f.global_index_meta.as_ref().unwrap();
-            assert_eq!(m.index_meta.as_ref().unwrap().len(), 80);
+            assert_eq!(m.index_meta.as_ref().unwrap().len(), 104);
+            assert_eq!(&m.index_meta.as_ref().unwrap()[8..12], &3_u32.to_be_bytes());
             assert_eq!(f.index_type, "rtree");
             (m.row_range_start, m.row_range_end, f.row_count)
         })
         .collect();
     files.sort();
-    assert_eq!(files, vec![(0, 3, 2), (0, 3, 2), (4, 6, 1), (4, 6, 2)]);
-    use crate::table::rtree_manifest::{file_metadata, logical_additions};
-    assert_eq!(logical_additions(&entries).unwrap().len(), 2);
-    assert!(logical_additions(&[entries[0].clone(), entries[0].clone()])
-        .unwrap_err()
-        .to_string()
-        .contains("Overlapping physical R-tree files"));
+    assert_eq!(files, vec![(0, 1, 2), (2, 3, 2), (4, 5, 2), (6, 6, 1)]);
+    use crate::table::rtree_manifest::file_metadata;
     let mut file = entries[0].index_file.clone();
     let rows = file.row_count;
     file.row_count = -1;
@@ -1442,7 +1481,7 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
         .unwrap();
     assert_eq!(scan_ids(&table, bounds.clone()).await, vec![0, 4, 6, 7]);
 
-    // Automatic maintenance must keep sibling files in the same shard together.
+    // Automatic maintenance uses the same R-tree-specific shard size.
     let mut options = table.schema().options().clone();
     options.insert("global-index.rtree.index-columns".into(), "geom".into());
     options.insert("write-only".into(), "false".into());
@@ -1472,7 +1511,19 @@ async fn rtree_build_scan_and_drop_use_native_geometry() {
     )
     .await
     .unwrap();
-    assert_eq!(indexes.len(), 3);
+    let mut ranges: Vec<_> = indexes
+        .iter()
+        .map(|entry| {
+            let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+            (
+                meta.row_range_start,
+                meta.row_range_end,
+                entry.index_file.row_count,
+            )
+        })
+        .collect();
+    ranges.sort_unstable();
+    assert_eq!(ranges, vec![(0, 1, 2), (2, 3, 2), (4, 5, 2)]);
     assert_eq!(scan_ids(&auto, bounds).await, vec![0, 2, 4]);
 }
 
@@ -2002,7 +2053,6 @@ async fn test_execute_writes_bitmap_index_manifest_and_java_file() {
         search_mode: GlobalIndexSearchMode::Fast,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: crate::fm_index::FMReadOptions::default(),
         next_row_id: snapshot.next_row_id(),
@@ -2119,7 +2169,6 @@ async fn test_execute_multivalue_index_and_array_queries_end_to_end() {
         search_mode: GlobalIndexSearchMode::Fast,
         global_index_thread_num: 32,
         btree_fallback_scan_max_size: i64::MAX,
-        btree_data_block_cache_size: 128 * 1024 * 1024,
         bitmap_fallback_scan_max_size: i64::MAX,
         fm_read_options: crate::fm_index::FMReadOptions::default(),
         next_row_id: snapshot.next_row_id(),
@@ -2974,10 +3023,24 @@ async fn incremental_build_splits_gap_around_mid_coverage_indexed_hole() {
     let name_field_id = find_index_field(&table, "name").unwrap().id();
     let hole_start = 4;
     let hole_end = 6;
+    let path = format!("{table_path}/index/btree-synthetic-hole.index");
+    let writer = table
+        .file_io()
+        .new_output(&path)
+        .unwrap()
+        .writer()
+        .await
+        .unwrap();
+    let mut writer =
+        crate::btree::BTreeIndexWriter::new(writer, 64, crate::btree::BlockCompressionType::None);
+    for (id, key) in [b"e", b"f", b"g"].into_iter().enumerate() {
+        writer.write(Some(key), id as i64).await.unwrap();
+    }
+    let bounds = writer.finish().await.unwrap().meta;
     let synthetic = IndexFileMeta {
         index_type: BTREE_GLOBAL_INDEX_TYPE.to_string(),
         file_name: "btree-synthetic-hole.index".to_string(),
-        file_size: 1,
+        file_size: table.file_io().get_status(&path).await.unwrap().size as i64,
         row_count: (hole_end - hole_start + 1),
         deletion_vectors_ranges: None,
         external_path: None,
@@ -2986,8 +3049,12 @@ async fn incremental_build_splits_gap_around_mid_coverage_indexed_hole() {
             row_range_end: hole_end,
             index_field_id: name_field_id,
             extra_field_ids: None,
-            source_meta: None,
-            index_meta: None,
+            source_meta: Some(
+                crate::spec::DataEvolutionIndexSourceMeta::new(1)
+                    .unwrap()
+                    .serialize(),
+            ),
+            index_meta: Some(bounds.serialize()),
         }),
     };
     let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);
@@ -3068,7 +3135,6 @@ async fn composite_ranges(
         search_mode: mode,
         global_index_thread_num: 2,
         btree_fallback_scan_max_size: budget,
-        btree_data_block_cache_size: 1024 * 1024,
         bitmap_fallback_scan_max_size: budget,
         fm_read_options: crate::fm_index::FMReadOptions::default(),
         next_row_id: snapshot.next_row_id(),

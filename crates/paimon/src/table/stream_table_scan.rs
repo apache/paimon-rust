@@ -17,7 +17,7 @@
 
 //! Stateful snapshot selection and progress for continuous table reads.
 
-use super::table_scan::SnapshotScanMode;
+use super::table_scan::{streams_append_overwrite, SnapshotScanMode};
 use super::{Plan, SnapshotManager, TableScan};
 use crate::spec::{ChangelogProducer, CommitKind, CoreOptions, Snapshot, TimeTravelSelector};
 use crate::{Error, Result};
@@ -42,6 +42,9 @@ pub struct StreamTableScan {
     watermark: Option<i64>,
     consumer_id: Option<String>,
     follow_up_mode: SnapshotScanMode,
+    /// Append tables with `streaming-read-append-overwrite` also stream the
+    /// files of `OVERWRITE` commits, as Java `handleOverwriteSnapshot`.
+    stream_append_overwrite: bool,
     consumer_restored: bool,
     missing_snapshot_polls: usize,
 }
@@ -156,6 +159,7 @@ impl StreamTableScan {
         } else {
             SnapshotScanMode::Changelog
         };
+        let stream_append_overwrite = streams_append_overwrite(scan.snapshot_table().schema());
         if options.bucket() == -2 && producer != ChangelogProducer::None {
             scan = scan.only_read_snapshot_real_buckets();
         }
@@ -174,6 +178,7 @@ impl StreamTableScan {
             watermark: None,
             consumer_id,
             follow_up_mode,
+            stream_append_overwrite,
             consumer_restored: false,
             missing_snapshot_polls: 0,
         })
@@ -290,18 +295,26 @@ impl StreamTableScan {
                 Err(error) => return Err(error),
             };
             self.missing_snapshot_polls = 0;
-            let should_scan = match mode {
-                SnapshotScanMode::Delta => snapshot.commit_kind() == &CommitKind::APPEND,
-                SnapshotScanMode::Changelog => snapshot.changelog_manifest_list().is_some(),
-                SnapshotScanMode::All => unreachable!("follow-up mode"),
+            // Java checks overwrite commits before the follow-up scanner.
+            let snapshot_mode = if self.stream_append_overwrite
+                && snapshot.commit_kind() == &CommitKind::OVERWRITE
+            {
+                SnapshotScanMode::Delta
+            } else {
+                let should_scan = match mode {
+                    SnapshotScanMode::Delta => snapshot.commit_kind() == &CommitKind::APPEND,
+                    SnapshotScanMode::Changelog => snapshot.changelog_manifest_list().is_some(),
+                    SnapshotScanMode::All => unreachable!("follow-up mode"),
+                };
+                if !should_scan {
+                    self.next_snapshot_id = Some(id + 1);
+                    continue;
+                }
+                mode
             };
-            if !should_scan {
-                self.next_snapshot_id = Some(id + 1);
-                continue;
-            }
             let watermark = snapshot.watermark();
             // Keep the failing snapshot retryable if planning or a callback fails.
-            let plan = scan.plan_selected_snapshot(snapshot, mode).await?;
+            let plan = scan.plan_selected_snapshot(snapshot, snapshot_mode).await?;
             self.next_snapshot_id = Some(id + 1);
             self.watermark = watermark;
             if !plan.splits().is_empty() {

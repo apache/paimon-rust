@@ -598,7 +598,6 @@ impl BlockReader {
         self.data.capacity().saturating_add(seek_bytes)
     }
 
-    #[allow(dead_code)]
     pub fn record_count(&self) -> usize {
         self.record_count
     }
@@ -640,7 +639,6 @@ impl BlockReader {
     }
 
     /// Create a sequential iterator over all entries.
-    #[cfg(test)]
     pub fn iter(&self) -> BlockIter<'_> {
         BlockIter {
             reader: self,

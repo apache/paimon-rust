@@ -50,7 +50,7 @@ use futures::TryStreamExt;
 use url::Url;
 
 use options::{Format, Options};
-pub(crate) use projection::sql;
+pub(crate) use projection::{sql, sql_with_plan};
 
 const GENERATED_METADATA: &str = "paimon.read_files.generated_metadata";
 

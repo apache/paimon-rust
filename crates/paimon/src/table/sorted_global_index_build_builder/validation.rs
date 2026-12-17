@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Build-option, field-type, and row-range validation.
+//! Build-option and field-type validation.
 
 #[cfg(test)]
 use crate::spec::DataField;
@@ -36,13 +36,4 @@ pub(super) fn find_index_field<'a>(table: &'a Table, column: &str) -> Result<&'a
             full_name: table.identifier().full_name(),
             column: column.to_string(),
         })
-}
-
-pub(super) fn ranges_overlap(
-    left_start: i64,
-    left_end: i64,
-    right_start: i64,
-    right_end: i64,
-) -> bool {
-    left_start <= right_end && right_start <= left_end
 }

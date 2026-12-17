@@ -50,6 +50,12 @@ pub(super) trait Scan: Sync {
 pub struct VectorScanPlan {
     snapshot: Option<Snapshot>,
     splits: Vec<SearchScanSplit>,
+    /// DE range scans select different sources from ordinary Top-K scans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_for_range: Option<bool>,
+    /// Only `new` marks caller-supplied splits. Legacy plans omit both markers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    explicit_splits: bool,
     /// Raw work added solely to cover gaps in the scalar indexes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     scalar_prefilter_ranges: Vec<RowRange>,
@@ -59,6 +65,15 @@ impl VectorScanPlan {
     /// Construct a plan from authoritative source work. No table, snapshot
     /// manager or index manifest is consulted. `None` denotes an empty table.
     pub fn new(snapshot: Option<Snapshot>, splits: Vec<SearchScanSplit>) -> crate::Result<Self> {
+        let mut plan = Self::from_splits(snapshot, splits)?;
+        plan.explicit_splits = true;
+        Ok(plan)
+    }
+
+    fn from_splits(
+        snapshot: Option<Snapshot>,
+        splits: Vec<SearchScanSplit>,
+    ) -> crate::Result<Self> {
         if snapshot.is_none() && !splits.is_empty() {
             return Err(crate::Error::DataInvalid {
                 message: "A vector source plan without a snapshot must be empty".into(),
@@ -97,8 +112,22 @@ impl VectorScanPlan {
         Ok(Self {
             snapshot,
             splits,
+            planned_for_range: None,
+            explicit_splits: false,
             scalar_prefilter_ranges: vec![],
         })
+    }
+
+    pub(super) fn validate_de_search(&self, range: bool) -> crate::Result<()> {
+        match self.planned_for_range {
+            Some(planned) if planned != range => Err(crate::Error::ConfigInvalid {
+                message: "Cannot reuse a DE vector scan plan across Top-K and range searches. Configure with_distance_range before new_scan and replan".into(),
+            }),
+            None if range && !self.explicit_splits => Err(crate::Error::ConfigInvalid {
+                message: "An unmarked DE vector scan plan may omit unindexed rows. Configure with_distance_range before new_scan and replan".into(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// The complete snapshot captured by planning, including retained tags.
@@ -130,14 +159,27 @@ impl<'de> serde::Deserialize<'de> for VectorScanPlan {
             snapshot: Option<Snapshot>,
             splits: Vec<SearchScanSplit>,
             #[serde(default)]
+            planned_for_range: Option<bool>,
+            #[serde(default)]
+            explicit_splits: bool,
+            #[serde(default)]
             scalar_prefilter_ranges: Vec<RowRange>,
         }
         let Sources {
             snapshot,
             splits,
+            planned_for_range,
+            explicit_splits,
             scalar_prefilter_ranges,
         } = <Sources as serde::Deserialize>::deserialize(deserializer)?;
-        let mut plan = Self::new(snapshot, splits).map_err(serde::de::Error::custom)?;
+        if explicit_splits && planned_for_range.is_some() {
+            return Err(serde::de::Error::custom(
+                "A vector plan cannot be both planner-generated and an explicit split list",
+            ));
+        }
+        let mut plan = Self::from_splits(snapshot, splits).map_err(serde::de::Error::custom)?;
+        plan.explicit_splits = explicit_splits;
+        plan.planned_for_range = planned_for_range;
         plan.scalar_prefilter_ranges = super::merge_row_ranges(scalar_prefilter_ranges);
         Ok(plan)
     }
@@ -273,6 +315,7 @@ pub struct VectorScan {
     context: PlanContext,
     scan: VectorScanKind,
     options: HashMap<String, String>,
+    range_search: bool,
 }
 
 enum VectorScanKind {
@@ -319,11 +362,24 @@ impl VectorScan {
             context,
             scan,
             options: HashMap::new(),
+            range_search: false,
         })
     }
 
-    pub(super) fn with_options(mut self, options: &HashMap<String, String>) -> Self {
-        self.options = options.clone();
+    pub(super) fn with_options(
+        mut self,
+        options: &HashMap<String, String>,
+        range_search: bool,
+    ) -> Self {
+        self.range_search = range_search;
+        self.options = if range_search {
+            super::vector_search_common::range_search_options(
+                self.table.schema().options(),
+                options,
+            )
+        } else {
+            options.clone()
+        };
         self
     }
 
@@ -348,20 +404,23 @@ impl VectorScan {
                         &plan.table,
                         &plan.index_entries,
                         &self.context.column,
-                        self.context.filter.as_ref(),
+                        // Range reads resolve scalar predicates directly against
+                        // each vector source and need no scalar coverage fallback.
+                        self.context.filter.as_ref().filter(|_| !self.range_search),
                         &self.options,
                         false,
                     )
                     .await?
                 };
-                let mut sources = VectorScanPlan::new(snapshot, splits)?;
+                let mut sources = VectorScanPlan::from_splits(snapshot, splits)?;
+                sources.planned_for_range = Some(self.range_search);
                 sources.scalar_prefilter_ranges = scalar_prefilter_ranges;
                 Ok(sources)
             }
             VectorScanKind::PrimaryKey(scan) => {
                 let plan = scan.plan().await?;
                 let splits = primary_key_sources(&self.table, &self.context, &plan).await?;
-                VectorScanPlan::new(plan.snapshot, splits)
+                VectorScanPlan::from_splits(plan.snapshot, splits)
             }
         }
     }
@@ -428,6 +487,6 @@ impl VectorScan {
             }
         };
         let sources = primary_key_sources(&self.table, &self.context, &plan).await?;
-        VectorScanPlan::new(Some(snapshot), sources)
+        VectorScanPlan::from_splits(Some(snapshot), sources)
     }
 }

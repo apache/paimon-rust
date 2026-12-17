@@ -39,7 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use paimon::catalog::Identifier;
 use paimon::spec::Datum;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Call {
@@ -296,7 +296,7 @@ async fn max_partition(
         .new_scan()
         .plan()
         .await
-        .map_err(to_datafusion_error)?;
+        .map_err(|error| to_datafusion_table_error(error, table.identifier()))?;
     // Planning authorizes the scan, but row filters and masks are applied only
     // when reading rows. Split partitions still contain raw metadata values.
     if plan

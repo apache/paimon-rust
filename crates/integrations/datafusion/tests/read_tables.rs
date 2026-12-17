@@ -2018,6 +2018,22 @@ mod vector_search_tests {
         let ids = extract_ids(&batches);
         assert_eq!(ids.len(), 3);
         assert!(ids.contains(&0), "exact match [1,0,0,0] should be in top 3");
+
+        let batches = ctx
+            .sql("SELECT id FROM vector_search('paimon.default.test_java_vindex_vector', 'embedding', [1, 0, 0, 0], 3)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(extract_ids(&batches), ids);
+
+        super::common::assert_sql_error(
+            &ctx,
+            "SELECT id FROM vector_search('paimon.default.test_java_vindex_vector', 'embedding', [1.0, NULL, 0.0, 0.0], 3)",
+            "cannot contain NULL",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2074,6 +2090,8 @@ mod vector_search_tests {
         for sql in [
             "SELECT id FROM vector_search('paimon.default.multi_vector_sql', 'chunks', \
              '[[1.0, 0.0], [0.0, 1.0]]', 1)",
+            "SELECT id FROM vector_search('paimon.default.multi_vector_sql', 'chunks', \
+             [[1.0, 0.0], [0.0, 1.0]], 1)",
             "CALL paimon.sys.vector_search('default.multi_vector_sql', 'chunks', \
              '[[1.0, 0.0], [0.0, 1.0]]', 1, 'id')",
         ] {

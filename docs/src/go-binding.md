@@ -325,6 +325,39 @@ if err := catalog.CreateTable(id, schemaJSON, true); err != nil {
 
 Open the new table with `catalog.GetTable(id)`.
 
+## Altering a Table
+
+Pass the ordered JSON array from the Paimon REST alter-table request's
+`changes` field. For example, to widen an existing column while preserving
+its nullability:
+
+```go
+changes := []byte(`[{"action":"updateColumnType","fieldNames":["amount"],"newDataType":"BIGINT","keepNullability":true}]`)
+if err := catalog.AlterTable(id, changes, false); err != nil {
+    log.Fatal(err)
+}
+```
+
+The binding submits all changes in one Rust catalog call. Set the final
+argument to `true` to ignore a missing table. A missing column in an existing
+table still returns an error. Reopen the table with `GetTable` to use its
+updated schema.
+
+| Change | JSON action |
+| --- | --- |
+| Add, rename, or drop a top-level column | `addColumn`, `renameColumn`, `dropColumn` |
+| Change a column's type, nullability, or comment | `updateColumnType`, `updateColumnNullability`, `updateColumnComment` |
+| Move a column to the first or last position, or before or after another column | `updateColumnPosition` |
+| Set or remove a mutable table option | `setOption`, `removeOption` |
+| Set the table comment, or clear it with JSON null | `updateComment` |
+
+Type changes must be supported by the catalog. For example, a regular
+`INT` column can widen to `BIGINT`. With the filesystem catalog, changing
+a nullable column to `NOT NULL` requires setting the table option
+`alter-column-null-to-not-null.disabled` to `false` before the change.
+This version has no action for changing a column default or dropping the
+primary key.
+
 ## Managing Tags
 
 Catalog tags pin table snapshots. Pass `nil` to tag the latest snapshot, then

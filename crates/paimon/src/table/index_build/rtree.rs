@@ -16,55 +16,29 @@
 // under the License.
 
 //! Build immutable spatial files from the same snapshot-pinned DE stream as other scalar indexes.
-use super::{error, IndexFileWriter};
-use crate::io::FileWrite;
+use super::{error, IndexPayload};
+use crate::io::{FileWrite, OutputFile};
 use crate::rtree::{RTreeIndexOptions, RTreeIndexWriter, RTreeOutput};
-use crate::spec::{GlobalIndexMeta, IndexFileMeta};
-use crate::table::index_file_path::{new_global_index_file_name, IndexFileLocation};
-use crate::table::{ArrowRecordBatchStream, RowRange, Table};
+use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::{Error, Result};
-use arrow_array::{Array, BinaryArray, Int64Array};
+use arrow_array::{BinaryArray, Int64Array};
 use futures::TryStreamExt;
 use std::io;
 
-struct ShardOutput<'a> {
-    table: &'a Table,
-    shard: GlobalIndexMeta,
-    files: Vec<IndexFileWriter>,
-}
-
 #[async_trait::async_trait]
-impl RTreeOutput for &mut ShardOutput<'_> {
+impl RTreeOutput for OutputFile {
     async fn create(&mut self) -> io::Result<(String, Box<dyn FileWrite>)> {
-        let name = new_global_index_file_name("rtree");
-        let file = IndexFileWriter::new(
-            self.table,
-            "rtree",
-            name.clone(),
-            IndexFileLocation::Global {
-                table_path: self.table.location().trim_end_matches('/'),
-            },
-            "",
-            self.shard.clone(),
-        )
-        .await
-        .map_err(io::Error::other)?;
-        let output = self
-            .table
-            .file_io()
-            .new_output(&file.path)
-            .map_err(io::Error::other)?;
-        self.files.push(file);
-        Ok((name, output.writer().await.map_err(io::Error::other)?))
+        let writer = self.writer().await.map_err(io::Error::other)?;
+        Ok((self.location().to_owned(), writer))
     }
 }
 
-async fn write_files_inner(
-    batches: &mut ArrowRecordBatchStream,
-    range: &RowRange,
-    output: &mut ShardOutput<'_>,
+pub(in crate::table) async fn write_payload(
+    mut batches: ArrowRecordBatchStream,
+    output: OutputFile,
+    range: RowRange,
     options: &RTreeIndexOptions,
-) -> Result<Vec<crate::rtree::RTreeFileMeta>> {
+) -> Result<Option<IndexPayload>> {
     let mut writer = RTreeIndexWriter::new(output, options.clone()).map_err(error)?;
     let mut next = 0;
     while let Some(batch) = batches.try_next().await? {
@@ -99,46 +73,18 @@ async fn write_files_inner(
             next += 1;
         }
     }
-    if next != super::row_count(range)? {
+    if next != super::row_count(&range)? {
         return Err(Error::DataInvalid {
             message: format!("R-tree shard has {next} rows in range {range:?}"),
             source: None,
         });
     }
-    writer.finish().await.map_err(error)
-}
-
-pub(in crate::table) async fn write_files(
-    table: &Table,
-    mut batches: ArrowRecordBatchStream,
-    range: RowRange,
-    shard: GlobalIndexMeta,
-    options: &RTreeIndexOptions,
-) -> Result<Vec<IndexFileMeta>> {
-    let mut output = ShardOutput {
-        table,
-        shard,
-        files: Vec::new(),
-    };
-    let files = match write_files_inner(&mut batches, &range, &mut output, options).await {
-        Ok(files) => files,
-        Err(error) => {
-            for file in output.files {
-                let _ = table.file_io().delete_file(&file.path).await;
-            }
-            return Err(error);
-        }
-    };
-    Ok(output
-        .files
-        .into_iter()
-        .zip(files)
-        .map(|(file, written)| {
-            let mut meta = file.meta;
-            meta.row_count = written.row_count as i64;
-            meta.file_size = written.file_size as i64;
-            meta.global_index_meta.as_mut().unwrap().index_meta = Some(written.header.to_vec());
-            meta
-        })
-        .collect())
+    Ok(writer
+        .finish()
+        .await
+        .map_err(error)?
+        .map(|file| IndexPayload {
+            row_count: next,
+            index_meta: file.footer.to_vec(),
+        }))
 }

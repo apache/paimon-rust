@@ -25,7 +25,6 @@ pub(crate) const PARTITION_ROW_COUNT_OPTION: &str = "fm-index.partition-row-coun
 pub(crate) const SA_SAMPLE_RATE_OPTION: &str = "fm-index.sa-sample-rate";
 pub(crate) const COMPRESSION_OPTION: &str = "fm-index.compression";
 pub(crate) const COMPRESSION_LEVEL_OPTION: &str = "fm-index.compression-level";
-pub(crate) const READ_CACHE_SIZE_OPTION: &str = "fm-index.read-cache-size";
 pub(crate) const DEMAND_PAGE_SIZE_OPTION: &str = "fm-index.demand-page-size";
 pub(crate) const LOCATE_COST_RATIO_OPTION: &str = "fm-index.locate-cost-ratio";
 
@@ -65,11 +64,6 @@ impl FMOptions {
             .map_err(|error| invalid_option(error.to_string()))?;
 
         let read = FMReadOptions {
-            cache_size: parse_memory(
-                options,
-                READ_CACHE_SIZE_OPTION,
-                FMReadOptions::default().cache_size,
-            )?,
             demand_page_size: parse_memory(
                 options,
                 DEMAND_PAGE_SIZE_OPTION,
@@ -185,7 +179,6 @@ mod tests {
             (SA_SAMPLE_RATE_OPTION.to_string(), "8".to_string()),
             (COMPRESSION_OPTION.to_string(), "NONE".to_string()),
             (COMPRESSION_LEVEL_OPTION.to_string(), "3".to_string()),
-            (READ_CACHE_SIZE_OPTION.to_string(), "1mb".to_string()),
             (DEMAND_PAGE_SIZE_OPTION.to_string(), "64kb".to_string()),
             (LOCATE_COST_RATIO_OPTION.to_string(), "0.25".to_string()),
         ]);
@@ -200,7 +193,6 @@ mod tests {
                     compression_level: 3,
                 },
                 read: FMReadOptions {
-                    cache_size: 1024 * 1024,
                     demand_page_size: 64 * 1024,
                     locate_cost_ratio: 0.25,
                 },
@@ -214,7 +206,6 @@ mod tests {
             (PARTITION_SIZE_OPTION, "1"),
             (PARTITION_ROW_COUNT_OPTION, "0"),
             (SA_SAMPLE_RATE_OPTION, "3"),
-            (READ_CACHE_SIZE_OPTION, "-1"),
             (DEMAND_PAGE_SIZE_OPTION, "1kb"),
             (LOCATE_COST_RATIO_OPTION, "NaN"),
             (LOCATE_COST_RATIO_OPTION, "1.1"),

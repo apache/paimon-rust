@@ -29,6 +29,7 @@ header:
     - "crates/paimon/tests/**/*.json"
     - "crates/paimon/testdata/**"
     - "bindings/go/tests/testdata/**"
+    - "third-party-licenses/i_key_sort-0.10.3.LICENSE"
     - "third-party-licenses/jieba-rs-0.10.3.LICENSE"
     - "third-party-licenses/openssl-1.1.1.LICENSE"
     - "**/go.sum"

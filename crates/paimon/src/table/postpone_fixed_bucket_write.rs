@@ -39,6 +39,13 @@ pub struct PostponeFixedBucketTableWrite {
 }
 
 impl PostponeFixedBucketTableWrite {
+    /// Select or reorder the columns supplied to a sparse-update table.
+    pub fn with_write_type(&mut self, columns: Vec<String>) -> Result<&mut Self> {
+        self.ensure_writable()?;
+        self.inner.with_write_type(columns)?;
+        Ok(self)
+    }
+
     /// Configure the Blob consumer before accepting input, including input
     /// buffered for automatic bucket planning. Primary-key writers do not call
     /// this consumer, just as for ordinary TableWrite.

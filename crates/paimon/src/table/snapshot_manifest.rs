@@ -17,7 +17,30 @@
 
 use super::partition_filter::PartitionFilter;
 use super::SnapshotManager;
-use crate::spec::{merge_active_entries, Manifest, ManifestEntry, ManifestList, Snapshot};
+use crate::spec::{
+    merge_active_entries, Manifest, ManifestEntry, ManifestFileMeta, ManifestList, Snapshot,
+};
+
+impl SnapshotManager {
+    /// Like Java's ManifestList.readDataManifests, keep the lists in base-then-delta order.
+    pub(crate) async fn read_data_manifests(
+        &self,
+        snapshot: &Snapshot,
+    ) -> crate::Result<Vec<ManifestFileMeta>> {
+        let base = self.manifest_path(snapshot.base_manifest_list());
+        let delta = self.manifest_path(snapshot.delta_manifest_list());
+        let (mut manifests, changes) = futures::try_join!(
+            ManifestList::read_with_size(self.file_io(), &base, snapshot.base_manifest_list_size()),
+            ManifestList::read_with_size(
+                self.file_io(),
+                &delta,
+                snapshot.delta_manifest_list_size()
+            ),
+        )?;
+        manifests.extend(changes);
+        Ok(manifests)
+    }
+}
 
 /// Read active metadata without read-side bucket, level, column, or index pruning.
 /// Partition mutations must also see pending files and dedicated column files.
@@ -28,21 +51,20 @@ pub(super) async fn read_snapshot_entries(
 ) -> crate::Result<Vec<ManifestEntry>> {
     let file_io = manager.file_io();
     let mut entries = Vec::new();
-    for list in [
-        snapshot.base_manifest_list(),
-        snapshot.delta_manifest_list(),
-    ] {
-        for manifest in ManifestList::read(file_io, &manager.manifest_path(list)).await? {
-            for entry in
-                Manifest::read(file_io, &manager.manifest_path(manifest.file_name())).await?
-            {
-                if let Some(filter) = partition_filter {
-                    if !filter.matches_entry(entry.partition())? {
-                        continue;
-                    }
+    for manifest in manager.read_data_manifests(snapshot).await? {
+        for entry in Manifest::read_with_size(
+            file_io,
+            &manager.manifest_path(manifest.file_name()),
+            Some(manifest.file_size()),
+        )
+        .await?
+        {
+            if let Some(filter) = partition_filter {
+                if !filter.matches_entry(entry.partition())? {
+                    continue;
                 }
-                entries.push(entry);
             }
+            entries.push(entry);
         }
     }
     Ok(merge_active_entries(entries))

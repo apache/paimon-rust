@@ -18,6 +18,7 @@
 //! Verify that active global indexes still describe the indexed column values.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::centroid_index::{self, Generation};
 use super::data_evolution_fields::project_by_paths;
@@ -28,7 +29,10 @@ use super::{DataSplit, RowRange, Table};
 use crate::spec::{
     BinaryRow, DataEvolutionIndexSourceMeta, DataField, DataFileMeta, FileKind,
     GlobalIndexColumnUpdateAction, IndexManifest, IndexManifestEntry, ManifestEntry, Snapshot,
+    TableSchema,
 };
+
+type RefreshKey<'a> = (&'a [u8], i32);
 
 /// Find complete centroid groups to replace during a range build under IGNORE.
 pub(super) async fn stale_centroid_groups(
@@ -64,53 +68,151 @@ pub(super) async fn stale_centroid_groups(
             .or_insert(earliest);
         checks.push((key, group, ranges));
     }
-    if checks.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut schemas = HashMap::new();
-    let mut files = HashMap::<_, Vec<_>>::new();
-    for entry in data.iter().filter(|entry| *entry.kind() == FileKind::Add) {
-        let key = (
-            refresh_partition_key(partitioned, entry.partition()),
-            entry.bucket(),
-        );
-        let file = entry.file();
-        if file.first_row_id.is_none()
-            || baselines
-                .get(&key)
-                .is_none_or(|earliest| file.max_sequence_number <= *earliest)
-        {
-            continue;
-        }
-        if file.schema_id != table.schema().id() {
-            if let std::collections::hash_map::Entry::Vacant(slot) = schemas.entry(file.schema_id) {
-                slot.insert(table.schema_manager().schema(file.schema_id).await?);
-            }
-        }
-        files.entry(key).or_default().push(file);
-    }
-    let lookups: HashMap<_, _> = files
-        .into_iter()
-        .map(|(key, files)| (key, FileRangeLookup::new(files)))
-        .collect();
+    let files = RefreshFiles::load(table, data, &baselines).await?;
     let mut stale = Vec::new();
     for (key, group, ranges) in checks {
-        let Some(lookup) = lookups.get(&key).and_then(|files| files.ranges.as_ref()) else {
-            continue;
-        };
-        if ranges.into_iter().any(|(range, baseline)| {
-            !lookup.all_overlapping(range.from(), range.to(), &mut |file| {
-                let schema = schemas
-                    .get(&file.schema_id)
-                    .map_or(table.schema(), |schema| schema.as_ref());
-                file.max_sequence_number <= baseline
-                    || file_columns_unchanged(file, schema, &[field], baseline, true)
-            })
+        if ranges.iter().any(|(range, baseline)| {
+            files.range_was_updated(table.schema(), key, range, *baseline, field)
         }) {
             stale.extend(group.files.into_iter().cloned());
         }
     }
     Ok(stale)
+}
+
+/// Find R-tree files whose indexed column was updated after their build snapshot.
+/// Files without a Data Evolution source snapshot need an explicit drop and rebuild.
+pub(super) async fn stale_rtree_files(
+    table: &Table,
+    data: &[ManifestEntry],
+    entries: &[&IndexManifestEntry],
+    field: &DataField,
+) -> crate::Result<HashSet<String>> {
+    if entries.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let partitioned = !table.schema().partition_keys().is_empty();
+    // A partition-filtered build must ignore source metadata outside its input.
+    let active_groups: HashSet<_> = data
+        .iter()
+        .filter(|entry| *entry.kind() == FileKind::Add)
+        .map(|entry| {
+            (
+                refresh_partition_key(partitioned, entry.partition()),
+                entry.bucket(),
+            )
+        })
+        .collect();
+    let mut baselines = HashMap::<_, i64>::new();
+    let mut checks = Vec::new();
+    for entry in entries {
+        let key = (
+            refresh_partition_key(partitioned, &entry.partition),
+            entry.bucket,
+        );
+        if !active_groups.contains(&key) {
+            continue;
+        }
+        let Some(meta) = entry.index_file.global_index_meta.as_ref() else {
+            continue;
+        };
+        let Some(source) = meta
+            .source_meta
+            .as_deref()
+            .filter(|source| DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(source)))
+        else {
+            continue;
+        };
+        let baseline = DataEvolutionIndexSourceMeta::deserialize(source)?.scan_snapshot_id();
+        baselines
+            .entry(key)
+            .and_modify(|earliest| *earliest = (*earliest).min(baseline))
+            .or_insert(baseline);
+        let range = RowRange::new(meta.row_range_start, meta.row_range_end);
+        checks.push((key, &entry.index_file.file_name, range, baseline));
+    }
+    let files = RefreshFiles::load(table, data, &baselines).await?;
+    let mut stale = HashSet::new();
+    for (key, name, range, baseline) in checks {
+        if files.range_was_updated(table.schema(), key, &range, baseline, field) {
+            stale.insert(name.clone());
+        }
+    }
+    Ok(stale)
+}
+
+/// Source files newer than at least one index in their partition and bucket.
+struct RefreshFiles<'a> {
+    by_group: HashMap<RefreshKey<'a>, FileRangeLookup<'a>>,
+    schemas: HashMap<i64, Arc<TableSchema>>,
+}
+
+impl<'a> RefreshFiles<'a> {
+    async fn load(
+        table: &Table,
+        data: &'a [ManifestEntry],
+        baselines: &HashMap<RefreshKey<'_>, i64>,
+    ) -> crate::Result<Self> {
+        let mut schemas = HashMap::new();
+        let mut files = HashMap::<_, Vec<_>>::new();
+        if !baselines.is_empty() {
+            let partitioned = !table.schema().partition_keys().is_empty();
+            for entry in data.iter().filter(|entry| *entry.kind() == FileKind::Add) {
+                let key = (
+                    refresh_partition_key(partitioned, entry.partition()),
+                    entry.bucket(),
+                );
+                let file = entry.file();
+                if file.first_row_id.is_none()
+                    || baselines
+                        .get(&key)
+                        .is_none_or(|earliest| file.max_sequence_number <= *earliest)
+                {
+                    continue;
+                }
+                if file.schema_id != table.schema().id() {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        schemas.entry(file.schema_id)
+                    {
+                        slot.insert(table.schema_manager().schema(file.schema_id).await?);
+                    }
+                }
+                files.entry(key).or_default().push(file);
+            }
+        }
+        Ok(Self {
+            by_group: files
+                .into_iter()
+                .map(|(key, files)| (key, FileRangeLookup::new(files)))
+                .collect(),
+            schemas,
+        })
+    }
+
+    fn range_was_updated(
+        &self,
+        schema: &TableSchema,
+        key: RefreshKey<'_>,
+        range: &RowRange,
+        baseline: i64,
+        field: &DataField,
+    ) -> bool {
+        let Some(lookup) = self
+            .by_group
+            .get(&key)
+            .and_then(|files| files.ranges.as_ref())
+        else {
+            return false;
+        };
+        !lookup.all_overlapping(range.from(), range.to(), &mut |file| {
+            let file_schema = self
+                .schemas
+                .get(&file.schema_id)
+                .map_or(schema, Arc::as_ref);
+            file.max_sequence_number <= baseline
+                || file_columns_unchanged(file, file_schema, &[field], baseline, true)
+        })
+    }
 }
 
 fn centroid_source_ranges(group: &Generation<'_>) -> crate::Result<Vec<(RowRange, i64)>> {
@@ -534,6 +636,87 @@ mod tests {
             value_stats_cols: None,
             column_max_sequence_numbers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn rtree_refresh_only_checks_selected_partitions() {
+        use crate::catalog::Identifier;
+        use crate::io::FileIOBuilder;
+        use crate::spec::{GeometryType, GlobalIndexMeta, IndexFileMeta};
+
+        let schema = PaimonSchema::builder()
+            .column(
+                "geom",
+                PaimonType::Geometry(GeometryType::new("EPSG:3857").unwrap()),
+            )
+            .column("part", PaimonType::Int(IntType::new()))
+            .partition_keys(vec!["part"])
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "spatial_refresh"),
+            "memory:/rtree-refresh-partition".into(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        let partition = |id| {
+            let mut row = BinaryRowBuilder::new(1);
+            row.write_int(0, id);
+            row.build().to_serialized_bytes()
+        };
+        let index = |part, name: &str, source| IndexManifestEntry {
+            kind: FileKind::Add,
+            partition: partition(part),
+            bucket: 0,
+            version: 1,
+            index_file: IndexFileMeta {
+                index_type: "rtree".into(),
+                file_name: name.into(),
+                file_size: 0,
+                row_count: 1,
+                deletion_vectors_ranges: None,
+                external_path: None,
+                global_index_meta: Some(GlobalIndexMeta {
+                    row_range_start: 0,
+                    row_range_end: 0,
+                    index_field_id: table.schema().fields()[0].id(),
+                    extra_field_ids: None,
+                    source_meta: Some(source),
+                    index_meta: None,
+                }),
+            },
+        };
+        let indexes = [
+            index(
+                1,
+                "target",
+                DataEvolutionIndexSourceMeta::new(1).unwrap().serialize(),
+            ),
+            index(2, "unselected", b"DEIX".to_vec()),
+        ];
+        let mut update = test_file("changed.parquet", 0, 0);
+        update.max_sequence_number = 2;
+        let filtered = [ManifestEntry::new(
+            FileKind::Add,
+            partition(1),
+            0,
+            1,
+            update,
+            2,
+        )];
+
+        assert_eq!(
+            stale_rtree_files(
+                &table,
+                &filtered,
+                &[&indexes[0], &indexes[1]],
+                &table.schema().fields()[0]
+            )
+            .await
+            .unwrap(),
+            HashSet::from(["target".to_owned()])
+        );
     }
 
     #[test]

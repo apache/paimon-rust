@@ -251,9 +251,9 @@ orc-rust@0.9.0		X
 ordered-float@5.3.0											X							
 ordered-multimap@0.7.3											X							
 ownedbytes@0.9.0											X							
-paimon@0.6.0		X																
+paimon@0.7.0		X																
 paimon-ftindex-core@0.2.0		X																
-paimon-integration-tests@0.6.0		X																
+paimon-integration-tests@0.7.0		X																
 paimon-mosaic-core@0.3.0		X																
 paimon-vindex-core@0.6.0		X																
 parquet@59.3.3		X																
@@ -328,7 +328,7 @@ serde@1.0.229		X									X
 serde_bytes@0.11.19		X									X							
 serde_core@1.0.229		X									X							
 serde_derive@1.0.229		X									X							
-serde_json@1.0.151		X									X							
+serde_json@1.0.157		X									X							
 serde_repr@0.1.21		X									X							
 serde_urlencoded@0.7.1		X									X							
 serde_with@3.21.0		X									X							

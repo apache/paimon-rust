@@ -23,7 +23,7 @@ use crate::table::vector_read::BatchVectorRead;
 use crate::table::vector_scan::{PlanContext, VectorScan};
 use crate::table::vector_search_common::{add_filter, validate_partition_filter};
 use crate::table::Table;
-use crate::vector_search::GlobalIndexResult;
+use crate::vector_search::{GlobalIndexResult, VectorDistanceRange, VectorSearchTarget};
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ pub struct BatchVectorSearchBuilder<'a> {
     vector_column: Option<String>,
     query_vectors: Option<Vec<Vec<f32>>>,
     limit: Option<usize>,
+    distance_range: Option<VectorDistanceRange>,
     options: HashMap<String, String>,
     filter: Option<Predicate>,
     include_row_ids: Option<Arc<RoaringTreemap>>,
@@ -46,6 +47,7 @@ impl<'a> BatchVectorSearchBuilder<'a> {
             vector_column: None,
             query_vectors: None,
             limit: None,
+            distance_range: None,
             options: HashMap::new(),
             filter: None,
             include_row_ids: None,
@@ -65,6 +67,16 @@ impl<'a> BatchVectorSearchBuilder<'a> {
 
     pub fn with_limit(&mut self, limit: usize) -> &mut Self {
         self.limit = Some(limit);
+        self
+    }
+
+    /// Search a single-vector column by inclusive distance bounds. Without
+    /// `with_limit`, materialize every match. With a limit, rank only matches
+    /// inside the range and retain the best K per query.
+    /// For DE tables set the range before `new_scan` so planning includes
+    /// eligible raw sources. Endpoints can change between range reads.
+    pub fn with_distance_range(&mut self, range: VectorDistanceRange) -> &mut Self {
+        self.distance_range = Some(range);
         self
     }
 
@@ -124,7 +136,7 @@ impl<'a> BatchVectorSearchBuilder<'a> {
             None,
             self.prepared_filter.as_ref(),
         )
-        .map(|scan| scan.with_options(&self.options))
+        .map(|scan| scan.with_options(&self.options, self.distance_range.is_some()))
     }
 
     /// Create an owned batch reader; result i belongs to input query i.
@@ -145,14 +157,12 @@ impl<'a> BatchVectorSearchBuilder<'a> {
             .ok_or_else(|| crate::Error::ConfigInvalid {
                 message: "Query vectors must be set via with_query_vectors()".to_string(),
             })?;
-        let limit = self.limit.ok_or_else(|| crate::Error::ConfigInvalid {
-            message: "Limit must be set via with_limit()".to_string(),
-        })?;
+        let target = VectorSearchTarget::new(self.limit, self.distance_range)?;
         let query_refs: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
         BatchVectorRead::new(
             self.table,
             &query_refs,
-            limit,
+            target,
             &self.options,
             self.filter.as_ref(),
             None,

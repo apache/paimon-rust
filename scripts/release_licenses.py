@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -148,6 +149,19 @@ COMMON_MIT_CORRECTIONS = (
         license_path="LICENSE",
         license_name="MIT License (Tantivy workspace)",
         anchor="mit-tantivy-workspace",
+    ),
+)
+
+PYTHON_MIT_CORRECTIONS = (
+    *COMMON_MIT_CORRECTIONS,
+    LicenseCorrection(
+        crates=("i_key_sort",),
+        license_crate="i_key_sort",
+        license_path="third-party-licenses/i_key_sort-0.10.3.LICENSE",
+        license_name="MIT License (iKeySort workspace)",
+        anchor="mit-i-key-sort-workspace",
+        license_from_repository=True,
+        expected_versions=(("i_key_sort", "0.10.3"),),
     ),
 )
 
@@ -274,7 +288,17 @@ def verify_cargo_about(root: Path) -> None:
         )
 
 
+def cargo_features(root: Path, report: Report) -> list[str]:
+    """Use the same feature set for the wheel, its license texts and its NOTICE."""
+    if report.component != "python":
+        return []
+    with (root / report.manifest).with_name("pyproject.toml").open("rb") as source:
+        features = tomllib.load(source)["tool"]["maturin"].get("features", [])
+    return ["--features", " ".join(features)] if features else []
+
+
 def cargo_metadata(root: Path, report: Report) -> dict:
+    features = cargo_features(root, report)
     output = subprocess.check_output(
         [
             "cargo",
@@ -286,6 +310,7 @@ def cargo_metadata(root: Path, report: Report) -> dict:
             report.manifest,
             "--filter-platform",
             report.target,
+            *features,
         ],
         cwd=root,
         text=True,
@@ -300,6 +325,7 @@ def cargo_metadata(root: Path, report: Report) -> dict:
             report.manifest,
             "--target",
             report.target,
+            *features,
             "--edges",
             "normal",
             "--prefix",
@@ -334,6 +360,7 @@ def generate_base_report(root: Path, report: Report, output: Path) -> str:
             report.manifest,
             "--target",
             report.target,
+            *cargo_features(root, report),
             "--output-file",
             str(output),
             str(root / "about.hbs"),
@@ -593,7 +620,11 @@ def complete_report(
         root, base_report, metadata, ALLOC_PLACEHOLDER, ALLOC_CORRECTIONS
     )
     result = replace_placeholder_entry(
-        root, result, metadata, MIT_PLACEHOLDER, COMMON_MIT_CORRECTIONS
+        root,
+        result,
+        metadata,
+        MIT_PLACEHOLDER,
+        PYTHON_MIT_CORRECTIONS if report.component == "python" else COMMON_MIT_CORRECTIONS,
     )
 
     for placeholder in LICENSE_PLACEHOLDERS:

@@ -42,6 +42,32 @@ fn version_snapshot(id: i64) -> Value {
 }
 
 #[tokio::test]
+async fn commit_forwards_optional_table_and_base_snapshot_uuids_once() {
+    let id = Identifier::new("db", "t$branch_dev");
+    let snapshot = serde_json::from_value(version_snapshot(8)).unwrap();
+    for table_id in [None, Some("table-uuid")] {
+        for base in [None, Some("base-uuid")] {
+            let ctx = TestCatalog::new(vec![(StatusCode::OK, json!({"success": false}))]).await;
+            assert!(!ctx
+                .api
+                .commit_snapshot(&id, table_id, base, &snapshot, &[])
+                .await
+                .unwrap());
+            let requests = ctx.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::POST);
+            assert_eq!(
+                requests[0].body,
+                Some(json!({
+                    "tableId": table_id, "baseSnapshotUuid": base,
+                    "snapshot": snapshot, "statistics": [],
+                }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn rollback_instants_and_optional_guards_match_java() {
     use paimon::table::Instant;
     for instant in [Instant::snapshot(7), Instant::tag("release /一")] {
@@ -611,7 +637,9 @@ async fn branch_mutations_ignore_success_response_bodies() {
 async fn branch_listing_retries_only_retryable_statuses() {
     for status in [
         StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_GATEWAY,
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
     ] {
         let ctx = TestCatalog::new(vec![
             (
@@ -631,14 +659,14 @@ async fn branch_listing_retries_only_retryable_statuses() {
         assert_eq!(ctx.requests().len(), 2);
     }
     let ctx = TestCatalog::new(vec![(
-        StatusCode::BAD_GATEWAY,
-        json!({"code": 502, "message": "gateway failed"}),
+        StatusCode::BAD_REQUEST,
+        json!({"code": 400, "message": "invalid request"}),
     )])
     .await;
     assert!(matches!(
         ctx.catalog.list_branches(&Identifier::new("db", "t")).await,
         Err(Error::RestApi {
-            source: RestError::Unexpected { code: 502, .. }
+            source: RestError::BadRequest { .. }
         })
     ));
     assert_eq!(ctx.requests().len(), 1);
@@ -649,7 +677,9 @@ async fn branch_mutations_do_not_retry_temporary_failures() {
     let id = Identifier::new("db", "t");
     for status in [
         StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_GATEWAY,
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
     ] {
         let ctx = TestCatalog::new(vec![
             (

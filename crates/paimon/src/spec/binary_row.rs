@@ -885,38 +885,44 @@ pub fn deserialize_binary_array_str(data: &[u8]) -> crate::Result<Vec<String>> {
 /// slots after the header, so the layout differs from the 8-byte slots the
 /// `bigint` and pointer forms use.
 pub(crate) fn deserialize_binary_array_int(data: &[u8]) -> crate::Result<Vec<i32>> {
+    binary_array_4_byte_elements(data, "int")?
+        .map(|slot| {
+            slot.map(i32::from_le_bytes)
+                .ok_or_else(|| bin_arr_err("int element must not be null"))
+        })
+        .collect()
+}
+
+/// Read the nullable little-endian values in a Java `array<float>`.
+pub(crate) fn deserialize_binary_array_float(
+    data: &[u8],
+) -> crate::Result<impl Iterator<Item = Option<f32>> + '_> {
+    Ok(binary_array_4_byte_elements(data, "float")?.map(|slot| slot.map(f32::from_le_bytes)))
+}
+
+fn binary_array_4_byte_elements<'a>(
+    data: &'a [u8],
+    kind: &str,
+) -> crate::Result<impl Iterator<Item = Option<[u8; 4]>> + 'a> {
     let n = read_binary_array_len(data)?;
     let header = binary_array_header(n);
-    // Bound the count against the buffer before multiplying it, so a forged one
-    // cannot wrap the offset arithmetic below -- the reason
-    // `check_binary_array_fits` is written the way it is, which this cannot use
-    // because it assumes the 8-byte slot width.
+    // Check the count against the buffer before multiplying it.
     if n > data.len().saturating_sub(header) / 4 {
-        return Err(bin_arr_err(
-            "int array element region exceeds buffer length",
-        ));
+        return Err(bin_arr_err(&format!(
+            "{kind} array element region exceeds buffer length"
+        )));
     }
-    // An int array has no variable-length part, so the writer's own size is the
-    // fixed region rounded up to a word -- exactly, not at least. Requiring the
-    // equality rejects both an unpadded region and trailing bytes, neither of
-    // which the writer can emit.
-    if round_to_word(header + n * 4) != data.len() {
-        return Err(bin_arr_err(
-            "int array size is not its word-padded fixed region",
-        ));
+    let end = header + n * 4;
+    if round_to_word(end) != data.len() {
+        return Err(bin_arr_err(&format!(
+            "{kind} array size is not its word-padded fixed region"
+        )));
     }
-    let mut out = Vec::with_capacity(n);
-    for k in 0..n {
-        if data.get(4 + k / 8).is_some_and(|b| b & (1 << (k % 8)) != 0) {
-            return Err(bin_arr_err("int element must not be null"));
-        }
-        let eo = header + k * 4;
-        let slot = data
-            .get(eo..eo + 4)
-            .ok_or_else(|| bin_arr_err("int element slot out of range"))?;
-        out.push(i32::from_le_bytes(slot.try_into().unwrap()));
-    }
-    Ok(out)
+    let (slots, _) = data[header..end].as_chunks::<4>();
+    Ok(slots.iter().enumerate().map(|(i, slot)| {
+        let is_null = data[4 + i / 8] & (1 << (i % 8)) != 0;
+        (!is_null).then_some(*slot)
+    }))
 }
 
 /// Read a `BinaryArray` whose elements are rows, returning each element's raw

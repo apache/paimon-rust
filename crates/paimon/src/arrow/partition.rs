@@ -137,7 +137,13 @@ fn timestamp_array(
             }
         }
         4..=6 => {
-            let value = millis * 1_000 + (nanos as i64) / 1_000;
+            let ticks = i128::from(millis) * 1_000 + i128::from(nanos) / 1_000;
+            let value = i64::try_from(ticks).map_err(|_| Error::DataInvalid {
+                message: format!(
+                    "Timestamp {millis} ms + {nanos} ns is outside the Arrow microsecond range"
+                ),
+                source: None,
+            })?;
             let array = TimestampMicrosecondArray::from(vec![Some(value); num_rows]);
             match timezone {
                 Some(tz) => Arc::new(array.with_timezone(tz)),
@@ -145,7 +151,15 @@ fn timestamp_array(
             }
         }
         7..=9 => {
-            let value = millis * 1_000_000 + (nanos as i64);
+            // Paimon timestamps span years 0001-9999, which needs more than 64
+            // bits once scaled to nanoseconds.
+            let ticks = i128::from(millis) * 1_000_000 + i128::from(nanos);
+            let value = i64::try_from(ticks).map_err(|_| Error::DataInvalid {
+                message: format!(
+                    "Timestamp {millis} ms + {nanos} ns is outside the Arrow nanosecond range"
+                ),
+                source: None,
+            })?;
             let array = TimestampNanosecondArray::from(vec![Some(value); num_rows]);
             match timezone {
                 Some(tz) => Arc::new(array.with_timezone(tz)),
@@ -211,5 +225,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nanosecond_partition_timestamps_outside_i64_report_an_error() {
+        // Year 9999 needs more than 64 bits once scaled to nanoseconds.
+        let ty = DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap());
+        let value = Datum::LocalZonedTimestamp {
+            millis: 253_402_300_799_999,
+            nanos: 999_999,
+        };
+        let partition = BinaryRow::from_datums(&[(Some(&value), &ty)]);
+
+        let error = partition_array(&partition, 0, &ty, 1).unwrap_err();
+        assert!(
+            matches!(error, Error::DataInvalid { .. }),
+            "unexpected error: {error:?}"
+        );
     }
 }

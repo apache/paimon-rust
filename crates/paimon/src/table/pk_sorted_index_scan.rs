@@ -22,6 +22,7 @@
 use super::global_index_scanner::{intersect_sorted_ranges, GlobalIndexScanner};
 use super::index_file_path::IndexFileLocation;
 use super::{merge_row_ranges, DataSplit, RowRange, Table};
+use crate::io::index_cache::IndexReadContext;
 use crate::spec::{
     should_read_pk_index_source, CoreOptions, DataField, DataFileMeta, FileKind,
     IndexManifestEntry, Predicate, PrimaryKeyIndexSourceMeta,
@@ -30,6 +31,7 @@ use crate::Result;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 const MAX_POSITION_RANGES: usize = 4096;
 
@@ -142,12 +144,12 @@ fn candidate(entry: &IndexManifestEntry, active: &[&DataFileMeta]) -> Option<(i3
     ))
 }
 
-fn plan_groups(
-    table: &Table,
+fn plan_groups<'a>(
+    table: &'a Table,
     splits: &[DataSplit],
     entries: &[IndexManifestEntry],
-    definitions: &[Definition],
-) -> (Vec<Group>, SourceGroups) {
+    definitions: &'a [Definition],
+) -> Evaluation<'a> {
     let mut buckets: BTreeMap<_, (Vec<&DataFileMeta>, &str)> = BTreeMap::new();
     for split in splits {
         let (files, _) = buckets
@@ -225,7 +227,14 @@ fn plan_groups(
             }
         }
     }
-    (groups, sources)
+    Evaluation {
+        table,
+        definitions,
+        groups,
+        sources,
+        // All bucket and level scanners share the catalog's index caches.
+        index_context: Arc::new(table.file_io().global_index_cache.context()),
+    }
 }
 
 impl Group {
@@ -234,11 +243,14 @@ impl Group {
         table: &Table,
         definition: &Definition,
         predicate: &Predicate,
+        index_context: &Arc<IndexReadContext>,
     ) -> Result<Option<Vec<RowRange>>> {
         if let Some((_, result)) = self.queries.iter().find(|(query, _)| query == predicate) {
             return Ok(result.clone());
         }
-        let result = self.evaluate(table, definition, predicate).await;
+        let result = self
+            .evaluate(table, definition, predicate, index_context)
+            .await;
         let ranges = match result {
             Ok(Some(ranges))
                 if ranges
@@ -265,20 +277,21 @@ impl Group {
         table: &Table,
         definition: &Definition,
         predicate: &Predicate,
+        index_context: &Arc<IndexReadContext>,
     ) -> Result<Option<Vec<RowRange>>> {
         if !self.opened {
             self.opened = true;
             let options = CoreOptions::new(&definition.options);
-            self.scanner = GlobalIndexScanner::create_with_fm_options(
+            self.scanner = GlobalIndexScanner::create_with_context(
                 table.file_io(),
                 table.location(),
                 options.global_index_thread_num()?,
                 options.btree_index_fallback_scan_max_size()?,
-                options.btree_index_data_block_cache_size()?,
                 options.bitmap_index_fallback_scan_max_size()?,
                 std::slice::from_ref(&self.entry),
                 table.schema().fields(),
                 crate::fm_index::FMReadOptions::default(),
+                Arc::clone(index_context),
             )?;
         }
         match &self.scanner {
@@ -293,6 +306,7 @@ struct Evaluation<'a> {
     definitions: &'a [Definition],
     groups: Vec<Group>,
     sources: SourceGroups,
+    index_context: Arc<IndexReadContext>,
 }
 
 impl Evaluation<'_> {
@@ -383,7 +397,7 @@ impl Evaluation<'_> {
         let group = &mut self.groups[group_id];
         let definition = &self.definitions[group.definition];
         Ok(group
-            .query(self.table, definition, predicate)
+            .query(self.table, definition, predicate, &self.index_context)
             .await?
             .map(|ranges| localize(&ranges, range)))
     }
@@ -459,16 +473,10 @@ pub(super) async fn refine(
             compatible.push(entry.clone());
         }
     }
-    let (groups, sources) = plan_groups(table, &splits, &compatible, definitions);
-    if groups.is_empty() {
+    let mut evaluation = plan_groups(table, &splits, &compatible, definitions);
+    if evaluation.groups.is_empty() {
         return Ok(splits);
     }
-    let mut evaluation = Evaluation {
-        table,
-        definitions,
-        groups,
-        sources,
-    };
     let predicate = Predicate::and(predicates.to_vec());
     let mut result = Vec::new();
     for split in splits {

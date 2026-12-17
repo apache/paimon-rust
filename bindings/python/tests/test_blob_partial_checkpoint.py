@@ -22,7 +22,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon_rust.data import VideoFrameDescriptor
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.mark.parametrize('video', [False, True], ids=['blob', 'video'])

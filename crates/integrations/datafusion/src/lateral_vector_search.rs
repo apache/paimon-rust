@@ -64,7 +64,7 @@ use paimon::table::{PreparedVectorSearchFilter, RowRange, Table};
 use paimon::vector_search::ScoredRowIds;
 use tokio::sync::OnceCell;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::vector_search::LateralVectorSearchTableProvider;
 
@@ -786,7 +786,9 @@ impl LateralVectorSearchExec {
                         Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
                     })
                     .await
-                    .map_err(to_datafusion_error)?;
+                    .map_err(|error| {
+                        to_datafusion_table_error(error, self.target_table.identifier())
+                    })?;
                 Some(prepared)
             }
             None => None,
@@ -807,7 +809,7 @@ impl LateralVectorSearchExec {
         let results = builder
             .execute()
             .await
-            .map_err(to_datafusion_error)?
+            .map_err(|error| to_datafusion_table_error(error, target_table.identifier()))?
             .into_iter()
             .map(|result| result.into_row_ids().map_err(to_datafusion_error))
             .collect::<DFResult<Vec<_>>>()?;

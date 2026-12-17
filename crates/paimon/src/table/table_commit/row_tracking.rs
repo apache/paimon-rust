@@ -61,6 +61,23 @@ pub(super) fn assign_row_tracking(
     entries: Vec<ManifestEntry>,
 ) -> Result<(Vec<ManifestEntry>, i64)> {
     let mut result = Vec::with_capacity(entries.len());
+    // Java RowTrackingCommitUtils reserves every preassigned ADD range before
+    // allocating IDs, even when a normal append precedes it in the same commit.
+    let mut first_row_id_start = first_row_id_start;
+    for entry in &entries {
+        if *entry.kind() != FileKind::Add {
+            continue;
+        }
+        if let Some(first) = entry.file().first_row_id {
+            let end = first.checked_add(entry.file().row_count).ok_or_else(|| {
+                crate::Error::DataInvalid {
+                    message: format!("Row ID range overflows for '{}'", entry.file().file_name),
+                    source: None,
+                }
+            })?;
+            first_row_id_start = first_row_id_start.max(end);
+        }
+    }
     let mut start = first_row_id_start;
     let mut blob_start_default = first_row_id_start;
     let mut blob_starts: HashMap<String, i64> = HashMap::new();
@@ -131,6 +148,9 @@ pub(super) fn assign_row_tracking(
                 entry = entry.with_first_row_id(start);
                 blob_start_default = start;
                 blob_starts.clear();
+                // Normal files can omit vector columns. Skip their rows before
+                // assigning the vector files belonging to this normal file.
+                vector_store_start = vector_store_start.max(start);
                 start += entry.file().row_count;
             }
         }

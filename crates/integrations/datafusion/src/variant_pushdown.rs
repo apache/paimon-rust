@@ -46,11 +46,13 @@ use paimon::spec::{
 };
 use paimon::table::Table;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
-use crate::table::{bucket_round_robin, datafusion_read_fields, PaimonTableProvider};
+use crate::table::{
+    bucket_round_robin, datafusion_arrow_schema, datafusion_read_fields, PaimonTableProvider,
+};
 
 #[derive(Debug)]
 pub(crate) struct RewriteVariantExtractions;
@@ -231,7 +233,7 @@ impl ExtensionPlanner for VariantExtractionExtensionPlanner {
         let scan = read_builder.new_scan();
         let plan = await_with_runtime(scan.plan())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, node.table.identifier()))?;
 
         let scan_stats = Some(plan.stats().clone());
         let splits = plan.into_splits();
@@ -384,8 +386,7 @@ fn build_projection_rewrite(
         .map(|filter| rewrite_variant_gets(filter.predicate.clone(), &accepted))
         .transpose()?;
 
-    let arrow_schema =
-        paimon::arrow::build_read_arrow_schema(&read_type).map_err(to_datafusion_error)?;
+    let arrow_schema = datafusion_arrow_schema(&read_type, provider.schema_force_view_types())?;
     let schema = Arc::new(DFSchema::try_from_qualified_schema(
         scan.table_name.clone(),
         arrow_schema.as_ref(),

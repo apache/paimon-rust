@@ -30,19 +30,20 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Column;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::{Expr, ExprSchemable};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{AssignmentTarget, TableFactor, Update};
 
+use futures::TryStreamExt;
 use paimon::spec::{CoreOptions, RowKind};
 use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
 use crate::merge_into::{
-    build_dml_selection_clause, build_partition_set_from_where, dml_table_alias,
-    extract_tracking_columns, is_delete_conflict, is_row_id_conflict, ok_result,
-    project_update_columns, quote_identifier, register_cow_target_table, retry_on_conflict,
-    validate_update_columns, TempTableTracker,
+    build_dml_selection_clause, dml_table_alias, extract_tracking_columns, is_delete_conflict,
+    is_row_id_conflict, ok_result, plan_data_evolution_rows, project_update_columns,
+    quote_identifier, register_cow_target_table, retry_on_conflict, validate_update_columns,
+    TempTableTracker,
 };
 use crate::primary_key_dml;
 use crate::sql_context::{normalize_schema_identifier, SQLContext};
@@ -95,6 +96,11 @@ pub(crate) async fn execute_update(
             "OUTPUT is not supported in UPDATE".into(),
         ));
     }
+    if let Some(clause) = update.or {
+        return Err(DataFusionError::NotImplemented(format!(
+            "{clause} is not supported in UPDATE"
+        )));
+    }
 
     let schema = table.schema();
     let core_options = CoreOptions::new(schema.options());
@@ -115,8 +121,7 @@ async fn execute_primary_key_update(
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     primary_key_dml::validate_table(table, "UPDATE")?;
-    if update.or.is_some()
-        || !update.optimizer_hints.is_empty()
+    if !update.optimizer_hints.is_empty()
         || !update.order_by.is_empty()
         || update.limit.is_some()
         || !matches!(&update.table.relation,
@@ -211,13 +216,7 @@ async fn execute_update_once(
     let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
     validate_update_columns(&columns, table.schema().fields())?;
 
-    // 2. Create the row-ID writer through the table write builder (validates preconditions)
-    let wb = table.new_write_builder();
-    let mut table_update = wb
-        .new_data_evolution_writer(columns.clone())
-        .map_err(to_datafusion_error)?;
-
-    // 3. Select the target rows with filtering, ordering, and limit.
+    // 2. Plan the target rows with filtering, ordering, and limit.
     let table_ref = update.table.to_string();
 
     let select_parts: Vec<String> =
@@ -238,12 +237,44 @@ async fn execute_update_once(
     let query_sql = format!(
         "SELECT {select_clause} FROM (SELECT * FROM {table_ref}{selection_clause}) AS {alias}"
     );
-    let batches = ctx.ctx().sql(&query_sql).await?.collect().await?;
+    let mut input = plan_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
+    let mut columns = columns;
+    let views = table.schema().core_options().blob_view_fields();
+    // Drop identity assignments after SQL name resolution. The partial writer
+    // leaves the reference untouched even when it currently resolves to NULL.
+    if let LogicalPlan::Projection(projection) = input.logical_plan() {
+        let mut expressions = projection.expr.iter().skip(1); // first column is _ROW_ID
+        let original_len = columns.len();
+        columns.retain(|name| {
+            let expr = expressions.next();
+            !views.contains(name)
+                || !expr.is_some_and(
+                    |expr| matches!(expr.clone().unalias(), Expr::Column(c) if c.name == *name),
+                )
+        });
+        if columns.len() != original_len {
+            let names = columns
+                .iter()
+                .map(|name| format!("__upd_{name}"))
+                .collect::<Vec<_>>();
+            let selected = std::iter::once("_ROW_ID")
+                .chain(names.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            input = input.select_columns(&selected)?;
+        }
+    }
+
+    // 3. Validate storage constraints before executing the query.
+    let wb = table.new_write_builder();
+    let mut table_update = wb
+        .new_data_evolution_writer(columns.clone())
+        .map_err(to_datafusion_error)?;
+    let batches = input.collect().await?;
 
     // 4. Project update columns (rename __upd_X → X)
     let total_count: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-    if total_count == 0 {
-        return ok_result(ctx.ctx(), 0);
+    if total_count == 0 || columns.is_empty() {
+        return ok_result(ctx.ctx(), total_count);
     }
 
     let update_batches = project_update_columns(&batches, &columns)?;
@@ -296,21 +327,12 @@ async fn execute_cow_update_once(
     let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
     validate_update_columns(&columns, table.schema().fields())?;
 
-    let table_ref = update.table.to_string();
-    let where_str = update.selection.as_ref().map(|e| e.to_string());
-    let partition_set =
-        build_partition_set_from_where(ctx, table, &table_ref, where_str.as_deref()).await?;
-
-    let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), partition_set)
+    let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), None)
         .await
         .map_err(to_datafusion_error)?;
 
     let mut temp_tracker = TempTableTracker::new(ctx);
-    let (has_data, cow_table_name) =
-        register_cow_target_table(ctx, table, &writer, &mut temp_tracker).await?;
-    if !has_data {
-        return ok_result(ctx.ctx(), 0);
-    }
+    let cow_table_name = register_cow_target_table(ctx, table, &writer, &mut temp_tracker)?;
 
     // The read schema permits runtime NULLs. Validate assignments against the
     // declared write schema before staging rewritten files.
@@ -322,17 +344,15 @@ async fn execute_cow_update_once(
         .collect::<Result<Vec<_>, _>>()?;
     let update_schema = Arc::new(target_schema.project(&update_indices)?);
 
-    let cow_target_name = cow_table_name;
-    let result = execute_cow_update_inner(
+    let total_count = execute_cow_update_inner(
         ctx.ctx(),
         update_schema,
         &exprs,
-        &cow_target_name,
+        &cow_table_name,
         update,
         &mut writer,
     )
-    .await;
-    let total_count = result?;
+    .await?;
 
     let messages = writer.prepare_commit().await.map_err(to_datafusion_error)?;
     if !messages.is_empty() {
@@ -380,18 +400,17 @@ async fn execute_cow_update_inner(
         "SELECT {select_clause} FROM \
          (SELECT * FROM {cow_table_name} AS {alias}{selection_clause}) AS {alias}"
     );
-    let join_result = ctx.sql(&query_sql).await?.collect().await?;
+    let mut batches = ctx.sql(&query_sql).await?.execute_stream().await?;
 
     let mut update_value_batches: Vec<RecordBatch> = Vec::new();
-    let mut batch_counter: usize = 0;
     let mut total_count: u64 = 0;
 
-    for batch in &join_result {
+    while let Some(batch) = batches.try_next().await? {
         if batch.num_rows() == 0 {
             continue;
         }
 
-        let (file_idx_col, row_offset_col) = extract_tracking_columns(batch)?;
+        let (file_idx_col, row_offset_col) = extract_tracking_columns(&batch)?;
 
         let mut upd_columns = Vec::with_capacity(update_schema.fields().len());
         for field in update_schema.fields() {
@@ -403,9 +422,8 @@ async fn execute_cow_update_inner(
         }
         let upd_batch = RecordBatch::try_new(Arc::clone(&update_schema), upd_columns)?;
 
-        let current_batch_idx = batch_counter;
+        let current_batch_idx = update_value_batches.len();
         update_value_batches.push(upd_batch);
-        batch_counter += 1;
 
         for row in 0..batch.num_rows() {
             let file_idx = file_idx_col.value(row) as usize;

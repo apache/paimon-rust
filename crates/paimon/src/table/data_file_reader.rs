@@ -106,13 +106,6 @@ struct TimedFileRead {
 
 #[async_trait::async_trait]
 impl FileRead for TimedFileRead {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        let start = Instant::now();
-        let result = self.inner.check_shared_metadata_access().await;
-        self.timing.add_file_read(start.elapsed());
-        result
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<bytes::Bytes> {
         let start = Instant::now();
         let result = self.inner.read(range).await;
@@ -126,10 +119,6 @@ impl FileRead for TimedFileRead {
 
     fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
         self.inner.file_format_metadata_cache()
-    }
-
-    fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        self.inner.blob_index_cache()
     }
 }
 
@@ -2835,7 +2824,7 @@ mod tests {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let input = file_io.new_input("memory:/timed-file").unwrap();
         let reader = input.reader().await.unwrap();
-        let blob_index_cache = file_io.blob_index_cache();
+        let file_format_metadata_cache = file_io.file_format_metadata_cache();
         let timed = TimedFileRead {
             inner: Box::new(reader),
             timing: Arc::new(DataFileReadTiming::default()),
@@ -2843,11 +2832,11 @@ mod tests {
 
         assert!(std::ptr::eq(
             timed
-                .blob_index_cache()
+                .file_format_metadata_cache()
                 .unwrap()
-                .downcast_ref::<crate::io::BlobIndexCacheContext>()
+                .downcast_ref::<crate::io::FileFormatMetadataCacheContext>()
                 .unwrap(),
-            blob_index_cache.as_ref()
+            file_format_metadata_cache.as_ref()
         ));
     }
 

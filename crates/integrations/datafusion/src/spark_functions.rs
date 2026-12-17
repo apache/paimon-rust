@@ -15,21 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, BooleanArray, Int32Array};
+use datafusion::arrow::array::{
+    new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Date32Array, Int32Array,
+};
 use datafusion::arrow::compute::kernels::length::length;
 use datafusion::arrow::compute::{cast, filter};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::SingleRowListArrayBuilder;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::expr::{ScalarFunction, Unnest};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, EmitTo, Expr, GroupsAccumulator,
-    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, EmitTo, Expr, ExprSchemable,
+    GroupsAccumulator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
@@ -40,6 +42,12 @@ pub(crate) fn apply_compatibility_fixes(ctx: &SessionContext) {
     // and default RESPECT NULLS semantics. DataFusion 55's native UDAF ignores nulls.
     ctx.deregister_udaf("any_value");
     ctx.register_udf(date_part().as_ref().clone());
+    for part in ["year", "month"] {
+        ctx.register_udf(ScalarUDF::from(CalendarField {
+            part,
+            signature: Signature::user_defined(datafusion::logical_expr::Volatility::Stable),
+        }));
+    }
     for bits in [false, true] {
         ctx.register_udf(ScalarUDF::from(ByteLength {
             bits,
@@ -76,10 +84,148 @@ fn date_part() -> Arc<ScalarUDF> {
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CalendarField {
+    part: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for CalendarField {
+    fn name(&self) -> &str {
+        self.part
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let invalid_type =
+            || DataFusionError::Plan(format!("{} expects one date or timestamp", self.part));
+        let [ty] = types else {
+            return Err(invalid_type());
+        };
+        let mut ty = ty;
+        while let DataType::Dictionary(_, value) = ty {
+            ty = value;
+        }
+        Ok(vec![match ty {
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => ty.clone(),
+            DataType::Null => DataType::Date32,
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            _ => return Err(invalid_type()),
+        }])
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int32)
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match args.args[0].data_type() {
+            DataType::Timestamp(unit, Some(_)) => {
+                let zone = crate::datetime_compat::session_time_zone_name(&args.config_options);
+                let target = DataType::Timestamp(unit, Some(Arc::from(zone)));
+                args.args[0] = args.args[0].cast_to(&target, None)?;
+            }
+            DataType::Utf8 => {
+                args.args[0] = calendar_dates(&args.args[0])?;
+            }
+            _ => {}
+        }
+        args.arg_fields[0] = Arc::new(
+            args.arg_fields[0]
+                .as_ref()
+                .clone()
+                .with_data_type(args.args[0].data_type()),
+        );
+        args.args.insert(
+            0,
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(self.part.to_string()))),
+        );
+        args.arg_fields
+            .insert(0, Arc::new(Field::new("part", DataType::Utf8, false)));
+        datafusion::functions::datetime::date_part().invoke_with_args(args)
+    }
+}
+
+fn calendar_dates(input: &ColumnarValue) -> Result<ColumnarValue> {
+    let parse = |value: Option<&str>| {
+        value
+            .map(|value| {
+                crate::datetime_compat::parse_spark_date(value)
+                    .map(Date32Type::from_naive_date)
+                    .ok_or_else(|| DataFusionError::Execution(format!("Invalid date '{value}'")))
+            })
+            .transpose()
+    };
+    match input {
+        ColumnarValue::Scalar(ScalarValue::Utf8(value)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Date32(parse(value.as_deref())?),
+        )),
+        ColumnarValue::Array(array) => {
+            let dates: Date32Array = array
+                .as_string::<i32>()
+                .iter()
+                .map(parse)
+                .collect::<Result<_>>()?;
+            Ok(ColumnarValue::Array(Arc::new(dates)))
+        }
+        _ => Err(DataFusionError::Internal(
+            "Expected a string date".to_string(),
+        )),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FunctionPlanner;
 
 impl ExprPlanner for FunctionPlanner {
+    fn plan_array_literal(
+        &self,
+        mut args: Vec<Expr>,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        let [Expr::ScalarFunction(marker)] = args.as_slice() else {
+            return Ok(PlannerResult::Original(args));
+        };
+        if marker.func.name() != crate::lateral_views::EXPLODE_ARRAY_FUNCTION {
+            return Ok(PlannerResult::Original(args));
+        }
+        let (input, outer) = match marker.args.as_slice() {
+            [_] => (args.remove(0), false),
+            [input, Expr::Literal(ScalarValue::Boolean(Some(outer)), _)] => {
+                match input.get_type(schema)? {
+                    DataType::List(_)
+                    | DataType::LargeList(_)
+                    | DataType::FixedSizeList(..)
+                    | DataType::ListView(_)
+                    | DataType::LargeListView(_)
+                    | DataType::Struct(_) => (input.clone(), *outer),
+                    DataType::Null => {
+                        return Err(DataFusionError::NotImplemented(
+                            "unnest() does not support null yet".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(DataFusionError::Plan(
+                            "unnest() can only be applied to array, struct and null".to_string(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(DataFusionError::Plan(
+                    "Invalid generator arguments".to_string(),
+                ))
+            }
+        };
+        Ok(PlannerResult::Planned(Expr::Unnest(Unnest {
+            expr: Box::new(input),
+            outer,
+        })))
+    }
+
     fn plan_extract(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(date_part(), args),
@@ -346,7 +492,7 @@ impl Inputs {
         Self { signature, inner }
     }
 }
-fn decoded(mut ty: &DataType) -> &DataType {
+pub(crate) fn decoded(mut ty: &DataType) -> &DataType {
     loop {
         ty = match ty {
             DataType::Dictionary(_, value) => value,

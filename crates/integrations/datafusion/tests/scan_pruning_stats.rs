@@ -308,6 +308,54 @@ async fn test_count_star_uses_statistics_without_scan_stats() {
 }
 
 #[tokio::test]
+async fn explain_analyze_reports_planned_file_metrics_after_pruning() {
+    let (_tmp, catalog) = setup_stats_table().await;
+    let ctx = common::create_sql_context(catalog).await;
+    let rows = ctx.sql(
+        "EXPLAIN ANALYZE SELECT id, value FROM paimon.test_db.stats_append WHERE dt = '2024-01-02'"
+    ).await.unwrap().collect().await.unwrap();
+    let plan = rows
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|i| common::string_value(batch.column(1).as_ref(), i))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(stats_counter(&plan, "planned_splits"), 1, "{plan}");
+    assert_eq!(stats_counter(&plan, "planned_files"), 1, "{plan}");
+    assert!(stats_counter(&plan, "planned_file_bytes") > 0, "{plan}");
+}
+
+#[tokio::test]
+async fn explain_analyze_counts_the_planned_files_once_in_a_recursive_cte() {
+    let (_tmp, catalog) = setup_stats_table().await;
+    let ctx = common::create_sql_context(catalog).await;
+    let rows = ctx
+        .sql(
+            "EXPLAIN ANALYZE WITH RECURSIVE steps AS (
+                SELECT CAST(0 AS BIGINT) AS n
+                UNION ALL
+                SELECT n + id FROM steps CROSS JOIN paimon.test_db.stats_append
+                WHERE n < 200 AND dt = '2024-01-02' AND id = 100
+             ) SELECT n FROM steps",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let plan = rows
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|i| common::string_value(batch.column(1).as_ref(), i))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(stats_counter(&plan, "planned_splits"), 1, "{plan}");
+    assert_eq!(stats_counter(&plan, "planned_files"), 1, "{plan}");
+}
+
+#[tokio::test]
 async fn test_scan_stats_records_bucket_limit_and_time_travel() {
     let (tmp, catalog) = common::create_test_env();
     let sql_context = common::create_sql_context(catalog.clone()).await;

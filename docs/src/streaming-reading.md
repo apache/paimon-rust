@@ -109,7 +109,9 @@ such as `from-snapshot-full` without `scan.snapshot-id` or
   not replay earlier updates or deletes.
 - Later plans keep the physical events of their files: `+I`, `-U`, `+U`, and
   `-D`. Without a changelog producer, they come from the data files of `APPEND`
-  snapshots; otherwise, from changelog files.
+  snapshots; otherwise, from changelog files. An append table with
+  `streaming-read-append-overwrite=true` also emits the files that each
+  `OVERWRITE` snapshot adds; the rows it replaces are not retracted.
 
 With `changelog-producer=none` or `input`, the full state merges every level,
 including uncompacted level-0 files of deletion-vector tables. With `lookup`,
@@ -120,5 +122,6 @@ level. Rows in the other levels arrive later as changelog from compaction.
 
 - Long-lived changelogs are not read. Restoring a checkpoint older than the
   earliest snapshot fails.
-- `scan.bounded.watermark`, `streaming.read.snapshot.delay`, and
-  `consumer.ignore-progress` are not supported.
+- `scan.bounded.watermark`, `streaming.read.snapshot.delay`,
+  `consumer.ignore-progress`, and `streaming-read-overwrite` on primary-key
+  tables are not supported.

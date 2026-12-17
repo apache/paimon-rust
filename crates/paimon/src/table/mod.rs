@@ -66,6 +66,7 @@ mod dynamic_bucket_assigner;
 mod dynamic_bucket_assigner_router;
 mod dynamic_bucket_index;
 mod external_path;
+mod fast_forward;
 mod file_pruning;
 mod format_partition;
 mod format_partition_location;
@@ -109,6 +110,7 @@ mod managed_blob_reference;
 #[cfg(test)]
 mod managed_blob_table_tests;
 mod managed_blob_writer;
+pub(crate) mod manifest_aggregate;
 #[cfg(test)]
 mod map_shredding_write_tests;
 pub(crate) mod merge_tree_split_generator;
@@ -179,6 +181,7 @@ mod sort_merge;
 mod sorted_global_index_build_builder;
 mod sorted_global_index_options;
 mod source;
+mod sparse_update;
 mod stats_filter;
 mod stream_table_scan;
 pub(crate) mod table_commit;
@@ -211,6 +214,7 @@ mod write_batch_normalize;
 pub use write_batch_normalize::normalize_write_array;
 mod write_builder;
 
+pub use crate::vector_search::VectorDistanceRange;
 use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
@@ -218,6 +222,7 @@ pub use batch_vector_search_builder::BatchVectorSearchBuilder;
 pub use blob_resolver::{BlobReader, BlobStream};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
+pub use column_defaults::column_default_value;
 pub(crate) use column_defaults::validate_default_value;
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
 pub use commit_message::{CommitMessage, COMMIT_MESSAGE_SERIALIZER_VERSION};
@@ -300,7 +305,7 @@ pub use vector_scan::{VectorScan, VectorScanPlan};
 pub use vector_search_builder::VectorSearchBuilder;
 pub use write_builder::WriteBuilder;
 
-use crate::catalog::{validate_branch_name, Identifier, DEFAULT_MAIN_BRANCH};
+use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
@@ -334,12 +339,16 @@ pub struct Table {
     location: String,
     schema: TableSchema,
     schema_manager: SchemaManager,
+    snapshot_hint: Arc<std::sync::atomic::AtomicI64>,
     branch: String,
     branch_reference: bool,
     /// Minted only by [`RESTEnv::build_table`]; a [`Table::new`] handle cannot
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    // Retain the issuing catalog for BLOB view dependencies. A standalone
+    // resolved table has no catalog and keeps the serialized view values.
+    filesystem_catalog: Option<Arc<FileSystemCatalog>>,
     external_rest_uuid: Option<String>,
     /// True for a time-traveled or captured read view. Scans and row matching
     /// use its selected snapshot. Writers retain its schema; commits publish
@@ -369,15 +378,26 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_filesystem_catalog(mut self, catalog: &FileSystemCatalog) -> Self {
+        self.filesystem_catalog = Some(Arc::new(catalog.clone()));
+        self
+    }
+
+    fn has_blob_view_catalog(&self) -> bool {
+        self.rest_env.is_some() || self.filesystem_catalog.is_some()
     }
 
     /// Create a table from an already resolved schema without loading a catalog.
@@ -413,10 +433,12 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
@@ -476,6 +498,10 @@ impl Table {
         let key_value_fields = kv_file_reader::key_value_fields_extractor(
             self.schema.fields(),
             &self.schema.trimmed_primary_keys(),
+            self.schema
+                .core_options()
+                .merge_engine()
+                .is_ok_and(|engine| engine == crate::spec::MergeEngine::SparseUpdate),
         );
         move |fields| {
             if primary_key {
@@ -522,13 +548,7 @@ impl Table {
     }
 
     pub fn snapshot_manager(&self) -> SnapshotManager {
-        let manager = SnapshotManager::new(self.file_io.clone(), self.location.clone())
-            .with_rest_env(self.rest_env.clone());
-        if self.is_main_branch() {
-            manager
-        } else {
-            manager.with_branch(&self.branch)
-        }
+        SnapshotManager::for_table(self)
     }
 
     pub fn tag_manager(&self) -> TagManager {
@@ -682,6 +702,17 @@ impl Table {
         self.rest_env.as_ref()
     }
 
+    /// Java AbstractFileStoreTable.uuid uses the registered UUID when available.
+    /// Otherwise the earliest schema file distinguishes successive tables at one path.
+    pub async fn uuid(&self) -> Result<String> {
+        if let Some(uuid) = self.rest_table_uuid() {
+            return Ok(uuid.to_owned());
+        }
+        let name = self.identifier.with_branch(self.branch())?.full_name();
+        let created = self.schema_manager.earliest_creation_time().await?;
+        Ok(format!("{name}.{created}"))
+    }
+
     /// The registration UUID supplied by a REST catalog, including for external tables.
     pub fn rest_table_uuid(&self) -> Option<&str> {
         self.rest_env()
@@ -798,10 +829,12 @@ impl Table {
             location: self.location.clone(),
             schema: self.schema.copy_with_options(extra),
             schema_manager: self.schema_manager.clone(),
+            snapshot_hint: Arc::clone(&self.snapshot_hint),
             branch: self.branch.clone(),
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
             applied_dynamic_option_keys,
@@ -869,6 +902,7 @@ impl Table {
         Ok(Self {
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch: branch.to_string(),
             branch_reference: self.branch_reference || branch != DEFAULT_MAIN_BRANCH,
             time_traveled: false,
@@ -1203,10 +1237,12 @@ impl Table {
             location: self.location.clone(),
             schema: schema.copy_with_replaced_options(options),
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,

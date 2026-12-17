@@ -34,14 +34,15 @@ use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::{
-    BigIntType, CoreOptions, DataField, DataType, Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
+    BigIntType, CoreOptions, DataField, DataType, Predicate, PredicateOperator, Snapshot,
+    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
 use crate::physical_plan::PaimonDataSink;
 use crate::BlobReaderRegistry;
 
-use crate::error::to_datafusion_error;
+use crate::error::{to_datafusion_error, to_datafusion_table_error};
 #[cfg(test)]
 use crate::filter_pushdown::build_pushed_predicate;
 use crate::filter_pushdown::{analyze_filters, classify_filter_pushdown};
@@ -128,6 +129,7 @@ fn query_auth_output_schema(table: &Table, schema: ArrowSchemaRef) -> ArrowSchem
 pub struct PaimonTableProvider {
     table: Table,
     schema: ArrowSchemaRef,
+    schema_force_view_types: bool,
     table_definition: Option<String>,
 }
 
@@ -147,10 +149,15 @@ impl PaimonTableProvider {
         let identifier = table.identifier().clone();
         crate::table_loader::ensure_paimon_served(&table, &identifier)?;
         let fields = datafusion_read_fields(&table);
-        let schema = query_auth_output_schema(&table, datafusion_arrow_schema(&fields, true)?);
+        let schema_force_view_types = true;
+        let schema = query_auth_output_schema(
+            &table,
+            datafusion_arrow_schema(&fields, schema_force_view_types)?,
+        );
         Ok(Self {
             table,
             schema,
+            schema_force_view_types,
             table_definition,
         })
     }
@@ -180,7 +187,7 @@ impl PaimonTableProvider {
         mut self,
         schema_force_view_types: bool,
     ) -> DFResult<Self> {
-        if schema_force_view_types {
+        if self.schema_force_view_types == schema_force_view_types {
             return Ok(self);
         }
         let fields = datafusion_read_fields(&self.table);
@@ -188,7 +195,12 @@ impl PaimonTableProvider {
             &self.table,
             datafusion_arrow_schema(&fields, schema_force_view_types)?,
         );
+        self.schema_force_view_types = schema_force_view_types;
         Ok(self)
+    }
+
+    pub(crate) fn schema_force_view_types(&self) -> bool {
+        self.schema_force_view_types
     }
 
     pub fn table(&self) -> &Table {
@@ -197,6 +209,14 @@ impl PaimonTableProvider {
 
     pub(crate) fn with_pinned_snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.table = self.table.copy_with_pinned_snapshot(Some(snapshot));
+        self
+    }
+
+    pub(crate) fn with_full_scalar_index_search(mut self) -> Self {
+        self.table = self.table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            "FULL".into(),
+        )]));
         self
     }
 
@@ -222,6 +242,11 @@ impl PaimonTableProvider {
 pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
     let identifier = table.identifier();
     let schema = table.schema();
+    let sparse_update = !schema.primary_keys().is_empty()
+        && schema
+            .core_options()
+            .merge_engine()
+            .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
     let mut ddl = String::new();
     let _ = write!(
         ddl,
@@ -247,6 +272,13 @@ pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
             let _ = write!(ddl, "{} {}", quote_identifier(field.name()), ty);
         } else {
             let _ = write!(ddl, "{} {} NOT NULL", quote_identifier(field.name()), ty);
+        }
+        if let Some(default) = field.default_value().filter(|_| sparse_update) {
+            let default = default
+                .strip_prefix('\'')
+                .and_then(|text| text.strip_suffix('\''))
+                .unwrap_or(default);
+            let _ = write!(ddl, " DEFAULT {}", quote_string_literal(default));
         }
     }
 
@@ -473,6 +505,31 @@ impl PaimonScanBuilder<'_> {
     }
 }
 
+// The reader checks upstream validity exactly. Keeping a redundant DataFusion
+// residual would project and download the payload. This is a read-time filter,
+// so it cannot make the split row counts exact.
+pub(crate) fn is_exact_read_filter(table: &Table, predicate: &Predicate) -> bool {
+    if table.new_read_builder().is_exact_filter_pushdown(predicate) {
+        return true;
+    }
+    match predicate {
+        Predicate::Leaf {
+            column,
+            op: PredicateOperator::IsNull | PredicateOperator::IsNotNull,
+            ..
+        } => {
+            let options = table.schema().core_options();
+            !options.query_auth_enabled()
+                && options.blob_view_resolve_enabled()
+                && options.blob_view_fields().contains(column)
+        }
+        Predicate::And(children) => children
+            .iter()
+            .all(|child| is_exact_read_filter(table, child)),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl TableProvider for PaimonTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
@@ -545,7 +602,7 @@ impl TableProvider for PaimonTableProvider {
         // assuming the caller already entered one.
         let plan = await_with_runtime(scan.plan())
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
         let target = state.config_options().execution.target_partitions;
         let filter_exact = !filter_analysis.requires_residual
@@ -588,7 +645,19 @@ impl TableProvider for PaimonTableProvider {
                 )));
             }
         };
-        let sink = PaimonDataSink::new(self.table.clone(), self.schema.clone(), overwrite);
+        let sparse_update = !self.table.schema().primary_keys().is_empty()
+            && self
+                .table
+                .schema()
+                .core_options()
+                .merge_engine()
+                .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
+        let write_schema = if sparse_update {
+            input.schema()
+        } else {
+            self.schema.clone()
+        };
+        let sink = PaimonDataSink::new(self.table.clone(), write_schema, overwrite);
         Ok(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))
     }
 
@@ -611,13 +680,11 @@ impl TableProvider for PaimonTableProvider {
         // SQL reads resolve columns case-sensitively (see `scan`), so classify
         // pushdown the same way.
         let case_sensitive = true;
-        let read_builder = self.table.new_read_builder();
-
         Ok(filters
             .iter()
             .map(|filter| {
                 classify_filter_pushdown(filter, &fields, case_sensitive, |predicate| {
-                    read_builder.is_exact_filter_pushdown(predicate)
+                    is_exact_read_filter(&self.table, predicate)
                 })
             })
             .collect())

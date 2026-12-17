@@ -41,9 +41,10 @@ use crate::table::kv_data_file_writer::{KeyValueFileOptions, KeyValueRollingWrit
 use crate::table::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
 use crate::table::managed_blob_writer::managed_blob_fields;
 use crate::table::sort_merge::{
-    compare_sequence_order, BufferedBatch, LookupProvider, MergeFunction, MergeResult, MergeRow,
-    CHANGELOG_BATCH_METADATA_KEY,
+    compare_sequence_order, BufferedBatch, LookupMergeFunction, LookupProvider, MergeFunction,
+    MergeResult, MergeRow, CHANGELOG_BATCH_METADATA_KEY,
 };
+use crate::table::sparse_update;
 use crate::table::table_read::{
     configured_mosaic_prefetch, configured_parquet_read_budget, MAX_MERGE_INPUT_STREAMS,
 };
@@ -63,21 +64,35 @@ impl PrimaryKeyCompactPlanner {
     ) -> Result<Vec<CompactTask>> {
         let mut tasks = Vec::new();
         let options = context.schema.core_options();
+        let merge_engine = options.merge_engine()?;
         let force_level_zero = !self.automatic
             || options.compaction_force_up_level0()?
             || options.try_changelog_producer()? == ChangelogProducer::Lookup
-            || options.merge_engine()? == MergeEngine::FirstRow
+            || merge_engine == MergeEngine::FirstRow
+            || (merge_engine == MergeEngine::SparseUpdate
+                && sparse_update::force_lookup(context.schema.options()))
             || options.deletion_vectors_enabled();
-        for ((partition, bucket, total_buckets), files) in split_files_by_bucket(source) {
+        let force_full = !self.automatic && planner::sparse_full_compaction(&context.schema)?;
+        for ((partition, bucket, total_buckets), mut files) in split_files_by_bucket(source) {
             for file in &files {
                 validate_file(file, true)?;
             }
             if planner::enabled(&context.schema)? {
-                if let Some((files, output_level)) = planner::select_with_force_level_zero(
-                    files,
-                    context.schema.options(),
-                    force_level_zero,
-                )? {
+                let selection = if force_full {
+                    let level = planner::max_level(files.iter(), context.schema.options())?;
+                    files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+                    files
+                        .iter()
+                        .any(|file| file.level < level)
+                        .then_some((files, level))
+                } else {
+                    planner::select_with_force_level_zero(
+                        files,
+                        context.schema.options(),
+                        force_level_zero,
+                    )?
+                };
+                if let Some((files, output_level)) = selection {
                     tasks.push(CompactTask {
                         context: context.clone(),
                         task_id: tasks.len(),
@@ -253,6 +268,18 @@ fn new_merge_function(
         return Ok(Box::new(CompactDeduplicate));
     }
     let inner = KeyValueFileReader::new_unwrapped_merge_function(config, fields)?;
+    if config.merge_engine == MergeEngine::SparseUpdate
+        && sparse_update::uses_lookup(&config.table_options)
+    {
+        return if crate::spec::CoreOptions::new(&config.table_options)
+            .changelog_producer()
+            .eq_ignore_ascii_case("lookup")
+        {
+            Ok(inner)
+        } else {
+            Ok(Box::new(LookupMergeFunction(inner)))
+        };
+    }
     let aggregate_functions = match config.merge_engine {
         MergeEngine::PartialUpdate => crate::spec::PartialUpdateConfig::new(&config.table_options)
             .validated_aggregate_functions(&config.table_fields, &config.primary_keys)?
@@ -330,6 +357,14 @@ fn read_type(table: &Table) -> Vec<DataField> {
         ),
     ];
     fields.extend_from_slice(table.schema().fields());
+    if table
+        .schema()
+        .core_options()
+        .merge_engine()
+        .is_ok_and(|engine| engine == MergeEngine::SparseUpdate)
+    {
+        fields.push(sparse_update::storage_field());
+    }
     fields
 }
 
@@ -377,6 +412,11 @@ fn new_reader_with_projection(
     ))
 }
 
+pub(super) enum RewriteMode {
+    Standard { drop_delete: bool },
+    FullChangelog,
+}
+
 pub(super) async fn execute(
     table: &Table,
     task: &CompactTask,
@@ -384,17 +424,25 @@ pub(super) async fn execute(
     resources: Option<ResourceContext>,
     lookup: Option<Arc<dyn LookupProvider>>,
     emit_changelog: bool,
+    mode: RewriteMode,
 ) -> Result<(Vec<DataFileMeta>, Vec<DataFileMeta>)> {
     let schema = table.schema();
     let options = schema.core_options();
     let lookup_changelog = options.try_changelog_producer()? == ChangelogProducer::Lookup;
     let output_level = task.output_level();
-    let drop_delete = options.deletion_vectors_enabled() && output_level > 0;
+    let full_compaction = matches!(mode, RewriteMode::FullChangelog);
+    let drop_delete =
+        full_compaction || matches!(mode, RewriteMode::Standard { drop_delete: true });
     let reader = new_reader(table, resources.clone())?.with_lookup(lookup);
+    let reader = if full_compaction {
+        reader.with_file_levels()
+    } else {
+        reader
+    };
     let mut batches =
         reader.read_with_merge_function(std::slice::from_ref(split), move |config, fields| {
-            if lookup_changelog {
-                lookup::new_merge_function(config, fields, output_level)
+            if lookup_changelog || full_compaction {
+                lookup::new_merge_function(config, fields, output_level, full_compaction)
             } else {
                 new_merge_function(config, fields, output_level)
             }
@@ -433,11 +481,15 @@ pub(super) async fn execute(
         schema.options(),
     )?;
     let file_format = options.file_format();
+    let mut value_fields = schema.fields().to_vec();
+    if options.merge_engine()? == MergeEngine::SparseUpdate {
+        value_fields.push(sparse_update::storage_field());
+    }
     let file_options = KeyValueFileOptions {
         file_io: table.file_io(),
         paths: &paths,
         table_options: schema.options(),
-        value_fields: schema.fields(),
+        value_fields: &value_fields,
         primary_key_indices: &primary_key_indices,
         primary_key_types: &primary_key_types,
         schema_id: schema.id(),
@@ -494,9 +546,8 @@ pub(super) async fn execute(
                 })?;
                 changelog_writer.write(&batch).await?;
             } else {
-                // Generate lookup changelog from the winning KV first. In DV
-                // mode the history is physically deleted, so its winning
-                // retract need not remain in the new positive-level data.
+                // The merge function emits changelog before filtering retracts
+                // that no longer need to suppress rows in retained history.
                 let batch = if drop_delete {
                     let kinds = batch
                         .column_by_name(VALUE_KIND_FIELD_NAME)

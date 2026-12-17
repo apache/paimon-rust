@@ -17,7 +17,8 @@
 
 //! Resolve BLOB descriptors after primary-key merge and row selection.
 
-use super::blob_resolver::{resolve_descriptor_column, BlobReadLimiter};
+use super::blob_resolver::{resolve_blob_column, resolve_descriptor_column, BlobReadLimiter};
+use super::data_evolution_reader::BlobViewResolver;
 use super::managed_blob_writer::{managed_blob_kind, ManagedBlobKind};
 use super::read_limit::take_limited_batch;
 use super::{ArrowRecordBatchStream, Table};
@@ -111,29 +112,67 @@ fn predicate_uses_resolved_blob(
 /// Drop payload predicates from file and stats pruning while retaining safe
 /// predicates on ordinary columns. The full filter remains on TableRead.
 pub(crate) fn scan_predicates(table: &Table, predicates: &[Predicate]) -> Vec<Predicate> {
-    if table.schema().primary_keys().is_empty() {
-        return predicates.to_vec();
+    if predicates.is_empty() {
+        return Vec::new();
     }
     let options = table.schema().core_options();
-    let resolved = resolved_blob_indices(table.schema().fields(), &options);
+    let fields = table.schema().fields();
+    let mut resolved = if table.schema().primary_keys().is_empty() {
+        HashSet::new()
+    } else {
+        resolved_blob_indices(fields, &options)
+    };
+    // Even in descriptor mode a non-null reference can point to a null BLOB.
+    // Statistics and indexes describe the references stored in this table.
+    if table.has_blob_view_catalog() && options.blob_view_resolve_enabled() {
+        let views = options.blob_view_fields();
+        if !views.is_empty() {
+            resolved.extend(
+                fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, field)| views.contains(field.name()).then_some(i)),
+            );
+        }
+    }
     if resolved.is_empty() {
         return predicates.to_vec();
     }
     predicates
         .iter()
-        .filter(|predicate| {
-            !predicate_uses_resolved_blob(predicate, &resolved, table.schema().fields())
-        })
+        .filter(|predicate| !predicate_uses_resolved_blob(predicate, &resolved, fields))
         .cloned()
         .collect()
 }
 
-/// Holds the extra columns and exact residual filter needed when a primary-key
-/// predicate compares BLOB payloads rather than their Parquet descriptors.
+/// BLOB filters run on aligned rows. A mixed predicate can also require the
+/// synthesized row ID, which file-level projection widening skips.
+pub(super) fn blob_scan_fields(
+    read_type: &[DataField],
+    predicates: &FilePredicates,
+) -> Vec<DataField> {
+    let mut fields = crate::arrow::residual::widen_scan_fields(read_type, Some(predicates));
+    if predicates
+        .predicates
+        .iter()
+        .any(super::row_id_predicate::references_row_id)
+        && !fields
+            .iter()
+            .any(|f| crate::spec::is_row_id_column(f.name()))
+    {
+        fields.push(crate::spec::row_id_data_field());
+    }
+    fields
+}
+
+/// Resolve managed descriptors and inline views on the rows that need them.
 pub(crate) struct ManagedBlobReadPlan {
     scan_fields: Vec<DataField>,
     output_fields: Vec<DataField>,
     predicates: FilePredicates,
+    views: Option<BlobViewResolver>,
+    view_fields: HashSet<String>,
+    managed_entries: HashMap<String, bool>,
 }
 
 impl ManagedBlobReadPlan {
@@ -144,26 +183,58 @@ impl ManagedBlobReadPlan {
         options: &CoreOptions<'_>,
     ) -> Option<Self> {
         let resolved = resolved_blob_indices(table_fields, options);
-        if resolved.is_empty() {
-            return None;
-        }
         predicates
             .iter()
             .any(|predicate| predicate_uses_resolved_blob(predicate, &resolved, table_fields))
-            .then(|| {
-                let predicates = FilePredicates {
-                    predicates: predicates.to_vec(),
-                    row_filter_factory: None,
-                    file_fields: table_fields.to_vec(),
-                };
-                let scan_fields =
-                    crate::arrow::residual::widen_scan_fields(read_type, Some(&predicates));
-                Self {
-                    scan_fields,
-                    output_fields: read_type.to_vec(),
-                    predicates,
+            .then(|| Self::build(read_type, predicates, table_fields))
+    }
+
+    fn build(
+        read_type: &[DataField],
+        predicates: &[Predicate],
+        table_fields: &[DataField],
+    ) -> Self {
+        let predicates = FilePredicates {
+            predicates: predicates.to_vec(),
+            row_filter_factory: None,
+            file_fields: table_fields.to_vec(),
+        };
+        Self {
+            scan_fields: blob_scan_fields(read_type, &predicates),
+            output_fields: read_type.to_vec(),
+            predicates,
+            views: None,
+            view_fields: HashSet::new(),
+            managed_entries: HashMap::new(),
+        }
+    }
+
+    pub(super) fn with_views(
+        read_type: &[DataField],
+        predicates: &[Predicate],
+        table_fields: &[DataField],
+        options: &CoreOptions<'_>,
+        views: Option<BlobViewResolver>,
+    ) -> Result<Option<Self>> {
+        if views.is_none() {
+            return Ok(Self::new(read_type, predicates, table_fields, options));
+        }
+        let mut plan = Self::build(read_type, predicates, table_fields);
+        plan.views = views;
+        plan.view_fields = options.blob_view_fields();
+        if options.data_evolution_enabled() && !options.blob_as_descriptor() {
+            // Only scalar, non-inline DE descriptors point at whole .blob
+            // entries. Collection elements and external ranges do not.
+            let inline = options.blob_inline_fields();
+            for (index, kind) in resolved_primary_key_blob_fields(&plan.scan_fields, options) {
+                let name = plan.scan_fields[index].name();
+                if matches!(kind, ManagedBlobKind::Scalar) && !inline.contains(name) {
+                    plan.managed_entries
+                        .insert(name.to_owned(), options.blob_read_verify_crc()?);
                 }
-            })
+            }
+        }
+        Ok(Some(plan))
     }
 
     pub(crate) fn scan_fields(&self) -> &[DataField] {
@@ -178,7 +249,17 @@ impl ManagedBlobReadPlan {
         parallelism: usize,
         limit: Option<usize>,
     ) -> ArrowRecordBatchStream {
-        let resolved = resolved_primary_key_blob_fields(&self.scan_fields, options);
+        let mut resolved = resolved_primary_key_blob_fields(&self.scan_fields, options);
+        resolved.extend(
+            self.scan_fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| {
+                    self.view_fields
+                        .contains(field.name())
+                        .then_some((i, ManagedBlobKind::Scalar))
+                }),
+        );
         let output_fields = resolved
             .iter()
             .copied()
@@ -188,7 +269,14 @@ impl ManagedBlobReadPlan {
                     .any(|field| field.name() == self.scan_fields[*index].name())
             })
             .collect::<Vec<_>>();
-        let all_resolved = resolved_blob_indices(&self.predicates.file_fields, options);
+        let mut all_resolved = resolved_blob_indices(&self.predicates.file_fields, options);
+        all_resolved.extend(
+            self.predicates
+                .file_fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| self.view_fields.contains(field.name()).then_some(i)),
+        );
         let ordinary_predicates = FilePredicates {
             predicates: self
                 .predicates
@@ -225,16 +313,16 @@ impl ManagedBlobReadPlan {
                     let candidate = batch.slice(offset, width);
                     offset += width;
                     let mut filter = BlobPredicateBatch::new(
-                        candidate, &self.predicates, &self.scan_fields,
+                        candidate, &self,
                         &resolved, &file_io, &limiter,
                     );
                     let mut selected = vec![true; filter.batch.num_rows()];
                     for predicate in &self.predicates.predicates {
-                        selected = filter.evaluate(predicate, selected).await?;
+                        selected = filter.evaluate(predicate, selected, false).await?;
                     }
                     // Cache predicate payloads, and fetch output-only payloads
                     // solely for rows that survived Boolean short-circuiting.
-                    filter.resolve_fields(&output_fields, &selected).await?;
+                    filter.resolve_fields(&output_fields, &selected, false).await?;
                     let candidate = arrow_select::filter::filter_record_batch(
                         &filter.batch, &BooleanArray::from(selected),
                     ).map_err(|error| invalid(&error.to_string()))?;
@@ -271,8 +359,7 @@ impl ManagedBlobReadPlan {
 /// repeated leaves and output projection do not fetch a payload twice.
 struct BlobPredicateBatch<'a> {
     batch: RecordBatch,
-    predicates: &'a FilePredicates,
-    scan_fields: &'a [DataField],
+    plan: &'a ManagedBlobReadPlan,
     blob_fields: &'a [(usize, ManagedBlobKind)],
     resolved: HashMap<usize, Vec<bool>>,
     file_io: &'a FileIO,
@@ -282,16 +369,14 @@ struct BlobPredicateBatch<'a> {
 impl<'a> BlobPredicateBatch<'a> {
     fn new(
         batch: RecordBatch,
-        predicates: &'a FilePredicates,
-        scan_fields: &'a [DataField],
+        plan: &'a ManagedBlobReadPlan,
         blob_fields: &'a [(usize, ManagedBlobKind)],
         file_io: &'a FileIO,
         limiter: &'a BlobReadLimiter,
     ) -> Self {
         Self {
             batch,
-            predicates,
-            scan_fields,
+            plan,
             blob_fields,
             resolved: HashMap::new(),
             file_io,
@@ -303,40 +388,42 @@ impl<'a> BlobPredicateBatch<'a> {
         &'b mut self,
         predicate: &'b Predicate,
         active: Vec<bool>,
+        negated: bool,
     ) -> futures::future::BoxFuture<'b, Result<Vec<bool>>> {
         Box::pin(async move {
             if !active.iter().any(|selected| *selected) {
                 return Ok(active);
             }
             match predicate {
-                Predicate::AlwaysTrue => Ok(active),
-                Predicate::AlwaysFalse => Ok(vec![false; active.len()]),
-                Predicate::And(children) => {
-                    let mut selected = active;
-                    for child in children {
-                        selected = self.evaluate(child, selected).await?;
-                    }
-                    Ok(selected)
+                Predicate::AlwaysTrue | Predicate::AlwaysFalse => {
+                    Ok(if matches!(predicate, Predicate::AlwaysTrue) != negated {
+                        active
+                    } else {
+                        vec![false; active.len()]
+                    })
                 }
-                Predicate::Or(children) => {
-                    let mut pending = active;
-                    let mut selected = vec![false; pending.len()];
-                    for child in children {
-                        let matched = self.evaluate(child, pending.clone()).await?;
-                        for row in 0..pending.len() {
-                            selected[row] |= matched[row];
-                            pending[row] &= !matched[row];
+                // Carry NOT down to the leaves. Inverting a two-valued mask
+                // would make NOT(NULL = x) true after NULL collapsed to false.
+                Predicate::Not(child) => self.evaluate(child, active, !negated).await,
+                Predicate::And(children) | Predicate::Or(children) => {
+                    if matches!(predicate, Predicate::And(_)) != negated {
+                        let mut selected = active;
+                        for child in children {
+                            selected = self.evaluate(child, selected, negated).await?;
                         }
+                        Ok(selected)
+                    } else {
+                        let mut pending = active;
+                        let mut selected = vec![false; pending.len()];
+                        for child in children {
+                            let matched = self.evaluate(child, pending.clone(), negated).await?;
+                            for row in 0..pending.len() {
+                                selected[row] |= matched[row];
+                                pending[row] &= !matched[row];
+                            }
+                        }
+                        Ok(selected)
                     }
-                    Ok(selected)
-                }
-                Predicate::Not(child) => {
-                    let matched = self.evaluate(child, active.clone()).await?;
-                    Ok(active
-                        .iter()
-                        .zip(matched)
-                        .map(|(active, matched)| *active && !matched)
-                        .collect())
                 }
                 Predicate::Leaf { op, .. } | Predicate::NestedLeaf { op, .. } => {
                     let fields = self
@@ -347,20 +434,23 @@ impl<'a> BlobPredicateBatch<'a> {
                             predicate_uses_resolved_blob(
                                 predicate,
                                 &HashSet::from([*index]),
-                                self.scan_fields,
+                                &self.plan.scan_fields,
                             )
                         })
                         .collect::<Vec<_>>();
-                    // Java null checks inspect the BLOB reference's validity,
-                    // without opening its payload. Resolution preserves nulls.
-                    if !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull) {
-                        self.resolve_fields(&fields, &active).await?;
-                    }
-                    let mask = crate::arrow::residual::evaluate_predicates_mask(
+                    let validity_only =
+                        matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull);
+                    self.resolve_fields(&fields, &active, validity_only).await?;
+                    let evaluate = if negated {
+                        crate::arrow::residual::evaluate_negated_mask
+                    } else {
+                        crate::arrow::residual::evaluate_predicate_mask
+                    };
+                    let mask = evaluate(
                         &self.batch,
-                        std::slice::from_ref(predicate),
-                        &self.predicates.file_fields,
-                        self.scan_fields,
+                        predicate,
+                        &self.plan.predicates.file_fields,
+                        &self.plan.scan_fields,
                     )?;
                     Ok(active
                         .iter()
@@ -378,8 +468,15 @@ impl<'a> BlobPredicateBatch<'a> {
         &mut self,
         fields: &[(usize, ManagedBlobKind)],
         active: &[bool],
+        validity_only: bool,
     ) -> Result<()> {
         for &(index, kind) in fields {
+            let name = self.plan.scan_fields[index].name();
+            // Ordinary descriptor validity is already known. A reference
+            // can point to an upstream NULL, so views still need a lookup.
+            if validity_only && !self.plan.view_fields.contains(name) {
+                continue;
+            }
             let resolved = self
                 .resolved
                 .entry(index)
@@ -393,22 +490,42 @@ impl<'a> BlobPredicateBatch<'a> {
             if count == 0 {
                 continue;
             }
-            if count == self.batch.num_rows() {
-                self.batch = resolve_batch(
-                    self.batch.clone(),
-                    &[(index, kind)],
-                    self.file_io,
-                    self.limiter,
-                )
-                .await?;
+            let selected = if count == self.batch.num_rows() {
+                self.batch.clone()
             } else {
-                let selected = arrow_select::filter::filter_record_batch(
+                arrow_select::filter::filter_record_batch(
                     &self.batch,
                     &BooleanArray::from(pending.clone()),
                 )
-                .map_err(|error| invalid(&error.to_string()))?;
-                let selected =
-                    resolve_batch(selected, &[(index, kind)], self.file_io, self.limiter).await?;
+                .map_err(|error| invalid(&error.to_string()))?
+            };
+            let selected = if self.plan.view_fields.contains(name) {
+                self.plan
+                    .views
+                    .as_ref()
+                    .unwrap()
+                    .resolve_batch(selected, &HashSet::from([name.to_owned()]), validity_only)
+                    .await?
+            } else if let Some(&verify_crc) = self.plan.managed_entries.get(name) {
+                let mut columns = selected.columns().to_vec();
+                let values = blob_values(columns[index].as_ref())?;
+                columns[index] = Arc::new(
+                    resolve_blob_column(
+                        values,
+                        self.file_io,
+                        self.limiter.clone(),
+                        Some(verify_crc),
+                    )
+                    .await?,
+                );
+                RecordBatch::try_new(selected.schema(), columns)
+                    .map_err(|error| invalid(&error.to_string()))?
+            } else {
+                resolve_batch(selected, &[(index, kind)], self.file_io, self.limiter).await?
+            };
+            if count == self.batch.num_rows() {
+                self.batch = selected;
+            } else {
                 let values = arrow_select::concat::concat(&[
                     self.batch.column(index).as_ref(),
                     selected.column(index).as_ref(),
@@ -435,6 +552,10 @@ impl<'a> BlobPredicateBatch<'a> {
                     .map_err(|error| invalid(&error.to_string()))?;
                 self.batch = RecordBatch::try_new(self.batch.schema(), columns)
                     .map_err(|error| invalid(&error.to_string()))?;
+            }
+            if validity_only {
+                // Valid references are still available for a later payload read.
+                continue;
             }
             for (resolved, pending) in resolved.iter_mut().zip(pending) {
                 *resolved |= pending;
