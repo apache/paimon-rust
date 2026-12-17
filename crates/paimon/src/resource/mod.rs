@@ -77,6 +77,11 @@ impl ResourceContext {
         MemoryReservation::new(Arc::clone(&self.memory))
     }
 
+    /// Whether neither the local limit nor the external pool bounds reservations.
+    pub(crate) fn is_unbounded(&self) -> bool {
+        self.memory.is_unbounded()
+    }
+
     /// Read accounting counters. The two counters are sampled independently.
     pub fn metrics(&self) -> ResourceMetrics {
         self.memory.metrics()

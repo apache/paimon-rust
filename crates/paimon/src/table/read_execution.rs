@@ -2502,7 +2502,12 @@ mod tests {
                         while state.entered < 2 {
                             let remaining =
                                 deadline.saturating_duration_since(std::time::Instant::now());
-                            let (next, timeout) = changed.wait_timeout(state, remaining).unwrap();
+                            // Both decoders can land on the same worker. Let Tokio
+                            // hand off its queue while this thread waits synchronously.
+                            let (next, timeout) = tokio::task::block_in_place(|| {
+                                changed.wait_timeout(state, remaining)
+                            })
+                            .unwrap();
                             state = next;
                             if timeout.timed_out() {
                                 break;
