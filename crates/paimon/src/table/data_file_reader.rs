@@ -1170,7 +1170,7 @@ pub(super) fn missing_file_column(
         .enumerate()
         .find(|(_, field)| field.id() == target.id())
     {
-        let column = crate::arrow::partition::storage_partition_array(
+        let column = crate::arrow::partition::partition_array(
             partition,
             index,
             source.data_type(),
@@ -4471,7 +4471,6 @@ mod vector_parquet_tests {
             ),
         ];
         let arrow_schema = build_target_arrow_schema(&read_fields).unwrap();
-        let read_schema = crate::arrow::build_read_arrow_schema(&read_fields).unwrap();
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
             vec![
@@ -4549,19 +4548,27 @@ mod vector_parquet_tests {
             .unwrap();
 
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].schema(), read_schema);
-        for name in ["ts", "ts_ltz"] {
-            assert_eq!(
-                batches[0]
-                    .column_by_name(name)
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<arrow_array::TimestampMillisecondArray>()
-                    .unwrap()
-                    .values(),
-                &[2_000]
-            );
-        }
+        assert_eq!(batches[0].schema().as_ref(), arrow_schema.as_ref());
+        assert_eq!(
+            batches[0]
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .unwrap()
+                .values(),
+            &[2]
+        );
+        assert_eq!(
+            batches[0]
+                .column_by_name("ts_ltz")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .unwrap()
+                .values(),
+            &[2]
+        );
     }
 }
 

@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::column_defaults::ColumnDefaults;
 use super::commit_message::{CommitMessage, FormatFileCommit};
@@ -31,7 +31,7 @@ use super::format_partition::FormatTablePartitionPaths;
 use super::format_table_scan::supported_format_table_extension;
 use super::table_write::take_rows;
 use super::Table;
-use crate::arrow::build_target_arrow_schema;
+use crate::arrow::build_write_arrow_schema;
 use crate::arrow::format::text::TextCompression;
 use crate::arrow::format::{create_format_writer, with_write_resources, FormatFileWriter};
 use crate::resource::ResourceContext;
@@ -105,14 +105,7 @@ impl FormatTableWriter {
                 });
             }
         }
-        let full_schema = if matches!(
-            format.as_str(),
-            "row" | "avro" | "parquet" | "mosaic" | "csv" | "json"
-        ) {
-            crate::arrow::build_write_arrow_schema(schema.fields(), &format)?
-        } else {
-            build_target_arrow_schema(schema.fields())?
-        };
+        let full_schema = build_write_arrow_schema(schema.fields(), &format)?;
         let defaults = ColumnDefaults::new(schema.fields(), &full_schema, true)?;
         let partition_indices = schema
             .partition_keys()
@@ -138,7 +131,7 @@ impl FormatTableWriter {
         let file_schema = Arc::new(ArrowSchema::new(
             data_indices
                 .iter()
-                .map(|&index| full_schema.fields()[index].clone())
+                .map(|&index| Arc::new(Field::clone(full_schema.field(index))))
                 .collect::<Vec<_>>(),
         ));
         let target_file_rows = schema
@@ -314,7 +307,12 @@ impl FormatTableWriter {
         let mut normalized = None;
         for (index, field) in expected.iter().enumerate() {
             let given = actual.field(index);
-            if field.name() == given.name() && field.data_type() != given.data_type() {
+            // A .row writer accepts the declared child nullability as well as
+            // the relaxed fields used for nested values in read batches.
+            if self.extension == ".row"
+                && field.name() == given.name()
+                && field.data_type() != given.data_type()
+            {
                 let logical = self.table.schema().fields()[index].data_type();
                 if given.data_type() == &crate::arrow::paimon_type_to_arrow(logical)? {
                     let columns = normalized.get_or_insert_with(|| batch.columns().to_vec());
@@ -598,45 +596,6 @@ mod defaults_tests {
         }
         assert_eq!(input.column(0).null_count(), 1);
         assert_eq!(input.column(1).null_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn format_table_accepts_both_zero_precision_layouts_without_losing_millis() {
-        use crate::spec::TimestampType;
-        use arrow_array::{TimestampMillisecondArray, TimestampSecondArray};
-        let schema = Schema::builder()
-            .column("t", DataType::Timestamp(TimestampType::new(0).unwrap()))
-            .option("type", "format-table")
-            .option("file.format", "avro")
-            .build()
-            .unwrap();
-        let table = Table::new(
-            FileIOBuilder::new("memory").build().unwrap(),
-            Identifier::new("default", "format_time"),
-            "memory:/format_time".into(),
-            TableSchema::new(0, &schema),
-            None,
-        );
-        let mut writer = FormatTableWriter::new(&table, None).unwrap();
-        let declared = build_target_arrow_schema(table.schema().fields()).unwrap();
-        let seconds = |v| {
-            RecordBatch::try_new(
-                declared.clone(),
-                vec![Arc::new(TimestampSecondArray::from(vec![v]))],
-            )
-            .unwrap()
-        };
-        assert!(writer.write(&seconds(i64::MAX)).await.is_err());
-        writer.write(&seconds(-1)).await.unwrap();
-        let read = crate::arrow::build_read_arrow_schema(table.schema().fields()).unwrap();
-        let millis = RecordBatch::try_new(
-            read,
-            vec![Arc::new(TimestampMillisecondArray::from(vec![123]))],
-        )
-        .unwrap();
-        writer.write(&millis).await.unwrap();
-        let messages = writer.prepare_commit().await.unwrap();
-        assert_eq!(messages.len(), 1);
     }
 
     #[tokio::test]

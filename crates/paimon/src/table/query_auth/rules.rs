@@ -287,7 +287,7 @@ pub(super) fn column_of(
             ))
         })?;
     let column = batch.column(position);
-    let declared = crate::arrow::paimon_type_to_arrow_for_read(field.data_type())?;
+    let declared = crate::arrow::paimon_type_to_arrow(field.data_type())?;
     if column.data_type() == &declared {
         return Ok(Arc::clone(column));
     }

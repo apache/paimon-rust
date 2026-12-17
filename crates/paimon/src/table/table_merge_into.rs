@@ -566,7 +566,7 @@ async fn assigned(
         };
         values.push((name.clone(), assignment));
     }
-    super::update_assignment::assigned_batches(inputs, values, schema, None)
+    super::update_assignment::assigned_batches(inputs, values, schema)
 }
 
 pub(super) async fn merge_into(

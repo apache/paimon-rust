@@ -20,7 +20,7 @@
 //! Reference: [pypaimon TableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
 //! and [pypaimon FileStoreWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/file_store_write.py)
 
-use crate::arrow::partition::storage_partition_array;
+use crate::arrow::partition::partition_array;
 use crate::arrow::{build_target_arrow_schema, build_write_arrow_schema};
 use crate::resource::ResourceContext;
 use crate::spec::PartitionComputer;
@@ -1392,7 +1392,7 @@ impl TableWrite {
                     source: Some(Box::new(error)),
                 }
             })?;
-            columns[column_index] = storage_partition_array(
+            columns[column_index] = partition_array(
                 &partition,
                 partition_index,
                 field.data_type(),

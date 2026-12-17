@@ -224,10 +224,7 @@ pub(crate) fn evaluate_predicate_mask(
             // simply "no rows". Promotion is always widening, so cast the decoded
             // column up to the predicate type first — then the literal is always
             // representable and the comparison is exact.
-            // Use the reader's unit so a TIME evolved to TIMESTAMP(0) keeps
-            // its milliseconds when this column is used only for filtering.
-            let predicate_arrow_type =
-                crate::arrow::paimon_type_to_arrow_for_read(predicate_data_type)?;
+            let predicate_arrow_type = crate::arrow::paimon_type_to_arrow(predicate_data_type)?;
             let mask = if array.data_type() == &predicate_arrow_type {
                 evaluate_exact_leaf_predicate(array, field_type, *op, literals)
             } else {

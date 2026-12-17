@@ -17,9 +17,7 @@
 
 //! Pure input statistics and bucket inference for postpone batch writes.
 
-use super::postpone_bucket_plan::{
-    data_invalid, matches_plan_fields, serialized_partition_columns,
-};
+use super::postpone_bucket_plan::{data_invalid, serialized_partition_columns};
 use crate::spec::{
     batch_to_serialized_bytes, BinaryRow, BucketFunctionType, CoreOptions, DataField, DataType,
     TableSchema, POSTPONE_BUCKET,
@@ -163,7 +161,13 @@ impl PostponeBucketPlanner {
     pub fn plan(&mut self, statistics: &RecordBatch) -> Result<PostponeBucketPlan> {
         let expected = self.statistics_schema()?;
         if statistics.num_columns() != expected.fields().len()
-            || !matches_plan_fields(&expected, &statistics.schema(), &self.partition_fields)?
+            || !expected
+                .fields()
+                .iter()
+                .zip(statistics.schema().fields())
+                .all(|(expected, actual)| {
+                    expected.name() == actual.name() && expected.data_type() == actual.data_type()
+                })
         {
             return Err(data_invalid("Postpone statistics must contain the partition columns followed by Int64 row_count and data_size"));
         }
@@ -209,7 +213,7 @@ impl PostponeBucketPlanner {
     }
 
     fn statistics_schema(&self) -> Result<Arc<Schema>> {
-        let mut fields = crate::arrow::build_storage_arrow_schema(&self.partition_fields)?
+        let mut fields = crate::arrow::build_target_arrow_schema(&self.partition_fields)?
             .fields()
             .to_vec();
         fields.extend([

@@ -41,7 +41,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_cast::cast;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Fields};
 
-use crate::arrow::{paimon_type_to_arrow_for_read, ArrowLayout, CastExecutor};
+use crate::arrow::{paimon_type_to_arrow_for_read, CastExecutor};
 use crate::spec::{
     is_variant_extraction_row_type, map_selected_keys, DataField, DataType, MapType, RowType,
 };
@@ -417,20 +417,12 @@ pub(crate) fn evolve_column(
                 target_type,
             )
         }
-        Some(ColumnCast::Scalar) => {
-            let casted = CastExecutor::new(
-                source_type.clone(),
-                source_type.clone(),
-                target_type.clone(),
-            )?
-            .cast(source)?;
-            // The shared scalar executor emits the declared storage unit.
-            if casted.data_type() == &target_arrow {
-                Ok(casted)
-            } else {
-                super::cast_executor::strict_cast(&casted, &target_arrow)
-            }
-        }
+        Some(ColumnCast::Scalar) => CastExecutor::new(
+            source_type.clone(),
+            source_type.clone(),
+            target_type.clone(),
+        )?
+        .cast(source),
         None => Err(crate::Error::Unsupported {
             message: format!(
                 "Cannot cast from type {source_type} to type {target_type} during schema evolution"
@@ -588,11 +580,7 @@ fn evolve_struct(
     let mut fields: Vec<Arc<ArrowField>> = Vec::with_capacity(target_row.fields().len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_row.fields().len());
     for target_field in target_row.fields() {
-        let field = super::paimon_arrow_field(
-            target_field.name(),
-            target_field.data_type(),
-            ArrowLayout::Read,
-        )?;
+        let field = super::paimon_arrow_field(target_field.name(), target_field.data_type(), true)?;
 
         // Pair by id (Java: `createIndexMapping` over the ROW's fields).
         let source_field = source_row
@@ -651,11 +639,7 @@ fn evolve_list(
     let list = visible_list(source)?;
 
     let values = evolve_column(list.values(), source_element, target_element)?;
-    let element_field = Arc::new(super::paimon_arrow_field(
-        "element",
-        target_element,
-        ArrowLayout::Read,
-    )?);
+    let element_field = Arc::new(super::paimon_arrow_field("element", target_element, true)?);
     let evolved = ListArray::try_new(
         element_field,
         list.offsets().clone(),
@@ -857,9 +841,8 @@ fn evolve_map(
         &map,
         keys,
         values,
-        super::paimon_arrow_field("key", target_map.key_type(), ArrowLayout::Read)?
-            .with_nullable(false),
-        super::paimon_arrow_field("value", target_map.value_type(), ArrowLayout::Read)?,
+        super::paimon_arrow_field("key", target_map.key_type(), true)?.with_nullable(false),
+        super::paimon_arrow_field("value", target_map.value_type(), true)?,
     )
 }
 
@@ -884,7 +867,7 @@ fn evolve_multiset(
         &map,
         elements,
         counts,
-        super::paimon_arrow_field("key", target_element, ArrowLayout::Read)?.with_nullable(false),
+        super::paimon_arrow_field("key", target_element, true)?.with_nullable(false),
         ArrowField::new("value", ArrowDataType::Int32, false),
     )
 }
@@ -948,7 +931,7 @@ mod tests {
     };
     use arrow_array::{
         Decimal128Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray,
+        TimestampMillisecondArray, TimestampSecondArray,
     };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType as ArrowDataType, Fields};
@@ -1279,12 +1262,12 @@ mod tests {
         assert!(micros.is_null(1));
 
         let ts0 = DataType::Timestamp(TimestampType::new(0).unwrap());
-        let zero = evolve_column(&source, &source_type, &ts0).unwrap();
-        let zero = zero
+        let seconds = evolve_column(&source, &source_type, &ts0).unwrap();
+        let seconds = seconds
             .as_any()
-            .downcast_ref::<TimestampMillisecondArray>()
-            .expect("millisecond read storage");
-        assert_eq!(zero.value(0), secs * 1_000);
+            .downcast_ref::<TimestampSecondArray>()
+            .expect("second timestamps");
+        assert_eq!(seconds.value(0), secs);
 
         let ts3 = DataType::Timestamp(TimestampType::new(3).unwrap());
         let millis = evolve_column(&source, &source_type, &ts3).unwrap();
@@ -1297,12 +1280,7 @@ mod tests {
 
     #[test]
     fn evolves_timestamp_to_integers_as_floored_epoch_seconds() {
-        for (precision, ticks) in [
-            (0, 1_000_i64),
-            (3, 1_000),
-            (6, 1_000_000),
-            (9, 1_000_000_000),
-        ] {
+        for (precision, ticks) in [(0, 1_i64), (3, 1_000), (6, 1_000_000), (9, 1_000_000_000)] {
             for local in [false, true] {
                 let source_type = if local {
                     DataType::LocalZonedTimestamp(
@@ -1356,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_zero_uses_milliseconds_for_nested_time_and_scalar_casts() {
+    fn timestamp_zero_uses_seconds_for_nested_time_and_scalar_casts() {
         let time = DataType::Time(crate::spec::TimeType::new(3).unwrap());
         let ts = DataType::Timestamp(TimestampType::new(0).unwrap());
         let from = row(vec![
@@ -1380,23 +1358,8 @@ mod tests {
             result.data_type(),
             &paimon_type_to_arrow_for_read(&to).unwrap()
         );
-        let ms = DataType::Timestamp(TimestampType::new(3).unwrap());
-        let widened = row(vec![field(1, "clock", ms.clone()), field(2, "text", ms)]);
-        let reread = evolve_column(&result, &to, &widened).unwrap();
-        assert_eq!(reread.to_data(), result.to_data());
-        // Java's TIME conversion preserves the fraction while parsing a string
-        // uses the declared TIMESTAMP precision.
-        for (index, millis) in [45_296_123, 45_296_000].into_iter().enumerate() {
-            assert_eq!(
-                result
-                    .as_struct()
-                    .column(index)
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap()
-                    .value(0),
-                millis
-            );
+        for column in result.as_struct().columns() {
+            assert_eq!(column.as_ref(), &TimestampSecondArray::from(vec![45_296]));
         }
     }
 
@@ -1444,12 +1407,7 @@ mod tests {
             Some(-42),
             None,
         ]));
-        for (precision, ticks) in [
-            (0, 1_000_i64),
-            (3, 1_000),
-            (6, 1_000_000),
-            (9, 1_000_000_000),
-        ] {
+        for (precision, ticks) in [(0, 1_i64), (3, 1_000), (6, 1_000_000), (9, 1_000_000_000)] {
             let target = DataType::Timestamp(TimestampType::new(precision).unwrap());
             let out =
                 evolve_column(&source, &DataType::BigInt(BigIntType::new()), &target).unwrap();
@@ -1525,8 +1483,8 @@ mod tests {
             (
                 0,
                 vec![
-                    Some(9_223_372_036_854_775_000),
-                    Some(-9_223_372_036_854_775_000),
+                    Some(9_223_372_036_854_775),
+                    Some(-9_223_372_036_854_775),
                     None,
                 ],
             ),

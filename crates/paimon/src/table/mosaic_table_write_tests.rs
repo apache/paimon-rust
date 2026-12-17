@@ -551,11 +551,11 @@ async fn append_mosaic_timestamp_zero_round_trips_through_table_reader() {
     let times = batches[0]
         .column(1)
         .as_any()
-        .downcast_ref::<arrow_array::TimestampMillisecondArray>()
+        .downcast_ref::<TimestampSecondArray>()
         .unwrap();
-    assert_eq!(times.value(0), -1_000);
+    assert_eq!(times.value(0), -1);
     assert!(times.is_null(1));
-    assert_eq!(times.value(2), 42_000);
+    assert_eq!(times.value(2), 42);
 }
 
 #[tokio::test]

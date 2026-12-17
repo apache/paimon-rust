@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! End-to-end checks for Arrow input, storage and scan layouts across snapshots.
+//! End-to-end checks for column defaults and Arrow round trips across snapshots.
 
 use std::sync::Arc;
 
 use arrow_array::{
     cast::AsArray, new_null_array, types::Int32Type, Array, ArrayRef, Int32Array, Int64Array,
-    ListArray, RecordBatch, TimestampMillisecondArray, TimestampSecondArray,
+    ListArray, RecordBatch, TimestampSecondArray,
 };
 use futures::TryStreamExt;
 use paimon::{
@@ -30,11 +30,11 @@ use paimon::{
     common::Options,
     spec::{
         ArrayType, DataField, DataType, IntType, LocalZonedTimestampType, MapType, RowType, Schema,
-        SchemaBuilder, SchemaChange, TableSchema, TimestampType,
+        SchemaBuilder, SchemaChange, TimestampType,
     },
     table::{
-        BucketRouter, DynamicBucketAssignerRouter, PostponeBucketPlan, PostponeBucketPlanner,
-        ReadBuilder, Table, TableCommit, UpdateAssignment,
+        BucketRouter, DynamicBucketAssignerRouter, ReadBuilder, Table, TableCommit,
+        UpdateAssignment,
     },
     Result,
 };
@@ -61,10 +61,6 @@ fn timestamp(ltz: bool) -> DataType {
 
 fn seconds(n: i64, ltz: bool) -> ArrayRef {
     Arc::new(TimestampSecondArray::from(vec![n]).with_timezone_opt(ltz.then_some("UTC")))
-}
-
-fn millis(values: Vec<i64>, ltz: bool) -> ArrayRef {
-    Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(ltz.then_some("UTC")))
 }
 
 // Reopen through a catalog so that table handles cannot share runtime-only
@@ -148,7 +144,7 @@ async fn timestamps(table: &Table) -> Result<Vec<i64>> {
         let values = batch
             .column(1)
             .as_any()
-            .downcast_ref::<TimestampMillisecondArray>()
+            .downcast_ref::<TimestampSecondArray>()
             .unwrap();
         assert_eq!(values.null_count(), 0);
         result.extend_from_slice(values.values());
@@ -158,7 +154,7 @@ async fn timestamps(table: &Table) -> Result<Vec<i64>> {
 }
 
 #[tokio::test]
-async fn cross_partition_migration_restores_the_storage_unit() -> Result<()> {
+async fn cross_partition_migration_preserves_seconds() -> Result<()> {
     for ltz in [false, true] {
         let fixture = Fixture::new(
             columns(timestamp(ltz))
@@ -169,9 +165,9 @@ async fn cross_partition_migration_restores_the_storage_unit() -> Result<()> {
         .await?;
         let table = fixture.table().await?;
         write(&table, &batch(1, seconds(7, ltz))).await?;
-        assert_eq!(timestamps(&table).await?, [7000]);
-        write(&table, &batch(1, millis(vec![-123], ltz))).await?;
-        assert_eq!(timestamps(&table).await?, [-123]);
+        assert_eq!(timestamps(&table).await?, [7]);
+        write(&table, &batch(1, seconds(-1, ltz))).await?;
+        assert_eq!(timestamps(&table).await?, [-1]);
     }
     Ok(())
 }
@@ -197,7 +193,7 @@ async fn postpone_routes_timestamp_bucket_keys_and_planned_partitions() -> Resul
                 .commit(writer.prepare_commit().await?)
                 .await?;
             writer.close().await;
-            assert_eq!(timestamps(&table).await?, [7000]);
+            assert_eq!(timestamps(&table).await?, [7]);
             let router = BucketRouter::new(table.schema())?;
             assert_eq!(
                 router
@@ -208,47 +204,6 @@ async fn postpone_routes_timestamp_bucket_keys_and_planned_partitions() -> Resul
                 seconds(7, ltz).data_type()
             );
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn postpone_plan_keeps_partition_milliseconds_and_accepts_legacy_seconds() -> Result<()> {
-    for ltz in [false, true] {
-        let schema = TableSchema::new(
-            0,
-            &columns(timestamp(ltz))
-                .partition_keys(["v"])
-                .primary_key(["id", "v"])
-                .option("bucket", "-2")
-                .build()?,
-        );
-        let mut planner = PostponeBucketPlanner::new(&schema, Default::default())?;
-        // Grouping the partitions by whole second would merge the first two.
-        let input = batch(1, millis(vec![7000, 7123, -123], ltz));
-        let stats = planner.input_statistics(&input)?;
-        let plan = planner.plan(&stats)?.to_arrow(&schema)?;
-        assert_eq!(plan.num_rows(), 3);
-        let route = |plan| {
-            BucketRouter::new(&schema)?
-                .with_bucket_plan(plan)?
-                .route(&input)
-        };
-        route(PostponeBucketPlan::from_arrow(&schema, &plan)?)?;
-
-        let stats = RecordBatch::try_from_iter([
-            ("v", seconds(9, ltz)),
-            ("row_count", Arc::new(Int64Array::from(vec![1]))),
-            ("data_size", Arc::new(Int64Array::from(vec![8]))),
-        ])
-        .unwrap();
-        planner.plan(&stats)?;
-        let plan = RecordBatch::try_from_iter([
-            ("v", seconds(7, ltz)),
-            ("total_buckets", Arc::new(Int32Array::from(vec![1]))),
-        ])
-        .unwrap();
-        PostponeBucketPlan::from_arrow(&schema, &plan)?;
     }
     Ok(())
 }
@@ -310,13 +265,19 @@ fn evolution(ty: DataType) -> SchemaBuilder {
 }
 
 #[tokio::test]
-async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> {
+async fn update_by_row_id_uses_seconds_for_timestamp_and_numeric_inputs() -> Result<()> {
     for ltz in [false, true] {
         let fixture = Fixture::new(evolution(timestamp(ltz))).await?;
         let table = fixture.table().await?;
         write(
             &table,
-            &batch(1, millis(vec![7000, 8000, 9000, 10000, 10123], ltz)),
+            &batch(
+                1,
+                Arc::new(
+                    TimestampSecondArray::from(vec![7, 8, 9, 10])
+                        .with_timezone_opt(ltz.then_some("UTC")),
+                ),
+            ),
         )
         .await?;
         let rows = collect(
@@ -331,7 +292,6 @@ async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> 
             seconds(9, ltz),
             Arc::new(Int64Array::from(vec![11])) as ArrayRef,
             Arc::new(Int32Array::from(vec![12])),
-            millis(vec![12345], ltz),
         ]
         .into_iter()
         .enumerate()
@@ -344,10 +304,7 @@ async fn update_by_row_id_keeps_milliseconds_of_unmodified_rows() -> Result<()> 
         TableCommit::new(table.clone(), "update".into())
             .commit(messages)
             .await?;
-        assert_eq!(
-            timestamps(&table).await?,
-            [9000, 10123, 11000, 12000, 12345]
-        );
+        assert_eq!(timestamps(&table).await?, [9, 10, 11, 12]);
     }
     Ok(())
 }
@@ -358,10 +315,9 @@ async fn upsert_and_predicate_update_accept_their_own_timestamps() -> Result<()>
     let table = fixture.table().await?;
     write(&table, &batch(1, seconds(7, false))).await?;
     let commit = TableCommit::new(table.clone(), "update".into());
-    // Matching uses the same unit on both sides. A miss appends a scanned column.
     for (key, field, value) in [
         ("v", "id", seconds(7, false)),
-        ("id", "v", millis(vec![7123], false)),
+        ("id", "v", seconds(8, false)),
     ] {
         let mut update = table.new_write_builder().new_update()?;
         update.with_update_type(vec![field.into()])?;
@@ -383,7 +339,7 @@ async fn upsert_and_predicate_update_accept_their_own_timestamps() -> Result<()>
         .update_by_predicate(None, vec![("v".into(), identity)], vec!["v".into()])
         .await?;
     commit.commit(messages).await?;
-    assert_eq!(timestamps(&table).await?, [7000, 7123]);
+    assert_eq!(timestamps(&table).await?, [7, 8]);
     let mut ids = read(&table)
         .await?
         .iter()
@@ -453,6 +409,33 @@ async fn row_partial_update_preserves_nulls_in_untouched_rows() -> Result<()> {
 }
 
 #[tokio::test]
+async fn row_format_table_accepts_declared_and_scanned_array_children() -> Result<()> {
+    let ty = DataType::Array(ArrayType::new(timestamp(true).copy_with_nullable(false)?));
+    let fixture = Fixture::new(
+        columns(ty.clone())
+            .option("type", "format-table")
+            .option("file.format", "row"),
+    )
+    .await?;
+    let table = fixture.table().await?;
+    let arrow_schema::DataType::List(element) = paimon_type_to_arrow(&ty)? else {
+        unreachable!()
+    };
+    assert!(!element.is_nullable());
+    let values = seconds(-2, true);
+    let array = ListArray::new(
+        element,
+        arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+        values.clone(),
+        None,
+    );
+    write(&table, &batch(1, Arc::new(array))).await?;
+    let rows = read(&table).await?;
+    assert_eq!(rows[0].column(1).as_list::<i32>().values(), &values);
+    write(&table, &rows[0]).await
+}
+
+#[tokio::test]
 async fn text_format_tables_accept_their_own_timestamp_output() -> Result<()> {
     for format in ["csv", "json"] {
         for ltz in [false, true] {
@@ -466,7 +449,7 @@ async fn text_format_tables_accept_their_own_timestamp_output() -> Result<()> {
             write(&table, &batch(1, seconds(7, ltz))).await?;
             let rows = read(&table).await?;
             write(&table, &rows[0]).await?;
-            assert_eq!(timestamps(&table).await?, [7000, 7000], "{format}");
+            assert_eq!(timestamps(&table).await?, [7, 7], "{format}");
         }
     }
     Ok(())

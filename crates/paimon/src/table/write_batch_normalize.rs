@@ -29,7 +29,7 @@ use arrow_array::{
     LargeBinaryArray, LargeStringArray, ListArray, MapArray, StringArray, StructArray,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, Field, TimeUnit};
+use arrow_schema::{DataType, Field};
 use std::sync::Arc;
 
 /// Normalize equivalent Arrow layouts for writing, validating NOT NULL children
@@ -320,20 +320,6 @@ fn normalize_visible_array(
     }
 
     match (array.data_type(), expected) {
-        // Keep accepting the public TIMESTAMP(0) input layout. Convert once
-        // before buffering, including nested values. Never narrow read batches.
-        (
-            DataType::Timestamp(TimeUnit::Second, from),
-            DataType::Timestamp(TimeUnit::Millisecond, to),
-        ) if from == to => arrow_cast::cast_with_options(
-            array,
-            expected,
-            &arrow_cast::CastOptions {
-                safe: false,
-                ..Default::default()
-            },
-        )
-        .map_err(normalization_error),
         // Java has one STRING value representation. Arrow offset widths do
         // not change the logical values, including in keys and nested fields.
         (DataType::LargeUtf8, DataType::Utf8) => {

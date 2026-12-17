@@ -251,20 +251,20 @@ async fn java_string_and_timestamp_casts_preserve_old_values_across_parquet_file
         let clock = batch
             .column(1)
             .as_any()
-            .downcast_ref::<TimestampMillisecondArray>()
+            .downcast_ref::<TimestampSecondArray>()
             .unwrap();
         for i in 0..batch.num_rows() {
             rows.push((clock.value(i), rendered.value(i)));
         }
     }
     rows.sort_unstable();
-    // FileStoreTableFactory + ReadBuilder on the same historical file.
-    assert_eq!(rows, [(7_000, "new"), (45_296_123, "{�a}")]);
+    // The Java Arrow writer exposes both the evolved TIME and new values in seconds.
+    assert_eq!(rows, [(7, "new"), (45_296, "{�a}")]);
 
-    // A predicate on the evolved column must see the same milliseconds,
+    // A predicate on the evolved column must see the same seconds,
     // even when only the string is projected.
     let predicates = PredicateBuilder::new(latest.schema().fields());
-    for (millis, count) in [(45_296_123, 1), (45_296_000, 0)] {
+    for (millis, count) in [(45_296_000, 1), (45_297_000, 0)] {
         let mut reader = latest.new_read_builder();
         reader
             .with_filter(

@@ -22,7 +22,7 @@ use super::read_builder::split_scan_predicates;
 use super::table_read::{configured_mosaic_prefetch, configured_parquet_read_budget};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
-use crate::arrow::partition::storage_partition_array;
+use crate::arrow::partition::partition_array;
 use crate::arrow::ReadBudget;
 use crate::resource::ResourceContext;
 use crate::spec::{DataField, Predicate};
@@ -285,16 +285,11 @@ fn project_format_batch(
                 source: None,
             });
         };
-        let partition = storage_partition_array(
+        columns.push(partition_array(
             split.partition(),
             partition_index,
             partition_field.data_type(),
             num_rows,
-        )?;
-        columns.push(crate::arrow::nested_evolution::evolve_field(
-            &partition,
-            partition_field,
-            field,
         )?);
     }
 

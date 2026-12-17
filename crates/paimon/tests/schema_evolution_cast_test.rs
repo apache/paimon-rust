@@ -86,11 +86,11 @@ async fn zero_precision_read_batches_can_be_written_back_and_auto_compacted() {
         );
         setup_dirs(&io, table.location()).await;
         persist_table_schema(&io, table.location(), table.schema()).await;
-        let seconds = TimestampSecondArray::from(vec![Some(-2), None]);
+        let seconds = TimestampSecondArray::from(vec![Some(-2), None, Some(17)]);
         let input = RecordBatch::try_new(
             paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
             vec![
-                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
                 Arc::new(seconds.clone()),
                 Arc::new(seconds.with_timezone("UTC")),
             ],
@@ -99,6 +99,7 @@ async fn zero_precision_read_batches_can_be_written_back_and_auto_compacted() {
         write_batch(&table, &input).await;
         let first = read_all(&table).await;
         assert_eq!(first.len(), 1);
+        assert_eq!(first[0], input, "{format}");
         // The second append triggers compaction, which bypasses TableWrite.
         write_batch(&table, &first[0]).await;
         let batches = read_all(&table).await;
@@ -109,13 +110,17 @@ async fn zero_precision_read_batches_can_be_written_back_and_auto_compacted() {
                     batch
                         .column(index)
                         .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
+                        .downcast_ref::<TimestampSecondArray>()
                         .unwrap()
                         .iter()
                 })
                 .collect();
             values.sort_unstable();
-            assert_eq!(values, [None, None, Some(-2000), Some(-2000)], "{format}");
+            assert_eq!(
+                values,
+                [None, None, Some(-2), Some(-2), Some(17), Some(17)],
+                "{format}"
+            );
         }
         assert!(
             table
@@ -146,7 +151,7 @@ async fn read_all(table: &Table) -> Vec<RecordBatch> {
 }
 
 #[tokio::test]
-async fn compacted_time_keeps_milliseconds_when_timestamp_precision_increases() {
+async fn compaction_of_evolved_time_and_new_timestamps_uses_seconds() {
     for (format, pk) in [
         ("parquet", false),
         ("mosaic", false),
@@ -217,33 +222,17 @@ async fn compacted_time_keeps_milliseconds_when_timestamp_precision_increases() 
             .commit_compact(vec![result])
             .await
             .unwrap();
-        let widened = alter(&seconds, 3);
-        persist_table_schema(&io, old.location(), widened.schema()).await;
-        for table in [&seconds, &widened] {
-            let mut values: Vec<_> = read_all(table)
-                .await
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap()
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            values.sort_unstable();
-            assert_eq!(values, [8000, 45_296_123], "{format}");
-            let pb = PredicateBuilder::new(table.schema().fields());
-            let eq = |millis| {
-                pb.equal("v", Datum::Timestamp { millis, nanos: 0 })
-                    .unwrap()
-            };
-            assert_eq!(ids(table, eq(45_296_123)).await, [1], "{format}");
-            assert!(ids(table, eq(45_296_000)).await.is_empty(), "{format}");
+        let mut values = Vec::new();
+        for batch in read_all(&seconds).await {
+            let column = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .unwrap();
+            values.extend_from_slice(column.values());
         }
+        values.sort_unstable();
+        assert_eq!(values, [8, 45_296], "{format}");
     }
 }
 

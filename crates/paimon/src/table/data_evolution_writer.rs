@@ -187,15 +187,21 @@ impl DataEvolutionWriter {
             let Some(field) = self.write_fields.iter().find(|field| field.name() == name) else {
                 continue;
             };
-            let target_type = crate::arrow::storage_arrow_type(field.data_type())?;
+            let target_type = crate::arrow::paimon_type_to_arrow(field.data_type())?;
             let values = self
                 .matched_batches
                 .iter()
-                .map(|batch| cast_row_update(&matched_column(batch, name)?, field, &target_type))
+                .map(|batch| {
+                    super::update_input::cast_update_value(
+                        &matched_column(batch, name)?,
+                        &target_type,
+                        super::update_input::CastMode::RowUpdate,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             for (&file_pos, rows) in matches {
                 let partition = BinaryRow::from_serialized_bytes(&files[file_pos].partition)?;
-                let expected = crate::arrow::partition::storage_partition_array(
+                let expected = crate::arrow::partition::partition_array(
                     &partition,
                     partition_index,
                     field.data_type(),
@@ -242,13 +248,16 @@ impl DataEvolutionWriter {
         matched: Vec<RecordBatch>,
         assignments: Vec<(String, super::UpdateAssignment)>,
     ) -> Result<()> {
-        let schema = self.table.schema();
+        let schema = crate::arrow::build_write_arrow_schema(
+            self.table.schema().fields(),
+            &self.table.schema().core_options().file_format(),
+        )?;
         let matched = matched
             .into_iter()
             .filter(|batch| batch.num_rows() > 0)
             .map(super::update_input::normalize_row_ids)
             .collect::<Result<Vec<_>>>()?;
-        let batches = super::update_assignment::table_assignments(&matched, assignments, schema)?;
+        let batches = super::update_assignment::assigned_batches(&matched, assignments, schema)?;
         // Validate the entire assignment before mutating the staged batches.
         for batch in &batches {
             validate_row_id_not_null(row_id_column(batch)?)?;
@@ -914,15 +923,6 @@ fn matched_column(batch: &RecordBatch, col: &str) -> Result<ArrayRef> {
     Ok(batch.column(idx).clone())
 }
 
-fn cast_row_update(
-    input: &ArrayRef,
-    field: &DataField,
-    target: &ArrowDataType,
-) -> Result<ArrayRef> {
-    use super::update_input::{cast_table_value, CastMode};
-    cast_table_value(input, field, target, CastMode::RowUpdate)
-}
-
 /// Apply matched values to one projected field. The projection may be a ROW
 /// containing only the leaves named in `update_columns`; its untouched sibling
 /// leaves remain available from the read batch but are absent from this file.
@@ -936,10 +936,9 @@ fn apply_field_updates(
     matches: &[(usize, usize, usize)],
 ) -> Result<ArrayRef> {
     if update_columns.iter().any(|column| column == path) {
-        let updated =
-            interleave_updated_leaf(write_field, path, original, matched_batches, matches)?;
+        let updated = interleave_updated_leaf(path, original, matched_batches, matches)?;
         // Readers allow runtime NULLs and relax nested field nullability.
-        // Restore the storage layout, validating only visible children,
+        // Restore the declared write layout, validating only visible children,
         // before constructing a partial-column file with the table schema.
         return super::write_batch_normalize::normalize_write_array(&updated, target);
     }
@@ -1003,7 +1002,6 @@ fn apply_field_updates(
 /// the file's physical row positions. Casts follow the existing top-level
 /// MERGE update behavior.
 fn interleave_updated_leaf(
-    field: &DataField,
     path: &str,
     original: &ArrayRef,
     matched_batches: &[RecordBatch],
@@ -1017,7 +1015,11 @@ fn interleave_updated_leaf(
             *index
         } else {
             let value = matched_column(&matched_batches[batch_idx], path)?;
-            let value = cast_row_update(&value, field, original.data_type())?;
+            let value = super::update_input::cast_update_value(
+                &value,
+                original.data_type(),
+                super::update_input::CastMode::RowUpdate,
+            )?;
             let index = batch_arrays.len();
             batch_arrays.push(value);
             batch_id_map.insert(batch_idx, index);

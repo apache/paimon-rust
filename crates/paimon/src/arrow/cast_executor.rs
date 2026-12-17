@@ -123,19 +123,7 @@ impl CastExecutor {
         if source.null_count() == source.len() {
             return Ok(arrow_array::new_null_array(&target, source.len()));
         }
-        // Java stores timestamps as millis plus nanos even at precision 0.
-        // A TIME value can retain milliseconds through a TIMESTAMP(0) file.
-        // Converting it to the declared seconds here would truncate before
-        // TimestampToTimestampCastRule can decide whether precision decreased.
-        let current = if matches!(
-            source.data_type(),
-            ArrowType::Timestamp(TimeUnit::Millisecond, _)
-        ) {
-            super::storage_arrow_type(&self.current)?
-        } else {
-            super::paimon_type_to_arrow(&self.current)?
-        };
-        let source = strict_cast(source, &current)?;
+        let source = strict_cast(source, &super::paimon_type_to_arrow(&self.current)?)?;
         let result = if numeric(&self.from) && character(&self.to) {
             self.require(
                 numeric(&self.current)

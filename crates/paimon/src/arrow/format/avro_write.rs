@@ -360,14 +360,22 @@ fn nonnull_value_at(array: &dyn Array, row: usize, typ: &DataType) -> Result<Val
         DataType::Time(_) => {
             Value::TimeMillis(downcast::<Time32MillisecondArray>(array)?.value(row))
         }
+        DataType::Timestamp(timestamp) if timestamp.precision() == 0 => Value::TimestampMillis(
+            seconds_to_millis(downcast::<TimestampSecondArray>(array)?.value(row))?,
+        ),
         DataType::Timestamp(timestamp) if timestamp.precision() <= 3 => {
-            Value::TimestampMillis(timestamp_millis(array, row, timestamp.precision())?)
+            Value::TimestampMillis(downcast::<TimestampMillisecondArray>(array)?.value(row))
         }
         DataType::Timestamp(_) => {
             Value::TimestampMicros(downcast::<TimestampMicrosecondArray>(array)?.value(row))
         }
+        DataType::LocalZonedTimestamp(timestamp) if timestamp.precision() == 0 => {
+            Value::LocalTimestampMillis(seconds_to_millis(
+                downcast::<TimestampSecondArray>(array)?.value(row),
+            )?)
+        }
         DataType::LocalZonedTimestamp(timestamp) if timestamp.precision() <= 3 => {
-            Value::LocalTimestampMillis(timestamp_millis(array, row, timestamp.precision())?)
+            Value::LocalTimestampMillis(downcast::<TimestampMillisecondArray>(array)?.value(row))
         }
         DataType::LocalZonedTimestamp(_) => {
             Value::LocalTimestampMicros(downcast::<TimestampMicrosecondArray>(array)?.value(row))
@@ -479,19 +487,11 @@ fn decimal_bytes(value: i128) -> Vec<u8> {
     bytes[first..].to_vec()
 }
 
-fn timestamp_millis(array: &dyn Array, row: usize, precision: u32) -> Result<i64> {
-    if precision == 0 {
-        if let Some(seconds) = array.as_any().downcast_ref::<TimestampSecondArray>() {
-            return seconds
-                .value(row)
-                .checked_mul(1000)
-                .ok_or_else(|| Error::DataInvalid {
-                    message: "Avro timestamp seconds overflow milliseconds".into(),
-                    source: None,
-                });
-        }
-    }
-    Ok(downcast::<TimestampMillisecondArray>(array)?.value(row))
+fn seconds_to_millis(seconds: i64) -> Result<i64> {
+    seconds.checked_mul(1000).ok_or_else(|| Error::DataInvalid {
+        message: "Avro timestamp seconds overflow milliseconds".into(),
+        source: None,
+    })
 }
 
 fn downcast<T: Array + 'static>(array: &dyn Array) -> Result<&T> {
@@ -713,15 +713,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("overflow"));
-        let millis = TimestampMillisecondArray::from(vec![-123]);
-        assert_eq!(
-            value_at(&millis, 0, &plain).unwrap(),
-            Value::Union(1, Box::new(Value::TimestampMillis(-123)))
-        );
-        assert_eq!(
-            value_at(&millis, 0, &local).unwrap(),
-            Value::Union(1, Box::new(Value::LocalTimestampMillis(-123)))
-        );
     }
 
     #[test]

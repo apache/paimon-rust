@@ -83,18 +83,7 @@ impl ColumnDefaults {
                 Ok(value) => value,
                 // Older Rust Format Tables may already use literals that Java rejects.
                 Err(_) if is_format_table => {
-                    // Legacy numeric TIMESTAMP(0) literals count seconds.
-                    let declared =
-                        crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
-                    parse_default(field, text, &declared, DefaultParsing::Legacy)?
-                        .map(|value| {
-                            super::write_batch_normalize::normalize_write_field(
-                                &value,
-                                arrow_field,
-                                None,
-                            )
-                        })
-                        .transpose()?
+                    parse_default(field, text, arrow_field, DefaultParsing::Legacy)?
                 }
                 // Older Rust native writers ignored defaults. An invalid stored
                 // literal must not prevent those tables from accepting writes.
@@ -457,24 +446,7 @@ fn cast_scalar_default(
             return Ok(value);
         }
     }
-    let value = cast_java_scalar_default(data_type, text)?;
-    // A zero-precision literal is parsed in seconds. The native writer
-    // buffers timestamps in milliseconds, including children of containers.
-    if matches!(
-        data_type,
-        DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
-    ) && value.data_type() != arrow_type
-    {
-        return arrow_cast::cast_with_options(
-            &value,
-            arrow_type,
-            &arrow_cast::CastOptions {
-                safe: false,
-                ..Default::default()
-            },
-        );
-    }
-    Ok(value)
+    cast_java_scalar_default(data_type, text)
 }
 
 fn cast_legacy_timestamp(
@@ -1335,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn native_timestamp_defaults_use_storage_units_after_truncation() {
+    fn nested_timestamp_defaults_use_declared_seconds() {
         use crate::spec::{ArrayType, TimestampType};
         let ts = DataType::Timestamp(TimestampType::new(0).unwrap());
         let fields = [
@@ -1344,7 +1316,7 @@ mod tests {
                     "[1969-12-31 23:59:59.999,1970-01-01 00:00:02.123]".into(),
                 )),
         ];
-        let schema = crate::arrow::build_storage_arrow_schema(&fields).unwrap();
+        let schema = crate::arrow::build_target_arrow_schema(&fields).unwrap();
         let defaults = ColumnDefaults::new(&fields, &schema, false).unwrap();
         let times = defaults
             .value("times")
@@ -1355,7 +1327,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             times.values().as_ref(),
-            &TimestampMillisecondArray::from(vec![-1000, 2000])
+            &TimestampSecondArray::from(vec![-1, 2])
         );
     }
 

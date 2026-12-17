@@ -25,7 +25,7 @@ use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResul
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::{
     build_read_arrow_schema, convert_arrow_fields, is_variant_arrow_fields, paimon_arrow_field,
-    paimon_type_to_arrow, variant_arrow_type, ArrowLayout,
+    paimon_type_to_arrow, variant_arrow_type,
 };
 use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileFormatMetadataCacheContext, FileRead, FileWrite, OutputFile};
@@ -36,7 +36,7 @@ use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
     Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, LargeBinaryBuilder,
     StringBuilder, Time32MillisecondBuilder, TimestampMicrosecondBuilder,
-    TimestampMillisecondBuilder, TimestampNanosecondBuilder,
+    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray,
@@ -654,10 +654,10 @@ fn validate_arrow_type_for_row_field(
         | (ArrowDataType::Time32(TimeUnit::Millisecond), DataType::Time(_)) => true,
         (ArrowDataType::Struct(fields), DataType::Variant(_)) => is_variant_arrow_fields(fields),
         (ArrowDataType::Timestamp(unit, tz), DataType::Timestamp(t)) => {
-            timestamp_unit_matches(*unit, t.precision()) && tz.is_none()
+            *unit == timestamp_time_unit_for_precision(t.precision()) && tz.is_none()
         }
         (ArrowDataType::Timestamp(unit, tz), DataType::LocalZonedTimestamp(t)) => {
-            timestamp_unit_matches(*unit, t.precision()) && tz.is_some()
+            *unit == timestamp_time_unit_for_precision(t.precision()) && tz.is_some()
         }
         (ArrowDataType::Decimal128(precision, scale), DataType::Decimal(d)) => {
             u32::from(*precision) == d.precision() && u32::try_from(*scale).ok() == Some(d.scale())
@@ -746,12 +746,12 @@ fn validate_arrow_map_entries(
     validate_arrow_type_for_row_field(field_name, entries[1].data_type(), value_type)
 }
 
-fn timestamp_unit_matches(unit: TimeUnit, precision: u32) -> bool {
+fn timestamp_time_unit_for_precision(precision: u32) -> TimeUnit {
     match precision {
-        0 => matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
-        1..=3 => unit == TimeUnit::Millisecond,
-        4..=6 => unit == TimeUnit::Microsecond,
-        _ => unit == TimeUnit::Nanosecond,
+        0 => TimeUnit::Second,
+        1..=3 => TimeUnit::Millisecond,
+        4..=6 => TimeUnit::Microsecond,
+        _ => TimeUnit::Nanosecond,
     }
 }
 
@@ -1516,6 +1516,7 @@ enum ColumnBuilder {
     LargeBinary(LargeBinaryBuilder),
     Date(Date32Builder),
     Time(Time32MillisecondBuilder),
+    TimestampS(TimestampSecondBuilder),
     TimestampMs(TimestampMillisecondBuilder),
     TimestampUs(TimestampMicrosecondBuilder),
     TimestampNs(TimestampNanosecondBuilder),
@@ -1595,11 +1596,7 @@ impl ColumnBuilder {
                     })?,
             ),
             DataType::Array(a) => Self::Array {
-                field: Arc::new(paimon_arrow_field(
-                    "element",
-                    a.element_type(),
-                    ArrowLayout::Read,
-                )?),
+                field: Arc::new(paimon_arrow_field("element", a.element_type(), true)?),
                 offsets: vec![0],
                 validities: Vec::with_capacity(capacity),
                 values: Box::new(ColumnBuilder::new(a.element_type(), capacity)?),
@@ -1662,6 +1659,7 @@ impl ColumnBuilder {
             Self::LargeBinary(b) => b.append_null(),
             Self::Date(b) => b.append_null(),
             Self::Time(b) => b.append_null(),
+            Self::TimestampS(b) => b.append_null(),
             Self::TimestampMs(b) => b.append_null(),
             Self::TimestampUs(b) => b.append_null(),
             Self::TimestampNs(b) => b.append_null(),
@@ -1738,6 +1736,9 @@ impl ColumnBuilder {
             (Self::LargeBinary(b), DataType::Blob(_)) => b.append_value(input.read_bytes()?),
             (Self::Date(b), DataType::Date(_)) => b.append_value(input.read_i32()?),
             (Self::Time(b), DataType::Time(_)) => b.append_value(input.read_i32()?),
+            (Self::TimestampS(b), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
+                b.append_value(read_timestamp_value(input, TimeUnit::Second)?);
+            }
             (Self::TimestampMs(b), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
                 b.append_value(read_timestamp_value(input, TimeUnit::Millisecond)?);
             }
@@ -1888,6 +1889,7 @@ impl ColumnBuilder {
             Self::LargeBinary(mut b) => Arc::new(b.finish()),
             Self::Date(mut b) => Arc::new(b.finish()),
             Self::Time(mut b) => Arc::new(b.finish()),
+            Self::TimestampS(mut b) => Arc::new(b.finish()),
             Self::TimestampMs(mut b) => Arc::new(b.finish()),
             Self::TimestampUs(mut b) => Arc::new(b.finish()),
             Self::TimestampNs(mut b) => Arc::new(b.finish()),
@@ -2103,9 +2105,7 @@ fn append_binary_value(
 fn arrow_fields_for_row(fields: &[DataField]) -> crate::Result<Fields> {
     let fields = fields
         .iter()
-        .map(|field| {
-            paimon_arrow_field(field.name(), field.data_type(), ArrowLayout::Read).map(Arc::new)
-        })
+        .map(|field| paimon_arrow_field(field.name(), field.data_type(), true).map(Arc::new))
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(fields.into())
 }
@@ -2126,7 +2126,15 @@ fn variant_binary_type() -> DataType {
 
 fn timestamp_builder(precision: u32, timezone: bool, capacity: usize) -> ColumnBuilder {
     match precision {
-        0..=3 => {
+        0 => {
+            let builder = TimestampSecondBuilder::with_capacity(capacity);
+            if timezone {
+                ColumnBuilder::TimestampS(builder.with_timezone("UTC"))
+            } else {
+                ColumnBuilder::TimestampS(builder)
+            }
+        }
+        1..=3 => {
             let builder = TimestampMillisecondBuilder::with_capacity(capacity);
             if timezone {
                 ColumnBuilder::TimestampMs(builder.with_timezone("UTC"))
@@ -3048,7 +3056,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_writer_accepts_seconds_and_reader_preserves_timestamp_zero_millis() {
+    async fn row_writer_reader_roundtrip_timestamp_zero_as_seconds() {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let path = "memory:/row-timestamp-zero/data.row";
         let output = file_io.new_output(path).unwrap();
@@ -3099,18 +3107,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(actual.len(), 1);
-        assert_eq!(
-            actual[0].schema(),
-            build_read_arrow_schema(&fields).unwrap()
-        );
+        assert_eq!(actual[0].schema().as_ref(), batch.schema().as_ref());
         for column in 0..2 {
             let values = actual[0]
                 .column(column)
                 .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
+                .downcast_ref::<TimestampSecondArray>()
                 .unwrap();
-            assert_eq!(values.value(0), -1000);
-            assert_eq!(values.value(1), 2000);
+            assert_eq!(values.value(0), -1);
+            assert_eq!(values.value(1), 2);
             assert!(values.is_null(2));
         }
     }

@@ -274,7 +274,7 @@ impl TableUpsert {
     /// Concatenate only match keys. Padding payload columns with NULL would
     /// lose the distinction between an absent field and an explicit NULL.
     fn key_rows(&self) -> crate::Result<RecordBatch> {
-        let target = crate::arrow::build_storage_arrow_schema(self.table.schema().fields())?;
+        let target = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let fields = target
             .fields()
             .iter()

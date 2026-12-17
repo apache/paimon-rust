@@ -20,7 +20,7 @@
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, SchemaRef};
 
-use super::update_input::{cast_table_value, cast_update_value, CastMode};
+use super::update_input::{cast_update_value, CastMode};
 use arrow_select::take::take;
 use std::sync::Arc;
 
@@ -80,23 +80,10 @@ impl Values {
     }
 }
 
-pub(super) fn table_assignments(
-    matched: &[RecordBatch],
-    assignments: Vec<(String, UpdateAssignment)>,
-    table: &crate::spec::TableSchema,
-) -> crate::Result<Vec<RecordBatch>> {
-    let schema = crate::arrow::build_write_arrow_schema(
-        table.fields(),
-        &table.core_options().file_format(),
-    )?;
-    assigned_batches(matched, assignments, schema, Some(table.fields()))
-}
-
 pub(super) fn assigned_batches(
     matched: &[RecordBatch],
     assignments: Vec<(String, UpdateAssignment)>,
     schema: SchemaRef,
-    table_fields: Option<&[crate::spec::DataField]>,
 ) -> crate::Result<Vec<RecordBatch>> {
     let row_count: usize = matched.iter().map(RecordBatch::num_rows).sum();
     if row_count == 0 {
@@ -115,10 +102,9 @@ pub(super) fn assigned_batches(
                 "Invalid or duplicate assignment column {name}"
             )));
         }
-        let index = schema
-            .index_of(&name)
+        let field = schema
+            .field_with_name(&name)
             .map_err(|error| invalid(error.to_string()))?;
-        let field = schema.field(index);
         let (scalar, chunks) = match assignment {
             UpdateAssignment::Scalar(value) => (true, vec![value]),
             UpdateAssignment::Array(chunks) => (false, chunks),
@@ -134,15 +120,7 @@ pub(super) fn assigned_batches(
         let chunks = chunks
             .iter()
             .filter(|chunk| !chunk.is_empty())
-            .map(|chunk| match table_fields {
-                Some(fields) => cast_table_value(
-                    chunk,
-                    &fields[index],
-                    field.data_type(),
-                    CastMode::Assignment,
-                ),
-                None => cast_update_value(chunk, field.data_type(), CastMode::Assignment),
-            })
+            .map(|chunk| cast_update_value(chunk, field.data_type(), CastMode::Assignment))
             .collect::<crate::Result<Vec<_>>>()?;
         values.push(Values {
             scalar,

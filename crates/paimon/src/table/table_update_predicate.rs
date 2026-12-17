@@ -145,23 +145,26 @@ pub(super) async fn update(
     let mut updater = TableUpdateByRowId::with_index(table, index)?;
     updater.with_blob_uri_reader_factory(blob_uri_reader_factory);
     let reader = read_builder.new_read()?.for_update();
-    let schema = table.schema();
+    let schema = crate::arrow::build_write_arrow_schema(
+        table.schema().fields(),
+        &table.schema().core_options().file_format(),
+    )?;
     let columns: Vec<_> = assignments.iter().map(|(name, _)| name.clone()).collect();
     let result = async {
         if combine_all {
             let matched: Vec<RecordBatch> = reader.to_arrow(&groups)?.try_collect().await?;
             let updates =
-                super::update_assignment::table_assignments(&matched, assignments, schema)?;
+                super::update_assignment::assigned_batches(&matched, assignments, schema)?;
             if !updates.is_empty() {
                 updater.update_columns(updates, columns).await?;
             }
         } else {
             for group in groups {
                 let matched: Vec<RecordBatch> = reader.to_arrow(&[group])?.try_collect().await?;
-                let updates = super::update_assignment::table_assignments(
+                let updates = super::update_assignment::assigned_batches(
                     &matched,
                     assignments.clone(),
-                    schema,
+                    schema.clone(),
                 )?;
                 if !updates.is_empty() {
                     updater.update_columns(updates, columns.clone()).await?;
