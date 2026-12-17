@@ -161,4 +161,4 @@ query over persistent Paimon append tables, including Data Evolution tables. The
 `REFRESH MATERIALIZED VIEW name` in Spark against the same Paimon catalog and
 warehouse to populate the table. See the [SQL guide](../../../docs/src/sql.md#create-materialized-view).
 
-See the [documentation](https://paimon.apache.org/docs/rust/datafusion/) for getting started guide and more details.
+See the [documentation](https://paimon.apache.org/docs/rust/sql/) for getting started guide and more details.
