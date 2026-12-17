@@ -249,7 +249,7 @@ jobs:
 
       - name: Rust Cache
         if: matrix.suite != 'datafusion'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -263,7 +263,7 @@ jobs:
       # binary and can exhaust the runner before it can upload failure logs.
       - name: DataFusion dependency cache
         if: matrix.suite == 'datafusion'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -361,3 +361,23 @@ jobs:
             io::storage_oss_cpp -- --include-ignored
           rustup toolchain install 1.98.0 --profile minimal --component clippy
           cargo +1.98.0 clippy --locked -p paimon --features storage-oss-cpp --lib --tests -- -D warnings
+
+      # Only pushes save caches; PR runs would fill the repository cache quota.
+      - name: Save Rust Cache
+        if: github.event_name == 'push' && matrix.suite != 'datafusion'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: integration-${{ matrix.suite }}-${{ runner.os }}-line-tables-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Save DataFusion dependency cache
+        if: github.event_name == 'push' && matrix.suite == 'datafusion'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: integration-datafusion-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
