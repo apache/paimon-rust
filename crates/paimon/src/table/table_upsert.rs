@@ -61,6 +61,10 @@ fn needs_zero_width_take_workaround(data_type: &DataType) -> bool {
     }
 }
 
+fn append_columns(batch: &RecordBatch) -> impl Iterator<Item = &String> {
+    batch.schema_ref().fields().iter().map(|field| field.name())
+}
+
 fn selected_rows(batch: &RecordBatch, rows: &[usize]) -> crate::Result<RecordBatch> {
     let indices = rows
         .iter()
@@ -373,9 +377,11 @@ impl TableUpsert {
             }
             for (partition, rows) in by_partition {
                 let group = groups.entry(partition).or_default();
+                // Types are already validated in table order. A dedicated Blob
+                // map can use either Map or List<Struct> in individual batches.
                 if group
                     .first()
-                    .is_some_and(|first| first.schema() != batch.schema())
+                    .is_some_and(|first| append_columns(first).ne(append_columns(&batch)))
                 {
                     return Err(invalid("upsert_by_key requires appended rows in the same partition to have the same field set"));
                 }
@@ -570,14 +576,7 @@ impl TableUpsert {
                     .new_write()?
                     .without_column_defaults();
                 append.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())?;
-                append.with_write_type(
-                    group[0]
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| field.name().to_string())
-                        .collect(),
-                )?;
+                append.with_write_type(append_columns(&group[0]).cloned().collect())?;
                 for batch in group {
                     if let Err(error) = append.write_arrow_batch(&batch).await {
                         append.close().await;

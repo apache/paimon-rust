@@ -77,6 +77,11 @@ pub(super) fn normalize_write_field(
     normalize_visible_array(array, expected.data_type(), parent_nulls)
 }
 
+pub(super) fn is_blob_map_pair_list(input: &ArrayRef) -> bool {
+    matches!(input.data_type(), DataType::List(item)
+        if matches!(item.data_type(), DataType::Struct(_)))
+}
+
 /// Row writers send MAP<K, BLOB> as pairs. Only the dedicated Blob file
 /// writer can represent Java's null key tag. Never make an Arrow Map key
 /// nullable, or change the schema of ordinary Arrow inputs.
@@ -90,8 +95,7 @@ pub(super) fn blob_input_field<'a>(
     else {
         return expected.clone();
     };
-    let is_pair_list = |input: &ArrayRef| matches!(input.data_type(), DataType::List(item) if matches!(item.data_type(), DataType::Struct(_)));
-    if !map.key_type().is_nullable() || !inputs.into_iter().any(is_pair_list) {
+    if !map.key_type().is_nullable() || !inputs.into_iter().any(is_blob_map_pair_list) {
         return expected.clone();
     }
     let DataType::Struct(fields) = entry.data_type() else {

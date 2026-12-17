@@ -17,6 +17,10 @@
 
 //! Sparse Blob updates compatible with Java BlobFallbackRecordReader.
 
+use super::super::update_input::{cast_update_value, CastMode};
+use super::super::write_batch_normalize::{
+    blob_input_field, is_blob_map_pair_list, normalize_blob_update_field,
+};
 use super::{matched_column, FileRowRange};
 use crate::spec::{CoreOptions, DataField, DataFileMeta};
 use crate::table::Table;
@@ -153,28 +157,23 @@ pub(super) fn delta_batch(
         .map(|batch| matched_column(batch, field.name()))
         .collect::<Result<Vec<_>>>()?;
     // One layout for interleave, including mixed Arrow and row updates.
-    let target = super::super::write_batch_normalize::blob_input_field(
-        schema.field(0),
-        field.data_type(),
-        &inputs,
-    );
+    let declared = schema.field(0);
+    let target = blob_input_field(declared, field.data_type(), &inputs);
     let mut arrays = vec![arrow_array::new_null_array(target.data_type(), 1)];
     for mut input in inputs {
-        let row_pairs = matches!(input.data_type(), DataType::List(entry)
-            if matches!(entry.data_type(), DataType::Struct(_)));
-        let map_to_pairs = matches!(
-            (input.data_type(), target.data_type()),
-            (DataType::Map(..), DataType::List(_))
-        );
-        if matches!(schema.field(0).data_type(), DataType::Map(..)) && (row_pairs || map_to_pairs) {
-            input =
-                super::super::write_batch_normalize::normalize_blob_update_field(&input, &target)?
-                    .1;
+        if matches!(declared.data_type(), DataType::Map(..)) {
+            if is_blob_map_pair_list(&input) {
+                input = normalize_blob_update_field(&input, &target)?.1;
+            } else if matches!(target.data_type(), DataType::List(_)) {
+                // Preserve MAP constructor and validation rules before changing
+                // layout. A direct ROW cast can fill unmatched field names with NULL.
+                input = cast_update_value(&input, declared.data_type(), CastMode::RowUpdate)?;
+            }
         }
-        arrays.push(super::super::update_input::cast_update_value(
+        arrays.push(cast_update_value(
             &input,
             target.data_type(),
-            super::super::update_input::CastMode::RowUpdate,
+            CastMode::RowUpdate,
         )?);
     }
     let mut indices = vec![(0, 0); length];
