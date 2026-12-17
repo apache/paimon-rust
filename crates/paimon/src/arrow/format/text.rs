@@ -18,14 +18,16 @@
 //! Line-oriented Format Table files. Java uses a positional CSV schema, JSON
 //! objects keyed by field name, and exactly one string column for TEXT.
 
+mod java;
+
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
 use crate::arrow::build_target_arrow_schema;
 use crate::io::{FileRead, FileWrite, OutputFile};
-use crate::spec::DataField;
+use crate::spec::{DataField, DataType as PaimonType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, LargeBinaryArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray,
     RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, SchemaRef};
@@ -33,6 +35,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
 use futures::{stream, StreamExt};
+use jiff::tz::TimeZone;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::sync::Arc;
@@ -560,6 +563,8 @@ struct TextOptions {
     escape: u8,
     header: bool,
     null_literal: String,
+    // The Arrow time unit alone does not convey the declared LTZ precision.
+    fields: Arc<[DataField]>,
 }
 
 impl TextOptions {
@@ -597,6 +602,7 @@ impl TextOptions {
             escape: byte("escape-character", "escape", b'\\')?,
             header: get("include-header", "header")
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            fields: Arc::default(),
             null_literal: get("null-literal", "nullvalue").unwrap_or_default(),
         })
     }
@@ -651,7 +657,8 @@ impl FormatFileReader for TextFormatReader {
                 message: "Row selection is not supported for line-oriented formats".into(),
             });
         }
-        let fields = crate::arrow::residual::widen_scan_fields(read_fields, predicates);
+        let fields: Arc<[DataField]> =
+            crate::arrow::residual::widen_scan_fields(read_fields, predicates).into();
         let schema = build_target_arrow_schema(&fields)?;
         match self.kind {
             TextKind::Csv => validate_csv_schema(&schema)?,
@@ -660,7 +667,8 @@ impl FormatFileReader for TextFormatReader {
         }
         let kind = self.kind;
         let compression = self.compression;
-        let options = self.options.clone();
+        let mut options = self.options.clone();
+        options.fields = fields.clone();
         let size = batch_size.unwrap_or(1024).max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         let chunks = stream::try_unfold((reader, 0_u64), move |(reader, start)| async move {
@@ -871,7 +879,11 @@ fn decode_text_chunk(
                     let strings: ArrayRef = Arc::new(StringArray::from_iter(
                         rows.iter().map(|row| row[index].as_deref()),
                     ));
-                    csv_cast_column(&strings, field.data_type())
+                    csv_cast_column(
+                        &strings,
+                        field.data_type(),
+                        options.fields.get(index).map(DataField::data_type),
+                    )
                 })
                 .collect::<crate::Result<Vec<_>>>()?;
             Ok(vec![
@@ -884,7 +896,7 @@ fn decode_text_chunk(
                 input.extend_from_slice(line);
                 input.push(b'\n');
             }
-            let normalized = transform_json_lines(&input, schema, false)?;
+            let normalized = transform_json_lines(&input, schema, &options.fields, false)?;
             arrow_json::ReaderBuilder::new(schema.clone())
                 .with_batch_size(lines.len())
                 .build(BufReader::new(Cursor::new(normalized)))
@@ -971,7 +983,18 @@ fn arrow_error(error: arrow_schema::ArrowError) -> Error {
     }
 }
 
-fn csv_value_to_string(column: &ArrayRef, row: usize) -> Result<String, arrow_schema::ArrowError> {
+fn csv_value_to_string(
+    column: &ArrayRef,
+    row: usize,
+    logical: Option<&PaimonType>,
+    zone: &TimeZone,
+) -> crate::Result<String> {
+    if let DataType::Timestamp(unit, Some(_)) = column.data_type() {
+        return java::format_ltz(java::ticks(column.as_ref(), unit, row), unit, logical, zone);
+    }
+    if let Some(text) = java::special_float(column.as_ref(), row) {
+        return Ok(text);
+    }
     if let Some(binary) = column.as_any().downcast_ref::<BinaryArray>() {
         return Ok(base64::engine::general_purpose::STANDARD.encode(binary.value(row)));
     }
@@ -981,7 +1004,7 @@ fn csv_value_to_string(column: &ArrayRef, row: usize) -> Result<String, arrow_sc
     if let Some(binary) = column.as_any().downcast_ref::<FixedSizeBinaryArray>() {
         return Ok(base64::engine::general_purpose::STANDARD.encode(binary.value(row)));
     }
-    arrow_cast::display::array_value_to_string(column, row)
+    arrow_cast::display::array_value_to_string(column, row).map_err(arrow_error)
 }
 
 fn parse_csv_line(line: &str, options: &TextOptions) -> crate::Result<Vec<Option<String>>> {
@@ -1049,7 +1072,20 @@ fn parse_csv_line(line: &str, options: &TextOptions) -> crate::Result<Vec<Option
     Ok(fields)
 }
 
-fn csv_cast_column(column: &ArrayRef, target: &DataType) -> crate::Result<ArrayRef> {
+fn csv_cast_column(
+    column: &ArrayRef,
+    target: &DataType,
+    logical: Option<&PaimonType>,
+) -> crate::Result<ArrayRef> {
+    if matches!(target, DataType::Timestamp(_, Some(_))) {
+        let zone = TimeZone::system();
+        let strings = column.as_any().downcast_ref::<StringArray>().unwrap();
+        // As in Java's permissive CSV mode, a malformed field becomes null.
+        let ticks = Int64Array::from_iter(strings.iter().map(|text| {
+            text.and_then(|value| java::parse_ltz(value, target, logical, &zone).ok())
+        }));
+        return arrow_cast::cast(&ticks, target).map_err(arrow_error);
+    }
     if matches!(
         target,
         DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_)
@@ -1104,9 +1140,14 @@ fn csv_cast_column(column: &ArrayRef, target: &DataType) -> crate::Result<ArrayR
     arrow_cast::cast(column, target).map_err(arrow_error)
 }
 
-/// Normalize Java's Base64 binary and string boolean values for Arrow JSON,
+/// Normalize Java's Base64 binary, string boolean and local timestamp values for Arrow JSON,
 /// while retaining the exact tokens of unrelated numeric fields.
-fn transform_json_lines(bytes: &[u8], schema: &SchemaRef, to_java: bool) -> crate::Result<Vec<u8>> {
+fn transform_json_lines(
+    bytes: &[u8],
+    schema: &SchemaRef,
+    fields: &[DataField],
+    to_java: bool,
+) -> crate::Result<Vec<u8>> {
     if !schema
         .fields()
         .iter()
@@ -1114,6 +1155,7 @@ fn transform_json_lines(bytes: &[u8], schema: &SchemaRef, to_java: bool) -> crat
     {
         return Ok(bytes.to_vec());
     }
+    let zone = TimeZone::system();
     let mut output = Vec::with_capacity(bytes.len());
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
@@ -1124,9 +1166,15 @@ fn transform_json_lines(bytes: &[u8], schema: &SchemaRef, to_java: bool) -> crat
                 message: format!("Invalid JSON line: {e}"),
                 source: Some(Box::new(e)),
             })?;
-        for field in schema.fields() {
+        for (index, field) in schema.fields().iter().enumerate() {
             if let Some(child) = value.get_mut(field.name()) {
-                transform_json_value(child, field.data_type(), to_java)?;
+                transform_json_value(
+                    child,
+                    field.data_type(),
+                    fields.get(index).map(DataField::data_type),
+                    to_java,
+                    &zone,
+                )?;
             }
         }
         serde_json::to_writer(&mut output, &value).map_err(|e| Error::DataInvalid {
@@ -1140,7 +1188,8 @@ fn transform_json_lines(bytes: &[u8], schema: &SchemaRef, to_java: bool) -> crat
 
 fn contains_json_conversion(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Boolean
+        DataType::Timestamp(_, Some(_))
+        | DataType::Boolean
         | DataType::Binary
         | DataType::LargeBinary
         | DataType::FixedSizeBinary(_) => true,
@@ -1158,12 +1207,26 @@ fn contains_json_conversion(data_type: &DataType) -> bool {
 fn transform_json_value(
     value: &mut serde_json::Value,
     data_type: &DataType,
+    logical: Option<&PaimonType>,
     to_java: bool,
+    zone: &TimeZone,
 ) -> crate::Result<()> {
     if value.is_null() {
         return Ok(());
     }
     match data_type {
+        DataType::Timestamp(unit, Some(_)) => {
+            if to_java {
+                let ticks = value.as_i64().ok_or_else(|| Error::DataInvalid {
+                    message: "Expected timestamp ticks from Arrow JSON writer".into(),
+                    source: None,
+                })?;
+                *value = java::format_ltz(ticks, unit, logical, zone)?.into();
+            } else if let Some(text) = value.as_str() {
+                // Arrow JSON accepts integer timestamps in the target unit.
+                *value = java::parse_ltz(text, data_type, logical, zone)?.into();
+            }
+        }
         DataType::Boolean => {
             if to_java {
                 if let Some(boolean) = value.as_bool() {
@@ -1202,24 +1265,39 @@ fn transform_json_value(
             });
         }
         DataType::Struct(fields) => {
-            for field in fields {
+            for (index, field) in fields.iter().enumerate() {
                 if let Some(child) = value.get_mut(field.name()) {
-                    transform_json_value(child, field.data_type(), to_java)?;
+                    let ty = match logical {
+                        Some(PaimonType::Row(row)) => {
+                            row.fields().get(index).map(DataField::data_type)
+                        }
+                        _ => None,
+                    };
+                    transform_json_value(child, field.data_type(), ty, to_java, zone)?;
                 }
             }
         }
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
             if let Some(items) = value.as_array_mut() {
+                let element = match logical {
+                    Some(PaimonType::Array(a)) => Some(a.element_type()),
+                    Some(PaimonType::Vector(v)) => Some(v.element_type()),
+                    _ => None,
+                };
                 for item in items {
-                    transform_json_value(item, field.data_type(), to_java)?;
+                    transform_json_value(item, field.data_type(), element, to_java, zone)?;
                 }
             }
         }
         DataType::Map(field, _) => {
             if let DataType::Struct(fields) = field.data_type() {
                 if let Some(values) = value.as_object_mut() {
+                    let ty = match logical {
+                        Some(PaimonType::Map(map)) => Some(map.value_type()),
+                        _ => None,
+                    };
                     for item in values.values_mut() {
-                        transform_json_value(item, fields[1].data_type(), to_java)?;
+                        transform_json_value(item, fields[1].data_type(), ty, to_java, zone)?;
                     }
                 }
             }
@@ -1246,6 +1324,7 @@ impl TextFormatWriter {
         kind: TextKind,
         compression: TextCompression,
         options: Option<&HashMap<String, String>>,
+        write_fields: Option<&[DataField]>,
     ) -> crate::Result<Self> {
         if matches!(kind, TextKind::Text) {
             validate_text_schema(&schema)?;
@@ -1253,7 +1332,8 @@ impl TextFormatWriter {
         if matches!(kind, TextKind::Csv) {
             validate_csv_schema(&schema)?;
         }
-        let options = TextOptions::new(kind, &options.cloned().unwrap_or_default())?;
+        let mut options = TextOptions::new(kind, &options.cloned().unwrap_or_default())?;
+        options.fields = write_fields.unwrap_or_default().into();
         let encoder = TextEncoder::new(compression)?;
         Ok(Self {
             writer: output.writer().await?,
@@ -1279,23 +1359,28 @@ impl FormatFileWriter for TextFormatWriter {
         let mut bytes = Vec::new();
         match self.kind {
             TextKind::Csv => {
+                let zone = TimeZone::system();
                 if self.options.header && !self.header_written {
                     let names = self.schema.fields().iter().map(|f| Some(f.name().as_str()));
                     append_csv_row(&mut bytes, names, &self.options)?;
                     self.header_written = true;
                 }
                 for row in 0..batch.num_rows() {
-                    let values = batch.columns().iter().map(|column| {
+                    let values = batch.columns().iter().enumerate().map(|(index, column)| {
                         if column.is_null(row) {
                             None
                         } else {
-                            Some(csv_value_to_string(column, row))
+                            Some(csv_value_to_string(
+                                column,
+                                row,
+                                self.options.fields.get(index).map(DataField::data_type),
+                                &zone,
+                            ))
                         }
                     });
                     let values = values
                         .map(|value| value.transpose())
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(arrow_error)?;
+                        .collect::<crate::Result<Vec<_>>>()?;
                     append_csv_row(
                         &mut bytes,
                         values.iter().map(|v| v.as_deref()),
@@ -1306,11 +1391,12 @@ impl FormatFileWriter for TextFormatWriter {
             TextKind::Json => {
                 let mut writer = arrow_json::WriterBuilder::new()
                     .with_explicit_nulls(true)
+                    .with_encoder_factory(Arc::new(java::JavaEncoderFactory))
                     .build::<_, arrow_json::writer::LineDelimited>(&mut bytes);
                 writer.write(batch).map_err(arrow_error)?;
                 writer.finish().map_err(arrow_error)?;
                 drop(writer);
-                bytes = transform_json_lines(&bytes, &self.schema, true)?;
+                bytes = transform_json_lines(&bytes, &self.schema, &self.options.fields, true)?;
                 if self.options.line_delimiter != "\n" {
                     bytes = String::from_utf8(bytes)
                         .map_err(|e| Error::DataInvalid {
@@ -1434,7 +1520,7 @@ mod tests {
             true,
         )]));
         let input = b"{\"outer\":{\"flag\":\"true\",\"flags\":[\"false\",null,\"true\"]}}\n";
-        let normalized = transform_json_lines(input, &schema, false).unwrap();
+        let normalized = transform_json_lines(input, &schema, &[], false).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
         assert_eq!(value["outer"]["flag"], true);
         assert_eq!(
@@ -1442,7 +1528,7 @@ mod tests {
             serde_json::json!([false, null, true])
         );
 
-        let java = transform_json_lines(&normalized, &schema, true).unwrap();
+        let java = transform_json_lines(&normalized, &schema, &[], true).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&java).unwrap();
         assert_eq!(value["outer"]["flag"], "true");
         assert_eq!(
@@ -1468,7 +1554,7 @@ mod tests {
             Some("0"),
             None,
         ]));
-        let result = csv_cast_column(&input, &DataType::Boolean).unwrap();
+        let result = csv_cast_column(&input, &DataType::Boolean, None).unwrap();
         let booleans = result.as_any().downcast_ref::<BooleanArray>().unwrap();
         let got: Vec<Option<bool>> = booleans.iter().collect();
         assert_eq!(

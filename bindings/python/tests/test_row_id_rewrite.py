@@ -16,7 +16,9 @@
 # under the License.
 
 import json
+import math
 import struct
+from datetime import datetime, timezone
 
 import pyarrow as pa
 import pytest
@@ -81,6 +83,58 @@ def rows(table):
     builder = table.new_read_builder()
     stream = builder.new_read().read_arrow(builder.new_scan().plan().splits())
     return pa.Table.from_batches(list(stream)).sort_by('id').to_pylist()
+
+
+def rewrite_text_column(catalog, tmp_path, fmt, kind, dtype, neighbors, update):
+    table = make_table(catalog, {'id': 'INT', 'v': kind},
+                       {'file.format': fmt, 'file.compression': 'none'})
+    append(table, id=ints(1), v=pa.array([neighbors[0]], dtype))
+    append(table, id=ints(*range(2, 2 + len(neighbors))), v=pa.array(neighbors, dtype))
+    commit, messages = stage(table, (0, {'v': pa.array([update], dtype)}))
+    compact(table)
+    files = set(tmp_path.rglob(f'data-*.{fmt}'))
+    commit.commit(messages)
+
+    # Rust also accepts timestamps ending in Z and CSV inf. Check the expanded
+    # partial file against Java's text representation before reading it back.
+    (replacement,) = set(tmp_path.rglob(f'data-*.{fmt}')) - files
+    lines = replacement.read_text().splitlines()[1:]
+    tokens = [json.loads(line)['v'] for line in lines] if fmt == 'json' else lines
+    return tokens, [row['v'] for row in rows(table)]
+
+
+@pytest.mark.parametrize('fmt', ['csv', 'json'])
+@pytest.mark.parametrize('precision,unit,micros,suffix', [(2, 'ms', 120000, '.12'), (6, 'us', 987, '.000987')])
+def test_rewrite_preserves_java_text_timestamp(catalog, tmp_path, fmt, precision, unit, micros, suffix):
+    neighbor = datetime(2020, 1, 1, 0, 2, 0, micros, timezone.utc)
+    tokens, values = rewrite_text_column(catalog, tmp_path, fmt, f'TIMESTAMP_LTZ({precision})',
+                                         pa.timestamp(unit, tz='UTC'), [neighbor], None)
+    assert tokens == [neighbor.astimezone().strftime('%Y-%m-%d %H:%M:%S') + suffix]
+    assert values == [None, neighbor]
+
+
+@pytest.mark.parametrize('fmt', ['csv', 'json'])
+@pytest.mark.parametrize('kind,dtype', [('FLOAT', pa.float32()), ('DOUBLE', pa.float64())])
+def test_rewrite_preserves_java_text_nonfinite(catalog, tmp_path, fmt, kind, dtype):
+    tokens, values = rewrite_text_column(catalog, tmp_path, fmt, kind, dtype,
+                                         [math.inf, -math.inf, math.nan], 55.0)
+    assert tokens == ['Infinity', '-Infinity', 'NaN']
+    assert values[:3] == [55.0, math.inf, -math.inf]
+    assert math.isnan(values[3])
+
+
+def test_rewrite_preserves_java_text_nested_json(catalog, tmp_path):
+    kind = dict(type='ROW', fields=[dict(id=2, name='ts', type='TIMESTAMP_LTZ(4)'),
+                                    dict(id=3, name='items', type=dict(type='ARRAY', element='DOUBLE'))])
+    dtype = pa.struct([('ts', pa.timestamp('us', tz='UTC')), ('items', pa.list_(pa.float64()))])
+    ts = datetime(2020, 1, 1, 0, 2, 0, 123400, timezone.utc)
+    neighbor = {'ts': ts, 'items': [math.inf, None, -math.inf, math.nan, 1.5]}
+    update = {'ts': None, 'items': None}
+    tokens, values = rewrite_text_column(catalog, tmp_path, 'json', kind, dtype, [neighbor], update)
+    assert tokens == [{'ts': ts.astimezone().strftime('%Y-%m-%d %H:%M:%S') + '.1234',
+                       'items': ['Infinity', None, '-Infinity', 'NaN', 1.5]}]
+    assert values[1]['ts'] == ts
+    assert math.isnan(values[1]['items'][3])
 
 
 @pytest.mark.parametrize('other_id', [0, 1])

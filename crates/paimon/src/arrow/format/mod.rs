@@ -680,8 +680,15 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
                 });
             }
             Ok(Box::new(
-                text::TextFormatWriter::new(output, schema, kind, compression, format_options)
-                    .await?,
+                text::TextFormatWriter::new(
+                    output,
+                    schema,
+                    kind,
+                    compression,
+                    format_options,
+                    write_fields,
+                )
+                .await?,
             ))
         } else if lower.ends_with(".avro") {
             let fields = match write_fields {
