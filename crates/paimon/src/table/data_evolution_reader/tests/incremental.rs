@@ -441,6 +441,43 @@ async fn blob_limit_counts_only_the_rows_retained_by_the_merge() {
 }
 
 #[tokio::test]
+async fn mixed_delta_limit_uses_the_longest_file_without_changing_the_range_union() {
+    for (first, expected) in [(1, &[0, 1, 3][..]), (0, &[0, 1][..])] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            vec![
+                vec![vector_segment(bucket, "v1", 2, first, (3 - first) as usize)],
+                vec![vector_segment(bucket, "v1", 3, 0, 2)],
+                vec![blob(bucket, 4, 0, &[Value(b"A"), Value(b"B")])],
+                vec![blob(bucket, 5, 3, &[Value(b"D")])],
+            ]
+        })
+        .await
+        .copy_with_options(HashMap::from([(
+            "source.split.target-size".into(),
+            "1 b".into(),
+        )]));
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["_ROW_ID", "payload"])
+            .unwrap()
+            .with_limit(3);
+        let (splits, batches) = read_combined(&builder, 5).await;
+        // Both unions span 0..=2. Only the second layout has a three-row file,
+        // so only that layout reaches Java's pushdown limit in the first split.
+        assert_eq!(splits[0].merged_row_count(), Some(3));
+        assert_eq!(collect_long_values(&batches, "_ROW_ID"), expected);
+        assert_eq!(
+            collect_binary_values(&batches, "payload"),
+            b"ABD"[..expected.len()]
+                .iter()
+                .map(|&b| Some(vec![b]))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
 async fn blob_preselection_keeps_the_original_vector_projection_and_ranges() {
     for shared in [true, false] {
         let temp = tempdir().unwrap();
@@ -715,27 +752,63 @@ async fn limit_does_not_count_superseded_vector_rows_toward_the_next_split() {
 }
 
 #[tokio::test]
-async fn uppercase_vector_in_normal_file_prefix_keeps_ordinary_values() {
+async fn vector_marker_in_normal_file_prefix_keeps_ordinary_values() {
+    for name in ["etl.vector.0.parquet", "etl.VECTOR.0.parquet"] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            vec![vec![normal_update(bucket, name)]]
+        })
+        .await;
+        let mut builder = table.new_read_builder();
+        builder.with_projection(&["regular"]).unwrap();
+        let plan = builder
+            .new_incremental_scan(Delta, 1, 2)
+            .plan()
+            .await
+            .unwrap();
+        let read = builder.new_read().unwrap();
+        let (_, batches) = read_combined(&builder, 2).await;
+        assert_eq!(collect_int_values(&batches, "regular"), [20, 21, 22, 23]);
+        for stream in [
+            read.to_incremental_arrow(&plan),
+            read.to_audit_log_arrow(&plan),
+        ] {
+            let rows = stream.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(collect_int_values(&rows, "regular"), [20, 21, 22, 23]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn vector_marker_in_a_single_file_preserves_non_nullable_and_tracking_columns() {
     let temp = tempdir().unwrap();
     let table = table_with_updates(temp.path(), |bucket| {
-        vec![vec![normal_update(bucket, "etl.VECTOR.0.parquet")]]
+        let name = "etl.vector.0.parquet";
+        write_int_parquet_file(&bucket.join(name), vec![("id", vec![20, 21, 22, 23])], None);
+        vec![vec![data_file(name, 0, 4, 2, Some(vec!["id"]))]]
     })
     .await;
-    let mut builder = table.new_read_builder();
-    builder.with_projection(&["regular"]).unwrap();
-    let plan = builder
-        .new_incremental_scan(Delta, 1, 2)
-        .plan()
-        .await
-        .unwrap();
-    let read = builder.new_read().unwrap();
-    for stream in [
-        read.to_incremental_arrow(&plan),
-        read.to_audit_log_arrow(&plan),
-    ] {
-        let rows = stream.unwrap().try_collect::<Vec<_>>().await.unwrap();
-        assert_eq!(collect_int_values(&rows, "regular"), [20, 21, 22, 23]);
-    }
+    let (_, rows) = combined(&table, 2, &["id", "_ROW_ID", "_SEQUENCE_NUMBER"]).await;
+    assert_eq!(collect_int_values(&rows, "id"), [20, 21, 22, 23]);
+    assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1, 2, 3]);
+    assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn blob_suffix_takes_precedence_over_a_vector_marker_in_the_prefix() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        let name = "etl.vector.1.blob";
+        write_blob_file_with_values(&bucket.join(name), &[Value(b"A"), Value(b"B")]);
+        vec![vec![data_file(name, 0, 2, 2, Some(vec!["payload"]))]]
+    })
+    .await;
+    let (_, rows) = combined(&table, 2, &["payload", "_SEQUENCE_NUMBER"]).await;
+    assert_eq!(
+        collect_binary_values(&rows, "payload"),
+        [Some(vec![b'A']), Some(vec![b'B'])]
+    );
+    assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [2, 2]);
 }
 
 #[tokio::test]
@@ -946,6 +1019,52 @@ async fn vector_column_names_follow_java_utf16_order() {
 }
 
 #[tokio::test]
+async fn anchored_vectors_need_only_the_physical_slice() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![normal_update(bucket, "data.parquet")],
+            vec![vector(bucket, "v1", 3)],
+        ]
+    })
+    .await;
+    let columns = ["regular", "v1", "_SEQUENCE_NUMBER"];
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&columns).unwrap();
+    let plan = builder
+        .new_incremental_scan(Delta, 1, 3)
+        .with_row_position_slice(0, 2)
+        .unwrap()
+        .plan_combined_delta()
+        .await
+        .unwrap();
+    let split = &plan.splits()[0];
+    assert_eq!(split.row_ranges(), Some(&[RowRange::new(0, 1)][..]));
+    assert!(serde_json::to_value(split)
+        .unwrap()
+        .get("column_update_selection")
+        .is_none());
+    let rows = read_batches(&table, &columns, plan.splits()).await;
+    assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [2, 2]);
+}
+
+#[tokio::test]
+async fn slicing_tied_vectors_preserves_tracking_even_when_all_ranges_match() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![
+                vector_values(bucket, "a.vector.parquet", "v2", 3, 0, &[1.; 4]),
+                vector_values(bucket, "b.vector.parquet", "v2", 3, 0, &[2.; 4]),
+            ],
+        ]
+    })
+    .await;
+    check_vector_slices(&table, &["_ROW_ID", "_SEQUENCE_NUMBER"], [3; 4]).await;
+}
+
+#[tokio::test]
 async fn shuffled_and_positional_reads_keep_the_original_vector_sequences() {
     let temp = tempdir().unwrap();
     let table = table_with_updates(temp.path(), |bucket| {
@@ -955,9 +1074,19 @@ async fn shuffled_and_positional_reads_keep_the_original_vector_sequences() {
         ]
     })
     .await;
-    let columns = ["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"];
+    check_vector_slices(
+        &table,
+        &["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"],
+        [3, 3, 2, 2],
+    )
+    .await;
+}
+
+async fn check_vector_slices(table: &Table, columns: &[&str], expected: [i64; 4]) {
+    let (_, all) = combined(table, 3, columns).await;
+    assert_eq!(collect_long_values(&all, "_SEQUENCE_NUMBER"), expected);
     let mut builder = table.new_read_builder();
-    builder.with_projection(&columns).unwrap();
+    builder.with_projection(columns).unwrap();
     let scan = || builder.new_incremental_scan(Delta, 1, 3);
     for (scan, count) in [
         (scan().with_chunk_shuffle(0, 2).unwrap(), 4),
@@ -968,13 +1097,13 @@ async fn shuffled_and_positional_reads_keep_the_original_vector_sequences() {
         // distinction between a physical slice and a requested row range.
         let restored: Vec<DataSplit> =
             serde_json::from_slice(&serde_json::to_vec(plan.splits()).unwrap()).unwrap();
-        let batches = read_batches(&table, &columns, &restored).await;
+        let batches = read_batches(table, columns, &restored).await;
         let mut rows = collect_long_values(&batches, "_ROW_ID")
             .into_iter()
             .zip(collect_long_values(&batches, "_SEQUENCE_NUMBER"))
             .collect::<Vec<_>>();
         rows.sort_unstable();
-        assert_eq!(rows, [(0, 3), (1, 3), (2, 2), (3, 2)][..count]);
+        assert_eq!(rows, (0..).zip(expected).take(count).collect::<Vec<_>>());
     }
 }
 
@@ -1170,6 +1299,87 @@ async fn vector_sequence_uses_first_bunch_in_java_key_order() {
     // Bunch order is independent of which vector columns are projected.
     let (_, metadata) = combined(&table, 3, &["_SEQUENCE_NUMBER"]).await;
     assert_eq!(collect_long_values(&metadata, "_SEQUENCE_NUMBER"), [2; 4]);
+}
+
+#[tokio::test]
+async fn vector_format_order_preserves_case_when_filtering_by_sequence() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_values(
+                bucket,
+                "two.vector.PARQUET",
+                "v2",
+                3,
+                0,
+                &[4., 5., 6., 7.],
+            )],
+        ]
+    })
+    .await;
+    let mut builder = table.new_read_builder();
+    let predicate = PredicateBuilder::new(&table.schema().fields_with_read_metadata())
+        .equal("_SEQUENCE_NUMBER", Datum::Long(3))
+        .unwrap();
+    builder
+        .with_projection(&["v1", "v2", "_ROW_ID", "_SEQUENCE_NUMBER"])
+        .unwrap()
+        .with_filter(predicate);
+    let (_, rows) = read_combined(&builder, 3).await;
+    assert_eq!(collect_long_values(&rows, "_ROW_ID"), [0, 1, 2, 3]);
+    assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [3; 4]);
+}
+
+#[tokio::test]
+async fn vector_tracking_ignores_compression_in_bunch_keys() {
+    use std::io::Write;
+
+    for overwrite in [false, true] {
+        let temp = tempdir().unwrap();
+        let table = table_with_updates(temp.path(), |bucket| {
+            let file = |column: &str, seq: i64, compressed: bool| {
+                let suffix = if compressed { "json.gz" } else { "json" };
+                let name = format!("{column}-{seq}.vector.{suffix}");
+                let path = bucket.join(&name);
+                let rows = format!("{{\"{column}\":[1.0,2.0]}}\n").repeat(4);
+                if compressed {
+                    let mut gzip = flate2::write::GzEncoder::new(
+                        fs::File::create(path).unwrap(),
+                        flate2::Compression::default(),
+                    );
+                    gzip.write_all(rows.as_bytes()).unwrap();
+                    gzip.finish().unwrap();
+                } else {
+                    fs::write(path, rows).unwrap();
+                }
+                data_file(&name, 0, 4, seq, Some(vec![column]))
+            };
+            let mut updates = vec![vec![file("v1", 2, false)]];
+            if overwrite {
+                updates.push(vec![file("v1", 3, true)]);
+                updates.push(vec![file("v2", 4, false)]);
+            } else {
+                updates.push(vec![file("v2", 3, true)]);
+            }
+            updates
+        })
+        .await;
+        let end = if overwrite { 4 } else { 3 };
+        let (_, rows) = combined(&table, end, &["_ROW_ID", "_SEQUENCE_NUMBER"]).await;
+        assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [end - 1; 4]);
+
+        // A real vector-only commit needs no JSON row selection for metadata.
+        let (_, rows) = combined_with_ranges(
+            &table,
+            2,
+            &["_ROW_ID", "_SEQUENCE_NUMBER"],
+            Some(vec![RowRange::new(1, 2)]),
+        )
+        .await;
+        assert_eq!(collect_long_values(&rows, "_ROW_ID"), [1, 2]);
+        assert_eq!(collect_long_values(&rows, "_SEQUENCE_NUMBER"), [2, 2]);
+    }
 }
 
 #[tokio::test]

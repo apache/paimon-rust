@@ -20,20 +20,20 @@
 //! Reference: [org.apache.paimon.table.source](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/table/source/).
 
 use crate::spec::{BinaryRow, DataFileMeta, DataFileMetaRowLayout};
+use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
 use crate::table::query_auth::QueryAuthGrant;
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// Java's VectorType.isVectorStoreFile matches the literal, case-sensitive marker.
+/// A BLOB or video suffix takes precedence over a marker in the file prefix.
 pub(super) fn is_vector_store_file_name(file_name: &str) -> bool {
-    file_name.contains(".vector.")
+    file_name.contains(".vector.") && !is_blob_or_video_file_name(file_name)
 }
 
 pub(crate) fn is_data_evolution_normal_file(file: &DataFileMeta) -> bool {
-    !crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
-        && !is_vector_store_file_name(&file.file_name)
+    !is_vector_store_file_name(&file.file_name) && !is_blob_or_video_file_name(&file.file_name)
 }
 
 /// A group from `group_by_overlapping_row_id` has no holes. Without a
@@ -70,11 +70,18 @@ pub(crate) fn data_evolution_anchor_key(file: &DataFileMeta) -> (i64, &str) {
     (file.max_sequence_number, file.file_name.as_str())
 }
 
-pub(crate) fn data_evolution_anchor_file(files: &[DataFileMeta]) -> crate::Result<&DataFileMeta> {
+pub(super) fn data_evolution_anchor_index(files: &[DataFileMeta]) -> Option<usize> {
     files
         .iter()
-        .filter(|file| is_data_evolution_normal_file(file))
-        .min_by_key(|file| data_evolution_anchor_key(file))
+        .enumerate()
+        .filter(|(_, file)| is_data_evolution_normal_file(file))
+        .min_by_key(|(_, file)| data_evolution_anchor_key(file))
+        .map(|(idx, _)| idx)
+}
+
+pub(crate) fn data_evolution_anchor_file(files: &[DataFileMeta]) -> crate::Result<&DataFileMeta> {
+    data_evolution_anchor_index(files)
+        .map(|idx| &files[idx])
         .ok_or_else(|| crate::Error::DataInvalid {
             message: "Data-evolution deletion vectors require a normal anchor file in each row range group.".to_string(),
             source: None,
@@ -745,13 +752,23 @@ impl DataSplit {
         Ok(Cow::Owned(ordered))
     }
 
+    pub(super) fn has_unanchored_vectors(&self) -> bool {
+        let is_vector = |file: &DataFileMeta| is_vector_store_file_name(&file.file_name);
+        let files = self.data_files();
+        files.iter().any(is_vector)
+            && (!files.iter().any(is_data_evolution_normal_file)
+                || group_by_overlapping_row_id(files.to_vec())
+                    .iter()
+                    .any(|group| {
+                        !group.iter().any(is_data_evolution_normal_file)
+                            && group.iter().any(is_vector)
+                    }))
+    }
+
     pub(super) fn with_column_update_selection(mut self, ranges: Option<Vec<RowRange>>) -> Self {
-        if self.is_streaming
-            && self
-                .data_files
-                .iter()
-                .any(|file| is_vector_store_file_name(&file.file_name))
-        {
+        // Only unanchored vector merges choose versions from the original
+        // selection. Even equal ranges can have competing versions.
+        if self.is_streaming && self.data_files.len() > 1 && self.has_unanchored_vectors() {
             self.column_update_selection = Some(ColumnUpdateSelection {
                 ranges: ranges.map(Into::into),
             });
@@ -900,7 +917,8 @@ impl DataSplit {
     ///    collapse multiple versions of a key into one row, so their physical
     ///    counts are only an upper bound and are never reported.
     /// 2. If all files have `first_row_id` (data evolution mode): merge
-    ///    overlapping row ID ranges and take max row count per group.
+    ///    overlapping row ID ranges and take max row count per group, or
+    ///    the union for streaming groups with only column updates.
     ///
     /// Returns `None` otherwise, and always `None` when any file's row count is
     /// [`DataFileMeta::ROW_COUNT_UNKNOWN`] — no arithmetic over a placeholder
@@ -911,6 +929,14 @@ impl DataSplit {
     ///
     /// Reference: [DataSplit.mergedRowCount()](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java#L133)
     pub fn merged_row_count(&self) -> Option<i64> {
+        self.merged_row_count_impl(false)
+    }
+
+    pub(super) fn row_count_for_limit(&self) -> Option<i64> {
+        self.merged_row_count_impl(true)
+    }
+
+    fn merged_row_count_impl(&self, for_limit: bool) -> Option<i64> {
         if self
             .query_auth_grant
             .as_ref()
@@ -935,7 +961,7 @@ impl DataSplit {
         if let Some(count) = self.raw_merged_row_count() {
             return Some(count);
         }
-        self.data_evolution_merged_row_count()
+        self.data_evolution_merged_row_count(for_limit)
     }
 
     /// Physical row count minus deletions, valid only for raw convertible
@@ -971,7 +997,7 @@ impl DataSplit {
     /// group instead spans the union of its overlapping row-ID ranges.
     ///
     /// Reference: [DataSplit.dataEvolutionMergedRowCount()](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java#L174)
-    fn data_evolution_merged_row_count(&self) -> Option<i64> {
+    fn data_evolution_merged_row_count(&self, for_limit: bool) -> Option<i64> {
         // Check all files have first_row_id
         if self.data_files.iter().any(|f| f.first_row_id.is_none()) {
             return None;
@@ -984,7 +1010,16 @@ impl DataSplit {
         let groups = group_by_overlapping_row_id(self.data_files.to_vec());
         let mut sum = 0i64;
         for group in &groups {
-            let count = if self.is_streaming && !group.iter().any(is_data_evolution_normal_file) {
+            // A superseded vector can extend the union past the rows emitted
+            // with a BLOB. Java counts the longest file for LIMIT pushdown.
+            let vector_limit = for_limit
+                && group
+                    .iter()
+                    .any(|file| is_vector_store_file_name(&file.file_name));
+            let count = if self.is_streaming
+                && !vector_limit
+                && !group.iter().any(is_data_evolution_normal_file)
+            {
                 column_update_range(group).ok()?.count()
             } else {
                 group.iter().map(|f| f.row_count).max()?

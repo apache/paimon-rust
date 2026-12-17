@@ -22,7 +22,6 @@
 
 use super::bucket_filter::{compute_target_buckets, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
-use super::dedicated_format_file_writer::is_blob_or_video_file_name;
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
 use super::global_index_scanner::RowRangeIndex;
@@ -31,7 +30,8 @@ use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
 use super::source::{
-    is_data_evolution_normal_file as is_normal_data_file, is_vector_store_file_name,
+    data_evolution_anchor_index, is_data_evolution_normal_file as is_normal_data_file,
+    is_vector_store_file_name,
 };
 use super::stats_filter::{
     data_evolution_group_matches_predicates_for_table, data_file_matches_predicates_for_table,
@@ -852,7 +852,7 @@ impl LimitPushdownAccumulator {
             return true;
         }
 
-        if let Some(merged_count) = split.merged_row_count() {
+        if let Some(merged_count) = split.row_count_for_limit() {
             self.fallback_splits.push(split.clone());
             self.limited_splits.push(split);
             self.scanned_row_count += merged_count;
@@ -973,24 +973,7 @@ fn is_system_field_name(name: &str) -> bool {
 type DataFileFieldIdsCache = HashMap<(i64, Option<Vec<String>>), HashSet<i32>>;
 
 fn data_evolution_representative_file(group: &[DataFileMeta]) -> crate::Result<usize> {
-    let mut representative: Option<usize> = None;
-    for (idx, file) in group.iter().enumerate() {
-        if !is_normal_data_file(file) {
-            continue;
-        }
-        let should_replace = match representative {
-            None => true,
-            Some(current_idx) => {
-                let current = &group[current_idx];
-                (file.max_sequence_number, file.file_name.as_str())
-                    < (current.max_sequence_number, current.file_name.as_str())
-            }
-        };
-        if should_replace {
-            representative = Some(idx);
-        }
-    }
-    representative.ok_or_else(|| crate::Error::DataInvalid {
+    data_evolution_anchor_index(group).ok_or_else(|| crate::Error::DataInvalid {
         message: "Data-evolution row range group requires at least one normal data file."
             .to_string(),
         source: None,
@@ -1125,12 +1108,7 @@ async fn prune_data_evolution_group_by_read_fields(
         if keep.is_empty() {
             return Ok(group);
         }
-    } else if keep.is_empty()
-        || (!keep.iter().any(|idx| is_normal_data_file(&group[*idx]))
-            && !group
-                .iter()
-                .all(|file| is_blob_or_video_file_name(&file.file_name)))
-    {
+    } else if !keep.iter().any(|idx| is_normal_data_file(&group[*idx])) {
         keep.push(data_evolution_representative_file(&group)?);
     }
 

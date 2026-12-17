@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    blob_file_row_range, row_range_overlaps_any, selected_absolute_row_ranges_for_file, BlobBunch,
-    DeletionVectorContext,
+    dedicated_file_row_range, row_range_overlaps_any, selected_absolute_row_ranges_for_file,
+    BlobBunch, DeletionVectorContext,
 };
 #[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
@@ -208,7 +208,7 @@ pub(super) fn read(
         for files in bunch.into_sequence_groups() {
             let mut group = VecDeque::with_capacity(files.len());
             for file in files {
-                let range = blob_file_row_range(&file)?;
+                let range = dedicated_file_row_range(&file)?;
                 if !row_range_overlaps_any(&range, &selected_ranges) {
                     continue;
                 }

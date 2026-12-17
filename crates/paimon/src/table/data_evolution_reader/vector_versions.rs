@@ -24,8 +24,8 @@ use async_stream::try_stream;
 use futures::StreamExt;
 
 use super::{
-    intersect_local_ranges, is_vector_store_file_name, vector_file_row_range, vector_format_suffix,
-    PreparedMergeGroup, ResolvedFileInfo,
+    dedicated_file_row_range, intersect_local_ranges, is_vector_store_file_name,
+    vector_format_suffix, PreparedMergeGroup, ResolvedFileInfo,
 };
 use crate::spec::{DataField, DataFileMeta};
 use crate::table::data_file_reader::DataFileReader;
@@ -130,7 +130,8 @@ pub(super) fn first_field<'a>(
                 .cmp(&right.schema_id)
                 .then_with(|| {
                     vector_format_suffix(&left.file_name)
-                        .cmp(&vector_format_suffix(&right.file_name))
+                        .encode_utf16()
+                        .cmp(vector_format_suffix(&right.file_name).encode_utf16())
                 })
                 .then_with(|| compare_vector_columns(l, r))
         })
@@ -394,7 +395,7 @@ pub(super) fn read(
     let mut file_reads = Vec::new();
     let mut previous_version: Option<(i64, i64)> = None;
     for file in files {
-        let range = vector_file_row_range(&file)?;
+        let range = dedicated_file_row_range(&file)?;
         if range.from() < first || range.to() >= first + rows {
             return Err(Error::DataInvalid {
                 message: "Vector version exceeds its normal row-ID range".into(),

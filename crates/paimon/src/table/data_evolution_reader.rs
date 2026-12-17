@@ -382,22 +382,11 @@ impl DataEvolutionReader {
         let window = CoreOptions::new(&self.table_options)
             .incremental_or_creation_time_option()
             .is_some();
-        let is_vector = |file: &DataFileMeta| is_vector_store_file_name(&file.file_name);
-        for split in splits.iter().filter(|split| window || split.is_streaming()) {
-            let files = split.data_files();
-            if !files.iter().any(is_vector) {
-                continue;
-            }
-            if !files.iter().any(is_data_evolution_normal_file)
-                || group_by_overlapping_row_id(files.to_vec())
-                    .iter()
-                    .any(|group| {
-                        !group.iter().any(is_data_evolution_normal_file)
-                            && group.iter().any(is_vector)
-                    })
-            {
-                return false;
-            }
+        if splits
+            .iter()
+            .any(|split| (window || split.is_streaming()) && split.has_unanchored_vectors())
+        {
+            return false;
         }
 
         let blob_fields = self
@@ -608,6 +597,8 @@ impl DataEvolutionReader {
             .with_mosaic_prefetch(self.mosaic_prefetch)
             .with_read_timing(self.read_timing.clone());
 
+            let window = CoreOptions::new(&self.table_options)
+                .incremental_or_creation_time_option().is_some();
             'splits: for split in splits {
                 if remaining == Some(0) {
                     break;
@@ -630,7 +621,8 @@ impl DataEvolutionReader {
                         break 'splits;
                     }
                     let column_updates = split.is_streaming() && !files.iter().any(is_data_evolution_normal_file);
-                    if !column_updates && is_raw_convertible(&files) {
+                    if (!column_updates && is_raw_convertible(&files))
+                        || ((column_updates || window) && self.single_data_file_with_vector_marker(&files).await?) {
                         for file_meta in files {
                             if remaining == Some(0) {
                                 break 'splits;
@@ -780,16 +772,7 @@ impl DataEvolutionReader {
                             }
                         }
                     } else {
-                        let prepared_group = if column_updates {
-                            PreparedMergeGroup::column_updates(files)?
-                        } else if CoreOptions::new(&self.table_options)
-                            .incremental_or_creation_time_option().is_some()
-                            && !files.iter().any(is_data_evolution_normal_file)
-                        {
-                            PreparedMergeGroup::from_column_files(normalize_merge_group(files)?)?
-                        } else {
-                            PreparedMergeGroup::new(&files)?
-                        };
+                        let prepared_group = PreparedMergeGroup::new(files, column_updates || window)?;
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
                         if read_file_index {
@@ -1143,16 +1126,11 @@ impl DataEvolutionReader {
     ) -> crate::Result<FileIndexResult> {
         // Dedicated sources may cover only part of the normal files' range.
         // Like Java, they prevent a shared positional bitmap selection.
-        let can_select = group.files.iter().all(|file| {
-            !is_blob_or_video_file_name(&file.file_name)
-                && !is_vector_store_file_name(&file.file_name)
-        });
+        let can_select = group.files.iter().all(is_data_evolution_normal_file);
         let mut claimed = HashSet::new();
         let mut result = FileIndexResult::Remain;
         for file in &group.files {
-            if is_blob_or_video_file_name(&file.file_name)
-                || is_vector_store_file_name(&file.file_name)
-            {
+            if !is_data_evolution_normal_file(file) {
                 continue;
             }
             let (data_fields, _) = raw_file_physical_fields(
@@ -1207,6 +1185,36 @@ impl DataEvolutionReader {
             }
         }
         Ok(result)
+    }
+
+    // Java reads a single file by its physical columns. A configured prefix
+    // can contain ".vector." even though the file stores ordinary fields.
+    // Keep actual vector files on the metadata-only path for tracking reads.
+    async fn single_data_file_with_vector_marker(
+        &self,
+        files: &[DataFileMeta],
+    ) -> crate::Result<bool> {
+        let [file] = files else { return Ok(false) };
+        if !is_vector_store_file_name(&file.file_name) {
+            return Ok(false);
+        }
+        let Some(columns) = &file.write_cols else {
+            // Dedicated vectors always declare their write columns.
+            return Ok(true);
+        };
+        let schema;
+        let fields = if file.schema_id == self.table_schema_id {
+            self.table_fields.as_slice()
+        } else {
+            schema = self.schema_manager.schema(file.schema_id).await?;
+            schema.fields()
+        };
+        Ok(columns.iter().any(|name| {
+            fields
+                .iter()
+                .find(|field| field.name() == name)
+                .is_none_or(|field| !matches!(field.data_type(), DataType::Vector(_)))
+        }))
     }
 
     async fn plan_sources(
@@ -2261,7 +2269,7 @@ fn open_source_stream(
                     let covered_ranges = bunch
                         .files
                         .iter()
-                        .map(vector_file_row_range)
+                        .map(dedicated_file_row_range)
                         .collect::<crate::Result<Vec<_>>>()?;
                     let uncovered_ranges =
                         crate::table::source::exclude_row_ranges(ranges, &covered_ranges);
@@ -2318,7 +2326,7 @@ fn read_vector_bunch_with_null_gaps_stream(
 ) -> crate::Result<ArrowRecordBatchStream> {
     let files = files
         .into_iter()
-        .map(|file| vector_file_row_range(&file).map(|range| (file, range)))
+        .map(|file| dedicated_file_row_range(&file).map(|range| (file, range)))
         .collect::<crate::Result<Vec<_>>>()?;
     let mut reads: Vec<(Option<usize>, Vec<RowRange>)> = Vec::new();
     let mut file_idx = 0usize;
@@ -2648,81 +2656,35 @@ struct PreparedMergeGroup {
 }
 
 impl PreparedMergeGroup {
-    /// Overlapping ranges have already been grouped. A delta containing
-    /// only column updates spans their union, even for a metadata-only read.
-    fn column_updates(files: Vec<DataFileMeta>) -> crate::Result<Self> {
+    fn new(files: Vec<DataFileMeta>, allow_vector_only: bool) -> crate::Result<Self> {
         let files = normalize_merge_group(files)?;
-        let range = column_update_range(&files)?;
-        Ok(Self {
-            files,
-            first_row_id: range.from(),
-            logical_row_count: range.count(),
-        })
-    }
-
-    fn new(files: &[DataFileMeta]) -> crate::Result<Self> {
-        let files = normalize_merge_group(files.to_vec())?;
-        if files.is_empty() {
-            return Ok(Self {
-                files,
-                logical_row_count: 0,
-                first_row_id: 0,
-            });
-        }
-
-        // normalize_merge_group puts normal files first and validates their
-        // common row range. A window may select only rolled BLOB columns.
-        let (first_row_id, logical_row_count) = if is_blob_or_video_file_name(&files[0].file_name) {
-            return Self::from_column_files(files);
-        } else if is_vector_store_file_name(&files[0].file_name) {
-            return Err(Error::DataInvalid {
-                message:
-                    "Field merge split with vector files requires at least one normal data file"
-                        .into(),
-                source: None,
-            });
-        } else {
-            (
-                files[0]
+        // Normal versions all have one range. Only a column-only window
+        // needs the union of the already grouped, overlapping segments.
+        let (first_row_id, logical_row_count) = match files.first() {
+            None => (0, 0),
+            Some(first) if is_data_evolution_normal_file(first) => (
+                first
                     .first_row_id
                     .expect("validated by normalize_merge_group"),
-                files[0].row_count,
-            )
+                first.row_count,
+            ),
+            Some(first) if !allow_vector_only && is_vector_store_file_name(&first.file_name) => {
+                return Err(Error::DataInvalid {
+                    message:
+                        "Field merge split with vector files requires at least one normal data file"
+                            .into(),
+                    source: None,
+                });
+            }
+            Some(_) => {
+                let range = column_update_range(&files)?;
+                (range.from(), range.count())
+            }
         };
-
         Ok(Self {
             files,
             logical_row_count,
             first_row_id,
-        })
-    }
-
-    // Window files can be rolled or overlap across column versions. Take the
-    // union of their validated row IDs before selecting individual providers.
-    fn from_column_files(files: Vec<DataFileMeta>) -> crate::Result<Self> {
-        let ranges = crate::table::merge_row_ranges(
-            files
-                .iter()
-                .map(|file| {
-                    if is_vector_store_file_name(&file.file_name) {
-                        vector_file_row_range(file)
-                    } else {
-                        blob_file_row_range(file)
-                    }
-                })
-                .collect::<crate::Result<_>>()?,
-        );
-        let [range] = ranges.as_slice() else {
-            return Err(Error::DataInvalid {
-                message: "Column files without a normal file must cover one contiguous row range"
-                    .into(),
-                source: None,
-            });
-        };
-        Ok(Self {
-            files,
-            first_row_id: range.from(),
-            logical_row_count: range.count(),
         })
     }
 }
@@ -2794,14 +2756,9 @@ pub(super) fn resolve_field_ids(
     }
 }
 
-/// Lowercased final filename extension, used as a vector bunch's format identifier.
-/// `"data.vector.parquet" -> "parquet"`, `"emb-1.vector.vortex" -> "vortex"`.
-fn vector_format_suffix(file_name: &str) -> String {
-    file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+/// The `.vector.` marker already supplies both extension separators.
+fn vector_format_suffix(file_name: &str) -> &str {
+    super::data_file_path_factory::data_file_format_identifier(file_name).unwrap_or_default()
 }
 
 /// Normalize a vector file's write columns into a stable key component: the write
@@ -2993,7 +2950,7 @@ fn build_source_plan_with_row_id_pushdown(
                         ),
                         source: None,
                     })?;
-            let format_suffix = vector_format_suffix(&file.file_name);
+            let format_suffix = vector_format_suffix(&file.file_name).to_owned();
             let key = (file.schema_id, format_suffix.clone(), normalized.clone());
 
             let source_idx = if let Some(&existing_idx) = vector_bunch_indices.get(&key) {
@@ -3475,7 +3432,7 @@ impl BlobBunch {
             });
         }
 
-        blob_file_row_range(&file)?;
+        dedicated_file_row_range(&file)?;
         if let Some(first_file) = self.files.first() {
             // Sources are grouped by field ID; names can differ across schemas.
             if file.schema_id == first_file.schema_id && file.write_cols != first_file.write_cols {
@@ -3514,8 +3471,8 @@ impl BlobBunch {
             {
                 let previous = &self.files[group_end - 1];
                 let current = &self.files[group_end];
-                let previous_range = blob_file_row_range(previous)?;
-                let current_range = blob_file_row_range(current)?;
+                let previous_range = dedicated_file_row_range(previous)?;
+                let current_range = dedicated_file_row_range(current)?;
                 if current_range.overlaps_inclusive(previous_range.from(), previous_range.to()) {
                     return Err(Error::DataInvalid {
                         message: format!(
@@ -3542,7 +3499,7 @@ impl BlobBunch {
         let logical_ranges = crate::table::merge_row_ranges(
             self.files
                 .iter()
-                .map(blob_file_row_range)
+                .map(dedicated_file_row_range)
                 .collect::<crate::Result<_>>()?,
         );
         let row_count = logical_ranges.iter().map(RowRange::count).sum::<i64>();
@@ -3652,7 +3609,7 @@ impl BlobBunch {
     fn files_overlapping(&self, ranges: &[RowRange]) -> crate::Result<Vec<DataFileMeta>> {
         let mut files = Vec::new();
         for file in &self.files {
-            let file_range = blob_file_row_range(file)?;
+            let file_range = dedicated_file_row_range(file)?;
             if row_range_overlaps_any(&file_range, ranges) {
                 files.push(file.clone());
             }
@@ -3667,50 +3624,13 @@ fn row_range_overlaps_any(range: &RowRange, ranges: &[RowRange]) -> bool {
         .any(|selected| range.overlaps_inclusive(selected.from(), selected.to()))
 }
 
-fn blob_file_row_range(file: &DataFileMeta) -> crate::Result<RowRange> {
-    let first_row_id = file.first_row_id.ok_or_else(|| Error::DataInvalid {
-        message: format!("Blob file '{}' is missing first_row_id", file.file_name),
-        source: None,
-    })?;
-    if file.row_count <= 0 {
-        return Err(Error::DataInvalid {
-            message: format!(
-                "Blob file '{}' row count must be positive, got {}",
-                file.file_name, file.row_count
-            ),
-            source: None,
-        });
-    }
-    let last_row_id = first_row_id
-        .checked_add(file.row_count - 1)
+fn dedicated_file_row_range(file: &DataFileMeta) -> crate::Result<RowRange> {
+    file.row_id_range()
+        .map(|(from, to)| RowRange::new(from, to))
         .ok_or_else(|| Error::DataInvalid {
-            message: format!("Blob file '{}' row range overflows i64", file.file_name),
+            message: format!("Invalid row range for '{}'", file.file_name),
             source: None,
-        })?;
-    Ok(RowRange::new(first_row_id, last_row_id))
-}
-
-fn vector_file_row_range(file: &DataFileMeta) -> crate::Result<RowRange> {
-    let first_row_id = file.first_row_id.ok_or_else(|| Error::DataInvalid {
-        message: format!("Vector file '{}' is missing first_row_id", file.file_name),
-        source: None,
-    })?;
-    if file.row_count <= 0 {
-        return Err(Error::DataInvalid {
-            message: format!(
-                "Vector file '{}' row count must be positive, got {}",
-                file.file_name, file.row_count
-            ),
-            source: None,
-        });
-    }
-    let last_row_id = first_row_id
-        .checked_add(file.row_count - 1)
-        .ok_or_else(|| Error::DataInvalid {
-            message: format!("Vector file '{}' row range overflows i64", file.file_name),
-            source: None,
-        })?;
-    Ok(RowRange::new(first_row_id, last_row_id))
+        })
 }
 
 /// Aggregates rolled `.vector.<format>` segments belonging to one logical vector
@@ -3864,75 +3784,47 @@ impl VectorBunch {
 }
 
 fn normalize_merge_group(files: Vec<DataFileMeta>) -> crate::Result<Vec<DataFileMeta>> {
-    let mut normal_files = Vec::new();
-    let mut vector_files = Vec::new();
-    let mut blob_files = Vec::new();
-
+    let mut normal = Vec::new();
+    let mut vectors = Vec::new();
+    let mut blobs = Vec::new();
     for file in files {
+        if file.first_row_id.is_none() {
+            return Err(Error::DataInvalid {
+                message: format!("File '{}' is missing first_row_id", file.file_name),
+                source: None,
+            });
+        }
         if is_blob_or_video_file_name(&file.file_name) {
-            blob_files.push(file);
+            blobs.push(file);
         } else if is_vector_store_file_name(&file.file_name) {
-            vector_files.push(file);
+            vectors.push(file);
         } else {
-            normal_files.push(file);
+            normal.push(file);
         }
     }
 
-    normal_files.sort_by_key(|f| std::cmp::Reverse(f.max_sequence_number));
-
-    // Vector files: sort by first_row_id asc, then max_sequence_number desc (like blobs).
-    // They are NOT validated against the normal-file row range — rolled segments are
-    // slices with their own ranges. They DO require first_row_id.
-    if vector_files.iter().any(|file| file.first_row_id.is_none()) {
+    // Only normal versions must share a range. Each dedicated store rolls
+    // independently, with newer versions first at a given starting row ID.
+    if normal.windows(2).any(|pair| {
+        pair[0].first_row_id != pair[1].first_row_id || pair[0].row_count != pair[1].row_count
+    }) {
         return Err(Error::DataInvalid {
-            message: "All vector files in a field merge split should have first_row_id".to_string(),
+            message: "All data files in a field merge split should have the same row id range."
+                .into(),
             source: None,
         });
     }
-    vector_files.sort_by(|left, right| {
-        let l = left.first_row_id.unwrap_or(i64::MIN);
-        let r = right.first_row_id.unwrap_or(i64::MIN);
-        l.cmp(&r)
-            .then_with(|| right.max_sequence_number.cmp(&left.max_sequence_number))
-    });
-
-    // Normal files share the anchor's row range. Validate normal files ONLY (vectors removed).
-    let mut range_ref: Option<(i64, i64)> = None;
-    for file in normal_files.iter() {
-        let first_row_id = file.first_row_id.ok_or_else(|| Error::DataInvalid {
-            message: "All data files in a field merge split should have first_row_id".to_string(),
-            source: None,
-        })?;
-        match range_ref {
-            None => range_ref = Some((first_row_id, file.row_count)),
-            Some((ref_first, ref_count)) => {
-                if first_row_id != ref_first || file.row_count != ref_count {
-                    return Err(Error::DataInvalid {
-                        message: "All data files in a field merge split should have the same row id range.".to_string(),
-                        source: None,
-                    });
-                }
-            }
-        }
-    }
-
-    blob_files.sort_by(|left, right| {
-        let l = left.first_row_id.unwrap_or(i64::MIN);
-        let r = right.first_row_id.unwrap_or(i64::MIN);
-        l.cmp(&r)
-            .then_with(|| right.max_sequence_number.cmp(&left.max_sequence_number))
-    });
-    if blob_files.iter().any(|file| file.first_row_id.is_none()) {
-        return Err(Error::DataInvalid {
-            message: "All blob files in a field merge split should have first_row_id".to_string(),
-            source: None,
+    normal.sort_by_key(|file| std::cmp::Reverse(file.max_sequence_number));
+    for mut segments in [vectors, blobs] {
+        segments.sort_by_key(|file| {
+            (
+                file.first_row_id,
+                std::cmp::Reverse(file.max_sequence_number),
+            )
         });
+        normal.extend(segments);
     }
-
-    let mut out = normal_files;
-    out.extend(vector_files);
-    out.extend(blob_files);
-    Ok(out)
+    Ok(normal)
 }
 
 #[cfg(test)]
@@ -4665,6 +4557,8 @@ mod tests {
         assert!(!is_vector_store_file_name("PART.VECTOR.PARQUET"));
         assert!(!is_vector_store_file_name("data-1.parquet"));
         assert!(!is_vector_store_file_name("data-1.blob"));
+        assert!(!is_vector_store_file_name("etl.vector.1.blob"));
+        assert!(!is_vector_store_file_name("etl.vector.1.VIDEO"));
         assert!(!is_vector_store_file_name("x.vectorstuff")); // not the ".vector." segment
     }
 
@@ -4689,11 +4583,11 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].len(), 2);
         assert_eq!(groups[1].len(), 2);
-        assert_eq!(PreparedMergeGroup::new(&groups[0]).unwrap().first_row_id, 0);
-        assert_eq!(
-            PreparedMergeGroup::new(&groups[1]).unwrap().first_row_id,
-            10
-        );
+        let starts = groups
+            .into_iter()
+            .map(|files| PreparedMergeGroup::new(files, false).unwrap().first_row_id)
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [0, 10]);
     }
 
     #[test]
@@ -4715,7 +4609,7 @@ mod tests {
     fn test_prepared_merge_group_rejects_vector_only_split() {
         // No normal anchor file -> DataInvalid.
         let files = vec![data_file("v1.vector.parquet", 0, 10, 1, Some(vec!["emb"]))];
-        let err = PreparedMergeGroup::new(&files);
+        let err = PreparedMergeGroup::new(files, false);
         assert!(matches!(err, Err(Error::DataInvalid { .. })));
     }
 
@@ -5090,7 +4984,9 @@ mod tests {
     fn test_vector_format_suffix() {
         assert_eq!(vector_format_suffix("data.vector.parquet"), "parquet");
         assert_eq!(vector_format_suffix("emb-1.vector.vortex"), "vortex");
-        assert_eq!(vector_format_suffix("X.VECTOR.PARQUET"), "parquet");
+        assert_eq!(vector_format_suffix("X.vector.PARQUET"), "PARQUET");
+        assert_eq!(vector_format_suffix("data.vector.json.GZ"), "json");
+        assert_eq!(vector_format_suffix("data.vector.JSON.zst"), "JSON");
     }
 
     #[test]
@@ -5107,7 +5003,7 @@ mod tests {
             data_file("blob8.blob", 850, 150, 3, Some(vec!["payload"])),
             data_file("blob9.blob", 100, 650, 4, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos: Vec<ResolvedFileInfo> = prepared_group
             .files
             .iter()
@@ -5158,7 +5054,7 @@ mod tests {
             data_file("base-v2.parquet", 0, 4, 2, None),
             data_file("payload.blob", 0, 4, 2, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos = vec![
             resolved_info(vec![1]),
             resolved_info(vec![1]),
@@ -5178,7 +5074,7 @@ mod tests {
     #[test]
     fn test_row_id_pushdown_rejects_missing_non_nullable_provider() {
         let files = vec![data_file("data.parquet", 0, 4, 1, None)];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos = vec![resolved_info(vec![1])];
         let read_type = vec![
             DataField::new(1, "id".to_string(), DataType::Int(IntType::new())),
@@ -5214,7 +5110,7 @@ mod tests {
             data_file("data.parquet", 0, 100, 1, None),
             data_file("payload.blob", 10, 90, 1, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos = vec![resolved_info(vec![1]), resolved_info(vec![2])];
         let read_type = vec![DataField::new(
             1,
@@ -5272,7 +5168,7 @@ mod tests {
                         Some(vec!["payload"]),
                     ),
                 ];
-                let group = PreparedMergeGroup::new(&files).unwrap();
+                let group = PreparedMergeGroup::new(files, false).unwrap();
                 let fields = vec![
                     DataField::new(1, "id".into(), DataType::Int(IntType::new())),
                     DataField::new(2, "payload".into(), DataType::Blob(BlobType::new())),
@@ -5295,7 +5191,7 @@ mod tests {
             data_file("data.parquet", 0, 100, 1, None),
             data_file("payload.blob", 0, 101, 1, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos = vec![resolved_info(vec![1]), resolved_info(vec![2])];
         let read_type = vec![DataField::new(
             1,
@@ -5326,7 +5222,7 @@ mod tests {
             data_file("others.parquet", 0, 3, 1, Some(vec!["id"])),
             data_file("payload.blob", 0, 3, 1, Some(vec!["payload"])),
         ];
-        let group = PreparedMergeGroup::new(&files).unwrap();
+        let group = PreparedMergeGroup::new(files, false).unwrap();
         let plan = build_source_plan_with_row_id_pushdown(
             &group,
             &[resolved_info(vec![1]), resolved_info(vec![2])],
@@ -5359,7 +5255,7 @@ mod tests {
             data_file("blob17.blob", 750, 100, 3, Some(vec!["payload2"])),
             data_file("blob18.blob", 850, 150, 3, Some(vec!["payload2"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(&files).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
         let file_infos: Vec<ResolvedFileInfo> = prepared_group
             .files
             .iter()
