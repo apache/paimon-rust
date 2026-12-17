@@ -201,6 +201,21 @@ fn ids(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
+#[tokio::test]
+async fn reads_java_nullable_root_records() {
+    // AvroSchemaConverter can wrap the entire ROW in a union on compaction.
+    let schema = Schema::parse_str(&format!(r#"["null",{}]"#, schema().canonical_form())).unwrap();
+    let mut writer = Writer::with_codec(&schema, Vec::new(), Codec::Snappy);
+    for id in [1, 2] {
+        writer
+            .append(Value::Union(1, Box::new(record(id, 0))))
+            .unwrap();
+    }
+    let (stream, _) = stream(writer.into_inner().unwrap(), 2, None).await;
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(ids(&batches), vec![1, 2]);
+}
+
 async fn terminal_error(mut stream: ArrowRecordBatchStream, stats: &ReadStats) -> Error {
     let error = stream
         .by_ref()

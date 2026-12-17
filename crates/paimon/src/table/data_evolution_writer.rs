@@ -53,6 +53,15 @@ use std::sync::Arc;
 #[path = "data_evolution_blob.rs"]
 mod blob_updates;
 
+/// Both sides of a rewrite must retain inline BLOB references, including
+/// views whose upstream value is currently null.
+pub(super) fn rewrite_read_table(table: &Table) -> Table {
+    table.copy_with_options(HashMap::from([
+        ("blob-as-descriptor".into(), "true".into()),
+        ("blob-view.resolve.enabled".into(), "false".into()),
+    ]))
+}
+
 /// Engine-agnostic writer for partial-column updates via `_ROW_ID`.
 ///
 /// Usage:
@@ -73,6 +82,7 @@ pub struct DataEvolutionWriter {
     read_snapshot_id: Option<i64>,
     update_columns: Vec<String>,
     write_fields: Vec<DataField>,
+    projected_input: Option<Vec<String>>,
     matched_batches: Vec<RecordBatch>,
     matched_batch_groups: Vec<usize>,
     next_group_id: usize,
@@ -164,11 +174,29 @@ impl DataEvolutionWriter {
             read_snapshot_id: None,
             update_columns,
             write_fields,
+            projected_input: None,
             matched_batches: Vec::new(),
             matched_batch_groups: Vec::new(),
             next_group_id: 1,
             blob_uri_reader_factory: None,
         })
+    }
+
+    /// A staged file contains projected ROW arrays, including their null
+    /// bitmaps, while a user assignment supplies individual dotted paths.
+    pub(super) fn use_projected_input(&mut self) {
+        self.projected_input = Some(
+            self.write_fields
+                .iter()
+                .map(|field| field.name().to_owned())
+                .collect(),
+        );
+    }
+
+    fn input_columns(&self) -> &[String] {
+        self.projected_input
+            .as_deref()
+            .unwrap_or(&self.update_columns)
     }
 
     pub(super) fn with_blob_uri_reader_factory(
@@ -276,7 +304,7 @@ impl DataEvolutionWriter {
             .map(super::update_input::normalize_row_ids)
             .collect::<Result<Vec<_>>>()?;
         for batch in &batches {
-            validate_update_columns(batch, &self.update_columns)?;
+            validate_update_columns(batch, self.input_columns())?;
         }
         let group_id = self.next_group_id;
         self.next_group_id += 1;
@@ -322,13 +350,7 @@ impl DataEvolutionWriter {
         if self.matched_batches.is_empty() {
             return Ok(Vec::new());
         }
-        // Rewriting an inline Blob column must preserve references for rows
-        // without an update. Resolving them would replace descriptors with
-        // payload bytes and unnecessarily require the external files to exist.
-        let read_table = index.read_table.copy_with_options(HashMap::from([
-            ("blob-as-descriptor".to_string(), "true".to_string()),
-            ("blob-view.resolve.enabled".to_string(), "false".to_string()),
-        ]));
+        let read_table = rewrite_read_table(&index.read_table);
         let file_index = &index.files;
         if file_index.is_empty() {
             return Err(crate::Error::DataInvalid {
@@ -400,12 +422,19 @@ impl DataEvolutionWriter {
                 }
 
                 // Read original columns from the entire file group (base + partial-column files).
-                let mut col_refs: Vec<&str> = normal_fields.iter().map(DataField::name).collect();
                 // Anchor row counts even when all ordinary SET columns were
                 // added after the original files were written.
-                col_refs.push("_ROW_ID");
                 let mut rb = read_table.new_read_builder();
-                rb.with_projection(&col_refs)?;
+                if self.projected_input.is_some() {
+                    let mut fields = normal_fields.clone();
+                    fields.push(crate::spec::row_id_data_field());
+                    rb.with_read_type(fields);
+                } else {
+                    let mut col_refs: Vec<&str> =
+                        normal_fields.iter().map(DataField::name).collect();
+                    col_refs.push("_ROW_ID");
+                    rb.with_projection(&col_refs)?;
+                }
                 rb.with_row_ranges(vec![RowRange::new(
                     file_range.first_row_id,
                     file_range.last_row_id,
@@ -460,7 +489,7 @@ impl DataEvolutionWriter {
                             field,
                             field.name(),
                             original_batch.column(index),
-                            &self.update_columns,
+                            self.input_columns(),
                             &self.matched_batches,
                             &sorted_matches,
                         )
@@ -475,6 +504,15 @@ impl DataEvolutionWriter {
                         }
                     })?;
 
+                // Staging can copy untouched rows. Conflict recovery re-encodes
+                // the staged values too, possibly in a different file format.
+                if self.projected_input.is_some() || sorted_matches.len() < row_count {
+                    crate::arrow::format::text::validate_rewrite(
+                        &updated_batch,
+                        &normal_fields,
+                        self.table.schema().options(),
+                    )?;
+                }
                 writer
                     .write_partial_batch(
                         file_range.partition.clone(),

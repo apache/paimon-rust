@@ -194,7 +194,6 @@ impl RowRangeIndex {
     }
 
     /// Returns the underlying ranges.
-    #[cfg(test)]
     pub fn ranges(&self) -> &[RowRange] {
         &self.ranges
     }

@@ -538,12 +538,7 @@ pub(super) async fn execute(
         .unwrap();
     let sequences = column_sequences(table, &task.files, &fields, max_sequence).await?;
     let options = table.schema().core_options();
-    // Inline BLOB descriptors and views are normal columns. Preserve their
-    // references instead of fetching payloads or resolving upstream values.
-    let read_table = table.copy_with_options(HashMap::from([
-        ("blob-as-descriptor".into(), "true".into()),
-        ("blob-view.resolve.enabled".into(), "false".into()),
-    ]));
+    let read_table = crate::table::data_evolution_writer::rewrite_read_table(table);
     let mut builder = read_table.new_read_builder();
     builder.with_read_type(fields.clone());
     let mut read = builder.new_read()?.with_ordered(true);
