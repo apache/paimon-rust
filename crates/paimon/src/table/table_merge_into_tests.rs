@@ -705,33 +705,10 @@ async fn core_merge_empty_table_source_keeps_no_match_assignments_lazy() {
 }
 
 #[tokio::test]
-async fn partial_scans_are_allowed_as_merge_sources_only() {
+async fn core_merge_scans_the_source_window_against_the_target_snapshot() {
     let source = table_at("window_source");
     seed(&source, &batch(vec![Some(1)], vec![Some(11)])).await;
     seed(&source, &batch(vec![Some(2)], vec![Some(22)])).await;
-    for (key, value) in [
-        ("incremental-between", "1,2"),
-        ("incremental-between-timestamp", "0,1"),
-        ("scan.file-creation-time-millis", "0"),
-        ("scan.creation-time-millis", "0"),
-    ] {
-        let view = source
-            .copy_with_time_travel(std::collections::HashMap::from([(
-                key.into(),
-                value.into(),
-            )]))
-            .await
-            .unwrap();
-        let builder = view.new_write_builder();
-        assert!(
-            matches!(builder.new_update(), Err(crate::Error::Unsupported { message }) if message.contains(key))
-        );
-        assert!(builder.new_delete().is_err());
-        assert!(builder
-            .new_data_evolution_writer(vec!["value".into()])
-            .is_err());
-    }
-
     let target = table_at("window_target");
     seed(
         &target,
@@ -743,6 +720,10 @@ async fn partial_scans_are_allowed_as_merge_sources_only() {
         "1,2".into(),
     )]));
     let messages = target
+        .copy_with_options(std::collections::HashMap::from([(
+            "scan.file-creation-time-millis".into(),
+            i64::MAX.to_string(),
+        )]))
         .new_write_builder()
         .new_update()
         .unwrap()

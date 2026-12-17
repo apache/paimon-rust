@@ -1039,8 +1039,7 @@ async fn incremental_row_and_file_plans_respect_scan_bucket() {
         .new_scan()
         .with_shard(0, 2)
         .is_err());
-    assert!(matches!(bucket.new_write_builder().new_update(),
-        Err(paimon::Error::Unsupported { message }) if message.contains("scan.bucket")));
+    bucket.new_write_builder().new_update().unwrap();
 
     let unmatched = window.copy_with_options(HashMap::from([("scan.bucket".into(), "2".into())]));
     assert!(read(&unmatched, false).await.1.is_empty());

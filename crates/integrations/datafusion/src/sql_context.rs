@@ -2140,8 +2140,8 @@ impl SQLContext {
         ok_result(&self.ctx)
     }
 
-    /// Reject latest-table statement executors when the session requests
-    /// time travel, an incremental scan, or a creation-time scan.
+    /// Reject latest-table statement executors while a session-level
+    /// time-travel selector is active.
     ///
     /// These executors load the latest catalog table, while session reads
     /// resolve the selected snapshot schema. Silently ignoring the selector
@@ -2161,10 +2161,7 @@ impl SQLContext {
             SCAN_SNAPSHOT_ID_OPTION,
             SCAN_TAG_NAME_OPTION,
             SCAN_WATERMARK_OPTION,
-        ]
-        .into_iter()
-        .chain(CoreOptions::new(&options).incremental_or_creation_time_option())
-        {
+        ] {
             if options.contains_key(key) {
                 return Err(DataFusionError::Plan(format!(
                     "Cannot execute {operation} while time-travel option '{key}' is set; \
@@ -2697,7 +2694,6 @@ impl SQLContext {
             if options.table_type().map_err(to_datafusion_error)? != TableType::Table
                 || !table_schema.primary_keys().is_empty()
                 || options.has_time_travel_selector()
-                || options.incremental_or_creation_time_option().is_some()
                 || options.query_auth_enabled()
             {
                 return Err(DataFusionError::Plan(format!(

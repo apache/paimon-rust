@@ -2610,58 +2610,37 @@ mod vector_search_tests {
         'paimon.default.test_java_vindex_vector', 'embedding', q.embedding, 1) AS r";
     const BASE_SQL: &str = "SELECT id FROM paimon.default.test_java_vindex_vector";
 
-    async fn assert_incremental_search_rejected(ctx: &SQLContext, sql: &str) {
-        let error = search_ids(ctx, sql).await.unwrap_err();
-        assert!(
-            error.contains("requires a single snapshot") && error.contains("incremental scan"),
-            "{sql} returned {error}"
-        );
-    }
-
     #[tokio::test]
-    async fn test_data_evolution_vector_search_rejects_incremental_windows() {
+    async fn test_data_evolution_search_reads_hits_from_the_index_snapshot() {
         let (ctx, _tmp) = window_search_context().await;
-        assert_eq!(search_ids(&ctx, VECTOR_SQL).await.unwrap(), [0]);
-        ctx.sql("SET 'paimon.incremental-between' = '1,1'")
-            .await
-            .unwrap();
-        assert!(search_ids(&ctx, BASE_SQL).await.unwrap().is_empty());
-        for sql in [
-            VECTOR_SQL,
-            LATERAL_SQL,
-            &format!("{LATERAL_SQL} WHERE r.id = 2"),
-        ] {
-            assert_incremental_search_rejected(&ctx, sql).await;
-        }
-        assert_incremental_search_rejected(
-            &ctx,
-            "SELECT id FROM hybrid_search( \
+        let hybrid = "SELECT id FROM hybrid_search( \
             'paimon.default.test_java_vindex_vector', \
             array(named_struct('field', 'embedding', 'query_vector', array(1.0, 0.0, 0.0, 0.0), \
-                'limit', 3, 'weight', 1.0)), array(), 3, 'rrf')",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_lateral_vector_search_reads_hits_from_the_index_snapshot() {
-        let (ctx, _tmp) = window_search_context().await;
-        assert_eq!(search_ids(&ctx, LATERAL_SQL).await.unwrap(), [0]);
-        ctx.sql("SET 'paimon.scan.file-creation-time-millis' = '9223372036854775807'")
-            .await
-            .unwrap();
-        assert!(search_ids(&ctx, BASE_SQL).await.unwrap().is_empty());
-        for sql in [
-            VECTOR_SQL,
-            LATERAL_SQL,
-            &format!("{LATERAL_SQL} WHERE r.id = 0"),
+                'limit', 3, 'weight', 1.0)), array(), 3, 'rrf')";
+        let expected = search_ids(&ctx, hybrid).await.unwrap();
+        assert!(!expected.is_empty());
+        for (key, value) in [
+            ("incremental-between", "1,1"),
+            ("scan.file-creation-time-millis", "9223372036854775807"),
         ] {
-            assert_eq!(search_ids(&ctx, sql).await.unwrap(), [0], "{sql}");
+            ctx.sql(&format!("SET 'paimon.{key}' = '{value}'"))
+                .await
+                .unwrap();
+            assert!(search_ids(&ctx, BASE_SQL).await.unwrap().is_empty());
+            for sql in [
+                VECTOR_SQL,
+                LATERAL_SQL,
+                &format!("{LATERAL_SQL} WHERE r.id = 0"),
+            ] {
+                assert_eq!(search_ids(&ctx, sql).await.unwrap(), [0], "{sql}");
+            }
+            assert_eq!(search_ids(&ctx, hybrid).await.unwrap(), expected);
+            ctx.sql(&format!("RESET 'paimon.{key}'")).await.unwrap();
         }
     }
 
     #[tokio::test]
-    async fn test_data_evolution_full_text_search_rejects_incremental_windows() {
+    async fn test_data_evolution_full_text_search_uses_the_index_snapshot() {
         let (ctx, _tmp) = window_search_context().await;
         for sql in [
             "CREATE TABLE paimon.default.ft_build (id INT, name VARCHAR(100)) WITH ( \
@@ -2686,7 +2665,9 @@ mod vector_search_tests {
             .await
             .unwrap()
             .is_empty());
-        assert_incremental_search_rejected(&ctx, query).await;
+        let mut actual = search_ids(&ctx, query).await.unwrap();
+        actual.sort_unstable();
+        assert_eq!(actual, ids);
     }
 
     #[tokio::test]

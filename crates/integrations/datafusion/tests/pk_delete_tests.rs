@@ -790,12 +790,7 @@ async fn primary_key_delete_keeps_existing_target_guards() {
     assert_sql_error(&ctx, "DELETE FROM paimon.test_db.t", "time-travel option").await;
     exec(&ctx, "RESET 'paimon.scan.snapshot-id'").await;
     exec(&ctx, "SET 'paimon.incremental-between-timestamp' = '0,1'").await;
-    assert_sql_error(
-        &ctx,
-        "DELETE FROM paimon.test_db.t",
-        "incremental-between-timestamp",
-    )
-    .await;
+    assert_sql_error(&ctx, "DELETE FROM paimon.test_db.t", "target changed").await;
     exec(&ctx, "RESET 'paimon.incremental-between-timestamp'").await;
     assert_eq!(rows(&ctx).await, vec![(1, Some(10))]);
 }

@@ -1643,14 +1643,17 @@ impl<'a> TableScan<'a> {
         }
         let source = source.authorize_all_files().await?.with_scan_all_files();
         match &source.0 {
-            TableScanKind::Paimon(scan) => Box::pin(scan.plan_with_snapshot()).await,
+            TableScanKind::Paimon(scan) => {
+                scan.validate_global_index_result()?;
+                Box::pin(scan.plan_authorized_with_snapshot()).await
+            }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
         }
     }
 
-    /// Like Java SnapshotReader.bucketEntries(), bucket statistics and manual
-    /// compaction need all files in the selected snapshot, including L0.
-    pub(super) async fn plan_bucket_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+    /// Bucket statistics, compaction and copy-on-write matching need the
+    /// selected snapshot's full file set, including L0.
+    pub(super) async fn plan_full_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         if let TableScanKind::Format(scan) = &self.0 {
             return Ok((scan.plan().await?, None));
         }
@@ -2111,7 +2114,9 @@ impl<'a> PaimonTableScan<'a> {
     /// for `scan.version`; the strict selectors mirror Java's typed
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     pub async fn plan(&self) -> crate::Result<Plan> {
-        self.plan_with_snapshot().await.map(|(plan, _)| plan)
+        let scan = self.authorized_scan().await?;
+        let (plan, _) = scan.plan_authorized_with_snapshot().await?;
+        self.attach_index_scores(plan)
     }
 
     /// Mirror AbstractDataTableScan.createCreationTimestampStartingScanner.
@@ -2157,10 +2162,9 @@ impl<'a> PaimonTableScan<'a> {
         Ok((Some(head), Some(time)))
     }
 
-    async fn plan_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+    async fn plan_authorized_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut stats = ScanStats::default();
         let (plan, snapshot) = self.plan_selection_with_snapshot(&mut stats).await?;
-        let plan = self.attach_index_scores(plan)?;
         Ok((plan.with_scan_stats(stats), snapshot))
     }
 
@@ -2177,28 +2181,27 @@ impl<'a> PaimonTableScan<'a> {
         &self,
         stats: &mut ScanStats,
     ) -> crate::Result<(Plan, Option<Snapshot>)> {
-        let scan = self.authorized_scan().await?;
-        stats.limit = scan.limit;
-        if let Some(plan) = scan.supplied_split_plan(scan.selected_bucket()?) {
+        stats.limit = self.limit;
+        if let Some(plan) = self.supplied_split_plan(self.selected_bucket()?) {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
-        if scan.table.schema().core_options().has_incremental_scan() {
-            let Some(incremental) = scan.configured_incremental_scan().await? else {
+        if self.table.schema().core_options().has_incremental_scan() {
+            let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }
             let (end, lists) = incremental.selected_event_manifest_lists().await?;
-            let plan = scan.plan_incremental_lists(&end, lists, stats).await?;
-            return Ok((scan.finish_plan(plan).await?, None));
+            let plan = self.plan_incremental_lists(&end, lists, stats).await?;
+            return Ok((self.finish_plan(plan).await?, None));
         }
-        let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
-        let (snapshot, since) = scan.batch_snapshot().await?;
+        let data_evolution_read_field_ids = self.projected_read_field_ids()?;
+        let (snapshot, since) = self.batch_snapshot().await?;
         let plan = match &snapshot {
             Some(snapshot) => {
-                scan.plan_snapshot_from_lists(
+                self.plan_snapshot_from_lists(
                     snapshot,
                     ManifestListSource::Snapshot(snapshot, since),
                     data_evolution_read_field_ids.as_ref(),
@@ -2208,7 +2211,7 @@ impl<'a> PaimonTableScan<'a> {
             }
             None => Plan::new(Vec::new()),
         };
-        Ok((scan.finish_plan(plan).await?, snapshot))
+        Ok((self.finish_plan(plan).await?, snapshot))
     }
 
     /// Keep pruning off masked columns and apply limits after row filtering.

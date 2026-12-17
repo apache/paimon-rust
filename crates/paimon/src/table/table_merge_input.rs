@@ -83,7 +83,6 @@ impl MergeInput {
                 message: "MERGE table sources require a Paimon table".into(),
             });
         }
-        crate::spec::CoreOptions::new(table.schema().options()).validate_scan_options()?;
         let schema =
             crate::arrow::build_target_arrow_schema(&table.schema().fields_with_read_metadata())?;
         for column in columns {
@@ -109,56 +108,13 @@ impl MergeInput {
             .iter()
             .map(|field| field.name().as_str())
             .collect::<Vec<_>>();
-        // File creation filters and incremental windows must survive until
-        // planning. Pinning a snapshot here would discard those selectors.
-        let options = table.schema().core_options();
-        let select_during_scan = options.incremental_or_creation_time_option().is_some();
-        let snapshot = if select_during_scan {
-            None
-        } else {
-            super::time_travel::resolve_snapshot(table).await?
-        };
-        // Pin the source independently, preserving its resolved read schema.
-        // Authorized sources keep their original catalog identity and plan the
-        // selected snapshot explicitly below. Include L0 as plan_all.
-        let query_auth = table.schema().core_options().query_auth_enabled();
-        let table = if select_during_scan || query_auth {
-            table.clone()
-        } else {
-            table.copy_with_pinned_snapshot(snapshot.as_ref())
-        };
+        // Plan the source once with its own scan options. Authorize the whole
+        // source before projecting the columns used by the merge.
+        let plan = table.new_read_builder().new_scan().plan_all().await?;
         let mut builder = table.new_read_builder();
         builder.with_projection(&names)?;
-        let scan = if query_auth {
-            // Python materializes the entire source before matching. Ask for
-            // all source columns even when this MERGE only needs its keys,
-            // otherwise an unused column's mask/denial could be bypassed.
-            table
-                .new_read_builder()
-                .new_scan()
-                .authorize_all_files()
-                .await?
-        } else {
-            builder.new_scan()
-        };
-        let plan = if query_auth && !select_during_scan {
-            if let Some(snapshot) = snapshot {
-                scan.plan_selected_snapshot(snapshot, super::table_scan::SnapshotScanMode::All)
-                    .await?
-            } else {
-                super::source::Plan::new(Vec::new())
-            }
-        } else if select_during_scan || snapshot.is_some() {
-            scan.with_scan_all_files().plan().await?
-        } else {
-            // Run the normal reader's policy checks even with no snapshot, but
-            // do not observe files from a commit arriving after resolution.
-            super::source::Plan::new(Vec::new())
-        };
         let read = builder.new_read()?.for_update();
-        if query_auth && plan.splits().is_empty() {
-            // Empty input carries no splits on which to stamp the live grant.
-            // Authorization above still runs for empty tables/windows.
+        if plan.splits().is_empty() {
             return Self::new(vec![RecordBatch::new_empty(projected)]);
         }
         let mut stream = read.to_arrow(plan.splits())?;

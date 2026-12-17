@@ -354,7 +354,7 @@ impl CompactPlanner {
             reader.new_scan()
         }
         .with_scan_all_files();
-        let (source, snapshot) = scan.plan_bucket_snapshot().await?;
+        let (source, snapshot) = scan.plan_full_snapshot().await?;
         let Some(snapshot) = snapshot else {
             return Ok(CompactPlan {
                 snapshot_id: None,

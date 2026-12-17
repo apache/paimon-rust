@@ -161,7 +161,6 @@ impl CopyOnWriteMergeWriter {
     ) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
-        core_options.ensure_snapshot_update_target()?;
 
         if !schema.trimmed_primary_keys().is_empty() {
             return Err(crate::Error::Unsupported {
@@ -218,7 +217,7 @@ impl CopyOnWriteMergeWriter {
             None
         };
         let scan = TableScan::new(table, partition_filter, vec![], None, None, None);
-        let plan = scan.plan().await?;
+        let (plan, _) = scan.plan_full_snapshot().await?;
 
         let mut file_index = Vec::new();
         for split in plan.splits() {

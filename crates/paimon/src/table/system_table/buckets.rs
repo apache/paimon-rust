@@ -79,7 +79,7 @@ async fn collect_bucket_rows(table: &Table) -> crate::Result<Vec<BucketRow>> {
         .new_read_builder()
         .new_scan()
         .with_scan_all_files()
-        .plan_bucket_snapshot()
+        .plan_full_snapshot()
         .await?;
     let partition_fields = table.schema().partition_fields();
     aggregate_bucket_rows(plan.splits(), &partition_fields)

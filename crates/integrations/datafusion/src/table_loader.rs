@@ -139,26 +139,19 @@ pub(crate) async fn load_data_table_for_read(
     Ok(table)
 }
 
-/// Data Evolution index results are row IDs from a single snapshot. Check the
-/// effective options before pinning that snapshot strips the scan selectors.
+/// Pass the same session options to each search implementation.
 pub(crate) async fn load_search_table(
     catalog: &Arc<dyn Catalog>,
     identifier: &Identifier,
     caller: &str,
     options: HashMap<String, String>,
 ) -> DFResult<Table> {
-    let mut table = load_data_table_for_read(catalog, identifier, caller).await?;
+    let table = load_data_table_for_read(catalog, identifier, caller).await?;
     if !options.is_empty() {
-        table = table
+        return table
             .copy_with_time_travel(options)
             .await
-            .map_err(to_datafusion_error)?;
-    }
-    let options = table.schema().core_options();
-    if options.data_evolution_enabled() && options.has_incremental_scan() {
-        return Err(DataFusionError::Plan(format!(
-            "{caller} requires a single snapshot for Data Evolution tables and cannot use an incremental scan"
-        )));
+            .map_err(to_datafusion_error);
     }
     Ok(table)
 }

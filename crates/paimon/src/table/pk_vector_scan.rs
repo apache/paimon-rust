@@ -445,12 +445,10 @@ impl Scan for PkVectorScan {
     async fn plan(&self) -> crate::Result<PkVectorScanPlan> {
         let snapshot_manager = self.table.snapshot_manager();
 
-        let options = self.table.schema().core_options();
-        options.ensure_type_paimon_served(&self.table.identifier().full_name())?;
-        options.ensure_read_authorized()?;
-        options.validate_scan_options()?;
-        options.validate_data_file_path_directory()?;
-        self.table.ensure_read_snapshot_current()?;
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
         // Residual filtering prunes files at scan time and checks each
         // surviving candidate downstream.
         let mut read_builder = self.table.new_read_builder();

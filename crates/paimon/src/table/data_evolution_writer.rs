@@ -105,7 +105,6 @@ impl DataEvolutionWriter {
     ) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
-        core_options.ensure_snapshot_update_target()?;
 
         if !core_options.data_evolution_enabled() {
             return Err(crate::Error::Unsupported {
@@ -518,7 +517,6 @@ impl DataEvolutionDeleteWriter {
     pub fn new(table: &Table) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
-        core_options.ensure_snapshot_update_target()?;
 
         if !core_options.data_evolution_enabled() {
             return Err(crate::Error::Unsupported {
