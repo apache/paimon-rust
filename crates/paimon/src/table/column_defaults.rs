@@ -948,6 +948,26 @@ mod tests {
     }
 
     #[test]
+    fn scalar_defaults_follow_jdk8_digit_and_midnight_limits() {
+        use crate::spec::{DecimalType, TimestampType};
+
+        let decimal = DataType::Decimal(DecimalType::new(10, 2).unwrap());
+        let timestamp = DataType::Timestamp(TimestampType::new(3).unwrap());
+        for (ty, literal, valid) in [
+            (&decimal, "١.٢", true),
+            (&decimal, "෧", false),
+            (&decimal, "\u{a9f1}", false),
+            (&decimal, "𝟙", false),
+            (&timestamp, "2024-02-31 24:00:00", true),
+            (&timestamp, "+999999999-12-31 24:00:00", false),
+        ] {
+            let field =
+                DataField::new(0, "v".into(), ty.clone()).with_default_value(Some(literal.into()));
+            assert_eq!(validate_default_value(&field).is_ok(), valid, "{literal}");
+        }
+    }
+
+    #[test]
     fn converts_java_quoted_temporal_and_numeric_defaults() {
         use crate::spec::{BooleanType, DateType, DecimalType, TimeType};
         use arrow_array::{BooleanArray, Date32Array, Decimal128Array};
