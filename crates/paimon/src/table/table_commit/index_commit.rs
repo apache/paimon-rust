@@ -327,9 +327,8 @@ impl TableCommit {
                     source: None,
                 });
             } else if deletion.index_file.index_type == DELETION_VECTORS_INDEX_TYPE {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Cannot replace missing deletion vector index '{}'; prepare the DELETE again from the latest snapshot", deletion.index_file.file_name),
-                    source: None,
+                return Err(crate::Error::CommitConflict {
+                    message: format!("Deletion vector index conflict: Cannot replace missing deletion vector index '{}'; prepare the DELETE again from the latest snapshot", deletion.index_file.file_name),
                 });
             }
         }
@@ -398,9 +397,8 @@ impl TableCommit {
             if let Some(ranges) = &entry.index_file.deletion_vectors_ranges {
                 for file in ranges.keys() {
                     if !dv_files.insert((partition, entry.bucket, file.as_str())) {
-                        return Err(crate::Error::DataInvalid {
-                            message: format!("Conflicting deletion vectors for data file '{file}'; prepare the DELETE again from the latest snapshot"),
-                            source: None,
+                        return Err(crate::Error::CommitConflict {
+                            message: format!("Deletion vector index conflict: Conflicting deletion vectors for data file '{file}'; prepare the DELETE again from the latest snapshot"),
                         });
                     }
                 }

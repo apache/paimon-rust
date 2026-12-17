@@ -326,24 +326,31 @@ async fn legacy_java_bounds_without_source_recheck_column_changes() {
                 .unwrap();
             let mut other = CommitMessage::new(messages[0].partition.clone(), 0, vec![]);
             other.check_from_snapshot = Some(2);
-            for (batch, reason) in [
-                (messages.clone(), "indexed values changed"),
-                (
-                    vec![messages[0].clone(), other],
-                    "missing its check-from snapshot",
-                ),
-            ] {
-                let error = commit.commit(batch).await.unwrap_err();
-                assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
-                assert!(error.to_string().contains(reason), "{error}");
-            }
+            let error = commit.commit(messages.clone()).await.unwrap_err();
+            assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+            assert!(
+                error.to_string().contains("indexed values changed"),
+                "{error}"
+            );
+
+            let error = commit
+                .commit(vec![messages[0].clone(), other])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("missing its check-from snapshot"),
+                "{error}"
+            );
             messages[0].check_from_snapshot = Some(1);
         }
         let message = CommitMessage::deserialize(14, &messages[0].serialize().unwrap()).unwrap();
         let result = commit.commit(vec![message]).await;
         if stale {
             let error = result.unwrap_err();
-            assert!(matches!(error, Error::DataInvalid { .. }), "{error}");
+            assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
             assert!(
                 error.to_string().contains("indexed values changed"),
                 "{error}"
