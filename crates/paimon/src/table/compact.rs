@@ -1522,8 +1522,7 @@ fn validate_file(file: &DataFileMeta, primary_key: bool) -> Result<()> {
         || file
             .delete_row_count
             .is_some_and(|count| count < 0 || (!primary_key && count != 0))
-        || file.file_name.contains(".vector.")
-        || super::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
+        || !super::source::is_data_evolution_normal_file(file)
     {
         return Err(Error::Unsupported {
             message: "Compaction requires complete data files with known row counts".into(),

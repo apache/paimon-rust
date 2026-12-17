@@ -38,7 +38,7 @@ use crate::table::global_index_scanner::RowRangeIndex;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
-use crate::table::source::{is_empty_partition, partition_key};
+use crate::table::source::{is_data_evolution_normal_file, is_empty_partition, partition_key};
 use crate::table::{RowRange, SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
@@ -3255,7 +3255,7 @@ impl TableCommit {
         let mut existing_ranges: ExistingRowIdRanges = HashMap::new();
         for base in base_entries
             .iter()
-            .filter(|entry| !is_dedicated_storage_file(entry.file()))
+            .filter(|entry| is_data_evolution_normal_file(entry.file()))
         {
             if let Some(first_row_id) = base.file().first_row_id {
                 existing_index.insert((
@@ -3273,7 +3273,7 @@ impl TableCommit {
 
         for entry in files_to_check {
             let first_row_id = entry.file().first_row_id.unwrap();
-            if is_dedicated_storage_file(entry.file()) || commit_kind == &CommitKind::COMPACT {
+            if !is_data_evolution_normal_file(entry.file()) || commit_kind == &CommitKind::COMPACT {
                 if let Some((start, end)) = entry.file().row_id_range() {
                     let covered_by_existing = existing_ranges
                         .get(&(entry.partition().to_vec(), entry.bucket()))
@@ -3337,7 +3337,7 @@ impl TableCommit {
         let entries = commit_entries
             .iter()
             .filter(|entry| {
-                entry.file().first_row_id.is_some() && !is_dedicated_storage_file(entry.file())
+                entry.file().first_row_id.is_some() && is_data_evolution_normal_file(entry.file())
             })
             .collect::<Vec<_>>();
         for (idx, left) in entries.iter().enumerate() {
@@ -3378,7 +3378,7 @@ impl TableCommit {
     ) -> Result<()> {
         for entry in entries
             .iter()
-            .filter(|entry| is_dedicated_storage_file(entry.file()))
+            .filter(|entry| !is_data_evolution_normal_file(entry.file()))
         {
             let Some((start, end)) = entry.file().row_id_range() else {
                 continue;
@@ -3614,7 +3614,7 @@ impl TableCommit {
             // Dedicated column files may cover only a prefix of an anchor.
             // They must never serve as anchors for another partial update.
             .filter(|entry| {
-                !self.data_evolution_enabled || !is_dedicated_storage_file(entry.file())
+                !self.data_evolution_enabled || is_data_evolution_normal_file(entry.file())
             })
             .filter_map(|e| {
                 e.file()
@@ -3638,7 +3638,7 @@ impl TableCommit {
                 entry.file().row_count,
             );
             let covered_dedicated = self.data_evolution_enabled
-                && is_dedicated_storage_file(entry.file())
+                && !is_data_evolution_normal_file(entry.file())
                 && entry.file().row_id_range().is_some_and(|(first, last)| {
                     existing_index
                         .iter()
@@ -4152,37 +4152,8 @@ struct RowIdWriteRange {
     field_ids: HashSet<i32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileStorageKind {
-    Normal,
-    Blob,
-    Vector,
-}
-
 fn ranges_overlap(left_start: i64, left_end: i64, right_start: i64, right_end: i64) -> bool {
     left_start <= right_end && right_start <= left_end
-}
-
-fn is_blob_data_file(file: &DataFileMeta) -> bool {
-    crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
-}
-
-fn is_vector_store_file(file: &DataFileMeta) -> bool {
-    file.file_name.contains(".vector.")
-}
-
-fn is_dedicated_storage_file(file: &DataFileMeta) -> bool {
-    !matches!(file_storage_kind(file), FileStorageKind::Normal)
-}
-
-fn file_storage_kind(file: &DataFileMeta) -> FileStorageKind {
-    if is_blob_data_file(file) {
-        FileStorageKind::Blob
-    } else if is_vector_store_file(file) {
-        FileStorageKind::Vector
-    } else {
-        FileStorageKind::Normal
-    }
 }
 
 fn is_system_field(name: &str) -> bool {

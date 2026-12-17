@@ -19,8 +19,9 @@
 
 use std::collections::HashMap;
 
-use super::{is_blob_data_file, is_vector_store_file};
 use crate::spec::{FileKind, ManifestEntry};
+use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
+use crate::table::source::is_vector_store_file_name;
 use crate::Result;
 
 /// Group partitions without changing the file order within a partition. This
@@ -104,7 +105,7 @@ pub(super) fn assign_row_tracking(
             && entry.file().first_row_id.is_none()
             && !contains_row_id
         {
-            if is_blob_data_file(entry.file()) {
+            if is_blob_or_video_file_name(&entry.file().file_name) {
                 let blob_field_name = entry
                     .file()
                     .write_cols
@@ -132,7 +133,7 @@ pub(super) fn assign_row_tracking(
                 }
                 entry = entry.with_first_row_id(*blob_start);
                 *blob_start += entry.file().row_count;
-            } else if is_vector_store_file(entry.file()) {
+            } else if is_vector_store_file_name(&entry.file().file_name) {
                 if vector_store_start >= start {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
