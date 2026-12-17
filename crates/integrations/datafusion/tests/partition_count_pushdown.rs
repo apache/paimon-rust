@@ -1035,6 +1035,17 @@ async fn test_count_of_an_incremental_window_counts_the_rows_the_window_reads() 
     assert!(!scans_table(&ctx, grouped).await);
     assert_eq!(rows(&ctx, total).await, vec![row("", 3)]);
 
+    for (key, value, expected) in [
+        ("incremental-between", "1,2", 1),
+        ("scan.creation-time-millis", "9999999999999", 0),
+        ("scan.file-creation-time-millis", "9999999999999", 0),
+    ] {
+        exec(&ctx, &format!("SET 'paimon.{key}' = '{value}'")).await;
+        assert!(scans_table(&ctx, grouped).await, "{key}");
+        assert_eq!(rows(&ctx, total).await, vec![row("", expected)], "{key}");
+        exec(&ctx, &format!("RESET 'paimon.{key}'")).await;
+    }
+
     // Stored in the table's options.
     exec(
         &ctx,

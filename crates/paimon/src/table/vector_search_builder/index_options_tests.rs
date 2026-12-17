@@ -707,6 +707,59 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
 }
 
 #[tokio::test]
+async fn distance_range_validates_query_options_after_time_travel() {
+    use crate::table::VectorDistanceRange;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    let options = HashMap::from([("scan.snapshot-id".to_string(), "1".to_string())]);
+    let direct = table.copy_with_options(options.clone());
+    let resolved = table.copy_with_time_travel(options).await.unwrap();
+    for view in [&direct, &resolved] {
+        let mut search = view.new_vector_search_builder();
+        search
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.0, 0.0])
+            .with_distance_range(VectorDistanceRange::at_most(1.0).unwrap())
+            .with_options(HashMap::from([(
+                "incremental-between".into(),
+                "1,1".into(),
+            )]));
+        assert!(matches!(search.execute().await,
+            Err(crate::Error::DataInvalid { message, .. }) if message.contains("incremental-between")));
+        assert!(search.new_scan().unwrap().plan().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn distance_range_checks_table_and_query_scan_options() {
+    use crate::table::VectorDistanceRange;
+    let table = de_vector_table_with_metric(Some("l2")).await;
+    for (key, value) in [
+        ("incremental-between", "1,1"),
+        ("incremental-between-timestamp", "0,1"),
+        ("incremental-to-auto-tag", "daily"),
+        ("incremental-between-tag-to-snapshot", "true"),
+        ("scan.file-creation-time-millis", "0"),
+        ("scan.creation-time-millis", "0"),
+    ] {
+        let options = HashMap::from([(key.to_string(), value.to_string())]);
+        let view = table.copy_with_options(options.clone());
+        for (source, query) in [(&view, HashMap::new()), (&table, options)] {
+            let mut search = source.new_vector_search_builder();
+            search
+                .with_vector_column("embedding")
+                .with_query_vector(vec![1.0, 0.0])
+                .with_distance_range(VectorDistanceRange::at_most(1.0).unwrap())
+                .with_options(query);
+            assert!(
+                matches!(search.new_read(), Err(crate::Error::DataInvalid { message, .. }) if message.contains(key)),
+                "{key}"
+            );
+            assert!(search.new_scan().unwrap().plan().await.is_err(), "{key}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn distance_range_survives_index_and_raw_worker_transport() {
     use crate::table::vector_search_test_utils::append_de_vectors;
     use crate::table::VectorDistanceRange;

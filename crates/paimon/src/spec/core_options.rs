@@ -147,6 +147,8 @@ const DEFAULT_COMMIT_TIMEOUT_MS: u64 = u64::MAX;
 const DEFAULT_COMMIT_MIN_RETRY_WAIT_MS: u64 = 10;
 const DEFAULT_COMMIT_MAX_RETRY_WAIT_MS: u64 = 10_000;
 pub const SCAN_TIMESTAMP_MILLIS_OPTION: &str = "scan.timestamp-millis";
+const SCAN_FILE_CREATION_TIME: &str = "scan.file-creation-time-millis";
+const SCAN_CREATION_TIME: &str = "scan.creation-time-millis";
 /// Local date/time string used for snapshot time travel, matching Java Paimon.
 pub const SCAN_TIMESTAMP_OPTION: &str = "scan.timestamp";
 pub const SCAN_VERSION_OPTION: &str = "scan.version";
@@ -154,9 +156,26 @@ pub const SCAN_SNAPSHOT_ID_OPTION: &str = "scan.snapshot-id";
 pub const SCAN_TAG_NAME_OPTION: &str = "scan.tag-name";
 const INCREMENTAL_BETWEEN_OPTION: &str = "incremental-between";
 const INCREMENTAL_BETWEEN_TIMESTAMP_OPTION: &str = "incremental-between-timestamp";
+const INCREMENTAL_TO_AUTO_TAG_OPTION: &str = "incremental-to-auto-tag";
 const INCREMENTAL_BETWEEN_SCAN_MODE_OPTION: &str = "incremental-between-scan-mode";
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
+pub(crate) const SCAN_BUCKET_OPTION: &str = "scan.bucket";
+/// Options that must be replaced together when changing a captured read view.
+pub(crate) const SCAN_SELECTORS: &[&str] = &[
+    SCAN_TIMESTAMP_MILLIS_OPTION,
+    SCAN_TIMESTAMP_OPTION,
+    SCAN_WATERMARK_OPTION,
+    SCAN_VERSION_OPTION,
+    SCAN_SNAPSHOT_ID_OPTION,
+    SCAN_TAG_NAME_OPTION,
+    SCAN_MODE_OPTION,
+    SCAN_FILE_CREATION_TIME,
+    SCAN_CREATION_TIME,
+    INCREMENTAL_BETWEEN_OPTION,
+    INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+    INCREMENTAL_TO_AUTO_TAG_OPTION,
+];
 const DEFAULT_SOURCE_SPLIT_TARGET_SIZE: i64 = 128 * 1024 * 1024;
 const DEFAULT_SOURCE_SPLIT_OPEN_FILE_COST: i64 = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
@@ -575,129 +594,188 @@ impl<'a> CoreOptions<'a> {
             .contains_key(BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION)
     }
 
-    /// Reject scan options whose semantics the Rust core does not yet implement.
-    ///
-    /// These are not malformed input — they are unimplemented scan modes — so
-    /// they surface as `Error::Unsupported` (mapped to `NotImplementedError` at
-    /// the Python boundary). Explicit `scan.mode=from-snapshot` /
-    /// `from-timestamp` are the modes Java's `CoreOptions.setDefaultValues()`
-    /// writes next to the corresponding selector. `latest` / `latest-full`
-    /// read the latest full state in batch mode; `from-snapshot-full` reads
-    /// the selected full snapshot, as Java's batch starting scanners do.
-    /// An explicit point-in-time mode without its selector
-    /// is malformed input (`Error::DataInvalid`), mirroring Java's
-    /// `SchemaValidation`. Incremental timestamp windows reuse the batch
-    /// Delta/Changelog scanner; snapshot/tag ranges remain unimplemented here.
+    /// Check batch selectors against the startup mode, as in Java SchemaValidation.
+    /// The scanner resolves the snapshot or window after authorization.
     pub fn validate_scan_options(&self) -> crate::Result<()> {
-        for key in [
-            INCREMENTAL_BETWEEN_OPTION,
-            INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
-        ] {
-            if self.options.contains_key(key) {
-                return Err(crate::Error::Unsupported {
-                    message: format!("Scan option '{key}' is not supported by the Rust reader yet"),
-                });
+        self.scan_bucket()?;
+        let mut selectors = SCAN_SELECTORS
+            .iter()
+            .copied()
+            .filter(|key| *key != SCAN_MODE_OPTION && self.options.contains_key(*key));
+        let invalid = |message| crate::Error::DataInvalid {
+            message,
+            source: None,
+        };
+        if let Some(key) = self.incremental_or_creation_time_option() {
+            if let Some(other) = selectors.clone().find(|other| *other != key) {
+                return Err(invalid(format!("{key} cannot be used with {other}")));
             }
-        }
-        let incremental = self.incremental_timestamp_window()?.is_some();
-        if incremental {
-            self.try_changelog_producer()?;
             if self.is_format_table() {
                 return Err(crate::Error::Unsupported {
-                    message: "Incremental timestamp scans require a Paimon table".into(),
+                    message: format!("{key} requires a Paimon table"),
                 });
             }
-            let selectors = self.configured_time_travel_selectors();
-            if !selectors.is_empty()
-                || self.options.contains_key("scan.file-creation-time-millis")
-                || self.options.contains_key("scan.creation-time-millis")
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: "incremental-between-timestamp cannot be used with point-in-time scan options".into(),
-                    source: None,
-                });
+            match key {
+                INCREMENTAL_TO_AUTO_TAG_OPTION => {
+                    return Err(crate::Error::Unsupported {
+                        message: format!("Scan option '{key}' is not supported"),
+                    })
+                }
+                SCAN_FILE_CREATION_TIME | SCAN_CREATION_TIME => {
+                    self.parse_i64_option(key)?;
+                }
+                _ => {
+                    self.incremental_between()?;
+                    self.incremental_timestamp_window()?;
+                    self.try_changelog_producer()?;
+                }
             }
         }
-        if let Some(mode) = self.options.get(SCAN_MODE_OPTION) {
-            if self.is_format_table()
-                && ["latest", "latest-full", "from-snapshot-full"]
-                    .iter()
-                    .any(|value| mode.eq_ignore_ascii_case(value))
-            {
+
+        let Some(mode) = self.options.get(SCAN_MODE_OPTION) else {
+            return Ok(());
+        };
+        let allowed: &[&str] = match mode.to_ascii_lowercase().as_str() {
+            "default" => return Ok(()),
+            "latest" | "latest-full" | "full" | "from-snapshot-full" if self.is_format_table() => {
                 return Err(crate::Error::Unsupported {
                     message: "Full-snapshot startup modes require a Paimon table".into(),
                 });
             }
-            if incremental
-                && !mode.eq_ignore_ascii_case("default")
-                && !mode.eq_ignore_ascii_case("incremental")
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "incremental-between-timestamp cannot be used with scan.mode={mode}"
-                    ),
-                    source: None,
-                });
-            }
-            let selector_keys: &[&str] = if mode.eq_ignore_ascii_case("default") {
-                return Ok(());
-            } else if mode.eq_ignore_ascii_case("latest")
-                || mode.eq_ignore_ascii_case("latest-full")
-            {
-                &[]
-            } else if mode.eq_ignore_ascii_case("incremental") {
-                if incremental {
-                    return Ok(());
-                }
-                return Err(crate::Error::DataInvalid {
-                    message: "scan.mode=incremental requires incremental-between-timestamp".into(),
-                    source: None,
-                });
-            } else if mode.eq_ignore_ascii_case("from-snapshot") {
-                &[
-                    SCAN_SNAPSHOT_ID_OPTION,
-                    SCAN_TAG_NAME_OPTION,
-                    SCAN_VERSION_OPTION,
-                    SCAN_WATERMARK_OPTION,
-                ]
-            } else if mode.eq_ignore_ascii_case("from-timestamp") {
-                &[SCAN_TIMESTAMP_MILLIS_OPTION, SCAN_TIMESTAMP_OPTION]
-            } else if mode.eq_ignore_ascii_case("from-snapshot-full") {
-                &[SCAN_SNAPSHOT_ID_OPTION]
-            } else {
+            "latest" | "latest-full" | "full" => &[],
+            "incremental" => &[
+                INCREMENTAL_BETWEEN_OPTION,
+                INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+            ],
+            "from-snapshot" => &[
+                SCAN_SNAPSHOT_ID_OPTION,
+                SCAN_TAG_NAME_OPTION,
+                SCAN_VERSION_OPTION,
+                SCAN_WATERMARK_OPTION,
+            ],
+            "from-snapshot-full" => &[SCAN_SNAPSHOT_ID_OPTION],
+            "from-timestamp" => &[SCAN_TIMESTAMP_MILLIS_OPTION, SCAN_TIMESTAMP_OPTION],
+            "from-file-creation-time" => &[SCAN_FILE_CREATION_TIME],
+            "from-creation-timestamp" => &[SCAN_CREATION_TIME],
+            _ => {
                 return Err(crate::Error::Unsupported {
                     message: format!(
                         "Scan option 'scan.mode={mode}' is not supported by the Rust reader yet"
                     ),
-                });
-            };
-            if !selector_keys.is_empty()
-                && !selector_keys
-                    .iter()
-                    .any(|key| self.options.contains_key(*key))
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Scan option 'scan.mode={mode}' requires one of {} to be set",
-                        selector_keys.join(", ")
-                    ),
-                    source: None,
-                });
+                })
             }
-            if self
-                .configured_time_travel_selectors()
-                .iter()
-                .any(|key| !selector_keys.contains(key))
-                || self.options.contains_key("scan.file-creation-time-millis")
-                || self.options.contains_key("scan.creation-time-millis")
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("scan.mode={mode} cannot be used with the configured point-in-time scan options"),
-                    source: None,
-                });
-            }
+        };
+        if let Some(key) = selectors.find(|key| !allowed.contains(key)) {
+            return Err(invalid(format!(
+                "scan.mode={mode} cannot be used with {key}"
+            )));
+        }
+        if !allowed.is_empty() && !allowed.iter().any(|key| self.options.contains_key(*key)) {
+            return Err(invalid(format!(
+                "scan.mode={mode} requires one of {}",
+                allowed.join(", ")
+            )));
         }
         Ok(())
+    }
+
+    pub(crate) fn scan_file_creation_time_millis(&self) -> crate::Result<Option<i64>> {
+        self.parse_i64_option(SCAN_FILE_CREATION_TIME)
+    }
+
+    pub(crate) fn scan_creation_time_millis(&self) -> crate::Result<Option<i64>> {
+        self.parse_i64_option(SCAN_CREATION_TIME)
+    }
+
+    /// Whether a batch scan requests changes between two bounds, including
+    /// malformed windows that must be reported by the scanner.
+    pub fn has_incremental_scan(&self) -> bool {
+        self.incremental_scan_option().is_some()
+    }
+
+    fn incremental_scan_option(&self) -> Option<&'static str> {
+        [
+            INCREMENTAL_BETWEEN_OPTION,
+            INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+            INCREMENTAL_TO_AUTO_TAG_OPTION,
+        ]
+        .into_iter()
+        .find(|key| self.options.contains_key(*key))
+    }
+
+    /// Returns the configured incremental or creation-time scan option key.
+    /// These scans may need event or file filtering after snapshot selection.
+    pub fn incremental_or_creation_time_option(&self) -> Option<&'static str> {
+        self.incremental_scan_option().or_else(|| {
+            [SCAN_FILE_CREATION_TIME, SCAN_CREATION_TIME]
+                .into_iter()
+                .find(|key| self.options.contains_key(*key))
+        })
+    }
+
+    pub(crate) fn incremental_event_mode(
+        &self,
+    ) -> crate::Result<crate::table::IncrementalScanMode> {
+        use crate::table::IncrementalScanMode;
+        match self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) {
+            None => Ok(IncrementalScanMode::Auto),
+            Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
+            Some(mode) if mode.eq_ignore_ascii_case("delta") => Ok(IncrementalScanMode::Delta),
+            Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
+                Ok(IncrementalScanMode::Changelog)
+            }
+            Some(mode) => Err(crate::Error::Unsupported {
+                message: format!(
+                    "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
+                ),
+            }),
+        }
+    }
+
+    // As in Java's BucketFilter, an unmatched bucket selects no entries.
+    pub(crate) fn scan_bucket(&self) -> crate::Result<Option<i32>> {
+        self.options
+            .get(SCAN_BUCKET_OPTION)
+            .map(|raw| {
+                raw.parse().map_err(|error| crate::Error::DataInvalid {
+                    message: format!(
+                        "Option '{SCAN_BUCKET_OPTION}' must be an integer, got '{raw}'"
+                    ),
+                    source: Some(Box::new(error)),
+                })
+            })
+            .transpose()
+    }
+
+    /// Java reads this boolean only after both bounds resolve to tags.
+    pub(crate) fn incremental_between_tag_to_snapshot(&self) -> crate::Result<bool> {
+        const KEY: &str = "incremental-between-tag-to-snapshot";
+        match self.options.get(KEY) {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(crate::Error::DataInvalid {
+                message: format!("{KEY} must be true or false, got '{value}'"),
+                source: None,
+            }),
+        }
+    }
+
+    /// Java String.split discards trailing empty strings. Tag names are not trimmed.
+    pub(crate) fn incremental_between(&self) -> crate::Result<Option<(&str, &str)>> {
+        let Some(raw) = self.options.get(INCREMENTAL_BETWEEN_OPTION) else {
+            return Ok(None);
+        };
+        raw.trim_end_matches(',')
+            .split_once(',')
+            .filter(|(_, end)| !end.contains(','))
+            .map(Some)
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "incremental-between requires two snapshot IDs or tags, got '{raw}'"
+                ),
+                source: None,
+            })
     }
 
     /// The numeric timestamp window supported by PyPaimon. Snapshot resolution
@@ -1479,21 +1557,23 @@ impl<'a> CoreOptions<'a> {
     pub fn ensure_engine_can_serve(&self, full_name: &str) -> crate::Result<()> {
         self.ensure_query_auth_absent()?;
         self.validate_scan_options()?;
-        if self.has_time_travel_selector() || self.incremental_timestamp_window()?.is_some() {
+        let selector = self
+            .incremental_or_creation_time_option()
+            .or_else(|| self.has_time_travel_selector().then_some("time travel"));
+        if let Some(selector) = selector {
             return Err(crate::Error::Unsupported {
                 message: format!(
-                    "time travel is not supported for engine-served table '{full_name}'"
+                    "{selector} is not supported for engine-served table '{full_name}'"
                 ),
             });
         }
         Ok(())
     }
 
-    /// Whether these options ask for a historical state of the table. A
-    /// malformed selector counts too, so callers that cannot honor time
-    /// travel reject rather than answer from the current state.
+    /// Whether the table has a point-in-time selector, including a malformed
+    /// one. Mirrors Java TimeTravelUtil.hasTimeTravelOptions.
     pub fn has_time_travel_selector(&self) -> bool {
-        !matches!(self.try_time_travel_selector(), Ok(None))
+        !self.configured_time_travel_selectors().is_empty()
     }
 
     pub(crate) fn try_time_travel_selector(&self) -> crate::Result<Option<TimeTravelSelector<'a>>> {
@@ -4168,13 +4248,68 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_scan_options_rejects_unsupported() {
-        for key in ["incremental-between", "incremental-between-scan-mode"] {
-            let options = HashMap::from([(key.to_string(), "x".to_string())]);
-            let err = CoreOptions::new(&options)
-                .validate_scan_options()
-                .unwrap_err();
-            assert!(matches!(err, crate::Error::Unsupported { message } if message.contains(key)));
+    fn creation_time_startup_rejects_invalid_and_conflicting_options() {
+        for (mode, key, other) in [
+            (
+                "from-file-creation-time",
+                SCAN_FILE_CREATION_TIME,
+                SCAN_CREATION_TIME,
+            ),
+            (
+                "from-creation-timestamp",
+                SCAN_CREATION_TIME,
+                SCAN_FILE_CREATION_TIME,
+            ),
+        ] {
+            let mut options = HashMap::from([("scan.mode".into(), mode.into())]);
+            assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+            options.insert(key.into(), "invalid".into());
+            assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+            options.insert(key.into(), "10".into());
+            assert!(CoreOptions::new(&options).validate_scan_options().is_ok());
+            for conflict in [
+                other,
+                SCAN_SNAPSHOT_ID_OPTION,
+                INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+            ] {
+                options.insert(
+                    conflict.into(),
+                    if conflict == INCREMENTAL_BETWEEN_TIMESTAMP_OPTION {
+                        "1,2"
+                    } else {
+                        "1"
+                    }
+                    .into(),
+                );
+                assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+                options.remove(conflict);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_options_require_a_single_well_formed_window() {
+        for value in ["1", "1,2,3", "start,"] {
+            let options = HashMap::from([("incremental-between".into(), value.into())]);
+            assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+        }
+        // Java reads the event mode only when an incremental scanner is selected.
+        let mut options = HashMap::from([("incremental-between-scan-mode".into(), "delta".into())]);
+        assert!(CoreOptions::new(&options).validate_scan_options().is_ok());
+        options.insert("incremental-between".into(), "1,2,".into());
+        assert!(CoreOptions::new(&options).validate_scan_options().is_ok());
+        options.insert("incremental-between-timestamp".into(), "1,2".into());
+        assert!(CoreOptions::new(&options).validate_scan_options().is_err());
+        let mut options = HashMap::from([("incremental-to-auto-tag".into(), "daily".into())]);
+        assert!(matches!(
+            CoreOptions::new(&options).validate_scan_options(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        for key in ["incremental-between", "incremental-between-timestamp"] {
+            options.insert(key.into(), "1,2".into());
+            assert!(matches!(CoreOptions::new(&options).validate_scan_options(),
+                Err(crate::Error::DataInvalid { message, .. }) if message.contains(key) && message.contains("incremental-to-auto-tag")));
+            options.remove(key);
         }
     }
 
@@ -4289,7 +4424,7 @@ mod tests {
 
     #[test]
     fn test_full_startup_modes_validate_batch_options() {
-        for mode in ["latest", "latest-full", "LATEST-FULL"] {
+        for mode in ["latest", "latest-full", "LATEST-FULL", "full"] {
             let options = HashMap::from([("scan.mode".into(), mode.into())]);
             assert!(
                 CoreOptions::new(&options).validate_scan_options().is_ok(),

@@ -43,6 +43,7 @@ struct LazyBlobFile {
     file_name: String,
     path: String,
     file_size: i64,
+    sequence: i64,
     row_count: i64,
     reader: Option<IndexedDedicatedReader>,
 }
@@ -159,17 +160,23 @@ pub(super) fn read(
     verify_crc: bool,
     anchor_deletion_vector: Option<DeletionVectorContext>,
 ) -> crate::Result<ArrowRecordBatchStream> {
-    if read_fields.len() != 1 || !read_fields[0].data_type().is_blob_file_field() {
+    let mut payloads = read_fields
+        .iter()
+        .filter(|f| f.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
+    let Some(payload) = payloads
+        .next()
+        .filter(|field| field.data_type().is_blob_file_field() && payloads.next().is_none())
+    else {
         return Err(Error::DataInvalid {
             message:
                 "Blob bunch should provide exactly one BLOB, ARRAY<BLOB>, or MAP<X, BLOB> field"
                     .to_string(),
             source: None,
         });
-    }
+    };
 
     let target_schema = crate::arrow::build_read_arrow_schema(&read_fields)?;
-    let field_kind = match read_fields[0].data_type() {
+    let field_kind = match payload.data_type() {
         DataType::Blob(_) => BlobFieldKind::Scalar,
         DataType::Array(_) => BlobFieldKind::Array,
         DataType::Map(map) => BlobFieldKind::Map(map.key_type().clone()),
@@ -204,6 +211,7 @@ pub(super) fn read(
                     file_name: file.file_name,
                     path,
                     file_size: file.file_size,
+                    sequence: file.max_sequence_number,
                     row_count: file.row_count,
                     reader: None,
                 });
@@ -266,6 +274,12 @@ async fn resolve_batch(
     let mut resolved = (0..row_ids.len())
         .map(|_| BlobReadValue::Placeholder)
         .collect::<Vec<_>>();
+    // Java BlobFallbackRecordReader uses -1 when every version is a
+    // placeholder. A value or explicit NULL inherits its winning file's sequence.
+    let sequence_index = target_schema
+        .index_of(crate::spec::SEQUENCE_NUMBER_FIELD_NAME)
+        .ok();
+    let mut sequences = sequence_index.map(|_| vec![-1_i64; row_ids.len()]);
     let mut unresolved_count = resolved.len();
     let batch_from = row_ids[0];
     let batch_to = *row_ids.last().expect("row id batch is non-empty");
@@ -321,6 +335,9 @@ async fn resolve_batch(
                 for (output_position, value) in output_positions.into_iter().zip(values) {
                     if !matches!(&value, BlobReadValue::Placeholder) {
                         resolved[output_position] = value;
+                        if let Some(sequences) = sequences.as_mut() {
+                            sequences[output_position] = file.sequence;
+                        }
                         unresolved_count -= 1;
                     }
                 }
@@ -345,11 +362,28 @@ async fn resolve_batch(
         }
     }
 
-    match field_kind {
-        BlobFieldKind::Scalar => build_blob_batch(&target_schema, resolved),
-        BlobFieldKind::Array => build_blob_array_batch(&target_schema, resolved),
-        BlobFieldKind::Map(key_type) => build_blob_map_batch(&target_schema, resolved, key_type),
+    let payload_schema = match sequence_index {
+        Some(index) => Arc::new(arrow_schema::Schema::new(vec![target_schema
+            .field(1 - index)
+            .clone()])),
+        None => target_schema.clone(),
+    };
+    let batch = match field_kind {
+        BlobFieldKind::Scalar => build_blob_batch(&payload_schema, resolved),
+        BlobFieldKind::Array => build_blob_array_batch(&payload_schema, resolved),
+        BlobFieldKind::Map(key_type) => build_blob_map_batch(&payload_schema, resolved, key_type),
+    }?;
+    if let (Some(index), Some(sequences)) = (sequence_index, sequences) {
+        let mut columns = batch.columns().to_vec();
+        columns.insert(index, Arc::new(arrow_array::Int64Array::from(sequences)));
+        return RecordBatch::try_new(target_schema, columns).map_err(|err| {
+            Error::UnexpectedError {
+                message: "Failed to attach BLOB sequence numbers".into(),
+                source: Some(Box::new(err)),
+            }
+        });
     }
+    Ok(batch)
 }
 
 struct RowIdBatchCursor {
@@ -459,6 +493,7 @@ mod tests {
                 file_name: file_name.to_string(),
                 path: file_name.to_string(),
                 file_size: i64::try_from(file_size).unwrap(),
+                sequence: 0,
                 row_count: i64::try_from(values.len()).unwrap(),
                 reader: Some(IndexedDedicatedReader::Blob(reader)),
             },
@@ -562,6 +597,7 @@ mod tests {
                 file_name: "data.blob".to_string(),
                 path: path.to_str().unwrap().to_string(),
                 file_size: bytes.len() as i64,
+                sequence: 0,
                 row_count: 1,
                 reader: None,
             };
@@ -585,9 +621,9 @@ mod tests {
     async fn test_resolve_batch_skips_payloads_for_resolved_rows() {
         use BlobFixtureValue::{Null, Placeholder, Value};
 
-        let (latest, latest_ranges) =
+        let (mut latest, latest_ranges) =
             tracking_blob_file("latest.blob", 0, &[Value(b"new-0"), Null, Placeholder]).await;
-        let (older, older_ranges) = tracking_blob_file(
+        let (mut older, older_ranges) = tracking_blob_file(
             "older.blob",
             0,
             &[
@@ -609,11 +645,12 @@ mod tests {
             ],
         )
         .await;
-        let schema = build_target_arrow_schema(&[DataField::new(
-            0,
-            "payload".to_string(),
-            DataType::Blob(BlobType::new()),
-        )])
+        latest.sequence = 3;
+        older.sequence = 2;
+        let schema = build_target_arrow_schema(&[
+            DataField::new(0, "payload".to_string(), DataType::Blob(BlobType::new())),
+            crate::spec::sequence_number_data_field(),
+        ])
         .unwrap();
 
         let mut groups = vec![
@@ -642,6 +679,12 @@ mod tests {
             .downcast_ref::<LargeBinaryArray>()
             .unwrap();
 
+        let sequences = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(sequences.values().as_ref(), &[3, 3, 2, 2]);
         assert_eq!(values.value(0), b"new-0");
         assert!(values.is_null(1));
         assert_eq!(values.value(2), b"old-2");

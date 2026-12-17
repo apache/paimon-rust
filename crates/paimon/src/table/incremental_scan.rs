@@ -16,20 +16,19 @@
 // under the License.
 
 use super::{DataSplit, GlobalIndexResult, Plan, ScanStats, SnapshotManager, Table, TableScan};
-use crate::spec::{CommitKind, CoreOptions};
+use crate::spec::{CommitKind, CoreOptions, Snapshot};
 
 /// Java IncrementalDeltaStartingScanner.betweenTimestamps. Resolve both bounds
 /// once; readers consume the resulting plan and never reselect a source window.
-pub(super) async fn timestamp_snapshot_range(
+async fn timestamp_snapshot_range(
     manager: &SnapshotManager,
     start: i64,
     end: i64,
 ) -> crate::Result<Option<(i64, i64)>> {
-    let Some(earliest_id) = manager.earliest_snapshot_id().await? else {
+    let Some(latest) = manager.get_latest_snapshot().await? else {
         return Ok(None);
     };
-    let earliest = manager.get_snapshot(earliest_id).await?;
-    let Some(latest) = manager.get_latest_snapshot().await? else {
+    let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
         return Ok(None);
     };
     if end < start {
@@ -41,14 +40,82 @@ pub(super) async fn timestamp_snapshot_range(
     if start == end || start > latest.time_millis() as i64 || end < earliest.time_millis() as i64 {
         return Ok(None);
     }
+    // Fast-forward can leave a prefix of old snapshots on disk. Search the
+    // same retained history for both bounds, including ties at EARLIEST.
+    let ids = manager.retained_ids(earliest.id(), latest.id()).await?;
     let start_id = manager
-        .earlier_or_equal_time_millis(start)
+        .earlier_or_equal_in(&ids, start)
         .await?
         .map_or(earliest.id() - 1, |snapshot| snapshot.id());
     let end_id = manager
-        .earlier_or_equal_time_millis(end)
+        .earlier_or_equal_in(&ids, end)
         .await?
         .map_or(latest.id(), |snapshot| snapshot.id());
+    Ok(Some((start_id, end_id)))
+}
+
+/// Java AbstractDataTableScan resolves a pair of tags before parsing numeric
+/// IDs, even for numeric-looking tags. The current branch owns both lookups.
+async fn snapshot_or_tag_range(
+    table: &Table,
+    start: &str,
+    end: &str,
+) -> crate::Result<Option<(i64, i64)>> {
+    let tags = table.tag_manager();
+    let invalid = |message| crate::Error::DataInvalid {
+        message,
+        source: None,
+    };
+    let tag_pair = tags
+        .get_for_scan(start)
+        .await?
+        .zip(tags.get_for_scan(end).await?);
+    let (start_id, end_id) = match tag_pair {
+        Some((from, to)) => {
+            if !table
+                .schema()
+                .core_options()
+                .incremental_between_tag_to_snapshot()?
+            {
+                if to.id() < from.id() {
+                    return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
+                }
+                if to.id() == from.id() {
+                    return Ok(None);
+                }
+                return Err(crate::Error::Unsupported {
+                    message: "Incremental diff between tags needs before/after splits. Set incremental-between-tag-to-snapshot=true to read events.".into(),
+                });
+            }
+            (from.id(), to.id())
+        }
+        None => {
+            let (Ok(from), Ok(to)) = (start.parse::<i64>(), end.parse::<i64>()) else {
+                return Err(invalid(format!("Didn't find two tags for start '{start}' and end '{end}', and they are not two snapshot Ids. Please set two tags or two snapshot Ids.")));
+            };
+            // Java only short-circuits equal numeric IDs. Tag event ranges
+            // still check retention and keep their end ID when empty.
+            if to < from {
+                return Err(invalid(format!(
+                    "Ending snapshotId should >= starting snapshotId {to}. [{from}]"
+                )));
+            }
+            if from == to {
+                return Ok(None);
+            }
+            (from, to)
+        }
+    };
+    let manager = table.snapshot_manager();
+    let Some(latest) = manager.get_latest_snapshot_id().await? else {
+        return Ok(None);
+    };
+    let Some(earliest) = manager.earliest_snapshot_id().await? else {
+        return Ok(None);
+    };
+    if start_id < earliest - 1 || end_id > latest {
+        return Err(invalid(format!("The specified scan snapshotId range [{start_id}, {end_id}] is out of available snapshotId range [{earliest}, {latest}].")));
+    }
     Ok(Some((start_id, end_id)))
 }
 
@@ -75,6 +142,37 @@ pub enum IncrementalScanMode {
     /// full table state at `start_exclusive` vs `end_inclusive` and yields
     /// per-(partition, bucket) [`IncrementalSplit::DiffPair`] units.
     Diff,
+}
+
+impl IncrementalScanMode {
+    pub(super) fn resolve(self, table: &Table) -> Self {
+        match self {
+            Self::Auto
+                if table
+                    .schema()
+                    .core_options()
+                    .changelog_producer()
+                    .eq_ignore_ascii_case("none") =>
+            {
+                Self::Delta
+            }
+            Self::Auto => Self::Changelog,
+            mode => mode,
+        }
+    }
+
+    pub(super) fn event_manifest_list(self, snapshot: &Snapshot) -> Option<(String, Option<i64>)> {
+        match self {
+            Self::Delta if snapshot.commit_kind() == &CommitKind::APPEND => Some((
+                snapshot.delta_manifest_list().to_owned(),
+                snapshot.delta_manifest_list_size(),
+            )),
+            Self::Changelog if snapshot.commit_kind() != &CommitKind::OVERWRITE => snapshot
+                .changelog_manifest_list()
+                .map(|name| (name.to_owned(), snapshot.changelog_manifest_list_size())),
+            _ => None,
+        }
+    }
 }
 
 /// A unit of work produced by an incremental plan.
@@ -248,6 +346,30 @@ pub struct IncrementalScan<'a> {
 }
 
 impl<'a> IncrementalScan<'a> {
+    /// Resolve Java batch startup options once, after query authorization.
+    /// Rows and file metadata use the same selected range and event source.
+    pub(super) async fn from_options(
+        table: &'a Table,
+        scan: TableScan<'a>,
+    ) -> crate::Result<Option<Self>> {
+        let options = table.schema().core_options();
+        let range = if let Some((start, end)) = options.incremental_between()? {
+            snapshot_or_tag_range(table, start, end).await?
+        } else if let Some((start, end)) = options.incremental_timestamp_window()? {
+            timestamp_snapshot_range(&table.snapshot_manager(), start, end).await?
+        } else {
+            None
+        };
+        let mode = options.incremental_event_mode()?;
+        Ok(range.map(|(start, end)| Self::new(table, scan, mode, start, end)))
+    }
+
+    /// A resolved event range can be empty even when the end ID is known.
+    /// Java's tag scanner does not read a snapshot file for such a range.
+    pub(super) fn empty_event_end(&self) -> Option<i64> {
+        (self.start_exclusive >= self.end_inclusive).then_some(self.end_inclusive)
+    }
+
     pub(crate) fn for_table(
         table: &'a Table,
         mode: IncrementalScanMode,
@@ -270,7 +392,7 @@ impl<'a> IncrementalScan<'a> {
             table,
             scan,
             snapshot_manager,
-            mode,
+            mode: mode.resolve(table),
             start_exclusive,
             end_inclusive,
         }
@@ -321,7 +443,7 @@ impl<'a> IncrementalScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<IncrementalPlan> {
-        let mode = self.resolve_mode();
+        let mode = self.mode;
         self.validate_per_snapshot_plan(mode).await?;
         if self.start_exclusive == self.end_inclusive {
             return Ok(IncrementalPlan::new(mode, Vec::new()));
@@ -362,25 +484,26 @@ impl<'a> IncrementalScan<'a> {
             limit: self.scan.limit_hint(),
             ..Default::default()
         };
-        let plan = self.plan_combined_inner(&mut stats).await?;
-        Ok(plan.with_scan_stats(stats))
-    }
-
-    pub(crate) async fn plan_combined_inner(
-        &self,
-        scan_stats: &mut ScanStats,
-    ) -> crate::Result<Plan> {
-        let mode = self.resolve_mode();
-        match mode {
-            IncrementalScanMode::Delta | IncrementalScanMode::Changelog => {
-                self.plan_combined_events(mode, scan_stats).await
-            }
-            IncrementalScanMode::Diff => Err(crate::Error::Unsupported {
-                message: "Combined incremental planning does not support Diff mode; Diff requires before/after split pairs"
-                    .to_string(),
-            }),
-            IncrementalScanMode::Auto => unreachable!("Auto must resolve before planning"),
+        let mode = self.mode;
+        if mode == IncrementalScanMode::Diff {
+            return Err(crate::Error::Unsupported {
+                message: "Combined incremental planning does not support Diff mode; Diff requires before/after split pairs".into(),
+            });
         }
+        let scan = self.scan.authorize_snapshot_read().await?;
+        self.validate_snapshot_range(mode).await?;
+        // A changelog window can end at earliest-1, which need not exist.
+        let plan = if mode == IncrementalScanMode::Changelog
+            && self.start_exclusive == self.end_inclusive
+        {
+            stats.record_split_planning(0, false);
+            Plan::new(Vec::new()).with_snapshot_id(self.end_inclusive)
+        } else {
+            let (end, lists) = self.selected_event_manifest_lists().await?;
+            let plan = scan.plan_incremental_lists(&end, lists, &mut stats).await?;
+            self.scan.attach_global_index_scores(plan)?
+        };
+        Ok(plan.with_scan_stats(stats))
     }
 
     /// Plan APPEND deltas with batch split packing and streaming read semantics.
@@ -392,8 +515,7 @@ impl<'a> IncrementalScan<'a> {
     /// must exist and supplies snapshot metadata. Snapshot deletion vectors and
     /// automatic global-index pruning do not apply to these historical events.
     pub async fn plan_combined_delta(&self) -> crate::Result<Plan> {
-        let mode = self.resolve_mode();
-        if mode != IncrementalScanMode::Delta {
+        if self.mode != IncrementalScanMode::Delta {
             return Err(crate::Error::Unsupported {
                 message: "Combined incremental planning only supports Delta mode".to_string(),
             });
@@ -401,12 +523,11 @@ impl<'a> IncrementalScan<'a> {
         self.plan_combined().await
     }
 
-    async fn plan_combined_events(
+    /// Row and file scans share the event sources of the already resolved range.
+    pub(super) async fn selected_event_manifest_lists(
         &self,
-        mode: IncrementalScanMode,
-        scan_stats: &mut ScanStats,
-    ) -> crate::Result<Plan> {
-        let scan = self.scan.authorize_snapshot_read().await?;
+    ) -> crate::Result<(Snapshot, Vec<(String, Option<i64>)>)> {
+        let mode = self.mode;
         // Row positions and shuffled chunks refer to one APPEND-delta row
         // space. Changelog supports Java's file/bucket shard selection only.
         if mode == IncrementalScanMode::Changelog
@@ -416,85 +537,19 @@ impl<'a> IncrementalScan<'a> {
                 message: "Changelog batch planning does not support row-position selection or chunk_shuffle".into(),
             });
         }
-        self.validate_snapshot_range(mode).await?;
-        if mode == IncrementalScanMode::Changelog && self.start_exclusive == self.end_inclusive {
-            scan_stats.record_split_planning(0, false);
-            // Changelog's empty range may end at earliest-1, which is a
-            // valid boundary even though that snapshot need not exist.
-            return Ok(Plan::new(Vec::new()).with_snapshot_id(self.end_inclusive));
-        }
-        let (end_snapshot, manifest_lists) = self.selected_event_manifest_lists().await?;
-        let plan = scan
-            .plan_incremental_lists(&end_snapshot, manifest_lists, scan_stats)
-            .await?;
-        self.scan.attach_global_index_scores(plan)
-    }
-
-    /// Collect the physical event sources after the caller resolves and validates
-    /// the snapshot range. File metadata scans use the same AUTO selection as rows.
-    pub(crate) async fn selected_event_manifest_lists(
-        &self,
-    ) -> crate::Result<(crate::spec::Snapshot, Vec<(String, Option<i64>)>)> {
-        let mode = self.resolve_mode();
-        if !matches!(
-            mode,
-            IncrementalScanMode::Delta | IncrementalScanMode::Changelog
-        ) {
-            return Err(crate::Error::Unsupported {
-                message: "File event sources require Delta or Changelog mode".into(),
-            });
-        }
-        let end_snapshot = self
+        let end = self
             .snapshot_manager
             .get_snapshot(self.end_inclusive)
             .await?;
-        let mut snapshots = Vec::new();
-        let selected = |snapshot: &crate::spec::Snapshot| match mode {
-            IncrementalScanMode::Delta => snapshot.commit_kind() == &CommitKind::APPEND,
-            IncrementalScanMode::Changelog => {
-                snapshot.commit_kind() != &CommitKind::OVERWRITE
-                    && snapshot.changelog_manifest_list().is_some()
-            }
-            _ => unreachable!("combined event planning only accepts Delta or Changelog"),
-        };
-        for snapshot_id in (self.start_exclusive + 1)..self.end_inclusive {
-            let snapshot = self.snapshot_manager.get_snapshot(snapshot_id).await?;
-            if selected(&snapshot) {
-                snapshots.push(snapshot);
-            }
+        let mut lists = Vec::new();
+        for id in (self.start_exclusive + 1)..self.end_inclusive {
+            let snapshot = self.snapshot_manager.get_snapshot(id).await?;
+            lists.extend(mode.event_manifest_list(&snapshot));
         }
-        if self.start_exclusive < self.end_inclusive && selected(&end_snapshot) {
-            snapshots.push(end_snapshot.clone());
+        if self.start_exclusive < self.end_inclusive {
+            lists.extend(mode.event_manifest_list(&end));
         }
-        let manifest_lists = snapshots
-            .iter()
-            .filter_map(|snapshot| match mode {
-                IncrementalScanMode::Delta => Some((
-                    snapshot.delta_manifest_list().to_owned(),
-                    snapshot.delta_manifest_list_size(),
-                )),
-                IncrementalScanMode::Changelog => snapshot
-                    .changelog_manifest_list()
-                    .map(|name| (name.to_owned(), snapshot.changelog_manifest_list_size())),
-                _ => unreachable!("combined event planning only accepts Delta or Changelog"),
-            })
-            .collect();
-        Ok((end_snapshot, manifest_lists))
-    }
-
-    fn resolve_mode(&self) -> IncrementalScanMode {
-        match self.mode {
-            IncrementalScanMode::Auto => {
-                let core_options = CoreOptions::new(self.table.schema().options());
-                let producer = core_options.changelog_producer();
-                if producer.eq_ignore_ascii_case("none") {
-                    IncrementalScanMode::Delta
-                } else {
-                    IncrementalScanMode::Changelog
-                }
-            }
-            mode => mode,
-        }
+        Ok((end, lists))
     }
 
     async fn validate_snapshot_range(&self, mode: IncrementalScanMode) -> crate::Result<()> {

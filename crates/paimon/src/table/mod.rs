@@ -309,8 +309,7 @@ use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAUL
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
-    TableSchema, SCAN_SNAPSHOT_ID_OPTION, SCAN_TAG_NAME_OPTION, SCAN_TIMESTAMP_MILLIS_OPTION,
-    SCAN_TIMESTAMP_OPTION, SCAN_VERSION_OPTION, SCAN_WATERMARK_OPTION,
+    TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -813,16 +812,7 @@ impl Table {
         // (a time-travelled schema then has no matching snapshot anymore, and
         // scans of such a copy fail until `copy_with_time_travel` re-resolves
         // it). Unrelated options keep the snapshot/schema pair intact.
-        let selector_changed = extra.keys().any(|k| {
-            k == crate::spec::SCAN_VERSION_OPTION
-                || k == crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION
-                || k == crate::spec::SCAN_TIMESTAMP_OPTION
-                || k == crate::spec::SCAN_WATERMARK_OPTION
-                || k == crate::spec::SCAN_SNAPSHOT_ID_OPTION
-                || k == crate::spec::SCAN_TAG_NAME_OPTION
-                || k == "scan.mode"
-                || k == "incremental-between-timestamp"
-        });
+        let selector_changed = extra.keys().any(|k| SCAN_SELECTORS.contains(&k.as_str()));
         Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
@@ -870,18 +860,9 @@ impl Table {
             let schema = self
                 .schema
                 .copy_with_replaced_dynamic_options(schema.options().clone());
-            let changed = [
-                SCAN_VERSION_OPTION,
-                SCAN_TIMESTAMP_MILLIS_OPTION,
-                SCAN_TIMESTAMP_OPTION,
-                SCAN_WATERMARK_OPTION,
-                SCAN_SNAPSHOT_ID_OPTION,
-                SCAN_TAG_NAME_OPTION,
-                "scan.mode",
-                "incremental-between-timestamp",
-            ]
-            .iter()
-            .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
+            let changed = SCAN_SELECTORS
+                .iter()
+                .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
             return Ok(Self {
                 schema,
                 travel_snapshot: if changed {
@@ -939,19 +920,11 @@ impl Table {
     /// `None` captures an empty view, which remains empty after later commits.
     pub fn copy_with_pinned_snapshot(&self, snapshot: Option<&Snapshot>) -> Self {
         let mut options = self.schema.options().clone();
-        for selector in [
-            SCAN_TIMESTAMP_MILLIS_OPTION,
-            SCAN_TIMESTAMP_OPTION,
-            SCAN_WATERMARK_OPTION,
-            SCAN_VERSION_OPTION,
-            SCAN_SNAPSHOT_ID_OPTION,
-            SCAN_TAG_NAME_OPTION,
-            "incremental-between-timestamp",
-            "scan.file-creation-time-millis",
-            "scan.creation-time-millis",
-        ] {
+        for &selector in SCAN_SELECTORS {
             options.remove(selector);
         }
+        options.remove("incremental-between-scan-mode");
+        options.remove("incremental-between-tag-to-snapshot");
         options.insert(
             "scan.mode".to_string(),
             if snapshot.is_some() {

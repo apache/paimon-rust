@@ -751,7 +751,14 @@ impl DataEvolutionReader {
                             }
                         }
                     } else {
-                        let prepared_group = PreparedMergeGroup::new(&files)?;
+                        let window = split.is_streaming()
+                            || CoreOptions::new(&self.table_options)
+                                .incremental_or_creation_time_option().is_some();
+                        let prepared_group = if window && !files.iter().any(super::source::is_data_evolution_normal_file) {
+                            PreparedMergeGroup::from_column_files(normalize_merge_group(files)?)?
+                        } else {
+                            PreparedMergeGroup::new(&files)?
+                        };
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
                         if read_file_index {
@@ -2385,6 +2392,12 @@ async fn read_anchor_deletion_vector(
     split: &DataSplit,
     files: &[DataFileMeta],
 ) -> crate::Result<Option<DeletionVectorContext>> {
+    if !split
+        .data_deletion_files()
+        .is_some_and(|deletions| deletions.iter().any(Option::is_some))
+    {
+        return Ok(None);
+    }
     let anchor = crate::table::source::data_evolution_anchor_file(files)?;
     let Some(deletion_file) = split.deletion_file_for_data_file(anchor) else {
         return Ok(None);
@@ -2576,42 +2589,59 @@ impl PreparedMergeGroup {
             });
         }
 
-        let data_files: Vec<&DataFileMeta> = files
-            .iter()
-            .filter(|file| {
-                !is_blob_or_video_file_name(&file.file_name)
-                    && !is_vector_store_file_name(&file.file_name)
-            })
-            .collect();
-        if data_files.is_empty() {
+        // normalize_merge_group puts normal files first and validates their
+        // common row range. A window may select only rolled BLOB columns.
+        let (first_row_id, logical_row_count) = if is_blob_or_video_file_name(&files[0].file_name) {
+            return Self::from_column_files(files);
+        } else if is_vector_store_file_name(&files[0].file_name) {
             return Err(Error::DataInvalid {
-                message: "Field merge split with .blob/.vector. files requires at least one normal data file".to_string(),
+                message:
+                    "Field merge split with vector files requires at least one normal data file"
+                        .into(),
                 source: None,
             });
-        }
-
-        let first_data_file = data_files[0];
-        let first_row_id = first_data_file
-            .first_row_id
-            .ok_or_else(|| Error::DataInvalid {
-                message: "All files in a field merge split should have first_row_id".to_string(),
-                source: None,
-            })?;
-        let logical_row_count = first_data_file.row_count;
-
-        for file in data_files.iter().skip(1) {
-            if file.first_row_id != Some(first_row_id) || file.row_count != logical_row_count {
-                return Err(Error::DataInvalid {
-                    message: "All non-blob files in a field merge split should have the same row id range".to_string(),
-                    source: None,
-                });
-            }
-        }
+        } else {
+            (
+                files[0]
+                    .first_row_id
+                    .expect("validated by normalize_merge_group"),
+                files[0].row_count,
+            )
+        };
 
         Ok(Self {
             files,
             logical_row_count,
             first_row_id,
+        })
+    }
+
+    // Window files can be rolled or overlap across column versions. Take the
+    // union of their validated row IDs before selecting individual providers.
+    fn from_column_files(files: Vec<DataFileMeta>) -> crate::Result<Self> {
+        let ranges = crate::table::merge_row_ranges(
+            files
+                .iter()
+                .map(|file| {
+                    if is_vector_store_file_name(&file.file_name) {
+                        vector_file_row_range(file)
+                    } else {
+                        blob_file_row_range(file)
+                    }
+                })
+                .collect::<crate::Result<_>>()?,
+        );
+        let [range] = ranges.as_slice() else {
+            return Err(Error::DataInvalid {
+                message: "Column files without a normal file must cover one contiguous row range"
+                    .into(),
+                source: None,
+            });
+        };
+        Ok(Self {
+            files,
+            first_row_id: range.from(),
+            logical_row_count: range.count(),
         })
     }
 }
@@ -2784,27 +2814,21 @@ fn build_source_plan_with_row_id_pushdown(
     let mut vector_field_providers: HashMap<i32, usize> = HashMap::new(); // field_id -> source_idx
     let mut vector_bunch_indices: HashMap<(i64, String, Vec<String>), usize> = HashMap::new();
     let mut blob_source_indices: HashMap<i32, usize> = HashMap::new();
-    let mut expected_blob_row_count: Option<i64> = None;
     let mut normal_sources: Vec<(usize, Vec<DataField>)> = Vec::new();
 
     for (file_idx, file) in prepared_group.files.iter().enumerate() {
         let info = &file_infos[file_idx];
         if is_blob_or_video_file_name(&file.file_name) {
             let field_id = resolve_blob_field_id(file, info)?;
-            let expected_row_count = expected_blob_row_count.ok_or_else(|| Error::DataInvalid {
-                message: format!(
-                    "Blob file '{}' must be ordered after a non-blob data file",
-                    file.file_name
-                ),
-                source: None,
-            })?;
-
             let source_idx = if let Some(&existing_idx) = blob_source_indices.get(&field_id) {
                 existing_idx
             } else {
                 let source_idx = sources.len();
                 sources.push(FieldSource::BlobBunch {
-                    bunch: BlobBunch::new(prepared_group.first_row_id, expected_row_count),
+                    bunch: BlobBunch::new(
+                        prepared_group.first_row_id,
+                        prepared_group.logical_row_count,
+                    ),
                     read_fields: Vec::new(),
                 });
                 blob_source_indices.insert(field_id, source_idx);
@@ -2834,10 +2858,7 @@ fn build_source_plan_with_row_id_pushdown(
                 }
                 continue;
             }
-            // A vector file is a column provider only; unlike a normal data file it does
-            // NOT update `expected_blob_row_count` (it must not anchor a following blob's
-            // row count). Segments sharing the same (schema_id, format, normalized
-            // write cols) key aggregate into one bunch.
+            // Segments with the same schema, format and write columns form one bunch.
             let normalized =
                 info.normalized_write_cols
                     .clone()
@@ -2895,7 +2916,6 @@ fn build_source_plan_with_row_id_pushdown(
                 }
             }
         } else {
-            expected_blob_row_count = Some(file.row_count);
             let source_idx = sources.len();
             if nested_enabled {
                 let effective_fields = info.data_fields.as_deref().unwrap_or(table_fields);
@@ -2913,13 +2933,6 @@ fn build_source_plan_with_row_id_pushdown(
                 data_fields: info.data_fields.clone(),
                 read_fields: Vec::new(),
             });
-            // Java rowTypeWithRowTracking adds this metadata provider even
-            // when write_cols omits the physical sequence column. The newest
-            // normal file supplies the group version, independently of the
-            // requested data columns.
-            normal_providers
-                .entry(crate::spec::SEQUENCE_NUMBER_FIELD_ID)
-                .or_insert(source_idx);
             for &field_id in &info.field_ids {
                 // first normal file that carries the id wins (preserve existing semantics)
                 normal_providers.entry(field_id).or_insert(source_idx);
@@ -2927,6 +2940,20 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
+    // Java adds row tracking to every bunch. The first normal file is
+    // newest. A column-only window falls back to the first BLOB or vector.
+    if !sources.is_empty() {
+        let index = sources
+            .iter()
+            .position(|source| {
+                matches!(
+                    source,
+                    FieldSource::DataFile { .. } | FieldSource::BlobBunch { .. }
+                )
+            })
+            .unwrap_or(0);
+        normal_providers.insert(crate::spec::SEQUENCE_NUMBER_FIELD_ID, index);
+    }
     let mut column_plan = Vec::with_capacity(read_type.len());
     let mut nested_plan = Vec::with_capacity(read_type.len());
     for field in read_type {
@@ -3031,14 +3058,30 @@ fn build_source_plan_with_row_id_pushdown(
         }
     }
 
-    for source in &mut sources {
+    for (index, source) in sources.iter_mut().enumerate() {
         if let FieldSource::BlobBunch {
             bunch, read_fields, ..
         } = source
         {
             bunch.finalize()?;
+            // With overlapping versions, even a sequence-only projection
+            // must resolve placeholders to find the winning physical file.
+            if !bunch.can_read_sequentially()
+                && matches!(read_fields.as_slice(), [f] if f.id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID)
+            {
+                if let Some(field) = table_fields
+                    .iter()
+                    .find(|field| blob_source_indices.get(&field.id()) == Some(&index))
+                {
+                    read_fields.push(field.clone());
+                }
+            }
             if !read_fields.is_empty() && !row_id_pushdown {
-                bunch.validate_anchor_bounds()?;
+                if is_blob_or_video_file_name(&prepared_group.files[0].file_name) {
+                    bunch.validate_logical_range()?;
+                } else {
+                    bunch.validate_anchor_bounds()?;
+                }
             }
         }
     }

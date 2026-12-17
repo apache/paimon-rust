@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -134,6 +135,23 @@ pub(crate) async fn load_data_table_for_read(
         return Err(DataFusionError::Plan(format!(
             "{caller} requires a data table"
         )));
+    }
+    Ok(table)
+}
+
+/// Pass the same session options to each search implementation.
+pub(crate) async fn load_search_table(
+    catalog: &Arc<dyn Catalog>,
+    identifier: &Identifier,
+    caller: &str,
+    options: HashMap<String, String>,
+) -> DFResult<Table> {
+    let table = load_data_table_for_read(catalog, identifier, caller).await?;
+    if !options.is_empty() {
+        return table
+            .copy_with_time_travel(options)
+            .await
+            .map_err(to_datafusion_error);
     }
     Ok(table)
 }
