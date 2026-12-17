@@ -402,7 +402,7 @@ pub struct ArrayType {
     #[serde_as(as = "FromInto<serde_utils::NullableType<serde_utils::ARRAY>>")]
     nullable: bool,
     #[serde(rename = "element")]
-    element_type: Box<DataType>,
+    pub(super) element_type: Box<DataType>,
 }
 
 impl Display for ArrayType {
@@ -1940,7 +1940,7 @@ pub struct MapType {
     #[serde(rename = "key")]
     key_type: Box<DataType>,
     #[serde(rename = "value")]
-    value_type: Box<DataType>,
+    pub(super) value_type: Box<DataType>,
 }
 
 impl Display for MapType {
@@ -2042,7 +2042,7 @@ pub struct RowType {
     #[serde(rename = "type")]
     #[serde_as(as = "FromInto<serde_utils::NullableType<serde_utils::ROW>>")]
     nullable: bool,
-    fields: Vec<DataField>,
+    pub(super) fields: Vec<DataField>,
 }
 
 /// Render one row field the way Java `DataField.asSQLString` does: the escaped

@@ -23,12 +23,37 @@ use crate::common::date_time::{
 use crate::spec::DataType;
 use arrow_array::{
     cast::AsArray,
-    types::{Int32Type, Int64Type},
-    ArrayRef, Date32Array, Int64Array, Time32MillisecondArray,
+    types::{Int32Type, Int64Type, Time32MillisecondType},
+    ArrayRef, Date32Array, Int64Array, Time32MillisecondArray, TimestampMillisecondArray,
 };
 use arrow_schema::{DataType as ArrowType, TimeUnit};
 use jiff::tz::TimeZone;
 use std::sync::Arc;
+
+/// Java TimeToTimestampCastRule uses midnight on 1970-01-01 as the base.
+/// For TIMESTAMP_LTZ the input represents wall time in the system zone.
+pub(super) fn time_to_timestamp(
+    source: &ArrayRef,
+    to: &DataType,
+    zone: &TimeZone,
+) -> crate::Result<ArrayRef> {
+    let time =
+        super::cast_executor::strict_cast(source, &ArrowType::Time32(TimeUnit::Millisecond))?;
+    let mut values = TimestampMillisecondArray::builder(time.len());
+    for value in time.as_primitive::<Time32MillisecondType>() {
+        let Some(ms) = value else {
+            values.append_null();
+            continue;
+        };
+        let mut ms = i64::from(ms);
+        if matches!(to, DataType::LocalZonedTimestamp(_)) {
+            ms = local_to_utc_seconds(ms.div_euclid(1000), zone)? * 1000 + ms.rem_euclid(1000);
+        }
+        values.append_value(ms);
+    }
+    let timestamp: ArrayRef = Arc::new(values.finish());
+    super::cast_executor::strict_cast(&timestamp, &super::paimon_type_to_arrow(to)?)
+}
 
 pub(super) fn cast_temporal(
     source: &ArrayRef,
@@ -276,6 +301,28 @@ mod tests {
             arrow_cast::cast(array, &ArrowType::Int64).unwrap()
         };
         integer.as_primitive::<Int64Type>().iter().collect()
+    }
+
+    #[test]
+    fn time_to_timestamp_uses_the_epoch_date_in_the_target_zone() {
+        let zone = TimeZone::get("Asia/Shanghai").unwrap();
+        let time: ArrayRef = Arc::new(Time32MillisecondArray::from(vec![Some(45_296_123), None]));
+        for (local, millis) in [(false, 45_296_123), (true, 16_496_123)] {
+            for precision in [0, 1, 3] {
+                let target = ts(local, precision);
+                let actual = time_to_timestamp(&time, &target, &zone).unwrap();
+                assert_eq!(
+                    actual.data_type(),
+                    &crate::arrow::paimon_type_to_arrow(&target).unwrap()
+                );
+                let expected = if precision == 0 {
+                    millis / 1_000
+                } else {
+                    millis
+                };
+                assert_eq!(raw(&actual), [Some(expected), None]);
+            }
+        }
     }
 
     #[test]

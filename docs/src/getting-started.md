@@ -150,10 +150,12 @@ affect new writes only.
 
 ## Map and Multiset Arrow Values
 
-`MAP<K, V>` and `MULTISET<T>` both use Arrow Map with a non-null entry struct
-and non-null keys. A multiset's values are non-null `Int32` occurrence counts.
-Column and ordinary map value nullability follow the existing schema rules.
-NULL keys are rejected by Arrow's runtime validation.
+Paimon schemas can declare nullable MAP keys. Rust reads and writes MAP and
+MULTISET values as Arrow `MapArray` with non-null entries and keys. A NULL key
+in a data file or in a default that a write needs to apply returns an error.
+Explicit MAP values with valid keys still work when the declared default
+contains a NULL key. The map itself and its values can be NULL when allowed
+by the schema. MULTISET counts are non-null `Int32` values.
 Row, Avro, and Parquet retain their Java-compatible file encodings.
 
 ## Parquet Page Pruning

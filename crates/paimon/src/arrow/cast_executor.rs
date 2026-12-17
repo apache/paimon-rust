@@ -389,7 +389,7 @@ impl CastExecutor {
     }
 }
 
-fn strict_cast(source: &ArrayRef, target: &ArrowType) -> crate::Result<ArrayRef> {
+pub(super) fn strict_cast(source: &ArrayRef, target: &ArrowType) -> crate::Result<ArrayRef> {
     arrow_cast::cast_with_options(
         source,
         target,

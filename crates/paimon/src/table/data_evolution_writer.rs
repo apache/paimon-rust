@@ -930,12 +930,7 @@ fn apply_field_updates(
     matches: &[(usize, usize, usize)],
 ) -> Result<ArrayRef> {
     if update_columns.iter().any(|column| column == path) {
-        let updated = interleave_updated_leaf(path, original, matched_batches, matches)?;
-        // Readers allow runtime NULLs and relax nested field nullability.
-        // Restore the declared write layout, validating only visible children,
-        // before constructing a partial-column file with the table schema.
-        let target = crate::arrow::paimon_type_to_arrow(write_field.data_type())?;
-        return super::write_batch_normalize::normalize_write_array(&updated, &target);
+        return interleave_updated_leaf(path, original, matched_batches, matches);
     }
 
     let DataType::Row(row) = write_field.data_type() else {
@@ -1920,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_row_updates_restore_declared_child_nullability() {
+    fn whole_row_updates_observe_declared_child_nullability() {
         let write_field = DataField::new(
             0,
             "value".into(),
@@ -1938,7 +1933,11 @@ mod tests {
                 validity.map(NullBuffer::from),
             ))
         };
-        let original = row(vec![Some("old"), Some("keep")], None::<Vec<bool>>);
+        let original: ArrayRef = Arc::new(StructArray::new(
+            vec![arrow_schema::Field::new("text", ArrowDataType::Utf8, false)].into(),
+            vec![Arc::new(StringArray::from(vec!["old", "keep"]))],
+            None,
+        ));
         let updates = RecordBatch::try_from_iter([
             (
                 "_ROW_ID",
@@ -1972,8 +1971,7 @@ mod tests {
                 .value(1),
             "中文"
         );
-        // Required children are enforced for a visible ROW, including when
-        // Arrow's runtime read type had relaxed their nullability.
+        // Only a NULL parent may mask a NULL in a required child.
         let invalid = RecordBatch::try_from_iter([
             ("_ROW_ID", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
             ("value", row(vec![None], None::<Vec<bool>>)),

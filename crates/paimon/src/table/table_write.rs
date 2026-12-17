@@ -1016,7 +1016,7 @@ impl TableWrite {
         // Java's deduplicate DELETE can omit non-key values. Sequence fields
         // still identify the event; other engines and partition migrations
         // require every declared top-level NOT NULL field.
-        let delete_required_fields = self.delete_not_null_fields();
+        let delete_required_fields = self.table.delete_not_null_fields()?;
         let projected = self.project_full_write_input(batch)?;
         let physical = projected.as_ref().unwrap_or(batch);
         for (index, field) in self.write_schema.fields().iter().enumerate() {
@@ -1063,29 +1063,6 @@ impl TableWrite {
         }
     }
 
-    /// PrimaryKeyFileStoreTable uses nullable non-key value fields for ordinary
-    /// deduplication, while retaining the declared schema for event validation.
-    fn delete_not_null_fields(&self) -> Option<HashSet<String>> {
-        let schema = self.table.schema();
-        if self.primary_key_indices.is_empty()
-            || self.merge_engine != MergeEngine::Deduplicate
-            || schema
-                .partition_keys()
-                .iter()
-                .any(|field| !schema.primary_keys().contains(field))
-        {
-            return None;
-        }
-        let mut fields: HashSet<_> = schema.primary_keys().iter().cloned().collect();
-        fields.extend(
-            CoreOptions::new(schema.options())
-                .sequence_fields()
-                .into_iter()
-                .map(str::to_owned),
-        );
-        Some(fields)
-    }
-
     pub(super) async fn write_partition_bucket_batch(
         &mut self,
         partition: Vec<u8>,
@@ -1102,7 +1079,7 @@ impl TableWrite {
 
     fn validate_write_batch_schema(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let projected = self.project_full_write_input(batch)?;
-        let value_schema = self.delete_not_null_fields().map(|required| {
+        let value_schema = self.table.delete_not_null_fields()?.map(|required| {
             arrow_schema::Schema::new_with_metadata(
                 self.write_schema
                     .fields()

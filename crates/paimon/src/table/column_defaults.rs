@@ -62,7 +62,9 @@ impl DefaultParsing {
 
 #[derive(Default)]
 pub(super) struct ColumnDefaults {
-    values: HashMap<String, ArrayRef>,
+    // A present entry without an array is a valid Java literal which Arrow
+    // cannot represent. Only fail a write if it needs that default.
+    values: HashMap<String, Option<ArrayRef>>,
 }
 
 impl ColumnDefaults {
@@ -95,13 +97,17 @@ impl ColumnDefaults {
     pub(super) fn string_value(&self, name: &str) -> Option<&str> {
         self.values
             .get(name)?
+            .as_ref()?
             .as_any()
             .downcast_ref::<StringArray>()
             .map(|value| value.value(0))
     }
 
-    pub(super) fn value(&self, name: &str) -> Option<&ArrayRef> {
-        self.values.get(name)
+    pub(super) fn value(&self, name: &str) -> Result<Option<&ArrayRef>> {
+        self.values
+            .get(name)
+            .map(|value| value.as_ref().ok_or_else(|| unrepresentable_default(name)))
+            .transpose()
     }
 
     pub(super) fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -138,6 +144,9 @@ impl ColumnDefaults {
                 if present.false_count() == 0 {
                     return Ok(input.clone());
                 }
+                let value = value
+                    .as_ref()
+                    .ok_or_else(|| unrepresentable_default(field.name()))?;
                 let positions = arrow_array::UInt32Array::from(vec![0_u32; batch.num_rows()]);
                 let repeated = arrow_select::take::take(value.as_ref(), &positions, None).map_err(
                     |source| Error::DataInvalid {
@@ -163,7 +172,21 @@ impl ColumnDefaults {
 }
 
 pub(crate) fn validate_default_value(field: &DataField) -> Result<()> {
-    column_default_value(field).map(|_| ())
+    if let Some(text) = field.default_value() {
+        let arrow_field =
+            crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
+        parse_default(field, text, &arrow_field, DefaultParsing::Java)?;
+    }
+    Ok(())
+}
+
+fn unrepresentable_default(name: &str) -> Error {
+    Error::DataInvalid {
+        message: format!(
+            "Cannot materialize default for column '{name}': null MAP key or required nested value"
+        ),
+        source: None,
+    }
 }
 
 /// Decode a stored column default as a one-element Arrow array.
@@ -172,15 +195,20 @@ pub fn column_default_value(field: &DataField) -> Result<Option<ArrayRef>> {
         return Ok(None);
     };
     let arrow_field = crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
-    parse_default(field, text, &arrow_field, DefaultParsing::Java).map(Some)
+    let value = parse_default(field, text, &arrow_field, DefaultParsing::Java)?
+        .ok_or_else(|| unrepresentable_default(field.name()))?;
+    Ok(Some(value))
 }
 
+// Java validates literals without enforcing Arrow's nested null constraints.
+// Ok(None) means the literal is valid but would violate one of those constraints.
+// An actual SQL NULL is a one-element null array, distinct from this case.
 fn parse_default(
     field: &DataField,
     text: &str,
     arrow_field: &ArrowField,
     parsing: DefaultParsing,
-) -> Result<ArrayRef> {
+) -> Result<Option<ArrayRef>> {
     let data_type = field.data_type();
     let invalid = |source| Error::DataInvalid {
         message: format!(
@@ -199,12 +227,8 @@ fn parse_default(
         .strip_prefix('\'')
         .and_then(|text| text.strip_suffix('\''))
         .unwrap_or(text);
-    let value = cast_default(data_type, text, arrow_field, parsing)
-        .map_err(|error| invalid(Some(Box::new(error))))?;
-    if value.is_null(0) {
-        return Err(invalid(None));
-    }
-    Ok(value)
+    cast_default(data_type, text, arrow_field, parsing)
+        .map_err(|error| invalid(Some(Box::new(error))))
 }
 
 fn supports_string_default(data_type: &DataType) -> bool {
@@ -227,24 +251,29 @@ fn cast_default(
     text: &str,
     arrow_field: &ArrowField,
     parsing: DefaultParsing,
-) -> std::result::Result<ArrayRef, ArrowError> {
+) -> std::result::Result<Option<ArrayRef>, ArrowError> {
     match data_type {
         DataType::Array(typ) => {
             let ArrowDataType::List(element_field) = arrow_field.data_type() else {
                 return Err(cast_error("ARRAY default has a non-list Arrow field"));
             };
             let content = literal_content(text, '[', ']', "ARRAY", parsing)?;
-            let elements = split_tokens(content, parsing)
+            let Some(elements) = split_tokens(content, parsing)
                 .iter()
-                .map(|token| cast_token(typ.element_type(), token, element_field, parsing))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                .map(|token| cast_token(typ.element_type(), Some(token), element_field, parsing))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
             let values = concat_default_values(&elements, element_field.data_type())?;
-            Ok(Arc::new(ListArray::try_new(
+            Ok(Some(Arc::new(ListArray::try_new(
                 Arc::clone(element_field),
                 single_offset(elements.len())?,
                 values,
                 None,
-            )?))
+            )?)))
         }
         DataType::Row(typ) => {
             let ArrowDataType::Struct(arrow_fields) = arrow_field.data_type() else {
@@ -259,27 +288,37 @@ fn cast_default(
                     typ.fields().len()
                 )));
             }
-            let values = typ
+            let Some(values) = typ
                 .fields()
                 .iter()
                 .enumerate()
-                .map(|(index, field)| match tokens.get(index) {
-                    Some(token) => {
-                        cast_token(field.data_type(), token, &arrow_fields[index], parsing)
-                    }
-                    None => Ok(arrow_array::new_null_array(
-                        arrow_fields[index].data_type(),
-                        1,
-                    )),
+                .map(|(index, field)| {
+                    cast_token(
+                        field.data_type(),
+                        tokens.get(index),
+                        &arrow_fields[index],
+                        parsing,
+                    )
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(Arc::new(StructArray::try_new(
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(StructArray::try_new(
                 arrow_fields.clone(),
                 values,
                 None,
-            )?))
+            )?)))
         }
         DataType::Map(typ) => {
+            if parsing.trim(text).eq_ignore_ascii_case("NULL") {
+                return Ok(Some(arrow_array::new_null_array(
+                    arrow_field.data_type(),
+                    1,
+                )));
+            }
             let ArrowDataType::Map(entries_field, sorted) = arrow_field.data_type() else {
                 return Err(cast_error("MAP default has a non-map Arrow field"));
             };
@@ -315,14 +354,25 @@ fn cast_default(
                     .collect()
             };
             let mut keys: Vec<ArrayRef> = Vec::with_capacity(pairs.len());
-            let mut values: Vec<ArrayRef> = Vec::with_capacity(pairs.len());
+            let mut values = Vec::with_capacity(pairs.len());
+            let mut invalid_key = false;
             // Java's HashMap compares byte[] keys by reference, even when a
             // cast produces identical bytes for multiple input keys.
             let preserve_binary_keys = matches!(parsing, DefaultParsing::Java)
                 && matches!(typ.key_type(), DataType::Binary(_) | DataType::VarBinary(_));
             for (key_token, value_token) in &pairs {
-                let key = cast_token(typ.key_type(), key_token, &entry_fields[0], parsing)?;
-                let value = cast_token(typ.value_type(), value_token, &entry_fields[1], parsing)?;
+                let key = cast_token(typ.key_type(), Some(key_token), &entry_fields[0], parsing)?;
+                let value = cast_token(
+                    typ.value_type(),
+                    Some(value_token),
+                    &entry_fields[1],
+                    parsing,
+                )?;
+                let Some(key) = key else {
+                    // Continue validating the remaining entries before accepting the DDL.
+                    invalid_key = true;
+                    continue;
+                };
                 let existing = if preserve_binary_keys {
                     None
                 } else {
@@ -335,6 +385,14 @@ fn cast_default(
                     values.push(value);
                 }
             }
+            if invalid_key {
+                return Ok(None);
+            }
+            // HashMap keeps the last value for a repeated key. An overwritten
+            // NULL does not need to be materialized in the Arrow map.
+            let Some(values) = values.into_iter().collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
             let count = keys.len();
             let entries = StructArray::try_new(
                 entry_fields.clone(),
@@ -344,15 +402,15 @@ fn cast_default(
                 ],
                 None,
             )?;
-            Ok(Arc::new(MapArray::try_new(
+            Ok(Some(Arc::new(MapArray::try_new(
                 Arc::clone(entries_field),
                 single_offset(count)?,
                 entries,
                 None,
                 *sorted,
-            )?))
+            )?)))
         }
-        _ => cast_scalar_default(data_type, text, arrow_field.data_type(), parsing),
+        _ => cast_scalar_default(data_type, text, arrow_field.data_type(), parsing).map(Some),
     }
 }
 
@@ -459,9 +517,15 @@ fn cast_java_scalar_default(
     }
     let string = DataType::VarChar(VarCharType::string_type());
     let input: ArrayRef = Arc::new(StringArray::from(vec![text]));
-    CastExecutor::new(string.clone(), string, data_type.clone())
+    let value = CastExecutor::new(string.clone(), string, data_type.clone())
         .and_then(|cast| cast.cast(&input))
-        .map_err(|error| ArrowError::ExternalError(Box::new(error)))
+        .map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
+    // Decimal.fromBigDecimal returns null on precision overflow. Java's
+    // DefaultValueUtils rejects malformed text but accepts this result.
+    if value.is_null(0) && !matches!(data_type, DataType::Decimal(_)) {
+        return Err(cast_error(format!("Cannot cast '{text}' to {data_type}")));
+    }
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -476,21 +540,17 @@ fn cast_error(message: impl Into<String>) -> ArrowError {
 
 fn cast_token(
     data_type: &DataType,
-    token: &DefaultToken,
+    token: Option<&DefaultToken>,
     arrow_field: &ArrowField,
     parsing: DefaultParsing,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    if !token.literal && token.value == "null" {
-        return Ok(arrow_array::new_null_array(arrow_field.data_type(), 1));
-    }
-    let value = cast_default(data_type, &token.value, arrow_field, parsing)?;
-    if value.is_null(0) {
-        return Err(cast_error(format!(
-            "Cannot cast '{}' to {data_type}",
-            token.value
-        )));
-    }
-    Ok(value)
+) -> std::result::Result<Option<ArrayRef>, ArrowError> {
+    let value = match token {
+        Some(token) if token.literal || token.value != "null" => {
+            cast_default(data_type, &token.value, arrow_field, parsing)?
+        }
+        _ => Some(arrow_array::new_null_array(arrow_field.data_type(), 1)),
+    };
+    Ok(value.filter(|value| arrow_field.is_nullable() || !value.is_null(0)))
 }
 
 fn concat_default_values(
@@ -962,6 +1022,7 @@ mod tests {
             ] {
                 let millis = parse_default(&field, literal, input.schema_ref().field(3), parsing)
                     .ok()
+                    .flatten()
                     .map(|value| {
                         value
                             .as_any()
@@ -1062,6 +1123,7 @@ mod tests {
             actual.schema().field(1),
             DefaultParsing::Legacy,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             stored
@@ -1245,6 +1307,31 @@ mod tests {
     }
 
     #[test]
+    fn nested_timestamp_defaults_use_declared_seconds() {
+        use crate::spec::{ArrayType, TimestampType};
+        let ts = DataType::Timestamp(TimestampType::new(0).unwrap());
+        let fields = [
+            DataField::new(0, "times".into(), DataType::Array(ArrayType::new(ts)))
+                .with_default_value(Some(
+                    "[1969-12-31 23:59:59.999,1970-01-01 00:00:02.123]".into(),
+                )),
+        ];
+        let schema = crate::arrow::build_target_arrow_schema(&fields).unwrap();
+        let defaults = ColumnDefaults::new(&fields, &schema, false).unwrap();
+        let times = defaults
+            .value("times")
+            .unwrap()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(
+            times.values().as_ref(),
+            &TimestampSecondArray::from(vec![-1, 2])
+        );
+    }
+
+    #[test]
     fn timestamp_default_truncates_to_declared_precision() {
         use crate::spec::TimestampType;
 
@@ -1296,6 +1383,7 @@ mod tests {
                 schema.field(0),
                 DefaultParsing::Legacy,
             )
+            .unwrap()
             .unwrap();
             let actual = match precision {
                 1 | 2 => value
@@ -1315,6 +1403,117 @@ mod tests {
                     .value(0),
             };
             assert_eq!(actual, expected, "precision {precision}");
+        }
+    }
+
+    #[test]
+    fn map_null_literal_is_typed_and_scoped_to_maps() {
+        use crate::spec::{ArrayType, IntType, MapType, RowType};
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(int.clone(), int.clone()));
+        let field = |typ, text: &str| {
+            DataField::new(0, "v".into(), typ).with_default_value(Some(text.into()))
+        };
+        for text in ["NULL", "'null'", " NuLl "] {
+            let value = column_default_value(&field(map.clone(), text))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(value.data_type(), ArrowDataType::Map(..)));
+            assert!(value.is_null(0));
+        }
+        let nested = field(DataType::Array(ArrayType::new(map)), "[NULL]");
+        let value = column_default_value(&nested).unwrap().unwrap();
+        let list = value.as_any().downcast_ref::<ListArray>().unwrap();
+        assert!(!list.is_null(0));
+        assert!(list.values().is_null(0));
+        for typ in [
+            DataType::Array(ArrayType::new(int.clone())),
+            DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), int)])),
+        ] {
+            assert!(validate_default_value(&field(typ, "NULL")).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_nulls_are_valid_metadata_but_cannot_violate_arrow_constraints() {
+        use crate::spec::{
+            ArrayType, IntType, MapType, RowType, Schema, SchemaChange, TableSchema,
+        };
+        let int = DataType::Int(IntType::new());
+        let required = int.copy_with_nullable(false).unwrap();
+        let overwritten = DataField::new(
+            0,
+            "v".into(),
+            DataType::Map(MapType::new(int.clone(), required.clone())),
+        )
+        .with_default_value(Some("{2 -> null, 2 -> 4}".into()));
+        let value = column_default_value(&overwritten).unwrap().unwrap();
+        let map = value.as_any().downcast_ref::<MapArray>().unwrap();
+        assert_eq!(
+            map.values()
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap()
+                .value(0),
+            4
+        );
+        for (typ, text, invalid, explicit) in [
+            (
+                DataType::Map(MapType::new(int.clone(), int.clone())),
+                "{null -> 7}",
+                "{null -> 7, 2 -> bad}",
+                "{1 -> 7}",
+            ),
+            (
+                DataType::Map(MapType::new(int, required.clone())),
+                "{2 -> null}",
+                "{2 -> null, bad -> 4}",
+                "{2 -> 4}",
+            ),
+            (
+                DataType::Array(ArrayType::new(required.clone())),
+                "[1,null]",
+                "[null,bad]",
+                "[1]",
+            ),
+            (
+                DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), required)])),
+                "{}",
+                "{bad}",
+                "{1}",
+            ),
+        ] {
+            let field = |text: &str| {
+                DataField::new(0, "v".into(), typ.clone()).with_default_value(Some(text.into()))
+            };
+            let declared = Schema::builder().column("v", typ.clone()).build().unwrap();
+            let table = TableSchema::new(0, &declared)
+                .apply_changes(vec![SchemaChange::update_column_default_value(
+                    "v".into(),
+                    Some(text.into()),
+                )])
+                .unwrap();
+            assert_eq!(table.fields()[0].default_value(), Some(text));
+            assert!(validate_default_value(&field(invalid)).is_err());
+            assert!(column_default_value(&field(text)).is_err());
+            let fields = table.fields();
+            let schema = build_target_arrow_schema(fields).unwrap();
+            let batch = |value| RecordBatch::try_new(schema.clone(), vec![value]).unwrap();
+            let supplied = batch(column_default_value(&field(explicit)).unwrap().unwrap());
+            let missing = batch(arrow_array::new_null_array(schema.field(0).data_type(), 1));
+            for format in [false, true] {
+                let defaults = ColumnDefaults::new(fields, &schema, format).unwrap();
+                assert_eq!(defaults.apply(&supplied).unwrap(), supplied);
+                assert_eq!(
+                    defaults.apply_to_rows(&missing, |_| false).unwrap(),
+                    missing
+                );
+                assert!(defaults
+                    .apply(&missing)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cannot materialize default"));
+            }
         }
     }
 
@@ -1342,7 +1541,10 @@ mod tests {
         let fields = [nested, labels];
         let schema = build_target_arrow_schema(&fields).unwrap();
         let defaults = ColumnDefaults::new(&fields, &schema, true).unwrap();
-        let nested = defaults.values["nested"]
+        let nested = defaults
+            .value("nested")
+            .unwrap()
+            .unwrap()
             .as_any()
             .downcast_ref::<ListArray>()
             .unwrap();
@@ -1368,7 +1570,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(3), None]
         );
-        let labels = defaults.values["labels"]
+        let labels = defaults
+            .value("labels")
+            .unwrap()
+            .unwrap()
             .as_any()
             .downcast_ref::<ListArray>()
             .unwrap();
@@ -1479,6 +1684,7 @@ mod tests {
             schema.field(0),
             DefaultParsing::Java,
         )
+        .unwrap()
         .unwrap();
         let map = value.as_any().downcast_ref::<MapArray>().unwrap();
         assert_eq!(map.keys().len(), 1);

@@ -76,7 +76,7 @@ fn absent_null_partition_columns_remain_null() {
 #[test]
 fn present_physical_partition_nulls_are_not_replaced_by_split_values() {
     let field = DataField::new(7, "pt".into(), DataType::Int(IntType::new()));
-    let schema = crate::arrow::build_read_arrow_schema(std::slice::from_ref(&field)).unwrap();
+    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(&field)).unwrap();
     let batch =
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![None]))]).unwrap();
     let mut partition = BinaryRowBuilder::new(1);

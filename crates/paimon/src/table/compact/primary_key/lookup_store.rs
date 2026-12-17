@@ -82,7 +82,7 @@ pub(in crate::table::compact) async fn provider(
         .iter()
         .map(|&index| fields[index].clone())
         .collect::<Vec<_>>();
-    let schema = crate::arrow::build_read_arrow_schema(&key_fields)?;
+    let schema = crate::arrow::build_target_arrow_schema(&key_fields)?;
     let converter = RowConverter::new(
         schema
             .fields()
@@ -200,7 +200,7 @@ impl LookupProvider for LevelLookup {
             let columns = converter
                 .convert_rows(std::iter::once(parser.parse(key)))
                 .map_err(invalid)?;
-            let schema = crate::arrow::build_read_arrow_schema(&self.key_fields)?;
+            let schema = crate::arrow::build_target_arrow_schema(&self.key_fields)?;
             let batch = RecordBatch::try_new(schema, columns).map_err(invalid)?;
             let mut row = BinaryRowBuilder::new(self.key_fields.len() as i32);
             for (index, field) in self.key_fields.iter().enumerate() {

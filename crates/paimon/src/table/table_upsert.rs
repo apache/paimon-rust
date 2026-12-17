@@ -239,8 +239,7 @@ impl TableUpsert {
                 && !inline.contains(logical.name())
                 && (append || matches!(logical.data_type(), crate::spec::DataType::Map(_)))
             {
-                // Named-row Blob maps carry nullable keys and decimal text in
-                // their dedicated physical layout. Keep that transport intact.
+                // Named-row Blob map keys can arrive as decimal text.
                 if append {
                     normalize_blob_write_field(column, field)
                 } else {

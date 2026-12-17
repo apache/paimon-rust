@@ -20,13 +20,13 @@ mod common;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, Int32Array, Int64Array, Int8Array, RecordBatch, TimestampMicrosecondArray,
-    TimestampMillisecondArray,
+    Array, ArrayRef, Int32Array, Int64Array, Int8Array, RecordBatch, Time32MillisecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use futures::TryStreamExt;
 use paimon::spec::{
     BigIntType, DataType, Datum, IntType, LocalZonedTimestampType, Predicate, PredicateBuilder,
-    Schema, SchemaChange, TableSchema, TimestampType, TinyIntType,
+    Schema, SchemaChange, TableSchema, TimeType, TimestampType, TinyIntType,
 };
 use paimon::table::Table;
 
@@ -62,6 +62,178 @@ async fn ids(table: &Table, predicate: Predicate) -> Vec<i32> {
         .collect::<Vec<_>>();
     ids.sort_unstable();
     ids
+}
+
+#[tokio::test]
+async fn zero_precision_read_batches_can_be_written_back_and_auto_compacted() {
+    for format in ["avro", "row", "parquet", "mosaic"] {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("t", DataType::Timestamp(TimestampType::new(0).unwrap()))
+            .column(
+                "ltz",
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(0).unwrap()),
+            )
+            .option("file.format", format)
+            .option("bucket", "-1")
+            .option("write-only", "false")
+            .option("compaction.min.file-num", "2")
+            .build()
+            .unwrap();
+        let (io, table) = memory_table(
+            &format!("memory:/seconds_{format}"),
+            TableSchema::new(0, &schema),
+        );
+        setup_dirs(&io, table.location()).await;
+        persist_table_schema(&io, table.location(), table.schema()).await;
+        let seconds = TimestampSecondArray::from(vec![Some(-2), None, Some(17)]);
+        let input = RecordBatch::try_new(
+            paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(seconds.clone()),
+                Arc::new(seconds.with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        write_batch(&table, &input).await;
+        let first = read_all(&table).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], input, "{format}");
+        // The second append triggers compaction, which bypasses TableWrite.
+        write_batch(&table, &first[0]).await;
+        let batches = read_all(&table).await;
+        for index in [1, 2] {
+            let mut values: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .unwrap()
+                        .iter()
+                })
+                .collect();
+            values.sort_unstable();
+            assert_eq!(
+                values,
+                [None, None, Some(-2), Some(-2), Some(17), Some(17)],
+                "{format}"
+            );
+        }
+        assert!(
+            table
+                .new_compact_builder()
+                .new_planner()
+                .unwrap()
+                .plan()
+                .await
+                .unwrap()
+                .tasks()
+                .is_empty(),
+            "{format}"
+        );
+    }
+}
+
+async fn read_all(table: &Table) -> Vec<RecordBatch> {
+    let reader = table.new_read_builder();
+    let plan = reader.new_scan().plan().await.unwrap();
+    reader
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn compaction_of_evolved_time_and_new_timestamps_uses_seconds() {
+    for (format, pk) in [
+        ("parquet", false),
+        ("mosaic", false),
+        ("avro", false),
+        ("row", false),
+        ("avro", true),
+        ("row", true),
+    ] {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("v", DataType::Time(TimeType::new(3).unwrap()))
+            .option("file.format", format)
+            .option("compaction.min.file-num", "2");
+        let schema = if pk {
+            schema.primary_key(["id"]).option("bucket", "1")
+        } else {
+            schema.option("bucket", "-1")
+        }
+        .build()
+        .unwrap();
+        let (io, old) = memory_table(
+            &format!("memory:/time_{format}_{pk}"),
+            TableSchema::new(0, &schema),
+        );
+        setup_dirs(&io, old.location()).await;
+        persist_table_schema(&io, old.location(), old.schema()).await;
+        let batch = |id, v: ArrayRef| {
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
+                ("v", v),
+            ])
+            .unwrap()
+        };
+        write_batch(
+            &old,
+            &batch(1, Arc::new(Time32MillisecondArray::from(vec![45_296_123]))),
+        )
+        .await;
+        let alter = |table: &Table, precision| {
+            let schema = table
+                .schema()
+                .apply_changes(vec![SchemaChange::update_column_type(
+                    "v".into(),
+                    DataType::Timestamp(TimestampType::new(precision).unwrap()),
+                )])
+                .unwrap();
+            table.copy_with_resolved_schema(schema, "main").unwrap()
+        };
+        let seconds = alter(&old, 0);
+        persist_table_schema(&io, old.location(), seconds.schema()).await;
+        write_batch(
+            &seconds,
+            &batch(2, Arc::new(TimestampSecondArray::from(vec![8]))),
+        )
+        .await;
+        let compact = seconds.new_compact_builder();
+        let plan = compact.new_planner().unwrap().plan().await.unwrap();
+        assert_eq!(plan.tasks().len(), 1, "{format}");
+        let result = compact
+            .new_executor()
+            .unwrap()
+            .execute(&plan.tasks()[0])
+            .await
+            .unwrap();
+        compact
+            .new_commit()
+            .unwrap()
+            .commit_compact(vec![result])
+            .await
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in read_all(&seconds).await {
+            let column = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .unwrap();
+            values.extend_from_slice(column.values());
+        }
+        values.sort_unstable();
+        assert_eq!(values, [8, 45_296], "{format}");
+    }
 }
 
 #[tokio::test]

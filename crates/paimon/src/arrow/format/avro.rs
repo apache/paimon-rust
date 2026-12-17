@@ -19,7 +19,9 @@ use super::{panic_payload_message, FilePredicates, FormatFileReader};
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::residual::{filter_record_batch_by_predicates, widen_scan_fields};
 use crate::io::FileRead;
-use crate::spec::{DataField, DataType, IntType, MapType, RowType};
+#[cfg(test)]
+use crate::spec::MapType;
+use crate::spec::{DataField, DataType, IntType, RowType};
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
 use apache_avro::types::Value;
@@ -761,20 +763,9 @@ fn build_column(
             vector_type.length() as usize,
             num_rows,
         )?,
-        DataType::Map(map_type) => build_map_column(records, name, map_type, num_rows)?,
-        // Java encodes MULTISET<T> as a map from the element to an INT count,
-        // sharing the MAP path (`AvroSchemaConverter#extractValueTypeToAvroMap`
-        // returns IntType). MAP keys and MULTISET elements are non-nullable
-        // in Arrow; counts are non-nullable too.
-        DataType::Multiset(multiset_type) => build_map_like_column(
-            records,
-            name,
-            multiset_type.element_type(),
-            &DataType::Int(IntType::new()),
-            false,
-            false,
-            num_rows,
-        )?,
+        DataType::Map(_) | DataType::Multiset(_) => {
+            build_map_column(records, name, data_type, num_rows)?
+        }
         DataType::Row(row_type) => build_row_column(records, name, row_type, num_rows)?,
         other => {
             return Err(Error::Unsupported {
@@ -932,50 +923,28 @@ fn build_vector_column(
     Ok(Arc::new(array))
 }
 
+/// Avro uses native maps for string keys and arrays of key/value records
+/// for other key types. Both encodings share the Arrow MAP layout.
 fn build_map_column(
     records: &[Value],
     name: &str,
-    map_type: &MapType,
+    data_type: &DataType,
     num_rows: usize,
 ) -> crate::Result<Arc<dyn arrow_array::Array>> {
-    build_map_like_column(
-        records,
-        name,
-        map_type.key_type(),
-        map_type.value_type(),
-        // `paimon_type_to_arrow` declares a MAP key non-nullable and lets the
-        // value follow its own type. Mirror that exactly or `RecordBatch::try_new`
-        // rejects the column.
-        false,
-        map_type.value_type().is_nullable(),
-        num_rows,
-    )
-}
-
-/// Build a Map array from either Avro map encoding Paimon can produce.
-///
-/// Avro maps natively support string keys only, so Java writes a map with any
-/// other key type as an array of `{key, value}` records instead
-/// (`AvroSchemaConverter#isArrayMap`). Both shapes decode into the same Arrow
-/// `Map` array here.
-///
-/// The key and value types are passed separately rather than taken from a
-/// `MapType` so `MULTISET<T>` can reuse this with an implicit `INT` count as the
-/// value. The two nullability flags must match what `paimon_type_to_arrow`
-/// declares for the same type or
-/// `RecordBatch::try_new` rejects the column.
-fn build_map_like_column(
-    records: &[Value],
-    name: &str,
-    key_type: &DataType,
-    value_type: &DataType,
-    key_nullable: bool,
-    value_nullable: bool,
-    num_rows: usize,
-) -> crate::Result<Arc<dyn arrow_array::Array>> {
-    let arrow_key_type = crate::arrow::paimon_type_to_arrow(key_type)?;
-    let arrow_value_type = crate::arrow::paimon_type_to_arrow(value_type)?;
-
+    let count = DataType::Int(IntType::with_nullable(false));
+    let (key_type, value_type) = match data_type {
+        DataType::Map(map) => (map.key_type(), map.value_type()),
+        DataType::Multiset(set) => (set.element_type(), &count),
+        _ => unreachable!(),
+    };
+    let arrow_schema::DataType::Map(entries_field, sorted) =
+        crate::arrow::paimon_type_to_arrow(data_type)?
+    else {
+        unreachable!("MAP and MULTISET use Arrow Map")
+    };
+    let arrow_schema::DataType::Struct(fields) = entries_field.data_type() else {
+        unreachable!("Arrow MAP entries are a struct")
+    };
     let idx = field_index(records, name);
     let mut offsets = vec![0i32];
     let mut key_records: Vec<Value> = Vec::new();
@@ -1021,33 +990,13 @@ fn build_map_like_column(
     let key_col = build_column(&key_records, "key", key_type, key_records.len())?;
     let value_col = build_column(&value_records, "value", value_type, value_records.len())?;
 
-    let struct_arr = StructArray::try_new(
-        vec![
-            Arc::new(arrow_schema::Field::new(
-                "key",
-                arrow_key_type,
-                key_nullable,
-            )),
-            Arc::new(arrow_schema::Field::new(
-                "value",
-                arrow_value_type.clone(),
-                value_nullable,
-            )),
-        ]
-        .into(),
-        vec![key_col, value_col],
-        None,
-    )
-    .map_err(|e| Error::UnexpectedError {
-        message: format!("Failed to build map StructArray: {e}"),
-        source: Some(Box::new(e)),
-    })?;
-
-    let entries_field = arrow_schema::Field::new(
-        "entries",
-        arrow_schema::DataType::Struct(struct_arr.fields().clone()),
-        false,
-    );
+    let struct_arr =
+        StructArray::try_new(fields.clone(), vec![key_col, value_col], None).map_err(|e| {
+            Error::DataInvalid {
+                message: format!("Failed to build map StructArray: {e}"),
+                source: Some(Box::new(e)),
+            }
+        })?;
 
     let offsets_buf = OffsetBuffer::new(ScalarBuffer::from(offsets));
     let nulls = NullBuffer::new(BooleanBuffer::from(
@@ -1056,17 +1005,11 @@ fn build_map_like_column(
             .collect::<Vec<_>>(),
     ));
 
-    let map_arr = MapArray::try_new(
-        Arc::new(entries_field),
-        offsets_buf,
-        struct_arr,
-        Some(nulls),
-        false,
-    )
-    .map_err(|e| Error::UnexpectedError {
-        message: format!("Failed to build MapArray: {e}"),
-        source: Some(Box::new(e)),
-    })?;
+    let map_arr = MapArray::try_new(entries_field, offsets_buf, struct_arr, Some(nulls), sorted)
+        .map_err(|e| Error::UnexpectedError {
+            message: format!("Failed to build MapArray: {e}"),
+            source: Some(Box::new(e)),
+        })?;
     Ok(Arc::new(map_arr))
 }
 
@@ -1446,7 +1389,7 @@ mod tests {
             DataType::VarChar(VarCharType::new(100).unwrap()),
             DataType::Int(IntType::new()),
         );
-        let col = build_map_column(&records, "m", &map_type, 2).unwrap();
+        let col = build_map_column(&records, "m", &DataType::Map(map_type), 2).unwrap();
         let arr = col.as_any().downcast_ref::<MapArray>().unwrap();
         assert_eq!(arr.len(), 2);
         // First row has 2 entries, second row is null.
@@ -1476,7 +1419,7 @@ mod tests {
             DataType::Int(IntType::new()),
             DataType::VarChar(VarCharType::new(10).unwrap()),
         );
-        let col = build_map_column(&records, "m", &map_type, 2).unwrap();
+        let col = build_map_column(&records, "m", &DataType::Map(map_type), 2).unwrap();
         let arr = col.as_any().downcast_ref::<MapArray>().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr.value(0).len(), 2, "entries must not be dropped");
@@ -1487,6 +1430,25 @@ mod tests {
         let values = arr.values().as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(values.value(0), "a");
         assert_eq!(values.value(2), "c");
+    }
+
+    #[test]
+    fn array_map_rejects_null_keys() {
+        let entry = Value::Record(vec![
+            ("key".into(), Value::Null),
+            ("value".into(), Value::Int(1)),
+        ]);
+        let record = Value::Record(vec![("m".into(), Value::Array(vec![entry]))]);
+        let int = DataType::Int(IntType::new());
+        let err = build_map_column(
+            &[record],
+            "m",
+            &DataType::Map(MapType::new(int.clone(), int)),
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::DataInvalid { .. }), "{err}");
+        assert!(err.to_string().contains("key"), "{err}");
     }
 
     /// A malformed array-map entry is skipped without shifting the offsets of
@@ -1519,7 +1481,7 @@ mod tests {
             DataType::Int(IntType::new()),
             DataType::VarChar(VarCharType::new(10).unwrap()),
         );
-        let col = build_map_column(&records, "m", &map_type, 2).unwrap();
+        let col = build_map_column(&records, "m", &DataType::Map(map_type), 2).unwrap();
         let arr = col.as_any().downcast_ref::<MapArray>().unwrap();
         assert_eq!(arr.value(0).len(), 1);
         assert_eq!(arr.value(1).len(), 1);

@@ -68,11 +68,6 @@ const PAIMON_GENERATION_EXPRESSION_META_KEY: &str = "paimon:generationExpression
 
 /// Converts a Paimon [`DataType`](PaimonDataType) to an Arrow [`DataType`](ArrowDataType).
 pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
-    paimon_arrow_type(dt, false)
-}
-
-fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<ArrowDataType> {
-    let field = |name: &str, ty: &PaimonDataType| paimon_arrow_field(name, ty, for_read);
     Ok(match dt {
         PaimonDataType::Boolean(_) => ArrowDataType::Boolean,
         PaimonDataType::TinyInt(_) => ArrowDataType::Int8,
@@ -105,16 +100,17 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
             })?;
             ArrowDataType::Decimal128(p, s)
         }
-        PaimonDataType::Array(a) => {
-            ArrowDataType::List(Arc::new(field("element", a.element_type())?))
-        }
+        PaimonDataType::Array(a) => ArrowDataType::List(Arc::new(paimon_type_to_arrow_field(
+            "element",
+            a.element_type(),
+        )?)),
         PaimonDataType::Map(m) => ArrowDataType::Map(
             Arc::new(ArrowField::new(
                 "entries",
                 ArrowDataType::Struct(
                     vec![
-                        field("key", m.key_type())?.with_nullable(false),
-                        field("value", m.value_type())?,
+                        paimon_type_to_arrow_field("key", m.key_type())?.with_nullable(false),
+                        paimon_type_to_arrow_field("value", m.value_type())?,
                     ]
                     .into(),
                 ),
@@ -127,7 +123,7 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
                 "entries",
                 ArrowDataType::Struct(
                     vec![
-                        field("key", m.element_type())?.with_nullable(false),
+                        paimon_type_to_arrow_field("key", m.element_type())?.with_nullable(false),
                         ArrowField::new("value", ArrowDataType::Int32, false),
                     ]
                     .into(),
@@ -142,7 +138,7 @@ fn paimon_arrow_type(dt: &PaimonDataType, for_read: bool) -> crate::Result<Arrow
                 .iter()
                 .map(|f| {
                     Ok(with_generation_expression(
-                        field(f.name(), f.data_type())?,
+                        paimon_type_to_arrow_field(f.name(), f.data_type())?,
                         f,
                     ))
                 })
@@ -392,25 +388,10 @@ fn convert_arrow_fields(fields: &[impl Borrow<ArrowField>]) -> crate::Result<Vec
 
 /// Build an Arrow [`Schema`](ArrowSchema) from Paimon [`DataField`]s.
 pub fn build_target_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
-    build_arrow_schema(fields, false)
-}
-
-/// Read results can contain NULL after a Java cast overflows or a historical
-/// file lacks a requested field, even when the current logical type is NOT NULL.
-pub(crate) fn paimon_type_to_arrow_for_read(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
-    paimon_arrow_type(dt, true)
-}
-
-/// Build the nullable runtime schema used by table readers.
-pub fn build_read_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
-    build_arrow_schema(fields, true)
-}
-
-fn build_arrow_schema(fields: &[DataField], for_read: bool) -> crate::Result<Arc<ArrowSchema>> {
     let fields = fields
         .iter()
         .map(|f| {
-            let mut field = paimon_arrow_field(f.name(), f.data_type(), for_read)?;
+            let mut field = paimon_type_to_arrow_field(f.name(), f.data_type())?;
             field
                 .metadata_mut()
                 .insert(PARQUET_FIELD_ID_META_KEY.into(), f.id().to_string());
@@ -419,6 +400,9 @@ fn build_arrow_schema(fields: &[DataField], for_read: bool) -> crate::Result<Arc
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
+
+/// Backward-compatible name for the shared Arrow schema builder.
+pub use build_target_arrow_schema as build_read_arrow_schema;
 
 pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
 
@@ -437,20 +421,8 @@ fn geoarrow_metadata_error(error: serde_json::Error) -> crate::Error {
 
 /// Build an Arrow field, including extension metadata for logical types such as WKB.
 pub fn paimon_type_to_arrow_field(name: &str, ty: &PaimonDataType) -> crate::Result<ArrowField> {
-    paimon_arrow_field(name, ty, false)
-}
-
-fn paimon_arrow_field(
-    name: &str,
-    ty: &PaimonDataType,
-    for_read: bool,
-) -> crate::Result<ArrowField> {
     use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
-    let mut field = ArrowField::new(
-        name,
-        paimon_arrow_type(ty, for_read)?,
-        for_read || ty.is_nullable(),
-    );
+    let mut field = ArrowField::new(name, paimon_type_to_arrow(ty)?, ty.is_nullable());
     let (crs, edges) = match ty {
         PaimonDataType::Geometry(g) => (g.crs(), None),
         PaimonDataType::Geography(g) => (g.crs(), Some(g.algorithm().to_string())),
@@ -657,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn map_and_multiset_keys_are_non_nullable_in_read_and_write_schemas() {
+    fn map_and_multiset_keys_are_non_nullable() {
         for (data_type, value_nullable) in [
             (
                 PaimonDataType::Map(MapType::new(
@@ -674,21 +646,17 @@ mod tests {
             ),
         ] {
             let fields = vec![DataField::new(0, "values".into(), data_type)];
-            for schema in [
-                build_target_arrow_schema(&fields).unwrap(),
-                build_read_arrow_schema(&fields).unwrap(),
-            ] {
-                assert!(schema.field(0).is_nullable());
-                let ArrowDataType::Map(entries, _) = schema.field(0).data_type() else {
-                    panic!("MAP and MULTISET must both use Arrow Map storage");
-                };
-                assert!(!entries.is_nullable());
-                let ArrowDataType::Struct(fields) = entries.data_type() else {
-                    panic!("map entries must be a struct");
-                };
-                assert!(!fields[0].is_nullable());
-                assert_eq!(fields[1].is_nullable(), value_nullable);
-            }
+            let schema = build_target_arrow_schema(&fields).unwrap();
+            assert!(schema.field(0).is_nullable());
+            let ArrowDataType::Map(entries, _) = schema.field(0).data_type() else {
+                panic!("MAP and MULTISET must both use Arrow Map storage");
+            };
+            assert!(!entries.is_nullable());
+            let ArrowDataType::Struct(fields) = entries.data_type() else {
+                panic!("map entries must be a struct");
+            };
+            assert!(!fields[0].is_nullable());
+            assert_eq!(fields[1].is_nullable(), value_nullable);
         }
     }
 
@@ -945,8 +913,6 @@ mod tests {
         let arrow = paimon_type_to_arrow(&row).unwrap();
         let back = arrow_to_paimon_type(&arrow, true).unwrap();
         assert_eq!(back, row);
-        let read = paimon_type_to_arrow_for_read(&row).unwrap();
-        assert_eq!(arrow_to_paimon_type(&read, true).unwrap(), row);
     }
 
     #[test]
@@ -979,36 +945,25 @@ mod tests {
             )
             .with_generation_expression(Some("future_geography(source)".into())),
         ];
-        for (schema, nullable) in [
-            (build_target_arrow_schema(&fields).unwrap(), false),
-            (build_read_arrow_schema(&fields).unwrap(), true),
-        ] {
-            for (index, field) in fields.iter().enumerate() {
-                assert_eq!(
-                    schema
-                        .field(index)
-                        .metadata()
-                        .get("paimon:generationExpression")
-                        .map(String::as_str),
-                    field.generation_expression()
-                );
-            }
-            let arrow_fields: Vec<_> = schema
-                .fields()
-                .iter()
-                .map(|field| field.as_ref().clone())
-                .collect();
-            let restored = arrow_fields_to_paimon(&arrow_fields).unwrap();
-            let expected: Vec<_> = fields
-                .iter()
-                .cloned()
-                .map(|field| {
-                    let data_type = field.data_type().copy_with_nullable(nullable).unwrap();
-                    field.with_data_type(data_type)
-                })
-                .collect();
-            assert_eq!(restored, expected);
+        let schema = build_target_arrow_schema(&fields).unwrap();
+        assert_eq!(build_read_arrow_schema(&fields).unwrap(), schema);
+        for (index, field) in fields.iter().enumerate() {
+            assert_eq!(
+                schema
+                    .field(index)
+                    .metadata()
+                    .get("paimon:generationExpression")
+                    .map(String::as_str),
+                field.generation_expression()
+            );
         }
+        let arrow_fields: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        let restored = arrow_fields_to_paimon(&arrow_fields).unwrap();
+        assert_eq!(restored, fields);
     }
 
     #[test]
