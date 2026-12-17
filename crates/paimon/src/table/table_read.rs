@@ -1270,7 +1270,7 @@ impl<'a> PaimonTableRead<'a> {
         let key_indices = primary_key_indices(self.table, &diff_read_type)?;
         ensure_diff_supported_read_type(&diff_read_type, &key_indices)?;
         let value_indices = value_indices_for_diff(self.table, &diff_read_type);
-        let output_schema = crate::arrow::build_read_arrow_schema(&self.read_type)?;
+        let output_schema = crate::arrow::build_target_arrow_schema(&self.read_type)?;
         let output_col_indices = self
             .read_type
             .iter()
@@ -1369,6 +1369,7 @@ impl<'a> PaimonTableRead<'a> {
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
+                delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,
                 sequence_fields: core_options
                     .sequence_fields()
@@ -2174,6 +2175,7 @@ impl<'a> PaimonTableRead<'a> {
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
+                delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,
                 sequence_fields: core_options
                     .sequence_fields()
@@ -2266,10 +2268,10 @@ fn project_authorized_stream(
 ) -> crate::Result<ArrowRecordBatchStream> {
     let source_fields = source_fields.to_vec();
     let output_fields = output_fields.to_vec();
-    let output_schema = crate::arrow::build_read_arrow_schema(&output_fields)?;
+    let output_schema = crate::arrow::build_target_arrow_schema(&output_fields)?;
     Ok(Box::pin(stream.map(move |batch| {
         let batch = batch?;
-        let schema = super::row_sidecar::propagate_blob_data(&output_schema, &batch);
+        let schema = super::data_file_reader::projected_schema(&output_schema, &batch);
         // Predicates may widen a partially projected ROW to include a sibling.
         // Restore its children as well as dropping authorization-only columns.
         super::data_file_reader::project_residual_output(
@@ -2351,7 +2353,7 @@ fn audit_schema_for_read_type(
         ));
     }
     fields.extend(read_type.iter().cloned());
-    crate::arrow::build_read_arrow_schema(&fields)
+    crate::arrow::build_target_arrow_schema(&fields)
 }
 
 fn audit_sequence_number_enabled(table: &Table) -> bool {
@@ -3520,7 +3522,7 @@ pub(super) mod tests {
         use crate::spec::{BlobDescriptor, BlobType, RowType, VarCharType};
         use arrow_array::{Int32Array, LargeBinaryArray};
 
-        for (mode, blob, payload_filter, project_payload, mask_id) in [
+        for (mode, blob, payload_filter, project_payload, project_id) in [
             ("ordinary", false, false, false, false),
             ("descriptor", true, false, true, false),
             ("payload", true, true, true, false),
@@ -3528,6 +3530,7 @@ pub(super) mod tests {
             ("masked_ordinary", false, false, false, true),
             ("masked_descriptor", true, false, true, true),
             ("masked_payload", true, true, true, true),
+            ("masked_filter_only", true, true, false, false),
         ] {
             let mut schema = Schema::builder()
                 .column("id", DataType::Int(IntType::with_nullable(false)))
@@ -3583,7 +3586,7 @@ pub(super) mod tests {
                 ])));
             }
             let batch = RecordBatch::try_new(
-                crate::arrow::build_read_arrow_schema(&fields).unwrap(),
+                crate::arrow::build_target_arrow_schema(&fields).unwrap(),
                 columns,
             )
             .unwrap();
@@ -3622,6 +3625,10 @@ pub(super) mod tests {
             let score = builder.nested_field("profile", &["score"]).unwrap();
             let predicate = builder.equal(&score, Datum::Int(7)).unwrap();
             let mut predicates = vec![predicate];
+            let filter_id = mode == "masked_filter_only";
+            if filter_id {
+                predicates.push(builder.is_null("id").unwrap());
+            }
             if payload_filter {
                 predicates.push(
                     builder
@@ -3634,7 +3641,7 @@ pub(super) mod tests {
                 None,
                 crate::table::query_auth::Rules {
                     filters: vec![builder.less_than("id", Datum::Int(3)).unwrap().into()],
-                    masks: if mask_id {
+                    masks: if project_id || filter_id {
                         crate::table::query_auth::Rules::parse(
                             &crate::api::AuthTableQueryResponse {
                                 filter: None,
@@ -3667,7 +3674,7 @@ pub(super) mod tests {
                 "profile".into(),
                 DataType::Row(RowType::new(vec![profile_type.fields()[1].clone()])),
             )];
-            if mask_id {
+            if project_id {
                 projected.push(fields[0].clone());
             }
             if project_payload {
@@ -3685,13 +3692,18 @@ pub(super) mod tests {
                 let batches: Vec<_> = stream.try_collect().await.unwrap();
                 assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
                 let mut expected = projected.clone();
+                if project_id {
+                    expected[1] = expected[1]
+                        .clone()
+                        .with_data_type(DataType::Int(IntType::new()));
+                }
                 if row_kind {
                     expected.insert(0, row_kind_field());
                 }
                 for batch in batches {
                     assert_eq!(
                         batch.schema(),
-                        crate::arrow::build_read_arrow_schema(&expected).unwrap()
+                        crate::arrow::build_target_arrow_schema(&expected).unwrap()
                     );
                     let profile = batch
                         .column(usize::from(row_kind))
@@ -3718,7 +3730,7 @@ pub(super) mod tests {
                     }
                     if project_payload {
                         let payload = batch
-                            .column(usize::from(row_kind) + 1 + usize::from(mask_id))
+                            .column(usize::from(row_kind) + 1 + usize::from(project_id))
                             .as_any()
                             .downcast_ref::<LargeBinaryArray>()
                             .unwrap();
@@ -3731,7 +3743,7 @@ pub(super) mod tests {
                             },
                         );
                     }
-                    if mask_id {
+                    if project_id {
                         let id = batch.column(usize::from(row_kind) + 1);
                         assert_eq!(id.null_count(), batch.num_rows());
                         assert!(batch
@@ -3774,7 +3786,7 @@ pub(super) mod tests {
             ),
             source[1].clone(),
         ];
-        let schema = crate::arrow::build_read_arrow_schema(&source).unwrap();
+        let schema = crate::arrow::build_target_arrow_schema(&source).unwrap();
         let arrow_schema::DataType::Struct(children) = schema.field(0).data_type() else {
             unreachable!()
         };

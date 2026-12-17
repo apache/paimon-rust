@@ -123,16 +123,6 @@ pub(super) fn select_nested_row(
                 ),
             });
         }
-        if providers.is_empty() && !child.data_type().is_nullable() {
-            return Err(Error::DataInvalid {
-                message: format!(
-                    "Cannot read non-nullable nested field '{}.{}' without a provider",
-                    read_field.name(),
-                    child.name()
-                ),
-                source: None,
-            });
-        }
         children.push(providers.first().copied());
     }
 
@@ -689,17 +679,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_non_nullable_subfield() {
+    fn missing_required_child_is_valid_only_under_a_null_parent() {
         let required = field(4, "required", DataType::Int(IntType::with_nullable(false)));
         let available = vec![row(vec![name()])];
         let sources = [PhysicalRowSource {
             source_index: 0,
             fields: &available,
         }];
-        assert!(matches!(
-            select_nested_row(&row(vec![required]), &sources),
-            Err(Error::DataInvalid { message, .. }) if message.contains("profile.required")
-        ));
+        let read = row(vec![required]);
+        let selection = select_nested_row(&read, &sources).unwrap().unwrap();
+        assert_eq!(selection.children, [None]);
+        let target = crate::arrow::paimon_type_to_arrow(read.data_type()).unwrap();
+        let plan = NestedFieldPlan {
+            anchors: vec![(0, 0)],
+            children: vec![None],
+        };
+        let source = struct_batch(vec![None; 2], vec![None; 2], vec![false, true]);
+        let first = assemble_nested_row(&plan, &target, &[Some((source.clone(), 0))], 1).unwrap();
+        assert!(first.is_null(0));
+        let err = assemble_nested_row(&plan, &target, &[Some((source, 1))], 1).unwrap_err();
+        assert!(err.to_string().contains("required"), "{err}");
     }
 
     fn struct_batch(

@@ -229,6 +229,162 @@ async fn check_nested_write(primary_key: bool) {
 }
 
 #[tokio::test]
+async fn row_files_keep_java_defaults_with_null_children() {
+    use common::incremental_helpers::write_batch;
+    let int = DataType::Int(IntType::new());
+    let map = DataType::Map(MapType::new(int.clone(), int.clone()));
+    let schema = Schema::builder()
+        .field(
+            DataField::new(0, "m".into(), map.clone())
+                .with_default_value(Some("{1 -> null}".into())),
+        )
+        .field(
+            DataField::new(1, "a".into(), DataType::Array(ArrayType::new(int.clone())))
+                .with_default_value(Some("[1,null]".into())),
+        )
+        .field(
+            DataField::new(
+                2,
+                "r".into(),
+                DataType::Row(RowType::new(vec![DataField::new(3, "n".into(), int)])),
+            )
+            .with_default_value(Some("{}".into())),
+        )
+        .field(DataField::new(4, "missing".into(), map).with_default_value(Some("NULL".into())))
+        .option("file.format", "row")
+        .build()
+        .unwrap();
+    let table_schema = TableSchema::new(0, &schema);
+    let json = serde_json::to_value(&table_schema).unwrap();
+    assert_eq!(
+        json["fields"],
+        serde_json::to_value(schema.fields()).unwrap()
+    );
+    let restored: TableSchema = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.fields(), schema.fields());
+    let (io, table) = memory_table("memory:/row_default_nulls", restored);
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    let declared = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    // Supply a non-null second row in the ordinary declared layout.
+    let columns = table
+        .schema()
+        .fields()
+        .iter()
+        .zip(["{3 -> 9}", "[5]", "{8}", "NULL"])
+        .map(|(field, text)| {
+            let explicit = field.clone().with_default_value(Some(text.into()));
+            let supplied = paimon::table::column_default_value(&explicit)
+                .unwrap()
+                .unwrap();
+            let missing = arrow_array::new_null_array(supplied.data_type(), 1);
+            arrow_select::concat::concat(&[missing.as_ref(), supplied.as_ref()]).unwrap()
+        })
+        .collect();
+    let input = RecordBatch::try_new(declared, columns).unwrap();
+    write_batch(&table, &input).await;
+    let read = table.new_read_builder();
+    let plan = read.new_scan().plan().await.unwrap();
+    let output: Vec<RecordBatch> = read
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    let batch = &output[0];
+    assert_eq!(batch.num_rows(), 2);
+    let m = batch.column(0).as_any().downcast_ref::<MapArray>().unwrap();
+    assert_eq!(m.value_offsets(), &[0, 1, 2]);
+    assert_eq!(m.keys().as_ref(), &Int32Array::from(vec![1, 3]));
+    assert_eq!(m.values().as_ref(), &Int32Array::from(vec![None, Some(9)]));
+    let a = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    assert_eq!(
+        a.values().as_ref(),
+        &Int32Array::from(vec![Some(1), None, Some(5)])
+    );
+    let r = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(r.null_count(), 0);
+    assert_eq!(r.column(0).as_ref(), &Int32Array::from(vec![None, Some(8)]));
+    assert!(matches!(
+        batch.column(3).data_type(),
+        ArrowDataType::Map(..)
+    ));
+    assert_eq!(batch.column(3).null_count(), 2);
+    write_batch(&table, batch).await;
+}
+
+#[tokio::test]
+async fn explicit_maps_do_not_materialize_a_default_with_a_null_key() {
+    for format in ["parquet", "row"] {
+        check_explicit_map(format).await;
+    }
+}
+
+async fn check_explicit_map(format: &str) {
+    use common::incremental_helpers::write_batch;
+    let int = DataType::Int(IntType::new());
+    let field = DataField::new(0, "m".into(), DataType::Map(MapType::new(int.clone(), int)))
+        .with_default_value(Some("{null -> 7}".into()));
+    let schema = Schema::builder()
+        .field(field.clone())
+        .option("file.format", format)
+        .option("bucket", "-1")
+        .option("write-only", "false")
+        .option("compaction.min.file-num", "2")
+        .build()
+        .unwrap();
+    let (io, table) = memory_table("memory:/explicit_map", TableSchema::new(0, &schema));
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    let declared = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let explicit =
+        paimon::table::column_default_value(&field.with_default_value(Some("{3 -> 9}".into())))
+            .unwrap()
+            .unwrap();
+    let missing = arrow_array::new_null_array(explicit.data_type(), 1);
+    let invalid = RecordBatch::try_new(declared.clone(), vec![missing]).unwrap();
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    let err = writer.write_arrow_batch(&invalid).await.unwrap_err();
+    assert!(err.to_string().contains("null MAP key"), "{err}");
+    writer.close().await;
+    let input = RecordBatch::try_new(declared, vec![explicit]).unwrap();
+    write_batch(&table, &input).await;
+    for count in [1, 2] {
+        let read = table.new_read_builder();
+        let plan = read.new_scan().plan().await.unwrap();
+        let output: Vec<RecordBatch> = read
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(output.len(), 1);
+        let batch = &output[0];
+        assert_eq!(batch.num_rows(), count);
+        assert_eq!(
+            batch.column(0).slice(0, 1).to_data(),
+            input.column(0).to_data()
+        );
+        if count == 1 {
+            write_batch(&table, batch).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn append_accepts_pyarrow_list_alias_and_fixed_binary() {
     check_nested_write(false).await;
 }

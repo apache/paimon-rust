@@ -972,7 +972,7 @@ async fn per_commit_projection_drops_unrequested_blob_placeholders() {
 }
 
 #[tokio::test]
-async fn singleton_blob_null_fills_missing_id_without_remapping_the_payload() {
+async fn singleton_blob_preserves_payload_ids_and_rejects_a_missing_required_column() {
     let temp = tempdir().unwrap();
     let table = table_with_updates(temp.path(), |bucket| {
         vec![vec![blob_column(
@@ -984,18 +984,24 @@ async fn singleton_blob_null_fills_missing_id_without_remapping_the_payload() {
         )]]
     })
     .await;
-    let (_, batches) = combined(
-        &table,
-        2,
-        &["id", "payload", "payload2", "_SEQUENCE_NUMBER"],
-    )
-    .await;
-    for batch in &batches {
-        assert_eq!(
-            batch.column_by_name("id").unwrap().null_count(),
-            batch.num_rows()
-        );
-    }
+    let (splits, batches) = combined(&table, 2, &["payload", "payload2", "_SEQUENCE_NUMBER"]).await;
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["id", "payload2"]).unwrap();
+    let error = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(&splits)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Column 'id' is declared as non-nullable"),
+        "{error}"
+    );
+
     assert_eq!(collect_binary_values(&batches, "payload"), vec![None; 4]);
     assert_eq!(
         collect_binary_values(&batches, "payload2"),

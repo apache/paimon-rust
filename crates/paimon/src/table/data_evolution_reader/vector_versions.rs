@@ -425,14 +425,8 @@ pub(super) fn read(
         covered = crate::table::merge_row_ranges(covered);
     }
     let missing = crate::table::source::exclude_row_ranges(&selected, &covered);
-    if !missing.is_empty() && fields.iter().any(|field| !field.data_type().is_nullable()) {
-        return Err(Error::DataInvalid {
-            message: "Vector versions do not cover the requested row-ID range".into(),
-            source: None,
-        });
-    }
-    // Normal merges can join ranges predating a nullable field. Reading their
-    // missing values is safe; compaction separately requires full field coverage.
+    // Normal reads can predate a column. Arrow enforces its nullability on
+    // the materialized rows. Compaction separately requires full coverage.
     reads.extend(missing.into_iter().map(|range| (range, None)));
     reads.sort_by_key(|(range, _)| range.from());
     // Interleaved readers can deadlock if a paused reader holds the shared
@@ -454,7 +448,7 @@ pub(super) fn read(
     } else {
         reader
     };
-    let schema = crate::arrow::build_read_arrow_schema(fields)?;
+    let schema = crate::arrow::build_target_arrow_schema(fields)?;
     let batch_size = batch_size.unwrap_or(1024).max(1);
     let split = split.clone();
     Ok(try_stream! {
@@ -475,7 +469,7 @@ pub(super) fn read(
                         .collect();
                     yield RecordBatch::try_new(schema.clone(), columns).map_err(|error| {
                         Error::DataInvalid {
-                            message: "Cannot build missing Vector rows".into(),
+                            message: format!("Cannot build missing Vector rows: {error}"),
                             source: Some(Box::new(error)),
                         }
                     })?;

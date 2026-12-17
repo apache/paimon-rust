@@ -441,9 +441,8 @@ impl TableSchema {
 
     /// Apply schema changes with an incremented ID and the current format version.
     ///
-    /// Column-level changes operate on **top-level** columns only: a
-    /// `field_names` path with more than one element (a nested struct field) is
-    /// rejected with [`crate::Error::Unsupported`].
+    /// Column paths traverse ROW fields, ARRAY elements and MAP values. Only
+    /// changes to top-level fields can affect table keys or field options.
     ///
     /// Column errors ([`crate::Error::ColumnNotExist`] /
     /// [`crate::Error::ColumnAlreadyExist`]) are returned with an empty table
@@ -461,12 +460,12 @@ impl TableSchema {
         let disable_null_to_not_null = self
             .options
             .get(crate::spec::DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL_OPTION)
-            .map(|v| v == "true")
+            .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         let allow_explicit_cast = self
             .options
             .get(crate::spec::DISABLE_EXPLICIT_TYPE_CASTING_OPTION)
-            .map(|v| v != "true")
+            .map(|v| !v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         // Capture stable IDs before applying changes so removing the option or
         // renaming its column cannot bypass historical bucket-key protection.
@@ -492,6 +491,7 @@ impl TableSchema {
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
         let mut key_renames = HashMap::new();
+        let mut renamed_collections = HashSet::new();
         // Keep sequence names intact across renames until the ALTER batch is complete.
         let mut renamed_sequence_fields = self.legacy_sequence_fields();
         let mut renamed_sequence_entries: Option<Vec<String>> = None;
@@ -528,11 +528,26 @@ impl TableSchema {
                     mut comment,
                     column_move,
                 } => {
-                    let name = top_level_field(&field_names)?;
-                    if field_index(&fields, name).is_some() {
+                    let (fields, name) = column_parent(&mut fields, &field_names)?;
+                    let nested = field_names.len() > 1;
+                    // Java constructs each ROW immediately, including intermediate
+                    // versions of a column in a multi-change ALTER.
+                    if nested {
+                        validate_field_name(name)?;
+                    }
+                    validate_nested_field_names(&data_type, None)?;
+                    if field_index(fields, name).is_some() {
                         return Err(crate::Error::ColumnAlreadyExist {
                             full_name: full_name.to_string(),
-                            column: name.to_string(),
+                            column: field_names.join("."),
+                        });
+                    }
+                    if nested && comment.as_deref().is_some_and(is_column_directive) {
+                        return Err(crate::Error::ConfigInvalid {
+                            message: format!(
+                                "Comment directive cannot be used on a nested column {}.",
+                                field_names.join(".")
+                            ),
                         });
                     }
                     if let Some((vector, description)) =
@@ -560,7 +575,8 @@ impl TableSchema {
                     let data_type = reassign_field_ids(data_type, &mut highest_field_id);
                     let field =
                         DataField::new(id, name.to_string(), data_type).with_description(comment);
-                    if column_move.is_none()
+                    if !nested
+                        && column_move.is_none()
                         && self
                             .options
                             .get("add-column-before-partition")
@@ -572,12 +588,10 @@ impl TableSchema {
                             .unwrap_or(fields.len());
                         fields.insert(position, field);
                     } else {
-                        insert_field_with_move(
-                            &mut fields,
-                            field,
-                            column_move.as_ref(),
-                            full_name,
-                        )?;
+                        insert_field_with_move(fields, field, column_move.as_ref(), full_name)?;
+                    }
+                    if nested {
+                        continue;
                     }
                     // A CSV format table reads existing files positionally (no
                     // per-column header mapping), so a new column placed before an
@@ -591,7 +605,7 @@ impl TableSchema {
                     // DropColumn guard.
                     {
                         let core_options = CoreOptions::new(&new_schema.options);
-                        let pos = field_index(&fields, name).unwrap_or(fields.len());
+                        let pos = field_index(fields, name).unwrap_or(fields.len());
                         let shifts_physical = fields
                             .iter()
                             .skip(pos + 1)
@@ -612,55 +626,69 @@ impl TableSchema {
                     field_names,
                     new_name,
                 } => {
-                    let name = top_level_field(&field_names)?;
-                    // Existing partition data is laid out with the old key name
-                    // in paths and metadata; renaming would break resolution.
-                    if new_schema.partition_keys.iter().any(|k| k == name) {
-                        return Err(crate::Error::Unsupported {
-                            message: format!("Cannot rename partition column: [{name}]"),
-                        });
+                    // NestedColumnModifier renames the last named field, but
+                    // only a one-component input path rewrites keys and options.
+                    let depth = if field_names.len() > 1 {
+                        column_mut(&mut fields, &field_names)?.1
+                    } else {
+                        0
+                    };
+                    let owner = &field_names[..field_names.len() - depth];
+                    let (fields, name) = column_parent(&mut fields, owner)?;
+                    let top_level = field_names.len() == 1;
+                    if top_level {
+                        if new_schema.partition_keys.iter().any(|k| k == name) {
+                            return Err(crate::Error::Unsupported {
+                                message: format!("Cannot rename partition column: [{name}]"),
+                            });
+                        }
+                        assert_not_updating_primary_key_index_column(self, name, "rename")?;
+                    } else if owner.len() > 1 {
+                        // Java rebuilds nested ROWs immediately. Top-level
+                        // names are validated after the whole ALTER.
+                        validate_field_name(&new_name)?;
                     }
-                    assert_not_updating_primary_key_index_column(self, name, "rename")?;
-                    let idx =
-                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
-                    if fields[idx].data_type().is_blob_file_field() {
+                    let idx = column_index(fields, name, owner)?;
+                    if top_level && fields[idx].data_type().is_blob_file_field() {
                         return Err(crate::Error::Unsupported {
                             message: format!("Cannot rename BLOB column: [{name}]"),
                         });
                     }
-                    if new_name != name && field_index(&fields, &new_name).is_some() {
+                    if field_index(fields, &new_name).is_some() {
+                        let mut target = field_names;
+                        *target.last_mut().unwrap() = new_name;
                         return Err(crate::Error::ColumnAlreadyExist {
                             full_name: full_name.to_string(),
-                            column: new_name,
+                            column: target.join("."),
                         });
                     }
-                    if name != new_name {
-                        if let Some(sequence_fields) = &mut renamed_sequence_fields {
-                            rename_in_keys(sequence_fields, name, &new_name);
-                        } else {
-                            let core_options = new_schema.core_options();
-                            let sequence_fields = core_options.sequence_fields();
-                            if sequence_fields.contains(&name) {
-                                let mut sequence_fields = sequence_fields
-                                    .into_iter()
-                                    .map(str::to_owned)
-                                    .collect::<Vec<_>>();
-                                rename_in_keys(&mut sequence_fields, name, &new_name);
-                                renamed_sequence_fields = Some(sequence_fields);
-                            }
+                    fields[idx].name = new_name.clone();
+                    if !top_level {
+                        if owner.len() == 1 {
+                            renamed_collections.insert(name.to_owned());
                         }
-                        // Preserve the spelling of renamed entries that still resolve to the same field.
-                        if let Some(value) = new_schema.options.get(SEQUENCE_FIELD_OPTION) {
-                            let entries = renamed_sequence_entries.get_or_insert_with(|| {
-                                value.split(',').map(str::to_owned).collect()
-                            });
-                            rename_in_keys(entries, name, &new_name);
+                        continue;
+                    }
+                    if let Some(sequence_fields) = &mut renamed_sequence_fields {
+                        rename_in_keys(sequence_fields, name, &new_name);
+                    } else {
+                        let core_options = new_schema.core_options();
+                        let sequence_fields = core_options.sequence_fields();
+                        if sequence_fields.contains(&name) {
+                            let mut sequence_fields = sequence_fields
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>();
+                            rename_in_keys(&mut sequence_fields, name, &new_name);
+                            renamed_sequence_fields = Some(sequence_fields);
                         }
                     }
-                    fields[idx] = fields[idx].clone().with_name(new_name.clone());
+                    // Preserve the spelling of renamed entries that still resolve to the same field.
+                    if let Some(value) = new_schema.options.get(SEQUENCE_FIELD_OPTION) {
+                        let entries = renamed_sequence_entries
+                            .get_or_insert_with(|| value.split(',').map(str::to_owned).collect());
+                        rename_in_keys(entries, name, &new_name);
+                    }
                     key_renames.insert(name.to_string(), new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
                     // Keep parsed names through the whole ALTER. A temporary name may
@@ -671,12 +699,17 @@ impl TableSchema {
                     rename_field_scoped_options(&mut new_schema.options, name, &new_name);
                 }
                 SchemaChange::DropColumn { field_names } => {
-                    let name = top_level_field(&field_names)?;
-                    let idx =
-                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
+                    let (fields, name) = column_parent(&mut fields, &field_names)?;
+                    let idx = column_index(fields, name, &field_names)?;
+                    if field_names.len() > 1 {
+                        if fields.len() == 1 {
+                            return Err(crate::Error::Unsupported {
+                                message: "Cannot drop all fields in table".to_string(),
+                            });
+                        }
+                        fields.remove(idx);
+                        continue;
+                    }
                     if new_schema.partition_keys.iter().any(|k| k == name)
                         || new_schema.primary_keys.iter().any(|k| k == name)
                     {
@@ -764,116 +797,112 @@ impl TableSchema {
                     new_data_type,
                     keep_nullability,
                 } => {
-                    let name = top_level_field(&field_names)?;
-                    // Existing partitions, bucket assignment, and key encoding
-                    // were all written with the old key type.
-                    if new_schema.partition_keys.iter().any(|k| k == name) {
-                        return Err(crate::Error::Unsupported {
-                            message: format!("Cannot update partition column: [{name}]"),
-                        });
-                    }
-                    if new_schema.primary_keys.iter().any(|k| k == name) {
-                        return Err(crate::Error::Unsupported {
-                            message: "Cannot update primary key".to_string(),
-                        });
-                    }
-                    assert_not_updating_primary_key_index_column(self, name, "update type of")?;
-                    let idx =
-                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
-                    let old = &fields[idx];
-                    assert_not_updating_bucket_key_column(
-                        &old_bucket_key_field_ids,
-                        old,
-                        "update type of",
-                    )?;
-                    // Mirrors Java `assertNotChangingBlobColumnType`: BLOB
-                    // columns use a dedicated storage layout that other types
-                    // cannot be converted to or from.
-                    if old.data_type().is_blob_file_field() || new_data_type.is_blob_file_field() {
-                        return Err(crate::Error::Unsupported {
-                            message: format!(
-                                "Cannot change column type involving BLOB: [{name}] {:?} -> {new_data_type:?}",
-                                old.data_type()
-                            ),
-                        });
-                    }
-                    let target = if keep_nullability {
-                        new_data_type.copy_with_nullable(old.data_type().is_nullable())?
-                    } else {
-                        assert_nullability_change(
-                            old.data_type().is_nullable(),
-                            new_data_type.is_nullable(),
-                            name,
-                            disable_null_to_not_null,
+                    let name = field_names.join(".");
+                    if field_names.len() == 1 {
+                        let name = name.as_str();
+                        // Existing partitions, bucket assignment, and key encoding
+                        // were all written with the old key type.
+                        if new_schema.partition_keys.iter().any(|k| k == name) {
+                            return Err(crate::Error::Unsupported {
+                                message: format!("Cannot update partition column: [{name}]"),
+                            });
+                        }
+                        if new_schema.primary_keys.iter().any(|k| k == name) {
+                            return Err(crate::Error::Unsupported {
+                                message: "Cannot update primary key".to_string(),
+                            });
+                        }
+                        assert_not_updating_primary_key_index_column(self, name, "update type of")?;
+                        let idx = column_index(&fields, name, &field_names)?;
+                        let old = &fields[idx];
+                        assert_not_updating_bucket_key_column(
+                            &old_bucket_key_field_ids,
+                            old,
+                            "update type of",
                         )?;
-                        new_data_type
-                    };
-                    // Existing data files keep the old schema; the read path
-                    // casts old columns to the new type, so the change must be
-                    // both a supported Paimon cast and executable by arrow.
-                    let arrow_castable = arrow_cast::can_cast_types(
-                        &crate::arrow::paimon_type_to_arrow(old.data_type())?,
-                        &crate::arrow::paimon_type_to_arrow(&target)?,
-                    );
-                    if !supports_column_cast(old.data_type(), &target, allow_explicit_cast)
-                        || !arrow_castable
-                    {
-                        return Err(crate::Error::Unsupported {
-                            message: format!(
-                                "Column type {name}[{:?}] cannot be converted to {target:?} without losing information.",
-                                old.data_type()
-                            ),
-                        });
+                        // Mirrors Java `assertNotChangingBlobColumnType`: BLOB
+                        // columns use a dedicated storage layout that other types
+                        // cannot be converted to or from.
+                        if old.data_type().is_blob_file_field()
+                            || new_data_type.is_blob_file_field()
+                        {
+                            return Err(crate::Error::Unsupported {
+                                message: format!(
+                                    "Cannot change column type involving BLOB: [{name}] {:?} -> {new_data_type:?}",
+                                    old.data_type()
+                                ),
+                            });
+                        }
                     }
-                    let updated = old.clone().with_data_type(target);
-                    if updated.default_value().is_some()
-                        && !old.data_type().equals_ignore_nullable(updated.data_type())
-                    {
-                        crate::table::validate_default_value(&updated)?;
-                    }
-                    fields[idx] = updated;
+                    let field = update_column_type(&mut fields, &field_names, |source| {
+                        let target = if keep_nullability {
+                            new_data_type.copy_with_nullable(source.is_nullable())?
+                        } else {
+                            assert_nullability_change(
+                                source.is_nullable(),
+                                new_data_type.is_nullable(),
+                                &name,
+                                disable_null_to_not_null,
+                            )?;
+                            new_data_type
+                        };
+                        if !crate::spec::supports_cast(source, &target, allow_explicit_cast)
+                            || !crate::arrow::nested_evolution::supports_column_cast(
+                                source, &target,
+                            )
+                        {
+                            return Err(crate::Error::Unsupported {
+                                message: format!("Column type {name}[{source:?}] cannot be converted to {target:?} without losing information."),
+                            });
+                        }
+                        Ok(target)
+                    })?;
+                    // Java validates the enclosing field even for an equivalent
+                    // type. UpdateColumnNullability is a separate operation.
+                    crate::table::validate_default_value(field)?;
                 }
                 SchemaChange::UpdateColumnNullability {
                     field_names,
                     new_nullability,
                 } => {
-                    let name = top_level_field(&field_names)?;
-                    // Key nullability is selected at create time by the immutable
-                    // primary-key.nullable option, not by ALTER COLUMN.
-                    if new_nullability && new_schema.primary_keys.iter().any(|k| k == name) {
+                    if new_nullability
+                        && field_names.len() == 1
+                        && new_schema.primary_keys.contains(&field_names[0])
+                    {
                         return Err(crate::Error::Unsupported {
                             message: "Cannot change nullability of primary key".to_string(),
                         });
                     }
-                    let idx =
-                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
-                    let old = &fields[idx];
-                    assert_nullability_change(
-                        old.data_type().is_nullable(),
-                        new_nullability,
-                        name,
-                        disable_null_to_not_null,
-                    )?;
-                    let target = old.data_type().copy_with_nullable(new_nullability)?;
-                    fields[idx] = old.clone().with_data_type(target);
+                    update_column_type(&mut fields, &field_names, |source| {
+                        assert_nullability_change(
+                            source.is_nullable(),
+                            new_nullability,
+                            &field_names.join("."),
+                            disable_null_to_not_null,
+                        )?;
+                        source.copy_with_nullable(new_nullability)
+                    })?;
                 }
                 SchemaChange::UpdateColumnComment {
                     field_names,
                     new_comment,
                 } => {
-                    let name = top_level_field(&field_names)?;
-                    let idx =
-                        field_index(&fields, name).ok_or_else(|| crate::Error::ColumnNotExist {
-                            full_name: full_name.to_string(),
-                            column: name.to_string(),
-                        })?;
-                    fields[idx] = fields[idx].clone().with_description(Some(new_comment));
+                    if let Some(comment) = new_comment.as_deref().filter(|s| is_column_directive(s))
+                    {
+                        return Err(crate::Error::ConfigInvalid {
+                            message: format!("Should not alter existing field's type through column directives: {comment}"),
+                        });
+                    }
+                    let (field, _) = column_mut(&mut fields, &field_names)?;
+                    field.description = new_comment;
+                }
+                SchemaChange::UpdateColumnDefaultValue {
+                    field_names,
+                    new_default_value,
+                } => {
+                    let (field, _) = column_mut(&mut fields, &field_names)?;
+                    field.default_value = new_default_value;
+                    crate::table::validate_default_value(field)?;
                 }
                 SchemaChange::UpdateColumnPosition { column_move } => {
                     apply_move(&mut fields, &column_move, full_name)?;
@@ -936,6 +965,22 @@ impl TableSchema {
                 return Err(crate::Error::ConfigInvalid {
                     message: "Renaming columns would bind a primary key to a different field."
                         .into(),
+                });
+            }
+        }
+        // SchemaValidation.validateFieldsPrefix sees the final ALTER result.
+        // Do not reject unrelated options from older tables.
+        for name in renamed_collections {
+            if name != "default-aggregate-function"
+                && field_index(&fields, &name).is_none()
+                && new_schema.options.keys().any(|key| {
+                    key.strip_prefix("fields.")
+                        .and_then(|rest| rest.split('.').next())
+                        .is_some_and(|names| names.split(',').any(|field| field == name))
+                })
+            {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("Field {name} can not be found in table schema."),
                 });
             }
         }
@@ -1051,10 +1096,16 @@ fn validate_no_reserved_field_names(fields: &[DataField]) -> crate::Result<()> {
     Ok(())
 }
 
-fn validate_non_blank_field_names(
-    fields: &[DataField],
-    previous_fields: &[DataField],
-) -> crate::Result<()> {
+fn validate_field_name(name: &str) -> crate::Result<()> {
+    if is_java_whitespace_only(name) {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Field names must contain at least one non-whitespace character.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_field_names(fields: &[DataField], previous_fields: &[DataField]) -> crate::Result<()> {
     if fields == previous_fields {
         return Ok(());
     }
@@ -1063,14 +1114,16 @@ fn validate_non_blank_field_names(
         .iter()
         .map(|field| (field.id(), field))
         .collect();
+    let mut names = HashSet::with_capacity(fields.len());
     for field in fields {
-        let previous = previous_by_id.remove(&field.id());
-        if is_java_whitespace_only(field.name())
-            && previous.is_none_or(|old| old.name() != field.name())
-        {
+        if !names.insert(field.name()) {
             return Err(crate::Error::ConfigInvalid {
-                message: "Field names must contain at least one non-whitespace character.".into(),
+                message: format!("Duplicate field name '{}' in ROW.", field.name()),
             });
+        }
+        let previous = previous_by_id.remove(&field.id());
+        if previous.is_none_or(|old| old.name() != field.name()) {
+            validate_field_name(field.name())?;
         }
         validate_nested_field_names(field.data_type(), previous.map(DataField::data_type))?;
     }
@@ -1087,7 +1140,7 @@ fn validate_nested_field_names(
                 Some(DataType::Row(previous)) => previous.fields(),
                 _ => &[],
             };
-            validate_non_blank_field_names(row.fields(), previous_fields)
+            validate_field_names(row.fields(), previous_fields)
         }
         DataType::Array(array) => {
             let previous_element = match previous_type {
@@ -1117,40 +1170,105 @@ fn validate_nested_field_names(
     }
 }
 
-// A collection cast must also be valid for its elements. Arrow alone cannot
-// distinguish all TIME precisions or verify that a ROW keeps its field IDs.
-fn supports_column_cast(from: &DataType, to: &DataType, allow_explicit: bool) -> bool {
-    if !crate::spec::supports_cast(from, to, allow_explicit) {
-        return false;
-    }
-    let compatible = |a, b| supports_column_cast(a, b, allow_explicit);
-    match (from, to) {
-        (DataType::Time(a), DataType::Time(b)) => a.precision() == b.precision(),
-        (DataType::Row(_), DataType::Row(_)) => from.equals_ignore_nullable(to),
-        (DataType::Array(a), DataType::Array(b)) => compatible(a.element_type(), b.element_type()),
-        (DataType::Multiset(a), DataType::Multiset(b)) => {
-            compatible(a.element_type(), b.element_type())
-        }
-        (DataType::Map(a), DataType::Map(b)) => {
-            compatible(a.key_type(), b.key_type()) && compatible(a.value_type(), b.value_type())
-        }
-        _ => true,
+fn is_column_directive(comment: &str) -> bool {
+    let s = java_trim(comment);
+    s.starts_with("__VECTOR") || s.starts_with("__BLOB") || s.starts_with("__VIDEO")
+}
+
+fn missing_column(path: &[String]) -> crate::Error {
+    crate::Error::ColumnNotExist {
+        full_name: String::new(),
+        column: path.join("."),
     }
 }
 
-/// Extract the single top-level column name from a `field_names` path.
-///
-/// Nested struct field paths (length > 1) are not yet supported.
-fn top_level_field(field_names: &[String]) -> crate::Result<&str> {
-    match field_names {
-        [name] => Ok(name.as_str()),
-        [] => Err(crate::Error::ConfigInvalid {
+fn column_index(fields: &[DataField], name: &str, path: &[String]) -> crate::Result<usize> {
+    field_index(fields, name).ok_or_else(|| missing_column(path))
+}
+
+/// Follow a path to a field's containing ROW, preserving wrappers and IDs.
+/// ARRAY and MAP each consume one placeholder step, conventionally "element" and "value".
+fn column_parent<'a, 'b>(
+    fields: &'a mut Vec<DataField>,
+    path: &'b [String],
+) -> crate::Result<(&'a mut Vec<DataField>, &'b str)> {
+    let Some((name, parents)) = path.split_last() else {
+        return Err(crate::Error::ConfigInvalid {
             message: "Schema change has empty fieldNames".to_string(),
-        }),
-        _ => Err(crate::Error::Unsupported {
-            message: format!("Altering nested struct fields is not supported yet: {field_names:?}"),
-        }),
+        });
+    };
+    if parents.is_empty() {
+        return Ok((fields, name));
     }
+    let (field, depth) = column_mut(fields, parents)?;
+    match collection_type_mut(&mut field.typ, depth) {
+        DataType::Row(row) => Ok((&mut row.fields, name)),
+        _ => Err(missing_column(path)),
+    }
+}
+
+/// Resolve the last named field and the number of collection steps after it.
+/// Java attaches comments and defaults to the field, while type and nullability
+/// changes descend through any remaining ARRAY elements or MAP values.
+fn column_mut<'a>(
+    mut fields: &'a mut [DataField],
+    path: &[String],
+) -> crate::Result<(&'a mut DataField, usize)> {
+    if path.is_empty() {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Schema change has empty fieldNames".to_string(),
+        });
+    }
+    let mut pos = 0;
+    loop {
+        let idx = column_index(fields, &path[pos], &path[..=pos])?;
+        let field = &mut fields[idx];
+        pos += 1;
+        let start = pos;
+        let mut typ = field.data_type();
+        // NestedColumnModifier uses the type to interpret each placeholder.
+        // A MAP step always selects the value, regardless of its spelling.
+        while pos < path.len() {
+            typ = match typ {
+                DataType::Array(array) => array.element_type(),
+                DataType::Map(map) => map.value_type(),
+                DataType::Row(_) => break,
+                _ => return Err(missing_column(&path[..=pos])),
+            };
+            pos += 1;
+        }
+        let depth = pos - start;
+        if pos == path.len() {
+            return Ok((field, depth));
+        }
+        let DataType::Row(row) = collection_type_mut(&mut field.typ, depth) else {
+            unreachable!("only ROWs contain named fields")
+        };
+        fields = &mut row.fields;
+    }
+}
+
+fn collection_type_mut(mut typ: &mut DataType, depth: usize) -> &mut DataType {
+    for _ in 0..depth {
+        typ = match typ {
+            DataType::Array(array) => &mut array.element_type,
+            DataType::Map(map) => &mut map.value_type,
+            _ => unreachable!("collection steps checked by column_mut"),
+        };
+    }
+    typ
+}
+
+/// Unlike ADD or DROP, a type change can end at a collection element itself.
+fn update_column_type<'a>(
+    fields: &'a mut [DataField],
+    path: &[String],
+    update: impl FnOnce(&DataType) -> crate::Result<DataType>,
+) -> crate::Result<&'a DataField> {
+    let (field, depth) = column_mut(fields, path)?;
+    let typ = collection_type_mut(&mut field.typ, depth);
+    *typ = update(typ)?;
+    Ok(field)
 }
 
 /// Index of the field with the given name, if any.
@@ -1346,7 +1464,7 @@ fn vector_directive(
     data_type: &DataType,
     comment: Option<&str>,
 ) -> crate::Result<Option<(DataType, Option<String>)>> {
-    let Some(comment) = comment.map(str::trim).filter(|s| s.starts_with("__VECTOR")) else {
+    let Some(comment) = comment.map(java_trim).filter(|s| s.starts_with("__VECTOR")) else {
         return Ok(None);
     };
     let invalid = || crate::Error::ConfigInvalid {
@@ -1358,8 +1476,7 @@ fn vector_directive(
         .strip_prefix("__VECTOR_FIELD;")
         .ok_or_else(invalid)?;
     let (dim, description) = spec.split_once(';').unwrap_or((spec, ""));
-    let dim = dim
-        .trim()
+    let dim = java_trim(dim)
         .parse::<i32>()
         .ok()
         .filter(|n| *n > 0)
@@ -1376,7 +1493,7 @@ fn vector_directive(
         dim as u32,
         array.element_type().clone(),
     )?;
-    let description = description.trim();
+    let description = java_trim(description);
     Ok(Some((
         DataType::Vector(vector),
         (!description.is_empty()).then(|| description.to_string()),
@@ -1394,7 +1511,7 @@ fn parse_blob_comment_directive(
     let Some(comment) = comment else {
         return Ok(None);
     };
-    let comment = comment.trim();
+    let comment = java_trim(comment);
     if !comment.starts_with("__BLOB") && !comment.starts_with("__VIDEO") {
         return Ok(None);
     }
@@ -1410,7 +1527,7 @@ fn parse_blob_comment_directive(
     let real_comment = if comment.len() == marker.len() {
         None
     } else {
-        let real_comment = comment[marker.len() + 1..].trim();
+        let real_comment = java_trim(&comment[marker.len() + 1..]);
         (!real_comment.is_empty()).then(|| real_comment.to_string())
     };
     Ok(Some(BlobCommentDirective {
@@ -1646,7 +1763,7 @@ pub const ROW_KIND_FIELD_ID: i32 = i32::MAX - 4;
 
 /// A field in a Paimon table schema.
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Hash, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct DataField {
     id: i32,
     name: String,
@@ -1803,7 +1920,7 @@ impl Schema {
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
         // Deserialized schemas may not have gone through Schema::new.
-        validate_non_blank_field_names(self.fields(), &[])?;
+        validate_field_names(self.fields(), &[])?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1835,7 +1952,7 @@ impl Schema {
                 ),
             });
         }
-        validate_non_blank_field_names(fields, previous_fields)?;
+        validate_field_names(fields, previous_fields)?;
         validate_no_reserved_field_names(fields)?;
         super::generated_column::validate_schema(fields, options)?;
         Self::validate_key_field_types(fields, partition_keys, primary_keys, options)?;
@@ -3222,6 +3339,541 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn alter_column_metadata_validates_defaults_and_preserves_other_attributes() {
+        use crate::spec::SchemaChange;
+
+        let schema = Schema::builder()
+            .column("n", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let original = TableSchema::new(0, &schema);
+        let set = |value| SchemaChange::update_column_default_value("n".into(), value);
+        let comment = |text: &str| SchemaChange::update_column_comment("n".into(), text.into());
+        let changed = original
+            .apply_changes(vec![comment("count"), set(Some("42".into()))])
+            .unwrap();
+        assert_eq!(changed.fields[0].description(), Some("count"));
+        assert_eq!(changed.fields[0].default_value(), Some("42"));
+        let cleared = changed
+            .apply_changes(vec![SchemaChange::UpdateColumnComment {
+                field_names: vec!["n".into()],
+                new_comment: None,
+            }])
+            .unwrap();
+        assert_eq!(cleared.fields[0].description(), None);
+        assert_eq!(cleared.fields[0].default_value(), Some("42"));
+        assert_eq!(
+            cleared.apply_changes(vec![set(None)]).unwrap().fields,
+            original.fields
+        );
+
+        assert!(changed
+            .apply_changes(vec![comment("bad"), set(Some("oops".into()))])
+            .is_err());
+        assert_eq!(changed.fields[0].description(), Some("count"));
+        for directive in [
+            "__BLOB_FIELD",
+            "__VECTOR_FIELD;3",
+            "__VIDEO_FRAME_FIELD",
+            "\u{0001}__BLOB_FIELD",
+        ] {
+            assert!(changed.apply_changes(vec![comment(directive)]).is_err());
+        }
+        let text = "\u{00a0}__BLOB_FIELD";
+        let updated = changed.apply_changes(vec![comment(text)]).unwrap();
+        assert_eq!(updated.fields[0].description(), Some(text));
+    }
+
+    #[test]
+    fn alter_collection_metadata_belongs_to_the_last_named_field() {
+        use crate::spec::SchemaChange;
+
+        let int = DataType::Int(IntType::new());
+        for (typ, step, literal) in [
+            (
+                DataType::Array(ArrayType::new(int.clone())),
+                "element",
+                "[7]",
+            ),
+            (
+                DataType::Map(MapType::new(int.clone(), int.clone())),
+                "value",
+                "{2 -> 3}",
+            ),
+        ] {
+            let schema = Schema::builder().column("v", typ).build().unwrap();
+            let original = TableSchema::new(0, &schema);
+            let path = vec!["v".into(), step.to_string()];
+            let set = |value| SchemaChange::UpdateColumnDefaultValue {
+                field_names: path.clone(),
+                new_default_value: value,
+            };
+            let changed = original
+                .apply_changes(vec![
+                    SchemaChange::update_columns_comment(path.clone(), "items".into()),
+                    set(Some(literal.into())),
+                ])
+                .unwrap();
+            assert_eq!(changed.fields[0].description(), Some("items"));
+            assert_eq!(changed.fields[0].default_value(), Some(literal));
+            // Validate against the entire container, not the INT element.
+            assert!(original.apply_changes(vec![set(Some("7".into()))]).is_err());
+            let cleared = changed
+                .apply_changes(vec![
+                    SchemaChange::UpdateColumnComment {
+                        field_names: path.clone(),
+                        new_comment: None,
+                    },
+                    set(None),
+                ])
+                .unwrap();
+            assert_eq!(cleared.fields, original.fields);
+        }
+    }
+
+    #[test]
+    fn alter_map_null_default_survives_value_type_change_until_cleared() {
+        use crate::spec::{BigIntType, SchemaChange};
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(int.clone(), int.clone()));
+        let schema = Schema::builder().column("v", map).build().unwrap();
+        let path = vec!["v".into(), "VALUE".into()];
+        let set = |value| SchemaChange::UpdateColumnDefaultValue {
+            field_names: path.clone(),
+            new_default_value: value,
+        };
+        let bigint = DataType::BigInt(BigIntType::new());
+        let changed = TableSchema::new(0, &schema)
+            .apply_changes(vec![
+                set(Some("NULL".into())),
+                SchemaChange::UpdateColumnType {
+                    field_names: path.clone(),
+                    new_data_type: bigint.clone(),
+                    keep_nullability: true,
+                },
+            ])
+            .unwrap();
+        let field = &changed.fields[0];
+        assert_eq!(field.data_type(), &DataType::Map(MapType::new(int, bigint)));
+        assert_eq!(field.default_value(), Some("NULL"));
+        assert!(crate::table::column_default_value(field)
+            .unwrap()
+            .unwrap()
+            .is_null(0));
+        let cleared = changed.apply_changes(vec![set(None)]).unwrap();
+        assert_eq!(cleared.fields[0].default_value(), None);
+    }
+
+    #[test]
+    fn alter_nested_requires_valid_rows_at_each_step() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let n = DataField::new(1, "n".into(), int.clone());
+        let row = DataType::Row(RowType::new(vec![n.clone()]));
+        let schema = Schema::builder().column("v", row.clone()).build().unwrap();
+        let table = TableSchema::new(0, &schema);
+        let add = |name: &str, data_type| SchemaChange::AddColumn {
+            field_names: vec!["v".into(), name.into()],
+            data_type,
+            comment: None,
+            column_move: None,
+        };
+        let rename = |from: &str, to: &str| SchemaChange::RenameColumn {
+            field_names: vec!["v".into(), from.into()],
+            new_name: to.into(),
+        };
+        for change in [add(" ", int.clone()), rename("n", " ")] {
+            assert!(table.apply_changes(vec![change, rename(" ", "m")]).is_err());
+        }
+        // The same name in two different ROWs is legal.
+        table.apply_changes(vec![add("child", row)]).unwrap();
+        let duplicate = DataType::Row(RowType::new(vec![
+            n,
+            DataField::new(2, "n".into(), int.clone()),
+        ]));
+        for typ in [
+            DataType::Array(ArrayType::new(duplicate.clone())),
+            DataType::Multiset(MultisetType::new(duplicate.clone())),
+            DataType::Map(MapType::new(duplicate.clone(), int.clone())),
+            DataType::Map(MapType::new(int, duplicate)),
+        ] {
+            let drop = SchemaChange::DropColumn {
+                field_names: vec!["v".into(), "child".into()],
+            };
+            assert!(matches!(table.apply_changes(vec![add("child", typ), drop]),
+                Err(crate::Error::ConfigInvalid { message }) if message.contains("Duplicate field name")));
+        }
+    }
+
+    #[test]
+    fn nested_type_change_revalidates_legacy_defaults_even_for_the_same_type() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let row = DataType::Row(RowType::new(vec![DataField::new(
+            1,
+            "n".into(),
+            int.clone(),
+        )]));
+        let schema = Schema::builder().column("v", row).build().unwrap();
+        let mut json = serde_json::to_value(TableSchema::new(0, &schema)).unwrap();
+        json["fields"][0]["type"]["fields"][0]["defaultValue"] = serde_json::json!("oops");
+        let table: TableSchema = serde_json::from_value(json).unwrap();
+        let path = vec!["v".into(), "n".into()];
+        let change = SchemaChange::UpdateColumnType {
+            field_names: path.clone(),
+            new_data_type: int,
+            keep_nullability: true,
+        };
+        assert!(
+            matches!(table.apply_changes(vec![change]), Err(crate::Error::DataInvalid { message, .. }) if message.contains("oops"))
+        );
+        table
+            .apply_changes(vec![SchemaChange::update_columns_nullability(path, true)])
+            .unwrap();
+    }
+
+    #[test]
+    fn collection_paths_follow_the_type_and_rename_the_last_named_field() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let string = DataType::VarChar(VarCharType::string_type());
+        let row = |typ| DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), typ)]));
+        let items = |typ| {
+            DataType::Array(ArrayType::new(DataType::Map(MapType::new(
+                int.clone(),
+                row(typ),
+            ))))
+        };
+        let schema = Schema::builder()
+            .column("v", items(int.clone()))
+            .build()
+            .unwrap();
+        for (element, value) in [("ELEMENT", "VALUE"), ("item", "values")] {
+            let mut path = vec!["v".into(), element.into(), value.into()];
+            let rename = SchemaChange::RenameColumn {
+                field_names: path.clone(),
+                new_name: "x".into(),
+            };
+            path.push("n".into());
+            let changed = TableSchema::new(0, &schema)
+                .apply_changes(vec![
+                    SchemaChange::UpdateColumnType {
+                        field_names: path,
+                        new_data_type: string.clone(),
+                        keep_nullability: true,
+                    },
+                    rename,
+                ])
+                .unwrap();
+            assert_eq!(changed.fields[0].name(), "x");
+            assert_eq!(changed.fields[0].data_type(), &items(string.clone()));
+        }
+    }
+
+    #[test]
+    fn collection_rename_does_not_rewrite_top_level_options() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(
+            DataType::VarChar(VarCharType::string_type())
+                .copy_with_nullable(false)
+                .unwrap(),
+            int.clone(),
+        ));
+        for (ty, step, suffix, value) in [
+            (map, "value", "map.storage-layout", "shared-shredding"),
+            (
+                DataType::Array(ArrayType::new(int)),
+                "element",
+                "distinct",
+                "true",
+            ),
+        ] {
+            let key = format!("fields.v.{suffix}");
+            let schema = Schema::builder()
+                .column("v", ty)
+                .option(&key, value)
+                .build()
+                .unwrap();
+            let table = TableSchema::new(0, &schema);
+            let rename = |target: &str| SchemaChange::RenameColumn {
+                field_names: vec!["v".into(), step.into()],
+                new_name: target.into(),
+            };
+            assert!(matches!(
+                table.apply_changes(vec![rename("v")]),
+                Err(crate::Error::ColumnAlreadyExist { .. })
+            ));
+            assert!(
+                matches!(table.apply_changes(vec![rename("x")]), Err(crate::Error::ConfigInvalid { message }) if message.contains("Field v"))
+            );
+            assert!(matches!(
+                table.apply_changes(vec![SchemaChange::rename_column("v".into(), "v".into())]),
+                Err(crate::Error::ColumnAlreadyExist { .. })
+            ));
+            let mut bare = table.clone();
+            bare.options = HashMap::from([("fields.v".into(), "true".into())]);
+            assert!(matches!(
+                bare.apply_changes(vec![rename("x")]),
+                Err(crate::Error::ConfigInvalid { .. })
+            ));
+            let direct = table
+                .apply_changes(vec![SchemaChange::rename_column("v".into(), "x".into())])
+                .unwrap();
+            assert_eq!(direct.options()[&format!("fields.x.{suffix}")], value);
+            let temporary = table
+                .apply_changes(vec![
+                    rename(" "),
+                    SchemaChange::rename_column(" ".into(), "v".into()),
+                ])
+                .unwrap();
+            assert_eq!(temporary.fields(), table.fields());
+            let changed = table
+                .apply_changes(vec![rename("x"), SchemaChange::remove_option(key)])
+                .unwrap();
+            assert_eq!(changed.fields()[0].name(), "x");
+        }
+    }
+
+    #[test]
+    fn alter_nested_reports_first_missing_field_with_its_parents() {
+        use crate::spec::SchemaChange;
+
+        let int = DataType::Int(IntType::new());
+        let row = DataType::Row(RowType::new(vec![DataField::new(
+            1,
+            "value".into(),
+            int.clone(),
+        )]));
+        let schema = Schema::builder().column("v", row).build().unwrap();
+        let table = TableSchema::new(0, &schema);
+        let changed = table
+            .apply_changes(vec![SchemaChange::update_columns_comment(
+                vec!["v".into(), "value".into()],
+                "child".into(),
+            )])
+            .unwrap();
+        let DataType::Row(row) = changed.fields[0].data_type() else {
+            panic!()
+        };
+        assert_eq!(row.fields()[0].description(), Some("child"));
+        assert_eq!(changed.fields[0].description(), None);
+
+        let path = vec!["v".into(), "invalid".into(), "n".into()];
+        for change in [
+            SchemaChange::UpdateColumnType {
+                field_names: path.clone(),
+                new_data_type: int,
+                keep_nullability: true,
+            },
+            SchemaChange::update_columns_comment(path.clone(), "missing".into()),
+            SchemaChange::DropColumn { field_names: path },
+        ] {
+            assert!(matches!(table.apply_changes(vec![change]),
+                Err(crate::Error::ColumnNotExist { column, .. }) if column == "v.invalid"
+            ));
+        }
+    }
+
+    #[test]
+    fn alter_decimal_default_preserves_overflow_but_rejects_invalid_text() {
+        use crate::spec::{DecimalType, SchemaChange};
+        use arrow_array::cast::AsArray;
+
+        let decimal = DataType::Decimal(DecimalType::new(3, 1).unwrap());
+        let schema = Schema::builder()
+            .column("n", decimal.clone())
+            .column("items", DataType::Array(ArrayType::new(decimal)))
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let set = |name: &str, value: &str| {
+            SchemaChange::update_column_default_value(name.into(), Some(value.into()))
+        };
+        let changed = table
+            .apply_changes(vec![set("n", "999.9"), set("items", "[999.9]")])
+            .unwrap();
+        assert_eq!(changed.fields[0].default_value(), Some("999.9"));
+        let value = |index| {
+            crate::table::column_default_value(&changed.fields[index])
+                .unwrap()
+                .unwrap()
+        };
+        assert!(value(0).is_null(0));
+        assert!(value(1).as_list::<i32>().values().is_null(0));
+        assert!(table.apply_changes(vec![set("n", "invalid")]).is_err());
+        assert!(table
+            .apply_changes(vec![set("items", "[invalid]")])
+            .is_err());
+    }
+
+    #[test]
+    fn alter_nested_columns_keeps_ids_and_collection_wrappers() {
+        use crate::spec::{BigIntType, SchemaChange};
+        let int = DataType::Int(IntType::new());
+        let row = DataType::Row(RowType::new(vec![DataField::new(
+            1,
+            "n".into(),
+            int.clone(),
+        )]));
+        let map = DataType::Map(MapType::with_nullable(false, int.clone(), row));
+        let schema = Schema::builder()
+            .column("n", int.clone())
+            .column("items", DataType::Array(ArrayType::new(map)))
+            .column("numbers", DataType::Array(ArrayType::new(int.clone())))
+            .option("alter-column-null-to-not-null.disabled", "TrUe")
+            .build()
+            .unwrap();
+        let original = TableSchema::new(0, &schema);
+        let path = |name: &str| {
+            vec![
+                "items".into(),
+                "element".into(),
+                "value".into(),
+                name.to_string(),
+            ]
+        };
+        let mut changed = original
+            .apply_changes(vec![
+                SchemaChange::RenameColumn {
+                    field_names: path("n"),
+                    new_name: "old".into(),
+                },
+                SchemaChange::AddColumn {
+                    field_names: path("n"),
+                    data_type: int.clone(),
+                    comment: None,
+                    column_move: Some(ColumnMove::move_first("n".into())),
+                },
+                SchemaChange::UpdateColumnDefaultValue {
+                    field_names: path("n"),
+                    new_default_value: Some("7".into()),
+                },
+                SchemaChange::update_columns_comment(path("n"), "child".into()),
+                SchemaChange::UpdateColumnType {
+                    field_names: path("n"),
+                    new_data_type: DataType::BigInt(BigIntType::new()),
+                    keep_nullability: true,
+                },
+                SchemaChange::DropColumn {
+                    field_names: path("old"),
+                },
+                SchemaChange::UpdateColumnType {
+                    field_names: vec!["numbers".into(), "element".into()],
+                    new_data_type: DataType::BigInt(BigIntType::new()),
+                    keep_nullability: false,
+                },
+            ])
+            .unwrap();
+        assert_eq!(changed.fields[0], original.fields[0]);
+        assert_eq!(changed.highest_field_id, original.highest_field_id + 1);
+        let (field, _) = column_mut(&mut changed.fields, &path("n")).unwrap();
+        assert_eq!(field.id(), original.highest_field_id + 1);
+        assert_eq!(field.description(), Some("child"));
+        assert_eq!(field.default_value(), Some("7"));
+        assert_eq!(field.data_type(), &DataType::BigInt(BigIntType::new()));
+        let DataType::Array(items) = changed.fields[1].data_type() else {
+            panic!()
+        };
+        assert!(!items.element_type().is_nullable());
+        assert_eq!(
+            changed.fields[2].data_type(),
+            &DataType::Array(ArrayType::new(DataType::BigInt(BigIntType::new())))
+        );
+        for change in [
+            SchemaChange::DropColumn {
+                field_names: path("n"),
+            },
+            SchemaChange::DropColumn {
+                field_names: path("missing"),
+            },
+            SchemaChange::update_columns_nullability(path("n"), false),
+            SchemaChange::AddColumn {
+                field_names: path("other"),
+                data_type: int,
+                comment: Some("__BLOB_FIELD".into()),
+                column_move: None,
+            },
+        ] {
+            assert!(changed.apply_changes(vec![change]).is_err());
+        }
+    }
+
+    #[test]
+    fn alter_constructed_columns_uses_the_readers_explicit_string_cast() {
+        use crate::spec::SchemaChange;
+        let int = DataType::Int(IntType::new());
+        let string = DataType::VarChar(VarCharType::string_type());
+        for source in [
+            DataType::Row(RowType::new(vec![DataField::new(
+                1,
+                "n".into(),
+                int.clone(),
+            )])),
+            DataType::Array(ArrayType::new(int.clone())),
+            DataType::Map(MapType::new(string.clone(), int.clone())),
+            DataType::Row(RowType::new(vec![DataField::new(
+                1,
+                "shape".into(),
+                DataType::Geometry(crate::spec::GeometryType::new("EPSG:4326").unwrap()),
+            )])),
+        ] {
+            let schema = Schema::builder().column("value", source).build().unwrap();
+            let mut table = TableSchema::new(0, &schema);
+            let change = SchemaChange::update_column_type("value".into(), string.clone());
+            assert_eq!(
+                table.apply_changes(vec![change.clone()]).unwrap().fields[0].data_type(),
+                &string
+            );
+            table.options.insert(
+                crate::spec::DISABLE_EXPLICIT_TYPE_CASTING_OPTION.into(),
+                "TRUE".into(),
+            );
+            assert!(table.apply_changes(vec![change]).is_err());
+        }
+    }
+
+    #[test]
+    fn alter_collections_requires_an_element_or_value_path_and_preserves_map_keys() {
+        use crate::spec::{BigIntType, SchemaChange};
+
+        let int = DataType::Int(IntType::new());
+        let string = DataType::VarChar(VarCharType::string_type());
+        let row = |typ| DataType::Row(RowType::new(vec![DataField::new(1, "n".into(), typ)]));
+        let array = |typ| DataType::Array(ArrayType::new(typ));
+        let map = |key, value| DataType::Map(MapType::new(key, value));
+        let change = |step: &str, new_data_type| SchemaChange::UpdateColumnType {
+            field_names: vec!["v".into(), step.into()],
+            new_data_type,
+            keep_nullability: false,
+        };
+        let table = |typ| TableSchema::new(0, &Schema::builder().column("v", typ).build().unwrap());
+        for (source, step, target) in [
+            (array(row(int.clone())), "element", array(string.clone())),
+            (
+                map(int.clone(), row(int.clone())),
+                "value",
+                map(int.clone(), string.clone()),
+            ),
+        ] {
+            let original = table(source);
+            let whole = SchemaChange::update_column_type("v".into(), target.clone());
+            assert!(original.apply_changes(vec![whole]).is_err());
+            let changed = original
+                .apply_changes(vec![change(step, string.clone())])
+                .unwrap();
+            assert_eq!(changed.fields[0].data_type(), &target);
+        }
+        let whole = SchemaChange::update_column_type("v".into(), map(string, int.clone()));
+        assert!(table(map(row(int.clone()), int.clone()))
+            .apply_changes(vec![whole])
+            .is_err());
+        let nested = table(row(map(int.clone(), int.clone())));
+        let new_map = map(DataType::BigInt(BigIntType::new()), int);
+        assert!(nested.apply_changes(vec![change("n", new_map)]).is_err());
+    }
+
     fn schema_json_with_version(version: Option<i32>) -> serde_json::Value {
         let schema = Schema::builder()
             .column("id", DataType::Int(IntType::new()))
@@ -3409,11 +4061,16 @@ mod tests {
             .column("shapes", nested(geometry("EPSG:4326")))
             .build()
             .unwrap();
-        let change =
-            SchemaChange::update_column_type("shapes".into(), nested(geometry("epsg:4326")));
-        TableSchema::new(0, &schema)
-            .apply_changes(vec![change])
-            .unwrap();
+        // CRS normalization preserves the logical type. Java still requires a
+        // direct MAP -> MAP executor even for an equivalent replacement.
+        let target = nested(geometry("epsg:4326"));
+        let table = TableSchema::new(0, &schema);
+        assert_eq!(table.fields[0].data_type(), &target);
+        let change = SchemaChange::update_column_type("shapes".into(), target);
+        assert!(matches!(
+            table.apply_changes(vec![change]),
+            Err(crate::Error::Unsupported { .. })
+        ));
     }
 
     fn build_vector_index_test_schema(
@@ -5434,6 +6091,69 @@ mod tests {
     }
 
     #[test]
+    fn nested_alter_matches_java_scalar_cast_matrix() {
+        // SchemaManager.generateTableSchema for v.n with explicit casting
+        // enabled and disabled. Targets follow the same order as the sources.
+        // i = implicit, e = explicit only, - = no conversion.
+        let cases = [
+            ("BOOLEAN", "-eeeeeeeeee---------"),
+            ("TINYINT", "eiiiiiiieee---------"),
+            ("SMALLINT", "eeiiiiiieee---------"),
+            ("INT", "eeeiiiiieee-----eeee"),
+            ("BIGINT", "eeeeiiiieee-----eeee"),
+            ("FLOAT", "-eeeeiiieee---------"),
+            ("DOUBLE", "-eeeeeiieee---------"),
+            ("DECIMAL(12,3)", "-eeeeiiieee---------"),
+            ("STRING", "eeeeeeeeieieeeeeeeee"),
+            ("CHAR(8)", "eeeeeeeeiiieeeeeeeee"),
+            ("VARCHAR(8)", "eeeeeeeeieieeeeeeeee"),
+            ("BINARY(8)", "--------eeeiii------"),
+            ("VARBINARY(32)", "--------eeeeii------"),
+            ("BYTES", "--------eeeeii------"),
+            ("DATE", "--------eee-----eeee"),
+            ("TIME(3)", "--------eee-----eeee"),
+            ("TIMESTAMP(3)", "---ee---eee---iiiiii"),
+            ("TIMESTAMP(6)", "---ee---eee---iiiiii"),
+            ("TIMESTAMP(3) WITH LOCAL TIME ZONE", "---ee---eee---eeiiii"),
+            ("TIMESTAMP(6) WITH LOCAL TIME ZONE", "---ee---eee---eeiiii"),
+        ];
+        let types = cases
+            .map(|(name, _)| serde_json::from_value::<DataType>(serde_json::json!(name)).unwrap());
+        for (from, (_, expected)) in types.iter().zip(cases) {
+            assert_eq!(expected.len(), types.len());
+            for disabled in [false, true] {
+                let row = DataType::Row(RowType::new(vec![DataField::new(
+                    1,
+                    "n".into(),
+                    from.clone(),
+                )]));
+                let schema = Schema::builder()
+                    .column("v", row)
+                    .option(
+                        "disable-explicit-type-casting",
+                        if disabled { "TRUE" } else { "false" },
+                    )
+                    .build()
+                    .unwrap();
+                let table = TableSchema::new(0, &schema);
+                for (to, rule) in types.iter().zip(expected.bytes()) {
+                    let change = crate::spec::SchemaChange::UpdateColumnType {
+                        field_names: vec!["v".into(), "n".into()],
+                        new_data_type: to.clone(),
+                        keep_nullability: false,
+                    };
+                    let result = table.apply_changes(vec![change]);
+                    assert_eq!(
+                        result.is_ok(),
+                        rule == b'i' || !disabled && rule == b'e',
+                        "{from} -> {to}, disable-explicit-type-casting={disabled}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_apply_changes_update_column_type_cast_compatibility() {
         let mut table_schema = cast_test_schema(&[]);
         table_schema.fields[0] = table_schema.fields[0]
@@ -5522,6 +6242,13 @@ mod tests {
                     "payloads",
                     DataType::Array(ArrayType::new(DataType::Blob(BlobType::new()))),
                 )
+                .column(
+                    "by_id",
+                    DataType::Map(MapType::new(
+                        DataType::Int(IntType::new()),
+                        DataType::Blob(BlobType::new()),
+                    )),
+                )
                 .option("data-evolution.enabled", "true")
                 .option("row-tracking.enabled", "true")
                 .build()
@@ -5556,6 +6283,16 @@ mod tests {
                     if message.contains("involving BLOB") && message.contains(column)),
                 "expected BLOB type-change rejection for {column}, got {err:?}"
             );
+        }
+        for (column, step) in [("payloads", "element"), ("by_id", "value")] {
+            let change = crate::spec::SchemaChange::UpdateColumnType {
+                field_names: vec![column.into(), step.into()],
+                new_data_type: DataType::VarChar(VarCharType::string_type()),
+                keep_nullability: false,
+            };
+            assert!(matches!(table_schema.apply_changes(vec![change]),
+                Err(crate::Error::Unsupported { message }) if message.contains(&format!("{column}.{step}"))
+            ));
         }
     }
 

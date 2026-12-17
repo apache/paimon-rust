@@ -16,10 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::arrow::build_target_arrow_schema;
 use crate::arrow::format::{
     create_format_reader_with_budget, create_format_writer, FormatReadFields, MosaicPrefetchOptions,
 };
-use crate::arrow::{build_read_arrow_schema, build_target_arrow_schema};
 use crate::io::FileIOBuilder;
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{ArrayType, BinaryRow, DataFileMeta, IntType, MapType, RowType, VarCharType};
@@ -122,7 +122,7 @@ fn expected(input: &RecordBatch, source: &[DataField], target: &[DataField]) -> 
             .unwrap()
         })
         .collect();
-    RecordBatch::try_new(build_read_arrow_schema(target).unwrap(), columns).unwrap()
+    RecordBatch::try_new(build_target_arrow_schema(target).unwrap(), columns).unwrap()
 }
 
 // Avro's native MAP has unordered entries. Compare mappings recursively while
@@ -822,7 +822,7 @@ async fn fallback_does_not_resurrect_omitted_children_inside_retained_rows() {
                 .await
                 .unwrap();
             let actual =
-                concat_batches(&build_read_arrow_schema(&requested).unwrap(), &batches).unwrap();
+                concat_batches(&build_target_arrow_schema(&requested).unwrap(), &batches).unwrap();
             let leaf = if enabled {
                 serde_json::json!({"keep":9,"inner":{},"items":[{}],"attrs":{"a":{}}})
             } else {

@@ -784,6 +784,39 @@ fn timestamp_millis_data_type(data_type: &arrow_schema::DataType) -> arrow_schem
 }
 
 #[cfg(test)]
+fn test_map_array(
+    offsets: Vec<i32>,
+    validities: Vec<bool>,
+    value_nullable: bool,
+    keys: Vec<&str>,
+    values: Vec<Option<i32>>,
+) -> arrow_array::MapArray {
+    use arrow_array::{Array, Int32Array, MapArray, StringArray, StructArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field};
+
+    let entries = StructArray::new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, value_nullable),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Int32Array::from(values)),
+        ],
+        None,
+    );
+    MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        OffsetBuffer::new(offsets.into()),
+        entries,
+        Some(NullBuffer::from(validities)),
+        false,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::FileIOBuilder;

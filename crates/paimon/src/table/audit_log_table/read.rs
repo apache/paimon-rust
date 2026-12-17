@@ -91,7 +91,7 @@ impl<'a> AuditLogRead<'a> {
                 source: None,
             });
         }
-        let audit_schema = crate::arrow::build_read_arrow_schema(&output_read_type)?;
+        let audit_schema = crate::arrow::build_target_arrow_schema(&output_read_type)?;
         let mut read_type: Vec<_> = output_read_type
             .iter()
             .filter(|field| field.id() != ROW_KIND_FIELD_ID)
@@ -143,6 +143,7 @@ impl<'a> AuditLogRead<'a> {
                     predicates: read.data_predicates.clone(),
                     primary_keys: read.table.schema.trimmed_primary_keys(),
                     table_primary_keys: read.table.schema.primary_keys().to_vec(),
+                    delete_not_null_fields: read.table.delete_not_null_fields()?,
                     merge_engine,
                     sequence_fields: core_options
                         .sequence_fields()

@@ -375,7 +375,7 @@ fn new_reader(table: &Table, resources: Option<ResourceContext>) -> Result<KeyVa
 fn new_reader_with_projection(
     table: &Table,
     resources: Option<ResourceContext>,
-    read_type: Vec<DataField>,
+    mut read_type: Vec<DataField>,
 ) -> Result<KeyValueFileReader> {
     let schema = table.schema();
     let options = schema.core_options();
@@ -385,6 +385,12 @@ fn new_reader_with_projection(
         Some(resources) => Arc::new(budget.with_resources(resources.clone()).without_prefetch()),
         None => Arc::new(budget.without_prefetch()),
     };
+    let delete_not_null_fields = table.delete_not_null_fields()?;
+    // Compaction may emit the retained DELETE itself.
+    super::super::kv_file_reader::use_kv_value_fields(
+        &mut read_type,
+        delete_not_null_fields.as_ref(),
+    )?;
     Ok(KeyValueFileReader::new(
         table.file_io().clone(),
         KeyValueReadConfig {
@@ -397,6 +403,7 @@ fn new_reader_with_projection(
             predicates: vec![],
             primary_keys: schema.trimmed_primary_keys(),
             table_primary_keys: schema.primary_keys().to_vec(),
+            delete_not_null_fields,
             merge_engine,
             sequence_fields: options
                 .sequence_fields()

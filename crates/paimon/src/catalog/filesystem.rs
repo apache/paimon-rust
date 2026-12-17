@@ -281,7 +281,7 @@ impl FileSystemCatalog {
             .ok_or_else(|| Error::TableNotExist {
                 full_name: identifier.full_name(),
             })?;
-        Ok((table_path, (*schema).clone()))
+        Ok((table_path, schema.as_ref().clone()))
     }
 
     fn schema_manager(&self, identifier: &Identifier) -> Result<(String, SchemaManager)> {
@@ -3511,15 +3511,27 @@ mod tests {
 
         let nullable_type = table.schema().fields()[0].data_type();
         let non_nullable_type = nullable_type.copy_with_nullable(false).unwrap();
+        // Java rechecks stored defaults for every UpdateColumnType, even
+        // when only nullability changes. Explicit nullability edits still work.
+        for target in [nullable_type, &non_nullable_type] {
+            assert!(catalog
+                .alter_table(
+                    &id,
+                    vec![SchemaChange::update_column_type(
+                        "event_time".into(),
+                        target.clone()
+                    )],
+                    false,
+                )
+                .await
+                .is_err());
+            assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
+        }
         catalog
             .alter_table(
                 &id,
                 vec![
-                    SchemaChange::update_column_type("event_time".into(), nullable_type.clone()),
-                    SchemaChange::update_column_type(
-                        "event_time".into(),
-                        non_nullable_type.clone(),
-                    ),
+                    SchemaChange::update_column_nullability("event_time".into(), false),
                     SchemaChange::update_comment(Some("retain the stored default".into())),
                 ],
                 false,
@@ -4256,6 +4268,37 @@ mod tests {
                 nested_row_field_ids(f.data_type(), ids);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn nested_add_rejects_duplicate_row_names_before_publication() {
+        let catalog = create_memory_catalog();
+        let schema = Schema::builder()
+            .column(
+                "v",
+                DataType::Row(RowType::new(vec![DataField::new(
+                    1,
+                    "n".into(),
+                    DataType::Int(IntType::new()),
+                )])),
+            )
+            .build()
+            .unwrap();
+        let id = setup_table(&catalog, schema).await;
+        let change: SchemaChange = serde_json::from_value(serde_json::json!({
+            "action": "addColumn",
+            "fieldNames": ["v", "child"],
+            "dataType": {"type": "ROW", "fields": [
+                {"id": 0, "name": "x", "type": "INT"},
+                {"id": 1, "name": "x", "type": "STRING"}
+            ]}
+        }))
+        .unwrap();
+        let result = catalog.alter_table(&id, vec![change], false).await;
+        assert!(
+            matches!(result, Err(crate::Error::ConfigInvalid { message }) if message.contains("Duplicate field name 'x'"))
+        );
+        assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
     }
 
     #[tokio::test]
