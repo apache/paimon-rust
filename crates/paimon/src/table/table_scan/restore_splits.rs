@@ -50,7 +50,16 @@ impl RestoreSource {
                 "transported splits do not match the incremental window",
             )
         };
-        let source = if streaming {
+        let source = if streaming && base.table.schema().core_options().latest_delta() {
+            // This batch-only mode uses the streaming split flag. Recheck only
+            // its captured delta, even if a newer snapshot has been published.
+            Self::BatchEvents(
+                crate::table::IncrementalScanMode::Delta
+                    .event_manifest_list(snapshot)
+                    .into_iter()
+                    .collect(),
+            )
+        } else if streaming {
             // Java uses the same wire flag for a checkpoint delta and a
             // combined batch. Check the actual files before applying startup
             // options, even when the checkpoint equals the batch end.
