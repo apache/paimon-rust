@@ -1412,14 +1412,27 @@ impl<'a> CoreOptions<'a> {
     }
 
     pub fn btree_index_fallback_scan_max_size(&self) -> crate::Result<i64> {
-        self.fallback_scan_max_size(BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION)
+        self.non_negative_size(
+            BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION,
+            DEFAULT_GLOBAL_INDEX_FALLBACK_SCAN_MAX_SIZE,
+        )
     }
 
     pub fn bitmap_index_fallback_scan_max_size(&self) -> crate::Result<i64> {
-        self.fallback_scan_max_size(BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION)
+        self.non_negative_size(
+            BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE_OPTION,
+            DEFAULT_GLOBAL_INDEX_FALLBACK_SCAN_MAX_SIZE,
+        )
     }
 
-    fn fallback_scan_max_size(&self, option_name: &'static str) -> crate::Result<i64> {
+    pub(crate) fn row_id_conflict_rewrite_max_size(&self) -> crate::Result<i64> {
+        self.non_negative_size(
+            "data-evolution.row-id-conflict-rewrite.max-size",
+            256 * 1024 * 1024,
+        )
+    }
+
+    fn non_negative_size(&self, option_name: &'static str, default: i64) -> crate::Result<i64> {
         let value = match self.options.get(option_name) {
             Some(raw) => parse_memory_size(raw).ok_or_else(|| crate::Error::DataInvalid {
                 message: format!(
@@ -1428,7 +1441,7 @@ impl<'a> CoreOptions<'a> {
                 ),
                 source: None,
             })?,
-            None => DEFAULT_GLOBAL_INDEX_FALLBACK_SCAN_MAX_SIZE,
+            None => default,
         };
         if value < 0 {
             return Err(crate::Error::DataInvalid {

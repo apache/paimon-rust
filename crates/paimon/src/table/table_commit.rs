@@ -61,6 +61,7 @@ mod global_index_source_check;
 mod index_commit;
 mod rest_lease;
 mod row_id_fields;
+mod row_id_rewrite;
 
 use index_commit::IndexChanges;
 use rest_lease::{CommitLock, Lease};
@@ -222,6 +223,7 @@ pub struct TableCommit {
     row_tracking_enabled: bool,
     data_evolution_enabled: bool,
     deletion_vectors_enabled: bool,
+    row_id_rewrite_limit: i64,
     partition_default_name: String,
     snapshot_properties: Option<HashMap<String, String>>,
     commit_callbacks: Vec<Arc<dyn CommitCallback>>,
@@ -268,6 +270,7 @@ impl TableCommit {
             row_tracking_enabled,
             data_evolution_enabled,
             deletion_vectors_enabled,
+            row_id_rewrite_limit: 0,
             partition_default_name,
             snapshot_properties: None,
             commit_callbacks: Vec::new(),
@@ -1281,6 +1284,7 @@ impl TableCommit {
                         &latest_snapshot,
                         retry_state.as_deref(),
                         check_append_files,
+                        !publication_uncertain,
                     )
                     .await?;
 
@@ -2067,6 +2071,7 @@ impl TableCommit {
         latest_snapshot: &Option<Snapshot>,
         retry_state: Option<&RetryState>,
         check_append_files: bool,
+        allow_rewrite: bool,
     ) -> Result<ResolvedCommit> {
         match plan {
             CommitEntriesPlan::Compact {
@@ -2309,7 +2314,7 @@ impl TableCommit {
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
-                let mut updates = self.row_id_update_candidates(entries, next_row_id);
+                let mut rewritten = None;
                 let base_data_files = if detect_conflicts {
                     // A fast-forward can replace an earlier snapshot in the retry
                     // history. Check retained index coverage against the same
@@ -2321,23 +2326,64 @@ impl TableCommit {
                             .is_none()
                             || !entries.iter().any(deletes_tracked_rows)
                     });
-                    self.detect_commit_conflicts(
-                        latest_snapshot,
-                        retry_state,
-                        entries,
-                        &kind,
-                        *check_from_snapshot,
-                    )
-                    .await?
+                    let base = self
+                        .resolve_conflict_base_entries(latest_snapshot, retry_state, entries)
+                        .await?;
+                    let check = self
+                        .check_commit_conflicts(
+                            latest_snapshot.as_ref(),
+                            &base,
+                            entries,
+                            &kind,
+                            *check_from_snapshot,
+                        )
+                        .await;
+                    if let Err(error) = check {
+                        if !allow_rewrite
+                            || !matches!(error, crate::Error::RowIdExistenceConflict { .. })
+                            || kind != CommitKind::APPEND
+                            || !changelog_entries.is_empty()
+                            || !new_index_entries.is_empty()
+                        {
+                            return Err(error);
+                        }
+                        // Keep the original plan across publication retries. An expanded
+                        // file must never overwrite another writer's intervening rows.
+                        let Some(replacement) = self
+                            .rewrite_row_id_conflict(
+                                latest_snapshot.as_ref(),
+                                &base,
+                                entries,
+                                *check_from_snapshot,
+                            )
+                            .await?
+                        else {
+                            return Err(error);
+                        };
+                        self.check_commit_conflicts(
+                            latest_snapshot.as_ref(),
+                            &base,
+                            &replacement,
+                            &kind,
+                            *check_from_snapshot,
+                        )
+                        .await?;
+                        rewritten = Some(replacement);
+                    }
+                    Some(base)
                 } else {
+                    None
+                };
+                let entries = rewritten.as_ref().unwrap_or(entries);
+                let mut updates = self.row_id_update_candidates(entries, next_row_id);
+                if !detect_conflicts {
                     if self.row_tracking_enabled {
                         self.validate_row_id_alignment(&mut updates, latest_snapshot)
                             .await?;
                     }
                     self.validate_deleted_files(entries, latest_snapshot)
                         .await?;
-                    None
-                };
+                }
 
                 let indexes = self
                     .resolve_indexes(

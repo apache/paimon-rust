@@ -1620,6 +1620,8 @@ impl CommitContext {
             .map_err(to_py_err)?
             .try_new_commit()
             .map_err(to_py_err)?
+            .with_row_id_conflict_rewrite()
+            .map_err(to_py_err)?
             .with_ignore_empty_commit(ignore_empty);
         Ok(Self {
             inner,
