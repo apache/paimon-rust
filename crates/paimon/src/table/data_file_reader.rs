@@ -697,11 +697,21 @@ impl DataFileReader {
         // What the reader is asked for.
         let mut projected_read_fields =
             read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
+        // A normal file prefix may also contain ".vector.". Only omit
+        // the sequence for a physical projection of dedicated vector fields.
+        let dedicated_vector = super::source::is_vector_store_file_name(&file_meta.file_name)
+            && file_meta.write_cols.is_some()
+            && data_schema_fields
+                .iter()
+                .all(|field| matches!(field.data_type(), crate::spec::DataType::Vector(_)));
         if row_tracking_enabled
-            && super::dedicated_format_file_writer::is_blob_or_video_file_name(&file_meta.file_name)
+            && (dedicated_vector
+                || super::dedicated_format_file_writer::is_blob_or_video_file_name(
+                    &file_meta.file_name,
+                ))
         {
-            // Dedicated BLOB and video files contain one payload column. Their
-            // sequence is supplied from file metadata during reconciliation.
+            // Dedicated files carry the sequence in their metadata. Do not
+            // bind a synthetic field to a Vortex physical projection.
             projected_read_fields
                 .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
         }

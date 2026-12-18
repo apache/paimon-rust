@@ -7534,6 +7534,29 @@ mod tests {
             .build()
             .unwrap();
 
+        let standalone = DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path(local_file_path(&bucket_dir))
+            .with_total_buckets(1)
+            .with_data_files(vec![split.data_files()[1].clone()])
+            .build()
+            .unwrap();
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["embedding", "_SEQUENCE_NUMBER"])
+            .unwrap();
+        let updates = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(&[standalone])
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_long_values(&updates, "_SEQUENCE_NUMBER"), [1, 1, 1]);
+
         let read = TableRead::new(&table, table.schema().fields().to_vec(), Vec::new());
         let batches = read
             .to_arrow(&[split])
