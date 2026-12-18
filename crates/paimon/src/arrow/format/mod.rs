@@ -1010,11 +1010,11 @@ mod tests {
             );
             assert!(!io.exists(&path).await.unwrap());
         }
-        // A default layout still reaches the existing ORC type validation;
-        // it must not be rejected as an unsupported shredding configuration.
+        // Ordinary MAPs use the native ORC container writer. Only the
+        // shared-shredding layout above is restricted to Parquet.
         let options = HashMap::from([("fields.tags.map.storage-layout".into(), "default".into())]);
         let output = io.new_output("memory:/ordinary-map/data.orc").unwrap();
-        let error = create_format_writer(
+        let writer = create_format_writer(
             &output,
             schema,
             "none",
@@ -1024,14 +1024,8 @@ mod tests {
             Some(&options),
         )
         .await
-        .err()
-        .expect("ORC's existing writer does not support MAP columns");
-        assert!(
-            error
-                .to_string()
-                .contains("ORC writer does not support column"),
-            "{error}"
-        );
+        .unwrap();
+        writer.close().await.unwrap();
     }
 
     #[tokio::test]
