@@ -32,7 +32,8 @@ use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(super) struct PkVectorSearchParams {
-    pub(super) metric: VectorSearchMetric,
+    pub(super) table_metric: VectorSearchMetric,
+    pub(super) index_metric: VectorSearchMetric,
     pub(super) concurrency: usize,
     pub(super) vector_options: VectorIndexOptions,
     pub(super) vector_field: DataField,
@@ -119,12 +120,11 @@ impl PkVectorSearchParams {
             true,
         )?;
         let mut vector_options = configuration.resolved;
-        // Raw-only PK plans use the table metric. The reader replaces it with
-        // the persisted payload metric when the captured plan has ANN segments.
+        // Java resolves the metric for score conversion, exact search and
+        // refinement from the table, independently of query options.
         vector_options.metric = configuration.table_metric;
-        let metric = VectorSearchMetric::parse(&vector_options.metric)?;
-        // Refine factors expand a Top-K candidate pool. A range uses the
-        // metric of the stored index directly, as in the DE reader.
+        let table_metric = VectorSearchMetric::parse(&vector_options.metric)?;
+        // Refine factors expand only the Top-K candidate pool.
         let refine_factor = if target.range.is_some() {
             0
         } else if let Some(kind) = vector_options.index_type.as_deref() {
@@ -164,7 +164,8 @@ impl PkVectorSearchParams {
             }
         }
         Ok(Self {
-            metric,
+            table_metric,
+            index_metric: table_metric,
             concurrency: core.global_index_thread_num()?,
             vector_options,
             vector_field,
