@@ -220,6 +220,43 @@ async fn read_batches(table: &Table, columns: &[&str], splits: &[DataSplit]) -> 
 }
 
 #[tokio::test]
+async fn batch_reads_dedicated_files_without_time_filters_or_streaming_flags() {
+    let temp = tempdir().unwrap();
+    let table = table_with_updates(temp.path(), |bucket| {
+        vec![
+            vec![vector(bucket, "v1", 2)],
+            vec![vector_segment(bucket, "v1", 3, 0, 2)],
+            vec![blob(bucket, 4, 0, &[Value(b"A"), Value(b"B")])],
+        ]
+    })
+    .await;
+    for end in [2, 3, 4] {
+        let columns = &["regular", "payload", "v1", "_ROW_ID", "_SEQUENCE_NUMBER"];
+        let (splits, expected) = combined(&table, end, columns).await;
+        let batch: Vec<_> = splits
+            .iter()
+            .map(|s| {
+                DataSplitBuilder::new()
+                    .with_snapshot(s.snapshot_id())
+                    .with_partition(s.partition().clone())
+                    .with_bucket(s.bucket())
+                    .with_bucket_path(s.bucket_path().to_owned())
+                    .with_total_buckets(1)
+                    .with_data_files(s.data_files().to_vec())
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let rows = read_batches(&table, columns, &batch).await;
+        assert!(!rows.is_empty());
+        assert_eq!(rows, expected);
+        assert!(rows
+            .iter()
+            .all(|b| b.column(0).null_count() == b.num_rows()));
+    }
+}
+
+#[tokio::test]
 async fn blob_preselection_keeps_projected_vector_tail_without_sequence() {
     let temp = tempdir().unwrap();
     let table = table_with_updates(temp.path(), |bucket| {
