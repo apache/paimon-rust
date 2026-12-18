@@ -122,8 +122,9 @@ mod partition;
 pub use partition::Partition;
 mod partition_utils;
 pub(crate) use partition_utils::{
-    bucket_path, bucket_path_under, data_file_path, escape_path_name, relative_bucket_path,
-    unescape_path_name, PartitionComputer,
+    bucket_path, bucket_path_under, data_file_path, escape_path_name,
+    format_partition_value as format_row_partition_value, relative_bucket_path, unescape_path_name,
+    PartitionComputer,
 };
 pub use partition_utils::{
     decode_java_utf8, format_java_double, format_java_float, is_java_whitespace_only,
