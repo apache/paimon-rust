@@ -35,11 +35,11 @@ pub async fn snapshot_for_scan(
     selectors: &std::collections::HashMap<String, String>,
 ) -> crate::Result<Option<crate::spec::Snapshot>> {
     let options = crate::spec::CoreOptions::new(selectors);
+    options.validate_scan_options()?;
     let snapshots = table.snapshot_manager();
     if options.scan_creation_time_millis()?.is_some()
         || options.scan_file_creation_time_millis()?.is_some()
     {
-        options.validate_scan_options()?;
         let head = snapshots.get_latest_snapshot().await?;
         return Ok(
             super::time_travel::apply_creation_time(table, options, head)

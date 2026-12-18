@@ -175,6 +175,10 @@ def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
         main.snapshot_for_scan({"scan.version": "2", "scan.snapshot-id": "1"})
     with pytest.raises(ValueError):
         main.snapshot_for_scan({"scan.creation-time-millis": str(first), "scan.watermark": "1"})
+    for conflict in ({"scan.mode": "latest"}, {"incremental-between": "1,2"}):
+        with pytest.raises(ValueError, match="cannot be used with"):
+            main.snapshot_for_scan({"scan.snapshot-id": "1", **conflict})
+    assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
 
 
 def test_branch_history_boundaries(branch_tables):
