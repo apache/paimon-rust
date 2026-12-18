@@ -17,7 +17,7 @@
 
 mod range;
 
-use crate::vector_search::{GlobalIndexIOMeta, VectorSearch};
+use crate::vector_search::{GlobalIndexIOMeta, ScoredRow, VectorSearch};
 use crate::vindex::vector_search_timing_enabled;
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::index::{
@@ -1050,37 +1050,21 @@ fn collect_results(
     top_k: usize,
     metric: MetricType,
 ) -> HashMap<u64, f32> {
-    #[derive(PartialEq)]
-    struct ScoredRow {
-        row_id: u64,
-        score: f32,
-    }
-    impl Eq for ScoredRow {}
-    impl PartialOrd for ScoredRow {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl Ord for ScoredRow {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            other.score.total_cmp(&self.score)
-        }
-    }
-
     let mut min_heap: BinaryHeap<ScoredRow> = BinaryHeap::with_capacity(top_k + 1);
     for (&row_id, &distance) in labels.iter().zip(distances.iter()) {
         if row_id < 0 {
             continue;
         }
         let score = convert_distance_to_score(distance, metric);
-        let row_id = row_id as u64;
+        let entry = ScoredRow {
+            row_id: row_id as u64,
+            score,
+        };
         if min_heap.len() < top_k {
-            min_heap.push(ScoredRow { row_id, score });
-        } else if let Some(peek) = min_heap.peek() {
-            if score > peek.score {
-                min_heap.pop();
-                min_heap.push(ScoredRow { row_id, score });
-            }
+            min_heap.push(entry);
+        } else if min_heap.peek().is_some_and(|weakest| entry < *weakest) {
+            min_heap.pop();
+            min_heap.push(entry);
         }
     }
 
@@ -1481,6 +1465,12 @@ mod tests {
         assert!(!result.contains_key(&1), "0.1 similarity should be trimmed");
         assert_eq!(result.get(&9), Some(&0.9));
         assert_eq!(result.get(&5), Some(&0.5));
+    }
+
+    #[test]
+    fn collect_results_retains_the_smaller_id_on_a_score_tie() {
+        let result = collect_results(&[7, 2], &[1.0, 1.0], 1, MetricType::L2);
+        assert_eq!(result, HashMap::from([(2, 0.5)]));
     }
 
     #[test]

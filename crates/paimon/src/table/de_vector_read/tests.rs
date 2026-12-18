@@ -838,6 +838,15 @@ fn test_list_cosine_top_k_max_sim_preserves_small_terms_between_opposite_scores(
 }
 
 #[test]
+fn raw_top_k_ranks_signed_nans_as_ties_before_finite_scores() {
+    let mut top_k = RawScoreTopK::new(2);
+    top_k.offer(3, f32::NAN);
+    top_k.offer(1, 1.0);
+    top_k.offer(0, -f32::NAN);
+    assert_eq!(top_k.into_search_result().row_ids, [0, 3]);
+}
+
+#[test]
 fn test_raw_score_top_k_matches_full_sort_with_linear_partial_selection() {
     let limit = 7;
     let mut top_k = RawScoreTopK::new(limit);
@@ -845,14 +854,18 @@ fn test_raw_score_top_k_matches_full_sort_with_linear_partial_selection() {
     let mut expected = Vec::new();
     for row_id in 0..10_000 {
         let score = ((row_id * 37) % 101) as f32 / 10.0;
-        let candidate = RawScoredRow { row_id, score };
+        let candidate = ScoredRow { row_id, score };
         expected.push(candidate);
         top_k.offer(row_id, score);
         batched_top_k.offer_many(std::iter::once(candidate));
         assert!(top_k.candidates.len() < top_k.partition_size());
         assert!(batched_top_k.candidates.len() < batched_top_k.partition_size());
     }
-    expected.sort_unstable_by(RawScoredRow::strongest_first);
+    expected.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.row_id.cmp(&b.row_id))
+    });
     expected.truncate(limit);
 
     let result = top_k.into_search_result();

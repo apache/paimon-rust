@@ -21,6 +21,7 @@ mod distance_range;
 pub use distance_range::VectorDistanceRange;
 pub(crate) use distance_range::{canonical_distance, RangeCosine, VectorSearchTarget};
 
+use crate::vindex::pkvector::metric::java_float_compare;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
@@ -164,10 +165,19 @@ pub struct ScoredRowIds {
     pub scores: Vec<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScoredRow {
-    row_id: u64,
-    score: f32,
+/// Strongest first, so a BinaryHeap exposes the weakest retained row.
+/// Java ScoredGlobalIndexResult.topK compares scores numerically with all
+/// NaNs tied above numbers, then prefers the smaller row ID.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScoredRow {
+    pub(crate) row_id: u64,
+    pub(crate) score: f32,
+}
+
+impl PartialEq for ScoredRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
 }
 
 impl Eq for ScoredRow {}
@@ -180,28 +190,8 @@ impl PartialOrd for ScoredRow {
 
 impl Ord for ScoredRow {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .score
-            .total_cmp(&self.score)
-            .then_with(|| self.row_id.cmp(&other.row_id))
+        java_float_compare(other.score, self.score).then_with(|| self.row_id.cmp(&other.row_id))
     }
-}
-
-impl ScoredRow {
-    fn is_stronger_than(&self, other: &Self) -> bool {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| other.row_id.cmp(&self.row_id))
-            == Ordering::Greater
-    }
-}
-
-fn sort_scored_rows_by_rank(rows: &mut [ScoredRow]) {
-    rows.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.row_id.cmp(&b.row_id))
-    });
 }
 
 impl ScoredRowIds {
@@ -275,7 +265,7 @@ impl ScoredRowIds {
             best_by_row_id
                 .entry(row_id)
                 .and_modify(|best| {
-                    if entry.is_stronger_than(best) {
+                    if entry < *best {
                         *best = entry;
                     }
                 })
@@ -286,7 +276,7 @@ impl ScoredRowIds {
             // Still sort best-first: the scored map is unordered, and consumers rely
             // on relevance rank.
             let mut rows: Vec<ScoredRow> = best_by_row_id.into_values().collect();
-            sort_scored_rows_by_rank(&mut rows);
+            rows.sort_unstable();
             return Self::from_scored_rows(rows);
         }
 
@@ -294,21 +284,18 @@ impl ScoredRowIds {
         for entry in best_by_row_id.into_values() {
             if heap.len() < k {
                 heap.push(entry);
-            } else if heap
-                .peek()
-                .is_some_and(|weakest| entry.is_stronger_than(weakest))
-            {
+            } else if heap.peek().is_some_and(|weakest| entry < *weakest) {
                 heap.pop();
                 heap.push(entry);
             }
         }
 
         let mut rows = heap.into_vec();
-        sort_scored_rows_by_rank(&mut rows);
+        rows.sort_unstable();
         Self::from_scored_rows(rows)
     }
 
-    fn from_scored_rows(rows: Vec<ScoredRow>) -> Self {
+    pub(crate) fn from_scored_rows(rows: Vec<ScoredRow>) -> Self {
         let mut row_ids = Vec::with_capacity(rows.len());
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
@@ -433,6 +420,17 @@ mod tests {
         let top = merged.top_k(2);
         assert_eq!(top.row_ids, vec![1, 2]);
         assert_eq!(top.scores, vec![0.9, 0.7]);
+    }
+
+    #[test]
+    fn top_k_ties_nan_scores_by_row_id_regardless_of_sign_and_payload() {
+        let scores = ScoredRowIds::new(
+            vec![3, 1, 2, 0],
+            vec![f32::NAN, 1.0, f32::INFINITY, f32::from_bits(0xffc0_0001)],
+        );
+        assert_eq!(scores.top_k(1).row_ids, [0]);
+        assert_eq!(scores.top_k(2).row_ids, [0, 3]);
+        assert_eq!(scores.top_k(4).row_ids, [0, 3, 2, 1]);
     }
 
     #[test]

@@ -46,7 +46,7 @@ use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
 };
 use crate::vector_search::{
-    GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRowIds, VectorSearch,
+    GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRow, ScoredRowIds, VectorSearch,
     VectorSearchTarget,
 };
 use crate::vindex::executor::{
@@ -67,7 +67,6 @@ use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -2933,23 +2932,9 @@ impl RawScoringPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RawScoredRow {
-    row_id: u64,
-    score: f32,
-}
-
-impl RawScoredRow {
-    fn strongest_first(a: &Self, b: &Self) -> Ordering {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.row_id.cmp(&b.row_id))
-    }
-}
-
 struct RawScoreTopK {
     limit: usize,
-    candidates: Vec<RawScoredRow>,
+    candidates: Vec<ScoredRow>,
 }
 
 impl RawScoreTopK {
@@ -2964,7 +2949,7 @@ impl RawScoreTopK {
         if self.limit == 0 {
             return;
         }
-        self.candidates.push(RawScoredRow { row_id, score });
+        self.candidates.push(ScoredRow { row_id, score });
         if self.candidates.len() >= self.partition_size() {
             self.reduce_to_limit();
         }
@@ -2972,7 +2957,7 @@ impl RawScoreTopK {
 
     fn offer_many<I>(&mut self, candidates: I)
     where
-        I: IntoIterator<Item = RawScoredRow>,
+        I: IntoIterator<Item = ScoredRow>,
     {
         if self.limit == 0 {
             return;
@@ -2996,23 +2981,14 @@ impl RawScoreTopK {
         // Partition only after a substantial candidate block has accumulated.
         // Each partition is linear in its input, so all reductions are O(n)
         // amortized; only the final K survivors are fully sorted.
-        self.candidates
-            .select_nth_unstable_by(self.limit, RawScoredRow::strongest_first);
+        self.candidates.select_nth_unstable(self.limit);
         self.candidates.truncate(self.limit);
     }
 
     fn into_search_result(mut self) -> ScoredRowIds {
         self.reduce_to_limit();
-        self.candidates
-            .sort_unstable_by(RawScoredRow::strongest_first);
-        let rows = self.candidates;
-        let mut row_ids = Vec::with_capacity(rows.len());
-        let mut scores = Vec::with_capacity(rows.len());
-        for row in rows {
-            row_ids.push(row.row_id);
-            scores.push(row.score);
-        }
-        ScoredRowIds::new(row_ids, scores)
+        self.candidates.sort_unstable();
+        ScoredRowIds::from_scored_rows(self.candidates)
     }
 }
 
@@ -3276,7 +3252,7 @@ fn collect_raw_batch_vector_batch(
                     dense_row_ids
                         .iter()
                         .zip(query_scores)
-                        .map(|(&row_id, &score)| RawScoredRow { row_id, score }),
+                        .map(|(&row_id, &score)| ScoredRow { row_id, score }),
                 );
             }
         }
