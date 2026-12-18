@@ -25,7 +25,10 @@ use chrono::NaiveDate;
 use super::parse_partition_spec_value;
 use crate::common::number::parse_java_float;
 use crate::io::FileIO;
-use crate::spec::{escape_path_name, is_java_whitespace_only, unescape_path_name, DataType, Datum};
+use crate::spec::{
+    escape_path_name, format_java_double, format_java_float, is_java_whitespace_only,
+    unescape_path_name, DataType, Datum,
+};
 
 const UNIX_EPOCH_DAYS_FROM_CE: i32 = 719_163;
 
@@ -318,6 +321,8 @@ pub fn format_partition_value(
         (Datum::SmallInt(value), DataType::SmallInt(_)) => Some(value.to_string()),
         (Datum::Int(value), DataType::Int(_)) => Some(value.to_string()),
         (Datum::Long(value), DataType::BigInt(_)) => Some(value.to_string()),
+        (Datum::Float(value), DataType::Float(_)) => Some(format_java_float(*value)),
+        (Datum::Double(value), DataType::Double(_)) => Some(format_java_double(*value)),
         (Datum::String(value), DataType::Char(_) | DataType::VarChar(_)) => {
             // Fold to the default partition name exactly when Java
             // `InternalRowPartitionComputer` does (`isNullOrWhitespaceOnly`), so
@@ -566,6 +571,31 @@ mod tests {
                 source: Box::new(opendal::Error::new(kind, "test")),
             };
             assert_eq!(is_storage_not_found(&error), expected);
+        }
+    }
+
+    #[test]
+    fn test_format_floating_point_partition_values() {
+        let float = DataType::Float(FloatType::new());
+        let double = DataType::Double(DoubleType::new());
+        let default = "__DEFAULT_PARTITION__";
+        for (value, expected) in [
+            (0.1, "0.1"),
+            (0.0001, "1.0E-4"),
+            (1.0, "1.0"),
+            (-0.0, "-0.0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(
+                format_partition_value(&Datum::Float(value as f32), &float, default, false),
+                Some(expected.to_string())
+            );
+            assert_eq!(
+                format_partition_value(&Datum::Double(value), &double, default, false),
+                Some(expected.to_string())
+            );
         }
     }
 
