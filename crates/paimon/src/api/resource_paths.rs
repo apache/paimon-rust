@@ -177,6 +177,16 @@ impl ResourcePaths {
         )
     }
 
+    /// List functions across databases.
+    pub fn global_functions(&self) -> String {
+        format!("{}/{}", self.base_path, Self::FUNCTIONS)
+    }
+
+    /// List function definitions in one database.
+    pub fn function_details(&self, database_name: &str) -> String {
+        format!("{}/function-details", self.database(database_name))
+    }
+
     /// Get the functions endpoint path for a database.
     pub fn functions(&self, database_name: &str) -> String {
         format!(
