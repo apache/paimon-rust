@@ -613,6 +613,12 @@ async fn test_rename_branch_rejects_path_separator() {
         !bm.branch_exists("foo/bar").await.unwrap(),
         "foo/bar must not exist"
     );
+    // Invalid names never resolve as branches. Check the physical destination too.
+    assert!(!table
+        .file_io()
+        .exists_dir(&bm.branch_path("foo/bar"))
+        .await
+        .unwrap());
     let visible = row_count(
         &sql_context,
         "SELECT * FROM paimon.test_db.`t1$branches` WHERE branch_name = 'b1'",
