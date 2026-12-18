@@ -47,6 +47,7 @@ use super::management::{
     bad_request, DataPolicy, ListPermissionsRequest, ListPoliciesRequest, PermissionAssignment,
     PermissionResource, PolicyType,
 };
+use super::model::Model;
 use super::resource_paths::ResourcePaths;
 use super::rest_error::RestError;
 use super::rest_util::RESTUtil;
@@ -306,6 +307,88 @@ impl RESTApi {
         let path = self.resource_paths.database(name);
         let _resp: serde_json::Value = self.client.delete(&path, None::<&[(&str, &str)]>).await?;
         Ok(())
+    }
+
+    // ==================== Model Operations ====================
+
+    /// Create a model and return the metadata stored by the server.
+    pub async fn create_model(&self, identifier: &Identifier, request: &Model) -> Result<Model> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        if request.name != identifier.object() {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Model request name must match the identifier".into(),
+            });
+        }
+        request.validate()?;
+        let path = self.resource_paths.models(identifier.database());
+        let model: Model = self.client.post(&path, request).await?;
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Read the complete model definition.
+    pub async fn get_model(&self, identifier: &Identifier) -> Result<Model> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        let path = self
+            .resource_paths
+            .model(identifier.database(), identifier.object());
+        let model: Model = self.client.get(&path, None::<&[(&str, &str)]>).await?;
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Follow the cursor even on empty pages, as in Java RESTApi.listDataFromPageApi.
+    /// Reject repeated tokens so a malformed response cannot loop forever.
+    pub async fn list_models(&self, database: &str) -> Result<Vec<Model>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ListModelsResponse {
+            models: Option<Vec<Model>>,
+            next_page_token: Option<String>,
+        }
+
+        validate_resource_path(&[(database, "database name")])?;
+        let path = self.resource_paths.models(database);
+        let mut result = Vec::new();
+        let mut params = Vec::new();
+        let mut seen_page_tokens = HashSet::new();
+        loop {
+            let page: ListModelsResponse = self.client.get(&path, Some(&params)).await?;
+            for model in page.models.unwrap_or_default() {
+                model.validate()?;
+                result.push(model);
+            }
+            let Some(token) = page.next_page_token.filter(|t| !t.is_empty()) else {
+                return Ok(result);
+            };
+            if !seen_page_tokens.insert(token.clone()) {
+                return Err(crate::Error::UnexpectedError {
+                    message: format!(
+                        "REST catalog repeated a model page token for database {database}"
+                    ),
+                    source: None,
+                });
+            }
+            params = vec![(Self::PAGE_TOKEN, token)];
+        }
+    }
+
+    /// Delete one model.
+    pub async fn drop_model(&self, identifier: &Identifier) -> Result<()> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        let path = self
+            .resource_paths
+            .model(identifier.database(), identifier.object());
+        self.client.delete_without_response(&path).await
     }
 
     // ==================== Table Operations ====================
