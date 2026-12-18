@@ -161,6 +161,7 @@ impl TableWrite {
         } else {
             self.column_defaults.apply(&batch)?
         };
+        let batch = self.normalize_write_strings(batch, &fields)?;
         Ok(RoutingInput { batch, fields })
     }
 

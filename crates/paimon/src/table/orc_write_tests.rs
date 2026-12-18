@@ -19,12 +19,17 @@ use super::table_write::tests::{make_batch, test_file_io};
 use super::Table;
 use crate::catalog::Identifier;
 use crate::spec::{
-    DataType, DecimalType, IntType, LocalZonedTimestampType, Schema, TableSchema, TimestampType,
+    ArrayType, CharType, DataField, DataType, DecimalType, FloatType, IntType,
+    LocalZonedTimestampType, MapType, RowType, Schema, TableSchema, TimestampType, VarCharType,
+    VariantType, VectorType,
 };
 use arrow_array::{
-    Array, ArrayRef, Int32Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayRef, Int32Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
 };
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::DataType as ArrowType;
 use futures::TryStreamExt;
 use std::sync::Arc;
 
@@ -51,6 +56,298 @@ async fn read(table: &Table) -> RecordBatch {
         .unwrap();
     assert_eq!(batches.len(), 1);
     batches.remove(0)
+}
+
+async fn write_and_commit(table: &Table, batch: &RecordBatch) -> bytes::Bytes {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(batch).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    let file = &messages[0].new_files[0];
+    let path = format!("{}/bucket-0/{}", table.location(), file.file_name);
+    builder.new_commit().commit(messages).await.unwrap();
+    table
+        .file_io()
+        .new_input(&path)
+        .unwrap()
+        .read()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn orc_nested_timestamp_units_preserve_wide_values_and_nulls() {
+    // The top level has no timestamp. Both the map value and the struct
+    // field must be decoded without narrowing to epoch nanoseconds.
+    let dates = DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+        DataField::new(
+            2,
+            "ts".into(),
+            DataType::Timestamp(TimestampType::new(3).unwrap()),
+        ),
+    ]))));
+    let instants = DataType::Map(MapType::new(
+        DataType::Int(IntType::new()),
+        DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(6).unwrap()),
+    ));
+    let table = table(
+        Schema::builder()
+            .column("dates", dates)
+            .column("instants", instants)
+            .option("file.format", "orc")
+            .option("orc.timestamp-ltz.legacy.type", "false")
+            .build()
+            .unwrap(),
+    );
+    let schema = crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let ArrowType::List(element) = schema.field(0).data_type() else {
+        unreachable!()
+    };
+    let ArrowType::Struct(fields) = element.data_type() else {
+        unreachable!()
+    };
+    let rows = StructArray::new(
+        fields.clone(),
+        vec![Arc::new(TimestampMillisecondArray::from(vec![
+            Some(253_402_300_799_999),
+            None,
+            Some(-62_135_596_800_000),
+        ]))],
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let dates = ListArray::new(
+        element.clone(),
+        OffsetBuffer::new(vec![0, 2, 2, 3].into()),
+        Arc::new(rows),
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let ArrowType::Map(entries, _) = schema.field(1).data_type() else {
+        unreachable!()
+    };
+    let ArrowType::Struct(fields) = entries.data_type() else {
+        unreachable!()
+    };
+    let kv = StructArray::new(
+        fields.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Some(253_402_300_799_999_999), None])
+                    .with_timezone("UTC"),
+            ),
+        ],
+        None,
+    );
+    let instants = MapArray::new(
+        entries.clone(),
+        OffsetBuffer::new(vec![0, 1, 1, 2].into()),
+        kv,
+        None,
+        false,
+    );
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(dates), Arc::new(instants)]).unwrap();
+    write_and_commit(&table, &batch).await;
+    assert_eq!(read(&table).await.columns(), batch.columns());
+}
+
+#[tokio::test]
+async fn orc_bounded_strings_use_java_character_widths() {
+    for codec in ["none", "lzo"] {
+        let table = table(
+            Schema::builder()
+                .column("code", DataType::Char(CharType::new(3).unwrap()))
+                .column(
+                    "words",
+                    DataType::Array(ArrayType::new(DataType::VarChar(
+                        VarCharType::new(2).unwrap(),
+                    ))),
+                )
+                .option("file.format", "orc")
+                .option("file.compression", codec)
+                .build()
+                .unwrap(),
+        );
+        let schema = crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+        let ArrowType::List(element) = schema.field(1).data_type() else {
+            unreachable!()
+        };
+        let words = ListArray::new(
+            element.clone(),
+            OffsetBuffer::new(vec![0, 2, 3].into()),
+            Arc::new(StringArray::from(vec![Some("北🙂京"), None, Some("x y")])),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["文", "abcd"])),
+                Arc::new(words),
+            ],
+        )
+        .unwrap();
+        let file = write_and_commit(&table, &batch).await;
+        let reader = orc_rust::ArrowReaderBuilder::try_new(file).unwrap();
+        use orc_rust::schema::DataType as OrcType;
+        let columns = reader.file_metadata().root_data_type().children();
+        assert!(matches!(
+            columns[0].data_type(),
+            OrcType::Char { max_length: 3, .. }
+        ));
+        assert!(matches!(
+            columns[1].data_type(),
+            OrcType::List { child, .. } if matches!(child.as_ref(), OrcType::Varchar { max_length: 2, .. })
+        ));
+        let physical = reader.build().next().unwrap().unwrap();
+        assert_eq!(
+            physical.column(0).as_ref(),
+            &StringArray::from(vec!["文  ", "abc"])
+        );
+        let result = read(&table).await;
+        assert_eq!(
+            result.column(0).as_ref(),
+            &StringArray::from(vec!["文", "abc"])
+        );
+        let words = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(
+            words.values().as_ref(),
+            &StringArray::from(vec![Some("北🙂"), None, Some("x ")])
+        );
+    }
+}
+
+#[test]
+fn orc_rejects_incompatible_logical_types_before_opening_files() {
+    for ty in [
+        DataType::Vector(VectorType::try_new(true, 2, DataType::Float(FloatType::new())).unwrap()),
+        DataType::Variant(VariantType::new()),
+        DataType::Geometry(crate::spec::GeometryType::default()),
+        DataType::Geography(crate::spec::GeographyType::default()),
+        DataType::Array(ArrayType::new(DataType::Variant(VariantType::new()))),
+        DataType::Row(RowType::new(vec![])),
+        DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![])))),
+    ] {
+        let table = table(
+            Schema::builder()
+                .column("x", ty.clone())
+                .option("file.format", "orc")
+                .build()
+                .unwrap(),
+        );
+        let error = table
+            .new_write_builder()
+            .new_write()
+            .err()
+            .unwrap_or_else(|| panic!("accepted {ty}"));
+        assert!(matches!(error, crate::Error::Unsupported { .. }), "{error}");
+    }
+    let table = table(
+        Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("v", DataType::Variant(VariantType::new()))
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("changelog-producer", "input")
+            .option("changelog-file.format", "orc")
+            .build()
+            .unwrap(),
+    );
+    let builder = table.new_write_builder();
+    assert!(matches!(
+        builder.new_write(),
+        Err(crate::Error::Unsupported { .. })
+    ));
+    builder.with_overwrite().new_write().unwrap();
+}
+
+#[tokio::test]
+async fn orc_string_width_is_applied_before_bucketing_dedup_and_indexing() {
+    use crate::spec::{BinaryRow, Datum, PredicateBuilder};
+    for primary_key in [true, false] {
+        let schema = Schema::builder()
+            .column("code", DataType::VarChar(VarCharType::new(2).unwrap()))
+            .column("value", DataType::Int(IntType::new()))
+            .option("file.format", "orc");
+        let schema = if primary_key {
+            schema.primary_key(["code"]).option("bucket", "4")
+        } else {
+            schema.option("file-index.bitmap.columns", "code")
+        };
+        let table = table(schema.build().unwrap());
+        let batch = RecordBatch::try_new(
+            crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+            vec![
+                Arc::new(StringArray::from(vec!["abc", "abd"])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        assert_eq!(messages.len(), 1);
+        let file = &messages[0].new_files[0];
+        if primary_key {
+            for key in [&file.min_key, &file.max_key] {
+                assert_eq!(
+                    BinaryRow::from_serialized_bytes(key)
+                        .unwrap()
+                        .get_string(0)
+                        .unwrap(),
+                    "ab"
+                );
+            }
+            assert_eq!(file.row_count, 1);
+        }
+        builder.new_commit().commit(messages).await.unwrap();
+        let mut reader = table.new_read_builder();
+        reader.with_filter(
+            PredicateBuilder::new(table.schema().fields())
+                .equal("code", Datum::String("ab".into()))
+                .unwrap(),
+        );
+        let plan = reader.new_scan().plan().await.unwrap();
+        let batches = reader
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let expected = if primary_key { vec![2] } else { vec![1, 2] };
+        assert_eq!(batches[0].column(1).as_ref(), &Int32Array::from(expected));
+    }
+}
+
+#[tokio::test]
+async fn orc_invalid_timestamp_remains_data_invalid() {
+    for codec in ["none", "lzo"] {
+        let table = table(
+            Schema::builder()
+                .column("ts", DataType::Timestamp(TimestampType::new(3).unwrap()))
+                .option("file.format", "orc")
+                .option("file.compression", codec)
+                .build()
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([(
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![-1])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut writer = table.new_write_builder().new_write().unwrap();
+        let error = match writer.write_arrow_batch(&batch).await {
+            Err(e) => e,
+            Ok(()) => writer.prepare_commit().await.unwrap_err(),
+        };
+        assert!(matches!(error, crate::Error::DataInvalid { .. }), "{error}");
+    }
 }
 
 #[tokio::test]

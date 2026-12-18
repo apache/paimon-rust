@@ -22,7 +22,9 @@ mod delta_varint;
 mod mosaic;
 mod mosaic_write;
 mod orc;
-pub(crate) use orc::{orc_compression, validate_orc_compression, validate_orc_writer};
+pub(crate) use orc::{
+    normalize_orc_write_strings, orc_compression, validate_orc_compression, validate_orc_writer,
+};
 pub(crate) mod parquet;
 pub(crate) mod row;
 mod shredding;
@@ -660,7 +662,14 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".orc") {
             Ok(Box::new(
-                orc::OrcFormatWriter::new(output, schema, compression, format_options).await?,
+                orc::OrcFormatWriter::new(
+                    output,
+                    schema,
+                    compression,
+                    write_fields,
+                    format_options,
+                )
+                .await?,
             ))
         } else if let Some((kind, path_compression)) = text::TextKind::from_path(path) {
             let compression = text::TextCompression::from_name(compression)?;

@@ -149,7 +149,12 @@ impl FormatTableWriter {
             let options = Some(schema.options());
             compression =
                 crate::arrow::format::orc_compression(&compression, options).to_ascii_lowercase();
-            crate::arrow::format::validate_orc_writer(file_schema.fields(), &compression, options)?;
+            crate::arrow::format::validate_orc_writer(
+                file_schema.fields(),
+                Some(&file_fields),
+                &compression,
+                options,
+            )?;
         }
         let extension = if matches!(format.as_str(), "csv" | "json" | "text") {
             match TextCompression::from_name(&compression)?.extension() {

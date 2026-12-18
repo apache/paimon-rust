@@ -188,6 +188,7 @@ pub struct TableWrite {
     changelog_file_prefix: String,
     changelog_file_format: String,
     changelog_file_compression: String,
+    writes_orc_changelog: bool,
     partition_seq_cache: HashMap<Vec<u8>, HashMap<i32, i64>>,
     sequence_snapshot: Option<Option<Snapshot>>,
     restore_snapshot_id: Option<i64>,
@@ -266,6 +267,7 @@ impl TableWrite {
             changelog_file_prefix: String::new(),
             changelog_file_format: String::new(),
             changelog_file_compression: String::new(),
+            writes_orc_changelog: false,
             partition_seq_cache: HashMap::new(),
             sequence_snapshot: None,
             restore_snapshot_id: None,
@@ -574,6 +576,7 @@ impl TableWrite {
             changelog_file_prefix,
             changelog_file_format,
             changelog_file_compression,
+            writes_orc_changelog: false,
             partition_seq_cache: HashMap::new(),
             sequence_snapshot: None,
             restore_snapshot_id: None,
@@ -666,7 +669,7 @@ impl TableWrite {
 
     /// Pending buckets only write data. The fixed-bucket planner can route
     /// the same table to real KV writers, which also emit INPUT changelogs.
-    pub(super) fn validate_write_formats(&self, pending_bucket: bool) -> Result<()> {
+    pub(super) fn validate_write_formats(&mut self, pending_bucket: bool) -> Result<()> {
         use crate::arrow::format::{
             validate_orc_compression, validate_orc_writer, validate_write_format,
         };
@@ -688,7 +691,12 @@ impl TableWrite {
             return Ok(());
         }
         if self.file_format == "orc" {
-            validate_orc_writer(self.write_schema.fields(), &self.file_compression, options)?;
+            validate_orc_writer(
+                self.write_schema.fields(),
+                Some(&self.write_fields),
+                &self.file_compression,
+                options,
+            )?;
         }
         if !pending_bucket
             && !self.is_overwrite
@@ -696,8 +704,10 @@ impl TableWrite {
         {
             validate_write_format(&self.changelog_file_format)?;
             if self.changelog_file_format == "orc" {
+                self.writes_orc_changelog = true;
                 validate_orc_writer(
                     self.write_schema.fields(),
+                    Some(&self.write_fields),
                     &self.changelog_file_compression,
                     options,
                 )?;
@@ -731,6 +741,7 @@ impl TableWrite {
         if fields.peek().is_some() {
             crate::arrow::format::validate_orc_writer(
                 fields,
+                Some(&self.write_fields),
                 &self.file_compression,
                 Some(self.table.schema().options()),
             )?;
@@ -981,7 +992,9 @@ impl TableWrite {
                 &batch,
                 self.table.schema().options(),
             )?;
-            return Ok(Some(batch));
+            return self
+                .normalize_write_strings(batch, self.table.schema().fields())
+                .map(Some);
         }
         // Filtering already precedes value normalization. Generate the system
         // column now so every surviving PK batch has the same buffer schema.
@@ -1053,7 +1066,23 @@ impl TableWrite {
         } else {
             batch
         };
-        Ok(Some(batch))
+        self.normalize_write_strings(batch, &self.write_fields)
+            .map(Some)
+    }
+
+    fn normalize_write_strings(
+        &self,
+        batch: RecordBatch,
+        fields: &[DataField],
+    ) -> Result<RecordBatch> {
+        if self.file_format == "orc" || (self.writes_orc_changelog && !self.is_overwrite) {
+            let columns = fields.iter().enumerate().filter(|(_, field)| {
+                !self.primary_key_indices.is_empty() || self.append_field_uses_orc(field)
+            });
+            crate::arrow::format::normalize_orc_write_strings(batch, columns)
+        } else {
+            Ok(batch)
+        }
     }
 
     /// Java resolves the event and checks logical top-level nullability before

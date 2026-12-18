@@ -310,7 +310,10 @@ impl PostponeFileWriter {
             &self.config.file_compression,
             self.config.file_compression_zstd_level,
             None,
-            None,
+            self.config
+                .file_format
+                .eq_ignore_ascii_case("orc")
+                .then_some(self.config.value_fields.as_slice()),
             (self.config.file_format.eq_ignore_ascii_case("vortex")
                 || self.config.file_format.eq_ignore_ascii_case("orc"))
             .then_some(&self.config.table_options),
