@@ -663,6 +663,24 @@ impl TableWrite {
         self
     }
 
+    /// Detect unsupported ORC inputs while callers can still choose a writer.
+    /// Overwrites suppress INPUT changelogs, including their format options.
+    pub(super) fn validate_orc_formats(&self) -> Result<()> {
+        if self.file_format == "orc" {
+            crate::arrow::format::validate_orc_writer(&self.write_schema, &self.file_compression)?;
+        }
+        if !self.is_overwrite
+            && self.changelog_producer == ChangelogProducer::Input
+            && self.changelog_file_format == "orc"
+        {
+            crate::arrow::format::validate_orc_writer(
+                &self.write_schema,
+                &self.changelog_file_compression,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn without_column_defaults(mut self) -> Self {
         self.column_defaults = Default::default();
         self

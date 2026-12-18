@@ -33,6 +33,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::{future::BoxFuture, StreamExt};
 use orc_rust::array_decoder::{array_decoder_factory, NaiveStripeDecoder};
+use orc_rust::compression::CompressionType;
 use orc_rust::predicate::PredicateValue;
 use orc_rust::projection::ProjectionMask;
 use orc_rust::reader::AsyncChunkReader;
@@ -153,7 +154,12 @@ pub(crate) struct OrcFormatWriter {
 }
 
 enum WriterCommand {
-    Create(u64, SchemaRef, oneshot::Sender<crate::Result<()>>),
+    Create(
+        u64,
+        SchemaRef,
+        Option<CompressionType>,
+        oneshot::Sender<crate::Result<()>>,
+    ),
     Write(u64, RecordBatch, oneshot::Sender<crate::Result<()>>),
     Flush(u64, oneshot::Sender<crate::Result<Vec<u8>>>),
     Close(u64, oneshot::Sender<crate::Result<Vec<u8>>>),
@@ -179,40 +185,74 @@ impl Write for SharedBuffer {
     }
 }
 
-impl OrcFormatWriter {
-    pub(crate) async fn new(output: &OutputFile, schema: SchemaRef) -> crate::Result<Self> {
-        // orc-rust 0.8 uses `unimplemented!` for other Arrow types. Report a
-        // normal error before it can panic or leave a partial staged file.
-        for field in schema.fields() {
-            if !matches!(
-                field.data_type(),
-                ArrowDataType::Float32
-                    | ArrowDataType::Float64
-                    | ArrowDataType::Int8
-                    | ArrowDataType::Int16
-                    | ArrowDataType::Int32
-                    | ArrowDataType::Int64
-                    | ArrowDataType::Utf8
-                    | ArrowDataType::LargeUtf8
-                    | ArrowDataType::Binary
-                    | ArrowDataType::LargeBinary
-                    | ArrowDataType::Boolean
-            ) {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ORC writer does not support column '{}' ({:?})",
-                        field.name(),
-                        field.data_type()
-                    ),
-                });
-            }
+/// Validate the codec and physical schema before opening any output. orc-rust
+/// 0.9 still panics for unsupported column encoders, including nested types.
+pub(crate) fn validate_orc_writer(
+    schema: &arrow_schema::Schema,
+    compression: &str,
+) -> crate::Result<Option<CompressionType>> {
+    let codec = match compression.to_ascii_lowercase().as_str() {
+        "" | "none" | "uncompressed" => None,
+        "zstd" => Some(CompressionType::Zstd),
+        "snappy" => Some(CompressionType::Snappy),
+        "zlib" => Some(CompressionType::Zlib),
+        "lz4" => Some(CompressionType::Lz4),
+        _ => {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC compression '{compression}' is not supported by the current writer"
+                ),
+            })
         }
+    };
+    for field in schema.fields() {
+        let supported = match field.data_type() {
+            ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::Utf8
+            | ArrowDataType::LargeUtf8
+            | ArrowDataType::Binary
+            | ArrowDataType::LargeBinary
+            | ArrowDataType::Boolean
+            | ArrowDataType::Date32 => true,
+            ArrowDataType::Timestamp(_, zone) => matches!(zone.as_deref(), None | Some("UTC")),
+            _ => false,
+        };
+        if !supported {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC writer does not support column '{}' ({:?})",
+                    field.name(),
+                    field.data_type()
+                ),
+            });
+        }
+    }
+    Ok(codec)
+}
+
+impl OrcFormatWriter {
+    pub(crate) async fn new(
+        output: &OutputFile,
+        schema: SchemaRef,
+        compression: &str,
+    ) -> crate::Result<Self> {
+        let codec = validate_orc_writer(&schema, compression)?;
         let output = output.writer().await?;
         let writer_id = NEXT_ORC_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let worker = orc_worker(writer_id)?;
         let (ready_tx, ready_rx) = oneshot::channel();
         worker
-            .send(WriterCommand::Create(writer_id, schema.clone(), ready_tx))
+            .send(WriterCommand::Create(
+                writer_id,
+                schema.clone(),
+                codec,
+                ready_tx,
+            ))
             .map_err(|_| worker_stopped())?;
         ready_rx.await.map_err(|_| worker_stopped())??;
         Ok(Self {
@@ -281,16 +321,18 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
     let mut writers: HashMap<u64, WorkerWriter> = HashMap::new();
     while let Some(command) = commands.blocking_recv() {
         match command {
-            WriterCommand::Create(id, schema, done) => {
+            WriterCommand::Create(id, schema, codec, done) => {
                 let encoded = Arc::new(Mutex::new(Vec::new()));
-                let result =
+                let mut builder =
                     orc_rust::ArrowWriterBuilder::new(SharedBuffer(encoded.clone()), schema)
-                        .with_stripe_byte_size(usize::MAX)
-                        .try_build()
-                        .map_err(|error| Error::DataInvalid {
-                            message: format!("Failed to create ORC writer: {error}"),
-                            source: Some(Box::new(error)),
-                        });
+                        .with_stripe_byte_size(usize::MAX);
+                if let Some(codec) = codec {
+                    builder = builder.with_compression(codec);
+                }
+                let result = builder.try_build().map_err(|error| Error::DataInvalid {
+                    message: format!("Failed to create ORC writer: {error}"),
+                    source: Some(Box::new(error)),
+                });
                 if done
                     .send(result.map(|writer| {
                         writers.insert(id, WorkerWriter { writer, encoded });
@@ -1843,9 +1885,10 @@ mod tests {
         )]));
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let path = "memory:/test_orc_writer_flush.orc";
-        let mut writer = OrcFormatWriter::new(&file_io.new_output(path).unwrap(), schema.clone())
-            .await
-            .unwrap();
+        let mut writer =
+            OrcFormatWriter::new(&file_io.new_output(path).unwrap(), schema.clone(), "zstd")
+                .await
+                .unwrap();
         for ids in [vec![1, 2], vec![3, 4]] {
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))])
                 .unwrap();
@@ -1899,7 +1942,7 @@ mod tests {
         for id in 0..(ORC_WORKER_COUNT * 2) {
             let path = format!("memory:/test_orc_worker_{id}.orc");
             let mut writer =
-                OrcFormatWriter::new(&file_io.new_output(&path).unwrap(), schema.clone())
+                OrcFormatWriter::new(&file_io.new_output(&path).unwrap(), schema.clone(), "zstd")
                     .await
                     .unwrap();
             let batch = RecordBatch::try_new(

@@ -145,17 +145,8 @@ impl FormatTableWriter {
             });
         }
         let compression = format_table_compression(schema.options(), &format);
-        if format == "orc"
-            && !matches!(
-                compression.to_ascii_lowercase().as_str(),
-                "" | "none" | "uncompressed"
-            )
-        {
-            return Err(crate::Error::Unsupported {
-                message: format!(
-                    "ORC compression '{compression}' is not supported by the current writer"
-                ),
-            });
+        if format == "orc" {
+            crate::arrow::format::validate_orc_writer(&file_schema, &compression)?;
         }
         let extension = if matches!(format.as_str(), "csv" | "json" | "text") {
             match TextCompression::from_name(&compression)?.extension() {

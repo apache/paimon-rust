@@ -1261,12 +1261,45 @@ async fn csv_and_json_format_tables_read_unterminated_final_rows() {
     }
 }
 
+#[tokio::test]
+async fn orc_compression_is_written_to_the_file_and_read_back() {
+    for (option, expected) in [
+        ("ZsTd", "Zstd"),
+        ("snappy", "Snappy"),
+        ("ZLIB", "Zlib"),
+        ("lz4", "Lz4"),
+        ("none", "None"),
+    ] {
+        let table = memory_table(
+            &format!("format_orc_{option}"),
+            false,
+            &[("file.format", "orc"), ("file.compression", option)],
+        );
+        let values: Vec<i32> = (0..4096).collect();
+        append(&table, &unpartitioned_batch(&values)).await;
+        let path = visible_files(&table, "").await.remove(0);
+        let mut contents = table
+            .file_io()
+            .new_input(&path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let metadata = orc_rust::reader::metadata::read_metadata(&mut contents).unwrap();
+        let codec = metadata
+            .compression()
+            .map(|c| c.compression_type().to_string());
+        assert_eq!(codec.as_deref().unwrap_or("None"), expected);
+        assert_eq!(ids(&table).await, values);
+    }
+}
+
 #[test]
 fn orc_rejects_compression_it_cannot_write() {
     let table = memory_table(
         "format_orc_unsupported_compression",
         false,
-        &[("file.format", "orc"), ("file.compression", "zstd")],
+        &[("file.format", "orc"), ("file.compression", "lzo")],
     );
     let error = table.new_write_builder().new_write().err().unwrap();
     assert!(error.to_string().contains("ORC compression"), "{error}");

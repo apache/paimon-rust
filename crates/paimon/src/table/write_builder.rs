@@ -254,6 +254,7 @@ impl<'a> PaimonWriteBuilder<'a> {
         if self.overwrite {
             write = write.with_overwrite();
         }
+        write.validate_orc_formats()?;
         if let Some(snapshot_id) = self.restore_snapshot_id {
             write.set_restore_snapshot(snapshot_id);
         }
