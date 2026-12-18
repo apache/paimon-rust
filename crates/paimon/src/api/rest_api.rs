@@ -343,6 +343,7 @@ impl RESTApi {
     }
 
     /// Follow the cursor even on empty pages, as in Java RESTApi.listDataFromPageApi.
+    /// Reject repeated tokens so a malformed response cannot loop forever.
     pub async fn list_models(&self, database: &str) -> Result<Vec<Model>> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -355,6 +356,7 @@ impl RESTApi {
         let path = self.resource_paths.models(database);
         let mut result = Vec::new();
         let mut params = Vec::new();
+        let mut seen_page_tokens = HashSet::new();
         loop {
             let page: ListModelsResponse = self.client.get(&path, Some(&params)).await?;
             for model in page.models.unwrap_or_default() {
@@ -364,6 +366,14 @@ impl RESTApi {
             let Some(token) = page.next_page_token.filter(|t| !t.is_empty()) else {
                 return Ok(result);
             };
+            if !seen_page_tokens.insert(token.clone()) {
+                return Err(crate::Error::UnexpectedError {
+                    message: format!(
+                        "REST catalog repeated a model page token for database {database}"
+                    ),
+                    source: None,
+                });
+            }
             params = vec![(Self::PAGE_TOKEN, token)];
         }
     }

@@ -203,6 +203,17 @@ def test_model_metadata_round_trip_and_empty_page(transport):
     assert server.requests[4:] == [("DELETE", path + "/model%2B%23", None)]
 
 
+@pytest.mark.parametrize("tokens", [("a", "a"), ("a", "b", "a")])
+def test_list_models_rejects_repeated_page_tokens(transport, tokens):
+    server, catalog = transport
+    page_tokens = iter(tokens)
+    server.body = lambda _: (200, {"models": [], "nextPageToken": next(page_tokens, None)})
+
+    with pytest.raises(CatalogError, match="model page token"):
+        catalog.list_models("db")
+    assert len(server.requests) == len(tokens)
+
+
 def test_model_validation_and_missing_resource(transport):
     server, catalog = transport
     field = {"name": "x", "dataType": "INT"}
