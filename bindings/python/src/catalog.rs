@@ -569,6 +569,31 @@ impl PaimonCatalog {
         )
     }
 
+    fn create_model(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        request_json: &str,
+    ) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        let request = decode(request_json)?;
+        encode(&execute(py, self.rest()?.create_model(&id, &request))?)
+    }
+
+    fn get_model(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        encode(&execute(py, self.rest()?.get_model(&id))?)
+    }
+
+    fn list_models(&self, py: Python<'_>, database_name: &str) -> PyResult<String> {
+        encode(&execute(py, self.rest()?.list_models(database_name))?)
+    }
+
+    fn drop_model(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.drop_model(&id))
+    }
+
     #[pyo3(signature = (identifier, select=None))]
     fn auth_table_query(
         &self,

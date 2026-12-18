@@ -89,6 +89,20 @@ impl ResourcePaths {
         )
     }
 
+    /// Model collection scoped to a database.
+    pub fn models(&self, database: &str) -> String {
+        format!("{}/models", self.database(database))
+    }
+
+    /// A single model name is one path segment.
+    pub fn model(&self, database: &str, name: &str) -> String {
+        format!(
+            "{}/{}",
+            self.models(database),
+            RESTUtil::encode_string(name)
+        )
+    }
+
     /// Get the tables endpoint path.
     pub fn tables(&self, database_name: Option<&str>) -> String {
         if let Some(db_name) = database_name {
