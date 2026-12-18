@@ -159,9 +159,21 @@ impl RESTEnv {
         instant: &crate::table::Instant,
         from_snapshot: Option<i64>,
     ) -> Result<()> {
+        self.rollback_to_identifier(&self.identifier, instant, from_snapshot)
+            .await
+    }
+
+    pub(super) async fn rollback_to_identifier(
+        &self,
+        identifier: &Identifier,
+        instant: &crate::table::Instant,
+        from_snapshot: Option<i64>,
+    ) -> Result<()> {
+        // As in SnapshotLoaderImpl.copyWithBranch, another branch may have its own UUID.
+        let uuid = (identifier == &self.identifier).then_some(self.uuid.as_str());
         let _invalidate = self.tag_cache().map(TagCache::invalidate_on_drop);
         self.api
-            .rollback_to(&self.identifier, instant, from_snapshot, Some(&self.uuid))
+            .rollback_to(identifier, instant, from_snapshot, uuid)
             .await
     }
 

@@ -390,6 +390,17 @@ impl TagManager {
             .try_collect()
             .await
     }
+
+    /// Java Tag.trimToSnapshot, preserving snapshot fields unknown to Rust.
+    pub(super) fn trim_to_snapshot(name: &str, bytes: &[u8]) -> crate::Result<bytes::Bytes> {
+        let mut json: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes).map_err(|e| invalid_tag_json(name, e))?;
+        json.remove(FIELD_TAG_CREATE_TIME);
+        json.remove(FIELD_TAG_TIME_RETAINED);
+        serde_json::to_vec(&json)
+            .map(bytes::Bytes::from)
+            .map_err(|e| invalid_tag_json(name, e))
+    }
 }
 
 /// Java `Tag` adds these two fields on top of the snapshot schema.

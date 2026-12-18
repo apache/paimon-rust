@@ -160,6 +160,7 @@ mod read_execution;
 mod read_limit;
 pub mod referenced_files;
 pub(crate) mod rest_env;
+mod rollback;
 pub(crate) mod row_id_predicate;
 mod row_kind_generator;
 mod row_position_selection;
