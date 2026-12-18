@@ -1602,11 +1602,15 @@ impl<'a> PaimonTableRead<'a> {
             .collect();
         needed.extend(&after_mask_columns);
         masks.iter().for_each(|m| needed.extend(mask_inputs(m)));
-        // Rules require complete input columns.
+        // Rules require complete inputs. Widening result nullability retains
+        // every input field and its type, including nested rule operands.
         for field in &self.read_type {
             if let Some(index) = index_of(field) {
                 if (needed.contains(&index) || masked.contains(&index))
-                    && field.data_type() != schema_fields[index].data_type()
+                    && !crate::spec::matches_read_nullability(
+                        schema_fields[index].data_type(),
+                        field.data_type(),
+                    )
                 {
                     return Err(unsupported(&format!(
                         "the server's rules involve '{}', which the read projects only in part",
@@ -4095,6 +4099,38 @@ pub(super) mod tests {
         }
         // Row-kind reads preserve the same grant requirement as normal reads.
         assert!(read.to_arrow_with_row_kind(&[restricted]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn authorized_filter_accepts_nullable_output_for_a_required_column() {
+        use crate::table::query_auth::{QueryAuthGrant, Rules};
+
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::with_nullable(false)))
+            .option("query-auth.enabled", "true")
+            .build()
+            .unwrap();
+        let table = Table {
+            schema: TableSchema::new(0, &schema),
+            ..crate::table::rest_query_auth_table().await
+        };
+        let fields = table.schema().fields();
+        let filter = PredicateBuilder::new(fields)
+            .equal("id", Datum::Int(1))
+            .unwrap();
+        let grant = QueryAuthGrant::new(
+            table.query_auth_session().unwrap(),
+            Some(vec!["id".into()]),
+            Rules {
+                filters: vec![filter.into()],
+                masks: vec![],
+            },
+        );
+        let field = fields[0]
+            .clone()
+            .with_data_type(DataType::Int(IntType::new()));
+        let read = TableRead::new(&table, vec![field], Vec::new());
+        assert!(read.to_arrow(&[split_with_grant(Some(grant))]).is_ok());
     }
 
     #[tokio::test]
