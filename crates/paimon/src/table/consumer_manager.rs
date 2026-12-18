@@ -70,15 +70,25 @@ impl ConsumerManager {
         Ok(())
     }
 
-    /// Read one consumer's next snapshot id.
+    fn consumer_path(&self, consumer_id: &str) -> String {
+        format!(
+            "{}/{CONSUMER_DIR}/{CONSUMER_PREFIX}{consumer_id}",
+            self.table_path
+        )
+    }
+
+    /// Read one consumer's next snapshot id without requiring directory listing permission.
     pub async fn get(&self, consumer_id: &str) -> crate::Result<Option<i64>> {
-        let ids = HashSet::from([consumer_id]);
-        Ok(self
-            .list_matching(Some(&ids))
-            .await?
-            .into_iter()
-            .next()
-            .map(|(_, next_snapshot)| next_snapshot))
+        // Existing POSIX filenames may contain a literal backslash. Never let
+        // a path separator or OpenDAL's trimming redirect a lookup to another ID.
+        if consumer_id.contains('/')
+            || (cfg!(windows) && consumer_id.contains('\\'))
+            || consumer_id.trim_end() != consumer_id
+        {
+            return Ok(None);
+        }
+        self.read_path(consumer_id, &self.consumer_path(consumer_id))
+            .await
     }
 
     /// Persist an explicitly acknowledged next snapshot, like Java resetConsumer.
@@ -92,7 +102,7 @@ impl ConsumerManager {
         }
         let directory = format!("{}/{}", self.table_path, CONSUMER_DIR);
         self.file_io.mkdirs_for_write(&directory).await?;
-        let path = format!("{directory}/{CONSUMER_PREFIX}{consumer_id}");
+        let path = self.consumer_path(consumer_id);
         let bytes = serde_json::to_vec(&Consumer { next_snapshot }).map_err(|error| {
             crate::Error::DataInvalid {
                 message: format!("consumer JSON invalid: {error}"),
@@ -105,11 +115,9 @@ impl ConsumerManager {
     /// Delete one consumer's progress. A missing file is a successful no-op.
     pub async fn delete(&self, consumer_id: &str) -> crate::Result<()> {
         Self::validate_consumer_id(consumer_id)?;
-        let path = format!(
-            "{}/{CONSUMER_DIR}/{CONSUMER_PREFIX}{consumer_id}",
-            self.table_path
-        );
-        self.file_io.delete_file(&path).await
+        self.file_io
+            .delete_file(&self.consumer_path(consumer_id))
+            .await
     }
 
     /// Delete consumer files whose ids fully match the inclusion regex but not the exclusion.
@@ -137,32 +145,13 @@ impl ConsumerManager {
             .map(|pattern| consumer_pattern(pattern, "excluding_consumers"))
             .transpose()?;
 
-        self.delete_matching(|id, _| {
-            including.is_match(id)
-                && !excluding
-                    .as_ref()
-                    .is_some_and(|pattern| pattern.is_match(id))
-        })
-        .await
-    }
-
-    /// Expire files strictly older than the cutoff, without decoding their state.
-    pub async fn expire(&self, cutoff_millis: i64) -> crate::Result<()> {
-        self.delete_matching(|_, status| {
-            status
-                .last_modified
-                .is_some_and(|time| time.timestamp_millis() < cutoff_millis)
-        })
-        .await
-    }
-
-    async fn delete_matching(
-        &self,
-        matches: impl Fn(&str, &FileStatus) -> bool,
-    ) -> crate::Result<()> {
         let mut paths = Vec::new();
         for (id, status) in self.consumer_files().await? {
-            if !matches(&id, &status) {
+            if !including.is_match(&id)
+                || excluding
+                    .as_ref()
+                    .is_some_and(|pattern| pattern.is_match(&id))
+            {
                 continue;
             }
             // OpenDAL would trim this path and could delete an excluded consumer instead.
@@ -178,6 +167,87 @@ impl ConsumerManager {
         }
         for path in paths {
             self.file_io.delete_file(&path).await?;
+        }
+        Ok(())
+    }
+
+    /// Expire files strictly older than the cutoff, without decoding their state.
+    /// Like Java, report listing failures but continue past individual delete failures.
+    pub async fn expire(&self, cutoff_millis: i64) -> crate::Result<()> {
+        #[cfg(all(feature = "storage-fs", unix))]
+        if let Some(directory) = self
+            .file_io
+            .local_directory(&format!("{}/{CONSUMER_DIR}", self.table_path))
+        {
+            return Self::expire_local(directory, cutoff_millis).await;
+        }
+
+        for (_, status) in self.consumer_files().await? {
+            if status.path.trim_end() != status.path
+                || status
+                    .last_modified
+                    .is_some_and(|time| time.timestamp_millis() >= cutoff_millis)
+            {
+                continue;
+            }
+            // OBS omits times from listings. Filesystem providers may also
+            // normalize a listed name, so check the actual deletion target.
+            let file = match self.file_io.get_status(&status.path).await {
+                Ok(file) => file,
+                Err(crate::Error::IoUnexpected { source, .. })
+                    if source.kind() == opendal::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if !file.is_dir
+                && file
+                    .last_modified
+                    .is_some_and(|time| time.timestamp_millis() < cutoff_millis)
+            {
+                if let Err(error) = self.file_io.delete_file(&status.path).await {
+                    log::warn!("Failed to expire consumer file '{}': {error}", status.path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // OpenDAL's local lister trims names but returns the original entry's mtime.
+    // Keep the directory entry intact from the age check through deletion.
+    #[cfg(all(feature = "storage-fs", unix))]
+    async fn expire_local(directory: std::path::PathBuf, cutoff_millis: i64) -> crate::Result<()> {
+        use opendal::raw::new_std_io_error;
+
+        let mut entries = match tokio::fs::read_dir(directory).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(new_std_io_error(e).into()),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(new_std_io_error)? {
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(CONSUMER_PREFIX.as_bytes())
+            {
+                continue;
+            }
+            let metadata = match entry.metadata().await {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(new_std_io_error(e).into()),
+            };
+            let modified = metadata.modified().map_err(new_std_io_error)?;
+            if chrono::DateTime::<chrono::Utc>::from(modified).timestamp_millis() < cutoff_millis {
+                if let Err(error) = tokio::fs::remove_file(entry.path()).await {
+                    log::warn!(
+                        "Failed to expire consumer file '{}': {error}",
+                        entry.path().display()
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -507,43 +577,138 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct DeniedProvider {
+        operator: opendal::Operator,
+        denied_suffix: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl FileIOProvider for DeniedProvider {
+        async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+            if path.ends_with(self.denied_suffix) {
+                return Err(opendal::Error::new(
+                    opendal::ErrorKind::PermissionDenied,
+                    "access denied",
+                )
+                .into());
+            }
+            Ok((
+                self.operator.clone(),
+                path.strip_prefix("memory:/").unwrap().to_string(),
+            ))
+        }
+    }
+
     #[tokio::test]
-    async fn clear_propagates_listing_and_deletion_errors() {
+    async fn get_reads_only_the_requested_file_without_listing() {
+        let operator = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        operator
+            .write("table/consumer/consumer-job", r#"{"nextSnapshot":5}"#)
+            .await
+            .unwrap();
+        let file_io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(DeniedProvider {
+                operator,
+                denied_suffix: "/consumer",
+            }))
+            .build()
+            .unwrap();
+        let manager = ConsumerManager::new(file_io, "memory:/table".into());
+        assert!(manager.list_all_ids().await.is_err());
+        assert!(manager.expire(i64::MAX).await.is_err());
+        assert_eq!(manager.get("job").await.unwrap(), Some(5));
+        assert_eq!(manager.get("missing").await.unwrap(), None);
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn expire_stats_missing_times_and_continues_after_a_failed_delete() {
+        // Memory lists names without timestamps, like OBS. Resolve individual
+        // files on a filesystem so stat can return the actual modification time.
         #[derive(Debug)]
-        struct DeniedProvider {
-            operator: opendal::Operator,
-            deny_listing: bool,
+        struct Provider {
+            listing: opendal::Operator,
+            files: opendal::Operator,
         }
 
         #[async_trait::async_trait]
-        impl FileIOProvider for DeniedProvider {
+        impl FileIOProvider for Provider {
             async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
-                if self.deny_listing || path.ends_with("/consumer-job") {
-                    return Err(opendal::Error::new(
-                        opendal::ErrorKind::PermissionDenied,
-                        "access denied",
-                    )
-                    .into());
-                }
+                let op = if path.ends_with("/consumer") || path.ends_with("-unknown") {
+                    &self.listing
+                } else {
+                    &self.files
+                };
                 Ok((
-                    self.operator.clone(),
+                    op.clone(),
                     path.strip_prefix("memory:/").unwrap().to_string(),
                 ))
             }
+
+            async fn create_with_cache_namespace(
+                &self,
+                path: &str,
+            ) -> crate::Result<(opendal::Operator, String, Option<String>)> {
+                if path.ends_with("-denied") {
+                    return Err(opendal::Error::new(
+                        opendal::ErrorKind::PermissionDenied,
+                        "delete denied",
+                    )
+                    .into());
+                }
+                let (op, path) = self.create(path).await?;
+                Ok((op, path, None))
+            }
         }
 
+        let tmp = tempfile::tempdir().unwrap();
+        let files = opendal::Operator::new(
+            opendal_service_fs::Fs::default().root(tmp.path().to_str().unwrap()),
+        )
+        .unwrap();
+        let listing = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        for id in ["denied", "gone", "old", "unknown"] {
+            let path = format!("table/consumer/consumer-{id}");
+            listing.write(&path, "{").await.unwrap();
+            if id != "gone" && id != "unknown" {
+                files.write(&path, "{").await.unwrap();
+            }
+        }
+        let file_io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(Provider {
+                listing: listing.clone(),
+                files: files.clone(),
+            }))
+            .build()
+            .unwrap();
+        let manager = ConsumerManager::new(file_io, "memory:/table".into());
+        manager.expire(i64::MAX).await.unwrap();
+        assert!(!files.exists("table/consumer/consumer-old").await.unwrap());
+        assert!(files
+            .exists("table/consumer/consumer-denied")
+            .await
+            .unwrap());
+        assert!(listing
+            .exists("table/consumer/consumer-unknown")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn clear_propagates_listing_and_deletion_errors() {
         let operator = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
         operator
             .write("table/consumer/consumer-job", "{")
             .await
             .unwrap();
-        for deny_listing in [true, false] {
+        for denied_suffix in ["/consumer", "/consumer-job"] {
             let file_io = FileIOBuilder::new("memory")
                 .build()
                 .unwrap()
                 .with_provider(Arc::new(DeniedProvider {
                     operator: operator.clone(),
-                    deny_listing,
+                    denied_suffix,
                 }));
             let manager = ConsumerManager::new(file_io, "memory:/table".into());
             let error = manager.clear(None, None).await.unwrap_err();
