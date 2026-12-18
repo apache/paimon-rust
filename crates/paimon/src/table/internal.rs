@@ -52,6 +52,23 @@ pub async fn resolve_tag_snapshot(
     crate::catalog::resolve_tag_snapshot(table, snapshot_id).await
 }
 
+/// Preserve the loaded table's schema cache only when staying on its branch.
+pub fn schema_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::SchemaManager> {
+    match branch {
+        Some(name) if name != table.branch() => {
+            let snapshots = snapshot_manager_for_branch(table, Some(name))?;
+            Ok(super::SchemaManager::new(
+                table.file_io().clone(),
+                snapshots.branch_path(),
+            ))
+        }
+        _ => Ok(table.schema_manager().clone()),
+    }
+}
+
 /// Low-level packed video encoder for language bindings. The caller owns the
 /// output stream and publication; table writers should use the normal write API.
 pub struct PackedVideoWriter {
