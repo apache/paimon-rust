@@ -698,7 +698,6 @@ impl MergeFunction for PartialUpdateMergeFunction {
             }
         }
         self.merge_unreduced(rows, batch_buffer, source_output_col_indices, output_schema)
-            .map(|(result, _)| result)
     }
 
     fn merge_picked(
@@ -720,7 +719,7 @@ impl MergeFunction for PartialUpdateMergeFunction {
             output_schema,
             true,
         )
-        .map(|(result, _)| Some(result))
+        .map(Some)
     }
 }
 
@@ -730,15 +729,13 @@ impl PartialUpdateMergeFunction {
         self
     }
 
-    /// Also return the input index of the last whole-row DELETE, if any, so
-    /// a writer can preserve its effect when a later add restores the key.
     pub(super) fn merge_unreduced(
         &self,
         rows: &[MergeRow],
         batch_buffer: &[BufferedBatch],
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
-    ) -> crate::Result<(MergeResult, Option<usize>)> {
+    ) -> crate::Result<MergeResult> {
         match self.merge_rows(
             rows,
             batch_buffer,
@@ -746,10 +743,8 @@ impl PartialUpdateMergeFunction {
             output_schema,
             false,
         )? {
-            (PickedMerge::Result(result), delete) => Ok((result, delete)),
-            (PickedMerge::Picked(_), _) => {
-                unreachable!("picked rows are only returned when requested")
-            }
+            PickedMerge::Result(result) => Ok(result),
+            PickedMerge::Picked(_) => unreachable!("picked rows are only returned when requested"),
         }
     }
 
@@ -761,7 +756,7 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
         pick: bool,
-    ) -> crate::Result<(PickedMerge, Option<usize>)> {
+    ) -> crate::Result<PickedMerge> {
         if rows.is_empty() {
             return Err(Error::UnexpectedError {
                 message: "merge called with empty rows".to_string(),
@@ -793,7 +788,9 @@ impl PartialUpdateMergeFunction {
         }
         let mut saw_add = false;
         let mut current_delete_row = false;
-        let mut last_delete = None;
+        // Whether a DELETE re-initialized the row and no later add cleared it,
+        // see the result kind below.
+        let mut meet_delete = false;
         let mut initialized = false;
         let mut latest_row = None;
 
@@ -858,7 +855,7 @@ impl PartialUpdateMergeFunction {
                                     .is_some_and(|ord| ord.is_ge())
                             {
                                 current_delete_row = true;
-                                last_delete = Some(row_idx);
+                                meet_delete = true;
                                 Self::replace_with_source(
                                     &mut selected_by_col,
                                     aggregators.as_mut().map(|guard| guard.as_mut_slice()),
@@ -909,7 +906,7 @@ impl PartialUpdateMergeFunction {
                     }
                     current_delete_row = true;
                     if kind == RowKind::Delete {
-                        last_delete = Some(row_idx);
+                        meet_delete = true;
                         Self::replace_with_source(
                             &mut selected_by_col,
                             aggregators.as_mut().map(|guard| guard.as_mut_slice()),
@@ -941,7 +938,7 @@ impl PartialUpdateMergeFunction {
             initialized = true;
             if !self.sequence_group_enabled {
                 current_delete_row = false;
-                last_delete = None;
+                meet_delete = false;
             }
             latest_row = Some(row);
 
@@ -1014,14 +1011,14 @@ impl PartialUpdateMergeFunction {
         }
 
         if !initialized {
-            return Ok((PickedMerge::Result(MergeResult::Omit), None));
+            return Ok(PickedMerge::Result(MergeResult::Omit));
         }
         // A row removed only by UPDATE_BEFORE since the last add stays
         // UPDATE_BEFORE, so merging a pre-merged result again does not
         // re-initialize the row like a DELETE would. This also covers keys
         // with only UPDATE_BEFORE rows.
         let result_kind = if current_delete_row {
-            if last_delete.is_some() {
+            if meet_delete {
                 RowKind::Delete
             } else {
                 RowKind::UpdateBefore
@@ -1062,14 +1059,11 @@ impl PartialUpdateMergeFunction {
                     });
                 }
             }
-            return Ok((
-                PickedMerge::Picked(PickedRow {
-                    columns,
-                    sequence_number: latest_row.sequence_number,
-                    values: Vec::new(),
-                }),
-                last_delete,
-            ));
+            return Ok(PickedMerge::Picked(PickedRow {
+                columns,
+                sequence_number: latest_row.sequence_number,
+                values: Vec::new(),
+            }));
         }
 
         let output_columns: Vec<ArrayRef> = output_schema
@@ -1113,13 +1107,15 @@ impl PartialUpdateMergeFunction {
             }
         })?;
 
-        let result = if deleted {
+        if deleted {
             debug_assert!(result_kind.is_retract());
-            MergeResult::MaterializedRetractRow(batch, result_kind)
+            Ok(PickedMerge::Result(MergeResult::MaterializedRetractRow(
+                batch,
+                result_kind,
+            )))
         } else {
-            MergeResult::MaterializedRow(batch)
-        };
-        Ok((PickedMerge::Result(result), last_delete))
+            Ok(PickedMerge::Result(MergeResult::MaterializedRow(batch)))
+        }
     }
 }
 
