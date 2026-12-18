@@ -1733,7 +1733,8 @@ pub struct DataSplitBuilder {
 impl DataSplitBuilder {
     pub fn new() -> Self {
         Self {
-            snapshot_id: -1,
+            // Java DataSplit defaults to zero when no snapshot was scanned.
+            snapshot_id: 0,
             partition: None,
             bucket: -1,
             bucket_path: None,
@@ -1801,12 +1802,6 @@ impl DataSplitBuilder {
     }
 
     pub fn build(self) -> crate::Result<DataSplit> {
-        if self.snapshot_id == -1 {
-            return Err(crate::Error::UnexpectedError {
-                message: "DataSplit requires snapshot_id != -1".to_string(),
-                source: None,
-            });
-        }
         let partition = self
             .partition
             .ok_or_else(|| crate::Error::UnexpectedError {
@@ -2139,6 +2134,27 @@ mod tests {
         assert_eq!(empty.stats().final_splits, 0);
         assert_eq!(empty.stats().final_files, 0);
         assert_eq!(empty.planned_data_file_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_splits_round_trip_without_a_captured_snapshot() {
+        let builder = || {
+            DataSplit::builder()
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path("file:/tmp/bucket-0".to_string())
+                .with_data_files(vec![file("staged.parquet", 1, Some(0))])
+        };
+        // Java defaults to zero. Older PyPaimon writers explicitly serialized -1.
+        for (builder, expected) in [(builder(), 0), (builder().with_snapshot(-1), -1)] {
+            let bytes = builder.build().unwrap().serialize().unwrap();
+            let split = DataSplit::deserialize(&bytes).unwrap();
+            assert_eq!(split.snapshot_id(), expected);
+            assert_eq!(split.serialize().unwrap(), bytes);
+
+            let plan = Plan::from_splits(Some(expected), vec![split]);
+            assert!(crate::table::RowIdPlan::from_plan(plan).is_err());
+        }
     }
 
     #[test]
