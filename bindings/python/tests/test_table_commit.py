@@ -292,6 +292,28 @@ def test_batch_empty_commit_honors_option(tmp_path, ignore):
         commit.commit([])
 
 
+def test_snapshot_lookups_preserve_order_gaps_and_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [10])
+    table.create_tag("base")
+    table.create_branch("dev", "base")
+    _append(table, [2], [20])
+    assert table.latest_snapshot().id() == 2
+    assert table.latest_snapshot(branch="dev").id() == 1
+    assert table.list_snapshot_ids() == [1, 2]
+    assert table.list_snapshot_ids(branch="dev") == [1]
+    assert [s.id() for s in table.list_snapshots(branch="dev")] == [1]
+    snapshots = table.snapshots_by_id([2, 3, 1, 2], max_workers=2)
+    assert [s.id() if s else None for s in snapshots] == [2, None, 1, 2]
+    assert table.snapshots_by_id([2], branch="dev") == [None]
+    assert table.snapshots_by_id([]) == []
+    with pytest.raises(ValueError, match="max_workers"):
+        table.snapshots_by_id([1], max_workers=0)
+    (Path(table.location()) / "snapshot" / "snapshot-1").write_text("{")
+    with pytest.raises(ValueError, match="snapshot JSON invalid"):
+        table.snapshots_by_id([1])
+
+
 def test_stream_empty_checkpoint_is_recorded(tmp_path):
     table = _table(tmp_path, options={"snapshot.ignore-empty-commit": "true"})
     commit = table.new_stream_write_builder().with_commit_user("job").new_commit()
