@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, PaimonCatalog, Table
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -52,6 +52,45 @@ def branch_tables(tmp_path):
     shutil.copy(root / "snapshot" / "snapshot-1", blue / "tag" / "tag-blue")
     ctx.sql("CALL sys.create_tag(table => 'bdb.t', tag => 'main', snapshot_id => 2)")
     return main, catalog.get_table("bdb.t$branch_blue"), catalog.get_table("bdb.t$branch_empty")
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_tables, by_name):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    main.create_tag("restore", 1, time_retained="1 d")
+    (root / "snapshot" / "snapshot-1").unlink()
+    (root / "snapshot" / "EARLIEST").write_text("2")
+    (root / "changelog").mkdir()
+    shutil.copy(root / "snapshot" / "snapshot-2", root / "changelog" / "changelog-2")
+    # Simulate an earlier attempt which moved LATEST but failed to delete a snapshot.
+    (root / "snapshot" / "LATEST").write_text("1")
+    main.rollback_to(Instant.tag("restore") if by_name else Instant.snapshot(1))
+    assert main.latest_snapshot().id() == 1
+    assert main.list_snapshot_ids() == [1]
+    assert main.list_tag_names() == ["restore"]
+    assert (root / "snapshot" / "EARLIEST").read_text() == "1"
+    assert "tagCreateTime" not in json.loads((root / "snapshot" / "snapshot-1").read_text())
+    assert (root / "changelog" / "LATEST").read_text() == "-1"
+    assert not (root / "changelog" / "changelog-2").exists()
+    assert blue.list_tag_names() == ["blue"]
+    assert blue.latest_snapshot().id() == 1
+
+
+def test_branch_rollback_only_cleans_selected_branch(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    branch = root / "branch" / "branch-blue"
+    shutil.copy(root / "snapshot" / "snapshot-2", branch / "snapshot" / "snapshot-2")
+    for target in (Instant.snapshot(3), Instant.tag("main")):
+        with pytest.raises(CatalogError) as missing:
+            blue.rollback_to(target)
+        assert missing.value.code == 404
+        assert blue.list_snapshot_ids() == [1, 2]
+    blue.rollback_to(Instant.snapshot(1))
+    assert blue.list_snapshot_ids() == [1]
+    assert main.latest_snapshot().id() == 2
+    assert main.list_tag_names() == ["main"]
 
 
 def test_branch_identity_and_read(branch_tables):

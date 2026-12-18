@@ -28,6 +28,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier};
+use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -368,6 +369,14 @@ impl PyTable {
             .detach(|| runtime().block_on(sm.list_all()))
             .map_err(to_py_err)?;
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+    }
+
+    fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
+        execute(py, self.inner.rollback_to(&instant.inner))
+    }
+
+    fn rollback_to_timestamp(&self, py: Python<'_>, timestamp_millis: i64) -> PyResult<()> {
+        execute(py, self.inner.rollback_to_timestamp(timestamp_millis))
     }
 
     /// Read the tag names without fetching each snapshot file.

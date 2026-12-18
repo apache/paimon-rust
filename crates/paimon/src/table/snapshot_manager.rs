@@ -107,12 +107,15 @@ impl SnapshotManager {
 
     /// Path to the snapshot directory (e.g. `table_path/snapshot`).
     pub fn snapshot_dir(&self) -> String {
-        let branch_path = if self.branch == DEFAULT_MAIN_BRANCH {
+        format!("{}/{SNAPSHOT_DIR}", self.branch_path())
+    }
+
+    pub(super) fn branch_path(&self) -> String {
+        if self.branch == DEFAULT_MAIN_BRANCH {
             self.table_path.clone()
         } else {
             format!("{}/branch/branch-{}", self.table_path, self.branch)
-        };
-        format!("{branch_path}/{SNAPSHOT_DIR}")
+        }
     }
 
     /// Create a SnapshotManager for a branch of this table.
