@@ -105,11 +105,20 @@ async fn table(options: &[(&str, &str)]) -> Table {
 }
 
 async fn write(table: &Table, events: &[Event]) {
+    let kinds = Int8Array::from_iter_values(events.iter().map(|event| event.kind.to_value()));
+    write_with_kinds(table, events, kinds).await;
+}
+
+async fn write_with_kinds(table: &Table, events: &[Event], kinds: Int8Array) {
     let mut fields = FIELDS
         .iter()
         .map(|name| Field::new(*name, ArrowType::Int32, *name != "id"))
         .collect::<Vec<_>>();
-    fields.push(Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false));
+    fields.push(Field::new(
+        VALUE_KIND_FIELD_NAME,
+        ArrowType::Int8,
+        kinds.null_count() > 0,
+    ));
     let mut columns = (0..FIELDS.len())
         .map(|index| {
             Arc::new(Int32Array::from(
@@ -120,12 +129,7 @@ async fn write(table: &Table, events: &[Event]) {
             )) as ArrayRef
         })
         .collect::<Vec<_>>();
-    columns.push(Arc::new(Int8Array::from(
-        events
-            .iter()
-            .map(|event| event.kind.to_value())
-            .collect::<Vec<_>>(),
-    )));
+    columns.push(Arc::new(kinds));
     let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
@@ -561,6 +565,68 @@ async fn whole_row_delete_restarts_first_value_aggregation() {
 }
 
 #[tokio::test]
+async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
+    let mut options = group_options(false, true);
+    options.extend([
+        (
+            "fields.left_value.aggregate-function",
+            "first_non_null_value",
+        ),
+        ("fields.left_value.ignore-retract", "true"),
+    ]);
+    // Sequence 10 makes the DELETE at 3 a retraction even when the writer
+    // only sees the right group's update before it. Keep 20 + 10 - 5 + 7.
+    let events = [
+        event(
+            RowKind::Insert,
+            (Some(10), Some(70)),
+            (Some(1), Some(20)),
+            None,
+        ),
+        event(RowKind::Insert, (None, None), (Some(2), Some(10)), None),
+        event(RowKind::Delete, (Some(3), None), (Some(3), Some(5)), None),
+        event(
+            RowKind::Insert,
+            (Some(11), Some(80)),
+            (Some(4), Some(7)),
+            None,
+        ),
+    ];
+    let expected = [Some(1), Some(11), Some(70), Some(4), Some(32), None];
+    assert_all_layouts(&options, &events, expected).await;
+
+    // A null kind also means INSERT when the prefix is written separately.
+    let table = table(&options).await;
+    write(&table, &events[..1]).await;
+    write_with_kinds(
+        &table,
+        &events[1..],
+        Int8Array::from(vec![None, Some(3), Some(0)]),
+    )
+    .await;
+    assert_projections(&table, Some(expected), 1).await;
+}
+
+#[tokio::test]
+async fn older_insert_after_delete_initializes_first_value_across_merge_boundaries() {
+    let mut options = group_options(false, false);
+    options.push(("fields.left_value.aggregate-function", "first_value"));
+    // The older insert initializes first_value with the DELETE's null
+    // without restoring the row. The insert at 12 must keep that null.
+    let events = [
+        event(RowKind::Delete, (Some(11), None), (None, None), None),
+        event(RowKind::Insert, (Some(9), Some(60)), (None, None), None),
+        event(RowKind::Insert, (Some(12), Some(80)), (None, None), None),
+    ];
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(12), None, None, None, None],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn reinsert_applies_delete_payload_once_across_merge_boundaries() {
     let mut options = group_options(false, true);
     options.push((
@@ -623,20 +689,10 @@ async fn retraction_between_delete_and_reinsert_applies_once_across_merge_bounda
             None,
         ),
     ];
-    for boundaries in 0..(1 << (events.len() - 1)) {
-        // A flush that starts with the retraction and also holds the
-        // reinsert initializes from the retraction, as Java's write buffer
-        // does, so the sum depends on that boundary there.
-        if boundaries & 0b110 == 0b010 {
-            continue;
-        }
-        let table = table(&options).await;
-        write_layout(&table, &events, boundaries).await;
-        assert_projections(
-            &table,
-            Some([Some(1), Some(4), Some(40), Some(4), Some(10), None]),
-            boundaries,
-        )
-        .await;
-    }
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(4), Some(40), Some(4), Some(10), None],
+    )
+    .await;
 }

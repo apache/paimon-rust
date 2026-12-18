@@ -351,9 +351,8 @@ impl KeyValueFileWriter {
             MergeEngine::PartialUpdate => {
                 let (merged, merged_seq, runs) =
                     self.merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
-                // Keep one version per key per file. All keys that restarted
-                // their first value share a sorted run of original DELETEs,
-                // and each following retraction position shares the next run.
+                // Share each input position across keys, keeping one version
+                // per key per file. The last version goes in the main run.
                 for run in runs {
                     let files = self
                         .write_indexed_files(
@@ -738,7 +737,7 @@ impl KeyValueFileWriter {
     fn merge_partial_update_rows(
         &self,
         batch: &RecordBatch,
-        seq_array: &dyn Array,
+        seq_array: &Int64Array,
         sorted_indices: &UInt32Array,
     ) -> Result<(RecordBatch, Arc<dyn Array>, SeparateRuns)> {
         let schema = batch.schema();
@@ -812,35 +811,28 @@ impl KeyValueFileWriter {
                 continue;
             }
             let group = &rows[start..end];
-            let (result, last_delete) =
-                merge.merge_unreduced(group, &buffers, &output_indices, &output_schema)?;
-            let result = match (result, last_delete) {
-                (MergeResult::MaterializedRow(_), Some(delete))
-                    if self.preserve_first_value_resets =>
-                {
-                    // An INSERT alone cannot reset an older file's first value.
-                    // Write the DELETE and the retractions right after it as
-                    // ordered inputs, since a reduced suffix would initialize
-                    // from its first retraction instead of applying it. Reduce
-                    // the rest so the DELETE payload is applied once.
-                    let retractions = group[delete + 1..]
-                        .iter()
-                        .take_while(|row| {
-                            RowKind::from_value(row.value_kind).is_ok_and(RowKind::is_retract)
-                        })
-                        .count();
-                    let reduced = delete + 1 + retractions;
-                    for run in 0..reduced - delete {
+            // An earlier file can make a local DELETE stale or supply a
+            // DELETE whose sequence changes how even an add-only suffix
+            // initializes first_value. Only the bucket's initial add-only
+            // groups are independent of that state.
+            let preserve_inputs = self.preserve_first_value_resets
+                && (seq_array.value(0) != 0
+                    || group.iter().any(|row| {
+                        RowKind::from_value(row.value_kind).is_ok_and(RowKind::is_retract)
+                    }));
+            // Still validate the group with the same reducer used on read.
+            match merge.merge(group, &buffers, &output_indices, &output_schema)? {
+                _ if preserve_inputs => {
+                    for (run, &index) in sorted_indices.values()[start..end - 1].iter().enumerate()
+                    {
                         if runs.len() == run {
                             runs.push(Vec::new());
                         }
-                        runs[run].push(sorted_indices.value(start + delete + run));
+                        runs[run].push(index);
                     }
-                    merge.merge(&group[reduced..], &buffers, &output_indices, &output_schema)?
+                    merged.keep(rows[end - 1].row_idx);
+                    merged_kinds.push(rows[end - 1].value_kind);
                 }
-                (result, _) => result,
-            };
-            match result {
                 MergeResult::MaterializedRow(row) => {
                     merged.push(row);
                     merged_kinds.push(RowKind::Insert as i8);
@@ -853,10 +845,8 @@ impl KeyValueFileWriter {
                     start = end;
                     continue;
                 }
-                MergeResult::SourceRow { row_idx, .. } => {
-                    // A single add after the DELETE is kept as written.
-                    merged.keep(row_idx);
-                    merged_kinds.push(rows[end - 1].value_kind);
+                MergeResult::SourceRow { .. } => {
+                    unreachable!("multi-row partial updates are materialized")
                 }
             }
             last_indices.push(sorted_indices.value(end - 1));
@@ -2177,8 +2167,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn first_value_resets_share_one_sorted_run_across_buffered_batches() {
+    fn first_value_config() -> KeyValueWriteConfig {
         let mut config = test_write_config(MergeEngine::PartialUpdate);
         config.write_buffer_size = i64::MAX;
         config.input_changelog = true;
@@ -2193,29 +2182,56 @@ mod tests {
                 "first_value".into(),
             ),
         ]);
+        config
+    }
+
+    #[tokio::test]
+    async fn initial_first_value_adds_merge_into_one_row() {
         let io = FileIOBuilder::new("memory").build().unwrap();
-        let mut writer = KeyValueFileWriter::new(io.clone(), config, 100).unwrap();
+        let mut writer = KeyValueFileWriter::new(io.clone(), first_value_config(), 0).unwrap();
+        let batch = first_row_kind_batch(vec![1, 1], vec![0, 0]);
+        writer.write(&batch).await.unwrap();
+        let prepared = writer.prepare_commit().await.unwrap();
+        assert_eq!(prepared.data_files.len(), 1);
+        let values = read_kv_file(&io, &prepared.data_files[0]).await;
+        assert_eq!(
+            values.column_by_name("value").unwrap().as_ref(),
+            &Int32Array::from(vec![10]) as &dyn Array
+        );
+    }
+
+    #[tokio::test]
+    async fn first_value_inputs_share_sorted_runs_across_buffered_batches() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let mut writer = KeyValueFileWriter::new(io.clone(), first_value_config(), 100).unwrap();
         // Keys 2 and 1 restart, key 3 is untouched, and key 4 stays deleted.
         let batch = first_row_kind_batch(vec![2, 1, 3, 1, 2, 1, 4], vec![3, 3, 0, 2, 0, 0, 3]);
         writer.write(&batch.slice(0, 3)).await.unwrap();
         writer.write(&batch.slice(3, 4)).await.unwrap();
         let prepared = writer.prepare_commit().await.unwrap();
-        assert_eq!(prepared.data_files.len(), 2);
-        let deletes = read_kv_file(&io, &prepared.data_files[0]).await;
-        assert_eq!(prepared.data_files[0].delete_row_count, Some(2));
-        assert_eq!(
-            deletes
-                .column_by_name(SEQUENCE_NUMBER_FIELD_NAME)
-                .unwrap()
-                .as_ref(),
-            &Int64Array::from(vec![101, 100]) as &dyn Array
-        );
-        let values = read_kv_file(&io, &prepared.data_files[1]).await;
-        assert_eq!(prepared.data_files[1].delete_row_count, Some(1));
-        assert_eq!(
-            values.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![13, 14, 12, 16]) as &dyn Array
-        );
+        assert_eq!(prepared.data_files.len(), 3);
+        // Input positions in each file, sorted by key. Key 1's UPDATE_AFTER
+        // and INSERT must retain their own kinds, sequences and values.
+        let runs = [(vec![1, 0], 2), (vec![3], 0), (vec![5, 4, 2, 6], 1)];
+        for (file, (positions, deletes)) in prepared.data_files.iter().zip(runs) {
+            assert_eq!(file.delete_row_count, Some(deletes));
+            let actual = read_kv_file(&io, file).await;
+            let sequences =
+                Int64Array::from_iter_values(positions.iter().map(|&i| 100 + i64::from(i)));
+            assert_eq!(
+                actual
+                    .column_by_name(SEQUENCE_NUMBER_FIELD_NAME)
+                    .unwrap()
+                    .as_ref(),
+                &sequences as &dyn Array
+            );
+            let expected =
+                arrow_select::take::take_record_batch(&batch, &UInt32Array::from(positions))
+                    .unwrap();
+            for (field, column) in expected.schema().fields().iter().zip(expected.columns()) {
+                assert_eq!(actual.column_by_name(field.name()).unwrap(), column);
+            }
+        }
         assert_eq!(prepared.changelog_files.len(), 1);
         assert_eq!(prepared.changelog_files[0].row_count, 7);
         assert_eq!(prepared.changelog_files[0].delete_row_count, Some(3));

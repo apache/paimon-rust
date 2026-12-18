@@ -935,7 +935,8 @@ impl TableWrite {
         let config = PartialUpdateConfig::new(self.table.schema().options());
         let batch = if !self.primary_key_indices.is_empty()
             && config.is_enabled()
-            && config.remove_record_on_delete()
+            && (config.remove_record_on_delete()
+                || config.remove_record_on_sequence_group().is_some())
         {
             let batch = if batch
                 .schema()
@@ -952,7 +953,8 @@ impl TableWrite {
             let schema = batch.schema();
             let kind_index = schema.index_of(VALUE_KIND_FIELD_NAME).unwrap();
             let mut columns = batch.columns().to_vec();
-            // Input changelogs require non-null kinds; NULL means Insert.
+            // Input changelogs and separately written sequence-group rows
+            // require non-null kinds. NULL means INSERT.
             if columns[kind_index].null_count() > 0 {
                 let kinds = columns[kind_index]
                     .as_any()
