@@ -72,6 +72,7 @@ struct MockState {
     next_published_error: Option<String>,
     databases: HashMap<String, GetDatabaseResponse>,
     tables: HashMap<String, GetTableResponse>,
+    create_table_bodies: Vec<serde_json::Value>,
     get_table_call_counts: HashMap<String, usize>,
     views: HashMap<String, GetViewResponse>,
     functions: HashMap<String, GetFunctionResponse>,
@@ -807,6 +808,7 @@ impl RESTServer {
         };
 
         let mut s = state.inner.lock().unwrap();
+        s.create_table_bodies.push(payload);
 
         // Check database exists
         if !s.databases.contains_key(&db) {
@@ -2659,6 +2661,10 @@ impl RESTServer {
             .get(&format!("{database}.{table}"))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn create_table_bodies(&self) -> Vec<serde_json::Value> {
+        self.inner.lock().unwrap().create_table_bodies.clone()
     }
 
     /// Return how many get-table requests the table received.
