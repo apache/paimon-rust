@@ -508,6 +508,36 @@ fn normalize_orc_char(array: &ArrayRef, logical_type: &DataType) -> crate::Resul
         })
 }
 
+fn select_orc_tail(
+    mut stream: ArrowRecordBatchStream,
+    mut runs: Vec<orc_rust::row_selection::RowSelector>,
+) -> ArrowRecordBatchStream {
+    async_stream::try_stream! {
+        if runs.last().is_some_and(|s| s.skip) {
+            runs.pop();
+        }
+        let mut runs = runs.into_iter().peekable();
+        while runs.peek().is_some() {
+            let Some(batch) = stream.next().await else { break };
+            let batch = batch?;
+            let mut offset = 0;
+            while offset < batch.num_rows() {
+                let Some(run) = runs.peek_mut() else { break };
+                let take = run.row_count.min(batch.num_rows() - offset);
+                if !run.skip {
+                    yield batch.slice(offset, take);
+                }
+                offset += take;
+                run.row_count -= take;
+                if run.row_count == 0 {
+                    runs.next();
+                }
+            }
+        }
+    }
+    .boxed()
+}
+
 #[async_trait]
 impl FormatFileReader for OrcFormatReader {
     async fn read_batch_stream(
@@ -552,10 +582,9 @@ impl FormatFileReader for OrcFormatReader {
             builder = builder.with_predicate(predicate);
         }
 
-        if let Some(size) = batch_size {
-            builder = builder.with_batch_size(size);
-        }
-
+        let batch_size = batch_size.unwrap_or(8192).max(1);
+        builder = builder.with_batch_size(batch_size);
+        let mut pending = None;
         if let Some(ref ranges) = row_selection {
             let total_rows: usize = builder
                 .file_metadata()
@@ -564,10 +593,38 @@ impl FormatFileReader for OrcFormatReader {
                 .map(|s| s.number_of_rows() as usize)
                 .sum();
             let selection = build_range_row_selection(total_rows, ranges);
-            builder = builder.with_row_selection(selection);
+            // orc-rust 0.9 does not decrement a partially consumed select run.
+            // When another skip follows, only push down the leading skip and
+            // apply the remaining runs to bounded Arrow batches.
+            if selection
+                .selectors()
+                .windows(2)
+                .any(|pair| !pair[0].skip && pair[0].row_count > batch_size)
+            {
+                let mut runs = Vec::from(selection);
+                if runs[0].skip {
+                    let start = runs.remove(0).row_count;
+                    builder = builder.with_row_selection(
+                        orc_rust::row_selection::RowSelection::from_consecutive_ranges(
+                            std::iter::once(start..total_rows),
+                            total_rows,
+                        ),
+                    );
+                }
+                pending = Some(runs);
+            } else {
+                builder = builder.with_row_selection(selection);
+            }
         }
 
-        let stream = builder.build_async();
+        let stream = builder
+            .build_async()
+            .map(|r| r.map_err(|error| orc_error(error, "ORC read error")))
+            .boxed();
+        let stream = match pending {
+            Some(runs) => select_orc_tail(stream, runs),
+            None => stream,
+        };
         // Stripe/row-group pruning above only skips whole stripes whose stats cannot
         // match; non-matching rows inside a selected stripe survive. Apply the exact
         // residual filter on each emitted batch so the reader returns exactly the rows
@@ -588,7 +645,7 @@ impl FormatFileReader for OrcFormatReader {
         });
         Ok(stream
             .map(move |r| {
-                let batch = r.map_err(|error| orc_error(error, "ORC read error"))?;
+                let batch = r?;
                 let mut batch = match &map_read_plan {
                     Some(plan) => plan.assemble_batch(&batch)?,
                     None => batch,
@@ -1017,6 +1074,50 @@ mod tests {
         assert_eq!(result.values().as_ref(), &Int32Array::from(vec![2, 3]));
         assert_eq!(result.value_offsets(), source.value_offsets());
         assert_eq!(result.nulls(), source.nulls());
+    }
+
+    #[tokio::test]
+    async fn orc_position_selection_resumes_skipping_after_a_multi_batch_run() {
+        use crate::io::FileIOBuilder;
+
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..9)) as ArrayRef,
+        )])
+        .unwrap();
+        let bytes = Bytes::from(write_single_stripe_orc(batch.schema(), &batch));
+        let size = bytes.len() as u64;
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/selection.orc";
+        io.new_output(path).unwrap().write(bytes).await.unwrap();
+        let fields = [field(0, "id", DataType::Int(IntType::new()))];
+
+        for batch_size in [1, 2, 3, 8] {
+            let input = io.new_input(path).unwrap();
+            let mut stream = OrcFormatReader
+                .read_batch_stream(
+                    Box::new(input.reader().await.unwrap()),
+                    size,
+                    &fields,
+                    None,
+                    Some(batch_size),
+                    Some(vec![RowRange::new(1, 3), RowRange::new(6, 7)]),
+                )
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                assert!((1..=batch_size).contains(&batch.num_rows()));
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                ids.extend_from_slice(values.values());
+            }
+            assert_eq!(ids, vec![1, 2, 3, 6, 7]);
+        }
     }
 
     #[test]
