@@ -98,7 +98,7 @@ impl PostponeFixedBucketTableWrite {
         if overwrite {
             inner = inner.with_overwrite();
         }
-        inner.validate_orc_formats()?;
+        inner.validate_write_formats()?;
         Ok(Self {
             table: table.clone(),
             load_existing_buckets,

@@ -663,18 +663,20 @@ impl TableWrite {
         self
     }
 
-    /// Detect unsupported ORC inputs while callers can still choose a writer.
-    /// Overwrites suppress INPUT changelogs, including their format options.
-    pub(super) fn validate_orc_formats(&self) -> Result<()> {
-        if self.file_format == "orc" {
-            crate::arrow::format::validate_orc_writer(&self.write_schema, &self.file_compression)?;
-        }
-        if !self.is_overwrite
-            && self.changelog_producer == ChangelogProducer::Input
-            && self.changelog_file_format == "orc"
-        {
-            crate::arrow::format::validate_orc_writer(
-                &self.write_schema,
+    /// Validate the active factories before accepting data. Overwrites suppress
+    /// INPUT changelogs, so their format and compression options are irrelevant.
+    pub(super) fn validate_write_formats(&self) -> Result<()> {
+        let validate = |format: &str, compression: &str| -> Result<()> {
+            crate::arrow::format::validate_write_format(format)?;
+            if format == "orc" {
+                crate::arrow::format::validate_orc_writer(&self.write_schema, compression)?;
+            }
+            Ok(())
+        };
+        validate(&self.file_format, &self.file_compression)?;
+        if !self.is_overwrite && self.changelog_producer == ChangelogProducer::Input {
+            validate(
+                &self.changelog_file_format,
                 &self.changelog_file_compression,
             )?;
         }
@@ -4061,6 +4063,36 @@ pub(in crate::table) mod tests {
             "parquet",
         )
         .await;
+    }
+
+    #[test]
+    fn unsupported_write_formats_fail_only_when_active() {
+        let table = |options: &[(&str, &str)]| {
+            Table::new(
+                test_file_io(),
+                Identifier::new("default", "unsupported_format"),
+                "memory:/unsupported_format".to_string(),
+                pk_changelog_schema(options),
+                None,
+            )
+        };
+        let data = table(&[("file.format", "lance")]);
+        let inactive = table(&[("changelog-file.format", "lance")]);
+        let input = table(&[
+            ("changelog-producer", "input"),
+            ("changelog-file.format", "lance"),
+        ]);
+        for t in [&data, &input] {
+            let error = t.new_write_builder().new_write().err().unwrap();
+            assert!(matches!(error, crate::Error::Unsupported { .. }));
+            assert!(error.to_string().contains("lance"));
+        }
+        inactive.new_write_builder().new_write().unwrap();
+        input
+            .new_write_builder()
+            .with_overwrite()
+            .new_write()
+            .unwrap();
     }
 
     #[test]
