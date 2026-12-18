@@ -80,7 +80,7 @@ pub(in crate::table) fn new_merge_function(
     Ok(Box::new(AuditValueMergeFunction {
         inner,
         value_projection,
-        value_schema: crate::arrow::build_read_arrow_schema(&value_fields)?,
+        value_schema: crate::arrow::build_target_arrow_schema(&value_fields)?,
         fields: fields.to_vec(),
     }))
 }

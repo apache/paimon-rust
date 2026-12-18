@@ -95,16 +95,16 @@ impl PostponeFixedBucketTableWrite {
         if let Some(resources) = resources {
             inner = inner.with_resources(resources);
         }
+        if overwrite {
+            inner = inner.with_overwrite();
+        }
+        inner.validate_write_formats(false)?;
         Ok(Self {
             table: table.clone(),
             load_existing_buckets,
             failed: false,
             closed: false,
-            inner: if overwrite {
-                inner.with_overwrite()
-            } else {
-                inner
-            },
+            inner,
             router: PostponeFixedBucketRouter::new(table, plan.unwrap_or_default())?,
             overwrite,
             check_from_snapshot: None,
@@ -484,7 +484,8 @@ mod tests {
             .commit(stale_messages)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Fixed-bucket conflict"));
+        assert!(matches!(error, crate::Error::CommitConflict { .. }));
+        assert!(error.to_string().contains("Total buckets of partition"));
         assert_eq!(
             read_id_value_rows(&table).await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40)]
@@ -1213,7 +1214,8 @@ mod tests {
             .commit(messages.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("different total bucket counts"));
+        assert!(matches!(error, crate::Error::CommitConflict { .. }));
+        assert!(error.to_string().contains("Total buckets of partition"));
         builder.new_commit().abort(&messages).await.unwrap();
     }
 

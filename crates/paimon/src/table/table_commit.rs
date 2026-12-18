@@ -38,7 +38,7 @@ use crate::table::global_index_scanner::RowRangeIndex;
 use crate::table::index_file_path::committed_index_file_path;
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::snapshot_commit::SnapshotCommit;
-use crate::table::source::{is_empty_partition, partition_key};
+use crate::table::source::{is_data_evolution_normal_file, is_empty_partition, partition_key};
 use crate::table::{RowRange, SnapshotManager, Table, TableScan};
 use crate::Result;
 use apache_avro::{to_value, Schema};
@@ -61,6 +61,7 @@ mod global_index_source_check;
 mod index_commit;
 mod rest_lease;
 mod row_id_fields;
+mod row_id_rewrite;
 
 use index_commit::IndexChanges;
 use rest_lease::{CommitLock, Lease};
@@ -222,6 +223,7 @@ pub struct TableCommit {
     row_tracking_enabled: bool,
     data_evolution_enabled: bool,
     deletion_vectors_enabled: bool,
+    row_id_rewrite_limit: i64,
     partition_default_name: String,
     snapshot_properties: Option<HashMap<String, String>>,
     commit_callbacks: Vec<Arc<dyn CommitCallback>>,
@@ -268,6 +270,7 @@ impl TableCommit {
             row_tracking_enabled,
             data_evolution_enabled,
             deletion_vectors_enabled,
+            row_id_rewrite_limit: 0,
             partition_default_name,
             snapshot_properties: None,
             commit_callbacks: Vec::new(),
@@ -1189,26 +1192,27 @@ impl TableCommit {
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<CommitOutcome> {
-        let mut retry_count = 0u32;
-        let mut duplicate_check_start_snapshot_id: Option<i64> = None;
+        let mut retries = CommitRetries {
+            started_ms: current_time_millis(),
+            count: 0,
+            first_publication: None,
+            last_error: None,
+        };
         let mut retry_state: Option<Box<RetryState>> = None;
-        let start_time_ms = current_time_millis();
         // Java records static overwrite/truncate operations even when no files
         // match. Dynamic empty overwrite exits before constructing this plan.
         let commit_empty_overwrite = plan.commit_kind_hint() == CommitKind::OVERWRITE;
         let commit_empty_append =
             !self.ignore_empty_commit && matches!(plan, CommitEntriesPlan::Direct { .. });
-        let check_append_files = filter_committed;
-        let mut filter_committed = filter_committed;
+        let mut check_recovery = filter_committed;
 
         let mut publication_uncertain = false;
-        let mut last_error = None;
         let lock = CommitLock::new(self, &self.commit_user)?;
         let mut lease = None;
         let result = async {
             let outcome = loop {
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
-                if filter_committed {
+                if check_recovery {
                     let recovery_start = match &plan {
                         CommitEntriesPlan::Compact {
                             planned_snapshot_id,
@@ -1227,9 +1231,9 @@ impl TableCommit {
                         break CommitOutcome::Filtered;
                     }
                     self.check_recovered_files_exist(&plan).await?;
-                    filter_committed = false;
+                    check_recovery = false;
                 }
-                if let Some(start_snapshot_id) = duplicate_check_start_snapshot_id {
+                if let Some(start_snapshot_id) = retries.first_publication {
                     if let Some(snapshot) = self
                         .find_duplicate_commit(
                             start_snapshot_id,
@@ -1275,64 +1279,81 @@ impl TableCommit {
                         retry_state = None;
                     }
                 }
-                let resolved = self
+                let next_snapshot_id = latest_snapshot.as_ref().map_or(1, |s| s.id() + 1);
+                match self
                     .resolve_commit(
                         &mut plan,
                         &latest_snapshot,
                         retry_state.as_deref(),
-                        check_append_files,
+                        filter_committed,
+                        (!publication_uncertain).then_some(&mut retries),
                     )
-                    .await?;
-
-                if resolved.entries.is_empty()
-                    && resolved.changelog_entries.is_empty()
-                    && !resolved.index_manifest_changed
-                    && !commit_empty_overwrite
-                    && !commit_empty_append
+                    .await?
                 {
-                    break CommitOutcome::Empty;
-                }
-
-                let result = self
-                    .try_commit_once(resolved, &latest_snapshot, commit_identifier, &mut lease)
-                    .await?;
-
-                match result {
-                    CommitAttemptResult::Success(snapshot) => {
-                        break CommitOutcome::Published(snapshot)
+                    CommitResolution::Rewritten(entries) => {
+                        // The original ranges passed the history check. Like PyPaimon,
+                        // reuse the replacement on retries and check any newer changes
+                        // to the expanded ranges from the snapshot we just read.
+                        plan = CommitEntriesPlan::Direct {
+                            entries,
+                            changelog_entries: vec![],
+                            new_index_entries: vec![],
+                            check_from_snapshot: latest_snapshot.as_ref().map(Snapshot::id),
+                        };
+                        // The original writer may publish this checkpoint
+                        // during the rewrite, before our first CAS attempt.
+                        check_recovery = filter_committed;
+                        retry_state = None;
+                        Lease::close(&mut lease).await;
                     }
-                    CommitAttemptResult::LeaseLost(error) => {
-                        // Nothing was published. Retain the previous conflict
-                        // scan and any uncertain publication for duplicate checks.
-                        last_error.get_or_insert(error);
-                    }
-                    CommitAttemptResult::Retry(mut state) => {
-                        if let Some(error) = state.publication_error.take() {
-                            publication_uncertain = true;
-                            last_error = Some(error);
+                    CommitResolution::Ready(resolved) => {
+                        if resolved.entries.is_empty()
+                            && resolved.changelog_entries.is_empty()
+                            && !resolved.index_manifest_changed
+                            && !commit_empty_overwrite
+                            && !commit_empty_append
+                        {
+                            break CommitOutcome::Empty;
                         }
-                        duplicate_check_start_snapshot_id.get_or_insert_with(|| {
-                            latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1)
-                        });
-                        retry_state = Some(state);
+
+                        let result = self
+                            .try_commit_once(
+                                resolved,
+                                &latest_snapshot,
+                                commit_identifier,
+                                &mut lease,
+                            )
+                            .await?;
+
+                        match result {
+                            CommitAttemptResult::Success(snapshot) => {
+                                break CommitOutcome::Published(snapshot)
+                            }
+                            CommitAttemptResult::LeaseLost(error) => {
+                                // Nothing was published. Retain the previous conflict
+                                // scan and any uncertain publication for duplicate checks.
+                                retries.last_error.get_or_insert(error);
+                            }
+                            CommitAttemptResult::Retry(mut state) => {
+                                if let Some(error) = state.publication_error.take() {
+                                    publication_uncertain = true;
+                                    retries.last_error = Some(error);
+                                }
+                                retries.first_publication.get_or_insert(next_snapshot_id);
+                                retry_state = Some(state);
+                            }
+                        }
                     }
                 }
 
-                let elapsed_ms = current_time_millis() - start_time_ms;
-                if elapsed_ms > self.commit_timeout_ms || retry_count >= self.commit_max_retries {
-                    let snap_id = duplicate_check_start_snapshot_id.unwrap_or(1);
-                    return Err(crate::Error::DataInvalid {
-                        message: format!(
-                            "Commit failed for snapshot {} after {} millis with {} retries, \
-                         there may exist commit conflicts between multiple jobs.",
-                            snap_id, elapsed_ms, retry_count
-                        ),
-                        source: last_error.map(|error| Box::new(error) as _),
-                    });
-                }
+                self.check_retry_budget(&mut retries, next_snapshot_id)?;
 
+                // Only a failed publication requires the REST commit lease.
+                let retry_lock = lock
+                    .as_ref()
+                    .filter(|_| retries.first_publication.is_some());
                 lease = self
-                    .wait_for_commit_retry(lock.as_ref(), &mut retry_count)
+                    .wait_for_commit_retry(retry_lock, &mut retries.count)
                     .await?;
             };
 
@@ -1347,6 +1368,22 @@ impl TableCommit {
             }),
             result => result,
         }
+    }
+
+    fn check_retry_budget(&self, retries: &mut CommitRetries, next_snapshot_id: i64) -> Result<()> {
+        let elapsed_ms = current_time_millis() - retries.started_ms;
+        if elapsed_ms > self.commit_timeout_ms || retries.count >= self.commit_max_retries {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Commit failed for snapshot {} after {elapsed_ms} millis with {} retries, \
+                     there may exist commit conflicts between multiple jobs.",
+                    retries.first_publication.unwrap_or(next_snapshot_id),
+                    retries.count
+                ),
+                source: retries.last_error.take().map(|error| Box::new(error) as _),
+            });
+        }
+        Ok(())
     }
 
     /// Validate files before replaying a commit whose identity is no longer visible.
@@ -2067,7 +2104,8 @@ impl TableCommit {
         latest_snapshot: &Option<Snapshot>,
         retry_state: Option<&RetryState>,
         check_append_files: bool,
-    ) -> Result<ResolvedCommit> {
+        rewrite_retries: Option<&mut CommitRetries>,
+    ) -> Result<CommitResolution> {
         match plan {
             CommitEntriesPlan::Compact {
                 entries,
@@ -2269,7 +2307,7 @@ impl TableCommit {
                         },
                     )
                     .await?;
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     entries: entries.clone(),
                     update_files: vec![],
                     changelog_entries: changelog_entries.clone(),
@@ -2279,7 +2317,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
             CommitEntriesPlan::Direct {
                 entries,
@@ -2321,14 +2359,45 @@ impl TableCommit {
                             .is_none()
                             || !entries.iter().any(deletes_tracked_rows)
                     });
-                    self.detect_commit_conflicts(
-                        latest_snapshot,
-                        retry_state,
-                        entries,
-                        &kind,
-                        *check_from_snapshot,
-                    )
-                    .await?
+                    let base = self
+                        .resolve_conflict_base_entries(latest_snapshot, retry_state, entries)
+                        .await?;
+                    if let Err(error) = self
+                        .check_commit_conflicts(
+                            latest_snapshot.as_ref(),
+                            &base,
+                            entries,
+                            &kind,
+                            *check_from_snapshot,
+                        )
+                        .await
+                    {
+                        let Some(retries) = rewrite_retries else {
+                            return Err(error);
+                        };
+                        if !matches!(error, crate::Error::RowIdExistenceConflict { .. })
+                            || kind != CommitKind::APPEND
+                            || !changelog_entries.is_empty()
+                            || !new_index_entries.is_empty()
+                        {
+                            return Err(error);
+                        }
+                        // Keep the reader and writer futures off the stack of
+                        // ordinary commits, including nested compaction commits.
+                        let Some(replacement) = Box::pin(self.rewrite_row_id_conflict(
+                            latest_snapshot.as_ref(),
+                            &base,
+                            entries,
+                            *check_from_snapshot,
+                            retries,
+                        ))
+                        .await?
+                        else {
+                            return Err(error);
+                        };
+                        return Ok(CommitResolution::Rewritten(replacement));
+                    }
+                    Some(base)
                 } else {
                     if self.row_tracking_enabled {
                         self.validate_row_id_alignment(&mut updates, latest_snapshot)
@@ -2352,7 +2421,7 @@ impl TableCommit {
                     )
                     .await?;
 
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     entries: entries.clone(),
                     update_files: self.row_id_update_files(&updates, next_row_id),
                     changelog_entries: changelog_entries.clone(),
@@ -2362,7 +2431,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
             CommitEntriesPlan::Overwrite { .. } => {
                 let entries = self
@@ -2409,7 +2478,7 @@ impl TableCommit {
 
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
                 let updates = self.row_id_update_candidates(&entries, next_row_id);
-                Ok(ResolvedCommit {
+                Ok(CommitResolution::Ready(ResolvedCommit {
                     update_files: self.row_id_update_files(&updates, next_row_id),
                     entries,
                     changelog_entries: vec![],
@@ -2419,7 +2488,7 @@ impl TableCommit {
                     index_manifest_changed: indexes.entries.is_some(),
                     new_index_manifest_entries: indexes.entries,
                     base_data_files,
-                })
+                }))
             }
         }
     }
@@ -3017,12 +3086,11 @@ impl TableCommit {
             let partition = entry.partition().to_vec();
             if let Some(previous) = bucket_counts.insert(partition, entry.total_buckets()) {
                 if previous != entry.total_buckets() {
-                    return Err(crate::Error::DataInvalid {
+                    return Err(crate::Error::CommitConflict {
                         message: format!(
-                            "Fixed-bucket conflict: one partition uses different total bucket counts {previous} and {}",
-                            entry.total_buckets()
+                            "Total buckets of partition {} changed from {previous} to {} without overwrite. Give up committing.",
+                            self.partition_to_string(entry.partition()), entry.total_buckets()
                         ),
-                        source: None,
                     });
                 }
             }
@@ -3120,9 +3188,8 @@ impl TableCommit {
         }
         for key in referenced_files {
             if !active_files.contains(&key) {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
-                    source: None,
+                return Err(crate::Error::CommitConflict {
+                    message: format!("Deletion vector index conflict: Deletion vector references missing data file '{}' in bucket {}; prepare the DELETE again from the latest snapshot", key.2, key.1),
                 });
             }
         }
@@ -3255,7 +3322,7 @@ impl TableCommit {
         let mut existing_ranges: ExistingRowIdRanges = HashMap::new();
         for base in base_entries
             .iter()
-            .filter(|entry| !is_dedicated_storage_file(entry.file()))
+            .filter(|entry| is_data_evolution_normal_file(entry.file()))
         {
             if let Some(first_row_id) = base.file().first_row_id {
                 existing_index.insert((
@@ -3273,7 +3340,7 @@ impl TableCommit {
 
         for entry in files_to_check {
             let first_row_id = entry.file().first_row_id.unwrap();
-            if is_dedicated_storage_file(entry.file()) || commit_kind == &CommitKind::COMPACT {
+            if !is_data_evolution_normal_file(entry.file()) || commit_kind == &CommitKind::COMPACT {
                 if let Some((start, end)) = entry.file().row_id_range() {
                     let covered_by_existing = existing_ranges
                         .get(&(entry.partition().to_vec(), entry.bucket()))
@@ -3337,7 +3404,7 @@ impl TableCommit {
         let entries = commit_entries
             .iter()
             .filter(|entry| {
-                entry.file().first_row_id.is_some() && !is_dedicated_storage_file(entry.file())
+                entry.file().first_row_id.is_some() && is_data_evolution_normal_file(entry.file())
             })
             .collect::<Vec<_>>();
         for (idx, left) in entries.iter().enumerate() {
@@ -3378,7 +3445,7 @@ impl TableCommit {
     ) -> Result<()> {
         for entry in entries
             .iter()
-            .filter(|entry| is_dedicated_storage_file(entry.file()))
+            .filter(|entry| !is_data_evolution_normal_file(entry.file()))
         {
             let Some((start, end)) = entry.file().row_id_range() else {
                 continue;
@@ -3470,9 +3537,8 @@ impl TableCommit {
                             .iter()
                             .any(|field_id| committed_field_ids.contains(field_id))
                 }) {
-                    return Err(crate::Error::DataInvalid {
+                    return Err(crate::Error::CommitConflict {
                         message: "For Data Evolution table, multiple 'MERGE INTO' operations have encountered conflicts, updating the same file, which can render some updates ineffective.".to_string(),
-                        source: None,
                     });
                 }
             }
@@ -3614,7 +3680,7 @@ impl TableCommit {
             // Dedicated column files may cover only a prefix of an anchor.
             // They must never serve as anchors for another partial update.
             .filter(|entry| {
-                !self.data_evolution_enabled || !is_dedicated_storage_file(entry.file())
+                !self.data_evolution_enabled || is_data_evolution_normal_file(entry.file())
             })
             .filter_map(|e| {
                 e.file()
@@ -3638,7 +3704,7 @@ impl TableCommit {
                 entry.file().row_count,
             );
             let covered_dedicated = self.data_evolution_enabled
-                && is_dedicated_storage_file(entry.file())
+                && !is_data_evolution_normal_file(entry.file())
                 && entry.file().row_id_range().is_some_and(|(first, last)| {
                     existing_index
                         .iter()
@@ -4114,6 +4180,12 @@ fn direct_commit_kind(
     }
 }
 
+enum CommitResolution {
+    Ready(ResolvedCommit),
+    /// Retry with the same timeout, backoff and retry count as a failed CAS.
+    Rewritten(Vec<ManifestEntry>),
+}
+
 /// Fully resolved commit ready for writing.
 struct ResolvedCommit {
     entries: Vec<ManifestEntry>,
@@ -4140,6 +4212,14 @@ enum CommitAttemptResult {
     LeaseLost(crate::Error),
 }
 
+/// Shared across all rewrite and publication attempts for one commit.
+struct CommitRetries {
+    started_ms: u64,
+    count: u32,
+    first_publication: Option<i64>,
+    last_error: Option<crate::Error>,
+}
+
 struct RetryState {
     latest_snapshot: Option<Snapshot>,
     base_data_files: Option<Vec<ManifestEntry>>,
@@ -4152,37 +4232,8 @@ struct RowIdWriteRange {
     field_ids: HashSet<i32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileStorageKind {
-    Normal,
-    Blob,
-    Vector,
-}
-
 fn ranges_overlap(left_start: i64, left_end: i64, right_start: i64, right_end: i64) -> bool {
     left_start <= right_end && right_start <= left_end
-}
-
-fn is_blob_data_file(file: &DataFileMeta) -> bool {
-    crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
-}
-
-fn is_vector_store_file(file: &DataFileMeta) -> bool {
-    file.file_name.contains(".vector.")
-}
-
-fn is_dedicated_storage_file(file: &DataFileMeta) -> bool {
-    !matches!(file_storage_kind(file), FileStorageKind::Normal)
-}
-
-fn file_storage_kind(file: &DataFileMeta) -> FileStorageKind {
-    if is_blob_data_file(file) {
-        FileStorageKind::Blob
-    } else if is_vector_store_file(file) {
-        FileStorageKind::Vector
-    } else {
-        FileStorageKind::Normal
-    }
 }
 
 fn is_system_field(name: &str) -> bool {

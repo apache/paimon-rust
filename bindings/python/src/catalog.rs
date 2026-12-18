@@ -33,7 +33,7 @@ use paimon::spec::{Schema, SchemaChange};
 use paimon::{Catalog, CatalogFactory, Options};
 use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::PaimonCatalogProvider;
-use pyo3::exceptions::{PyNotImplementedError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use serde::{de::DeserializeOwned, Serialize};
@@ -64,6 +64,15 @@ fn encode(value: &impl Serialize) -> PyResult<String> {
 
 fn page<T: Serialize>(result: PagedList<T>) -> PyResult<(String, Option<String>)> {
     Ok((encode(&result.elements)?, result.next_page_token))
+}
+
+// PyPaimon leaves the page size to the server for non-positive limits.
+fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
+    max_results
+        .filter(|&limit| limit > 0)
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| PyOverflowError::new_err("max_results exceeds the unsigned 32-bit range"))
 }
 
 impl PaimonCatalog {
@@ -569,6 +578,31 @@ impl PaimonCatalog {
         )
     }
 
+    fn create_model(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        request_json: &str,
+    ) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        let request = decode(request_json)?;
+        encode(&execute(py, self.rest()?.create_model(&id, &request))?)
+    }
+
+    fn get_model(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        encode(&execute(py, self.rest()?.get_model(&id))?)
+    }
+
+    fn list_models(&self, py: Python<'_>, database_name: &str) -> PyResult<String> {
+        encode(&execute(py, self.rest()?.list_models(database_name))?)
+    }
+
+    fn drop_model(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.drop_model(&id))
+    }
+
     #[pyo3(signature = (identifier, select=None))]
     fn auth_table_query(
         &self,
@@ -622,6 +656,46 @@ impl PaimonCatalog {
         Ok((page.elements, page.next_page_token))
     }
 
+    fn upsert_semantic_view(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        definition_json: &str,
+    ) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        let definition = decode(definition_json)?;
+        encode(&execute(
+            py,
+            self.rest()?.upsert_semantic_view(&id, &definition),
+        )?)
+    }
+
+    fn get_semantic_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        encode(&execute(py, self.rest()?.get_semantic_view(&id))?)
+    }
+
+    #[pyo3(signature = (database_name, max_results=None, page_token=None))]
+    fn list_semantic_views_paged(
+        &self,
+        py: Python<'_>,
+        database_name: &str,
+        max_results: Option<i32>,
+        page_token: Option<&str>,
+    ) -> PyResult<StringPage> {
+        let page = execute(
+            py,
+            self.rest()?
+                .list_semantic_views_paged(database_name, max_results, page_token),
+        )?;
+        Ok((page.elements, page.next_page_token))
+    }
+
+    fn delete_semantic_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.delete_semantic_view(&id))
+    }
+
     fn get_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
         let id = catalog_identifier(identifier)?;
         encode(&execute(py, self.rest()?.get_view(&id))?)
@@ -647,7 +721,7 @@ impl PaimonCatalog {
         &self,
         py: Python<'_>,
         database_name: &str,
-        max_results: Option<u32>,
+        max_results: Option<i64>,
         page_token: Option<&str>,
         function_name_pattern: Option<&str>,
     ) -> PyResult<StringPage> {
@@ -655,12 +729,62 @@ impl PaimonCatalog {
             py,
             self.rest()?.list_functions_paged(
                 database_name,
-                max_results,
+                function_page_limit(max_results)?,
                 page_token,
                 function_name_pattern,
             ),
         )?;
         Ok((result.elements, result.next_page_token))
+    }
+
+    #[pyo3(signature = (database_name_pattern=None, function_name_pattern=None, max_results=None, page_token=None))]
+    fn list_functions_paged_globally(
+        &self,
+        py: Python<'_>,
+        database_name_pattern: Option<&str>,
+        function_name_pattern: Option<&str>,
+        max_results: Option<i64>,
+        page_token: Option<&str>,
+    ) -> PyResult<(String, Option<String>)> {
+        page(execute(
+            py,
+            self.rest()?.list_functions_paged_globally(
+                database_name_pattern,
+                function_name_pattern,
+                function_page_limit(max_results)?,
+                page_token,
+            ),
+        )?)
+    }
+
+    #[pyo3(signature = (database_name, max_results=None, page_token=None, function_name_pattern=None))]
+    fn list_function_details_paged(
+        &self,
+        py: Python<'_>,
+        database_name: &str,
+        max_results: Option<i64>,
+        page_token: Option<&str>,
+        function_name_pattern: Option<&str>,
+    ) -> PyResult<(String, Option<String>)> {
+        page(execute(
+            py,
+            self.rest()?.list_function_details_paged(
+                database_name,
+                function_page_limit(max_results)?,
+                page_token,
+                function_name_pattern,
+            ),
+        )?)
+    }
+
+    fn alter_function(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        changes_json: &str,
+    ) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.alter_function(&id, decode(changes_json)?))
     }
 
     fn get_function(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {

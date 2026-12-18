@@ -77,28 +77,40 @@ pub(super) fn normalize_write_field(
     normalize_visible_array(array, expected.data_type(), parent_nulls)
 }
 
-/// Java Blob maps allow a NULL key. Arrow Map does not, so dedicated Blob
-/// writers use a list of key/value structs as their physical input. This
-/// representation must never be passed to an ordinary Parquet MAP writer.
-pub(super) fn blob_map_row_type(expected: &DataType) -> Option<DataType> {
-    let DataType::Map(entries, _) = expected else {
-        return None;
+pub(super) fn is_blob_map_pair_list(input: &ArrayRef) -> bool {
+    matches!(input.data_type(), DataType::List(item)
+        if matches!(item.data_type(), DataType::Struct(_)))
+}
+
+/// Row writers send MAP<K, BLOB> as pairs. Only the dedicated Blob file
+/// writer can represent Java's null key tag. Never make an Arrow Map key
+/// nullable, or change the schema of ordinary Arrow inputs.
+pub(super) fn blob_input_field<'a>(
+    expected: &Field,
+    logical: &crate::spec::DataType,
+    inputs: impl IntoIterator<Item = &'a ArrayRef>,
+) -> Field {
+    let (DataType::Map(entry, _), crate::spec::DataType::Map(map)) =
+        (expected.data_type(), logical)
+    else {
+        return expected.clone();
     };
-    let DataType::Struct(fields) = entries.data_type() else {
-        return None;
-    };
-    if fields.len() != 2 {
-        return None;
+    if !map.key_type().is_nullable() || !inputs.into_iter().any(is_blob_map_pair_list) {
+        return expected.clone();
     }
-    let fields = vec![
-        Arc::new(fields[0].as_ref().clone().with_nullable(true)),
-        fields[1].clone(),
-    ];
-    Some(DataType::List(Arc::new(Field::new(
-        "item",
-        DataType::Struct(fields.into()),
-        false,
-    ))))
+    let DataType::Struct(fields) = entry.data_type() else {
+        unreachable!("Arrow MAP entries have a struct type")
+    };
+    let pairs = DataType::Struct(
+        vec![
+            Arc::new(fields[0].as_ref().clone().with_nullable(true)),
+            fields[1].clone(),
+        ]
+        .into(),
+    );
+    expected.clone().with_data_type(DataType::List(Arc::new(
+        entry.as_ref().clone().with_data_type(pairs),
+    )))
 }
 
 pub(super) fn normalize_blob_write_field(
@@ -132,11 +144,15 @@ fn normalize_blob_field(
     expected: &Field,
     normalize_values: bool,
 ) -> Result<(Field, ArrayRef)> {
-    let Some(target) = blob_map_row_type(expected.data_type()) else {
-        return Ok((
-            expected.clone(),
-            normalize_write_array(array, expected.data_type())?,
-        ));
+    let (child, sorted) = match expected.data_type() {
+        DataType::Map(child, sorted) => (child, Some(*sorted)),
+        DataType::List(child) if matches!(child.data_type(), DataType::Struct(_)) => (child, None),
+        _ => {
+            return Ok((
+                expected.clone(),
+                normalize_write_array(array, expected.data_type())?,
+            ))
+        }
     };
     let (entries, offsets, nulls) = match array.data_type() {
         DataType::Map(_, _) => {
@@ -173,52 +189,51 @@ fn normalize_blob_field(
             source: None,
         });
     }
-    let DataType::List(child) = &target else {
-        unreachable!()
-    };
     let DataType::Struct(fields) = child.data_type() else {
-        unreachable!()
+        unreachable!("Arrow MAP entries have a struct type")
     };
-    // Key/value roles are positional, like ordinary Arrow MAP aliases.
-    let columns = entries
-        .columns()
-        .iter()
-        .zip(fields)
-        .enumerate()
-        .map(|(index, (column, field))| {
-            if index == 0 {
-                if normalize_values {
-                    normalize_blob_map_key(column, field.data_type())
-                } else {
-                    normalize_blob_update_key(column, field.data_type())
-                }
-            } else if normalize_values {
-                normalize_write_array(column, field.data_type())
-            } else {
-                Ok(column.clone())
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut fields = fields.to_vec();
-    fields[1] = Arc::new(
-        fields[1]
-            .as_ref()
-            .clone()
-            .with_data_type(columns[1].data_type().clone()),
-    );
-    let fields = fields.into();
-    let entries = StructArray::try_new(fields, columns, None).map_err(normalization_error)?;
+    // Row bridges may supply named pairs and decimal text.
+    let (keys, values) = if normalize_values {
+        (
+            normalize_blob_map_key(entries.column(0), fields[0].data_type())?,
+            normalize_write_array(entries.column(1), fields[1].data_type())?,
+        )
+    } else {
+        (
+            normalize_blob_update_key(entries.column(0), fields[0].data_type())?,
+            entries.column(1).clone(),
+        )
+    };
+    let fields = vec![
+        fields[0].clone(),
+        Arc::new(
+            fields[1]
+                .as_ref()
+                .clone()
+                .with_data_type(values.data_type().clone()),
+        ),
+    ];
+    let entries = StructArray::try_new(fields.into(), vec![keys, values], None)
+        .map_err(normalization_error)?;
     let child = Arc::new(
         child
             .as_ref()
             .clone()
             .with_data_type(entries.data_type().clone()),
     );
-    let list = ListArray::try_new(child, offsets, Arc::new(entries), nulls.cloned())
-        .map_err(normalization_error)?;
+    let column: ArrayRef = match sorted {
+        Some(sorted) => Arc::new(
+            MapArray::try_new(child, offsets, entries, nulls.cloned(), sorted)
+                .map_err(normalization_error)?,
+        ),
+        None => Arc::new(
+            ListArray::try_new(child, offsets, Arc::new(entries), nulls.cloned())
+                .map_err(normalization_error)?,
+        ),
+    };
     Ok((
-        expected.clone().with_data_type(list.data_type().clone()),
-        Arc::new(list),
+        expected.clone().with_data_type(column.data_type().clone()),
+        column,
     ))
 }
 
@@ -628,7 +643,9 @@ fn normalization_error(error: arrow_schema::ArrowError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{FixedSizeListArray, Int32Array, LargeBinaryArray, StringArray};
+    use arrow_array::{
+        cast::AsArray, FixedSizeListArray, Int32Array, LargeBinaryArray, StringArray,
+    };
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Field;
 
@@ -1047,9 +1064,40 @@ mod tests {
     }
 
     #[test]
-    fn blob_row_map_preserves_null_keys_empty_maps_and_parent_nulls() {
+    fn blob_row_pairs_preserve_only_declared_nullable_keys() {
+        use crate::spec::{BlobType, DataType as PaimonType, MapType, VarCharType};
+        let logical = |nullable| {
+            PaimonType::Map(MapType::new(
+                PaimonType::VarChar(VarCharType::with_nullable(nullable, 32).unwrap()),
+                PaimonType::Blob(BlobType::new()),
+            ))
+        };
+        let input = blob_map_rows(vec![None], vec![Some(b"value")], vec![0, 1], None, None);
+        let field = blob_map_field(true);
+        assert_eq!(blob_input_field(&field, &logical(false), [&input]), field);
+        assert!(normalize_blob_write_field(&input, &field).is_err());
+        assert!(normalize_blob_update_field(&input, &field).is_err());
+
+        let target = blob_input_field(&field, &logical(true), [&input]);
+        for normalize in [normalize_blob_write_field, normalize_blob_update_field] {
+            let (actual, output) = normalize(&input, &target).unwrap();
+            assert_eq!(actual, target);
+            output.to_data().validate_full().unwrap();
+            let entries = output.as_list::<i32>().values().as_struct();
+            assert!(entries.column(0).is_null(0));
+            assert_eq!(entries.column(1).as_binary::<i64>().value(0), b"value");
+        }
+        let valid = blob_map_rows(vec![Some("")], vec![None], vec![0, 1], None, None);
+        let (_, map) = normalize_blob_write_field(&valid, &field).unwrap();
+        assert_eq!(blob_input_field(&field, &logical(true), [&map]), field);
+        let mixed = blob_input_field(&field, &logical(true), [&map, &input]);
+        assert_eq!(normalize_blob_update_field(&map, &mixed).unwrap().0, target);
+    }
+
+    #[test]
+    fn blob_map_preserves_empty_maps_null_values_and_parent_nulls() {
         let input = blob_map_rows(
-            vec![None, Some("named")],
+            vec![Some(""), Some("named")],
             vec![Some(b"value"), None],
             vec![0, 2, 2, 2],
             Some(NullBuffer::from(vec![true, true, false])),
@@ -1057,27 +1105,15 @@ mod tests {
         );
         let (field, output) = normalize_blob_write_field(&input, &blob_map_field(true)).unwrap();
         output.to_data().validate_full().unwrap();
-        assert_eq!(field.data_type(), output.data_type());
-        let lists = output.as_any().downcast_ref::<ListArray>().unwrap();
-        assert_eq!(lists.value_length(0), 2);
-        assert_eq!(lists.value_length(1), 0);
-        assert!(lists.is_null(2));
-        let entries = lists.value(0);
-        let entries = entries.as_any().downcast_ref::<StructArray>().unwrap();
-        let keys = entries
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let values = entries
-            .column(1)
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .unwrap();
-        assert!(keys.is_null(0));
-        assert_eq!(keys.value(1), "named");
-        assert_eq!(values.value(0), b"value");
-        assert!(values.is_null(1));
+        assert_eq!(field, blob_map_field(true));
+        let map = output.as_map();
+        assert_eq!(map.value_offsets(), &[0, 2, 2, 2]);
+        assert!(map.is_valid(1));
+        assert!(map.is_null(2));
+        assert_eq!(map.keys().as_string::<i32>().value(0), "");
+        assert_eq!(map.keys().as_string::<i32>().value(1), "named");
+        assert_eq!(map.values().as_binary::<i64>().value(0), b"value");
+        assert!(map.values().is_null(1));
     }
 
     #[test]
@@ -1091,21 +1127,10 @@ mod tests {
         );
         let (_, output) = normalize_blob_write_field(&input, &blob_map_field(false)).unwrap();
         output.to_data().validate_full().unwrap();
-        let lists = output.as_any().downcast_ref::<ListArray>().unwrap();
-        assert!(lists.is_null(0));
-        assert_eq!(lists.value_length(0), 0);
-        assert_eq!(lists.value_length(1), 1);
-        let entries = lists.value(1);
-        let entries = entries.as_any().downcast_ref::<StructArray>().unwrap();
-        assert_eq!(
-            entries
-                .column(1)
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .unwrap()
-                .value(0),
-            b"value"
-        );
+        let map = output.as_map();
+        assert!(map.is_null(0));
+        assert_eq!(map.value_offsets(), &[0, 0, 1]);
+        assert_eq!(map.values().as_binary::<i64>().value(0), b"value");
     }
 
     #[test]
@@ -1188,11 +1213,11 @@ mod tests {
     }
 
     #[test]
-    fn decimal_blob_map_transport_preserves_null_and_prunes_hidden_keys() {
+    fn decimal_blob_map_transport_prunes_hidden_keys() {
         let input = blob_map_rows(
-            vec![Some("99999999.995"), Some("12.345"), None],
-            vec![Some(b"hidden"), Some(b"rounded"), Some(b"null key")],
-            vec![0, 1, 3],
+            vec![Some("99999999.995"), Some("12.345")],
+            vec![Some(b"hidden"), Some(b"rounded")],
+            vec![0, 1, 2],
             Some(NullBuffer::from(vec![false, true])),
             None,
         );
@@ -1215,17 +1240,14 @@ mod tests {
             true,
         );
         let (_, output) = normalize_blob_write_field(&input, &expected).unwrap();
-        let lists = output.as_any().downcast_ref::<ListArray>().unwrap();
-        assert!(lists.is_null(0));
-        let values = lists.value(1);
-        let entries = values.as_any().downcast_ref::<StructArray>().unwrap();
-        let keys = entries
-            .column(0)
+        let map = output.as_map();
+        assert!(map.is_null(0));
+        let keys = map
+            .keys()
             .as_any()
             .downcast_ref::<Decimal128Array>()
             .unwrap();
-        assert_eq!(keys.value(0), 1235);
-        assert!(keys.is_null(1));
+        assert_eq!(keys.values().as_ref(), &[1235]);
         assert_eq!(keys.data_type(), &DataType::Decimal128(10, 2));
         let visible_overflow = blob_map_rows(
             vec![Some("99999999.995")],
@@ -1290,16 +1312,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(normalized[0].0, normalized[1].0);
         assert_eq!(normalized[0].1.to_data(), normalized[1].1.to_data());
-        let list = normalized[0]
-            .1
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        let entries = list
-            .values()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let entries = normalized[0].1.as_map().entries();
         assert_eq!(
             entries
                 .column(0)
@@ -1310,7 +1323,7 @@ mod tests {
             124
         );
         // Preserve the original input value type until the row-ID updater
-        // casts against the actual read layout, including its nullability.
+        // casts it to the declared type.
         assert_eq!(entries.column(1).data_type(), &DataType::Utf8);
         assert!(normalize_blob_write_field(&normalized[0].1, &expected).is_err());
     }
@@ -1318,7 +1331,7 @@ mod tests {
     #[test]
     fn sliced_blob_map_inputs_drop_unreferenced_entries() {
         let input = blob_map_rows(
-            vec![Some("before"), None, Some("after")],
+            vec![None, Some("key"), None],
             vec![Some(b"before"), Some(b"value"), Some(b"after")],
             vec![0, 1, 2, 3],
             None,
@@ -1326,20 +1339,10 @@ mod tests {
         );
         let (_, output) =
             normalize_blob_write_field(&input.slice(1, 1), &blob_map_field(true)).unwrap();
-        let lists = output.as_any().downcast_ref::<ListArray>().unwrap();
-        assert_eq!(lists.offsets().as_ref(), &[0, 1]);
-        let entries = lists.value(0);
-        let entries = entries.as_any().downcast_ref::<StructArray>().unwrap();
-        assert!(entries.column(0).is_null(0));
-        assert_eq!(
-            entries
-                .column(1)
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .unwrap()
-                .value(0),
-            b"value"
-        );
+        let map = output.as_map();
+        assert_eq!(map.value_offsets(), &[0, 1]);
+        assert_eq!(map.keys().as_string::<i32>().value(0), "key");
+        assert_eq!(map.values().as_binary::<i64>().value(0), b"value");
     }
 
     #[test]

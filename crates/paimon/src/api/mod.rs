@@ -22,6 +22,7 @@
 pub mod api_request;
 pub mod auth;
 pub mod management;
+pub mod model;
 pub mod resource_paths;
 pub mod rest_api;
 pub mod rest_client;

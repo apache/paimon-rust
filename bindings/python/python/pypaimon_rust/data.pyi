@@ -65,7 +65,7 @@ class VideoFormatWriter:
         ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
-    """Build the runtime read schema from Paimon fields (JSON)."""
+    """Build an Arrow schema with the nullability declared in Paimon field JSON."""
     ...
 
 def normalize_array_for_write(column: pyarrow.Array, target_type: pyarrow.DataType) -> pyarrow.Array:

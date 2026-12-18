@@ -28,13 +28,13 @@ use crate::spec::{
 };
 use crate::table::compact::{invalid, CompactTask};
 use crate::table::data_file_writer::DataFileWriter;
-use crate::table::source::is_data_evolution_normal_file;
+use crate::table::source::{is_data_evolution_normal_file, is_vector_store_file_name};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::{DataSplit, Table};
 use crate::{Error, Result};
 
 pub(super) fn is_vector(file: &DataFileMeta) -> bool {
-    file.file_name.to_ascii_lowercase().contains(".vector.")
+    is_vector_store_file_name(&file.file_name)
 }
 
 pub(super) fn ensure_supported(options: &CoreOptions<'_>) -> Result<()> {
@@ -358,7 +358,8 @@ pub(super) async fn execute(
         first,
         last,
         resources.clone(),
-    )?;
+    )
+    .await?;
     let mut writer = DataFileWriter::new(
         table.file_io().clone(),
         table.location().into(),

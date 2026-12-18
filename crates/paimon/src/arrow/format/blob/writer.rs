@@ -680,7 +680,7 @@ fn validate_key_type(key_type: &DataType) -> Result<()> {
 }
 
 /// Arrow Map cannot represent NULL keys. Row updates may transport entries
-/// as a list of key/value structs; physical bytes still use Java's map layout.
+/// as a list of key/value structs. Physical bytes still use Java's map layout.
 fn map_entries(array: &dyn Array, row: usize) -> Result<StructArray> {
     if let Some(map) = array.as_any().downcast_ref::<MapArray>() {
         return Ok(map.value(row));
@@ -698,6 +698,9 @@ fn map_entries(array: &dyn Array, row: usize) -> Result<StructArray> {
 }
 
 fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Option<Vec<u8>>>> {
+    if !key_type.is_nullable() && array.null_count() != 0 {
+        return Err(invalid("MAP<X, BLOB> keys cannot be NULL"));
+    }
     let mut seen = HashSet::new();
     let mut keys = Vec::with_capacity(array.len());
     for row in 0..array.len() {
@@ -962,6 +965,12 @@ mod tests {
         assert_eq!(
             serialize_map_keys(&keys, &kind).unwrap(),
             vec![None, Some(vec![]), Some(b"normal".to_vec())]
+        );
+        assert!(
+            serialize_map_keys(&keys, &kind.copy_with_nullable(false).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be NULL")
         );
         let duplicate = StringArray::from(vec![None::<&str>, None]);
         assert!(serialize_map_keys(&duplicate, &kind)

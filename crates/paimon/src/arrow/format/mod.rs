@@ -22,6 +22,7 @@ mod delta_varint;
 mod mosaic;
 mod mosaic_write;
 mod orc;
+pub(crate) use orc::{orc_compression, validate_orc_compression, validate_orc_writer};
 pub(crate) mod parquet;
 pub(crate) mod row;
 mod shredding;
@@ -658,17 +659,9 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
         let path = output.location();
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".orc") {
-            if !matches!(
-                compression.to_ascii_lowercase().as_str(),
-                "" | "none" | "uncompressed"
-            ) {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ORC compression '{compression}' is not supported by the current writer"
-                    ),
-                });
-            }
-            Ok(Box::new(orc::OrcFormatWriter::new(output, schema).await?))
+            Ok(Box::new(
+                orc::OrcFormatWriter::new(output, schema, compression, format_options).await?,
+            ))
         } else if let Some((kind, path_compression)) = text::TextKind::from_path(path) {
             let compression = text::TextCompression::from_name(compression)?;
             if compression != path_compression {
@@ -680,8 +673,15 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
                 });
             }
             Ok(Box::new(
-                text::TextFormatWriter::new(output, schema, kind, compression, format_options)
-                    .await?,
+                text::TextFormatWriter::new(
+                    output,
+                    schema,
+                    kind,
+                    compression,
+                    format_options,
+                    write_fields,
+                )
+                .await?,
             ))
         } else if lower.ends_with(".avro") {
             let fields = match write_fields {
@@ -781,6 +781,39 @@ fn timestamp_millis_data_type(data_type: &arrow_schema::DataType) -> arrow_schem
         }
         _ => data_type.clone(),
     }
+}
+
+#[cfg(test)]
+fn test_map_array(
+    offsets: Vec<i32>,
+    validities: Vec<bool>,
+    value_nullable: bool,
+    keys: Vec<&str>,
+    values: Vec<Option<i32>>,
+) -> arrow_array::MapArray {
+    use arrow_array::{Array, Int32Array, MapArray, StringArray, StructArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field};
+
+    let entries = StructArray::new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, value_nullable),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Int32Array::from(values)),
+        ],
+        None,
+    );
+    MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        OffsetBuffer::new(offsets.into()),
+        entries,
+        Some(NullBuffer::from(validities)),
+        false,
+    )
 }
 
 #[cfg(test)]

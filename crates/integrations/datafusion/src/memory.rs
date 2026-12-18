@@ -20,13 +20,14 @@
 
 use std::sync::Arc;
 
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::TaskContext;
 use paimon::resource::{MemoryPool, ResourceContext};
 
 #[derive(Debug)]
 struct DataFusionMemoryPool {
     reservation: MemoryReservation,
+    unbounded: bool,
 }
 
 impl MemoryPool for DataFusionMemoryPool {
@@ -40,6 +41,10 @@ impl MemoryPool for DataFusionMemoryPool {
 
     fn release(&self, bytes: usize) {
         self.reservation.shrink(bytes);
+    }
+
+    fn is_unbounded(&self) -> bool {
+        self.unbounded
     }
 }
 
@@ -64,10 +69,44 @@ fn resources(
     context: &TaskContext,
     consumer: impl Into<String>,
 ) -> paimon::Result<ResourceContext> {
-    let reservation = MemoryConsumer::new(consumer)
-        .with_can_spill(false)
-        .register(context.memory_pool());
     ResourceContext::builder()
-        .memory_pool(Arc::new(DataFusionMemoryPool { reservation }))
+        .memory_pool(Arc::new(pool(context, consumer)))
         .build()
+}
+
+fn pool(context: &TaskContext, consumer: impl Into<String>) -> DataFusionMemoryPool {
+    let pool = context.memory_pool();
+    DataFusionMemoryPool {
+        unbounded: matches!(pool.memory_limit(), MemoryLimit::Infinite),
+        reservation: MemoryConsumer::new(consumer)
+            .with_can_spill(false)
+            .register(pool),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    #[test]
+    fn only_a_pool_without_a_limit_is_unbounded() {
+        // The default runtime uses DataFusion's unbounded pool.
+        assert!(pool(&SessionContext::new().task_ctx(), "test").is_unbounded());
+
+        let limited: [Arc<dyn datafusion::execution::memory_pool::MemoryPool>; 2] = [
+            Arc::new(GreedyMemoryPool::new(1024)),
+            Arc::new(FairSpillPool::new(1024)),
+        ];
+        for memory_pool in limited {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(memory_pool)
+                .build_arc()
+                .unwrap();
+            let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+            assert!(!pool(&context.task_ctx(), "test").is_unbounded());
+        }
+    }
 }

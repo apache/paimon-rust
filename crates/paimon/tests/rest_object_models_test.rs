@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use paimon::api::{CreateFunctionRequest, CreateViewRequest};
+use paimon::api::{CreateFunctionRequest, CreateViewRequest, GetFunctionResponse};
 use paimon::catalog::{Function, FunctionDefinition, Identifier, View, ViewSchema};
 use paimon::spec::DataField;
 use serde_json::json;
@@ -170,6 +170,27 @@ fn deserialize_file_function_definition_contract() {
             && class_name == "com.example.Area"
             && function_name == "eval"
     ));
+}
+
+#[test]
+fn function_response_defaults_missing_and_null_collections() {
+    for value in [
+        json!({"name": "f"}),
+        json!({"name": "f", "definitions": null, "options": null}),
+    ] {
+        let response: GetFunctionResponse = serde_json::from_value(value).unwrap();
+        assert!(!response.deterministic);
+        assert!(response.definitions.is_empty());
+        assert!(response.options.is_empty());
+    }
+
+    // A malformed definition must still fail instead of disappearing from the page.
+    let invalid = json!({"type": "file", "language": "JAVA", "className": "pkg.F",
+                         "functionName": "eval", "fileResources": "bad"});
+    assert!(serde_json::from_value::<GetFunctionResponse>(json!({
+        "name": "f", "deterministic": true, "definitions": {"flink": invalid}
+    }))
+    .is_err());
 }
 
 #[test]

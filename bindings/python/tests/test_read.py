@@ -23,7 +23,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
+
+
+def test_read_arrow_schema_preserves_declared_nullability():
+    fields = [
+        {"id": 0, "name": "id", "type": "INT NOT NULL"},
+        {"id": 1, "name": "items", "type": {"type": "ARRAY", "element": "INT NOT NULL"}},
+    ]
+    schema = read_arrow_schema(json.dumps(fields))
+    assert not schema.field("id").nullable
+    assert schema.field("items").nullable
+    assert not schema.field("items").type.value_field.nullable
 
 
 def _make_table_with_data(warehouse):
@@ -582,6 +594,31 @@ def test_format_table_rejects_row_ranges():
             table.new_read_builder().with_row_ranges([]).new_scan().plan()
 
 
+@pytest.mark.parametrize("predicate, expected", [
+    ({"method": "alwaysFalse"}, []),
+    ({"method": "notLike", "field": "p", "literals": ["a%"]}, [2]),
+    ({"method": "or", "children": [
+        {"method": "notLike", "field": "p", "literals": ["a%"]},
+        {"method": "isNaN", "field": "score"},
+    ]}, [1, 2, 5]),
+])
+def test_partitioned_format_table_filters_independent_splits(tmp_path, predicate, expected):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT, p STRING, score DOUBLE) PARTITIONED BY (p) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES "
+            "(1, 'aa', CAST('NaN' AS DOUBLE)), (2, 'bb', 0.0), (3, 'aa', NULL), "
+            "(4, NULL, 0.0), (5, NULL, CAST('NaN' AS DOUBLE))")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    all_splits = table.new_read_builder().new_scan().plan().splits()
+    builder = table.new_read_builder().with_filter(predicate).with_projection(["id"])
+    for splits in (builder.new_scan().plan().splits(), all_splits):
+        batches = builder.new_read().read(splits)
+        assert sorted(i for batch in batches for i in batch.column(0).to_pylist()) == expected
+
+
 def test_plan_len():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
@@ -830,6 +867,28 @@ def test_filter_like_prefix_reads_matching_rows():
         assert _read_ids(b) == [1, 2]
 
 
+@pytest.mark.parametrize("score_type", ["FLOAT", "DOUBLE"])
+def test_filter_nan_negated_like_and_constants(score_type):
+    with tempfile.TemporaryDirectory() as warehouse:
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": warehouse})
+        ctx.sql("CREATE SCHEMA paimon.nan_db")
+        ctx.sql(f"CREATE TABLE paimon.nan_db.t (id INT, name STRING, score {score_type})")
+        ctx.sql("INSERT INTO paimon.nan_db.t VALUES "
+                "(1, 'apple', 0.0), (2, NULL, NULL), (3, 'other', CAST('NaN' AS DOUBLE))")
+        table = PaimonCatalog({"warehouse": warehouse}).get_table("nan_db.t")
+        for predicate, expected in [
+            ({"method": "alwaysTrue"}, [1, 2, 3]),
+            ({"method": "alwaysFalse"}, []),
+            ({"method": "isNaN", "field": "score"}, [3]),
+            ({"method": "isNaN", "field": "name"}, []),
+            ({"method": "notLike", "field": "name", "literals": ["a%"]}, [3]),
+            ({"method": "notLike", "field": "name", "literals": ["o_her"]}, [1]),
+        ]:
+            builder = table.new_read_builder().with_filter(predicate).with_projection(["id"])
+            assert _read_ids(builder) == expected
+
+
 def test_filter_like_residual_pattern_reads_matching_rows():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_string_table(warehouse)
@@ -853,6 +912,15 @@ def test_filter_like_escape_literal():
         with pytest.raises(ValueError):
             b.with_filter(
                 {"method": "like", "field": "name", "literals": ["a%", "ab"]})
+
+
+@pytest.mark.parametrize("method", ["like", "notLike"])
+@pytest.mark.parametrize("pattern, position", [(r"x\q", 1), ("xx\\", 2), (r"雪\%a\q", 4)])
+def test_filter_like_rejects_invalid_escapes(tmp_path, method, pattern, position):
+    table = _make_string_table(str(tmp_path))
+    with pytest.raises(ValueError, match=rf"Invalid escape sequence .* at position {position}$"):
+        table.new_read_builder().with_filter(
+            {"method": method, "field": "name", "literals": [pattern]})
 
 
 def test_filter_string_op_on_non_string_column_raises():

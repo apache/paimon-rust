@@ -189,6 +189,24 @@ def test_partial_update_sequence_group_sort_order(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+def test_orc_partial_write_omits_unsupported_column(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, amount DECIMAL(10, 2)) WITH ('file.format'='orc')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write().with_write_type(["id"])
+    writer.write_arrow(pa.record_batch([pa.array([42], type=pa.int32())], names=["id"]))
+    messages = writer.prepare_commit(True, 7) if streaming else writer.prepare_commit()
+    commit = builder.new_commit()
+    commit.commit(7, messages) if streaming else commit.commit(messages)
+    writer.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t")).to_pylist() == [
+        {"id": 42, "amount": None}]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -620,6 +638,38 @@ def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
         assert result.to_pydict() == {"id": [1, 2], "name": ["first", "second"]}
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize("predicate, expected", [
+    ({"method": "notLike", "field": "p", "literals": ["%"]}, 0),
+    ({"method": "notLike", "field": "p", "literals": ["a%"]}, 1),
+    ({"method": "isNaN", "field": "score"}, 1),
+])
+def test_global_index_drop_partition_predicates(tmp_path, predicate, expected):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, p STRING, score DOUBLE) "
+            "PARTITIONED BY (score, p) WITH ('bucket'='-1', 'row-tracking.enabled'='true', "
+            "'data-evolution.enabled'='true', 'global-index.enabled'='true')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch(
+            [[1, 2, 3], ["aa", "bb", None], [float("nan"), 1.0, None]],
+            schema=pa.schema([("id", pa.int32()), ("p", pa.string()), ("score", pa.float64())])))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    assert table.new_global_index_build_builder().with_index_column("id").execute() == 3
+    drop = table.new_global_index_drop_builder().with_index_column("id").with_partition_filter(predicate)
+    assert drop.with_dry_run(True).execute() == expected
+    assert drop.with_dry_run(False).execute() == expected
+    remaining = table.new_global_index_drop_builder().with_index_column("id").with_dry_run(True)
+    assert remaining.execute() == 3 - expected
+    assert remaining.with_partition_filter({"method": "isNull", "field": "p"}).execute() == 1
 
 
 def test_write_explicit_row_kinds_use_core_ignore_delete_filter(tmp_path):

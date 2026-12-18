@@ -345,16 +345,24 @@ impl SnapshotManager {
     }
 
     async fn load_snapshots_sorted(&self, ids: Vec<i64>) -> crate::Result<Vec<Snapshot>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let concurrency = snapshot_read_concurrency();
-        let results: Vec<Option<Snapshot>> = stream::iter(ids)
-            .map(|id| self.try_get_snapshot(id))
-            .buffered(concurrency)
-            .try_collect()
+        let results = self
+            .snapshots_by_id(ids, snapshot_read_concurrency())
             .await?;
         Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Look up only the requested snapshot files, preserving order, duplicates
+    /// and missing IDs even when reads finish out of order.
+    pub async fn snapshots_by_id(
+        &self,
+        ids: Vec<i64>,
+        concurrency: usize,
+    ) -> crate::Result<Vec<Option<Snapshot>>> {
+        stream::iter(ids)
+            .map(|id| self.try_get_snapshot(id))
+            .buffered(concurrency.max(1))
+            .try_collect()
+            .await
     }
 
     /// Get a snapshot by id, returning `Ok(None)` if the snapshot does not exist.
@@ -431,12 +439,19 @@ impl SnapshotManager {
             // not SnapshotLoader's UnsupportedOperationException fallback.
             return env.load_snapshot(&self.branch).await;
         }
-        let snapshot_id = match self.latest_snapshot_id_from_filesystem().await? {
-            Some(id) => id,
-            None => return Ok(None),
-        };
-        let snapshot = self.get_snapshot(snapshot_id).await?;
-        Ok(Some(snapshot))
+        // Java SnapshotManager.latestSnapshotFromFileSystem re-resolves the
+        // head when expiration races a read. Retry the same ID only once.
+        let mut head = self.latest_snapshot_id_from_filesystem().await?;
+        while let Some(id) = head {
+            if let Some(snapshot) = self.try_get_snapshot(id).await? {
+                return Ok(Some(snapshot));
+            }
+            head = self.latest_snapshot_id_from_filesystem().await?;
+            if head == Some(id) {
+                return self.get_snapshot(id).await.map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Atomically commit a snapshot.
@@ -759,6 +774,45 @@ mod tests {
         .expect("probe must overlap LATEST")
         .unwrap();
         assert_eq!(id, Some(3));
+    }
+
+    #[tokio::test]
+    async fn latest_snapshot_follows_head_after_concurrent_expiration() {
+        #[derive(Debug)]
+        struct AdvanceHead(opendal::Operator);
+
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for AdvanceHead {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if relative == "table/snapshot/snapshot-1" {
+                    self.0.write("table/snapshot/LATEST", "3").await.unwrap();
+                    self.0.delete(relative).await.unwrap();
+                }
+                Ok((self.0.clone(), relative.to_string()))
+            }
+        }
+
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        for id in [1, 3] {
+            op.write(
+                &format!("table/snapshot/snapshot-{id}"),
+                serde_json::to_vec(&test_snapshot(id)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        let io = FileIOBuilder::new("memory")
+            .with_provider(std::sync::Arc::new(AdvanceHead(op)))
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "memory:/table".into());
+        assert_eq!(
+            manager.get_latest_snapshot().await.unwrap().unwrap().id(),
+            3
+        );
     }
 
     #[tokio::test]

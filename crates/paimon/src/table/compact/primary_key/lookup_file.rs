@@ -32,7 +32,7 @@ use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_row::{RowConverter, SortField};
 use bytes::Bytes;
 use futures::TryStreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Write};
 use std::sync::{Arc, Mutex};
 
@@ -74,13 +74,34 @@ pub(in crate::table::compact) struct LookupFileCache {
     data_block: Mutex<Option<Arc<DataBlock>>>,
     // One decoded IPC batch across all files, never one cache per file/key.
     payload: Mutex<Option<Payload>>,
-    vector: Mutex<
-        Option<(
-            crate::DeletionFile,
-            crate::deletion_vector::DeletionVector,
-            Option<crate::resource::MemoryReservation>,
-        )>,
-    >,
+    // Recently used deletion vectors, least recent first. A compaction checks
+    // hits from files of several levels in turn, so one slot keeps re-reading.
+    // Holds a single vector when the caller's pool may run out.
+    vectors: Mutex<CachedVectors>,
+}
+
+#[derive(Default)]
+struct CachedVectors {
+    entries: VecDeque<CachedVector>,
+    /// The sum of the entries' charges.
+    charged: usize,
+}
+
+struct CachedVector {
+    file: crate::DeletionFile,
+    vector: crate::deletion_vector::DeletionVector,
+    charge: usize,
+    _reservation: Option<crate::resource::MemoryReservation>,
+}
+
+impl CachedVector {
+    /// The bitmap, the cloned path and two deque slots: the deque keeps at
+    /// most twice as many slots as entries.
+    fn charge(file: &crate::DeletionFile, bitmap: usize) -> usize {
+        bitmap
+            .saturating_add(file.path().len())
+            .saturating_add(2 * std::mem::size_of::<CachedVector>())
+    }
 }
 
 impl LookupFileCache {
@@ -153,7 +174,7 @@ impl LookupFileCache {
             index: Mutex::new(None),
             data_block: Mutex::new(None),
             payload: Mutex::new(None),
-            vector: Mutex::new(None),
+            vectors: Mutex::new(CachedVectors::default()),
         })
     }
 
@@ -210,7 +231,7 @@ impl LookupFileCache {
         unreachable!()
     }
 
-    /// One snapshot-dependent bitmap shares the executor's working budget.
+    /// Snapshot-dependent bitmaps share the executor's working budget.
     pub(super) async fn is_deleted(
         &self,
         io: &crate::io::FileIO,
@@ -220,34 +241,79 @@ impl LookupFileCache {
     ) -> Result<bool> {
         let _working = self.working.lock().await;
         {
-            let cached = self.vector.lock().unwrap();
-            if let Some((_, vector, _)) = cached.as_ref().filter(|(key, _, _)| key == file) {
-                return Ok(vector.is_deleted(position));
+            let mut cached = self.vectors.lock().unwrap();
+            let entries = &mut cached.entries;
+            // Search from the most recent end, where consecutive keys usually hit.
+            if let Some(index) = entries.iter().rposition(|entry| &entry.file == file) {
+                if index + 1 != entries.len() {
+                    let entry = entries.remove(index).unwrap();
+                    entries.push_back(entry);
+                }
+                return Ok(entries.back().unwrap().vector.is_deleted(position));
             }
         }
-        *self.vector.lock().unwrap() = None;
-        if usize::try_from(file.length()).map_or(true, |size| size > self.limit) {
+        // An idle vector stays reserved in the pool that the readers and
+        // writers draw from, so keep several only when that pool cannot run out.
+        if resources.is_some_and(|resources| !resources.is_unbounded()) {
+            self.evict_vectors(usize::MAX);
+        }
+        let length = match usize::try_from(file.length()) {
+            Ok(length) => CachedVector::charge(file, length),
+            Err(_) => usize::MAX,
+        };
+        if length > self.limit {
             return Err(exhausted(
                 "Lookup deletion vector exceeds the memory budget",
             ));
         }
+        self.evict_vectors(length);
         let vector = crate::deletion_vector::DeletionVectorFactory::read(io, file).await?;
-        let size = vector.retained_bytes();
-        if size > self.limit {
+        let charge = CachedVector::charge(file, vector.retained_bytes());
+        if charge > self.limit {
             return Err(exhausted(
                 "Lookup deletion vector exceeds the memory budget",
             ));
         }
+        self.evict_vectors(charge);
         let reservation = resources
             .map(|resources| {
                 let mut reservation = resources.reservation();
-                reservation.try_grow(size)?;
+                reservation.try_grow(charge)?;
                 Ok::<_, Error>(reservation)
             })
             .transpose()?;
         let deleted = vector.is_deleted(position);
-        *self.vector.lock().unwrap() = Some((file.clone(), vector, reservation));
+        let mut cached = self.vectors.lock().unwrap();
+        let entries = &mut cached.entries;
+        if entries.len() == entries.capacity() {
+            // Grow exactly, so the deque keeps at most twice as many slots
+            // as entries.
+            entries.reserve_exact(entries.len().max(1));
+        }
+        entries.push_back(CachedVector {
+            file: file.clone(),
+            vector,
+            charge,
+            _reservation: reservation,
+        });
+        cached.charged += charge;
         Ok(deleted)
+    }
+
+    /// Drops the least recently used vectors until `incoming` more bytes fit.
+    fn evict_vectors(&self, incoming: usize) {
+        let mut cached = self.vectors.lock().unwrap();
+        while cached.charged.saturating_add(incoming) > self.limit {
+            match cached.entries.pop_front() {
+                Some(entry) => cached.charged -= entry.charge,
+                None => break,
+            }
+        }
+        // Each entry is charged for two slots.
+        let slots = 2 * cached.entries.len();
+        if cached.entries.capacity() > slots {
+            cached.entries.shrink_to(slots);
+        }
     }
 
     async fn build(
@@ -1305,6 +1371,231 @@ mod tests {
                 .value(0),
             200 * 100 + 59
         );
+    }
+
+    /// Deletion vectors of positions 3 and 5, back to back in one index file.
+    async fn two_vectors(
+        dir: &std::path::Path,
+    ) -> (
+        crate::io::FileIO,
+        String,
+        crate::DeletionFile,
+        crate::DeletionFile,
+    ) {
+        let io = crate::io::FileIO::from_path(dir.to_string_lossy())
+            .unwrap()
+            .build()
+            .unwrap();
+        let normalized = dir.join("index").to_string_lossy().replace('\\', "/");
+        let path = if normalized.starts_with('/') {
+            format!("file:{normalized}")
+        } else {
+            format!("file:/{normalized}")
+        };
+        let entry = |position: u32| {
+            crate::deletion_vector::DeletionVector::from_bitmap(roaring::RoaringBitmap::from_iter(
+                [position],
+            ))
+            .serialize_to_bytes()
+            .unwrap()
+        };
+        let (a, b) = (entry(3), entry(5));
+        // A one-byte version, then the vectors back to back.
+        let mut index = vec![1u8];
+        index.extend_from_slice(&a);
+        index.extend_from_slice(&b);
+        io.new_output(&path)
+            .unwrap()
+            .write(Bytes::from(index))
+            .await
+            .unwrap();
+        let file_a = crate::DeletionFile::new(path.clone(), 1, a.len() as i64 - 8, Some(1));
+        let file_b = crate::DeletionFile::new(
+            path.clone(),
+            1 + a.len() as i64,
+            b.len() as i64 - 8,
+            Some(1),
+        );
+        (io, path, file_a, file_b)
+    }
+
+    #[derive(Debug)]
+    struct EnginePool {
+        unbounded: bool,
+    }
+
+    impl crate::resource::MemoryPool for EnginePool {
+        fn try_reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn release(&self, _bytes: usize) {}
+
+        fn is_unbounded(&self) -> bool {
+            self.unbounded
+        }
+    }
+
+    fn engine_resources(unbounded: bool) -> crate::resource::ResourceContext {
+        crate::resource::ResourceContext::builder()
+            .memory_pool(Arc::new(EnginePool { unbounded }))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deletion_vectors_of_alternating_files_stay_cached() {
+        // No shared pool, a context without a limit, and an engine pool that
+        // reports no limit.
+        let unlimited = crate::resource::ResourceContext::builder().build().unwrap();
+        for resources in [None, Some(unlimited), Some(engine_resources(true))] {
+            let dir = tempfile::tempdir().unwrap();
+            let (io, path, file_a, file_b) = two_vectors(dir.path()).await;
+            let resources = resources.as_ref();
+            let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+            assert!(cache.is_deleted(&io, &file_a, 3, resources).await.unwrap());
+            assert!(cache.is_deleted(&io, &file_b, 5, resources).await.unwrap());
+
+            // Hits that alternate between the two files read neither vector again.
+            io.delete_file(&path).await.unwrap();
+            for _ in 0..2 {
+                assert!(cache.is_deleted(&io, &file_a, 3, resources).await.unwrap());
+                assert!(!cache.is_deleted(&io, &file_a, 5, resources).await.unwrap());
+                assert!(cache.is_deleted(&io, &file_b, 5, resources).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_may_run_out_keeps_one_deletion_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let (io, _, file_a, file_b) = two_vectors(dir.path()).await;
+        let reserved = |resources: &crate::resource::ResourceContext| {
+            resources.metrics().reserved_memory_bytes
+        };
+
+        // What the cache reserves for each vector.
+        let unlimited = crate::resource::ResourceContext::builder().build().unwrap();
+        let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+        assert!(cache
+            .is_deleted(&io, &file_a, 3, Some(&unlimited))
+            .await
+            .unwrap());
+        let a = reserved(&unlimited);
+        assert!(cache
+            .is_deleted(&io, &file_b, 5, Some(&unlimited))
+            .await
+            .unwrap());
+        let b = reserved(&unlimited) - a;
+        assert!(a > 0 && b > 0);
+        drop(cache);
+        assert_eq!(reserved(&unlimited), 0);
+
+        // A reader or writer of the same task needs this much next. It fits
+        // beside one cached vector, not beside two.
+        let working = 288;
+        let limited = crate::resource::ResourceContext::builder()
+            .memory_limit(a.max(b) + working)
+            .build()
+            .unwrap();
+        // An engine pool that does not report its limit is treated the same.
+        for resources in [limited, engine_resources(false)] {
+            let cache = LookupFileCache::new(local(None, false, "4mb"), &HashMap::new()).unwrap();
+            // The executor keeps its cache from one task to the next.
+            for _task in 0..2 {
+                assert!(cache
+                    .is_deleted(&io, &file_a, 3, Some(&resources))
+                    .await
+                    .unwrap());
+                assert_eq!(reserved(&resources), a);
+                assert!(cache
+                    .is_deleted(&io, &file_b, 5, Some(&resources))
+                    .await
+                    .unwrap());
+                assert_eq!(reserved(&resources), b);
+                let mut reservation = resources.reservation();
+                reservation.try_grow(working).unwrap();
+            }
+        }
+    }
+
+    /// Many small vectors in one index file with a long path, then a large
+    /// one. The cloned paths and the deque slots count toward the budget.
+    #[tokio::test]
+    async fn cached_vectors_charge_their_paths_and_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = crate::io::FileIO::from_path(dir.path().to_string_lossy())
+            .unwrap()
+            .build()
+            .unwrap();
+        let normalized = dir
+            .path()
+            .join(format!("index-{}", "x".repeat(120)))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let path = if normalized.starts_with('/') {
+            format!("file:{normalized}")
+        } else {
+            format!("file:/{normalized}")
+        };
+        let mut bitmaps: Vec<roaring::RoaringBitmap> = (0..600)
+            .map(|position| [position].into_iter().collect())
+            .collect();
+        // About 50 KB of bitmap, most of the 64 KiB vector budget.
+        bitmaps.push(
+            (0..12)
+                .flat_map(|container| (0..1000).map(move |i| container * 65536 + i))
+                .collect(),
+        );
+        let mut index = vec![1u8];
+        let mut files = Vec::new();
+        for bitmap in &bitmaps {
+            let bytes = crate::deletion_vector::DeletionVector::from_bitmap(bitmap.clone())
+                .serialize_to_bytes()
+                .unwrap();
+            files.push(crate::DeletionFile::new(
+                path.clone(),
+                index.len() as i64,
+                bytes.len() as i64 - 8,
+                Some(bitmap.len() as i64),
+            ));
+            index.extend_from_slice(&bytes);
+        }
+        io.new_output(&path)
+            .unwrap()
+            .write(Bytes::from(index))
+            .await
+            .unwrap();
+
+        let options = HashMap::from([(
+            "lookup.cache-max-memory-size".to_string(),
+            "512kb".to_string(),
+        )]);
+        let cache = LookupFileCache::new(local(None, false, "4mb"), &options).unwrap();
+        assert_eq!(cache.limit, 65536);
+        let mut most = 0;
+        for (position, file) in files.iter().enumerate() {
+            assert!(cache
+                .is_deleted(&io, file, position as u64, None)
+                .await
+                .unwrap());
+            let cached = cache.vectors.lock().unwrap();
+            let entries = &cached.entries;
+            let held: usize = entries
+                .iter()
+                .map(|entry| entry.vector.retained_bytes() + entry.file.path().len())
+                .sum::<usize>()
+                + entries.capacity() * std::mem::size_of::<CachedVector>();
+            assert!(held <= cache.limit, "{held} bytes held");
+            assert!(entries.capacity() <= 2 * entries.len());
+            assert_eq!(
+                cached.charged,
+                entries.iter().map(|entry| entry.charge).sum::<usize>()
+            );
+            most = most.max(entries.len());
+        }
+        // Small vectors are still cached side by side.
+        assert!(most > 1);
     }
 
     #[tokio::test]

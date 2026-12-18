@@ -28,6 +28,22 @@ use super::{
     VectorRead, VectorScanPlan,
 };
 
+/// Validate a branch override before resolving snapshot paths. Keep the shared
+/// hint when the lookup stays on the table's current branch.
+pub fn snapshot_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::SnapshotManager> {
+    let manager = table.snapshot_manager();
+    match branch {
+        Some(name) if name != table.branch() => {
+            crate::catalog::validate_branch_name(name)?;
+            Ok(manager.with_branch(name))
+        }
+        _ => Ok(manager),
+    }
+}
+
 /// Resolve a tag's snapshot using the filesystem catalog's retained-tag fallback.
 pub async fn resolve_tag_snapshot(
     table: &Table,

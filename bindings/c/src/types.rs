@@ -332,6 +332,11 @@ pub struct paimon_predicate {
     pub inner: *mut c_void,
 }
 
+/// Opaque handle owning the table and the full-text search configuration.
+pub struct paimon_full_text_search_builder(
+    pub(crate) paimon::table::FullTextSearchBuilder<'static>,
+);
+
 /// Opaque wrapper around a vector-search builder.
 #[repr(C)]
 pub struct paimon_vector_search_builder {
@@ -378,6 +383,8 @@ pub(crate) struct VectorSearchState {
     pub options: std::collections::HashMap<String, String>,
     pub filter: Option<Predicate>,
     pub row_range: Option<(i64, i64)>,
+    pub include_row_ids: Option<roaring::RoaringTreemap>,
+    pub distance_range: Option<paimon::table::VectorDistanceRange>,
     pub distance_metric: Option<String>,
     // Optional column projection applied by `execute_read` (plus the always-appended
     // `__paimon_search_score`). `None` materializes every user column.

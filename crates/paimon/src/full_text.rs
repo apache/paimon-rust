@@ -143,24 +143,27 @@ impl SearchResult {
         Self { row_ids, scores }
     }
 
-    pub(crate) fn without_deleted_row_ranges(
+    pub(crate) fn filter_row_ids(
         &self,
+        range: Option<&crate::table::RowRange>,
         deleted_rows: Option<&crate::table::global_index_scanner::RowRangeIndex>,
     ) -> crate::Result<Self> {
-        let Some(deleted_rows) = deleted_rows else {
+        if range.is_none() && deleted_rows.is_none() {
             return Ok(self.clone());
-        };
+        }
 
         let mut row_ids = Vec::with_capacity(self.row_ids.len());
         let mut scores = Vec::with_capacity(self.scores.len());
         for (&row_id, &score) in self.row_ids.iter().zip(&self.scores) {
             let row_id_i64 = i64::try_from(row_id).map_err(|_| crate::Error::DataInvalid {
                 message: format!(
-                    "Full-text search row id {row_id} exceeds i64::MAX and cannot be checked against deletion vectors"
+                    "Full-text search row id {row_id} exceeds i64::MAX and cannot be checked against row filters"
                 ),
                 source: None,
             })?;
-            if !deleted_rows.intersects(row_id_i64, row_id_i64) {
+            if range.is_none_or(|r| r.overlaps_inclusive(row_id_i64, row_id_i64))
+                && !deleted_rows.is_some_and(|deleted| deleted.intersects(row_id_i64, row_id_i64))
+            {
                 row_ids.push(row_id);
                 scores.push(score);
             }
@@ -257,7 +260,7 @@ mod tests {
         ]);
 
         let filtered = result
-            .without_deleted_row_ranges(Some(&deleted))
+            .filter_row_ids(None, Some(&deleted))
             .unwrap()
             .top_k(10);
         // Rows 2..3 are deleted; the remaining rows come back best-first by score.

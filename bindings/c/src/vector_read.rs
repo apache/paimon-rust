@@ -19,8 +19,9 @@
 use crate::error::check_non_null;
 use crate::result::paimon_result_record_batch_reader;
 use crate::runtime;
+use crate::search::wrap_search_stream;
 use crate::types::*;
-use crate::vector_search::{materialize_search_result, wrap_vector_stream};
+use crate::vector_search::materialize_search_result;
 use paimon::table::VectorScanPlan;
 
 /// Search a DE or PK plan and read projected rows plus __paimon_search_score.
@@ -45,7 +46,7 @@ pub unsafe extern "C" fn paimon_vector_read_read(
     }
     let state = &*((*read).inner as *const VectorReadState);
     let plan = (&*((*plan).inner as *const VectorScanPlan)).clone();
-    wrap_vector_stream(runtime().block_on(async {
+    wrap_search_stream(runtime().block_on(async {
         let result = state.read.read(plan).await?;
         materialize_search_result(result, state.projection.as_deref()).await
     }))

@@ -1599,28 +1599,24 @@ impl ColumnBuilder {
                 validities: Vec::with_capacity(capacity),
                 values: Box::new(ColumnBuilder::new(a.element_type(), capacity)?),
             },
-            DataType::Map(m) => Self::Map {
-                entries_field: map_entries_field(
-                    m.key_type(),
-                    m.value_type(),
-                    false,
-                    m.value_type().is_nullable(),
-                )?,
-                offsets: vec![0],
-                validities: Vec::with_capacity(capacity),
-                keys: Box::new(ColumnBuilder::new(m.key_type(), capacity)?),
-                values: Box::new(ColumnBuilder::new(m.value_type(), capacity)?),
-                sorted: false,
-            },
-            DataType::Multiset(m) => {
-                let count_type = DataType::Int(IntType::new());
+            DataType::Map(_) | DataType::Multiset(_) => {
+                let count = DataType::Int(IntType::with_nullable(false));
+                let (key, value) = match data_type {
+                    DataType::Map(m) => (m.key_type(), m.value_type()),
+                    DataType::Multiset(m) => (m.element_type(), &count),
+                    _ => unreachable!(),
+                };
+                let ArrowDataType::Map(entries_field, sorted) = paimon_type_to_arrow(data_type)?
+                else {
+                    unreachable!("MAP and MULTISET use Arrow Map")
+                };
                 Self::Map {
-                    entries_field: map_entries_field(m.element_type(), &count_type, false, false)?,
+                    entries_field,
                     offsets: vec![0],
                     validities: Vec::with_capacity(capacity),
-                    keys: Box::new(ColumnBuilder::new(m.element_type(), capacity)?),
-                    values: Box::new(ColumnBuilder::new(&count_type, capacity)?),
-                    sorted: false,
+                    keys: Box::new(ColumnBuilder::new(key, capacity)?),
+                    values: Box::new(ColumnBuilder::new(value, capacity)?),
+                    sorted,
                 }
             }
             DataType::Row(r) => Self::Row {
@@ -1953,7 +1949,7 @@ impl ColumnBuilder {
                     vec![keys.finish()?, values.finish()?],
                     None,
                 )
-                .map_err(|e| Error::UnexpectedError {
+                .map_err(|e| Error::DataInvalid {
                     message: format!("Failed to build .row Map entries: {e}"),
                     source: Some(Box::new(e)),
                 })?;
@@ -2123,24 +2119,6 @@ fn variant_binary_type() -> DataType {
         VarBinaryType::try_new(false, VarBinaryType::MAX_LENGTH)
             .expect("variant binary child length is valid"),
     )
-}
-
-fn map_entries_field(
-    key_type: &DataType,
-    value_type: &DataType,
-    key_nullable: bool,
-    value_nullable: bool,
-) -> crate::Result<Arc<Field>> {
-    let fields: Fields = vec![
-        Arc::new(paimon_type_to_arrow_field("key", key_type)?.with_nullable(key_nullable)),
-        Arc::new(paimon_type_to_arrow_field("value", value_type)?.with_nullable(value_nullable)),
-    ]
-    .into();
-    Ok(Arc::new(Field::new(
-        "entries",
-        ArrowDataType::Struct(fields),
-        false,
-    )))
 }
 
 fn timestamp_builder(precision: u32, timezone: bool, capacity: usize) -> ColumnBuilder {
@@ -2760,6 +2738,7 @@ fn java_bigint_bytes_to_i128(bytes: &[u8]) -> crate::Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::format::test_map_array;
     use crate::btree::test_util::BytesFileRead;
     use crate::io::FileIOBuilder;
     use crate::spec::{
@@ -3780,17 +3759,15 @@ mod tests {
         let labels = test_map_array(
             vec![0, 2, 2, 3],
             vec![true, false, true],
-            false,
             true,
-            vec![Some("a"), Some("b"), Some("c")],
+            vec!["a", "b", "c"],
             vec![Some(10), None, Some(30)],
         );
         let bag = test_map_array(
             vec![0, 2, 2, 3],
             vec![true, false, true],
             false,
-            false,
-            vec![Some("x"), Some("y"), Some("z")],
+            vec!["x", "y", "z"],
             vec![Some(2), Some(1), Some(4)],
         );
 
@@ -3961,6 +3938,55 @@ mod tests {
         // Invalid primitive tag in the unrequested child, not its object offset.
         corrupted[key - 1] = 0xfc;
         assert!(decode(&corrupted, &mut projection).is_err());
+    }
+
+    #[test]
+    fn row_reader_rejects_null_keys_in_java_map_blocks() {
+        use crate::spec::{Schema, TableSchema};
+        // Uncompressed blocks from Java BatchTableWrite for (42, NULL).
+        // The literals are valid Paimon metadata, but Arrow MAP keys cannot be NULL.
+        let int = DataType::Int(IntType::new());
+        let map = DataType::Map(MapType::new(int.clone(), int.clone()));
+        for (ty, literal, hex) in [
+            (
+                DataType::Array(ArrayType::new(map.clone())),
+                "[{null -> 7}]",
+                "002a000000010001010100070000000000000001000000",
+            ),
+            (
+                DataType::Row(RowType::new(vec![DataField::new(
+                    2,
+                    "m".into(),
+                    map.clone(),
+                )])),
+                "{{null -> 7}}",
+                "002a0000000001010100070000000000000001000000",
+            ),
+            (
+                DataType::Map(MapType::new(int.clone(), map)),
+                "{1 -> {null -> 7}}",
+                "002a000000010001000000010001010100070000000000000001000000",
+            ),
+        ] {
+            let schema = Schema::builder()
+                .column("id", int.clone())
+                .field(DataField::new(1, "v".into(), ty).with_default_value(Some(literal.into())))
+                .option("file.format", "row")
+                .build()
+                .unwrap();
+            let table = TableSchema::new(0, &schema);
+            let fields = table.fields();
+            let block = decode_hex(hex);
+            let err = decode_row_block(
+                &block,
+                fields,
+                build_target_arrow_schema(fields).unwrap(),
+                &[0],
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::DataInvalid { .. }), "{err}");
+            assert!(err.to_string().contains("key"), "{err}");
+        }
     }
 
     #[test]
@@ -4502,9 +4528,8 @@ mod tests {
         let attrs = test_map_array(
             vec![0, 2, 2],
             vec![true, false],
-            false,
             true,
-            vec![Some("a"), Some("b")],
+            vec!["a", "b"],
             vec![Some(10), None],
         );
         let nested = StructArray::try_new(
@@ -4596,41 +4621,6 @@ mod tests {
             let end = (range.end - self.start_offset) as usize;
             Ok(self.bytes.slice(start..end))
         }
-    }
-
-    fn test_map_array(
-        offsets: Vec<i32>,
-        validities: Vec<bool>,
-        key_nullable: bool,
-        value_nullable: bool,
-        keys: Vec<Option<&str>>,
-        values: Vec<Option<i32>>,
-    ) -> MapArray {
-        let entries = StructArray::try_new(
-            vec![
-                Arc::new(Field::new("key", ArrowDataType::Utf8, key_nullable)),
-                Arc::new(Field::new("value", ArrowDataType::Int32, value_nullable)),
-            ]
-            .into(),
-            vec![
-                Arc::new(StringArray::from(keys)),
-                Arc::new(Int32Array::from(values)),
-            ],
-            None,
-        )
-        .unwrap();
-        MapArray::try_new(
-            Arc::new(Field::new(
-                "entries",
-                ArrowDataType::Struct(entries.fields().clone()),
-                false,
-            )),
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            entries,
-            Some(null_buffer(validities)),
-            false,
-        )
-        .unwrap()
     }
 
     fn decode_hex(s: &str) -> Vec<u8> {

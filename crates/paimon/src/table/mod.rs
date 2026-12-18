@@ -117,6 +117,8 @@ pub(crate) mod merge_tree_split_generator;
 #[cfg(test)]
 mod mosaic_table_write_tests;
 mod object_table;
+#[cfg(test)]
+mod orc_write_tests;
 mod partition_filter;
 mod partition_row_count;
 mod partition_spec;
@@ -488,6 +490,25 @@ impl Table {
     /// Get the table's schema.
     pub fn schema(&self) -> &TableSchema {
         &self.schema
+    }
+
+    /// Java PrimaryKeyFileStoreTable permits deduplication DELETEs to omit
+    /// non-key values. Only the physical KV row uses this relaxed declaration.
+    fn delete_not_null_fields(&self) -> Result<Option<HashSet<String>>> {
+        let schema = self.schema();
+        let options = schema.core_options();
+        if schema.primary_keys().is_empty()
+            || options.merge_engine()? != crate::spec::MergeEngine::Deduplicate
+            || schema
+                .partition_keys()
+                .iter()
+                .any(|field| !schema.primary_keys().contains(field))
+        {
+            return Ok(None);
+        }
+        let mut fields: HashSet<_> = schema.primary_keys().iter().cloned().collect();
+        fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
+        Ok(Some(fields))
     }
 
     pub(crate) fn data_fields_extractor(
@@ -904,9 +925,7 @@ impl Table {
     pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
         let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
         if snapshot.schema_id() != self.schema.id() {
-            let schema = self.schema_manager.schema(snapshot.schema_id()).await?;
-            let options = table.historical_field_options(&schema);
-            table.schema = schema.copy_with_replaced_options(options);
+            table.use_snapshot_schema(snapshot.schema_id()).await?;
         }
         Ok(table)
     }
@@ -1098,9 +1117,7 @@ impl Table {
         };
         if let Some(snapshot) = snapshot {
             if snapshot.schema_id() != table.schema.id() {
-                let snapshot_schema = table.schema_manager.schema(snapshot.schema_id()).await?;
-                let options = table.historical_field_options(&snapshot_schema);
-                table.schema = snapshot_schema.copy_with_replaced_options(options);
+                table.use_snapshot_schema(snapshot.schema_id()).await?;
                 table.time_traveled = true;
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
@@ -1111,6 +1128,12 @@ impl Table {
             ));
         }
         Ok(table)
+    }
+
+    async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
+        let schema = self.schema_manager.schema(id).await?;
+        self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
+        Ok(())
     }
 
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {

@@ -21,6 +21,8 @@
 //! files do not hold those columns. A filter the scan cannot turn into a
 //! partition predicate still has to see the value from the directory name.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -133,6 +135,46 @@ async fn test_filter_on_a_partition_column_reads_the_directory_value() {
             mismatches.push(format!(
                 "{predicate}: expected {expected:?}, got {actual:?}"
             ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn test_scan_floating_point_partitions() {
+    let mut mismatches = Vec::new();
+    let table = format!("paimon.{DATABASE}.{TABLE}");
+    for ty in ["FLOAT", "DOUBLE"] {
+        let (_tmp, context) = common::setup_sql_context().await;
+        common::exec(
+            &context,
+            &format!(
+                "CREATE TABLE {table} (id BIGINT, pt {ty}) PARTITIONED BY (pt) \
+                 WITH ('type' = 'format-table', 'file.format' = 'parquet')"
+            ),
+        )
+        .await;
+        common::exec(
+            &context,
+            &format!(
+                "INSERT INTO {table} VALUES \
+                 (31, 0.1), (32, 0.2), (33, 0.5), (34, 1.0), (35, 0.0001)"
+            ),
+        )
+        .await;
+
+        let value = format!("CAST(0.1 AS {ty})");
+        for (filter, expected) in [
+            (String::new(), vec![31, 32, 33, 34, 35]),
+            (format!(" WHERE pt = {value}"), vec![31]),
+            (format!(" WHERE pt >= {value}"), vec![31, 32, 33, 34]),
+            (" WHERE id = 31".to_string(), vec![31]),
+        ] {
+            let sql = format!("SELECT * FROM {table}{filter}");
+            let actual = ids(&context, &sql).await;
+            if actual != expected {
+                mismatches.push(format!("{ty} {sql}: expected {expected:?}, got {actual:?}"));
+            }
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
