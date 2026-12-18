@@ -176,6 +176,23 @@ impl SchemaManager {
         }
     }
 
+    /// Look up an optional version without an extra existence check on cache hits.
+    /// Invalid schemas and storage errors other than a missing file still fail.
+    pub async fn schema_if_exists(
+        &self,
+        schema_id: i64,
+    ) -> crate::Result<Option<Arc<TableSchema>>> {
+        match self.schema(schema_id).await {
+            Ok(schema) => Ok(Some(schema)),
+            Err(crate::Error::IoUnexpected { ref source, .. })
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Load a schema by ID. Returns cached version if available.
     ///
     /// The cache is shared across all clones of this `SchemaManager`, so loading

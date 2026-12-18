@@ -111,6 +111,30 @@ def test_branch_identity_and_read(branch_tables):
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
 
 
+def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads((root / "schema" / "schema-0").read_text())
+    schema.update(id=3, comment="blue schema")
+    version = root / "branch" / "branch-blue" / "schema" / "schema-3"
+    version.write_text(json.dumps(schema))
+    assert main.list_schema_ids() == [0]
+    assert main.get_schema(3) is None
+    assert main.list_schema_ids(branch="blue") == [0, 3]
+    assert main.latest_schema(branch="blue").comment() == "blue schema"
+    assert blue.get_schema(3, branch="main") is None
+    assert [json.loads(s.to_json())["id"] for s in blue.list_schemas()] == [0, 3]
+    assert blue.get_schema(3).comment() == "blue schema"
+    version.unlink()
+    assert blue.get_schema(3).comment() == "blue schema"
+    assert blue.list_schema_ids() == [0]
+    version.with_name("schema-4").write_text("{")
+    with pytest.raises(ValueError, match="parse schema"):
+        blue.get_schema(4)
+    with pytest.raises(ValueError):
+        blue.list_schema_ids(branch="blue/")
+
+
 def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
