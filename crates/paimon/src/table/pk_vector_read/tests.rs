@@ -1438,3 +1438,59 @@ async fn distance_range_pk_raw_and_f32_indexes_agree_at_simd_boundaries() {
         }
     }
 }
+
+#[tokio::test]
+async fn scheduled_primary_key_batch_preserves_snapshot_query_order_and_refinement() {
+    use crate::table::{SearchTask, SearchTaskExecutor, SearchTaskResult};
+    struct Executor(Table);
+
+    #[async_trait::async_trait]
+    impl SearchTaskExecutor for Executor {
+        async fn execute(&self, tasks: Vec<SearchTask>) -> crate::Result<Vec<SearchTaskResult>> {
+            let (context, frames) = SearchTask::serialize_batch(&tasks)?;
+            let mut results = Vec::new();
+            for frame in frames.into_iter().rev() {
+                let task = SearchTask::deserialize_with_context(&frame, &context)?;
+                results.push(task.execute(&self.0).await?);
+            }
+            Ok(results)
+        }
+    }
+
+    let table = build_committed_pk_vector_table(&[[0., 1.], [1., 0.], [2., 0.], [3., 0.]]).await;
+    let executor = Executor(table.clone());
+    let mut builder = table.new_batch_vector_search_builder();
+    builder
+        .with_vector_column("embedding")
+        .with_query_vectors(vec![vec![0., 1.], vec![3., 0.], vec![0., 1.]])
+        .with_limit(2)
+        .with_options(HashMap::from([("ivf.refine_factor".into(), "2".into())]));
+    let plan = builder.new_scan().unwrap().plan().await.unwrap();
+    assert!(!plan.splits().is_empty());
+    let reader = builder.new_read().unwrap();
+    let local = reader.read(plan.clone()).await.unwrap();
+    let scheduled = reader
+        .read_with_executor(plan.clone(), &executor)
+        .await
+        .unwrap();
+    assert_eq!(scheduled.len(), 3);
+    for (expected, actual) in local.iter().zip(&scheduled) {
+        assert_eq!(actual.snapshot_id(), plan.snapshot_id());
+        let hits = |result: &GlobalIndexResult| {
+            result
+                .positions()
+                .unwrap()
+                .iter()
+                .map(|p| (p.bucket, p.data_file_name.clone(), p.row_position, p.score))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(expected), hits(actual));
+        assert_eq!(hits(actual).len(), 2);
+    }
+    let empty = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), vec![]).unwrap();
+    let results = reader.read_with_executor(empty, &executor).await.unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results
+        .iter()
+        .all(|result| result.positions().unwrap().is_empty()));
+}

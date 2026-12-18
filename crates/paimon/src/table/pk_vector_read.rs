@@ -54,6 +54,9 @@ use futures::{stream, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod scheduled;
+pub(super) use scheduled::execute_bucket;
+
 pub(super) struct PkVectorSearchBatch {
     pub(super) candidates: Vec<Vec<PkVectorCandidate>>,
     pub(super) source_splits: Vec<PkVectorSearchSplit>,
@@ -101,6 +104,14 @@ impl PkVectorRead {
     pub(super) async fn search(
         &self,
         plan: PkVectorScanPlan,
+    ) -> crate::Result<PkVectorSearchBatch> {
+        self.search_impl(plan, None).await
+    }
+
+    async fn search_impl(
+        &self,
+        plan: PkVectorScanPlan,
+        scheduled: Option<(&dyn super::SearchTaskExecutor, &[super::SearchScanSplit])>,
     ) -> crate::Result<PkVectorSearchBatch> {
         let core = CoreOptions::new(self.table.schema().options());
         let queries: Vec<&[f32]> = self.queries.iter().map(Vec::as_slice).collect();
@@ -159,15 +170,32 @@ impl PkVectorRead {
                 });
             }
         }
-        let candidates = search_pk_candidates_batch_with_plan(
+        let searches = match scheduled {
+            Some((executor, sources)) => {
+                self.search_buckets(executor, sources, &plan, &params)
+                    .await?
+            }
+            None => {
+                search_pk_raw_candidates_batch_with_plan(
+                    &self.table,
+                    self.filter.as_ref(),
+                    &core,
+                    &self.vector_column,
+                    &queries,
+                    self.target.limit,
+                    &plan,
+                    &params,
+                )
+                .await?
+            }
+        };
+        let candidates = finish_searches(
             &self.table,
-            self.filter.as_ref(),
-            &core,
-            &self.vector_column,
             &queries,
             self.target.limit,
             &plan,
             &params,
+            searches,
         )
         .await?;
         Ok(PkVectorSearchBatch {
@@ -183,7 +211,21 @@ impl Read for PkVectorRead {
     type Plan = PkVectorScanPlan;
 
     async fn read(&self, plan: PkVectorScanPlan) -> crate::Result<Vec<GlobalIndexResult>> {
-        let result = self.search(plan).await?;
+        self.materialize(self.search(plan).await?)
+    }
+}
+
+impl PkVectorRead {
+    pub(super) async fn read_scheduled(
+        &self,
+        plan: PkVectorScanPlan,
+        sources: &[super::SearchScanSplit],
+        executor: &dyn super::SearchTaskExecutor,
+    ) -> crate::Result<Vec<GlobalIndexResult>> {
+        self.materialize(self.search_impl(plan, Some((executor, sources))).await?)
+    }
+
+    fn materialize(&self, result: PkVectorSearchBatch) -> crate::Result<Vec<GlobalIndexResult>> {
         let table = Arc::new(self.table.clone());
         result
             .candidates
@@ -580,21 +622,14 @@ async fn search_pk_raw_candidates_batch_with_plan(
 /// per query: the raw layer above, followed by the optional exact rerank of the
 /// approximate candidates and the merge with the exact-fallback candidates.
 #[allow(clippy::too_many_arguments)]
-async fn search_pk_candidates_batch_with_plan(
+async fn finish_searches(
     table: &Table,
-    filter: Option<&Predicate>,
-    core: &CoreOptions<'_>,
-    pk_col: &str,
     queries: &[&[f32]],
     limit: usize,
     plan: &PkVectorScanPlan,
     params: &PkVectorSearchParams,
+    searches: Vec<OrchestratorSearchResult>,
 ) -> crate::Result<Vec<Vec<PkVectorCandidate>>> {
-    let searches = search_pk_raw_candidates_batch_with_plan(
-        table, filter, core, pk_col, queries, limit, plan, params,
-    )
-    .await?;
-
     let metric = params.metric;
     let refine_factor = params.refine_factor;
     let vector_field = params.vector_field.clone();
@@ -605,6 +640,11 @@ async fn search_pk_candidates_batch_with_plan(
     // best-first list bounded to the caller's limit. With no refine factor the
     // rerank is a plain merge, byte-identical to the no-rerank path. Each query
     // reranks its OWN indexed candidates.
+    if searches.len() != queries.len() {
+        return Err(super::search_task::invalid(
+            "Primary-key vector batch result count does not match query count",
+        ));
+    }
     let mut per_query_candidates = Vec::with_capacity(searches.len());
     for (query_index, search) in searches.into_iter().enumerate() {
         let query_vector = queries[query_index];
