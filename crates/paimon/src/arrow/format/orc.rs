@@ -45,6 +45,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
+mod nested;
+
 const DEFAULT_BATCH_SIZE: usize = 8192;
 const ORC_IN_PREDICATE_MAX_LITERALS: usize = 20;
 
@@ -166,7 +168,12 @@ enum WriterCommand {
     Drop(u64),
 }
 
-struct WorkerWriter {
+enum WorkerWriter {
+    Flat(FlatWriter),
+    Nested(nested::NestedWriter),
+}
+
+struct FlatWriter {
     writer: orc_rust::ArrowWriter<SharedBuffer>,
     encoded: Arc<Mutex<Vec<u8>>>,
 }
@@ -225,6 +232,7 @@ pub(crate) fn validate_orc_compression(
         "snappy" => Some(CompressionType::Snappy),
         "zlib" => Some(CompressionType::Zlib),
         "lz4" => Some(CompressionType::Lz4),
+        "lzo" => Some(CompressionType::Lzo),
         _ => {
             return Err(Error::Unsupported {
                 message: format!(
@@ -237,7 +245,7 @@ pub(crate) fn validate_orc_compression(
 }
 
 /// Validate the codec and physical schema before opening any output. orc-rust
-/// 0.9 still panics for unsupported column encoders, including nested types.
+/// 0.9 still panics for unsupported leaf encoders.
 pub(crate) fn validate_orc_writer<'a>(
     fields: impl IntoIterator<Item = &'a arrow_schema::FieldRef>,
     compression: &str,
@@ -245,46 +253,61 @@ pub(crate) fn validate_orc_writer<'a>(
 ) -> crate::Result<Option<CompressionType>> {
     let codec = validate_orc_compression(compression, options)?;
     for field in fields {
-        let supported = match field.data_type() {
-            ArrowDataType::Float32
-            | ArrowDataType::Float64
-            | ArrowDataType::Int8
-            | ArrowDataType::Int16
-            | ArrowDataType::Int32
-            | ArrowDataType::Int64
-            | ArrowDataType::Utf8
-            | ArrowDataType::LargeUtf8
-            | ArrowDataType::Binary
-            | ArrowDataType::LargeBinary
-            | ArrowDataType::Boolean
-            | ArrowDataType::Date32
-            | ArrowDataType::Timestamp(_, None) => true,
-            ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
-                // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
-                // default legacy reader adds the JVM's local time-zone offset.
-                if !options
-                    .and_then(|options| options.get("orc.timestamp-ltz.legacy.type"))
-                    .is_some_and(|value| value.eq_ignore_ascii_case("false"))
-                {
-                    return Err(Error::Unsupported {
-                        message: format!("ORC TIMESTAMP_LTZ column '{}' requires orc.timestamp-ltz.legacy.type=false", field.name()),
-                    });
-                }
-                true
-            }
-            _ => false,
-        };
-        if !supported {
-            return Err(Error::Unsupported {
-                message: format!(
-                    "ORC writer does not support column '{}' ({:?})",
-                    field.name(),
-                    field.data_type()
-                ),
-            });
-        }
+        validate_field(field, options)?;
     }
     Ok(codec)
+}
+
+fn validate_field(
+    field: &arrow_schema::FieldRef,
+    options: Option<&HashMap<String, String>>,
+) -> crate::Result<()> {
+    let supported = match field.data_type() {
+        ArrowDataType::List(child)
+        | ArrowDataType::LargeList(child)
+        | ArrowDataType::FixedSizeList(child, _)
+        | ArrowDataType::Map(child, _) => return validate_field(child, options),
+        ArrowDataType::Struct(fields) => {
+            return fields.iter().try_for_each(|f| validate_field(f, options))
+        }
+        ArrowDataType::Float32
+        | ArrowDataType::Float64
+        | ArrowDataType::Int8
+        | ArrowDataType::Int16
+        | ArrowDataType::Int32
+        | ArrowDataType::Int64
+        | ArrowDataType::Utf8
+        | ArrowDataType::LargeUtf8
+        | ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::Boolean
+        | ArrowDataType::Date32
+        | ArrowDataType::Timestamp(_, None) => true,
+        ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
+            // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
+            // default legacy reader adds the JVM's local time-zone offset.
+            if !options
+                .and_then(|options| options.get("orc.timestamp-ltz.legacy.type"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+            {
+                return Err(Error::Unsupported {
+                        message: format!("ORC TIMESTAMP_LTZ column '{}' requires orc.timestamp-ltz.legacy.type=false", field.name()),
+                    });
+            }
+            true
+        }
+        _ => false,
+    };
+    if !supported {
+        return Err(Error::Unsupported {
+            message: format!(
+                "ORC writer does not support column '{}' ({:?})",
+                field.name(),
+                field.data_type()
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl OrcFormatWriter {
@@ -375,6 +398,17 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
     while let Some(command) = commands.blocking_recv() {
         match command {
             WriterCommand::Create(id, schema, codec, done) => {
+                if schema.fields().iter().any(|f| f.data_type().is_nested())
+                    || matches!(codec, Some(CompressionType::Lzo))
+                {
+                    if done.send(Ok(())).is_ok() {
+                        writers.insert(
+                            id,
+                            WorkerWriter::Nested(nested::NestedWriter::new(schema, codec)),
+                        );
+                    }
+                    continue;
+                }
                 let encoded = Arc::new(Mutex::new(Vec::new()));
                 let mut builder =
                     orc_rust::ArrowWriterBuilder::new(SharedBuffer(encoded.clone()), schema)
@@ -388,7 +422,7 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
                 });
                 if done
                     .send(result.map(|writer| {
-                        writers.insert(id, WorkerWriter { writer, encoded });
+                        writers.insert(id, WorkerWriter::Flat(FlatWriter { writer, encoded }));
                     }))
                     .is_err()
                 {
@@ -396,48 +430,41 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
                 }
             }
             WriterCommand::Write(id, batch, done) => {
-                let result = writers
-                    .get_mut(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state
-                            .writer
-                            .write(&batch)
-                            .map_err(|error| Error::DataInvalid {
-                                message: format!("Failed to write ORC batch: {error}"),
-                                source: Some(Box::new(error)),
-                            })
-                    });
+                let result = match writers.get_mut(&id) {
+                    Some(WorkerWriter::Nested(writer)) => {
+                        writer.write(&batch);
+                        Ok(())
+                    }
+                    Some(WorkerWriter::Flat(state)) => state
+                        .writer
+                        .write(&batch)
+                        .map_err(|e| orc_error(e, "Failed to write ORC batch")),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Flush(id, done) => {
-                let result = writers
-                    .get_mut(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state
-                            .writer
-                            .flush_stripe()
-                            .map_err(|error| Error::DataInvalid {
-                                message: format!("Failed to flush ORC stripe: {error}"),
-                                source: Some(Box::new(error)),
-                            })?;
-                        Ok(std::mem::take(&mut *state.encoded.lock().unwrap()))
-                    });
+                let result = match writers.get_mut(&id) {
+                    Some(WorkerWriter::Nested(writer)) => writer.flush(),
+                    Some(WorkerWriter::Flat(state)) => state
+                        .writer
+                        .flush_stripe()
+                        .map_err(|e| orc_error(e, "Failed to flush ORC stripe"))
+                        .map(|_| std::mem::take(&mut *state.encoded.lock().unwrap())),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Close(id, done) => {
-                let result = writers
-                    .remove(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state.writer.close().map_err(|error| Error::DataInvalid {
-                            message: format!("Failed to close ORC writer: {error}"),
-                            source: Some(Box::new(error)),
-                        })?;
-                        let encoded = std::mem::take(&mut *state.encoded.lock().unwrap());
-                        Ok(encoded)
-                    });
+                let result = match writers.remove(&id) {
+                    Some(WorkerWriter::Nested(writer)) => writer.close(),
+                    Some(WorkerWriter::Flat(state)) => state
+                        .writer
+                        .close()
+                        .map_err(|e| orc_error(e, "Failed to close ORC writer"))
+                        .map(|_| std::mem::take(&mut *state.encoded.lock().unwrap())),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Drop(id) => {

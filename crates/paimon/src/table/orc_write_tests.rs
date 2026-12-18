@@ -239,7 +239,7 @@ async fn orc_changelog_is_inactive_only_for_pending_buckets() {
             .option("bucket", "-2")
             .option("changelog-producer", "input")
             .option("changelog-file.format", "orc")
-            .option("changelog-file.compression", "lzo")
+            .option("changelog-file.compression", "invalid-codec")
             .build()
             .unwrap(),
     );
@@ -255,6 +255,6 @@ async fn orc_changelog_is_inactive_only_for_pending_buckets() {
 
     let fixed = table.new_postpone_fixed_bucket_write_builder().unwrap();
     let error = fixed.new_write().err().unwrap();
-    assert!(error.to_string().contains("lzo"), "{error}");
+    assert!(error.to_string().contains("invalid-codec"), "{error}");
     fixed.with_overwrite().new_write().unwrap();
 }
