@@ -388,16 +388,29 @@ impl SnapshotManager {
         &self,
         head: i64,
     ) -> crate::Result<Option<Snapshot>> {
-        let Some(mut id) = self.earliest_snapshot_id().await? else {
+        let Some(id) = self.earliest_snapshot_id().await?.filter(|&id| id <= head) else {
             return Ok(None);
         };
-        while id <= head {
+        self.retry_earliest_snapshot(id, head).await.map(Some)
+    }
+
+    /// Like Java's retryEarliestSnapshot, always try the first ID. The stop ID
+    /// limits subsequent attempts if expiration removes the file before we open it.
+    pub async fn earliest_snapshot(&self, stop_id: Option<i64>) -> crate::Result<Option<Snapshot>> {
+        let Some(id) = self.earliest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        let stop = stop_id.unwrap_or_else(|| id.saturating_add(300));
+        self.retry_earliest_snapshot(id, stop).await.map(Some)
+    }
+
+    async fn retry_earliest_snapshot(&self, mut id: i64, stop: i64) -> crate::Result<Snapshot> {
+        loop {
             match self.get_snapshot(id).await {
-                Err(crate::Error::SnapshotNotExist { .. }) if id < head => id += 1,
-                result => return result.map(Some),
+                Err(crate::Error::SnapshotNotExist { .. }) if id < stop => id += 1,
+                result => return result,
             }
         }
-        Ok(None)
     }
 
     /// Get a snapshot by id.
@@ -590,19 +603,52 @@ impl SnapshotManager {
         Ok(Some(ids.get(lo).copied().unwrap_or(latest + 1)))
     }
 
+    // Fast-forward can leave files before EARLIEST, and REST can publish a head
+    // different from the last file. Probe IDs within those bounds as Java does.
+    async fn history_bounds(&self) -> crate::Result<Option<(Snapshot, i64)>> {
+        let Some(latest) = self.get_latest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .earliest_snapshot_through(latest)
+            .await?
+            .map(|first| (first, latest)))
+    }
+
+    /// Batch TimeTravelUtil.earlierThanTimeMills returns the ID preceding the
+    /// first tie, or no ID when the timestamp predates the retained history.
+    pub async fn earlier_than_time_millis(
+        &self,
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
+        let Some(mut hi) = self.get_latest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        let Some(first) = self.earliest_snapshot_through(hi).await? else {
+            return Ok(Some(hi - 1));
+        };
+        let mut lo = first.id();
+        let time = first.time_millis() as i64;
+        if time >= timestamp_millis {
+            return Ok((time == timestamp_millis).then_some(lo - 1));
+        }
+        while lo < hi {
+            let mid = hi - (hi - lo) / 2;
+            if (self.get_snapshot(mid).await?.time_millis() as i64) < timestamp_millis {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(Some(lo))
+    }
+
     /// Returns the first snapshot whose watermark is later than or equal to the given
     /// `watermark`. Snapshots without a watermark — `None`, or `Some(i64::MIN)`,
     /// Flink's no-watermark sentinel — are skipped. If no such snapshot exists,
     /// returns None.
     ///
-    /// Uses binary search over the actual snapshot ID list to handle gaps from
-    /// deleted snapshots; watermarks are non-decreasing in snapshot order.
-    ///
     /// Reference: [SnapshotManager.laterOrEqualWatermark](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java).
-    /// The Java binary search can retain the raw mid snapshot after walking
-    /// backwards over missing watermark metadata. This implementation only
-    /// returns a snapshot whose own effective watermark satisfies the predicate,
-    /// preserving the method's contract when watermark metadata is sparse.
     pub async fn later_or_equal_watermark(
         &self,
         watermark: i64,
@@ -611,47 +657,38 @@ impl SnapshotManager {
             snapshot.watermark().filter(|w| *w != i64::MIN)
         }
 
-        let ids = self.list_all_ids().await?;
-        if ids.is_empty() {
+        let Some((mut first, mut hi)) = self.history_bounds().await? else {
             return Ok(None);
-        }
+        };
 
         // Find the first snapshot that carries a watermark.
-        let mut lo: usize = 0;
-        let (first, first_watermark) = loop {
-            if lo >= ids.len() {
+        while effective_watermark(&first).is_none() {
+            if first.id() == hi {
                 return Ok(None);
             }
-            let snapshot = self.get_snapshot(ids[lo]).await?;
-            if let Some(w) = effective_watermark(&snapshot) {
-                break (snapshot, w);
-            }
-            lo += 1;
-        };
-        if first_watermark >= watermark {
+            first = self.get_snapshot(first.id() + 1).await?;
+        }
+        if effective_watermark(&first).is_some_and(|w| w >= watermark) {
             return Ok(Some(first));
         }
 
-        let mut hi: usize = ids.len() - 1;
+        let mut lo = first.id();
         let mut result: Option<Snapshot> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             // A snapshot without a watermark takes the ordering position of the
             // nearest earlier snapshot that carries one.
             let mut pos = mid;
-            let mut snapshot = self.get_snapshot(ids[pos]).await?;
+            let mut snapshot = self.get_snapshot(pos).await?;
             while effective_watermark(&snapshot).is_none() && pos > lo {
                 pos -= 1;
-                snapshot = self.get_snapshot(ids[pos]).await?;
+                snapshot = self.get_snapshot(pos).await?;
             }
             match effective_watermark(&snapshot) {
                 // No watermark-bearing snapshot in [lo, mid]: skip the range.
                 None => lo = mid + 1,
                 Some(w) if w >= watermark => {
                     result = Some(snapshot);
-                    if pos == 0 {
-                        break;
-                    }
                     hi = pos - 1;
                 }
                 Some(_) => lo = mid + 1,
@@ -663,15 +700,16 @@ impl SnapshotManager {
     /// Returns the snapshot whose commit time is earlier than or equal to the given
     /// `timestamp_millis`. If no such snapshot exists, returns None.
     ///
-    /// Uses binary search over the actual snapshot ID list to handle gaps from deleted snapshots.
-    ///
     /// Reference: [SnapshotManager.earlierOrEqualTimeMills](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java)
     pub async fn earlier_or_equal_time_millis(
         &self,
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
-        let ids = self.list_all_ids().await?;
-        self.earlier_or_equal_in(&ids, timestamp_millis).await
+        let Some((first, latest)) = self.history_bounds().await? else {
+            return Ok(None);
+        };
+        self.search_earlier_or_equal(first.id(), latest, first, timestamp_millis, |id| id)
+            .await
     }
 
     /// Search an already captured, ascending set of snapshot IDs.
@@ -688,8 +726,8 @@ impl SnapshotManager {
     /// Search either a contiguous range of snapshot IDs or a list with gaps.
     pub(super) async fn earlier_or_equal_by(
         &self,
-        mut lo: i64,
-        mut hi: i64,
+        lo: i64,
+        hi: i64,
         timestamp_millis: i64,
         id_at: impl Fn(i64) -> i64,
     ) -> crate::Result<Option<Snapshot>> {
@@ -697,8 +735,20 @@ impl SnapshotManager {
             return Ok(None);
         }
 
-        let earliest_snapshot = self.get_snapshot(id_at(lo)).await?;
-        if (earliest_snapshot.time_millis() as i64) > timestamp_millis {
+        let first = self.get_snapshot(id_at(lo)).await?;
+        self.search_earlier_or_equal(lo, hi, first, timestamp_millis, id_at)
+            .await
+    }
+
+    async fn search_earlier_or_equal(
+        &self,
+        mut lo: i64,
+        mut hi: i64,
+        first: Snapshot,
+        timestamp_millis: i64,
+        id_at: impl Fn(i64) -> i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        if (first.time_millis() as i64) > timestamp_millis {
             return Ok(None);
         }
 
@@ -901,6 +951,10 @@ mod tests {
     }
 
     fn test_snapshot(id: i64) -> Snapshot {
+        test_snapshot_at(id, 1000 * id as u64)
+    }
+
+    fn test_snapshot_at(id: i64, time: u64) -> Snapshot {
         Snapshot::builder()
             .version(3)
             .id(id)
@@ -910,7 +964,7 @@ mod tests {
             .commit_user("test-user".to_string())
             .commit_identifier(0)
             .commit_kind(CommitKind::APPEND)
-            .time_millis(1000 * id as u64)
+            .time_millis(time)
             .build()
     }
 
@@ -1004,6 +1058,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_history_search_stops_at_the_catalog_head() {
+        let fixture = rest_fixture().await;
+        let sm = fixture.table.snapshot_manager();
+        for id in 3..=8 {
+            sm.commit_snapshot(&test_snapshot_with_watermark(id, Some(id)))
+                .await
+                .unwrap();
+        }
+        sm.write_earliest_hint(5).await.unwrap();
+        assert!(sm
+            .earlier_or_equal_time_millis(4500)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(sm.earlier_than_time_millis(4500).await.unwrap(), None);
+        assert_eq!(pick_watermark(&sm, 3).await, Some(5));
+        assert_eq!(
+            sm.earlier_or_equal_time_millis(8000)
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            7
+        );
+        assert_eq!(sm.earlier_than_time_millis(9000).await.unwrap(), Some(7));
+        assert_eq!(pick_watermark(&sm, 7).await, Some(7));
+        assert_eq!(pick_watermark(&sm, 8).await, None);
+        *fixture.response.lock().unwrap() = (200, serde_json::json!({"snapshot": null}));
+        assert!(sm
+            .earlier_or_equal_time_millis(8000)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(sm.earlier_than_time_millis(9000).await.unwrap(), None);
+        assert_eq!(pick_watermark(&sm, 7).await, None);
+    }
+
+    #[tokio::test]
+    async fn rest_history_does_not_silently_lower_the_catalog_head() {
+        let fixture = rest_fixture().await;
+        let sm = fixture.table.snapshot_manager();
+        sm.delete_snapshot(2).await.unwrap();
+        // Java returns the predecessor of the published head when there is no earliest file.
+        assert_eq!(sm.earlier_than_time_millis(8000).await.unwrap(), Some(6));
+
+        sm.commit_snapshot(&test_snapshot_with_watermark(6, Some(6)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            sm.earlier_or_equal_time_millis(7000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+        assert!(matches!(
+            sm.earlier_than_time_millis(8000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+        assert!(matches!(
+            sm.later_or_equal_watermark(7).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+    }
+
+    #[tokio::test]
     async fn rest_empty_snapshot_is_authoritative() {
         let fixture = rest_fixture().await;
         let sm = fixture.table.snapshot_manager();
@@ -1086,18 +1203,9 @@ mod tests {
         let (_, sm) = setup("memory:/test_first_id_at_or_after_time").await;
         assert_eq!(sm.first_id_at_or_after_time_millis(0).await.unwrap(), None);
         for (id, time) in [(2, 1000), (3, 2000), (4, 2000), (6, 3000)] {
-            let snapshot = Snapshot::builder()
-                .version(3)
-                .id(id)
-                .schema_id(0)
-                .base_manifest_list("base-list".to_string())
-                .delta_manifest_list("delta-list".to_string())
-                .commit_user("test-user".to_string())
-                .commit_identifier(0)
-                .commit_kind(CommitKind::APPEND)
-                .time_millis(time)
-                .build();
-            sm.commit_snapshot(&snapshot).await.unwrap();
+            sm.commit_snapshot(&test_snapshot_at(id, time))
+                .await
+                .unwrap();
         }
         for (timestamp, expected) in [
             (500, 2),
@@ -1116,6 +1224,61 @@ mod tests {
                 "timestamp {timestamp}"
             );
         }
+        // The batch predecessor searches snapshot IDs directly, unlike the listed-ID helper.
+        assert!(matches!(
+            sm.earlier_than_time_millis(3000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 5 })
+        ));
+        assert!(matches!(
+            sm.earlier_or_equal_time_millis(3000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 5 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_history_uses_the_predecessor_of_the_first_tie() {
+        let (_, sm) = setup("memory:/batch_history").await;
+        for (id, time) in [(2, 1000), (3, 2000), (4, 2000), (5, 3000), (6, 3000)] {
+            sm.commit_snapshot(&test_snapshot_at(id, time))
+                .await
+                .unwrap();
+        }
+        for (timestamp, expected) in [
+            (500, None),
+            (1000, Some(1)),
+            (1001, Some(2)),
+            (2000, Some(2)),
+            (2001, Some(4)),
+            (3000, Some(4)),
+            (3001, Some(6)),
+        ] {
+            assert_eq!(
+                sm.earlier_than_time_millis(timestamp).await.unwrap(),
+                expected,
+                "timestamp {timestamp}"
+            );
+        }
+        // Java's inclusive search stops at the first midpoint that matches.
+        assert_eq!(
+            sm.earlier_or_equal_time_millis(2000)
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn earliest_stop_id_only_limits_retries() {
+        let (_, sm) = setup("memory:/earliest_stop_id").await;
+        sm.commit_snapshot(&test_snapshot(2)).await.unwrap();
+        assert_eq!(
+            sm.earliest_snapshot(Some(1)).await.unwrap().unwrap().id(),
+            2
+        );
+        assert!(sm.earliest_snapshot_through(1).await.unwrap().is_none());
+        assert_eq!(sm.earliest_snapshot(None).await.unwrap().unwrap().id(), 2);
     }
 
     fn test_snapshot_with_watermark(id: i64, watermark: Option<i64>) -> Snapshot {
@@ -1202,8 +1365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_later_or_equal_watermark_with_id_gaps() {
-        // Deleted snapshots leave holes in the id list; selection must still work.
+    async fn test_later_or_equal_watermark_propagates_missing_snapshot() {
         let (_, sm) = setup("memory:/test_watermark_gaps").await;
         sm.commit_snapshot(&test_snapshot_with_watermark(2, Some(100)))
             .await
@@ -1216,9 +1378,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(pick_watermark(&sm, 100).await, Some(2));
-        assert_eq!(pick_watermark(&sm, 150).await, Some(9));
-        assert_eq!(pick_watermark(&sm, 300).await, Some(9));
-        assert_eq!(pick_watermark(&sm, 301).await, None);
+        // Snapshot 5 lacks a watermark, so Java probes snapshot 4.
+        assert!(matches!(
+            sm.later_or_equal_watermark(150).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 4 })
+        ));
     }
 
     #[cfg(feature = "storage-oss")]

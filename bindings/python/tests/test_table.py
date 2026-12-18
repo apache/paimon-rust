@@ -160,8 +160,52 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert empty.list_snapshots() == []
 
 
+def test_branch_history_boundaries(branch_tables):
+    main, blue, empty = branch_tables
+    first = main.earliest_snapshot()
+    assert first.id() == 1
+    # Java always tries the first ID. The stop ID only bounds retries.
+    assert main.earliest_snapshot(stop_id=0).id() == 1
+    assert blue.earliest_snapshot(branch="main").id() == 1
+    ts = first.commit_time_ms()
+    assert main.earlier_or_equal_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts) == 0
+    after = main.latest_snapshot().commit_time_ms() + 1
+    assert main.earlier_or_equal_time_millis(after).id() == 2
+    assert main.earlier_or_equal_time_millis(after, branch="blue").id() == 1
+    assert blue.earlier_than_time_millis(after) == 1
+    assert main.later_or_equal_watermark(1) is None
+    assert empty.earliest_snapshot() is None
+    assert empty.earlier_than_time_millis(ts) is None
+    assert empty.earlier_or_equal_time_millis(ts) is None
+    assert empty.later_or_equal_watermark(1) is None
+
+
+def test_history_excludes_snapshots_before_fast_forward_boundary(branch_tables):
+    main, _, _ = branch_tables
+    snapshots = Path(main.location()) / "snapshot"
+    # A replacement fast-forward moves EARLIEST but keeps older files on disk.
+    for snapshot_id in (1, 2):
+        path = snapshots / f"snapshot-{snapshot_id}"
+        snapshot = json.loads(path.read_text())
+        snapshot.update(timeMillis=1000 * snapshot_id, watermark=10 * snapshot_id)
+        path.write_text(json.dumps(snapshot))
+    (snapshots / "EARLIEST").write_text("2")
+
+    assert main.earliest_snapshot().id() == 2
+    assert main.earlier_or_equal_time_millis(1500) is None
+    assert main.earlier_than_time_millis(1500) is None
+    assert main.earlier_than_time_millis(2000) == 1
+    assert main.later_or_equal_watermark(10).id() == 2
+
+
 @pytest.mark.parametrize("method,args", [
     ("latest_snapshot", ()),
+    ("earliest_snapshot", ()),
+    ("earlier_or_equal_time_millis", (1,)),
+    ("earlier_than_time_millis", (1,)),
+    ("later_or_equal_watermark", (1,)),
     ("list_snapshot_ids", ()),
     ("list_snapshots", ()),
     ("snapshots_by_id", ([1],)),
