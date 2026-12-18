@@ -37,7 +37,9 @@ use crate::table::bucket_function::validate_bucket_function;
 use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::data_file_writer::DataFileWriter;
-use crate::table::dedicated_format_file_writer::AppendDedicatedFormatFileWriter;
+use crate::table::dedicated_format_file_writer::{
+    dedicated_blob, dedicated_vector, AppendDedicatedFormatFileWriter,
+};
 use crate::table::dynamic_bucket_index::DynamicBucketIndex;
 use crate::table::format_table_writer::FormatTableWriter;
 use crate::table::kv_file_writer::{KeyValueFileWriter, KeyValueWriteConfig};
@@ -518,15 +520,14 @@ impl TableWrite {
         let has_blob_fields = schema
             .fields()
             .iter()
-            .any(|f| f.data_type().is_blob_file_field() && !blob_inline_fields.contains(f.name()));
+            .any(|f| dedicated_blob(f, &blob_inline_fields));
         if has_blob_fields {
             core_options.blob_copy_buffer_size()?;
         }
-        let has_dedicated_vector_fields = vector_file_format.is_some()
-            && schema
-                .fields()
-                .iter()
-                .any(|f| matches!(f.data_type(), DataType::Vector(_)));
+        let has_dedicated_vector_fields = schema
+            .fields()
+            .iter()
+            .any(|f| dedicated_vector(f, vector_file_format.as_deref()));
         if let Some(format) = vector_file_format
             .as_deref()
             .filter(|_| has_dedicated_vector_fields)
@@ -669,7 +670,19 @@ impl TableWrite {
         let validate = |format: &str, compression: &str| -> Result<()> {
             crate::arrow::format::validate_write_format(format)?;
             if format == "orc" {
-                crate::arrow::format::validate_orc_writer(&self.write_schema, compression)?;
+                // Dedicated append columns never reach the ordinary ORC encoder.
+                let fields = self
+                    .write_schema
+                    .fields()
+                    .iter()
+                    .zip(&self.write_fields)
+                    .filter(|(_, column)| {
+                        !self.primary_key_indices.is_empty()
+                            || (!dedicated_blob(column, &self.blob_inline_fields)
+                                && !dedicated_vector(column, self.vector_file_format.as_deref()))
+                    })
+                    .map(|(field, _)| field);
+                crate::arrow::format::validate_orc_writer(fields, compression)?;
             }
             Ok(())
         };
@@ -4093,6 +4106,19 @@ pub(in crate::table) mod tests {
             .with_overwrite()
             .new_write()
             .unwrap();
+    }
+
+    #[test]
+    fn orc_preflight_excludes_dedicated_parquet_vectors() {
+        let table = Table::new(
+            test_file_io(),
+            Identifier::new("default", "dedicated_vector"),
+            "memory:/dedicated_vector".into(),
+            test_vector_table_schema("parquet")
+                .copy_with_options(HashMap::from([("file.format".into(), "orc".into())])),
+            None,
+        );
+        table.new_write_builder().new_write().unwrap();
     }
 
     #[test]

@@ -146,7 +146,7 @@ impl FormatTableWriter {
         }
         let compression = format_table_compression(schema.options(), &format);
         if format == "orc" {
-            crate::arrow::format::validate_orc_writer(&file_schema, &compression)?;
+            crate::arrow::format::validate_orc_writer(file_schema.fields(), &compression)?;
         }
         let extension = if matches!(format.as_str(), "csv" | "json" | "text") {
             match TextCompression::from_name(&compression)?.extension() {

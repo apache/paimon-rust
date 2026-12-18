@@ -187,8 +187,8 @@ impl Write for SharedBuffer {
 
 /// Validate the codec and physical schema before opening any output. orc-rust
 /// 0.9 still panics for unsupported column encoders, including nested types.
-pub(crate) fn validate_orc_writer(
-    schema: &arrow_schema::Schema,
+pub(crate) fn validate_orc_writer<'a>(
+    fields: impl IntoIterator<Item = &'a arrow_schema::FieldRef>,
     compression: &str,
 ) -> crate::Result<Option<CompressionType>> {
     let codec = match compression.to_ascii_lowercase().as_str() {
@@ -205,7 +205,7 @@ pub(crate) fn validate_orc_writer(
             })
         }
     };
-    for field in schema.fields() {
+    for field in fields {
         let supported = match field.data_type() {
             ArrowDataType::Float32
             | ArrowDataType::Float64
@@ -241,7 +241,7 @@ impl OrcFormatWriter {
         schema: SchemaRef,
         compression: &str,
     ) -> crate::Result<Self> {
-        let codec = validate_orc_writer(&schema, compression)?;
+        let codec = validate_orc_writer(schema.fields(), compression)?;
         let output = output.writer().await?;
         let writer_id = NEXT_ORC_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let worker = orc_worker(writer_id)?;
