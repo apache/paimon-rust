@@ -688,7 +688,12 @@ impl TableWrite {
             return Ok(());
         }
         if self.file_format == "orc" {
-            validate_orc_writer(self.write_schema.fields(), &self.file_compression, options)?;
+            validate_orc_writer(
+                self.write_schema.fields(),
+                Some(&self.write_fields),
+                &self.file_compression,
+                options,
+            )?;
         }
         if !pending_bucket
             && !self.is_overwrite
@@ -698,6 +703,7 @@ impl TableWrite {
             if self.changelog_file_format == "orc" {
                 validate_orc_writer(
                     self.write_schema.fields(),
+                    Some(&self.write_fields),
                     &self.changelog_file_compression,
                     options,
                 )?;
@@ -731,6 +737,7 @@ impl TableWrite {
         if fields.peek().is_some() {
             crate::arrow::format::validate_orc_writer(
                 fields,
+                Some(&self.write_fields),
                 &self.file_compression,
                 Some(self.table.schema().options()),
             )?;
