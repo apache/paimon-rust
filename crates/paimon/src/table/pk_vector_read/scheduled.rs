@@ -20,11 +20,9 @@
 
 use super::*;
 use crate::table::pk_vector_orchestrator::validate_row_position;
-use crate::table::pk_vector_scan::plan_from_search_splits;
 use crate::table::search_task::{execute_tasks, invalid, SearchTask, SearchTaskExecutor};
 use crate::table::SearchScanSplit;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Serialize, Deserialize)]
 struct BucketTask {
@@ -62,12 +60,13 @@ struct Matches {
     exact: Vec<Hit>,
 }
 
+#[cfg(any(feature = "internal-api", test))]
 pub(in crate::table) async fn execute_bucket(
     table: &Table,
-    payload: &Value,
-) -> crate::Result<Value> {
+    payload: &serde_json::Value,
+) -> crate::Result<serde_json::Value> {
     let task: BucketTask = serde_json::from_value(payload.clone()).map_err(invalid_json)?;
-    let plan = plan_from_search_splits(
+    let plan = crate::table::pk_vector_scan::plan_from_search_splits(
         table,
         &task.column,
         task.filter.as_ref(),

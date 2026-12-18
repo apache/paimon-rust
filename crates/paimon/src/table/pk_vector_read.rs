@@ -55,6 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod scheduled;
+#[cfg(any(feature = "internal-api", test))]
 pub(super) use scheduled::execute_bucket;
 
 pub(super) struct PkVectorSearchBatch {
