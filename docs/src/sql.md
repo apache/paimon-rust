@@ -3609,14 +3609,13 @@ unfiltered corpus for BM25 scores; Boolean and boosted queries collect leaf
 candidates before applying the final limit. Index shard searches use
 `global-index.thread-num` workers.
 
-Non-Data-Evolution tables also support row filters when they are append tables
-without primary keys, use Parquet, enable row tracking, and use full-text `fast`
-mode. Scalar `fast`, `full`, and `detail` retain their coverage rules, with data
-reads restricted to the full-text index coverage. Candidate refinement keeps
-the Rust default of `global-index.filter.refine-from-data=true`. Matching rows
-are checked against the pinned snapshot's live data and deletion vectors before
-full-text Top-K; filtering preserves the original index corpus and BM25 scores.
-Full-text `full`/`detail` row filtering on these tables remains unsupported.
+Row-tracked append tables without Data Evolution also support row filters
+across supported file formats. Full-text `fast` searches indexed rows only.
+With `full` or `detail`, unindexed rows can also match. Scalar pre-filters
+follow the configured scalar search mode. Candidate refinement defaults to
+`global-index.filter.refine-from-data=true`. Search checks the pinned
+snapshot's live rows and deletion vectors before selecting the top K hits
+and preserves the original index corpus for BM25 scoring.
 
 The existing `with_text_column()` / `with_query_text()` API continues to
 accept plain text for the SQL table function. These pre-filters are configured
