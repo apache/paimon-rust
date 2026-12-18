@@ -52,3 +52,22 @@ def test_format_splits_keep_the_planned_partition_and_file(tmp_path):
     regular = Table.from_resolved_schema(str(tmp_path), json.dumps(schema))
     with pytest.raises(ValueError, match="Format Table"):
         plan.format_splits(regular)
+
+
+def test_unpartitioned_format_file(tmp_path):
+    schema = {
+        "version": 3,
+        "id": 0,
+        "fields": [{"id": 0, "name": "id", "type": "INT"}],
+        "highestFieldId": 0,
+        "partitionKeys": [],
+        "primaryKeys": [],
+        "options": {"type": "format-table", "file.format": "parquet"},
+        "timeMillis": 1,
+    }
+    table = Table.from_resolved_schema(str(tmp_path), json.dumps(schema))
+    path = tmp_path / "file.parquet"
+    pq.write_table(pa.table({"id": pa.array([42], pa.int32())}), path)
+    plan = table.new_read_builder().new_scan().plan()
+    [(split, location, size, partition)] = plan.format_splits(table)
+    assert (location, size, partition) == (str(path), path.stat().st_size, {})

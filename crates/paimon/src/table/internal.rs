@@ -267,10 +267,14 @@ pub fn format_split_info(table: &Table, plan: &super::Plan) -> crate::Result<Vec
             Ok(FormatSplitInfo {
                 path: split.data_file_path(file),
                 size: file.file_size,
-                partition: computer
-                    .generate_part_values(split.partition())?
-                    .into_iter()
-                    .collect(),
+                partition: if schema.partition_keys().is_empty() {
+                    Default::default()
+                } else {
+                    computer
+                        .generate_part_values(split.partition())?
+                        .into_iter()
+                        .collect()
+                },
             })
         })
         .collect()
