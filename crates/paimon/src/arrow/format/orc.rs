@@ -44,9 +44,6 @@ use tokio::sync::{mpsc, oneshot};
 
 const ORC_IN_PREDICATE_MAX_LITERALS: usize = 20;
 
-/// orc-rust's own default, which `ArrowReaderBuilder` does not expose.
-const ORC_DEFAULT_BATCH_SIZE: usize = 8192;
-
 pub(crate) struct OrcFormatReader;
 
 /// Java/PyPaimon store field metadata in a base64 Arrow IPC schema in the ORC
@@ -567,21 +564,6 @@ impl FormatFileReader for OrcFormatReader {
                 .map(|s| s.number_of_rows() as usize)
                 .sum();
             let selection = build_range_row_selection(total_rows, ranges);
-            let longest_run = selection
-                .selectors()
-                .iter()
-                .filter(|selector| !selector.skip)
-                .map(|selector| selector.row_count)
-                .max()
-                .unwrap_or(0);
-            // TODO: drop once orc-rust tracks the unread length of a selector.
-            // orc-rust 0.9.0 `NaiveStripeDecoder::next_with_row_selection` compares
-            // the rows it decoded against the selector's original length, so a select
-            // run longer than the batch size never advances past its selector and
-            // reads into the following skip. Reading a whole run per batch avoids it.
-            if longest_run > batch_size.unwrap_or(ORC_DEFAULT_BATCH_SIZE) {
-                builder = builder.with_batch_size(longest_run);
-            }
             builder = builder.with_row_selection(selection);
         }
 
@@ -1123,65 +1105,6 @@ mod tests {
         ]
         .into();
         assert_eq!(sel, expected);
-    }
-
-    #[tokio::test]
-    async fn orc_read_returns_only_selected_rows_when_run_exceeds_batch_size() {
-        use crate::io::FileIOBuilder;
-        use crate::spec::IntType;
-
-        let arrow_schema = Arc::new(Schema::new(vec![Field::new(
-            "id",
-            ArrowDataType::Int32,
-            true,
-        )]));
-        let batch = RecordBatch::try_new(
-            arrow_schema.clone(),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5]))],
-        )
-        .unwrap();
-
-        let orc_bytes = write_single_stripe_orc(arrow_schema, &batch);
-        let file_io = FileIOBuilder::new("memory").build().unwrap();
-        let path = "memory:/orc_run_longer_than_batch.orc";
-        file_io
-            .new_output(path)
-            .unwrap()
-            .write(Bytes::from(orc_bytes))
-            .await
-            .unwrap();
-
-        let input = file_io.new_input(path).unwrap();
-        let file_size = input.metadata().await.unwrap().size;
-        let read_fields = vec![field(0, "id", DataType::Int(IntType::new()))];
-
-        // The duplicate ranges union into one run of rows 0..=1, longer than the
-        // batch size and followed by a skip of rows 2..=4.
-        let ranges = vec![RowRange::new(0, 1), RowRange::new(0, 1)];
-        let mut stream = OrcFormatReader
-            .read_batch_stream(
-                Box::new(input.reader().await.unwrap()),
-                file_size,
-                &read_fields,
-                None,
-                Some(1),
-                Some(ranges),
-            )
-            .await
-            .unwrap();
-
-        let mut ids: Vec<i32> = Vec::new();
-        while let Some(result) = stream.next().await {
-            let batch = result.unwrap();
-            let col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            ids.extend(col.values().iter().copied());
-        }
-
-        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]
