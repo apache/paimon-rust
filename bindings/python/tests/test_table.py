@@ -98,6 +98,50 @@ def test_branch_rollback_only_cleans_selected_branch(branch_tables):
     assert main.list_tag_names() == ["main"]
 
 
+def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads((root / "schema" / "schema-0").read_text())
+    schema.update(id=3, comment="latest")
+    (root / "schema" / "schema-3").write_text(json.dumps(schema))
+    for path in (str(root), root.as_uri()):
+        table = Table.from_path(path, options={})
+        assert table.schema().comment() == "latest"
+        assert table.latest_snapshot().id() == 2
+        assert table.get_schema(0) is not None
+        assert table.latest_snapshot(branch="blue").id() == 1
+    with pytest.raises(ValueError, match="No schema found"):
+        Table.from_path(str(tmp_path / "missing"))
+    (root / "schema" / "schema-4").write_text("{")
+    with pytest.raises(ValueError, match="parse schema"):
+        Table.from_path(str(root))
+
+
+def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    root = tmp_path / "with space"
+    literal = tmp_path / "with%20space"
+    shutil.copytree(main.location(), root)
+    (literal / "schema").mkdir(parents=True)
+    shutil.copy(root / "schema" / "schema-0", literal / "schema" / "schema-0")
+
+    assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
+    assert Table.from_path(str(literal)).latest_snapshot() is None
+    assert Table.from_path(literal.as_uri()).latest_snapshot() is None
+
+
+def test_table_from_path_reads_typed_options_from_python(branch_tables):
+    main, _, _ = branch_tables
+    path = Path(main.location()) / "schema" / "schema-0"
+    schema = json.loads(path.read_text())
+    schema["options"].update({"bucket": -1, "snapshot.ignore-empty-commit": False})
+    path.write_text(json.dumps(schema))
+    table = Table.from_path(main.location())
+    for stored in (table.schema(), table.get_schema(0)):
+        assert stored.options()["bucket"] == "-1"
+        assert stored.options()["snapshot.ignore-empty-commit"] == "false"
+
+
 def test_branch_identity_and_read(branch_tables):
     main, blue, empty = branch_tables
     assert main.branch() == "main"
