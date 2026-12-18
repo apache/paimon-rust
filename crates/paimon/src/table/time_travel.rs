@@ -109,6 +109,42 @@ pub(crate) async fn travel_to_snapshot(
     }
 }
 
+/// Apply the creation-time selectors to the same captured head used by the scan.
+pub(super) async fn apply_creation_time(
+    table: &Table,
+    options: CoreOptions<'_>,
+    latest: Option<Snapshot>,
+) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+    let Some(time) = options.scan_creation_time_millis()? else {
+        return Ok((latest, options.scan_file_creation_time_millis()?));
+    };
+    let Some(head) = latest else {
+        return Ok((None, None));
+    };
+    if (head.time_millis() as i64) < time {
+        return Ok((Some(head), Some(time)));
+    }
+    let manager = table.snapshot_manager();
+    let Some(earliest) = manager.earliest_snapshot_through(head.id()).await? else {
+        return Ok((Some(head), Some(time)));
+    };
+    if (earliest.time_millis() as i64) > time {
+        return Ok((Some(head), Some(time)));
+    }
+    if earliest.time_millis() as i64 == time {
+        return Ok((Some(earliest), None));
+    }
+    let ids = manager.retained_ids(earliest.id(), head.id()).await?;
+    if let Some(id) = manager
+        .first_id_at_or_after_in(&ids, time)
+        .await?
+        .filter(|id| *id <= head.id())
+    {
+        return Ok((Some(manager.get_snapshot(id).await?), None));
+    }
+    Ok((Some(head), Some(time)))
+}
+
 fn is_snapshot_id_version(version: &str) -> bool {
     !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
 }

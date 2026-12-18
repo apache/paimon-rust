@@ -28,6 +28,28 @@ use super::{
     VectorRead, VectorScanPlan,
 };
 
+/// Resolve the specified scan selectors with the loaded table's metadata managers.
+/// An empty selector set leaves the choice of a default snapshot to the caller.
+pub async fn snapshot_for_scan(
+    table: &Table,
+    selectors: &std::collections::HashMap<String, String>,
+) -> crate::Result<Option<crate::spec::Snapshot>> {
+    let options = crate::spec::CoreOptions::new(selectors);
+    let snapshots = table.snapshot_manager();
+    if options.scan_creation_time_millis()?.is_some()
+        || options.scan_file_creation_time_millis()?.is_some()
+    {
+        options.validate_scan_options()?;
+        let head = snapshots.get_latest_snapshot().await?;
+        return Ok(
+            super::time_travel::apply_creation_time(table, options, head)
+                .await?
+                .0,
+        );
+    }
+    super::time_travel::travel_to_snapshot(&snapshots, &table.tag_manager(), selectors).await
+}
+
 /// Validate a branch override before resolving snapshot paths. Keep the shared
 /// hint when the lookup stays on the table's current branch.
 pub fn snapshot_manager_for_branch(

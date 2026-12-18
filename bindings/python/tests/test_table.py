@@ -160,6 +160,23 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert empty.list_snapshots() == []
 
 
+def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
+    main, blue, empty = branch_tables
+    assert main.snapshot_for_scan({}) is None
+    main.create_tag("2", 1)
+    assert main.snapshot_for_scan({"scan.version": "2"}).id() == 1
+    assert main.snapshot_for_scan({"scan.snapshot-id": "2"}).id() == 2
+    assert blue.snapshot_for_scan({"scan.tag-name": "blue"}).id() == 1
+    first = main.earliest_snapshot().commit_time_ms()
+    assert main.snapshot_for_scan({"scan.creation-time-millis": str(first)}).id() == 1
+    assert main.snapshot_for_scan({"scan.file-creation-time-millis": str(first)}).id() == 2
+    assert empty.snapshot_for_scan({"scan.creation-time-millis": str(first)}) is None
+    with pytest.raises(ValueError):
+        main.snapshot_for_scan({"scan.version": "2", "scan.snapshot-id": "1"})
+    with pytest.raises(ValueError):
+        main.snapshot_for_scan({"scan.creation-time-millis": str(first), "scan.watermark": "1"})
+
+
 def test_branch_history_boundaries(branch_tables):
     main, blue, empty = branch_tables
     first = main.earliest_snapshot()
