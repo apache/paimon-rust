@@ -84,15 +84,6 @@ impl PyTable {
             }
         }
     }
-
-    fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
-        if self.inner.rest_env().is_some() {
-            return Err(PyValueError::new_err(
-                "REST catalogs do not support renaming branches",
-            ));
-        }
-        Ok(&self.inner)
-    }
 }
 
 #[pymethods]
@@ -623,14 +614,34 @@ impl PyTable {
 
     #[pyo3(signature = (name, from_tag=None))]
     fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
+        // Preserve PyPaimon's diagnostic for a blank branch name.
+        if name.trim().is_empty() {
+            return Err(PyValueError::new_err("Branch name is blank."));
+        }
         execute(py, self.inner.create_branch(name, from_tag))
     }
 
     fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
-        let table = self.filesystem_table()?;
-        let branches =
-            paimon::table::BranchManager::new(table.file_io().clone(), table.location().to_owned());
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
         execute(py, branches.rename_branch(source, target))
+    }
+
+    fn list_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        execute(py, branches.list_all())
+    }
+
+    fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        execute(py, branches.branch_exists(name))
+    }
+
+    fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        execute(py, self.inner.drop_branch(name))
+    }
+
+    fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        execute(py, self.inner.fast_forward_from_filesystem(name))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {

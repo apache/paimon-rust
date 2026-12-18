@@ -78,7 +78,8 @@ async fn publish(io: &FileIO, path: &str, bytes: Bytes, replace: bool) -> Result
 }
 
 impl Table {
-    pub(crate) async fn fast_forward_from_filesystem(&self, branch: &str) -> Result<()> {
+    /// Fast-forward this filesystem table from another branch.
+    pub async fn fast_forward_from_filesystem(&self, branch: &str) -> Result<()> {
         BranchManager::validate_existing_branch_name(branch)?;
         if branch == self.branch() {
             return Err(invalid(format!(
@@ -86,7 +87,7 @@ impl Table {
             )));
         }
         let io = self.file_io();
-        let branches = BranchManager::new(io.clone(), self.location().to_owned());
+        let branches = self.filesystem_branch_manager()?;
         if !branches.branch_exists(branch).await? {
             return Err(Error::BranchNotExist {
                 full_name: self.identifier().full_name(),
