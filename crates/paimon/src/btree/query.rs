@@ -140,6 +140,7 @@ where
             }
             PredicateOperator::ArrayContains
             | PredicateOperator::ArraysOverlap
+            | PredicateOperator::IsNaN
             | PredicateOperator::BBoxIntersects
             | PredicateOperator::ArrayContainsAll => Err(io::Error::new(
                 io::ErrorKind::Unsupported,

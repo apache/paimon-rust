@@ -291,6 +291,7 @@ pub enum PredicateOperator {
     Between,
     NotBetween,
     BBoxIntersects,
+    IsNaN,
 }
 
 impl PredicateOperator {
@@ -317,6 +318,7 @@ impl PredicateOperator {
             | Self::ArraysOverlap
             | Self::ArrayContainsAll
             | Self::BBoxIntersects
+            | Self::IsNaN
             | Self::Like => return None,
         })
     }
@@ -338,6 +340,7 @@ impl fmt::Display for PredicateOperator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::IsNull => write!(f, "IS NULL"),
+            Self::IsNaN => write!(f, "IS NAN"),
             Self::IsNotNull => write!(f, "IS NOT NULL"),
             Self::Eq => write!(f, "="),
             Self::NotEq => write!(f, "!="),
@@ -383,7 +386,7 @@ pub enum Predicate {
         data_type: DataType,
         /// Comparison operator.
         op: PredicateOperator,
-        /// Literal values (empty for IsNull/IsNotNull, one for comparison ops,
+        /// Literal values (empty for unary tests, one for comparison ops,
         /// multiple for In/NotIn).
         literals: Vec<Datum>,
     },
@@ -803,7 +806,9 @@ impl fmt::Display for Predicate {
             } => {
                 write!(f, "{column} {op}")?;
                 match op {
-                    PredicateOperator::IsNull | PredicateOperator::IsNotNull => {}
+                    PredicateOperator::IsNull
+                    | PredicateOperator::IsNotNull
+                    | PredicateOperator::IsNaN => {}
                     PredicateOperator::In
                     | PredicateOperator::NotIn
                     | PredicateOperator::ArraysOverlap
@@ -963,6 +968,7 @@ fn rest_constant_leaf(function: &str) -> serde_json::Value {
 fn rest_leaf_function(op: PredicateOperator) -> &'static str {
     match op {
         PredicateOperator::IsNull => "IS_NULL",
+        PredicateOperator::IsNaN => "IS_NAN",
         PredicateOperator::IsNotNull => "IS_NOT_NULL",
         PredicateOperator::Eq => "EQUAL",
         PredicateOperator::NotEq => "NOT_EQUAL",
@@ -1134,6 +1140,7 @@ fn parse_rest_leaf(
 
     match function {
         "IS_NULL" => builder.is_null(field),
+        "IS_NAN" => builder.is_nan(field),
         "IS_NOT_NULL" => builder.is_not_null(field),
         "EQUAL" => binary(one_literal()?, &|l| builder.equal(field, l)),
         "NOT_EQUAL" => binary(one_literal()?, &|l| builder.not_equal(field, l)),
@@ -2027,6 +2034,11 @@ impl PredicateBuilder {
         self.leaf(field, PredicateOperator::IsNotNull, vec![])
     }
 
+    /// Java IsNaN matches only FLOAT and DOUBLE NaNs, never NULL.
+    pub fn is_nan<'a>(&self, field: impl Into<PredicateField<'a>>) -> Result<Predicate> {
+        self.leaf(field, PredicateOperator::IsNaN, vec![])
+    }
+
     /// Build a partition predicate: AND of equal/is_null for each (field_name, datum) pair.
     pub fn partition_predicate(&self, fields: &[(&str, Option<Datum>)]) -> Result<Predicate> {
         let predicates: Vec<Predicate> = fields
@@ -2367,7 +2379,7 @@ impl PredicateBuilder {
     /// Validate that the number of literals matches the operator's expectation.
     fn validate_literal_count(op: PredicateOperator, literals: &[Datum]) -> Result<()> {
         let (expected, actual) = match op {
-            PredicateOperator::IsNull | PredicateOperator::IsNotNull => {
+            PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN => {
                 if literals.is_empty() {
                     return Ok(());
                 }
@@ -2699,6 +2711,11 @@ fn eval_leaf(op: PredicateOperator, datum: Option<&Datum>, literals: &[Datum]) -
                 None => return false,
             };
             match op {
+                PredicateOperator::IsNaN => match val {
+                    Datum::Float(value) => value.is_nan(),
+                    Datum::Double(value) => value.is_nan(),
+                    _ => false,
+                },
                 PredicateOperator::Eq => literals.first().is_some_and(|lit| java_eq(val, lit)),
                 PredicateOperator::NotEq => literals.first().is_some_and(|lit| !java_eq(val, lit)),
                 PredicateOperator::Lt => {
@@ -3907,6 +3924,30 @@ mod tests {
             &row
         )
         .unwrap());
+    }
+
+    #[test]
+    fn is_nan_matches_only_floating_nan_and_round_trips_java_json() {
+        fn matches(value: Option<&Datum>) -> bool {
+            eval_leaf(PredicateOperator::IsNaN, value, &[])
+        }
+        assert!(matches(Some(&Datum::Float(f32::NAN))));
+        assert!(matches(Some(&Datum::Double(-f64::NAN))));
+        assert!(!matches(Some(&Datum::Double(f64::INFINITY))));
+        assert!(!matches(Some(&Datum::Float(0.0))));
+        assert!(!matches(Some(&Datum::String("NaN".into()))));
+        assert!(!matches(None));
+
+        let fields = vec![DataField::new(
+            0,
+            "score".into(),
+            DataType::Double(DoubleType::new()),
+        )];
+        let predicate = PredicateBuilder::new(&fields).is_nan("score").unwrap();
+        let json = predicate.to_rest_json().unwrap();
+        assert_eq!(json["function"], "IS_NAN");
+        let parsed = Predicate::from_rest_json(&json.to_string(), &fields).unwrap();
+        assert_eq!(parsed.to_string(), "score IS NAN");
     }
 
     #[test]

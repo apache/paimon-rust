@@ -842,6 +842,28 @@ def test_filter_like_prefix_reads_matching_rows():
         assert _read_ids(b) == [1, 2]
 
 
+@pytest.mark.parametrize("score_type", ["FLOAT", "DOUBLE"])
+def test_filter_nan_negated_like_and_constants(score_type):
+    with tempfile.TemporaryDirectory() as warehouse:
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": warehouse})
+        ctx.sql("CREATE SCHEMA paimon.nan_db")
+        ctx.sql(f"CREATE TABLE paimon.nan_db.t (id INT, name STRING, score {score_type})")
+        ctx.sql("INSERT INTO paimon.nan_db.t VALUES "
+                "(1, 'apple', 0.0), (2, NULL, NULL), (3, 'other', CAST('NaN' AS DOUBLE))")
+        table = PaimonCatalog({"warehouse": warehouse}).get_table("nan_db.t")
+        for predicate, expected in [
+            ({"method": "alwaysTrue"}, [1, 2, 3]),
+            ({"method": "alwaysFalse"}, []),
+            ({"method": "isNaN", "field": "score"}, [3]),
+            ({"method": "isNaN", "field": "name"}, []),
+            ({"method": "notLike", "field": "name", "literals": ["a%"]}, [3]),
+            ({"method": "notLike", "field": "name", "literals": ["o_her"]}, [1]),
+        ]:
+            builder = table.new_read_builder().with_filter(predicate).with_projection(["id"])
+            assert _read_ids(builder) == expected
+
+
 def test_filter_like_residual_pattern_reads_matching_rows():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_string_table(warehouse)

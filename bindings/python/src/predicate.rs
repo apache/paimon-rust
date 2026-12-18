@@ -439,6 +439,7 @@ const METHOD_NOT_SUPPORTED: &[&str] = &["not"];
 /// Recursively convert a lightweight dict predicate into a Rust [`Predicate`].
 ///
 /// The dict shape mirrors the Python predicate tree:
+/// - Constant: `{"method": "alwaysTrue"|"alwaysFalse"}`
 /// - Leaf: `{"method": <op>, "field": <name>, "literals": [..]}`
 /// - Compound: `{"method": "and"|"or", "children": [<dict>, ..]}`
 /// - Nested ROW leaf: the same leaf dict with `field` naming the root and
@@ -467,6 +468,14 @@ pub(crate) fn dict_to_predicate(
         .extract()?;
 
     match method.as_str() {
+        "alwaysTrue" | "alwaysFalse" => {
+            ensure_no_literals(&method, node.get_item("literals")?)?;
+            Ok(if method == "alwaysTrue" {
+                Predicate::AlwaysTrue
+            } else {
+                Predicate::AlwaysFalse
+            })
+        }
         "and" | "or" => {
             let children = node
                 .get_item("children")?
@@ -574,6 +583,10 @@ fn leaf_to_predicate(
         "lessOrEqual" => pb.less_or_equal(&field, one(to_datums(literals_obj)?)?),
         "greaterThan" => pb.greater_than(&field, one(to_datums(literals_obj)?)?),
         "greaterOrEqual" => pb.greater_or_equal(&field, one(to_datums(literals_obj)?)?),
+        "isNaN" => {
+            ensure_no_literals(method, literals_obj)?;
+            pb.is_nan(&field)
+        }
         "isNull" => {
             ensure_no_literals(method, literals_obj)?;
             pb.is_null(&field)
@@ -587,7 +600,7 @@ fn leaf_to_predicate(
         "startsWith" => pb.starts_with(&field, one(to_datums(literals_obj)?)?),
         "endsWith" => pb.ends_with(&field, one(to_datums(literals_obj)?)?),
         "contains" => pb.contains(&field, one(to_datums(literals_obj)?)?),
-        "like" => {
+        "like" | "notLike" => {
             // 1 literal: pattern with the default '\' escape.
             // 2 literals: [pattern, escape] where escape is a single character
             // (SQL `LIKE .. ESCAPE ..`).
@@ -597,11 +610,16 @@ fn leaf_to_predicate(
                 2 => Some(escape_char(ds.pop().unwrap())?),
                 n => {
                     return Err(PyValueError::new_err(format!(
-                        "'like' expects 1 or 2 literals (pattern[, escape]), got {n}"
+                        "'{method}' expects 1 or 2 literals (pattern[, escape]), got {n}"
                     )));
                 }
             };
-            pb.like(&field, ds.pop().unwrap(), escape)
+            let predicate = pb.like(&field, ds.pop().unwrap(), escape);
+            if method == "notLike" {
+                predicate.map(Predicate::negate)
+            } else {
+                predicate
+            }
         }
         "between" => {
             let mut ds = to_datums(literals_obj)?;
@@ -647,7 +665,7 @@ fn one(mut ds: Vec<Datum>) -> PyResult<Datum> {
     Ok(ds.pop().unwrap())
 }
 
-/// Validate that a null-check operator (`isNull`/`isNotNull`) carries exactly 0
+/// Validate that a constant or unary predicate carries exactly 0
 /// literals. A missing `literals` key, or one present as an empty list `[]`, is
 /// accepted; a non-empty list raises `ValueError` (count mismatch); a present
 /// non-list value raises `ValueError` (mirroring how comparison ops reject a
@@ -1186,7 +1204,7 @@ mod tests {
     fn null_check_with_literals_raises_value_error() {
         Python::attach(|py| {
             let fields = test_fields();
-            for method in ["isNull", "isNotNull"] {
+            for method in ["isNull", "isNotNull", "isNaN", "alwaysTrue", "alwaysFalse"] {
                 let dict = leaf_dict(py, method, "name", &[1]);
                 let err = dict_to_predicate(&dict, &fields, true).unwrap_err();
                 assert!(err.is_instance_of::<PyValueError>(py));
