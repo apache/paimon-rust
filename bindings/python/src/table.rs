@@ -388,6 +388,16 @@ impl PyTable {
         PyStreamWriteBuilder::new(Arc::clone(&self.inner))
     }
 
+    /// Resolve explicit selectors on the current branch, including scan.version tag priority.
+    fn snapshot_for_scan(
+        &self,
+        py: Python<'_>,
+        selectors: HashMap<String, String>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let lookup = paimon::table::internal::snapshot_for_scan(&self.inner, &selectors);
+        Ok(execute(py, lookup)?.map(PySnapshot::new))
+    }
+
     // ---------------- #285: observability ----------------
     #[pyo3(signature = (*, branch=None))]
     fn latest_snapshot(

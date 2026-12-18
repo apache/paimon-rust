@@ -2119,35 +2119,12 @@ impl<'a> PaimonTableScan<'a> {
         &self,
         latest: Option<Snapshot>,
     ) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
-        let options = self.table.schema().core_options();
-        let Some(time) = options.scan_creation_time_millis()? else {
-            return Ok((latest, options.scan_file_creation_time_millis()?));
-        };
-        let Some(head) = latest else {
-            return Ok((None, None));
-        };
-        if (head.time_millis() as i64) < time {
-            return Ok((Some(head), Some(time)));
-        }
-        let manager = self.table.snapshot_manager();
-        let Some(earliest) = manager.earliest_snapshot_through(head.id()).await? else {
-            return Ok((Some(head), Some(time)));
-        };
-        if (earliest.time_millis() as i64) > time {
-            return Ok((Some(head), Some(time)));
-        }
-        if earliest.time_millis() as i64 == time {
-            return Ok((Some(earliest), None));
-        }
-        let ids = manager.retained_ids(earliest.id(), head.id()).await?;
-        if let Some(id) = manager
-            .first_id_at_or_after_in(&ids, time)
-            .await?
-            .filter(|id| *id <= head.id())
-        {
-            return Ok((Some(manager.get_snapshot(id).await?), None));
-        }
-        Ok((Some(head), Some(time)))
+        super::time_travel::apply_creation_time(
+            &self.table,
+            self.table.schema().core_options(),
+            latest,
+        )
+        .await
     }
 
     async fn plan_authorized_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
