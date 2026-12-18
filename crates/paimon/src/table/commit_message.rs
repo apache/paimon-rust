@@ -318,7 +318,7 @@ impl CommitMessage {
 }
 
 /// A file prepared below `_temporary`, awaiting publish into its partition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FormatFileCommit {
     pub staged_path: String,
     pub target_path: String,

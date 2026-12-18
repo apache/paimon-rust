@@ -3309,8 +3309,57 @@ batch = pa.RecordBatch.from_pylist([
     }
 }
 
+type FormatMessagePickle = (Py<PyAny>, (Py<PyBytes>, String, String));
+
 #[pymethods]
 impl PyCommitMessage {
+    /// File published by a Format Table commit, or None for a manifest message.
+    fn format_target_path(&self) -> Option<&str> {
+        paimon::table::internal::format_target_path(&self.inner)
+    }
+
+    /// Only staged Format Table files use this private pickle representation.
+    /// Preserve the table and commit user checks across worker boundaries.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<FormatMessagePickle> {
+        let message = slf.borrow();
+        let Some(origin) = message
+            .origin
+            .as_ref()
+            .filter(|_| message.format_target_path().is_some())
+        else {
+            return Err(PyTypeError::new_err(
+                "Use serialize() for manifest commit messages",
+            ));
+        };
+        let state =
+            paimon::table::internal::format_message_state(&message.inner).map_err(to_py_err)?;
+        Ok((
+            slf.get_type().unbind().into_any(),
+            (
+                PyBytes::new(slf.py(), &state).unbind(),
+                origin.table_location.clone(),
+                origin.commit_user.clone(),
+            ),
+        ))
+    }
+
+    #[new]
+    fn from_format_state(
+        state: &[u8],
+        table_location: String,
+        commit_user: String,
+    ) -> PyResult<Self> {
+        let inner = paimon::table::internal::format_message_from_state(state, &table_location)
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner,
+            origin: Some(MessageOrigin {
+                table_location,
+                commit_user,
+            }),
+        })
+    }
+
     /// Export the Java `CommitMessageSerializer` v14 body (no version header).
     fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self.inner.serialize().map_err(to_py_err)?;

@@ -682,6 +682,9 @@ class CompactBuilder:
         ...
 
 class CommitMessage:
+    def format_target_path(self) -> Optional[str]:
+        """Final path of a staged Format Table file, or None for a manifest message."""
+        ...
     @staticmethod
     def deserialize(data: bytes, *, version: int = 14) -> "CommitMessage":
         """Decode a Java body; table, commit user and overwrite mode come from the committer."""
