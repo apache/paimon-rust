@@ -384,6 +384,24 @@ impl FileIO {
         Ok((op, relative_path.into_owned()))
     }
 
+    /// Resolve a built-in filesystem directory for operations that need verbatim
+    /// entry names. Custom operators and providers must handle their own I/O.
+    #[cfg(all(feature = "storage-fs", unix))]
+    pub(crate) fn local_directory(&self, path: &str) -> Option<PathBuf> {
+        let FileIOBackend::Storage(storage) = &self.backend else {
+            return None;
+        };
+        if !matches!(storage.as_ref(), Storage::LocalFs { .. }) {
+            return None;
+        }
+        let (op, relative) = self.create_static(path).ok()?;
+        let relative = normalize_path(&relative);
+        if relative.split('/').any(|part| part == "..") {
+            return None;
+        }
+        Some(PathBuf::from(op.info().root()).join(relative))
+    }
+
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)> {
         match &self.backend {
             FileIOBackend::Provider { provider, .. } => {

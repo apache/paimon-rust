@@ -24,6 +24,7 @@ mod catalog;
 mod catalog_version;
 mod commit_callback;
 mod compact;
+mod consumer;
 mod context;
 mod error;
 mod evolution;
@@ -119,6 +120,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
+    m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;
     m.add_class::<write_routing::PyBucketRouter>()?;

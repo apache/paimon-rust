@@ -33,6 +33,7 @@ from . import (
     CatalogError as CatalogError,
     CommitCallbackContext as CommitCallbackContext,
     CommitMessage as CommitMessage,
+    ConsumerManager as ConsumerManager,
     CompactBuilder as CompactBuilder,
     DataField as DataField,
     DataFileMeta as DataFileMeta,
