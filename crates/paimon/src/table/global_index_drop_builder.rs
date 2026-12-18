@@ -20,8 +20,8 @@ use super::global_index_types::{
     normalize_global_index_type, BTREE_GLOBAL_INDEX_TYPE, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
 };
 use crate::spec::{
-    eval_row, extract_datum, field_idx_to_partition_idx, BinaryRow, DataType, Datum, FileKind,
-    IndexFileMeta, IndexManifest, Predicate, PredicateOperator,
+    eval_row, field_idx_to_partition_idx, BinaryRow, FileKind, IndexFileMeta, IndexManifest,
+    Predicate,
 };
 use crate::table::{CommitMessage, Table, TableCommit};
 use crate::{Error, Result};
@@ -206,7 +206,7 @@ impl<'a> GlobalIndexDropBuilder<'a> {
                         source: None,
                     });
                 }
-                if !eval_partition_filter(filter, &partition)? {
+                if !eval_row(filter, &partition)? {
                     continue;
                 }
             }
@@ -238,92 +238,6 @@ impl<'a> GlobalIndexDropBuilder<'a> {
     }
 }
 
-/// Preserve Java partition comparisons without changing general row evaluation.
-fn eval_partition_filter(predicate: &Predicate, row: &BinaryRow) -> Result<bool> {
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    use PredicateOperator::*;
-
-    match predicate {
-        Predicate::And(children) => {
-            for child in children {
-                if !eval_partition_filter(child, row)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Predicate::Or(children) => {
-            for child in children {
-                if eval_partition_filter(child, row)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        Predicate::Not(inner) => Ok(!eval_partition_filter(inner, row)?),
-        Predicate::Leaf {
-            index,
-            data_type,
-            op,
-            literals,
-            ..
-        } if matches!(data_type, DataType::Float(_) | DataType::Double(_))
-            && !matches!(op, IsNull | IsNotNull) =>
-        {
-            let Some(value) = extract_datum(row, *index, data_type)? else {
-                return Ok(false);
-            };
-            let compare = |literal: &Datum| {
-                // Widening FLOAT to DOUBLE is exact, including the sign of zero.
-                let (left, right) = match (&value, literal) {
-                    (Datum::Float(left), Datum::Float(right)) => {
-                        (f64::from(*left), f64::from(*right))
-                    }
-                    (Datum::Double(left), Datum::Double(right)) => (*left, *right),
-                    _ => return None,
-                };
-                Some(match (left.is_nan(), right.is_nan()) {
-                    // Java canonicalizes every NaN before comparing floating-point bits.
-                    (true, true) => Equal,
-                    (true, false) => Greater,
-                    (false, true) => Less,
-                    (false, false) => left.total_cmp(&right),
-                })
-            };
-            let first = || literals.first().and_then(compare);
-            Ok(match op {
-                Eq => first() == Some(Equal),
-                NotEq => matches!(first(), Some(Less | Greater)),
-                Lt => first() == Some(Less),
-                LtEq => matches!(first(), Some(Less | Equal)),
-                Gt => first() == Some(Greater),
-                GtEq => matches!(first(), Some(Greater | Equal)),
-                In => literals
-                    .iter()
-                    .any(|literal| compare(literal) == Some(Equal)),
-                NotIn => !literals
-                    .iter()
-                    .any(|literal| compare(literal) == Some(Equal)),
-                Between | NotBetween => {
-                    let between = matches!(first(), Some(Greater | Equal))
-                        && matches!(literals.get(1).and_then(compare), Some(Less | Equal));
-                    if *op == Between {
-                        between
-                    } else {
-                        !between
-                    }
-                }
-                _ => {
-                    return Err(Error::ConfigInvalid {
-                        message: format!("Unsupported floating partition operator '{op}'"),
-                    })
-                }
-            })
-        }
-        _ => eval_row(predicate, row),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,8 +255,7 @@ mod tests {
 
     #[test]
     fn test_floating_partition_comparisons_follow_java_ordering() {
-        use crate::spec::{BinaryRowBuilder, DoubleType, FloatType};
-        use PredicateOperator::*;
+        use crate::spec::{BinaryRowBuilder, Datum, DoubleType, FloatType, PredicateOperator::*};
 
         for data_type in [
             DataType::Float(FloatType::new()),
@@ -393,11 +306,12 @@ mod tests {
                 (NotBetween, vec![-0.0, 0.0], vec![0, 3, 4, 5]),
                 (IsNull, vec![], vec![6]),
                 (IsNotNull, vec![], vec![0, 1, 2, 3, 4, 5]),
+                (IsNaN, vec![], vec![4, 5]),
             ] {
                 let predicate = leaf(op, literals);
                 for (i, row) in rows.iter().enumerate() {
                     assert_eq!(
-                        eval_partition_filter(&predicate, row).unwrap(),
+                        eval_row(&predicate, row).unwrap(),
                         expected.contains(&i),
                         "{data_type:?}: {op}, row {i}"
                     );
@@ -408,10 +322,7 @@ mod tests {
                 Predicate::Not(Box::new(leaf(Eq, vec![0.0]))),
             ]);
             for (i, row) in rows.iter().enumerate() {
-                assert_eq!(
-                    eval_partition_filter(&nested, row).unwrap(),
-                    matches!(i, 4 | 5)
-                );
+                assert_eq!(eval_row(&nested, row).unwrap(), matches!(i, 4 | 5));
             }
         }
     }

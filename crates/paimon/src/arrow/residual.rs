@@ -443,7 +443,10 @@ pub(crate) fn evaluate_exact_leaf_predicate(
         data_type,
         DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
     ) && matches!(array.data_type(), arrow_schema::DataType::Timestamp(_, _))
-        && !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull)
+        && !matches!(
+            op,
+            PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
+        )
     {
         return evaluate_timestamp_leaf(array, data_type, op, literals);
     }
@@ -454,11 +457,27 @@ pub(crate) fn evaluate_exact_leaf_predicate(
     // comparisons through a row-wise `datum_cmp` path that is exact for any scale
     // combination. IsNull/IsNotNull carry no literal and stay on the generic path.
     if matches!(array.data_type(), arrow_schema::DataType::Decimal128(_, _))
-        && !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull)
+        && !matches!(
+            op,
+            PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
+        )
     {
         return evaluate_decimal_leaf(array, op, literals).map(sanitize_filter_mask);
     }
     match op {
+        PredicateOperator::IsNaN => {
+            if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
+                Ok(boolean_mask_from_predicate(values.len(), |i| {
+                    values.is_valid(i) && values.value(i).is_nan()
+                }))
+            } else if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
+                Ok(boolean_mask_from_predicate(values.len(), |i| {
+                    values.is_valid(i) && values.value(i).is_nan()
+                }))
+            } else {
+                Ok(boolean_mask_from_predicate(array.len(), |_| false))
+            }
+        }
         PredicateOperator::BBoxIntersects => {
             let query = crate::rtree::BoundingBox::from_literals(literals)
                 .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
@@ -1232,6 +1251,7 @@ fn evaluate_column_predicate(
         | PredicateOperator::NotBetween
         | PredicateOperator::ArrayContains
         | PredicateOperator::ArraysOverlap
+        | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
         | PredicateOperator::ArrayContainsAll => Ok(BooleanArray::new_null(column.len())),
     }

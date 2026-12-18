@@ -61,6 +61,8 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
     let all_null = null_count.map(|count| count == row_count);
 
     match op {
+        // As in Java IsNaN, finite min/max bounds do not exclude NaNs.
+        PredicateOperator::IsNaN => return true,
         PredicateOperator::IsNull => {
             return null_count.is_none_or(|count| count > 0);
         }
@@ -239,6 +241,7 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         | PredicateOperator::NotBetween
         | PredicateOperator::ArrayContains
         | PredicateOperator::ArraysOverlap
+        | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
         | PredicateOperator::ArrayContainsAll => true,
     }
@@ -378,6 +381,7 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
         | PredicateOperator::Like
         | PredicateOperator::ArrayContains
         | PredicateOperator::ArraysOverlap
+        | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
         | PredicateOperator::ArrayContainsAll => false,
     }

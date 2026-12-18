@@ -17,10 +17,11 @@
 
 //! Read implementation for Java-compatible `type=format-table` metadata.
 
+use super::bucket_filter::replace_partition_predicates;
 use super::data_file_reader::DataFileReader;
-use super::read_builder::split_scan_predicates;
 use super::table_read::{configured_mosaic_prefetch, configured_parquet_read_budget};
 use super::{ArrowRecordBatchStream, Table};
+use crate::arrow::filtering::remap_predicate;
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::partition::partition_array;
 use crate::arrow::ReadBudget;
@@ -36,7 +37,7 @@ use std::sync::Arc;
 pub(crate) struct FormatTableRead<'a> {
     table: &'a Table,
     read_type: Vec<DataField>,
-    data_predicates: Vec<Predicate>,
+    predicates: Vec<Predicate>,
     row_filter_factory: Option<Arc<dyn crate::arrow::RowFilterFactory>>,
     parquet_read_budget: Option<Arc<ReadBudget>>,
     resources: Option<ResourceContext>,
@@ -48,13 +49,13 @@ impl<'a> FormatTableRead<'a> {
     pub(crate) fn new(
         table: &'a Table,
         read_type: Vec<DataField>,
-        data_predicates: Vec<Predicate>,
+        predicates: Vec<Predicate>,
         limit: Option<usize>,
     ) -> Self {
         Self {
             table,
             read_type,
-            data_predicates,
+            predicates,
             row_filter_factory: None,
             parquet_read_budget: None,
             resources: None,
@@ -68,7 +69,7 @@ impl<'a> FormatTableRead<'a> {
     }
 
     pub(crate) fn data_predicates(&self) -> &[Predicate] {
-        &self.data_predicates
+        &self.predicates
     }
 
     pub(crate) fn table(&self) -> &Table {
@@ -76,7 +77,7 @@ impl<'a> FormatTableRead<'a> {
     }
 
     pub(crate) fn with_filter(mut self, filter: Predicate) -> Self {
-        self.data_predicates = split_scan_predicates(self.table, filter).1;
+        self.predicates = filter.split_and();
         self
     }
 
@@ -130,16 +131,29 @@ impl<'a> FormatTableRead<'a> {
         // Mapping the conjunct onto the data fields drops it, so the read would
         // silently ignore the filter. Guard on the read path, not the builder:
         // `TableRead` is public and can be constructed and filtered directly.
-        super::row_id_predicate::reject_row_id_filter(&self.data_predicates, "format tables")?;
+        super::row_id_predicate::reject_row_id_filter(&self.predicates, "format tables")?;
         let read_type = self.read_type.clone();
         let output_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         let partition_keys = self.table.schema().partition_keys().to_vec();
         let partition_fields = self.table.schema().partition_fields();
         let (data_read_type, data_columns, partition_columns) =
             split_format_read_type(&read_type, &partition_keys);
-        let table_fields = self.table.schema().fields().to_vec();
-        let (data_table_fields, data_predicates) =
-            split_format_table_fields(&table_fields, &partition_keys, &self.data_predicates);
+        let (data_table_fields, data_mapping, partition_mapping) =
+            split_format_read_type(self.table.schema().fields(), &partition_keys);
+        // Only mixed or partition-only predicates need the split's partition.
+        // Projecting a mixed OR onto the file columns would lose the whole OR.
+        let mut data_predicates = Vec::new();
+        let mut partition_dependent = Vec::new();
+        for predicate in &self.predicates {
+            match predicate {
+                Predicate::AlwaysFalse => return Ok(futures::stream::empty().boxed()),
+                Predicate::AlwaysTrue => {}
+                _ if predicate.references_only_mapped_fields(&data_mapping) => {
+                    data_predicates.push(remap_predicate(predicate, &data_mapping));
+                }
+                _ => partition_dependent.push(predicate.clone()),
+            }
+        }
         let splits = data_splits.to_vec();
         let file_io = self.table.file_io().clone();
         let schema_manager = self.table.schema_manager().clone();
@@ -153,9 +167,21 @@ impl<'a> FormatTableRead<'a> {
         let blob_parallelism = self.blob_parallelism;
 
         Ok(try_stream! {
-            for split in splits {
+            'splits: for split in splits {
                 if matches!(remaining, Some(0)) {
                     break;
+                }
+
+                let mut predicates = data_predicates.clone();
+                for predicate in &partition_dependent {
+                    let residual = replace_partition_predicates(
+                        predicate, &partition_mapping, split.partition(),
+                    )?;
+                    match residual {
+                        Predicate::AlwaysFalse => continue 'splits,
+                        Predicate::AlwaysTrue => {}
+                        _ => predicates.push(remap_predicate(&residual, &data_mapping)),
+                    }
                 }
 
                 let mut reader = DataFileReader::new(
@@ -165,7 +191,7 @@ impl<'a> FormatTableRead<'a> {
                     data_table_fields.clone(),
                     |fields| Ok(fields.to_vec()),
                     data_read_type.clone(),
-                    data_predicates.clone(),
+                    predicates,
                 )
                 .with_batch_size(batch_size)
                 .with_blob_parallelism(blob_parallelism)
@@ -222,31 +248,6 @@ fn split_format_read_type(
     }
 
     (data_read_type, data_columns, partition_columns)
-}
-
-fn split_format_table_fields(
-    table_fields: &[DataField],
-    partition_keys: &[String],
-    predicates: &[Predicate],
-) -> (Vec<DataField>, Vec<Predicate>) {
-    let mut data_fields = Vec::new();
-    let mut data_mapping = Vec::with_capacity(table_fields.len());
-
-    for field in table_fields {
-        if partition_keys.iter().any(|key| key == field.name()) {
-            data_mapping.push(None);
-        } else {
-            data_mapping.push(Some(data_fields.len()));
-            data_fields.push(field.clone());
-        }
-    }
-
-    let data_predicates = predicates
-        .iter()
-        .filter_map(|predicate| predicate.project_field_index_inclusive(&data_mapping))
-        .collect();
-
-    (data_fields, data_predicates)
 }
 
 fn project_format_batch(

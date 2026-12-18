@@ -132,6 +132,9 @@ mod predicate;
 pub(crate) use predicate::datum_cmp;
 pub(crate) use predicate::eval_row;
 pub(crate) use predicate::extract_datum;
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
+pub use predicate::invalid_like_escape;
 pub(crate) use predicate::java_cmp;
 pub(crate) use predicate::like_match;
 #[cfg(test)]
