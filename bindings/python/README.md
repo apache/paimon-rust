@@ -19,7 +19,7 @@
 
 # PyPaimon Rust
 
-This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/overview/) while also providing DataFusion integration for querying Paimon tables.
+This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) while also providing DataFusion integration for querying Paimon tables.
 
 ## Usage
 
@@ -59,7 +59,7 @@ batches = ctx.sql("SELECT * FROM paimon.default.my_temp")
 ctx.sql("DROP TEMPORARY TABLE paimon.default.my_temp")
 ```
 
-For the full SQL reference, see the [SQL Integration docs](https://paimon.apache.org/docs/master/sql/).
+For the full SQL reference, see the [SQL Integration docs](https://paimon.apache.org/docs/rust/sql/).
 
 ### Streaming SQL results
 
