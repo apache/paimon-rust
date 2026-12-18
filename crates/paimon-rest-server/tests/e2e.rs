@@ -521,6 +521,60 @@ async fn test_list_partitions() {
 
 // ==================== Path codec round trip ====================
 
+// Pin the old wire contract independently of ResourcePaths. A client and server
+// built from the same path helper would agree even if both changed the route.
+const LEGACY_DATABASES: &str = "/v1/tenant/databases";
+
+#[tokio::test]
+async fn test_prefix_legacy_client_with_current_server() {
+    use paimon::api::rest_client::HttpClient;
+    use paimon::api::{ConfigResponse, CreateDatabaseRequest, ListDatabasesResponse};
+
+    let warehouse = TempDir::new().unwrap();
+    let server = FsRestCatalogServer::start(warehouse.path().to_str().unwrap(), "/tenant/")
+        .await
+        .unwrap();
+    let client = HttpClient::new(&server.url(), None).unwrap();
+    let params = None::<&[(&str, &str)]>;
+    let config: ConfigResponse = client.get("/v1/config", params).await.unwrap();
+    assert_eq!(config.defaults["prefix"], "/tenant/");
+
+    let create = CreateDatabaseRequest::new("sales".into(), HashMap::new());
+    let _: serde_json::Value = client.post(LEGACY_DATABASES, &create).await.unwrap();
+    let page: ListDatabasesResponse = client.get(LEGACY_DATABASES, params).await.unwrap();
+    assert_eq!(page.databases, ["sales"]);
+}
+
+#[tokio::test]
+async fn test_prefix_current_client_with_legacy_server() {
+    use axum::{routing::get, Json, Router};
+    use paimon::api::rest_api::RESTApi;
+    use serde_json::json;
+
+    let app = Router::new()
+        .route(
+            "/v1/config",
+            get(|| async { Json(json!({"defaults": {"prefix": "/tenant/"}})) }),
+        )
+        .route(
+            LEGACY_DATABASES,
+            get(|| async { Json(json!({"databases": ["sales"]})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut options = Options::new();
+    options.set(
+        CatalogOptions::URI,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+    options.set(CatalogOptions::TOKEN, "dummy-token");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let api = RESTApi::new(options, true).await.unwrap();
+    assert_eq!(api.list_databases().await.unwrap(), ["sales"]);
+    server.abort();
+}
+
 /// Database/table names with characters the REST path codec encodes specially
 /// must survive the client encode -> server decode round trip.
 ///

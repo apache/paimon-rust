@@ -656,6 +656,46 @@ impl PaimonCatalog {
         Ok((page.elements, page.next_page_token))
     }
 
+    fn upsert_semantic_view(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        definition_json: &str,
+    ) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        let definition = decode(definition_json)?;
+        encode(&execute(
+            py,
+            self.rest()?.upsert_semantic_view(&id, &definition),
+        )?)
+    }
+
+    fn get_semantic_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
+        let id = catalog_identifier(identifier)?;
+        encode(&execute(py, self.rest()?.get_semantic_view(&id))?)
+    }
+
+    #[pyo3(signature = (database_name, max_results=None, page_token=None))]
+    fn list_semantic_views_paged(
+        &self,
+        py: Python<'_>,
+        database_name: &str,
+        max_results: Option<i32>,
+        page_token: Option<&str>,
+    ) -> PyResult<StringPage> {
+        let page = execute(
+            py,
+            self.rest()?
+                .list_semantic_views_paged(database_name, max_results, page_token),
+        )?;
+        Ok((page.elements, page.next_page_token))
+    }
+
+    fn delete_semantic_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.delete_semantic_view(&id))
+    }
+
     fn get_view(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
         let id = catalog_identifier(identifier)?;
         encode(&execute(py, self.rest()?.get_view(&id))?)

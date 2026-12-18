@@ -52,6 +52,9 @@ use super::resource_paths::ResourcePaths;
 use super::rest_error::RestError;
 use super::rest_util::RESTUtil;
 
+mod semantic_view;
+pub use semantic_view::{GetSemanticViewResponse, SemanticViewDefinition};
+
 /// Validate that a string is not empty after trimming.
 ///
 /// # Arguments
