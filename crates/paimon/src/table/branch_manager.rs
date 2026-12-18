@@ -165,12 +165,6 @@ impl BranchManager {
         // `.`/`..`, path separators and control characters. A name accepted here
         // must be openable by a reader; otherwise create/rename/delete would move
         // metadata under a directory the table API can never resolve.
-        if branch_name.trim().is_empty() {
-            return Err(crate::Error::DataInvalid {
-                message: format!("Branch name '{branch_name}' is blank."),
-                source: None,
-            });
-        }
         crate::catalog::validate_branch_name(branch_name)?;
         if branch_name == DEFAULT_MAIN_BRANCH {
             return Err(crate::Error::DataInvalid {
@@ -595,12 +589,13 @@ mod tests {
         assert!(msg.contains("main"));
     }
 
-    #[tokio::test]
-    async fn test_validate_branch_name_rejects_blank() {
-        let result = BranchManager::validate_branch_name("");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("blank"), "got: {msg}");
+    #[test]
+    fn test_validate_branch_name_rejects_blank() {
+        for name in ["", "  "] {
+            let err = BranchManager::validate_branch_name(name).unwrap_err();
+            assert!(matches!(err, crate::Error::IdentifierInvalid { .. }));
+            assert!(err.to_string().contains("cannot be empty or whitespace"));
+        }
     }
 
     #[test]

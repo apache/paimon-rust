@@ -514,9 +514,10 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
 def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
     main, blue, _ = branch_tables
     assert blue.branch_exists("main")
-    assert not blue.branch_exists("")
-    with pytest.raises(ValueError, match="blank"):
-        blue.create_branch("  ")
+    for name in ("", "  "):
+        assert not blue.branch_exists(name)
+        with pytest.raises(ValueError, match="blank"):
+            blue.create_branch(name)
     assert blue.list_branches() == ["blue", "empty"]
     blue.create_branch("sibling", "blue")
     assert main.branch_exists("sibling")

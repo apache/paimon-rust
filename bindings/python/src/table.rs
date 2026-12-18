@@ -566,6 +566,10 @@ impl PyTable {
 
     #[pyo3(signature = (name, from_tag=None))]
     fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
+        // Preserve PyPaimon's diagnostic for a blank branch name.
+        if name.trim().is_empty() {
+            return Err(PyValueError::new_err("Branch name is blank."));
+        }
         execute(py, self.inner.create_branch(name, from_tag))
     }
 
