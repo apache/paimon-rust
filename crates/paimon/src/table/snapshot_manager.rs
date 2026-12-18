@@ -680,26 +680,34 @@ impl SnapshotManager {
         ids: &[i64],
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
-        if ids.is_empty() {
+        let last = ids.len() as i64 - 1;
+        self.earlier_or_equal_by(0, last, timestamp_millis, |i| ids[i as usize])
+            .await
+    }
+
+    /// Search either a contiguous range of snapshot IDs or a list with gaps.
+    pub(super) async fn earlier_or_equal_by(
+        &self,
+        mut lo: i64,
+        mut hi: i64,
+        timestamp_millis: i64,
+        id_at: impl Fn(i64) -> i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        if lo > hi {
             return Ok(None);
         }
 
-        let earliest_snapshot = self.get_snapshot(ids[0]).await?;
+        let earliest_snapshot = self.get_snapshot(id_at(lo)).await?;
         if (earliest_snapshot.time_millis() as i64) > timestamp_millis {
             return Ok(None);
         }
 
-        let mut lo: usize = 0;
-        let mut hi: usize = ids.len() - 1;
         let mut result: Option<Snapshot> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let snapshot = self.get_snapshot(ids[mid]).await?;
+            let snapshot = self.get_snapshot(id_at(mid)).await?;
             let commit_time = snapshot.time_millis() as i64;
             if commit_time > timestamp_millis {
-                if mid == 0 {
-                    break;
-                }
                 hi = mid - 1;
             } else if commit_time < timestamp_millis {
                 lo = mid + 1;
@@ -1518,8 +1526,7 @@ mod tests {
         assert_eq!(manager.get_snapshot(1).await.unwrap(), winners[0].0);
     }
 
-    #[tokio::test]
-    async fn test_commit_snapshot_refuses_non_atomic_backend_without_writing() {
+    fn non_atomic_backend() -> (FileIO, opendal::Operator) {
         let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
             .unwrap()
             .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
@@ -1530,6 +1537,12 @@ mod tests {
             .with_fs_operator(op.clone())
             .build()
             .unwrap();
+        (io, op)
+    }
+
+    #[tokio::test]
+    async fn test_commit_snapshot_refuses_non_atomic_backend_without_writing() {
+        let (io, op) = non_atomic_backend();
         let manager = SnapshotManager::new(io, "/unsafe-snapshot".into());
         let error = manager
             .commit_snapshot(&test_snapshot(1))
@@ -1541,6 +1554,39 @@ mod tests {
             op.list("/").await.unwrap().is_empty(),
             "unsafe backends must not receive even a staging write"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_tag_without_atomic_publication() -> crate::Result<()> {
+        use crate::catalog::Identifier;
+        use crate::spec::{Schema, TableSchema};
+        use crate::table::{Instant, Table};
+
+        let (io, op) = non_atomic_backend();
+        let table = Table::new(
+            io,
+            Identifier::new("db", "t"),
+            "/t".into(),
+            TableSchema::new(0, &Schema::builder().build()?),
+            None,
+        );
+        let manager = table.snapshot_manager();
+        let snapshot = test_snapshot(1);
+        table.tag_manager().create("saved", &snapshot).await?;
+        op.write(
+            &manager.snapshot_path(2),
+            serde_json::to_vec(&test_snapshot(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        table.rollback_to(&Instant::tag("saved")).await?;
+        assert_eq!(manager.list_all_ids().await?, vec![1]);
+        assert_eq!(manager.get_snapshot(1).await?, snapshot);
+        for path in [manager.earliest_hint_path(), manager.latest_hint_path()] {
+            assert_eq!(manager.read_hint(&path).await, Some(1));
+        }
+        Ok(())
     }
 
     #[tokio::test]

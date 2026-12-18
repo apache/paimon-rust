@@ -17,7 +17,7 @@
 
 //! Branch-local rollback, following AbstractFileStoreTable and RollbackHelper.
 
-use super::{Instant, SnapshotManager, Table};
+use super::{Instant, SnapshotManager, Table, TagManager};
 use crate::{Error, Result};
 
 impl Table {
@@ -26,45 +26,39 @@ impl Table {
     pub async fn rollback_to(&self, target: &Instant) -> Result<()> {
         super::write_builder::ensure_table_write_authorized(self)?;
         if let Some(rest) = self.rest_env() {
-            return rest.rollback_to(target, None).await;
+            let identifier = rest.identifier().with_branch(self.branch())?;
+            return rest.rollback_to_identifier(&identifier, target, None).await;
         }
 
+        let io = self.file_io();
         let snapshots = self.snapshot_manager();
         let tags = self.tag_manager();
         // Resolve metadata before changing LATEST. A tag can retain an expired
         // snapshot, including when the caller supplied its numeric ID.
         let all_tags = tags.list_all().await?;
-        let retained = match target {
-            Instant::Snapshot { snapshot_id } => {
-                let id = *snapshot_id;
-                match snapshots.try_get_snapshot(id).await? {
-                    Some(snapshot) if snapshot.id() == id => snapshot,
-                    Some(_) => {
-                        return Err(Error::DataInvalid {
-                            message: format!("Rollback snapshot ID does not match snapshot-{id}"),
-                            source: None,
-                        })
-                    }
-                    None => all_tags
-                        .iter()
-                        .find(|(_, snapshot)| snapshot.id() == id)
-                        .map(|(_, snapshot)| snapshot.clone())
-                        .ok_or(Error::SnapshotNotExist { snapshot_id: id })?,
-                }
+        let tag = all_tags.iter().find(|(name, snapshot)| match target {
+            Instant::Snapshot { snapshot_id } => snapshot.id() == *snapshot_id,
+            Instant::Tag { tag_name } => name == tag_name,
+        });
+        let id = match target {
+            Instant::Snapshot { snapshot_id } => *snapshot_id,
+            Instant::Tag { tag_name } => {
+                tag.map(|(_, snapshot)| snapshot.id())
+                    .ok_or_else(|| Error::TagNotExist {
+                        tag_name: tag_name.clone(),
+                    })?
             }
-            Instant::Tag { tag_name } => all_tags
-                .iter()
-                .find(|(name, _)| name == tag_name)
-                .map(|(_, snapshot)| snapshot.clone())
-                .ok_or_else(|| Error::TagNotExist {
-                    tag_name: tag_name.clone(),
-                })?,
         };
-        let id = retained.id();
+        let restore = if snapshots.try_get_snapshot(id).await?.is_none() {
+            let (name, _) = tag.ok_or(Error::SnapshotNotExist { snapshot_id: id })?;
+            let bytes = io.new_input(&tags.tag_path(name))?.read().await?;
+            Some(TagManager::trim_to_snapshot(name, &bytes)?)
+        } else {
+            None
+        };
         // Use actual files, including gaps left by expiration or an interrupted
         // rollback that already moved LATEST. Never delete data or manifests.
         let ids = snapshots.list_all_ids().await?;
-        let restore = ids.binary_search(&id).is_err();
         snapshots.write_latest_hint(id).await?;
         for newer in ids.into_iter().rev().take_while(|&n| n > id) {
             snapshots.delete_snapshot(newer).await?;
@@ -75,15 +69,13 @@ impl Table {
                 tags.delete(&name).await?;
             }
         }
-        if restore {
-            // If writing EARLIEST fails, retry can still see the missing file.
+        if let Some(bytes) = restore {
+            // Rollback runs with writers stopped. Like Java, restoring a missing
+            // file does not require the backend to support atomic publication.
+            io.new_output(&snapshots.snapshot_path(id))?
+                .write(bytes)
+                .await?;
             snapshots.write_earliest_hint(id).await?;
-            if !snapshots.commit_snapshot(&retained).await? {
-                return Err(Error::DataInvalid {
-                    message: format!("Snapshot {id} was replaced during rollback"),
-                    source: None,
-                });
-            }
         }
         Ok(())
     }
@@ -96,6 +88,13 @@ impl Table {
             snapshots.earliest_snapshot_id().await?,
             snapshots.get_latest_snapshot_id().await?,
         ) {
+            // Java probes snapshot IDs up to the catalog head. A missing file
+            // on the search path must fail before sending the rollback request.
+            (Some(first), Some(last)) if self.rest_env().is_some() => {
+                snapshots
+                    .earlier_or_equal_by(first, last, timestamp_millis, |id| id)
+                    .await?
+            }
             (Some(first), Some(last)) => {
                 let ids = snapshots.retained_ids(first, last).await?;
                 snapshots

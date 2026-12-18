@@ -59,6 +59,10 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     main, blue, _ = branch_tables
     root = Path(main.location())
     main.create_tag("restore", 1, time_retained="1 d")
+    tag = root / "tag" / "tag-restore"
+    saved = json.loads(tag.read_text())
+    saved.update(operation="WRITE", refreshState={"sourceSnapshots": {"db.orders": 3}})
+    tag.write_text(json.dumps(saved))
     (root / "snapshot" / "snapshot-1").unlink()
     (root / "snapshot" / "EARLIEST").write_text("2")
     (root / "changelog").mkdir()
@@ -70,7 +74,8 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert main.list_snapshot_ids() == [1]
     assert main.list_tag_names() == ["restore"]
     assert (root / "snapshot" / "EARLIEST").read_text() == "1"
-    assert "tagCreateTime" not in json.loads((root / "snapshot" / "snapshot-1").read_text())
+    del saved["tagCreateTime"], saved["tagTimeRetained"]
+    assert json.loads((root / "snapshot" / "snapshot-1").read_text()) == saved
     assert (root / "changelog" / "LATEST").read_text() == "-1"
     assert not (root / "changelog" / "changelog-2").exists()
     assert blue.list_tag_names() == ["blue"]
