@@ -581,10 +581,6 @@ impl PyTable {
 
     fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
         let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
-        if name == paimon::catalog::DEFAULT_MAIN_BRANCH {
-            return execute(py, self.inner.file_io().exists(self.inner.location()));
-        }
-        paimon::table::BranchManager::validate_existing_branch_name(name).map_err(to_py_err)?;
         execute(py, branches.branch_exists(name))
     }
 

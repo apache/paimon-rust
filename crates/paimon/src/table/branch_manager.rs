@@ -157,6 +157,12 @@ impl BranchManager {
         // `.`/`..`, path separators and control characters. A name accepted here
         // must be openable by a reader; otherwise create/rename/delete would move
         // metadata under a directory the table API can never resolve.
+        if branch_name.trim().is_empty() {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Branch name '{branch_name}' is blank."),
+                source: None,
+            });
+        }
         crate::catalog::validate_branch_name(branch_name)?;
         if branch_name == DEFAULT_MAIN_BRANCH {
             return Err(crate::Error::DataInvalid {
@@ -193,6 +199,15 @@ impl BranchManager {
 
     /// Check if a branch exists.
     pub async fn branch_exists(&self, branch_name: &str) -> crate::Result<bool> {
+        // FileSystemBranchManager checks the table root for main. A blank
+        // name is not an alias for it, including for create-if-absent.
+        if branch_name == DEFAULT_MAIN_BRANCH {
+            return self.file_io.exists(&self.table_path).await;
+        }
+        if branch_name.trim().is_empty() {
+            return Ok(false);
+        }
+        crate::catalog::validate_branch_name(branch_name)?;
         self.file_io.exists(&self.branch_dir(branch_name)).await
     }
 
@@ -576,7 +591,7 @@ mod tests {
         let result = BranchManager::validate_branch_name("");
         assert!(result.is_err());
         let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("empty"), "got: {msg}");
+        assert!(msg.contains("blank"), "got: {msg}");
     }
 
     #[test]
