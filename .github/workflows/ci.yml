@@ -248,8 +248,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Rust Cache
+        id: rust-cache
         if: matrix.suite != 'datafusion'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -262,8 +263,9 @@ jobs:
       # Restoring older target trees retains obsolete copies of every test
       # binary and can exhaust the runner before it can upload failure logs.
       - name: DataFusion dependency cache
+        id: datafusion-cache
         if: matrix.suite == 'datafusion'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -361,3 +363,23 @@ jobs:
             io::storage_oss_cpp -- --include-ignored
           rustup toolchain install 1.98.0 --profile minimal --component clippy
           cargo +1.98.0 clippy --locked -p paimon --features storage-oss-cpp --lib --tests -- -D warnings
+
+      # Only pushes save caches; PR runs would fill the repository cache quota.
+      - name: Save Rust Cache
+        if: github.event_name == 'push' && matrix.suite != 'datafusion' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Save DataFusion dependency cache
+        if: github.event_name == 'push' && matrix.suite == 'datafusion' && steps.datafusion-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.datafusion-cache.outputs.cache-primary-key }}
