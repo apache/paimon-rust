@@ -46,9 +46,14 @@ impl std::fmt::Display for CommitKind {
     }
 }
 
-/// Snapshot for paimon.
-///
-/// Impl Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-core/src/main/java/org/apache/paimon/Snapshot.java#L68>.
+/// Source progress published by a materialized table refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshState {
+    pub source_snapshots: HashMap<String, i64>,
+}
+
+/// [Paimon snapshot](https://github.com/apache/paimon/blob/master/paimon-api/src/main/java/org/apache/paimon/Snapshot.java).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, TypedBuilder)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -131,6 +136,13 @@ pub struct Snapshot {
     #[builder(default = None)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     writer_version: Option<String>,
+    /// Logical operation that produced the snapshot, independent of the commit kind.
+    #[builder(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[builder(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_state: Option<RefreshState>,
 }
 
 impl Snapshot {
@@ -139,11 +151,13 @@ impl Snapshot {
     }
 
     /// Compare a captured read view with authoritative snapshot metadata.
-    /// Log offsets are not used by file reads and are absent from the Python
-    /// snapshot transport; all file references and other metadata must match.
+    /// Python snapshot transport can omit offsets, operation and refresh progress.
+    /// File reads use none of these fields. All file references must still match.
     pub(crate) fn has_same_read_metadata(&self, other: &Self) -> bool {
         let mut comparable = self.clone();
         comparable.log_offsets.clone_from(&other.log_offsets);
+        comparable.operation.clone_from(&other.operation);
+        comparable.refresh_state.clone_from(&other.refresh_state);
         comparable == *other
     }
 
@@ -274,6 +288,14 @@ impl Snapshot {
         self.writer_version.as_deref()
     }
 
+    pub fn operation(&self) -> Option<&str> {
+        self.operation.as_deref()
+    }
+
+    pub fn refresh_state(&self) -> Option<&RefreshState> {
+        self.refresh_state.as_ref()
+    }
+
     /// Get the commit kind of this snapshot.
     #[inline]
     pub fn commit_kind(&self) -> &CommitKind {
@@ -289,9 +311,13 @@ mod tests {
     use std::env::current_dir;
 
     #[test]
-    fn captured_read_metadata_ignores_log_offsets_but_not_file_references() {
-        let original: Snapshot = serde_json::from_str(&load_fixture("snapshot-v3")).unwrap();
+    fn captured_read_metadata_ignores_non_read_fields_but_not_file_references() {
+        let mut original: Snapshot = serde_json::from_str(&load_fixture("snapshot-v3")).unwrap();
         let mut transported = original.clone();
+        original.operation = Some("WRITE".into());
+        original.refresh_state = Some(RefreshState {
+            source_snapshots: HashMap::from([("db.orders".into(), 3)]),
+        });
         transported.log_offsets = Some(HashMap::from([(0, 42)]));
         assert!(transported.has_same_read_metadata(&original));
         transported.delta_manifest_list.push_str("-different");

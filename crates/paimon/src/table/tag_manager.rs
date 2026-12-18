@@ -29,7 +29,9 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use opendal::raw::get_basename;
 use std::time::Duration;
 
+mod auto_tag;
 mod cache;
+use auto_tag::AutoTagFormat;
 use cache::InvalidateOnDrop;
 pub(crate) use cache::TagCache;
 
@@ -51,6 +53,7 @@ pub struct TagManager {
     table_path: String,
     branch: String,
     rest_env: Option<RESTEnv>,
+    auto_tag_format: Result<Option<AutoTagFormat>, String>,
 }
 
 impl TagManager {
@@ -60,12 +63,18 @@ impl TagManager {
             table_path,
             branch: DEFAULT_MAIN_BRANCH.to_string(),
             rest_env: None,
+            auto_tag_format: Ok(None),
         }
     }
 
-    pub(crate) fn with_rest_env(mut self, rest_env: Option<RESTEnv>) -> Self {
-        self.rest_env = rest_env;
-        self
+    pub(super) fn for_table(table: &super::Table) -> Self {
+        Self {
+            file_io: table.file_io.clone(),
+            table_path: table.location.clone(),
+            branch: table.branch.clone(),
+            rest_env: table.rest_env.clone(),
+            auto_tag_format: AutoTagFormat::from_options(table.schema.options()),
+        }
     }
 
     fn invalidate_on_write(&self) -> Option<InvalidateOnDrop<'_>> {
@@ -91,6 +100,8 @@ impl TagManager {
     pub fn with_branch(&self, branch_name: &str) -> Self {
         Self {
             branch: branch_name.to_string(),
+            // Like Java copyWithBranch, this path has no schema for the other branch.
+            auto_tag_format: Ok(None),
             ..self.clone()
         }
     }
@@ -277,6 +288,7 @@ impl TagManager {
         time_retained: Option<&str>,
     ) -> crate::Result<()> {
         validate_tag_name(tag_name)?;
+        self.validate_no_auto_tag(tag_name, snapshot.id()).await?;
         let path = self.tag_path(tag_name);
         let serialize_error = |e| crate::Error::DataInvalid {
             message: format!("failed to serialize snapshot for tag '{tag_name}': {e}"),
