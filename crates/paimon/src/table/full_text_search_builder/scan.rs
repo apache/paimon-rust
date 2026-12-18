@@ -65,20 +65,13 @@ impl PlanContext {
             );
             !data.is_empty()
         });
-        if has_row_filter && !core.data_evolution_enabled() {
-            if !table.schema().primary_keys().is_empty()
-                || !core.row_tracking_enabled()
-                || core.file_format() != "parquet"
-            {
-                return Err(crate::Error::Unsupported {
-                    message: "Non-data-evolution full-text row filters require a row-tracked Parquet append table".into(),
-                });
-            }
-            if core.full_text_index_search_mode()? != GlobalIndexSearchMode::Fast {
-                return Err(crate::Error::Unsupported {
-                    message: "Non-data-evolution full-text row filters support only the FAST full-text index search mode".into(),
-                });
-            }
+        if has_row_filter
+            && !core.data_evolution_enabled()
+            && (!table.schema().primary_keys().is_empty() || !core.row_tracking_enabled())
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Full-text row filters require a row-tracked append table".into(),
+            });
         }
         let primary_key_field_id =
             resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
