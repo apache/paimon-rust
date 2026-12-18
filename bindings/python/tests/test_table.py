@@ -260,6 +260,29 @@ def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
         catalog.table_from_resolved_schema("bdb.t$branch_blue$snapshots", *args)
 
 
+def test_table_tag_metadata_preserves_the_supplied_snapshot_and_ttl(branch_tables):
+    main, blue, _ = branch_tables
+    assert not blue.tag_exists("release")
+    assert blue.get_tag_json("release") is None
+    first = blue.latest_snapshot()
+    path = Path(blue.location()) / "branch" / "branch-blue"
+    (path / "snapshot" / "snapshot-1").unlink()
+    (path / "tag" / "tag-blue").unlink()
+    blue.create_tag("release", snapshot=first, time_retained="1500 microseconds")
+    assert blue.tag_exists("release")
+    assert not main.tag_exists("release")
+    payload = json.loads(blue.get_tag_json("release"))
+    assert payload["id"] == first.id()
+    assert payload["tagTimeRetained"] == 0.0015
+    assert payload["tagCreateTime"]
+    blue.replace_tag("release", snapshot=first)
+    payload = json.loads(blue.get_tag_json("release"))
+    assert "tagTimeRetained" not in payload
+    assert "tagCreateTime" not in payload
+    with pytest.raises((CatalogError, ValueError), match="only one"):
+        blue.replace_tag("release", 1, snapshot=first)
+
+
 def test_table_tags_use_retained_snapshots_on_the_same_branch(branch_tables):
     _, blue, _ = branch_tables
     path = Path(blue.location()) / "branch" / "branch-blue" / "snapshot" / "snapshot-1"

@@ -153,7 +153,8 @@ impl TagManager {
             .await
     }
 
-    async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
+    /// Read the full tag JSON, retaining the original wall-clock time and duration precision.
+    pub async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
         validate_tag_name(tag_name)?;
         let path = self.tag_path(tag_name);
         let input = self.file_io.new_input(&path)?;
