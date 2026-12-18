@@ -254,6 +254,9 @@ impl<'a> PaimonWriteBuilder<'a> {
         if self.overwrite {
             write = write.with_overwrite();
         }
+        let pending_bucket =
+            self.table.schema().core_options().bucket() == crate::spec::POSTPONE_BUCKET;
+        write.validate_write_formats(pending_bucket)?;
         if let Some(snapshot_id) = self.restore_snapshot_id {
             write.set_restore_snapshot(snapshot_id);
         }

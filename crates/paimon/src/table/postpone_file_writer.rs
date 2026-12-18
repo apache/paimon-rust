@@ -311,10 +311,9 @@ impl PostponeFileWriter {
             self.config.file_compression_zstd_level,
             None,
             None,
-            self.config
-                .file_format
-                .eq_ignore_ascii_case("vortex")
-                .then_some(&self.config.table_options),
+            (self.config.file_format.eq_ignore_ascii_case("vortex")
+                || self.config.file_format.eq_ignore_ascii_case("orc"))
+            .then_some(&self.config.table_options),
         )
         .await?;
         self.current_writer = Some(with_write_resources(writer, self.resources.as_ref()));

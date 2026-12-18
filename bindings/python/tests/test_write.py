@@ -189,6 +189,24 @@ def test_partial_update_sequence_group_sort_order(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+def test_orc_partial_write_omits_unsupported_column(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, amount DECIMAL(10, 2)) WITH ('file.format'='orc')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write().with_write_type(["id"])
+    writer.write_arrow(pa.record_batch([pa.array([42], type=pa.int32())], names=["id"]))
+    messages = writer.prepare_commit(True, 7) if streaming else writer.prepare_commit()
+    commit = builder.new_commit()
+    commit.commit(7, messages) if streaming else commit.commit(messages)
+    writer.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t")).to_pylist() == [
+        {"id": 42, "amount": None}]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
