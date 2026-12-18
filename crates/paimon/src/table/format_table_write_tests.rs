@@ -1186,15 +1186,15 @@ async fn null_partition_uses_the_configured_default_directory() {
 
 #[test]
 fn invalid_target_row_count_is_rejected_before_a_writer_is_opened() {
-    let table = memory_table(
-        "format_bad_row_target",
-        false,
-        &[("target-file-row-num", "0")],
-    );
-    let error = table.new_write_builder().new_write().err().unwrap();
-    assert!(error
-        .to_string()
-        .contains("target-file-row-num must be positive"));
+    for value in ["0", "-1", "invalid", "9223372036854775808"] {
+        let table = memory_table(
+            "format_bad_row_target",
+            false,
+            &[("target-file-row-num", value)],
+        );
+        let error = table.new_write_builder().new_write().err().unwrap();
+        assert!(error.to_string().contains("target-file-row-num"), "{error}");
+    }
 }
 
 #[test]
