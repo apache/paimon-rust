@@ -22,6 +22,7 @@ mod delta_varint;
 mod mosaic;
 mod mosaic_write;
 mod orc;
+pub(crate) use orc::{orc_compression, validate_orc_compression, validate_orc_writer};
 pub(crate) mod parquet;
 pub(crate) mod row;
 mod shredding;
@@ -658,17 +659,9 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
         let path = output.location();
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".orc") {
-            if !matches!(
-                compression.to_ascii_lowercase().as_str(),
-                "" | "none" | "uncompressed"
-            ) {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ORC compression '{compression}' is not supported by the current writer"
-                    ),
-                });
-            }
-            Ok(Box::new(orc::OrcFormatWriter::new(output, schema).await?))
+            Ok(Box::new(
+                orc::OrcFormatWriter::new(output, schema, compression, format_options).await?,
+            ))
         } else if let Some((kind, path_compression)) = text::TextKind::from_path(path) {
             let compression = text::TextCompression::from_name(compression)?;
             if compression != path_compression {

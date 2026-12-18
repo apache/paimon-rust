@@ -117,6 +117,8 @@ pub(crate) mod merge_tree_split_generator;
 #[cfg(test)]
 mod mosaic_table_write_tests;
 mod object_table;
+#[cfg(test)]
+mod orc_write_tests;
 mod partition_filter;
 mod partition_row_count;
 mod partition_spec;

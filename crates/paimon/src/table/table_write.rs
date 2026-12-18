@@ -37,7 +37,9 @@ use crate::table::bucket_function::validate_bucket_function;
 use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::data_file_writer::DataFileWriter;
-use crate::table::dedicated_format_file_writer::AppendDedicatedFormatFileWriter;
+use crate::table::dedicated_format_file_writer::{
+    dedicated_blob, dedicated_vector, AppendDedicatedFormatFileWriter,
+};
 use crate::table::dynamic_bucket_index::DynamicBucketIndex;
 use crate::table::format_table_writer::FormatTableWriter;
 use crate::table::kv_file_writer::{KeyValueFileWriter, KeyValueWriteConfig};
@@ -518,15 +520,14 @@ impl TableWrite {
         let has_blob_fields = schema
             .fields()
             .iter()
-            .any(|f| f.data_type().is_blob_file_field() && !blob_inline_fields.contains(f.name()));
+            .any(|f| dedicated_blob(f, &blob_inline_fields));
         if has_blob_fields {
             core_options.blob_copy_buffer_size()?;
         }
-        let has_dedicated_vector_fields = vector_file_format.is_some()
-            && schema
-                .fields()
-                .iter()
-                .any(|f| matches!(f.data_type(), DataType::Vector(_)));
+        let has_dedicated_vector_fields = schema
+            .fields()
+            .iter()
+            .any(|f| dedicated_vector(f, vector_file_format.as_deref()));
         if let Some(format) = vector_file_format
             .as_deref()
             .filter(|_| has_dedicated_vector_fields)
@@ -661,6 +662,80 @@ impl TableWrite {
         self.is_overwrite = true;
         self.bucket_assigner.set_overwrite(true);
         self
+    }
+
+    /// Pending buckets only write data. The fixed-bucket planner can route
+    /// the same table to real KV writers, which also emit INPUT changelogs.
+    pub(super) fn validate_write_formats(&self, pending_bucket: bool) -> Result<()> {
+        use crate::arrow::format::{
+            validate_orc_compression, validate_orc_writer, validate_write_format,
+        };
+
+        validate_write_format(&self.file_format)?;
+        let options = Some(self.table.schema().options());
+        if self.primary_key_indices.is_empty() {
+            // with_write_type can still omit columns, including every column
+            // of a dedicated file. Only reject unavoidable errors here.
+            if self.write_fields.len() == 1 {
+                self.validate_append_orc()?;
+            } else if self
+                .write_fields
+                .iter()
+                .all(|field| self.append_field_uses_orc(field))
+            {
+                validate_orc_compression(&self.file_compression, options)?;
+            }
+            return Ok(());
+        }
+        if self.file_format == "orc" {
+            validate_orc_writer(self.write_schema.fields(), &self.file_compression, options)?;
+        }
+        if !pending_bucket
+            && !self.is_overwrite
+            && self.changelog_producer == ChangelogProducer::Input
+        {
+            validate_write_format(&self.changelog_file_format)?;
+            if self.changelog_file_format == "orc" {
+                validate_orc_writer(
+                    self.write_schema.fields(),
+                    &self.changelog_file_compression,
+                    options,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_field_uses_orc(&self, column: &DataField) -> bool {
+        let vector_format = self.vector_file_format.as_deref();
+        if dedicated_vector(column, vector_format) {
+            vector_format == Some("orc")
+        } else {
+            self.file_format == "orc" && !dedicated_blob(column, &self.blob_inline_fields)
+        }
+    }
+
+    /// Check every selected ORC column before opening even the first file.
+    fn validate_append_orc(&self) -> Result<()> {
+        if self.file_format != "orc" && self.vector_file_format.as_deref() != Some("orc") {
+            return Ok(());
+        }
+        let mut fields = self
+            .write_schema
+            .fields()
+            .iter()
+            .zip(&self.write_fields)
+            .filter(|(_, column)| self.append_field_uses_orc(column))
+            .map(|(field, _)| field)
+            .peekable();
+        if fields.peek().is_some() {
+            crate::arrow::format::validate_orc_writer(
+                fields,
+                &self.file_compression,
+                Some(self.table.schema().options()),
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn without_column_defaults(mut self) -> Self {
@@ -893,6 +968,9 @@ impl TableWrite {
 
     fn normalize_filtered_write_batch(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
         let batch = self.validate_write_batch_schema(batch)?;
+        if !self.written && self.primary_key_indices.is_empty() && batch.num_rows() > 0 {
+            self.validate_append_orc()?;
+        }
         if let Some(projection) = &self.sparse_write {
             if batch.num_rows() == 0 {
                 return Ok(None);
@@ -4043,6 +4121,70 @@ pub(in crate::table) mod tests {
             "parquet",
         )
         .await;
+    }
+
+    #[test]
+    fn unsupported_write_formats_fail_only_when_active() {
+        let table = |options: &[(&str, &str)]| {
+            Table::new(
+                test_file_io(),
+                Identifier::new("default", "unsupported_format"),
+                "memory:/unsupported_format".to_string(),
+                pk_changelog_schema(options),
+                None,
+            )
+        };
+        let data = table(&[("file.format", "lance")]);
+        let inactive = table(&[("changelog-file.format", "lance")]);
+        let input = table(&[
+            ("changelog-producer", "input"),
+            ("changelog-file.format", "lance"),
+        ]);
+        for t in [&data, &input] {
+            let error = t.new_write_builder().new_write().err().unwrap();
+            assert!(matches!(error, crate::Error::Unsupported { .. }));
+            assert!(error.to_string().contains("lance"));
+        }
+        inactive.new_write_builder().new_write().unwrap();
+        input
+            .new_write_builder()
+            .with_overwrite()
+            .new_write()
+            .unwrap();
+    }
+
+    #[test]
+    fn orc_preflight_excludes_dedicated_parquet_vectors() {
+        let table = Table::new(
+            test_file_io(),
+            Identifier::new("default", "dedicated_vector"),
+            "memory:/dedicated_vector".into(),
+            test_vector_table_schema("parquet")
+                .copy_with_options(HashMap::from([("file.format".into(), "orc".into())])),
+            None,
+        );
+        table.new_write_builder().new_write().unwrap();
+    }
+
+    #[tokio::test]
+    async fn orc_vector_codec_is_checked_only_if_the_vector_is_written() {
+        let table = Table::new(
+            test_file_io(),
+            Identifier::new("default", "projected_vector"),
+            "memory:/projected_vector".into(),
+            test_vector_table_schema("orc")
+                .copy_with_options(HashMap::from([("file.compression".into(), "gzip".into())])),
+            None,
+        );
+        let batch = make_vector_batch(vec![1], vec![vec![1.0, 2.0]]);
+        let mut writer = table.new_write_builder().new_write().unwrap();
+        let error = writer.write_arrow_batch(&batch).await.unwrap_err();
+        assert!(error.to_string().contains("gzip"), "{error}");
+        writer.with_write_type(vec!["id".into()]).unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        assert_eq!(messages[0].new_files.len(), 1);
+        assert!(messages[0].new_files[0].file_name.ends_with(".parquet"));
     }
 
     #[test]

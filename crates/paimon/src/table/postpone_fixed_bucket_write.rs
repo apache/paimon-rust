@@ -95,16 +95,16 @@ impl PostponeFixedBucketTableWrite {
         if let Some(resources) = resources {
             inner = inner.with_resources(resources);
         }
+        if overwrite {
+            inner = inner.with_overwrite();
+        }
+        inner.validate_write_formats(false)?;
         Ok(Self {
             table: table.clone(),
             load_existing_buckets,
             failed: false,
             closed: false,
-            inner: if overwrite {
-                inner.with_overwrite()
-            } else {
-                inner
-            },
+            inner,
             router: PostponeFixedBucketRouter::new(table, plan.unwrap_or_default())?,
             overwrite,
             check_from_snapshot: None,

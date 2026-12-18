@@ -30,6 +30,14 @@ pub(crate) fn is_blob_or_video_file_name(file_name: &str) -> bool {
     })
 }
 
+pub(super) fn dedicated_blob(field: &DataField, inline_fields: &HashSet<String>) -> bool {
+    field.data_type().is_blob_file_field() && !inline_fields.contains(field.name())
+}
+
+pub(super) fn dedicated_vector(field: &DataField, format: Option<&str>) -> bool {
+    format.is_some() && matches!(field.data_type(), DataType::Vector(_))
+}
+
 struct BlobFieldWriter {
     writer: DataFileWriter,
     field_name: String,
@@ -110,17 +118,12 @@ impl AppendDedicatedFormatFileWriter {
         let video_fields = CoreOptions::new(format_options).video_frame_fields();
 
         for (idx, field) in write_fields.iter().enumerate() {
-            let is_blob = field.data_type().is_blob_file_field();
-            let is_inline = blob_inline_fields.contains(field.name());
-            let is_dedicated_vector =
-                vector_file_format.is_some() && matches!(field.data_type(), DataType::Vector(_));
-
-            if is_dedicated_vector {
+            if dedicated_vector(field, vector_file_format) {
                 vector_column_indices.push(idx);
                 vector_arrow_fields.push(input_schema.field(idx).clone());
                 vector_table_fields.push(field.clone());
                 vector_field_names.push(field.name().to_string());
-            } else if is_blob && !is_inline {
+            } else if dedicated_blob(field, blob_inline_fields) {
                 blob_writers.push(BlobFieldWriter {
                     writer: DataFileWriter::new(
                         file_io.clone(),

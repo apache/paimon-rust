@@ -33,6 +33,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::{future::BoxFuture, StreamExt};
 use orc_rust::array_decoder::{array_decoder_factory, NaiveStripeDecoder};
+use orc_rust::compression::CompressionType;
 use orc_rust::predicate::PredicateValue;
 use orc_rust::projection::ProjectionMask;
 use orc_rust::reader::AsyncChunkReader;
@@ -153,7 +154,12 @@ pub(crate) struct OrcFormatWriter {
 }
 
 enum WriterCommand {
-    Create(u64, SchemaRef, oneshot::Sender<crate::Result<()>>),
+    Create(
+        u64,
+        SchemaRef,
+        Option<CompressionType>,
+        oneshot::Sender<crate::Result<()>>,
+    ),
     Write(u64, RecordBatch, oneshot::Sender<crate::Result<()>>),
     Flush(u64, oneshot::Sender<crate::Result<Vec<u8>>>),
     Close(u64, oneshot::Sender<crate::Result<Vec<u8>>>),
@@ -179,40 +185,127 @@ impl Write for SharedBuffer {
     }
 }
 
-impl OrcFormatWriter {
-    pub(crate) async fn new(output: &OutputFile, schema: SchemaRef) -> crate::Result<Self> {
-        // orc-rust 0.8 uses `unimplemented!` for other Arrow types. Report a
-        // normal error before it can panic or leave a partial staged file.
-        for field in schema.fields() {
-            if !matches!(
-                field.data_type(),
-                ArrowDataType::Float32
-                    | ArrowDataType::Float64
-                    | ArrowDataType::Int8
-                    | ArrowDataType::Int16
-                    | ArrowDataType::Int32
-                    | ArrowDataType::Int64
-                    | ArrowDataType::Utf8
-                    | ArrowDataType::LargeUtf8
-                    | ArrowDataType::Binary
-                    | ArrowDataType::LargeBinary
-                    | ArrowDataType::Boolean
-            ) {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ORC writer does not support column '{}' ({:?})",
-                        field.name(),
-                        field.data_type()
-                    ),
-                });
+/// Java's OrcWriterFactory uses the per-file codec only in the absence of orc.compress.
+pub(crate) fn orc_compression<'a>(
+    compression: &'a str,
+    options: Option<&'a HashMap<String, String>>,
+) -> &'a str {
+    options
+        .and_then(|options| options.get("orc.compress"))
+        .map(String::as_str)
+        .unwrap_or(compression)
+}
+
+pub(crate) fn validate_orc_compression(
+    compression: &str,
+    options: Option<&HashMap<String, String>>,
+) -> crate::Result<Option<CompressionType>> {
+    let compression = orc_compression(compression, options);
+    let codec = match compression.to_ascii_lowercase().as_str() {
+        "" | "none" | "uncompressed" => None,
+        "zstd" => {
+            // orc-rust 0.9 uses ZSTD level 0 (the library default) and
+            // exposes no level setter. Never silently override an explicit level.
+            if let Some((key, value)) = options.and_then(|options| {
+                ["orc.compression.zstd.level", "file.compression.zstd-level"]
+                    .into_iter()
+                    .find_map(|key| options.get(key).map(|value| (key, value)))
+            }) {
+                if !matches!(
+                    value.parse::<i32>(),
+                    Ok(0 | zstd::DEFAULT_COMPRESSION_LEVEL)
+                ) {
+                    return Err(Error::Unsupported {
+                        message: format!("ORC writer cannot honor {key}={value}, only the ZSTD library default is supported"),
+                    });
+                }
             }
+            Some(CompressionType::Zstd)
         }
+        "snappy" => Some(CompressionType::Snappy),
+        "zlib" => Some(CompressionType::Zlib),
+        "lz4" => Some(CompressionType::Lz4),
+        _ => {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC compression '{compression}' is not supported by the current writer"
+                ),
+            })
+        }
+    };
+    Ok(codec)
+}
+
+/// Validate the codec and physical schema before opening any output. orc-rust
+/// 0.9 still panics for unsupported column encoders, including nested types.
+pub(crate) fn validate_orc_writer<'a>(
+    fields: impl IntoIterator<Item = &'a arrow_schema::FieldRef>,
+    compression: &str,
+    options: Option<&HashMap<String, String>>,
+) -> crate::Result<Option<CompressionType>> {
+    let codec = validate_orc_compression(compression, options)?;
+    for field in fields {
+        let supported = match field.data_type() {
+            ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::Utf8
+            | ArrowDataType::LargeUtf8
+            | ArrowDataType::Binary
+            | ArrowDataType::LargeBinary
+            | ArrowDataType::Boolean
+            | ArrowDataType::Date32
+            | ArrowDataType::Timestamp(_, None) => true,
+            ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
+                // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
+                // default legacy reader adds the JVM's local time-zone offset.
+                if !options
+                    .and_then(|options| options.get("orc.timestamp-ltz.legacy.type"))
+                    .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+                {
+                    return Err(Error::Unsupported {
+                        message: format!("ORC TIMESTAMP_LTZ column '{}' requires orc.timestamp-ltz.legacy.type=false", field.name()),
+                    });
+                }
+                true
+            }
+            _ => false,
+        };
+        if !supported {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC writer does not support column '{}' ({:?})",
+                    field.name(),
+                    field.data_type()
+                ),
+            });
+        }
+    }
+    Ok(codec)
+}
+
+impl OrcFormatWriter {
+    pub(crate) async fn new(
+        output: &OutputFile,
+        schema: SchemaRef,
+        compression: &str,
+        options: Option<&HashMap<String, String>>,
+    ) -> crate::Result<Self> {
+        let codec = validate_orc_writer(schema.fields(), compression, options)?;
         let output = output.writer().await?;
         let writer_id = NEXT_ORC_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let worker = orc_worker(writer_id)?;
         let (ready_tx, ready_rx) = oneshot::channel();
         worker
-            .send(WriterCommand::Create(writer_id, schema.clone(), ready_tx))
+            .send(WriterCommand::Create(
+                writer_id,
+                schema.clone(),
+                codec,
+                ready_tx,
+            ))
             .map_err(|_| worker_stopped())?;
         ready_rx.await.map_err(|_| worker_stopped())??;
         Ok(Self {
@@ -281,16 +374,18 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
     let mut writers: HashMap<u64, WorkerWriter> = HashMap::new();
     while let Some(command) = commands.blocking_recv() {
         match command {
-            WriterCommand::Create(id, schema, done) => {
+            WriterCommand::Create(id, schema, codec, done) => {
                 let encoded = Arc::new(Mutex::new(Vec::new()));
-                let result =
+                let mut builder =
                     orc_rust::ArrowWriterBuilder::new(SharedBuffer(encoded.clone()), schema)
-                        .with_stripe_byte_size(usize::MAX)
-                        .try_build()
-                        .map_err(|error| Error::DataInvalid {
-                            message: format!("Failed to create ORC writer: {error}"),
-                            source: Some(Box::new(error)),
-                        });
+                        .with_stripe_byte_size(usize::MAX);
+                if let Some(codec) = codec {
+                    builder = builder.with_compression(codec);
+                }
+                let result = builder.try_build().map_err(|error| Error::DataInvalid {
+                    message: format!("Failed to create ORC writer: {error}"),
+                    source: Some(Box::new(error)),
+                });
                 if done
                     .send(result.map(|writer| {
                         writers.insert(id, WorkerWriter { writer, encoded });
@@ -594,6 +689,79 @@ fn read_orc_selection(
     .boxed()
 }
 
+/// ORC stores seconds and fractional nanoseconds separately. An i64 count of
+/// nanoseconds overflows outside 1677..2262, while asking orc-rust for a
+/// coarser unit rejects files with extra fractional digits. Its Decimal128(38,9)
+/// decoder provides the full epoch nanoseconds for both timestamp kinds.
+struct OrcTimestampReadPlan {
+    decode_schema: SchemaRef,
+    output_schema: SchemaRef,
+    nanos_per_tick: Vec<(usize, i128)>,
+}
+
+impl OrcTimestampReadPlan {
+    fn create(projected: &SchemaRef, fields: &[DataField]) -> crate::Result<Option<Self>> {
+        use arrow_schema::{SchemaBuilder, TimeUnit};
+
+        let mut decode = SchemaBuilder::from(projected.as_ref());
+        let mut output = SchemaBuilder::from(projected.as_ref());
+        let mut nanos_per_tick = Vec::new();
+        for column in fields {
+            let precision = match column.data_type() {
+                DataType::Timestamp(t) => t.precision(),
+                DataType::LocalZonedTimestamp(t) => t.precision(),
+                _ => continue,
+            };
+            let Some((index, field)) = projected.fields().find(column.name()) else {
+                continue;
+            };
+            let ArrowDataType::Timestamp(_, zone) = field.data_type() else {
+                continue;
+            };
+            let unit = crate::arrow::timestamp_time_unit(precision)?;
+            let divisor = match unit {
+                TimeUnit::Second => 1_000_000_000,
+                TimeUnit::Millisecond => 1_000_000,
+                TimeUnit::Microsecond => 1_000,
+                TimeUnit::Nanosecond => continue,
+            };
+            Arc::make_mut(decode.field_mut(index)).set_data_type(ArrowDataType::Decimal128(38, 9));
+            Arc::make_mut(output.field_mut(index))
+                .set_data_type(ArrowDataType::Timestamp(unit, zone.clone()));
+            nanos_per_tick.push((index, divisor));
+        }
+        Ok((!nanos_per_tick.is_empty()).then(|| Self {
+            decode_schema: Arc::new(decode.finish()),
+            output_schema: Arc::new(output.finish()),
+            nanos_per_tick,
+        }))
+    }
+
+    fn restore(&self, batch: RecordBatch) -> crate::Result<RecordBatch> {
+        use arrow_array::{types::Int64Type, Decimal128Array};
+
+        let (_, mut columns, _) = batch.into_parts();
+        for &(index, divisor) in &self.nanos_per_tick {
+            let field = self.output_schema.field(index);
+            let nanos = columns[index]
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(|| Error::DataInvalid {
+                    message: format!("Expected ORC timestamp nanoseconds for '{}'", field.name()),
+                    source: None,
+                })?;
+            // Match Arrow timestamp casts, truncating toward zero before narrowing.
+            let ticks = nanos
+                .try_unary::<_, Int64Type, _>(|value| i64::try_from(value / divisor))
+                .map_err(|e| orc_error(e, "ORC timestamp is out of range"))?;
+            columns[index] = arrow_cast::cast(&ticks, field.data_type())
+                .map_err(|e| orc_error(e, "Failed to restore ORC timestamp"))?;
+        }
+        RecordBatch::try_new(self.output_schema.clone(), columns)
+            .map_err(|e| orc_error(e, "Failed to restore ORC batch"))
+    }
+}
+
 #[async_trait]
 impl FormatFileReader for OrcFormatReader {
     async fn read_batch_stream(
@@ -628,6 +796,21 @@ impl FormatFileReader for OrcFormatReader {
             ProjectionMask::named_roots(builder.file_metadata().root_data_type(), &projected_names);
 
         let mut builder = builder.with_projection(projection);
+
+        let timestamp_plan = if scan_fields.iter().any(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
+            )
+        }) {
+            OrcTimestampReadPlan::create(&builder.schema(), &scan_fields)?
+        } else {
+            None
+        };
+        if let Some(plan) = &timestamp_plan {
+            builder = builder.with_schema(plan.decode_schema.clone());
+        }
+
         let batch_size = batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
         // Positional reads use physical row coordinates. Apply exact predicates
         // after selection, and keep predicate pruning for ordinary scans.
@@ -671,6 +854,10 @@ impl FormatFileReader for OrcFormatReader {
         Ok(stream
             .map(move |r| {
                 let batch = r?;
+                let batch = match &timestamp_plan {
+                    Some(plan) => plan.restore(batch)?,
+                    None => batch,
+                };
                 let mut batch = match &map_read_plan {
                     Some(plan) => plan.assemble_batch(&batch)?,
                     None => batch,
@@ -1160,7 +1347,9 @@ mod tests {
     async fn orc_position_selection_skips_unrepresentable_timestamps() {
         use crate::spec::TimestampType;
         use arrow_array::{
-            cast::AsArray, types::TimestampNanosecondType, TimestampMillisecondArray,
+            cast::AsArray,
+            types::{TimestampMillisecondType, TimestampNanosecondType},
+            TimestampMillisecondArray,
         };
 
         // 9999-12-31 is valid in ORC but overflows Arrow nanoseconds. It must
@@ -1168,11 +1357,13 @@ mod tests {
         let timestamps =
             TimestampMillisecondArray::from(vec![0, 1000, 2000, 253_402_214_400_000, 4000]);
         let batch = RecordBatch::try_from_iter([("ts", Arc::new(timestamps) as ArrayRef)]).unwrap();
-        let fields = [field(
-            0,
-            "ts",
-            DataType::Timestamp(TimestampType::new(3).unwrap()),
-        )];
+        let fields = |precision| {
+            [field(
+                0,
+                "ts",
+                DataType::Timestamp(TimestampType::new(precision).unwrap()),
+            )]
+        };
         for stripe_size in [1, 2, 4, 5] {
             let mut bytes = Vec::new();
             let mut writer = orc_rust::ArrowWriterBuilder::new(&mut bytes, batch.schema())
@@ -1184,13 +1375,27 @@ mod tests {
                 writer.flush_stripe().unwrap();
             }
             writer.close().unwrap();
+            let bytes = Bytes::from(bytes);
             let ranges = vec![RowRange::new(0, 2), RowRange::new(4, 4)];
-            let batches = read_orc_positions(bytes.into(), &fields, 2, ranges).await;
+            let batches = read_orc_positions(bytes.clone(), &fields(9), 2, ranges).await;
             let values = batches
                 .iter()
                 .flat_map(|b| b.column(0).as_primitive::<TimestampNanosecondType>().iter())
                 .collect::<Vec<_>>();
             assert_eq!(values, [0, 1, 2, 4].map(|s| Some(s * 1_000_000_000_i64)));
+
+            // The same file can select the wide timestamp at millisecond precision.
+            let ranges = vec![RowRange::new(0, 1), RowRange::new(3, 3)];
+            let batches = read_orc_positions(bytes, &fields(3), 1, ranges).await;
+            let values = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_primitive::<TimestampMillisecondType>()
+                        .iter()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(values, [0, 1000, 253_402_214_400_000].map(Some));
         }
     }
 
@@ -1843,9 +2048,14 @@ mod tests {
         )]));
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let path = "memory:/test_orc_writer_flush.orc";
-        let mut writer = OrcFormatWriter::new(&file_io.new_output(path).unwrap(), schema.clone())
-            .await
-            .unwrap();
+        let mut writer = OrcFormatWriter::new(
+            &file_io.new_output(path).unwrap(),
+            schema.clone(),
+            "zstd",
+            None,
+        )
+        .await
+        .unwrap();
         for ids in [vec![1, 2], vec![3, 4]] {
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))])
                 .unwrap();
@@ -1898,10 +2108,14 @@ mod tests {
         let mut open = Vec::new();
         for id in 0..(ORC_WORKER_COUNT * 2) {
             let path = format!("memory:/test_orc_worker_{id}.orc");
-            let mut writer =
-                OrcFormatWriter::new(&file_io.new_output(&path).unwrap(), schema.clone())
-                    .await
-                    .unwrap();
+            let mut writer = OrcFormatWriter::new(
+                &file_io.new_output(&path).unwrap(),
+                schema.clone(),
+                "zstd",
+                None,
+            )
+            .await
+            .unwrap();
             let batch = RecordBatch::try_new(
                 schema.clone(),
                 vec![Arc::new(Int32Array::from(vec![id as i32]))],
@@ -1935,6 +2149,43 @@ mod tests {
             assert_eq!(values.value(0), id as i32);
             assert!(stream.next().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn orc_read_accepts_finer_timestamp_values_than_the_table_precision() {
+        use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+        let times = TimestampMicrosecondArray::from(vec![
+            Some(1_123_456),
+            None,
+            Some(253_402_300_799_999_999),
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "other",
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            ),
+            ("event", Arc::new(times)),
+        ])
+        .unwrap();
+        let data = Bytes::from(write_single_stripe_orc(batch.schema(), &batch));
+        let size = data.len() as u64;
+        let reader = SwitchableForkFailingFileRead {
+            data,
+            fail: Default::default(),
+        };
+        let fields = [field(
+            0,
+            "event",
+            DataType::Timestamp(crate::spec::TimestampType::new(3).unwrap()),
+        )];
+        let mut stream = OrcFormatReader
+            .read_batch_stream(Box::new(reader), size, &fields, None, None, None)
+            .await
+            .unwrap();
+        let actual = stream.next().await.unwrap().unwrap();
+        let expected =
+            TimestampMillisecondArray::from(vec![Some(1_123), None, Some(253_402_300_799_999)]);
+        assert_eq!(actual.column(0).as_ref(), &expected as &dyn Array);
     }
 
     #[tokio::test]
