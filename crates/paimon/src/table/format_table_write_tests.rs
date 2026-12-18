@@ -1263,18 +1263,23 @@ async fn csv_and_json_format_tables_read_unterminated_final_rows() {
 
 #[tokio::test]
 async fn orc_compression_is_written_to_the_file_and_read_back() {
-    for (option, expected) in [
-        ("ZsTd", "Zstd"),
-        ("snappy", "Snappy"),
-        ("ZLIB", "Zlib"),
-        ("lz4", "Lz4"),
-        ("none", "None"),
+    for (option, override_codec, expected) in [
+        (None, None, "Zstd"),
+        (Some("ZsTd"), None, "Zstd"),
+        (Some("snappy"), None, "Snappy"),
+        (Some("ZLIB"), None, "Zlib"),
+        (Some("lz4"), None, "Lz4"),
+        (Some("none"), None, "None"),
+        (Some("lzo"), Some("zlib"), "Zlib"),
     ] {
-        let table = memory_table(
-            &format!("format_orc_{option}"),
-            false,
-            &[("file.format", "orc"), ("file.compression", option)],
-        );
+        let mut options = vec![("file.format", "orc")];
+        if let Some(value) = option {
+            options.push(("file.compression", value));
+        }
+        if let Some(value) = override_codec {
+            options.push(("orc.compress", value));
+        }
+        let table = memory_table("format_orc_codec", false, &options);
         let values: Vec<i32> = (0..4096).collect();
         append(&table, &unpartitioned_batch(&values)).await;
         let path = visible_files(&table, "").await.remove(0);
