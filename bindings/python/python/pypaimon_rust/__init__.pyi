@@ -524,6 +524,26 @@ class Table:
         Calling this from an active asyncio event loop will result in a panic.
         """
         ...
+    def earliest_snapshot(
+        self, *, branch: Optional[str] = None, stop_id: Optional[int] = None
+    ) -> Optional[Snapshot]:
+        """Always try the earliest ID. If it expires, retry through stop_id or up to 300 more IDs."""
+        ...
+    def earlier_or_equal_time_millis(
+        self, timestamp_millis: int, *, branch: Optional[str] = None
+    ) -> Optional[Snapshot]: ...
+    def earlier_than_time_millis(
+        self, timestamp_millis: int, *, branch: Optional[str] = None
+    ) -> Optional[int]:
+        """Return the last snapshot ID strictly before the timestamp.
+
+        A time before retained history returns None. An exact match at the
+        earliest snapshot returns its ID minus one, even if that ID does not exist.
+        """
+        ...
+    def later_or_equal_watermark(
+        self, watermark: int, *, branch: Optional[str] = None
+    ) -> Optional[Snapshot]: ...
     def snapshots_by_id(
         self, ids: List[int], *, branch: Optional[str] = None, max_workers: int = 4
     ) -> List[Optional[Snapshot]]:
