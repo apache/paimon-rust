@@ -199,17 +199,16 @@ impl BranchManager {
         Ok(())
     }
 
-    /// Check if a branch exists.
+    /// Check if a branch exists. Invalid names cannot identify a branch.
     pub async fn branch_exists(&self, branch_name: &str) -> crate::Result<bool> {
-        // FileSystemBranchManager checks the table root for main. A blank
-        // name is not an alias for it, including for create-if-absent.
         if branch_name == DEFAULT_MAIN_BRANCH {
             return self.file_io.exists_dir(&self.table_path).await;
         }
-        if branch_name.trim().is_empty() {
+        // Never probe a nested path such as `dev/schema` as a branch.
+        // Mutations validate their arguments separately and report the error.
+        if crate::catalog::validate_branch_name(branch_name).is_err() {
             return Ok(false);
         }
-        crate::catalog::validate_branch_name(branch_name)?;
         self.file_io.exists(&self.branch_dir(branch_name)).await
     }
 
@@ -575,10 +574,15 @@ mod tests {
             .mkdirs(&format!("{branch_dir}/branch-foo"))
             .await
             .unwrap();
+        file_io
+            .mkdirs(&format!("{branch_dir}/branch-foo/schema"))
+            .await
+            .unwrap();
 
         let bm = BranchManager::new(file_io, table_path);
         assert!(bm.branch_exists("foo").await.unwrap());
         assert!(!bm.branch_exists("bar").await.unwrap());
+        assert!(!bm.branch_exists("foo/schema").await.unwrap());
     }
 
     #[tokio::test]
