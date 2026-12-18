@@ -76,14 +76,29 @@ impl<'de> Deserialize<'de> for TableSchema {
             highest_field_id: i32,
             partition_keys: Vec<String>,
             primary_keys: Vec<String>,
-            options: HashMap<String, String>,
+            options: HashMap<String, serde_json::Value>,
             comment: Option<String>,
             #[serde(default)]
             time_millis: i64,
         }
 
         let stored = StoredSchema::deserialize(deserializer)?;
-        let mut options = stored.options;
+        // PyPaimon also persisted numbers and booleans. Java SchemaSerializer
+        // reads these options as text, just like options written as strings.
+        let mut options = HashMap::with_capacity(stored.options.len());
+        for (key, value) in stored.options {
+            use serde_json::Value;
+            let text = match value {
+                Value::String(text) => text,
+                Value::Number(_) | Value::Bool(_) => value.to_string(),
+                _ => {
+                    return Err(serde::de::Error::custom(format!(
+                        "Expected a string, number or boolean for table option '{key}'"
+                    )))
+                }
+            };
+            options.insert(key, text);
+        }
         if stored.version <= 1 {
             options.entry("bucket".into()).or_insert_with(|| "1".into());
         }
@@ -3932,6 +3947,24 @@ mod tests {
             let schema: TableSchema = serde_json::from_value(json).unwrap();
             assert_eq!(schema.core_options().bucket(), 8);
             assert_eq!(schema.core_options().file_format(), "parquet");
+        }
+    }
+
+    #[test]
+    fn stored_schema_options_accept_only_string_number_and_boolean() {
+        let mut json = schema_json_with_version(Some(3));
+        json["options"] = serde_json::json!({"bucket": 2, "flag": true, "label": "0001"});
+        let schema: TableSchema = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(schema.options()["bucket"], "2");
+        assert_eq!(schema.options()["flag"], "true");
+        assert_eq!(schema.options()["label"], "0001");
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            json["options"]["flag"] = invalid;
+            assert!(serde_json::from_value::<TableSchema>(json.clone()).is_err());
         }
     }
 

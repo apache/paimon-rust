@@ -452,6 +452,10 @@ class ConsumerManager:
 
 class Table:
     @staticmethod
+    def from_path(location: str, *, options: Optional[Dict[str, str]] = None) -> "Table":
+        """Open a filesystem table directly. Options configure storage access."""
+        ...
+    @staticmethod
     def from_resolved_schema(
         location: str, schema_json: str, *, database: str = "default",
         table: str = "table", branch: Optional[str] = None,

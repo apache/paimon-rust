@@ -169,10 +169,60 @@ fn complete_jindo_options_with(
     options
 }
 
+// Match PyArrowFileIO's legacy keys and prefix order when handing a table to Rust.
+fn complete_s3_options(options: &mut HashMap<String, String>) {
+    const PREFIXES: [&str; 4] = ["s3.", "s3a.", "fs.s3.", "fs.s3a."];
+    fn lookup(options: &HashMap<String, String>, names: &[&str]) -> Option<String> {
+        PREFIXES.iter().find_map(|prefix| {
+            names
+                .iter()
+                .find_map(|name| options.get(&format!("{prefix}{name}")).cloned())
+        })
+    }
+
+    if !options
+        .keys()
+        .any(|key| PREFIXES.iter().any(|prefix| key.starts_with(prefix)))
+    {
+        return;
+    }
+    for (legacy, names) in [
+        ("fs.s3.endpoint", &["endpoint"][..]),
+        ("fs.s3.region", &["region"]),
+        ("fs.s3.accessKeyId", &["access-key", "access.key"]),
+        ("fs.s3.accessKeySecret", &["secret-key", "secret.key"]),
+        (
+            "fs.s3.securityToken",
+            &[
+                "session-token",
+                "session.token",
+                "security-token",
+                "security.token",
+            ],
+        ),
+    ] {
+        if let Some(value) = options.remove(legacy).or_else(|| lookup(options, names)) {
+            options.insert(format!("s3.{}", names[0]), value);
+        }
+    }
+    // PyArrow enables path-style access if either spelling is enabled.
+    let flags = ["path-style-access", "path.style.access"].map(|name| lookup(options, &[name]));
+    if flags.iter().any(Option::is_some) {
+        let enabled = flags.iter().flatten().any(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        });
+        options.insert("s3.path-style-access".into(), enabled.to_string());
+    }
+}
+
 pub(crate) fn complete_storage_options(
     options: HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let options = crate::oss_cpp::complete_options(options);
+    let mut options = crate::oss_cpp::complete_options(options);
+    complete_s3_options(&mut options);
     let library_path = std::env::var_os(JINDOSDK_LIBRARY_PATH);
     let home = std::env::var_os(JINDOSDK_HOME);
     complete_jindo_options_with(
@@ -188,6 +238,40 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn test_pypaimon_s3_options_take_precedence() {
+        let options = complete_storage_options(HashMap::from([
+            ("fs.s3.endpoint".into(), "http://localhost:9000".into()),
+            ("s3.endpoint".into(), "http://localhost:9001".into()),
+            ("fs.s3.region".into(), "us-east-1".into()),
+            ("fs.s3.accessKeyId".into(), "id".into()),
+            ("fs.s3.accessKeySecret".into(), "secret".into()),
+            ("fs.s3.securityToken".into(), "token".into()),
+            ("fs.s3.path.style.access".into(), "true".into()),
+        ]));
+        assert_eq!(options["s3.endpoint"], "http://localhost:9000");
+        assert_eq!(options["s3.region"], "us-east-1");
+        assert_eq!(options["s3.access-key"], "id");
+        assert_eq!(options["s3.secret-key"], "secret");
+        assert_eq!(options["s3.session-token"], "token");
+        assert_eq!(options["s3.path-style-access"], "true");
+    }
+
+    #[test]
+    fn test_pypaimon_s3_aliases() {
+        let options = complete_storage_options(HashMap::from([
+            ("fs.s3.access.key".into(), "id".into()),
+            ("fs.s3.secret-key".into(), "secret".into()),
+            ("s3a.security.token".into(), "token".into()),
+            ("fs.s3.session-token".into(), "lower-priority".into()),
+            ("fs.s3.path-style-access".into(), "on".into()),
+        ]));
+        assert_eq!(options["s3.access-key"], "id");
+        assert_eq!(options["s3.secret-key"], "secret");
+        assert_eq!(options["s3.session-token"], "token");
+        assert_eq!(options["s3.path-style-access"], "true");
+    }
 
     #[test]
     fn test_find_pyjindo_library() {
