@@ -690,3 +690,31 @@ def test_write_explicit_row_kinds_use_core_ignore_delete_filter(tmp_path):
         assert result.to_pydict() == {"id": [1], "value": [10]}
     finally:
         writer.close()
+
+
+def test_format_static_overwrite_with_empty_input(tmp_path):
+    import pyarrow.parquet as pq
+    from pypaimon_rust.datafusion import Table
+
+    schema = {
+        "version": 3,
+        "id": 0,
+        "fields": [
+            {"id": 0, "name": "id", "type": "INT"},
+            {"id": 1, "name": "pt", "type": "STRING"},
+        ],
+        "highestFieldId": 1,
+        "partitionKeys": ["pt"],
+        "primaryKeys": [],
+        "options": {"type": "format-table", "file.format": "parquet"},
+        "timeMillis": 1,
+    }
+    table = Table.from_resolved_schema(str(tmp_path), json.dumps(schema))
+    for pt in ("a", "b"):
+        path = tmp_path / f"pt={pt}" / "file.parquet"
+        path.parent.mkdir()
+        pq.write_table(pa.table({"id": pa.array([1], pa.int32())}), path)
+    builder = table.new_batch_write_builder().with_overwrite({"pt": "a"})
+    builder.new_commit().commit([])
+    assert not (tmp_path / "pt=a" / "file.parquet").exists()
+    assert (tmp_path / "pt=b" / "file.parquet").is_file()
