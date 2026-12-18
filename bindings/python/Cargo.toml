@@ -47,6 +47,7 @@ roaring = "0.11"
 serde = "1"
 serde_json = "1.0"
 tokio = { workspace = true }
+url = "2.5.2"
 
 [dev-dependencies]
 # Enables `Python::attach` to auto-initialize an interpreter for Rust unit tests.

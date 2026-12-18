@@ -123,6 +123,17 @@ impl PyTable {
         location: String,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        // Decode a Python file URI once at the table root. FileIO must keep
+        // literal percent escapes in local paths and partition directories.
+        let location = if location.starts_with("file:/") && location.contains('%') {
+            url::Url::parse(&location)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| PyValueError::new_err(format!("Invalid file URI: {location}")))?
+        } else {
+            location
+        };
         let file_io = Self::path_file_io(&location, options)?;
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
