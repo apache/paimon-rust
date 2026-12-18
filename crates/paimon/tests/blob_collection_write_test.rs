@@ -18,10 +18,14 @@
 mod common;
 
 use arrow_array::builder::{LargeBinaryBuilder, ListBuilder, MapBuilder, StringBuilder};
+use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, MapArray, RecordBatch,
+    Array, ArrayRef, Int32Array, LargeBinaryArray, LargeListArray, ListArray, MapArray,
+    RecordBatch, StringArray, StructArray,
 };
-use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::Field;
+use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs, write_batch};
 use futures::TryStreamExt;
 use paimon::io::FileRead;
 use paimon::spec::{
@@ -206,6 +210,101 @@ async fn collections_use_java_blob_files_and_preserve_null_empty_and_sliced_valu
                 }
             }
         }
+    }
+}
+
+fn attrs_batch(id: i32, attrs: ArrayRef) -> RecordBatch {
+    RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
+        ("attrs", attrs),
+    ])
+    .unwrap()
+}
+
+fn row_pairs() -> ListArray {
+    let key: ArrayRef = Arc::new(StringArray::from(vec!["row"]));
+    let value: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![b"pair"]));
+    let entries =
+        StructArray::from(RecordBatch::try_from_iter([("k", key), ("v", value)]).unwrap());
+    ListArray::new(
+        Arc::new(Field::new("item", entries.data_type().clone(), false)),
+        OffsetBuffer::from_lengths([1]),
+        Arc::new(entries),
+        None,
+    )
+}
+
+async fn read_attrs(table: &Table) -> MapArray {
+    let batches = read_batches(table, false).await;
+    let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+    batch.column_by_name("attrs").unwrap().as_map().clone()
+}
+
+#[tokio::test]
+async fn blob_map_upsert_appends_pairs_and_native_maps_in_one_partition() {
+    let table = collection_table(&[]).await;
+    let pairs = attrs_batch(1, Arc::new(row_pairs()));
+    let native = attrs_batch(2, collection_batch(b"native").column(2).slice(0, 1));
+    let builder = table.new_write_builder();
+    let messages = builder
+        .new_update()
+        .unwrap()
+        .upsert_by_arrow_with_key(vec![pairs, native], vec!["id".into()])
+        .await
+        .unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+
+    let attrs = read_attrs(&table).await;
+    assert_eq!(attrs.value_offsets(), &[0, 1, 4]);
+    assert_eq!(attrs.values().as_binary::<i64>().value(0), b"pair");
+    assert_eq!(attrs.values().as_binary::<i64>().value(1), b"native");
+}
+
+#[tokio::test]
+async fn blob_map_upsert_keeps_map_constructor_rules_alongside_pairs() {
+    let table = collection_table(&[]).await;
+    write_batch(&table, &collection_batch(b"seed")).await;
+    let builder = table.new_write_builder();
+    let mut update = builder.new_update().unwrap();
+    update.with_update_type(vec!["attrs".into()]).unwrap();
+    let pairs = attrs_batch(1, Arc::new(row_pairs()));
+    let value: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![b"value"]));
+    let dict = StructArray::from(RecordBatch::try_from_iter([("dict", value)]).unwrap());
+    let dict = attrs_batch(2, Arc::new(dict));
+    let messages = update
+        .upsert_by_arrow_with_key(vec![pairs, dict], vec!["id".into()])
+        .await
+        .unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+
+    let attrs = read_attrs(&table).await;
+    assert_eq!(attrs.keys().as_string::<i32>().value(0), "row");
+    assert_eq!(attrs.keys().as_string::<i32>().value(1), "dict");
+    assert_eq!(attrs.values().as_binary::<i64>().value(1), b"value");
+}
+
+#[tokio::test]
+async fn blob_map_upsert_rejects_aliased_large_list_with_or_without_row_pairs() {
+    let table = collection_table(&[]).await;
+    write_batch(&table, &collection_batch(b"seed")).await;
+    let mut update = table.new_write_builder().new_update().unwrap();
+    update.with_update_type(vec!["attrs".into()]).unwrap();
+    let (field, _, values, nulls) = row_pairs().into_parts();
+    let large = LargeListArray::new(field, OffsetBuffer::from_lengths([1]), values, nulls);
+    let other = attrs_batch(2, Arc::new(large));
+    // LargeList is not the row bridge's List<Struct> input. Mixing it with
+    // row pairs must not turn unknown field names into a (NULL, NULL) entry.
+    for batches in [
+        vec![other.clone()],
+        vec![attrs_batch(1, Arc::new(row_pairs())), other],
+    ] {
+        let error = update
+            .upsert_by_arrow_with_key(batches, vec!["id".into()])
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Map input must contain key/value pairs"));
     }
 }
 

@@ -1174,17 +1174,23 @@ impl TableWrite {
             }
         }
 
-        let blob_maps: HashSet<_> = self.table.schema().fields().iter()
+        let blob_maps: HashMap<_, _> = self.table.schema().fields().iter()
             .filter(|field| self.primary_key_indices.is_empty()
                 && matches!(field.data_type(), DataType::Map(map) if map.value_type().is_blob_type())
                 && !self.blob_inline_fields.contains(field.name()))
-            .map(|field| field.name()).collect();
+            .map(|field| (field.name(), field.data_type())).collect();
         let mut normalized_columns: Vec<ArrayRef> = Vec::with_capacity(actual_field_count);
         let mut normalized_fields = Vec::with_capacity(actual_field_count);
         for (index, expected_field) in expected_schema.fields().iter().enumerate() {
             let actual_field = actual_schema.field(index);
-            let normalized = if blob_maps.contains(expected_field.name().as_str()) {
-                normalize_blob_write_field(batch.column(index), expected_field)
+            let normalized = if let Some(logical) = blob_maps.get(expected_field.name().as_str()) {
+                let input = batch.column(index);
+                let target = super::write_batch_normalize::blob_input_field(
+                    expected_field,
+                    logical,
+                    [input],
+                );
+                normalize_blob_write_field(input, &target)
             } else {
                 normalize_write_field(batch.column(index), expected_field, None)
                     .map(|column| (expected_field.as_ref().clone(), column))
