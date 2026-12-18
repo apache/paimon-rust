@@ -33,6 +33,11 @@ impl PyTableSchema {
 
 #[pymethods]
 impl PyTableSchema {
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+    }
+
     fn fields(&self) -> Vec<PyDataField> {
         self.inner
             .fields()

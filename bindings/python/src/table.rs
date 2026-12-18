@@ -48,6 +48,10 @@ impl PyTable {
         Self { inner }
     }
 
+    fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
+        paimon::table::internal::schema_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+    }
+
     fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
         paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
     }
@@ -223,6 +227,45 @@ impl PyTable {
 
     fn schema(&self) -> PyTableSchema {
         PyTableSchema::new(self.inner.schema().clone())
+    }
+
+    /// Get a version through the table's schema cache.
+    #[pyo3(signature = (schema_id, *, branch=None))]
+    fn get_schema(
+        &self,
+        py: Python<'_>,
+        schema_id: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.schema_if_exists(schema_id))?
+            .map(|schema| PyTableSchema::new((*schema).clone())))
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn latest_schema(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.latest())?.map(|schema| PyTableSchema::new((*schema).clone())))
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_schema_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
+        let manager = self.schema_manager(branch)?;
+        execute(py, manager.list_all_ids())
+    }
+
+    /// Enumerate the persisted schemas in ascending version order.
+    #[pyo3(signature = (*, branch=None))]
+    fn list_schemas(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.list_all())?
+            .into_iter()
+            .map(|schema| PyTableSchema::new(Arc::unwrap_or_clone(schema)))
+            .collect())
     }
 
     /// Create a [`PyReadBuilder`]. With `options`, resolves scan options (incl.
