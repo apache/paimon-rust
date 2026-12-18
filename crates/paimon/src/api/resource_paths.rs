@@ -25,6 +25,7 @@ use super::rest_util::RESTUtil;
 #[derive(Clone)]
 pub struct ResourcePaths {
     base_path: String,
+    semantic_view_base: Option<String>,
 }
 
 impl ResourcePaths {
@@ -41,18 +42,21 @@ impl ResourcePaths {
 
     /// Create a new ResourcePaths with the given prefix.
     pub fn new(prefix: &str) -> Self {
+        // Existing Rust clients and servers both strip slashes around the prefix.
+        // Keep their routes stable when only one side has been upgraded.
+        let legacy_prefix = prefix.trim_matches('/');
         let base_path = if prefix.is_empty() {
             format!("/{}", Self::V1)
         } else {
-            // Encode the prefix, as Java's `ResourcePaths` constructor does: it is
-            // server-supplied, and a raw `/`, `?` or `#` would restructure the URL.
-            format!(
-                "/{}/{}",
-                Self::V1,
-                RESTUtil::encode_string(prefix.trim_matches('/'))
-            )
+            format!("/{}/{}", Self::V1, RESTUtil::encode_string(legacy_prefix))
         };
-        ResourcePaths { base_path }
+        // Semantic views use the entire server-supplied prefix as one opaque segment.
+        let semantic_view_base = (legacy_prefix != prefix || matches!(prefix, "." | ".."))
+            .then(|| format!("/{}/{}", Self::V1, Self::semantic_segment(prefix)));
+        Self {
+            base_path,
+            semantic_view_base,
+        }
     }
 
     /// Create ResourcePaths from catalog options.
@@ -169,6 +173,34 @@ impl ResourcePaths {
             "{}/forward",
             self.branch(database_name, table_name, branch_name)
         )
+    }
+
+    /// Preserve dot-only names in every semantic-view path segment, including the prefix.
+    pub fn semantic_views(&self, database: &str) -> String {
+        let base = self
+            .semantic_view_base
+            .as_deref()
+            .unwrap_or(&self.base_path);
+        format!(
+            "{base}/databases/{}/semantic-views",
+            Self::semantic_segment(database)
+        )
+    }
+
+    /// A semantic view has its own endpoint, independent of persistent SQL views.
+    pub fn semantic_view(&self, database: &str, name: &str) -> String {
+        format!(
+            "{}/{}",
+            self.semantic_views(database),
+            Self::semantic_segment(name)
+        )
+    }
+
+    fn semantic_segment(value: &str) -> String {
+        match value {
+            "." | ".." => value.replace('.', "%2E"),
+            _ => RESTUtil::encode_string(value),
+        }
     }
 
     /// Get the views endpoint path for a database.
@@ -375,6 +407,31 @@ mod tests {
             paths.database("test-db"),
             "/v1/my-catalog/databases/test-db"
         );
+    }
+
+    #[test]
+    fn test_legacy_and_semantic_view_prefixes() {
+        for (prefix, legacy, semantic) in [
+            ("", "/v1", "/v1"),
+            ("tenant", "/v1/tenant", "/v1/tenant"),
+            ("catalog/id", "/v1/catalog%2Fid", "/v1/catalog%2Fid"),
+            ("/tenant/", "/v1/tenant", "/v1/%2Ftenant%2F"),
+            ("//a/b/", "/v1/a%2Fb", "/v1/%2F%2Fa%2Fb%2F"),
+            ("/", "/v1/", "/v1/%2F"),
+            (".", "/v1/.", "/v1/%2E"),
+            ("..", "/v1/..", "/v1/%2E%2E"),
+        ] {
+            let paths = ResourcePaths::new(prefix);
+            assert_eq!(paths.databases(), format!("{legacy}/databases"));
+            assert_eq!(
+                paths.table("db", "t"),
+                format!("{legacy}/databases/db/tables/t")
+            );
+            assert_eq!(
+                paths.semantic_view("db", "v"),
+                format!("{semantic}/databases/db/semantic-views/v")
+            );
+        }
     }
 
     #[test]
