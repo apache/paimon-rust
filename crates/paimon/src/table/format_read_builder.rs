@@ -37,8 +37,7 @@ pub(crate) struct FormatReadBuilder<'a> {
     /// projection and case sensitivity are order-independent. Mutually exclusive
     /// with `read_type`.
     projection_names: Option<Vec<String>>,
-    partition_filter: Option<PartitionFilter>,
-    data_predicates: Vec<Predicate>,
+    filter: Option<Predicate>,
     limit: Option<usize>,
     row_ranges: Option<Vec<RowRange>>,
     case_sensitive: bool,
@@ -52,8 +51,7 @@ impl<'a> FormatReadBuilder<'a> {
             table,
             read_type: None,
             projection_names: None,
-            partition_filter: None,
-            data_predicates: Vec::new(),
+            filter: None,
             limit: None,
             row_ranges: None,
             case_sensitive: true,
@@ -91,11 +89,7 @@ impl<'a> FormatReadBuilder<'a> {
     }
 
     pub(crate) fn with_filter(&mut self, filter: Predicate) -> &mut Self {
-        let (partition_predicate, data_predicates) = split_scan_predicates(self.table, filter);
-        self.partition_filter = partition_predicate.map(|pred| {
-            PartitionFilter::from_predicate(pred, &self.table.schema().partition_fields())
-        });
-        self.data_predicates = data_predicates;
+        self.filter = Some(filter);
         self
     }
 
@@ -124,9 +118,16 @@ impl<'a> FormatReadBuilder<'a> {
     }
 
     pub(crate) fn new_scan(&self) -> TableScan<'a> {
+        let partition_filter = self
+            .filter
+            .as_ref()
+            .and_then(|filter| split_scan_predicates(self.table, filter.clone()).0)
+            .map(|pred| {
+                PartitionFilter::from_predicate(pred, &self.table.schema().partition_fields())
+            });
         TableScan::new(
             self.table,
-            self.partition_filter.clone(),
+            partition_filter,
             Vec::new(),
             None,
             self.limit,
@@ -152,14 +153,15 @@ impl<'a> FormatReadBuilder<'a> {
             Some(budget) => Arc::clone(budget),
             None => configured_parquet_read_budget(self.table)?,
         };
-        TableRead::new_format(
-            self.table,
-            read_type,
-            self.data_predicates.clone(),
-            self.limit,
-        )
-        .with_parquet_read_budget(parquet_read_budget)
-        .with_blob_parallelism(self.blob_parallelism)
+        // A reader may receive splits from an independent, unfiltered scan.
+        let predicates = self
+            .filter
+            .clone()
+            .map(Predicate::split_and)
+            .unwrap_or_default();
+        TableRead::new_format(self.table, read_type, predicates, self.limit)
+            .with_parquet_read_budget(parquet_read_budget)
+            .with_blob_parallelism(self.blob_parallelism)
     }
 
     /// Resolve the effective read type, deferring projection name resolution to

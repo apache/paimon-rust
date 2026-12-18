@@ -1182,7 +1182,11 @@ fn parse_rest_leaf(
         "LIKE" => match one_literal()? {
             Some(l) => {
                 if let Datum::String(pattern) = &l {
-                    validate_rest_like_escapes(pattern)?;
+                    if invalid_like_escape(pattern).is_some() {
+                        return Err(rest_json_err(format!(
+                            "invalid LIKE escape sequence in `{pattern}`"
+                        )));
+                    }
                 }
                 builder.like(field, l, None)
             }
@@ -1200,26 +1204,16 @@ fn parse_rest_leaf(
     }
 }
 
-/// Reject the LIKE escapes Java `Like.sqlToRegexLike` rejects (`\` must precede
-/// `_`, `%`, or `\` and can't be trailing).
-fn validate_rest_like_escapes(pattern: &str) -> Result<()> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' {
-            match chars.get(i + 1) {
-                Some('_') | Some('%') | Some('\\') => i += 2,
-                _ => {
-                    return Err(rest_json_err(format!(
-                        "invalid LIKE escape sequence in `{pattern}`"
-                    )))
-                }
-            }
-        } else {
-            i += 1;
+/// Character position of the first escape rejected by Java and PyPaimon.
+/// DataFusion uses Arrow's more permissive grammar.
+pub fn invalid_like_escape(pattern: &str) -> Option<usize> {
+    let mut chars = pattern.chars().enumerate();
+    while let Some((index, c)) = chars.next() {
+        if c == '\\' && !matches!(chars.next(), Some((_, '_' | '%' | '\\'))) {
+            return Some(index);
         }
     }
-    Ok(())
+    None
 }
 
 fn str_prop<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str> {

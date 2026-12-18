@@ -614,7 +614,15 @@ fn leaf_to_predicate(
                     )));
                 }
             };
-            let predicate = pb.like(&field, ds.pop().unwrap(), escape);
+            let pattern = ds.pop().unwrap();
+            if let Datum::String(value) = &pattern {
+                if let Some(index) = paimon::spec::invalid_like_escape(value) {
+                    return Err(PyValueError::new_err(format!(
+                        "Invalid escape sequence '{value}' at position {index}"
+                    )));
+                }
+            }
+            let predicate = pb.like(&field, pattern, escape);
             if method == "notLike" {
                 predicate.map(Predicate::negate)
             } else {
