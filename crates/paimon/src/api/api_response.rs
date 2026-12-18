@@ -433,10 +433,17 @@ pub struct ListViewsResponse {
 /// Response for listing persistent functions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ListFunctionsResponse {
-    /// Function names.
-    pub functions: Option<Vec<String>>,
+pub struct ListFunctionsResponse<T = String> {
+    /// Function names within a database or identifiers across databases.
+    pub functions: Option<Vec<T>>,
     /// Token for the next page.
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListFunctionDetailsResponse {
+    pub function_details: Option<Vec<GetFunctionResponse>>,
     pub next_page_token: Option<String>,
 }
 

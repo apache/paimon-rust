@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::rest_client::HttpClient;
-use crate::catalog::{Function, Identifier, ViewSchema};
+use crate::catalog::{Function, FunctionChange, Identifier, ViewSchema};
 use crate::common::{CatalogOptions, Options};
 use crate::spec::{Partition, PartitionStatistics, Schema, SchemaChange, Snapshot};
 use crate::Result;
@@ -38,8 +38,9 @@ use super::api_request::{
 use super::api_response::{
     AuthTableQueryResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
     GetFunctionResponse, GetTableResponse, GetTagResponse, GetViewResponse, ListBranchesResponse,
-    ListDatabasesResponse, ListFunctionsResponse, ListPartitionsResponse, ListPermissionsResponse,
-    ListPoliciesResponse, ListTablesResponse, ListTagsResponse, ListViewsResponse, PagedList,
+    ListDatabasesResponse, ListFunctionDetailsResponse, ListFunctionsResponse,
+    ListPartitionsResponse, ListPermissionsResponse, ListPoliciesResponse, ListTablesResponse,
+    ListTagsResponse, ListViewsResponse, PagedList,
 };
 use super::auth::{AuthProviderFactory, RESTAuthFunction};
 use super::management::{
@@ -634,6 +635,36 @@ impl RESTApi {
         Ok(())
     }
 
+    /// Apply the changes in order in one request, including comment removal.
+    pub async fn alter_function(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<FunctionChange>,
+    ) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct AlterFunctionRequest {
+            changes: Vec<FunctionChange>,
+        }
+
+        let database = identifier.database();
+        let function = identifier.object();
+        validate_resource_path(&[(database, "database name"), (function, "function name")])?;
+        // RESTFunctionValidator requires at least one letter and a restricted alphabet.
+        if !function.bytes().any(|b| b.is_ascii_alphabetic())
+            || !function
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!("Invalid function name: {function}"),
+            });
+        }
+        let path = self.resource_paths.function(database, function);
+        self.client
+            .post_without_response(&path, &AlterFunctionRequest { changes })
+            .await
+    }
+
     /// List persistent functions in a database.
     pub async fn list_functions(&self, database: &str) -> Result<Vec<String>> {
         validate_non_empty(database, "database name")?;
@@ -661,30 +692,87 @@ impl RESTApi {
         page_token: Option<&str>,
         function_name_pattern: Option<&str>,
     ) -> Result<PagedList<String>> {
-        validate_non_empty(database, "database name")?;
+        validate_resource_path(&[(database, "database name")])?;
         let path = self.resource_paths.functions(database);
-        let mut params = Vec::new();
-        if let Some(max_results) = max_results {
-            params.push((Self::MAX_RESULTS, max_results.to_string()));
-        }
-        if let Some(page_token) = page_token {
-            params.push((Self::PAGE_TOKEN, page_token.to_string()));
-        }
-        if let Some(function_name_pattern) = function_name_pattern {
-            params.push((
-                Self::FUNCTION_NAME_PATTERN,
-                function_name_pattern.to_string(),
-            ));
-        }
-        let response: ListFunctionsResponse = if params.is_empty() {
-            self.client.get(&path, None::<&[(&str, &str)]>).await?
-        } else {
-            self.client.get(&path, Some(&params)).await?
-        };
-        Ok(PagedList::new(
-            response.functions.unwrap_or_default(),
+        let params = Self::function_params(max_results, page_token, None, function_name_pattern);
+        let response: ListFunctionsResponse = self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.functions,
             response.next_page_token,
         ))
+    }
+
+    /// List function identifiers across databases without fetching each function.
+    pub async fn list_functions_paged_globally(
+        &self,
+        database_name_pattern: Option<&str>,
+        function_name_pattern: Option<&str>,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+    ) -> Result<PagedList<Identifier>> {
+        let path = self.resource_paths.global_functions();
+        let params = Self::function_params(
+            max_results,
+            page_token,
+            database_name_pattern,
+            function_name_pattern,
+        );
+        let response: ListFunctionsResponse<Identifier> =
+            self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.functions,
+            response.next_page_token,
+        ))
+    }
+
+    /// Read one page of complete function metadata in a single request.
+    pub async fn list_function_details_paged(
+        &self,
+        database: &str,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        function_name_pattern: Option<&str>,
+    ) -> Result<PagedList<GetFunctionResponse>> {
+        validate_resource_path(&[(database, "database name")])?;
+        let path = self.resource_paths.function_details(database);
+        let params = Self::function_params(max_results, page_token, None, function_name_pattern);
+        let response: ListFunctionDetailsResponse = self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.function_details,
+            response.next_page_token,
+        ))
+    }
+
+    fn function_page<T>(items: Option<Vec<T>>, token: Option<String>) -> PagedList<T> {
+        // Java treats a null collection as the end, but an empty page can have a cursor.
+        match items {
+            Some(items) => PagedList::new(items, token),
+            None => PagedList::new(Vec::new(), None),
+        }
+    }
+
+    fn function_params(
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        database_pattern: Option<&str>,
+        function_pattern: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        if let Some(limit) = max_results.filter(|limit| *limit > 0) {
+            params.push((Self::MAX_RESULTS, limit.to_string()));
+        }
+        if let Some(token) = page_token {
+            params.push((Self::PAGE_TOKEN, token.to_string()));
+        }
+        for (key, pattern) in [
+            (Self::DATABASE_NAME_PATTERN, database_pattern),
+            (Self::FUNCTION_NAME_PATTERN, function_pattern),
+        ] {
+            if let Some(pattern) = pattern.filter(|s| !s.is_empty()) {
+                params.push((key, pattern.to_string()));
+            }
+        }
+        params
     }
 
     /// Get persistent function information.

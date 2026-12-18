@@ -234,6 +234,51 @@ def test_catalog_reuses_one_rest_response(transport, tmp_path):
     assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
 
 
+def test_function_pages_preserve_identifiers_details_and_cursors(transport):
+    server, catalog = transport
+    server.body = {"functions": [{"database": "db.one", "object": "fn.two"}], "nextPageToken": "next"}
+    items, token = catalog.list_functions_paged_globally("db%", "fn%", 7, "a+b /")
+    assert (json.loads(items), token) == (server.body["functions"], "next")
+    url = urlsplit(server.requests[0][1])
+    assert url.path == "/v1/tenant/functions"
+    assert parse_qs(url.query) == {"databaseNamePattern": ["db%"], "functionNamePattern": ["fn%"],
+                                   "maxResults": ["7"], "pageToken": ["a+b /"]}
+
+    sql = {"sql": {"type": "sql", "definition": "x + 1"}}
+    server.body = {"functionDetails": [{"name": "fn", "definitions": sql, "deterministic": True}]}
+    items, token = catalog.list_function_details_paged("db/one", 0, None, "")
+    assert json.loads(items)[0]["definitions"] == sql and token is None
+    assert server.requests[1:] == [("GET", "/v1/tenant/databases/db%2Fone/function-details", None)]
+    server.body = {"functionDetails": [], "nextPageToken": "keep"}
+    assert catalog.list_function_details_paged("db") == ("[]", "keep")
+    server.body = {"functions": None, "nextPageToken": "stale"}
+    assert catalog.list_functions_paged_globally() == ("[]", None)
+    assert catalog.list_functions_paged("db") == ([], None)
+
+
+def test_alter_function_preserves_order_and_definition_errors(transport):
+    server, catalog = transport
+    definition = {"type": "sql", "definition": "x + 1"}
+    changes = [{"action": "setOption", "key": "k", "value": "v"},
+               {"action": "removeOption", "key": "k"},
+               {"action": "updateComment", "comment": None},
+               {"action": "addDefinition", "name": "engine", "definition": definition},
+               {"action": "updateDefinition", "name": "engine", "definition": definition},
+               {"action": "dropDefinition", "name": "engine"}]
+    server.body = ""
+    for invalid in ("123", "fn/1"):
+        with pytest.raises(ValueError, match="Invalid function name"):
+            catalog.alter_function(("db", invalid), json.dumps(changes))
+    catalog.alter_function(("db/one", "fn.1"), json.dumps(changes))
+    assert server.requests == [("POST", "/v1/tenant/databases/db%2Fone/functions/fn.1",
+                                {"changes": changes})]
+    server.status, server.body = 404, {"resourceType": "DEFINITION", "resourceName": "engine"}
+    with pytest.raises(CatalogError) as caught:
+        catalog.alter_function("db.fn", json.dumps(changes))
+    assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (404, "DEFINITION", "engine")
+    assert len(server.requests) == 2
+
+
 def test_catalog_rest_pagination_and_metadata(transport):
     server, catalog = transport
     server.body = {"tables": ["t"], "nextPageToken": "more"}

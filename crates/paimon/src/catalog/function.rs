@@ -109,6 +109,33 @@ impl Function {
     }
 }
 
+/// A change in an ordered REST alter-function request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum FunctionChange {
+    SetOption {
+        key: String,
+        value: String,
+    },
+    RemoveOption {
+        key: String,
+    },
+    UpdateComment {
+        comment: Option<String>,
+    },
+    AddDefinition {
+        name: String,
+        definition: FunctionDefinition,
+    },
+    UpdateDefinition {
+        name: String,
+        definition: FunctionDefinition,
+    },
+    DropDefinition {
+        name: String,
+    },
+}
+
 /// Engine-specific implementation of a catalog function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]

@@ -663,6 +663,56 @@ impl PaimonCatalog {
         Ok((result.elements, result.next_page_token))
     }
 
+    #[pyo3(signature = (database_name_pattern=None, function_name_pattern=None, max_results=None, page_token=None))]
+    fn list_functions_paged_globally(
+        &self,
+        py: Python<'_>,
+        database_name_pattern: Option<&str>,
+        function_name_pattern: Option<&str>,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+    ) -> PyResult<(String, Option<String>)> {
+        page(execute(
+            py,
+            self.rest()?.list_functions_paged_globally(
+                database_name_pattern,
+                function_name_pattern,
+                max_results,
+                page_token,
+            ),
+        )?)
+    }
+
+    #[pyo3(signature = (database_name, max_results=None, page_token=None, function_name_pattern=None))]
+    fn list_function_details_paged(
+        &self,
+        py: Python<'_>,
+        database_name: &str,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        function_name_pattern: Option<&str>,
+    ) -> PyResult<(String, Option<String>)> {
+        page(execute(
+            py,
+            self.rest()?.list_function_details_paged(
+                database_name,
+                max_results,
+                page_token,
+                function_name_pattern,
+            ),
+        )?)
+    }
+
+    fn alter_function(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        changes_json: &str,
+    ) -> PyResult<()> {
+        let id = catalog_identifier(identifier)?;
+        execute(py, self.rest()?.alter_function(&id, decode(changes_json)?))
+    }
+
     fn get_function(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<String> {
         let id = catalog_identifier(identifier)?;
         encode(&execute(py, self.rest()?.get_function(&id))?)
