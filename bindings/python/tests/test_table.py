@@ -84,10 +84,27 @@ def test_branch_snapshots_are_isolated(branch_tables):
     main, blue, empty = branch_tables
     assert main.latest_snapshot().id() == 2
     assert blue.latest_snapshot().id() == 1
+    assert blue.latest_snapshot(branch="main").id() == 2
+    assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
     assert [s.id() for s in main.list_snapshots()] == [2, 1]
     assert [s.id() for s in blue.list_snapshots()] == [1]
     assert empty.list_snapshots() == []
+
+
+@pytest.mark.parametrize("method,args", [
+    ("latest_snapshot", ()),
+    ("list_snapshot_ids", ()),
+    ("list_snapshots", ()),
+    ("snapshots_by_id", ([1],)),
+])
+def test_snapshot_lookups_reject_invalid_branch(branch_tables, method, args):
+    _, blue, _ = branch_tables
+    lookup = getattr(blue, method)
+    # A trailing slash can alias blue, and a blank override can select main.
+    for branch in ("blue/", "blue\\", "", "  ", ".", "..", "blue\n"):
+        with pytest.raises(ValueError, match="branch name"):
+            lookup(*args, branch=branch)
 
 
 @pytest.mark.parametrize("branch", ["blue", "empty"])

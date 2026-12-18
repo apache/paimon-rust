@@ -502,13 +502,21 @@ class Table:
     def new_compact_builder(self) -> "CompactBuilder": ...
     def new_postpone_fixed_bucket_write_builder(self) -> "PostponeFixedBucketWriteBuilder": ...
     def new_stream_write_builder(self) -> "StreamWriteBuilder": ...
-    def latest_snapshot(self) -> Optional[Snapshot]:
+    def latest_snapshot(self, *, branch: Optional[str] = None) -> Optional[Snapshot]:
         """
         Warning: This method blocks on a DataFusion runtime.
         Calling this from an active asyncio event loop will result in a panic.
         """
         ...
-    def list_snapshots(self) -> List[Snapshot]:
+    def snapshots_by_id(
+        self, ids: List[int], *, branch: Optional[str] = None, max_workers: int = 4
+    ) -> List[Optional[Snapshot]]:
+        """Read the requested snapshot files in order. Missing files yield None."""
+        ...
+    def list_snapshot_ids(self, *, branch: Optional[str] = None) -> List[int]:
+        """List persisted snapshot IDs in ascending order without loading the files."""
+        ...
+    def list_snapshots(self, *, branch: Optional[str] = None) -> List[Snapshot]:
         """
         Returns all snapshots ordered newest first (descending by ID).
 
