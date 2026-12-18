@@ -61,8 +61,8 @@ pub enum Datum {
     SmallInt(i16),
     Int(i32),
     Long(i64),
-    Float(f32),
-    Double(f64),
+    Float(#[serde(with = "float_literal")] f32),
+    Double(#[serde(with = "float_literal")] f64),
     String(String),
     /// Epoch days since 1970-01-01.
     Date(i32),
@@ -88,6 +88,42 @@ pub enum Datum {
         value: Vec<u8>,
         metadata: Vec<u8>,
     },
+}
+
+// JSON turns infinite predicate bounds into null, which cannot be decoded by
+// search workers. Use the Java spellings for these two values only.
+mod float_literal {
+    use num_traits::Float;
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T: Float + Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() && value.is_infinite() {
+            serializer.serialize_str(if value.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            })
+        } else {
+            value.serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Float + Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if !deserializer.is_human_readable() {
+            return T::deserialize(deserializer);
+        }
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value.as_str() {
+            Some("Infinity") => Ok(T::infinity()),
+            Some("-Infinity") => Ok(T::neg_infinity()),
+            _ => T::deserialize(value).map_err(D::Error::custom),
+        }
+    }
 }
 
 impl fmt::Display for Datum {
@@ -3723,6 +3759,34 @@ mod tests {
             scale: 38,
         };
         assert!(negative_two < above_negative_one);
+    }
+
+    #[test]
+    fn task_json_preserves_infinite_predicate_bounds() {
+        let fields = [
+            DataField::new(0, "x".into(), DataType::Float(FloatType::new())),
+            DataField::new(1, "y".into(), DataType::Double(DoubleType::new())),
+        ];
+        let builder = PredicateBuilder::new(&fields);
+        let filter = Predicate::and(vec![
+            builder
+                .greater_than("x", Datum::Float(f32::NEG_INFINITY))
+                .unwrap(),
+            builder
+                .less_than("y", Datum::Double(f64::INFINITY))
+                .unwrap(),
+            builder.greater_than("y", Datum::Double(0.25)).unwrap(),
+        ]);
+        // Search tasks first build a JSON value, then send it over the wire.
+        let payload = serde_json::to_value(&filter).unwrap();
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let received: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let decoded: Predicate = serde::Deserialize::deserialize(&received).unwrap();
+        assert_eq!(decoded, filter);
+        assert_eq!(
+            serde_json::to_value(Datum::Double(0.25)).unwrap(),
+            serde_json::json!({"Double": 0.25})
+        );
     }
 
     // ======================== PartialOrd ========================
