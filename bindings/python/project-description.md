@@ -19,7 +19,7 @@
 
 # PyPaimon Rust
 
-This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/overview/) while also providing DataFusion integration for querying Paimon tables.
+This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) while also providing DataFusion integration for querying Paimon tables.
 
 Install via PyPI:
 
