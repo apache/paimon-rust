@@ -206,8 +206,9 @@ mod tests {
         );
         assert_eq!(signer.authorization(&parameter, &token, HOST, &mut headers), concat!(
             "ACS4-HMAC-SHA256 Credential=TestAKId/20250416/cn-hangzhou/DlfNext/aliyun_v4_request,",
-            "SignedHeaders=host;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,",
-            "Signature=9812bacd92dd1152e7ea32aacfad0545835d6a18543852364f1a1ea0cba6219a"));
+            "SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,",
+            "Signature=2d5fdb5201901a5cdceee97318366666a88504eeae0b1ce534dbf86889cc00fb"));
+        assert_eq!(headers["x-acs-action"], "ListFunctionsGlobally");
 
         let body = r#"{"identifier":{"database":"db","object":"t"}}"#;
         let parameter =
