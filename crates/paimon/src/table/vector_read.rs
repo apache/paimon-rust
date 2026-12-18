@@ -245,12 +245,15 @@ impl BatchVectorRead {
                 reader.read_with_executor(work, executor).await
             }
             VectorReadKind::PrimaryKey(reader) => {
-                if executor.is_some() {
-                    return Err(crate::Error::Unsupported {
-                        message: "Distributed primary-key vector search is not supported".into(),
-                    });
+                let buckets = self.primary_key_plan(&table, &plan)?;
+                match executor {
+                    Some(executor) => {
+                        reader
+                            .read_scheduled(buckets, plan.splits(), executor)
+                            .await
+                    }
+                    None => reader.read(buckets).await,
                 }
-                reader.read(self.primary_key_plan(&table, &plan)?).await
             }
         }
     }

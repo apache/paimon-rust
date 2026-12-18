@@ -231,10 +231,75 @@ async fn reads_back_java_written_pk_vector_table() {
 
 #[cfg(not(target_os = "windows"))]
 #[tokio::test]
-async fn persisted_metric_survives_table_and_query_overrides() {
+async fn primary_key_search_uses_table_metric_for_refinement_and_range_validation() {
+    use paimon::table::VectorDistanceRange;
+
     let (_tmp, original) = open_java_fixture().await;
-    // Leave a level-0 file outside the Java ANN segment, so raw fallback must
-    // use the same persisted metric as indexed scoring and refinement.
+    let table = original.copy_with_options(HashMap::from([(
+        "fields.embedding.distance.metric".into(),
+        "inner_product".into(),
+    )]));
+    // Java's PrimaryKeyBatchVectorRead recalls from the L2 index, then
+    // reranks the four candidates using the table's inner product.
+    let mut batch = table.new_batch_vector_search_builder();
+    batch
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vectors(vec![vec![1., 0.], vec![4., 0.]])
+        .with_limit(2);
+    let hits = |result: &paimon::table::GlobalIndexResult| {
+        result
+            .positions()
+            .unwrap()
+            .iter()
+            .map(|p| (p.row_position, p.score))
+            .collect::<Vec<_>>()
+    };
+    let ann = batch.execute().await.unwrap();
+    assert_eq!(hits(&ann[0]), [(1, 1.), (0, 0.5)]);
+    assert_eq!(hits(&ann[1]), [(4, 1.), (3, 0.5)]);
+    let refined = batch
+        .with_options(HashMap::from([("ivf.refine_factor".into(), "2".into())]))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(hits(&refined[0]), [(3, 3.), (2, 2.)]);
+    assert_eq!(hits(&refined[1]), [(4, 16.), (3, 12.)]);
+
+    let mut single = table.new_vector_search_builder();
+    single
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vector(vec![1., 0.])
+        .with_limit(2);
+    // The explicit metric guard always checks the persisted index.
+    let error = single
+        .with_expected_distance_metric("inner_product")
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("index uses l2"), "{error}");
+    let expected_l2 = single
+        .with_expected_distance_metric("l2")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(hits(&expected_l2), hits(&ann[0]));
+    let error = single
+        .with_distance_range(VectorDistanceRange::closed(0., 4.).unwrap())
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match configured metric"),
+        "{error}"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn query_options_do_not_override_the_table_metric() {
+    let (_tmp, table) = open_java_fixture().await;
     let element = Arc::new(Field::new("element", DataType::Float32, true));
     let mut vector =
         FixedSizeListBuilder::new(Float32Builder::new(), 2).with_field(element.clone());
@@ -251,7 +316,7 @@ async fn persisted_metric_survives_table_and_query_overrides() {
         ],
     )
     .unwrap();
-    let write_builder = original.new_write_builder();
+    let write_builder = table.new_write_builder();
     let mut writer = write_builder.new_write().unwrap();
     writer.write_arrow_batch(&batch).await.unwrap();
     write_builder
@@ -260,13 +325,6 @@ async fn persisted_metric_survives_table_and_query_overrides() {
         .await
         .unwrap();
     for metric in ["inner_product", "cosine"] {
-        let table = original.copy_with_options(HashMap::from([
-            (
-                "fields.embedding.pk-vector.distance.metric".into(),
-                metric.into(),
-            ),
-            ("fields.embedding.distance.metric".into(), metric.into()),
-        ]));
         for refine in [None, Some("2")] {
             let mut options = HashMap::from([("ivf-flat.metric".into(), metric.into())]);
             if let Some(refine) = refine {

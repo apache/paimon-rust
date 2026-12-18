@@ -54,6 +54,10 @@ use futures::{stream, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod scheduled;
+#[cfg(any(feature = "internal-api", test))]
+pub(super) use scheduled::execute_bucket;
+
 pub(super) struct PkVectorSearchBatch {
     pub(super) candidates: Vec<Vec<PkVectorCandidate>>,
     pub(super) source_splits: Vec<PkVectorSearchSplit>,
@@ -102,6 +106,14 @@ impl PkVectorRead {
         &self,
         plan: PkVectorScanPlan,
     ) -> crate::Result<PkVectorSearchBatch> {
+        self.search_impl(plan, None).await
+    }
+
+    async fn search_impl(
+        &self,
+        plan: PkVectorScanPlan,
+        scheduled: Option<(&dyn super::SearchTaskExecutor, &[super::SearchScanSplit])>,
+    ) -> crate::Result<PkVectorSearchBatch> {
         let core = CoreOptions::new(self.table.schema().options());
         let queries: Vec<&[f32]> = self.queries.iter().map(Vec::as_slice).collect();
         let mut metadata_type = None;
@@ -128,53 +140,71 @@ impl PkVectorRead {
             self.target,
             metadata_type,
         )?;
-        // The payload's training metric governs ANN scores, raw fallback and
-        // refinement. Schema/query options cannot reinterpret an existing index.
-        // One payload establishes the metric; the search scorer validates every
-        // other payload against it without serializing extra remote header reads.
+        // The native index scores Top-K with its training metric. Keep it
+        // separate from Java's table metric and check every segment against
+        // the first non-empty payload, including across scheduled buckets.
         if let Some(segment) = plan
             .splits
             .iter()
             .flat_map(|split| &split.ann_segments)
             .find(|segment| segment.row_count > 0)
         {
-            let metric = VectorSearchMetric::from_vindex(
+            params.index_metric = VectorSearchMetric::from_vindex(
                 read_vector_index_header(self.table.file_io(), &segment.path, segment.file_size)
                     .await?
                     .metric,
             );
-            params.metric = metric;
-            params.vector_options.metric = metric.as_str().into();
+            // Range bounds apply to native distances, not converted scores.
+            if params.distance_range.is_some() {
+                verify_segment_metric(params.table_metric, params.index_metric)?;
+            }
         }
         if let Some(expected) = &self.expected_distance_metric {
             let expected = VectorSearchMetric::parse(expected)?;
-            if expected != params.metric {
+            if expected != params.index_metric {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
                         "Vector search metric mismatch: query expects {}, but index uses {}",
                         expected.as_str(),
-                        params.metric.as_str()
+                        params.index_metric.as_str()
                     ),
                     source: None,
                 });
             }
         }
-        let candidates = search_pk_candidates_batch_with_plan(
+        let searches = match scheduled {
+            Some((executor, sources)) => {
+                self.search_buckets(executor, sources, &plan, &params)
+                    .await?
+            }
+            None => {
+                search_pk_raw_candidates_batch_with_plan(
+                    &self.table,
+                    self.filter.as_ref(),
+                    &core,
+                    &self.vector_column,
+                    &queries,
+                    self.target.limit,
+                    &plan,
+                    &params,
+                )
+                .await?
+            }
+        };
+        let candidates = finish_searches(
             &self.table,
-            self.filter.as_ref(),
-            &core,
-            &self.vector_column,
             &queries,
             self.target.limit,
             &plan,
             &params,
+            searches,
         )
         .await?;
         Ok(PkVectorSearchBatch {
             candidates,
             source_splits: plan.splits,
             snapshot_id: plan.snapshot_id,
-            metric: params.metric,
+            metric: params.table_metric,
         })
     }
 }
@@ -183,7 +213,21 @@ impl Read for PkVectorRead {
     type Plan = PkVectorScanPlan;
 
     async fn read(&self, plan: PkVectorScanPlan) -> crate::Result<Vec<GlobalIndexResult>> {
-        let result = self.search(plan).await?;
+        self.materialize(self.search(plan).await?)
+    }
+}
+
+impl PkVectorRead {
+    pub(super) async fn read_scheduled(
+        &self,
+        plan: PkVectorScanPlan,
+        sources: &[super::SearchScanSplit],
+        executor: &dyn super::SearchTaskExecutor,
+    ) -> crate::Result<Vec<GlobalIndexResult>> {
+        self.materialize(self.search_impl(plan, Some((executor, sources))).await?)
+    }
+
+    fn materialize(&self, result: PkVectorSearchBatch) -> crate::Result<Vec<GlobalIndexResult>> {
         let table = Arc::new(self.table.clone());
         result
             .candidates
@@ -339,7 +383,8 @@ async fn search_pk_raw_candidates_batch_with_plan(
             .collect());
     }
 
-    let metric = params.metric;
+    let metric = params.table_metric;
+    let index_metric = params.index_metric;
     let concurrency = params.concurrency;
     let index_type = params.vector_options.index_type.as_deref().unwrap_or("");
     let vector_field = params.vector_field.clone();
@@ -429,7 +474,7 @@ async fn search_pk_raw_candidates_batch_with_plan(
                         |_| Ok(source),
                         |metadata| {
                             verify_segment_metric(
-                                metric,
+                                index_metric,
                                 VectorSearchMetric::from_vindex(metadata.metric),
                             )
                         },
@@ -580,22 +625,15 @@ async fn search_pk_raw_candidates_batch_with_plan(
 /// per query: the raw layer above, followed by the optional exact rerank of the
 /// approximate candidates and the merge with the exact-fallback candidates.
 #[allow(clippy::too_many_arguments)]
-async fn search_pk_candidates_batch_with_plan(
+async fn finish_searches(
     table: &Table,
-    filter: Option<&Predicate>,
-    core: &CoreOptions<'_>,
-    pk_col: &str,
     queries: &[&[f32]],
     limit: usize,
     plan: &PkVectorScanPlan,
     params: &PkVectorSearchParams,
+    searches: Vec<OrchestratorSearchResult>,
 ) -> crate::Result<Vec<Vec<PkVectorCandidate>>> {
-    let searches = search_pk_raw_candidates_batch_with_plan(
-        table, filter, core, pk_col, queries, limit, plan, params,
-    )
-    .await?;
-
-    let metric = params.metric;
+    let metric = params.table_metric;
     let refine_factor = params.refine_factor;
     let vector_field = params.vector_field.clone();
 
@@ -605,6 +643,11 @@ async fn search_pk_candidates_batch_with_plan(
     // best-first list bounded to the caller's limit. With no refine factor the
     // rerank is a plain merge, byte-identical to the no-rerank path. Each query
     // reranks its OWN indexed candidates.
+    if searches.len() != queries.len() {
+        return Err(super::search_task::invalid(
+            "Primary-key vector batch result count does not match query count",
+        ));
+    }
     let mut per_query_candidates = Vec::with_capacity(searches.len());
     for (query_index, search) in searches.into_iter().enumerate() {
         let query_vector = queries[query_index];
