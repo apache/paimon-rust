@@ -350,6 +350,56 @@ def test_invalid_branch_and_system_table_identifiers_do_not_read_main(branch_tab
         catalog.get_table("bdb.t" + suffix)
 
 
+def test_consumer_manager_is_branch_local_and_expires_by_file_time(branch_tables):
+    main, blue, _ = branch_tables
+    manager = main.consumer_manager()
+    manager.expire(1000000)
+    assert manager.get("a") is None
+    assert manager.min_next_snapshot() is None
+    manager.reset("a", 3)
+    manager.reset("ab", 2)
+    blue.consumer_manager().reset("a", 5)
+    assert main.consumer_manager(branch="blue").get("a") == 5
+    assert blue.consumer_manager(branch="main").list_all() == {"a": 3, "ab": 2}
+    assert manager.min_next_snapshot() == 2
+    manager.clear("a.*", "a")
+    assert manager.list_all_ids() == ["a"]
+    directory = Path(main.location()) / "consumer"
+    (directory / "consumer-bad").write_text("{")
+    (directory / "other").touch()
+    assert manager.list_all_ids() == ["a", "bad"]
+    for name in ("consumer-bad", "other"):
+        os.utime(directory / name, (1000, 1000))
+    manager.expire(1000000)
+    assert manager.list_all_ids() == ["a", "bad"]
+    manager.expire(1000001)
+    assert manager.list_all() == {"a": 3}
+    assert (directory / "other").exists()
+    manager.delete("a")
+    assert manager.list_all_ids() == []
+    assert blue.consumer_manager().get("a") == 5
+    with pytest.raises(ValueError):
+        main.consumer_manager(branch="blue/")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires distinct filenames ending in a space")
+def test_consumer_expiry_distinguishes_trailing_spaces(branch_tables):
+    main, _, _ = branch_tables
+    manager = main.consumer_manager()
+    manager.reset("job", 12)
+    directory = Path(main.location()) / "consumer"
+    # Java can write both IDs. Only the file with a trailing space is old.
+    old = directory / "consumer-job "
+    old.write_text('{"nextSnapshot":2}')
+    os.utime(old, (1000, 1000))
+    manager.expire(1000000)
+    assert old.exists()
+    manager.expire(1000001)
+    assert manager.get("job") == 12
+    assert not old.exists()
+    assert manager.list_all_ids() == ["job"]
+
+
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
