@@ -2227,8 +2227,7 @@ already returned to a caller are retained, including after a failed commit.
 
 Global-index builders require a non-primary-key table with row tracking enabled
 and unaware buckets (`bucket=-1`). Data evolution and query-side global-index
-optimization may be disabled. Full-text builds additionally reject tables with
-deletion vectors enabled:
+optimization may be disabled.
 
 ```sql
 CREATE TABLE paimon.my_db.items (
@@ -4324,7 +4323,8 @@ catalog/FileIO. See [Lookup changelog producer](compaction.md#lookup-changelog-p
 Set these options when building global indexes with
 `CALL sys.create_global_index` or automatic builds. Builders require row tracking,
 `bucket=-1`, and no primary key. Data evolution and query-side global-index
-optimization may be disabled. Full-text builds reject deletion-vector tables.
+optimization may be disabled. Full-text indexes include deleted rows so that
+row IDs stay aligned. Queries apply deletion vectors from the selected snapshot.
 
 | Option | Default | Description |
 |---|---:|---|

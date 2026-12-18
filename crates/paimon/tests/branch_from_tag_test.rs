@@ -350,11 +350,11 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
         opendal::ErrorKind::PermissionDenied,
         opendal::ErrorKind::Unexpected,
     ] {
-        // Fail existence checking, copying, reading the copied tag, or fallback writing.
+        // Fail the live snapshot check or read, or the branch snapshot write for either path.
         for (missing_snapshot, path, allowed_calls) in [
             (false, "snapshot/snapshot-1", 0),
             (false, "snapshot/snapshot-1", 1),
-            (true, "branch/branch-dev/tag/tag-base", 1),
+            (false, "branch/branch-dev/snapshot/snapshot-1", 0),
             (true, "branch/branch-dev/snapshot/snapshot-1", 0),
         ] {
             let (dir, table) = tagged_table().await;
@@ -389,7 +389,11 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
                 matches!(error, paimon::Error::IoUnexpected { ref source, .. }
                 if source.kind() == kind && source.to_string().contains("injected snapshot storage failure"))
             );
-            assert!(provider.matching_calls.load(Ordering::SeqCst) > allowed_calls);
+            // A failed copy must not trigger another write from the tag.
+            assert_eq!(
+                provider.matching_calls.load(Ordering::SeqCst),
+                allowed_calls + 1
+            );
             assert!(root.join("branch/branch-dev/tag/tag-base").is_file());
             assert!(!root.join("branch/branch-dev/snapshot/snapshot-1").exists());
             assert_eq!(source_files(&root), before);

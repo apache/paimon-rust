@@ -328,7 +328,7 @@ async fn evaluate_full_text_search_with_executor(
         return Ok(SearchResult::empty());
     }
 
-    let deleted_row_index = if core_options.data_evolution_enabled() {
+    let deleted_row_index = if core_options.deletion_vectors_enabled() {
         match evaluation.table {
             Some(table) => {
                 let ranges = if evaluation.source_splits.is_some() {

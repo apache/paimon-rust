@@ -237,6 +237,43 @@ async fn delete_row(table: &Table, row_id: i64) {
 }
 
 #[tokio::test]
+async fn full_text_build_keeps_deleted_row_ids_in_partial_and_fully_deleted_shards() {
+    for table in [append_table(false), new_table(false)] {
+        let table = table.copy_with_options(HashMap::from([
+            ("deletion-vectors.enabled".into(), "true".into()),
+            ("full-text-index.search-mode".into(), "fast".into()),
+        ]));
+        append(&table, 0, 4).await;
+        append(&table, 4, 1).await;
+        delete_row(&table, 1).await;
+        delete_row(&table, 4).await;
+        let messages = table
+            .new_global_index_build_builder()
+            .with_index_type("full-text")
+            .with_index_column("text")
+            .build()
+            .await
+            .unwrap();
+        let mut shards = messages
+            .iter()
+            .flat_map(|message| &message.new_index_files)
+            .map(|file| {
+                let meta = file.global_index_meta.as_ref().unwrap();
+                (meta.row_range_start, meta.row_range_end, file.row_count)
+            })
+            .collect::<Vec<_>>();
+        shards.sort_unstable();
+        assert_eq!(shards, [(0, 3, 4), (4, 4, 1)]);
+        TableCommit::new(table.clone(), "build".into())
+            .commit(messages)
+            .await
+            .unwrap();
+        // Row 3 has no document. Row 2 keeps its original position after the gap.
+        assert_eq!(ids(query(&table).execute().await.unwrap()), vec![0, 2]);
+    }
+}
+
+#[tokio::test]
 async fn deletion_vectors_filter_exact_index_hits_before_top_k_and_pin_snapshot() {
     let table = append_table(false);
     append(&table, 0, 4).await;

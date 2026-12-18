@@ -420,14 +420,6 @@ async fn test_execute_rejects_unsupported_tables_and_columns() {
         "{err:?}"
     );
 
-    let mut options = table_options("10");
-    options.insert("deletion-vectors.enabled".to_string(), "true".to_string());
-    let err = expect_err(test_table("memory:/ft_dv", options), "name").await;
-    assert!(
-        matches!(err, Error::Unsupported { ref message } if message.contains("deletion-vectors")),
-        "{err:?}"
-    );
-
     let err = expect_err(
         test_table("memory:/ft_int_column", table_options("10")),
         "id",
