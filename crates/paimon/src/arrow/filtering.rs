@@ -35,7 +35,7 @@ pub(crate) fn remap_predicates_to_file(
         .collect()
 }
 
-fn remap_predicate(predicate: &Predicate, mapping: &[Option<usize>]) -> Predicate {
+pub(crate) fn remap_predicate(predicate: &Predicate, mapping: &[Option<usize>]) -> Predicate {
     match predicate {
         Predicate::NestedLeaf {
             root,

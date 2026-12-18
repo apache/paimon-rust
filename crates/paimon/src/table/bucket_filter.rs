@@ -169,7 +169,8 @@ impl BucketSelectorConfig {
     }
 }
 
-fn replace_partition_predicates(
+/// Evaluate partition leaves against one split, keeping data leaves in table order.
+pub(super) fn replace_partition_predicates(
     predicate: &Predicate,
     mapping: &[Option<usize>],
     row: &BinaryRow,
@@ -187,10 +188,17 @@ fn replace_partition_predicates(
                 .map(|child| replace_partition_predicates(child, mapping, row))
                 .collect::<crate::Result<_>>()?,
         ),
-        Predicate::Not(inner) => {
-            Predicate::negate(replace_partition_predicates(inner, mapping, row)?)
+        // Push NOT through compounds before folding any leaves. Negating a
+        // folded false would incorrectly match a NULL partition under NOT LIKE.
+        Predicate::Not(inner)
+            if matches!(
+                inner.as_ref(),
+                Predicate::And(_) | Predicate::Or(_) | Predicate::Not(_)
+            ) =>
+        {
+            replace_partition_predicates(&Predicate::negate((**inner).clone()), mapping, row)?
         }
-        Predicate::Leaf { .. } => match predicate.remap_field_index(mapping) {
+        Predicate::Leaf { .. } | Predicate::Not(_) => match predicate.remap_field_index(mapping) {
             Some(partition) => {
                 if eval_row(&partition, row)? {
                     Predicate::AlwaysTrue

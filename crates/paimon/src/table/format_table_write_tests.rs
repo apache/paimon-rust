@@ -233,6 +233,43 @@ async fn append_partitioned_table_writes_data_without_partition_column() {
     assert_eq!(visible_files(&table, "dt=b").await.len(), 1);
 }
 
+#[tokio::test]
+async fn format_read_applies_negated_mixed_filter_to_unfiltered_splits() {
+    use crate::spec::{Datum, Predicate, PredicateBuilder};
+
+    let table = memory_table("format_negated_filter", true, &[]);
+    let dt = StringArray::from(vec![None, Some("a"), Some("b"), Some("b")]);
+    let rows = RecordBatch::try_new(
+        batch(&[]).schema(),
+        vec![Arc::new(dt), Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+    )
+    .unwrap();
+    append(&table, &rows).await;
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let pb = PredicateBuilder::new(table.schema().fields());
+    // NOT (dt LIKE 'a%' OR id = 2) must also exclude the NULL partition.
+    let filter = Predicate::Not(Box::new(Predicate::or(vec![
+        pb.like("dt", Datum::String("a%".into()), None).unwrap(),
+        pb.equal("id", Datum::Int(2)).unwrap(),
+    ])));
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["id"]).unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .with_filter(filter)
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_any().downcast_ref::<Int32Array>().unwrap())
+        .collect();
+    assert_eq!(ids, [Some(3)]);
+}
+
 #[cfg(all(feature = "storage-fs", not(windows)))]
 #[tokio::test]
 async fn partitioned_format_table_reads_through_local_file_uri() {
