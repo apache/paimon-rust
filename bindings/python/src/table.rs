@@ -47,12 +47,8 @@ impl PyTable {
         Self { inner }
     }
 
-    fn snapshot_manager(&self, branch: Option<&str>) -> paimon::table::SnapshotManager {
-        let manager = self.inner.snapshot_manager();
-        match branch {
-            Some(name) if name != self.inner.branch() => manager.with_branch(name),
-            _ => manager,
-        }
+    fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
+        paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
     }
 
     fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
@@ -328,7 +324,7 @@ impl PyTable {
         py: Python<'_>,
         branch: Option<&str>,
     ) -> PyResult<Option<PySnapshot>> {
-        let sm = self.snapshot_manager(branch);
+        let sm = self.snapshot_manager(branch)?;
         let snap = py.detach(|| {
             runtime()
                 .block_on(sm.get_latest_snapshot())
@@ -348,7 +344,7 @@ impl PyTable {
         if max_workers == 0 {
             return Err(PyValueError::new_err("max_workers must be positive"));
         }
-        let sm = self.snapshot_manager(branch);
+        let sm = self.snapshot_manager(branch)?;
         let snapshots = py
             .detach(|| runtime().block_on(sm.snapshots_by_id(ids, max_workers)))
             .map_err(to_py_err)?;
@@ -360,14 +356,14 @@ impl PyTable {
 
     #[pyo3(signature = (*, branch=None))]
     fn list_snapshot_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
-        let sm = self.snapshot_manager(branch);
+        let sm = self.snapshot_manager(branch)?;
         py.detach(|| runtime().block_on(sm.list_all_ids()))
             .map_err(to_py_err)
     }
 
     #[pyo3(signature = (*, branch=None))]
     fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
-        let sm = self.snapshot_manager(branch);
+        let sm = self.snapshot_manager(branch)?;
         let snaps = py
             .detach(|| runtime().block_on(sm.list_all()))
             .map_err(to_py_err)?;
