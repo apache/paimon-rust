@@ -328,6 +328,60 @@ def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
         catalog.table_from_resolved_schema("bdb.t$branch_blue$snapshots", *args)
 
 
+def test_table_tag_metadata_preserves_the_supplied_snapshot_and_ttl(branch_tables):
+    main, blue, _ = branch_tables
+    assert not blue.tag_exists("release")
+    assert blue.get_tag_json("release") is None
+    path = Path(blue.location()) / "branch" / "branch-blue"
+    source = path / "snapshot" / "snapshot-1"
+    metadata = json.loads(source.read_text())
+    metadata.update(operation="WRITE", refreshState={"sourceSnapshots": {"db.orders": 3, "db.items": 0}})
+    source.write_text(json.dumps(metadata))
+    first = blue.latest_snapshot()
+    source.unlink()
+    (path / "tag" / "tag-blue").unlink()
+    blue.create_tag("release", snapshot=first, time_retained="1500 microseconds")
+    assert blue.tag_exists("release")
+    assert not main.tag_exists("release")
+    payload = json.loads(blue.get_tag_json("release"))
+    assert payload.pop("tagTimeRetained") == 0.0015
+    assert payload.pop("tagCreateTime")
+    assert payload == metadata
+    blue.replace_tag("release", snapshot=first)
+    assert json.loads(blue.get_tag_json("release")) == metadata
+    with pytest.raises((CatalogError, ValueError), match="only one"):
+        blue.replace_tag("release", 1, snapshot=first)
+    blue.rollback_to(Instant.tag("release"))
+    assert json.loads(source.read_text()) == metadata
+
+
+@pytest.mark.parametrize("mode", ["process-time", "watermark"])
+def test_auto_tag_is_unique_per_snapshot_on_each_branch(branch_tables, mode):
+    main, blue, _ = branch_tables
+    options = {"tag.automatic-creation": mode}
+    main, blue = main.copy(options), blue.copy(options)
+    first, second = main.snapshots_by_id([1, 2])
+    main.create_tag("2024-02-28", snapshot=first)
+    main.create_tag("2024-02-28", snapshot=first, ignore_if_exists=True)
+    main.create_tag("manual", snapshot=first)
+    blue.create_tag("2024-02-29", snapshot=blue.latest_snapshot())
+    conflict = "Snapshot 1 is already auto-tagged with [2024-02-28]."
+    with pytest.raises(CatalogError) as error:
+        main.create_tag("2024-02-29", snapshot=first)
+    assert error.value.message == conflict
+    assert not main.tag_exists("2024-02-29")
+
+    main.create_tag("2024-02-29", snapshot=second, time_retained="1 d")
+    before = main.get_tag_json("2024-02-29")
+    with pytest.raises(CatalogError) as error:
+        main.replace_tag("2024-02-29", snapshot=first)
+    assert error.value.message == conflict
+    assert main.get_tag_json("2024-02-29") == before
+    main.delete_tag("2024-02-28")
+    main.replace_tag("2024-02-29", snapshot=first)
+    assert json.loads(main.get_tag_json("2024-02-29"))["id"] == first.id()
+
+
 def test_table_tags_use_retained_snapshots_on_the_same_branch(branch_tables):
     _, blue, _ = branch_tables
     path = Path(blue.location()) / "branch" / "branch-blue" / "snapshot" / "snapshot-1"
