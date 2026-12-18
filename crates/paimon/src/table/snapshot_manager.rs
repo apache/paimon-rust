@@ -388,9 +388,16 @@ impl SnapshotManager {
         &self,
         head: i64,
     ) -> crate::Result<Option<Snapshot>> {
+        self.earliest_snapshot(Some(head)).await
+    }
+
+    /// Read the earliest retained snapshot, bounded by the caller's captured head.
+    /// Java's SnapshotManager retries up to 300 subsequent IDs when no bound is supplied.
+    pub async fn earliest_snapshot(&self, stop_id: Option<i64>) -> crate::Result<Option<Snapshot>> {
         let Some(mut id) = self.earliest_snapshot_id().await? else {
             return Ok(None);
         };
+        let head = stop_id.unwrap_or_else(|| id.saturating_add(300));
         while id <= head {
             match self.get_snapshot(id).await {
                 Err(crate::Error::SnapshotNotExist { .. }) if id < head => id += 1,
@@ -577,6 +584,11 @@ impl SnapshotManager {
         let Some(&latest) = ids.last() else {
             return Ok(None);
         };
+        let lo = self.time_lower_bound(ids, timestamp_millis).await?;
+        Ok(Some(ids.get(lo).copied().unwrap_or(latest + 1)))
+    }
+
+    async fn time_lower_bound(&self, ids: &[i64], timestamp_millis: i64) -> crate::Result<usize> {
         let (mut lo, mut hi) = (0usize, ids.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -587,7 +599,37 @@ impl SnapshotManager {
                 hi = mid;
             }
         }
-        Ok(Some(ids.get(lo).copied().unwrap_or(latest + 1)))
+        Ok(lo)
+    }
+
+    // A REST catalog can publish a different head from the files visible in storage.
+    // Never search beyond the branch head or mask a catalog error with a directory listing.
+    async fn history_ids(&self) -> crate::Result<Vec<i64>> {
+        if self.rest_env.is_some() {
+            let Some(head) = self.get_latest_snapshot_id().await? else {
+                return Ok(Vec::new());
+            };
+            return self.retained_ids(1, head).await;
+        }
+        self.list_all_ids().await
+    }
+
+    /// Batch TimeTravelUtil.earlierThanTimeMills returns the ID preceding the
+    /// first tie, or no ID when the timestamp predates the retained history.
+    pub async fn earlier_than_time_millis(
+        &self,
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
+        let ids = self.history_ids().await?;
+        let Some(&first) = ids.first() else {
+            return Ok(None);
+        };
+        let lo = self.time_lower_bound(&ids, timestamp_millis).await?;
+        if lo == 0 {
+            let time = self.get_snapshot(first).await?.time_millis() as i64;
+            return Ok((time == timestamp_millis).then_some(first - 1));
+        }
+        Ok(Some(ids[lo - 1]))
     }
 
     /// Returns the first snapshot whose watermark is later than or equal to the given
@@ -611,7 +653,7 @@ impl SnapshotManager {
             snapshot.watermark().filter(|w| *w != i64::MIN)
         }
 
-        let ids = self.list_all_ids().await?;
+        let ids = self.history_ids().await?;
         if ids.is_empty() {
             return Ok(None);
         }
@@ -670,7 +712,7 @@ impl SnapshotManager {
         &self,
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
-        let ids = self.list_all_ids().await?;
+        let ids = self.history_ids().await?;
         self.earlier_or_equal_in(&ids, timestamp_millis).await
     }
 
@@ -1004,6 +1046,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_history_search_stops_at_the_catalog_head() {
+        let fixture = rest_fixture().await;
+        let sm = fixture.table.snapshot_manager();
+        for id in [7, 8] {
+            sm.commit_snapshot(&test_snapshot_with_watermark(id, Some(id)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sm.earlier_or_equal_time_millis(8000)
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            7
+        );
+        assert_eq!(sm.earlier_than_time_millis(9000).await.unwrap(), Some(7));
+        assert_eq!(pick_watermark(&sm, 7).await, Some(7));
+        assert_eq!(pick_watermark(&sm, 8).await, None);
+        *fixture.response.lock().unwrap() = (200, serde_json::json!({"snapshot": null}));
+        assert!(sm
+            .earlier_or_equal_time_millis(8000)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn rest_empty_snapshot_is_authoritative() {
         let fixture = rest_fixture().await;
         let sm = fixture.table.snapshot_manager();
@@ -1116,6 +1186,22 @@ mod tests {
                 "timestamp {timestamp}"
             );
         }
+        for (timestamp, expected) in [
+            (500, None),
+            (1000, Some(1)),
+            (1001, Some(2)),
+            (2000, Some(2)),
+            (2001, Some(4)),
+            (3000, Some(4)),
+            (3001, Some(6)),
+        ] {
+            assert_eq!(
+                sm.earlier_than_time_millis(timestamp).await.unwrap(),
+                expected
+            );
+        }
+        assert!(sm.earliest_snapshot(Some(1)).await.unwrap().is_none());
+        assert_eq!(sm.earliest_snapshot(None).await.unwrap().unwrap().id(), 2);
     }
 
     fn test_snapshot_with_watermark(id: i64, watermark: Option<i64>) -> Snapshot {

@@ -334,6 +334,50 @@ impl PyTable {
         Ok(snap.map(PySnapshot::new))
     }
 
+    #[pyo3(signature = (*, branch=None, stop_id=None))]
+    fn earliest_snapshot(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        stop_id: Option<i64>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.earliest_snapshot(stop_id))?.map(PySnapshot::new))
+    }
+
+    #[pyo3(signature = (timestamp_millis, *, branch=None))]
+    fn earlier_or_equal_time_millis(
+        &self,
+        py: Python<'_>,
+        timestamp_millis: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.earlier_or_equal_time_millis(timestamp_millis))?.map(PySnapshot::new))
+    }
+
+    #[pyo3(signature = (timestamp_millis, *, branch=None))]
+    fn earlier_than_time_millis(
+        &self,
+        py: Python<'_>,
+        timestamp_millis: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<i64>> {
+        let sm = self.snapshot_manager(branch)?;
+        execute(py, sm.earlier_than_time_millis(timestamp_millis))
+    }
+
+    #[pyo3(signature = (watermark, *, branch=None))]
+    fn later_or_equal_watermark(
+        &self,
+        py: Python<'_>,
+        watermark: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.later_or_equal_watermark(watermark))?.map(PySnapshot::new))
+    }
+
     #[pyo3(signature = (ids, *, branch=None, max_workers=4))]
     fn snapshots_by_id(
         &self,

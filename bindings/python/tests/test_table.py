@@ -136,8 +136,33 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert empty.list_snapshots() == []
 
 
+def test_branch_history_boundaries(branch_tables):
+    main, blue, empty = branch_tables
+    first = main.earliest_snapshot()
+    assert first.id() == 1
+    assert main.earliest_snapshot(stop_id=0) is None
+    assert blue.earliest_snapshot(branch="main").id() == 1
+    ts = first.commit_time_ms()
+    assert main.earlier_or_equal_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts) == 0
+    after = main.latest_snapshot().commit_time_ms() + 1
+    assert main.earlier_or_equal_time_millis(after).id() == 2
+    assert main.earlier_or_equal_time_millis(after, branch="blue").id() == 1
+    assert blue.earlier_than_time_millis(after) == 1
+    assert main.later_or_equal_watermark(1) is None
+    assert empty.earliest_snapshot() is None
+    assert empty.earlier_than_time_millis(ts) is None
+    assert empty.earlier_or_equal_time_millis(ts) is None
+    assert empty.later_or_equal_watermark(1) is None
+
+
 @pytest.mark.parametrize("method,args", [
     ("latest_snapshot", ()),
+    ("earliest_snapshot", ()),
+    ("earlier_or_equal_time_millis", (1,)),
+    ("earlier_than_time_millis", (1,)),
+    ("later_or_equal_watermark", (1,)),
     ("list_snapshot_ids", ()),
     ("list_snapshots", ()),
     ("snapshots_by_id", ([1],)),
