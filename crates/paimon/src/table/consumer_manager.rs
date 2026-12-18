@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::io::FileIO;
+use crate::io::{FileIO, FileStatus};
 use futures::{stream, StreamExt, TryStreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -137,30 +137,32 @@ impl ConsumerManager {
             .map(|pattern| consumer_pattern(pattern, "excluding_consumers"))
             .transpose()?;
 
-        let directory = format!("{}/{CONSUMER_DIR}", self.table_path);
-        let statuses = match self.file_io.list_status(&directory).await {
-            Ok(statuses) => statuses,
-            Err(crate::Error::IoUnexpected { ref source, .. })
-                if source.kind() == opendal::ErrorKind::NotFound =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        let mut paths = Vec::new();
-        for status in statuses {
-            if status.is_dir {
-                continue;
-            }
-            let name = status.path.rsplit('/').next().unwrap_or(&status.path);
-            let Some(id) = name.strip_prefix(CONSUMER_PREFIX) else {
-                continue;
-            };
-            if !including.is_match(id)
-                || excluding
+        self.delete_matching(|id, _| {
+            including.is_match(id)
+                && !excluding
                     .as_ref()
                     .is_some_and(|pattern| pattern.is_match(id))
-            {
+        })
+        .await
+    }
+
+    /// Expire files strictly older than the cutoff, without decoding their state.
+    pub async fn expire(&self, cutoff_millis: i64) -> crate::Result<()> {
+        self.delete_matching(|_, status| {
+            status
+                .last_modified
+                .is_some_and(|time| time.timestamp_millis() < cutoff_millis)
+        })
+        .await
+    }
+
+    async fn delete_matching(
+        &self,
+        matches: impl Fn(&str, &FileStatus) -> bool,
+    ) -> crate::Result<()> {
+        let mut paths = Vec::new();
+        for (id, status) in self.consumer_files().await? {
+            if !matches(&id, &status) {
                 continue;
             }
             // OpenDAL would trim this path and could delete an excluded consumer instead.
@@ -217,34 +219,59 @@ impl ConsumerManager {
         self.list_matching(Some(&ids)).await
     }
 
-    async fn list_matching(
-        &self,
-        consumer_ids: Option<&HashSet<&str>>,
-    ) -> crate::Result<Vec<(String, i64)>> {
+    /// List names even when the progress file is unreadable or incomplete.
+    pub async fn list_all_ids(&self) -> crate::Result<Vec<String>> {
+        let mut ids = self
+            .consumer_files()
+            .await?
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// Smallest next snapshot across the consumers on this branch.
+    pub async fn min_next_snapshot(&self) -> crate::Result<Option<i64>> {
+        Ok(self
+            .list_all()
+            .await?
+            .into_iter()
+            .map(|(_, next)| next)
+            .min())
+    }
+
+    async fn consumer_files(&self) -> crate::Result<impl Iterator<Item = (String, FileStatus)>> {
         let directory = format!("{}/{}", self.table_path, CONSUMER_DIR);
         let statuses = match self.file_io.list_status(&directory).await {
             Ok(statuses) => statuses,
             Err(crate::Error::IoUnexpected { ref source, .. })
                 if source.kind() == opendal::ErrorKind::NotFound =>
             {
-                return Ok(Vec::new());
+                Vec::new()
             }
             Err(error) => return Err(error),
         };
 
-        let mut consumers = stream::iter(statuses.into_iter().filter_map(|status| {
+        Ok(statuses.into_iter().filter_map(|status| {
             if status.is_dir {
                 return None;
             }
             let name = status.path.rsplit('/').next().unwrap_or(&status.path);
             let id = name.strip_prefix(CONSUMER_PREFIX)?;
-            if consumer_ids.is_some_and(|ids| !ids.contains(id)) {
-                return None;
-            }
-            Some((id.to_string(), status.path))
+            Some((id.to_string(), status))
         }))
-        .map(|(id, path)| async move {
-            self.read_path(&id, &path)
+    }
+
+    async fn list_matching(
+        &self,
+        consumer_ids: Option<&HashSet<&str>>,
+    ) -> crate::Result<Vec<(String, i64)>> {
+        let files = self.consumer_files().await?;
+        let mut consumers = stream::iter(
+            files.filter(|(id, _)| consumer_ids.is_none_or(|ids| ids.contains(id.as_str()))),
+        )
+        .map(|(id, status)| async move {
+            self.read_path(&id, &status.path)
                 .await
                 .map(|next_snapshot| next_snapshot.map(|next_snapshot| (id, next_snapshot)))
         })

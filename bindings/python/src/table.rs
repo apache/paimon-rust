@@ -300,6 +300,16 @@ impl PyTable {
         PyBatchWriteBuilder::new(Arc::clone(&self.inner))
     }
 
+    #[pyo3(signature = (*, branch=None))]
+    fn consumer_manager(
+        &self,
+        branch: Option<&str>,
+    ) -> PyResult<crate::consumer::PyConsumerManager> {
+        let inner = paimon::table::internal::consumer_manager_for_branch(&self.inner, branch)
+            .map_err(to_py_err)?;
+        Ok(crate::consumer::PyConsumerManager { inner })
+    }
+
     fn new_compact_builder(&self) -> crate::compact::PyCompactBuilder {
         crate::compact::PyCompactBuilder::new(Arc::clone(&self.inner))
     }

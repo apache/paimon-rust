@@ -44,6 +44,21 @@ pub fn snapshot_manager_for_branch(
     }
 }
 
+/// Resolve consumer paths relative to the original table, even on a branch handle.
+pub fn consumer_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::ConsumerManager> {
+    if branch.is_none_or(|name| name == table.branch()) {
+        return Ok(table.consumer_manager());
+    }
+    let snapshots = snapshot_manager_for_branch(table, branch)?;
+    Ok(super::ConsumerManager::new(
+        table.file_io().clone(),
+        snapshots.branch_path(),
+    ))
+}
+
 /// Resolve a tag's snapshot using the filesystem catalog's retained-tag fallback.
 pub async fn resolve_tag_snapshot(
     table: &Table,
