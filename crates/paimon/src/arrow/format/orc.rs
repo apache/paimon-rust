@@ -24,17 +24,19 @@ use crate::spec::{
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
 use arrow_array::{
-    Array, ArrayRef, LargeStringArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, LargeStringArray, ListArray, MapArray, RecordBatch, RecordBatchOptions,
+    StringArray, StructArray,
 };
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
 use futures::{future::BoxFuture, StreamExt};
+use orc_rust::array_decoder::{array_decoder_factory, NaiveStripeDecoder};
 use orc_rust::predicate::PredicateValue;
 use orc_rust::projection::ProjectionMask;
 use orc_rust::reader::AsyncChunkReader;
-use orc_rust::ArrowReaderBuilder;
+use orc_rust::{ArrowReaderBuilder, RowSelection};
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::io::Write;
@@ -42,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
+const DEFAULT_BATCH_SIZE: usize = 8192;
 const ORC_IN_PREDICATE_MAX_LITERALS: usize = 20;
 
 pub(crate) struct OrcFormatReader;
@@ -508,6 +511,89 @@ fn normalize_orc_char(array: &ArrayRef, logical_type: &DataType) -> crate::Resul
         })
 }
 
+fn read_orc_selection(
+    builder: ArrowReaderBuilder<OrcFileReader>,
+    mut selection: RowSelection,
+    batch_size: usize,
+) -> ArrowRecordBatchStream {
+    async_stream::try_stream! {
+        let (factory, schema) = builder.build_async().into_parts();
+        let mut factory = *factory.expect("an unpolled ORC stream owns its stripe factory");
+        let read_error = |e| orc_error(e, "ORC read error");
+        while selection.selects_any() {
+            let (next, Some(stripe)) = factory.read_next_stripe().await.map_err(read_error)? else {
+                break;
+            };
+            factory = next;
+            let runs = selection.split_off(stripe.number_of_rows());
+            if !runs.selects_any() {
+                continue;
+            }
+
+            // orc-rust 0.9 repeats a partially consumed select run until the end
+            // of its stripe. Only a subsequent skip in that same stripe is at risk.
+            let needs_split = runs
+                .selectors()
+                .windows(2)
+                .any(|pair| !pair[0].skip && pair[0].row_count > batch_size);
+            if !needs_split {
+                let decoder = NaiveStripeDecoder::new_with_selection(
+                    stripe,
+                    schema.clone(),
+                    batch_size,
+                    Some(runs),
+                )
+                .map_err(read_error)?;
+                for batch in decoder {
+                    yield batch.map_err(read_error)?;
+                }
+                continue;
+            }
+
+            // Drive the same column decoders in bounded steps. Skipping before
+            // decoding avoids converting excluded values or retaining their
+            // nested children in slices passed to CHAR normalization.
+            let mut decoders = stripe
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(column, field)| array_decoder_factory(column, field.data_type(), &stripe))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(read_error)?;
+            let mut runs = Vec::from(runs);
+            if runs.last().is_some_and(|run| run.skip) {
+                runs.pop();
+            }
+            for run in runs {
+                // skip_values allocates scratch space for lengths and nulls.
+                // Bound it independently of tiny output batches.
+                let chunk_size = if run.skip { DEFAULT_BATCH_SIZE } else { batch_size };
+                for offset in (0..run.row_count).step_by(chunk_size) {
+                    let count = (run.row_count - offset).min(chunk_size);
+                    if run.skip {
+                        for decoder in &mut decoders {
+                            decoder.skip_values(count, None).map_err(read_error)?;
+                        }
+                        continue;
+                    }
+                    let columns = decoders
+                        .iter_mut()
+                        .map(|decoder| decoder.next_batch(count, None))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(read_error)?;
+                    yield RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        columns,
+                        &RecordBatchOptions::new().with_row_count(Some(count)),
+                    )
+                    .map_err(|e| orc_error(e, "Failed to build ORC batch"))?;
+                }
+            }
+        }
+    }
+    .boxed()
+}
+
 #[async_trait]
 impl FormatFileReader for OrcFormatReader {
     async fn read_batch_stream(
@@ -538,36 +624,32 @@ impl FormatFileReader for OrcFormatReader {
         let map_read_plan = MapShreddingReadPlan::create(&scan_fields, &file_schema)?;
         let projected_names: Vec<String> =
             scan_fields.iter().map(|f| f.name().to_string()).collect();
-        let orc_predicate = build_orc_predicate(predicates);
         let projection =
             ProjectionMask::named_roots(builder.file_metadata().root_data_type(), &projected_names);
 
         let mut builder = builder.with_projection(projection);
-
-        // orc-rust 0.8 composes stripe predicates with row selections using
-        // and_then(), which expects already-filtered coordinates and can panic
-        // for skipped rows. Positional reads use the selection and the exact
-        // residual below; ordinary scans retain predicate pruning.
-        if let Some(predicate) = orc_predicate.filter(|_| row_selection.is_none()) {
-            builder = builder.with_predicate(predicate);
-        }
-
-        if let Some(size) = batch_size {
-            builder = builder.with_batch_size(size);
-        }
-
-        if let Some(ref ranges) = row_selection {
+        let batch_size = batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
+        // Positional reads use physical row coordinates. Apply exact predicates
+        // after selection, and keep predicate pruning for ordinary scans.
+        let stream = if let Some(ranges) = row_selection {
             let total_rows: usize = builder
                 .file_metadata()
                 .stripe_metadatas()
                 .iter()
                 .map(|s| s.number_of_rows() as usize)
                 .sum();
-            let selection = build_range_row_selection(total_rows, ranges);
-            builder = builder.with_row_selection(selection);
-        }
-
-        let stream = builder.build_async();
+            let selection = build_range_row_selection(total_rows, &ranges);
+            read_orc_selection(builder, selection, batch_size)
+        } else {
+            if let Some(predicate) = build_orc_predicate(predicates) {
+                builder = builder.with_predicate(predicate);
+            }
+            builder
+                .with_batch_size(batch_size)
+                .build_async()
+                .map(|r| r.map_err(|error| orc_error(error, "ORC read error")))
+                .boxed()
+        };
         // Stripe/row-group pruning above only skips whole stripes whose stats cannot
         // match; non-matching rows inside a selected stripe survive. Apply the exact
         // residual filter on each emitted batch so the reader returns exactly the rows
@@ -588,7 +670,7 @@ impl FormatFileReader for OrcFormatReader {
         });
         Ok(stream
             .map(move |r| {
-                let batch = r.map_err(|error| orc_error(error, "ORC read error"))?;
+                let batch = r?;
                 let mut batch = match &map_read_plan {
                     Some(plan) => plan.assemble_batch(&batch)?,
                     None => batch,
@@ -851,12 +933,9 @@ fn datum_to_orc_value(datum: &Datum, data_type: &DataType) -> Option<PredicateVa
 // Row ranges → orc_rust::RowSelection
 // ---------------------------------------------------------------------------
 
-fn build_range_row_selection(
-    total_rows: usize,
-    row_ranges: &[RowRange],
-) -> orc_rust::row_selection::RowSelection {
+fn build_range_row_selection(total_rows: usize, row_ranges: &[RowRange]) -> RowSelection {
     if total_rows == 0 {
-        return orc_rust::row_selection::RowSelection::default();
+        return RowSelection::default();
     }
 
     let file_end = total_rows as i64 - 1;
@@ -873,10 +952,7 @@ fn build_range_row_selection(
         .collect();
     local_ranges.sort_by_key(|&(s, _)| s);
 
-    orc_rust::row_selection::RowSelection::from_consecutive_ranges(
-        local_ranges.into_iter().map(|(s, e)| s..e),
-        total_rows,
-    )
+    RowSelection::from_consecutive_ranges(local_ranges.into_iter().map(|(s, e)| s..e), total_rows)
 }
 
 /// Rows in an ORC file, read from its footer alone.
@@ -1017,6 +1093,139 @@ mod tests {
         assert_eq!(result.values().as_ref(), &Int32Array::from(vec![2, 3]));
         assert_eq!(result.value_offsets(), source.value_offsets());
         assert_eq!(result.nulls(), source.nulls());
+    }
+
+    async fn read_orc_positions(
+        bytes: Bytes,
+        fields: &[DataField],
+        batch_size: usize,
+        ranges: Vec<RowRange>,
+    ) -> Vec<RecordBatch> {
+        use crate::io::FileIOBuilder;
+
+        let size = bytes.len() as u64;
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/selection.orc";
+        io.new_output(path).unwrap().write(bytes).await.unwrap();
+        let input = io.new_input(path).unwrap();
+        let mut stream = OrcFormatReader
+            .read_batch_stream(
+                Box::new(input.reader().await.unwrap()),
+                size,
+                fields,
+                None,
+                Some(batch_size),
+                Some(ranges),
+            )
+            .await
+            .unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            assert!((1..=batch_size).contains(&batch.num_rows()));
+            batches.push(batch);
+        }
+        batches
+    }
+
+    #[tokio::test]
+    async fn orc_position_selection_resumes_skipping_after_a_multi_batch_run() {
+        use arrow_array::{cast::AsArray, types::Int32Type};
+
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..9)) as ArrayRef,
+        )])
+        .unwrap();
+        let bytes = Bytes::from(write_single_stripe_orc(batch.schema(), &batch));
+        let fields = [field(0, "id", DataType::Int(IntType::new()))];
+        let ranges = vec![RowRange::new(1, 3), RowRange::new(6, 7)];
+
+        for batch_size in [1, 2, 3, 8] {
+            let batches =
+                read_orc_positions(bytes.clone(), &fields, batch_size, ranges.clone()).await;
+            let ids = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2, 3, 6, 7].map(Some));
+        }
+
+        let batches = read_orc_positions(bytes, &[], 2, ranges).await;
+        assert!(batches.iter().all(|b| b.num_columns() == 0));
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    }
+
+    #[tokio::test]
+    async fn orc_position_selection_skips_unrepresentable_timestamps() {
+        use crate::spec::TimestampType;
+        use arrow_array::{
+            cast::AsArray, types::TimestampNanosecondType, TimestampMillisecondArray,
+        };
+
+        // 9999-12-31 is valid in ORC but overflows Arrow nanoseconds. It must
+        // never be decoded, even in the same batch as a selected timestamp.
+        let timestamps =
+            TimestampMillisecondArray::from(vec![0, 1000, 2000, 253_402_214_400_000, 4000]);
+        let batch = RecordBatch::try_from_iter([("ts", Arc::new(timestamps) as ArrayRef)]).unwrap();
+        let fields = [field(
+            0,
+            "ts",
+            DataType::Timestamp(TimestampType::new(3).unwrap()),
+        )];
+        for stripe_size in [1, 2, 4, 5] {
+            let mut bytes = Vec::new();
+            let mut writer = orc_rust::ArrowWriterBuilder::new(&mut bytes, batch.schema())
+                .try_build()
+                .unwrap();
+            for offset in (0..batch.num_rows()).step_by(stripe_size) {
+                let len = stripe_size.min(batch.num_rows() - offset);
+                writer.write(&batch.slice(offset, len)).unwrap();
+                writer.flush_stripe().unwrap();
+            }
+            writer.close().unwrap();
+            let ranges = vec![RowRange::new(0, 2), RowRange::new(4, 4)];
+            let batches = read_orc_positions(bytes.into(), &fields, 2, ranges).await;
+            let values = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<TimestampNanosecondType>().iter())
+                .collect::<Vec<_>>();
+            assert_eq!(values, [0, 1, 2, 4].map(|s| Some(s * 1_000_000_000_i64)));
+        }
+    }
+
+    #[tokio::test]
+    async fn orc_position_selection_materializes_only_selected_nested_char_values() {
+        use crate::spec::{ArrayType, CharType, MapType, RowType};
+        use arrow_array::cast::AsArray;
+
+        let bytes = Bytes::from_static(include_bytes!(
+            "../../../testdata/nested_projection/nested.orc"
+        ));
+        let leaf = DataType::Row(RowType::new(vec![field(
+            1,
+            "unused",
+            DataType::Char(CharType::new(7).unwrap()),
+        )]));
+        let map = DataType::Map(MapType::new(
+            DataType::Char(CharType::new(1).unwrap()),
+            leaf,
+        ));
+        let fields = [field(0, "array_maps", DataType::Array(ArrayType::new(map)))];
+        let ranges = vec![RowRange::new(0, 2), RowRange::new(4, 4)];
+        let batches = read_orc_positions(bytes, &fields, 2, ranges).await;
+
+        // Row 2 is empty. Its batch must not carry or normalize the child
+        // buffer of the skipped row 3 (key "z").
+        let mut lengths = Vec::new();
+        let mut keys = Vec::new();
+        for batch in &batches {
+            let lists = batch.column(0).as_list::<i32>();
+            lengths.extend(lists.iter().map(|row| row.map(|maps| maps.len())));
+            keys.extend(lists.values().as_map().keys().as_string::<i32>().iter());
+        }
+        assert_eq!(lengths, [Some(3), None, Some(0), Some(1)]);
+        assert_eq!(keys, [Some("k"), Some("k")]);
     }
 
     #[test]
@@ -1456,10 +1665,16 @@ mod tests {
                 ],
             ),
             (
-                vec![tags],
+                vec![tags.clone()],
                 Some(&predicates),
                 None,
                 vec![map(vec![]), map(vec![("a", Some(30)), ("b", None)])],
+            ),
+            (
+                vec![tags],
+                Some(&predicates),
+                Some(vec![RowRange::new(0, 2)]),
+                vec![map(vec![])],
             ),
             (
                 vec![selected],
