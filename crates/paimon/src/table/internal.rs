@@ -224,3 +224,54 @@ pub async fn prepare_commit_with_identifier(
         .prepare_commit_with_identifier(commit_identifier)
         .await
 }
+
+/// File and partition metadata for one snapshot-free Format Table split.
+pub struct FormatSplitInfo {
+    pub path: String,
+    pub size: i64,
+    pub partition: std::collections::HashMap<String, String>,
+}
+
+/// Keep the partition supplied by the scan, including catalog partitions
+/// whose storage location does not have the usual key=value layout.
+pub fn format_split_info(table: &Table, plan: &super::Plan) -> crate::Result<Vec<FormatSplitInfo>> {
+    let schema = table.schema();
+    if !table.is_format_table() || plan.snapshot_id().is_some() {
+        return Err(crate::Error::DataInvalid {
+            message: "Expected a snapshot-free Format Table plan".into(),
+            source: None,
+        });
+    }
+    let options = schema.core_options();
+    let computer = crate::spec::PartitionComputer::new(
+        schema.partition_keys(),
+        schema.fields(),
+        options.partition_default_name(),
+        options.legacy_partition_name(),
+    )?;
+    plan.splits()
+        .iter()
+        .map(|split| {
+            let [file] = split.data_files() else {
+                return Err(crate::Error::DataInvalid {
+                    message: "Expected one file per Format Table split".into(),
+                    source: None,
+                });
+            };
+            if split.partition().arity() as usize != schema.partition_keys().len() {
+                return Err(crate::Error::DataInvalid {
+                    message: "Partition arity does not match the Format Table schema".into(),
+                    source: None,
+                });
+            }
+            Ok(FormatSplitInfo {
+                path: split.data_file_path(file),
+                size: file.file_size,
+                partition: computer
+                    .generate_part_values(split.partition())?
+                    .into_iter()
+                    .collect(),
+            })
+        })
+        .collect()
+}

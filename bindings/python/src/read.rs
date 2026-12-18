@@ -1205,6 +1205,8 @@ impl From<paimon::table::Plan> for PyPlan {
     }
 }
 
+type FormatSplit = (PySplit, String, i64, HashMap<String, String>);
+
 #[pymethods]
 impl PyPlan {
     /// Restore captured planning metadata using typed splits. Execution
@@ -1231,6 +1233,20 @@ impl PyPlan {
         PyScanStats {
             inner: self.inner.stats().clone(),
         }
+    }
+
+    /// Pair file metadata with the exact split to pass to TableRead.
+    fn format_splits(&self, table: &crate::table::PyTable) -> PyResult<Vec<FormatSplit>> {
+        let files = paimon::table::internal::format_split_info(&table.inner, &self.inner)
+            .map_err(to_py_err)?;
+        Ok(self
+            .inner
+            .splits()
+            .iter()
+            .cloned()
+            .zip(files)
+            .map(|(inner, file)| (PySplit { inner }, file.path, file.size, file.partition))
+            .collect())
     }
 
     fn splits(&self) -> Vec<PySplit> {
