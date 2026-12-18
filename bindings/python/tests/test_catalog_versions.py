@@ -32,6 +32,10 @@ SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManif
                 uuid="snapshot-uuid", totalRecordCount=8, properties={"source": "test"},
                 baseManifestListSize=321, deltaManifestListSize=0)
 
+# PyPaimon encodes an empty resource list as null for classes on the classpath.
+FILE_DEFINITION = {"type": "file", "fileResources": None, "language": "JAVA",
+                   "className": "pkg.F", "functionName": "eval"}
+
 
 @pytest.fixture
 def transport():
@@ -254,6 +258,53 @@ def test_function_pages_preserve_identifiers_details_and_cursors(transport):
     server.body = {"functions": None, "nextPageToken": "stale"}
     assert catalog.list_functions_paged_globally() == ("[]", None)
     assert catalog.list_functions_paged("db") == ([], None)
+
+
+def test_function_pages_omit_negative_limits(transport):
+    server, catalog = transport
+    server.body = {"functions": [], "functionDetails": []}
+    catalog.list_functions_paged_globally(max_results=-1, page_token="next")
+    catalog.list_function_details_paged("db", -1, "next")
+    catalog.list_functions_paged("db", -1, "next")
+    assert server.requests == [
+        ("GET", "/v1/tenant/functions?pageToken=next", None),
+        ("GET", "/v1/tenant/databases/db/function-details?pageToken=next", None),
+        ("GET", "/v1/tenant/databases/db/functions?pageToken=next", None),
+    ]
+
+
+def test_function_page_limit_preserves_unsigned_range(transport):
+    server, catalog = transport
+    server.body = {"functions": []}
+    catalog.list_functions_paged_globally(max_results=2**32 - 1)
+    with pytest.raises(OverflowError):
+        catalog.list_functions_paged_globally(max_results=2**32)
+    assert server.requests == [("GET", "/v1/tenant/functions?maxResults=4294967295", None)]
+
+
+def test_file_function_changes_accept_null_resources(transport):
+    server, catalog = transport
+    server.body = ""
+    changes = [{"action": "addDefinition", "name": "flink", "definition": FILE_DEFINITION},
+               {"action": "updateDefinition", "name": "flink", "definition": dict(FILE_DEFINITION, className="pkg.G")}]
+    catalog.alter_function("db.fn", json.dumps(changes))
+    expected = [dict(change, definition=dict(change["definition"], fileResources=[])) for change in changes]
+    assert server.requests == [("POST", "/v1/tenant/databases/db/functions/fn", {"changes": expected})]
+
+
+def test_function_details_keep_sparse_entries_and_cursor(transport):
+    server, catalog = transport
+    server.body = {"functionDetails": [
+        {"name": "sparse", "options": None},
+        {"name": "java", "definitions": {"flink": FILE_DEFINITION}, "deterministic": True, "options": {"k": "v"}},
+    ], "nextPageToken": "more"}
+    items, token = catalog.list_function_details_paged("db")
+    sparse, java = json.loads(items)
+    assert sparse["name"] == "sparse" and sparse["deterministic"] is False
+    assert sparse["definitions"] == {} and sparse["options"] == {}
+    assert (java["name"], java["deterministic"], java["options"]) == ("java", True, {"k": "v"})
+    assert java["definitions"] == {"flink": dict(FILE_DEFINITION, fileResources=[])}
+    assert token == "more"
 
 
 def test_alter_function_preserves_order_and_definition_errors(transport):

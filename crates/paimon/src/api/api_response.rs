@@ -209,13 +209,15 @@ pub struct GetFunctionResponse {
     /// Declared return parameters.
     pub return_params: Option<Vec<DataField>>,
     /// Whether the function is deterministic.
+    #[serde(default)]
     pub deterministic: bool,
     /// Engine-specific function definitions.
+    #[serde(default, deserialize_with = "deserialize_null_to_default")]
     pub definitions: HashMap<String, FunctionDefinition>,
     /// Optional function comment.
     pub comment: Option<String>,
     /// Function options.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_to_default")]
     pub options: HashMap<String, String>,
 }
 
