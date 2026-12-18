@@ -17,6 +17,9 @@
 
 //! Asynchronous HTTP client for REST API calls.
 
+mod exact_path;
+
+use self::exact_path::ExactPathClient;
 use super::auth::{RESTAuthFunction, RESTAuthParameter};
 use super::rest_error::RestError;
 use super::user_agent;
@@ -27,17 +30,38 @@ use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::time::Duration;
+use tokio::sync::OnceCell;
+use tower::BoxError;
 
-type ExactPathClient = hyper_util::client::legacy::Client<
-    hyper_tls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    reqwest::Body,
->;
+const REST_TIMEOUT: Duration = Duration::from_secs(180);
+
+// Only transport failures participate in GET retries. Signing and constructing
+// a request may also fail with an I/O cause before any request is sent.
+enum SendError {
+    Other(Error),
+    Transport(BoxError),
+}
+
+impl From<Error> for SendError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<reqwest::Error> for SendError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(Box::new(error.without_url()))
+    }
+}
+
+type SendResult = std::result::Result<reqwest::Response, SendError>;
 
 /// Asynchronous HTTP client for REST API calls.
 pub struct HttpClient {
     client: reqwest::Client,
-    exact_path_client: tokio::sync::OnceCell<ExactPathClient>,
-    user_agent: String,
+    no_redirect: OnceCell<reqwest::Client>,
+    exact_path_client: OnceCell<ExactPathClient>,
+    user_agent: HeaderValue,
     base_url: String,
     auth_function: Option<RESTAuthFunction>,
 }
@@ -65,10 +89,12 @@ impl HttpClient {
         auth_function: Option<RESTAuthFunction>,
         agent: &str,
     ) -> Result<Self> {
+        let user_agent = Self::agent_header(agent);
         Ok(HttpClient {
-            client: Self::build_client(agent)?,
-            exact_path_client: tokio::sync::OnceCell::new(),
-            user_agent: agent.to_string(),
+            client: Self::build_client(&user_agent, reqwest::redirect::Policy::default())?,
+            no_redirect: OnceCell::new(),
+            exact_path_client: OnceCell::new(),
+            user_agent,
             base_url: Self::normalize_uri(base_url)?,
             auth_function,
         })
@@ -76,24 +102,33 @@ impl HttpClient {
 
     /// Replace the default User-Agent, e.g. after options are merged with the server config.
     pub(crate) fn set_user_agent(&mut self, agent: &str) -> Result<()> {
-        self.client = Self::build_client(agent)?;
-        self.user_agent = agent.to_string();
+        let user_agent = Self::agent_header(agent);
+        self.client = Self::build_client(&user_agent, reqwest::redirect::Policy::default())?;
+        self.no_redirect.take();
+        self.user_agent = user_agent;
         Ok(())
     }
 
-    fn build_client(agent: &str) -> Result<reqwest::Client> {
-        let agent = HeaderValue::from_str(agent).unwrap_or_else(|_| {
+    fn agent_header(agent: &str) -> HeaderValue {
+        HeaderValue::from_str(agent).unwrap_or_else(|_| {
             log::warn!("Invalid REST User-Agent {agent:?}, using the default");
             HeaderValue::from_str(&user_agent::default_rest_user_agent())
                 .expect("the default User-Agent is visible ASCII")
-        });
+        })
+    }
+
+    fn build_client(
+        agent: &HeaderValue,
+        policy: reqwest::redirect::Policy,
+    ) -> Result<reqwest::Client> {
         reqwest::Client::builder()
             .use_native_tls()
+            .redirect(policy)
             // Java and PyPaimon allow three minutes for connection and response
             // reads. A short total deadline aborts otherwise valid REST calls.
-            .connect_timeout(Duration::from_secs(180))
-            .read_timeout(Duration::from_secs(180))
-            .user_agent(agent)
+            .connect_timeout(REST_TIMEOUT)
+            .read_timeout(REST_TIMEOUT)
+            .user_agent(agent.clone())
             .build()
             .map_err(|e| Error::ConfigInvalid {
                 message: format!("Failed to create HTTP client: {e}"),
@@ -141,8 +176,6 @@ impl HttpClient {
         params: Option<&[(impl AsRef<str>, impl AsRef<str>)]>,
     ) -> Result<T> {
         let url = self.request_url(path);
-        let log_path = path.split(['?', '#']).next().unwrap_or("");
-
         let params_map: HashMap<String, String> = match params {
             Some(p) => p
                 .iter()
@@ -151,10 +184,7 @@ impl HttpClient {
             None => HashMap::new(),
         };
 
-        // Rebuild and sign each GET; a failed response may have consumed its nonce.
-        let mut connect_retries = 0;
-        let mut remaining_wait = Duration::from_secs(64);
-        for attempt in 0..=5 {
+        self.get_with_retry(path, || async {
             let headers = self
                 .build_auth_headers("GET", path, None, params_map.clone())
                 .await?;
@@ -164,68 +194,68 @@ impl HttpClient {
                     request = request.query(&[(key.as_ref(), value.as_ref())]);
                 }
             }
-            let response = match Self::apply_headers(request, &headers)?.send().await {
-                Ok(response) => response,
-                Err(e) => {
-                    if Self::retry_get_error(
-                        &e,
-                        &mut connect_retries,
-                        attempt,
-                        &mut remaining_wait,
-                        log_path,
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::UnexpectedError {
-                        message: "http get failed".to_string(),
-                        source: Some(Box::new(e.without_url())),
-                    });
+            Ok(Self::apply_headers(request, &headers)?.send().await?)
+        })
+        .await
+    }
+
+    // Rebuild and sign each GET; a failed response may have consumed its nonce.
+    async fn get_with_retry<T: DeserializeOwned, F: std::future::Future<Output = SendResult>>(
+        &self,
+        path: &str,
+        send: impl Fn() -> F,
+    ) -> Result<T> {
+        let log_path = path.split(['?', '#']).next().unwrap_or("");
+        let mut connect_retries = 0;
+        let mut remaining_wait = Duration::from_secs(64);
+        for attempt in 0..=5 {
+            let (message, source) = match send().await {
+                Ok(response)
+                    if attempt < 5
+                        && matches!(response.status().as_u16(), 429 | 502 | 503 | 504) =>
+                {
+                    let status = response.status();
+                    let retry_after = response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
+                    let jitter = Self::retry_jitter(delay);
+                    let Some(delay) = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)
+                    else {
+                        return self.parse_response(response).await;
+                    };
+                    drop(response);
+                    log::warn!(
+                        "Retrying REST GET {log_path} after HTTP {status} ({}/5), waiting {delay:?}",
+                        attempt + 1
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
+                Ok(response) if !response.status().is_success() => {
+                    return self.parse_response(response).await
+                }
+                Ok(response) => match response.text().await {
+                    Ok(text) => return Self::parse_json(&text),
+                    Err(e) => ("failed to read response", BoxError::from(e.without_url())),
+                },
+                Err(SendError::Other(error)) => return Err(error),
+                Err(SendError::Transport(source)) => ("http get failed", source),
             };
-            if attempt < 5 && matches!(response.status().as_u16(), 429 | 502 | 503 | 504) {
-                let status = response.status();
-                let retry_after = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok());
-                let delay = Self::retry_delay(retry_after, attempt, chrono::Utc::now());
-                let jitter = Self::retry_jitter(delay);
-                let Some(delay) = Self::bounded_retry_delay(delay, jitter, &mut remaining_wait)
-                else {
-                    return self.parse_response(response).await;
-                };
-                drop(response);
-                log::warn!(
-                    "Retrying REST GET {log_path} after HTTP {status} ({}/5), waiting {delay:?}",
-                    attempt + 1
-                );
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            if !response.status().is_success() {
-                return self.parse_response(response).await;
-            }
-            match response.text().await {
-                Ok(text) => return Self::parse_json(&text),
-                Err(e) => {
-                    if Self::retry_get_error(
-                        &e,
-                        &mut connect_retries,
-                        attempt,
-                        &mut remaining_wait,
-                        log_path,
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::UnexpectedError {
-                        message: "failed to read response".to_string(),
-                        source: Some(Box::new(e.without_url())),
-                    });
-                }
+            if !Self::retry_get_error(
+                source.as_ref(),
+                &mut connect_retries,
+                attempt,
+                &mut remaining_wait,
+                log_path,
+            )
+            .await
+            {
+                return Err(Error::UnexpectedError {
+                    message: message.into(),
+                    source: Some(source),
+                });
             }
         }
         unreachable!("the final attempt returns its response")
@@ -245,16 +275,21 @@ impl HttpClient {
     }
 
     async fn retry_get_error(
-        error: &reqwest::Error,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
         retries: &mut u32,
         attempt: u32,
         remaining_wait: &mut Duration,
         path: &str,
     ) -> bool {
-        if attempt == 5 || error.is_timeout() || !Self::retryable_transport_error(error) {
+        let request = error.downcast_ref::<reqwest::Error>();
+        if attempt == 5
+            || request.is_some_and(reqwest::Error::is_timeout)
+            || !Self::retryable_transport_error(error)
+        {
             return false;
         }
-        let (delay, jitter, retry_count, retry_limit) = if error.is_connect() {
+        let connect = Self::is_connect_error(error);
+        let (delay, jitter, retry_count, retry_limit) = if connect {
             if *retries == 2 {
                 return false;
             }
@@ -267,12 +302,12 @@ impl HttpClient {
         let Some(delay) = Self::bounded_retry_delay(delay, jitter, remaining_wait) else {
             return false;
         };
-        if error.is_connect() {
+        if connect {
             *retries = retry_count;
         }
-        let reason = if error.is_connect() {
+        let reason = if connect {
             "connect"
-        } else if error.is_decode() {
+        } else if request.is_some_and(reqwest::Error::is_decode) {
             "decode"
         } else {
             "read"
@@ -288,10 +323,17 @@ impl HttpClient {
         rand::thread_rng().gen_range(Duration::ZERO..=delay / 10)
     }
 
-    fn retryable_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
-        let mut retryable = error
+    fn is_connect_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        error
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect());
+            .is_some_and(reqwest::Error::is_connect)
+            || error
+                .downcast_ref::<hyper_util::client::legacy::Error>()
+                .is_some_and(|e| e.is_connect())
+    }
+
+    fn retryable_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut retryable = Self::is_connect_error(error);
         let mut source = Some(error);
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<native_tls::Error>() {
@@ -514,124 +556,6 @@ impl HttpClient {
             message: "http delete failed".to_string(),
             source: Some(Box::new(e.without_url())),
         })
-    }
-
-    /// The URL parser removes even percent-encoded dot segments. Use an HTTP URI
-    /// directly for paths containing such names and mutations that must not redirect.
-    /// The catalog still owns the transport, credentials and error handling.
-    pub(super) async fn request_exact(
-        &self,
-        method: http::Method,
-        path: &str,
-        params: &[(&str, String)],
-        body: Option<String>,
-    ) -> Result<String> {
-        // Normalize the gateway exactly as reqwest does, before appending opaque names.
-        let base = reqwest::Url::parse(&self.base_url).map_err(|_| Error::ConfigInvalid {
-            message: "Invalid REST base URI".into(),
-        })?;
-        let mut url = format!("{}{path}", base.as_str().trim_end_matches('/'));
-        let read = method == http::Method::GET;
-        if !params.is_empty() {
-            url.push('?');
-            url::form_urlencoded::Serializer::new(&mut url)
-                .extend_pairs(params)
-                .finish();
-        }
-        let params = params
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect();
-        let headers = self
-            .build_auth_headers(method.as_str(), path, body.as_deref(), params)
-            .await?;
-        let mut builder = http::Request::builder().method(method).uri(url);
-        if body.is_some() {
-            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-        }
-        let mut request = builder
-            .body(reqwest::Body::from(body.unwrap_or_default()))
-            .map_err(|_| Error::ConfigInvalid {
-                message: "Invalid REST URI".into(),
-            })?;
-        if let Ok(agent) = HeaderValue::from_str(&self.user_agent) {
-            request
-                .headers_mut()
-                .insert(http::header::USER_AGENT, agent);
-        }
-        request.headers_mut().extend(Self::header_map(&headers)?);
-
-        let client = self
-            .exact_path_client
-            .get_or_try_init(|| async {
-                let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-                http.enforce_http(false);
-                let tls = native_tls::TlsConnector::new().map_err(|e| Error::UnexpectedError {
-                    message: "Failed to initialize REST TLS".into(),
-                    source: Some(Box::new(e)),
-                })?;
-                let connector = hyper_tls::HttpsConnector::from((http, tls.into()));
-                Ok::<_, Error>(
-                    hyper_util::client::legacy::Client::builder(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .retry_canceled_requests(false)
-                    .build(connector),
-                )
-            })
-            .await?;
-        tokio::time::timeout(Duration::from_secs(180), async {
-            let response = client
-                .request(request)
-                .await
-                .map_err(|e| Error::UnexpectedError {
-                    message: "REST request failed".into(),
-                    source: Some(Box::new(e)),
-                })?;
-            let status = response.status();
-            let response = reqwest::Response::from(response.map(reqwest::Body::wrap));
-            if read && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-                // Re-sign a redirected GET within this catalog. Never forward credentials
-                // to another origin or turn a redirected write into a successful read.
-                let target = response
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|h| h.to_str().ok())
-                    .filter(|s| s.starts_with('/'))
-                    .and_then(|s| base.join(s).ok())
-                    .filter(|target| target.origin() == base.origin());
-                if let Some(target) = target {
-                    let params = target.query_pairs().into_owned().collect();
-                    let headers = self
-                        .build_auth_headers("GET", target.path(), None, params)
-                        .await?;
-                    let request = Self::apply_headers(self.client.get(target), &headers)?;
-                    let redirected = request.send().await.map_err(|e| Error::UnexpectedError {
-                        message: "REST redirect failed".into(),
-                        source: Some(Box::new(e.without_url())),
-                    })?;
-                    return Self::response_text(redirected).await;
-                }
-            }
-            // Java RESTUtil.isSuccessful accepts these three statuses. A redirect
-            // body can contain a document or a signed URL and is never an error message.
-            if !status.is_client_error()
-                && !status.is_server_error()
-                && !matches!(status.as_u16(), 200 | 202 | 204)
-            {
-                return Err(RestError::Unexpected {
-                    code: status.as_u16().into(),
-                    message: format!("HTTP {status}"),
-                }
-                .into());
-            }
-            Self::response_text(response).await
-        })
-        .await
-        .map_err(|_| Error::UnexpectedError {
-            message: "REST request timed out".into(),
-            source: None,
-        })?
     }
 
     /// Set the authentication function for this client.
@@ -1437,6 +1361,38 @@ mod tests {
                 Duration::from_secs(4)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn get_does_not_retry_an_io_error_from_the_auth_provider() {
+        struct FailingProvider(AtomicUsize);
+
+        #[async_trait]
+        impl AuthProvider for FailingProvider {
+            async fn merge_auth_header(
+                &self,
+                _: HashMap<String, String>,
+                _: &RESTAuthParameter,
+            ) -> Result<HashMap<String, String>> {
+                assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+                Err(Error::UnexpectedError {
+                    message: "signing failed".into(),
+                    source: Some(Box::new(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))),
+                })
+            }
+        }
+
+        let auth = RESTAuthFunction::new(
+            HashMap::new(),
+            Box::new(FailingProvider(AtomicUsize::new(0))),
+        );
+        let client = HttpClient::new("http://localhost:0", Some(auth)).unwrap();
+        let result = client.get_exact::<serde_json::Value>("/%2E", &[]).await;
+        assert!(
+            matches!(result, Err(Error::UnexpectedError { message, .. }) if message == "signing failed")
+        );
     }
 
     #[tokio::test]

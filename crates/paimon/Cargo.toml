@@ -150,8 +150,10 @@ reqwest = { version = "0.12", features = ["json", "gzip", "deflate", "native-tls
 # Inspect the transport error chain already used by reqwest.
 hyper = "1"
 # Send encoded dot segments without WHATWG URL normalization. These are reqwest's transports.
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1.20", features = ["client-legacy", "client-proxy", "client-proxy-system", "http1", "tokio"] }
 hyper-tls = "0.6"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["decompression-gzip", "decompression-deflate", "timeout"] }
 native-tls = "0.2.16"
 # Already in the tree via `reqwest`; direct dep for the object storage User-Agent transport.
 http = "1"

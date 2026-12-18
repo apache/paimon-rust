@@ -17,10 +17,12 @@
 
 """REST version management exposes typed core operations without Python work."""
 
+import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import threading
 from urllib.parse import parse_qs, urlsplit
+import zlib
 
 import pytest
 
@@ -34,16 +36,24 @@ SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManif
 
 
 @pytest.fixture
-def transport():
+def transport(monkeypatch):
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "localhost,127.0.0.1")
+
     class Handler(BaseHTTPRequestHandler):
         def operation(self):
             size = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(size)) if size else None
             self.server.requests.append((self.command, self.path, body))
-            assert self.headers["Authorization"] == "Bearer token"
+            self.server.headers.append(self.headers)
+            if not self.headers.get("x-acs-action"):
+                assert self.headers["Authorization"] == "Bearer token"
             status, data = self.server.status, self.server.body
             if callable(data):
                 status, data = data(urlsplit(self.path).path)
+            if status is None:
+                self.close_connection = True
+                return
             if data is None and status == 200:
                 path = urlsplit(self.path).path
                 if path.endswith("/snapshot"):
@@ -56,24 +66,37 @@ def transport():
                                 tagTimeRetained="2 d")
             output = data.encode() if isinstance(data, str) else json.dumps(data).encode()
             self.send_response(status)
+            for name, value in self.server.response_headers.items():
+                self.send_header(name, value)
+            encoding = self.server.response_headers.get("Content-Encoding")
+            if encoding:
+                assert encoding in self.headers.get("Accept-Encoding", "")
+                output = gzip.compress(output) if encoding == "gzip" else zlib.compress(output)
             self.send_header("Content-Length", str(len(output)))
             self.end_headers()
             self.wfile.write(output)
 
         do_GET = do_POST = do_DELETE = operation
 
+        def do_CONNECT(self):
+            self.server.requests.append((self.command, self.path, None))
+            self.send_error(502)
+
         def log_message(self, *args):
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.requests, server.status, server.body = [], 200, None
+    server.headers = []
+    server.response_headers = {}
+    server.options = {
+        "metastore": "rest", "uri": "http://127.0.0.1:%d" % server.server_port,
+        "warehouse": "w", "prefix": "tenant", "token.provider": "bear", "token": "token",
+    }
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield server, PaimonCatalog({
-            "metastore": "rest", "uri": "http://127.0.0.1:%d" % server.server_port,
-            "warehouse": "w", "prefix": "tenant", "token.provider": "bear", "token": "token",
-        }, config_required=False)
+        yield server, PaimonCatalog(server.options, config_required=False)
     finally:
         server.shutdown()
         server.server_close()
@@ -294,10 +317,13 @@ def test_semantic_view_status_and_incomplete_responses(transport):
     server.status, server.body = 204, ""
     catalog.delete_semantic_view("db.v")
     server.status, server.body = 303, "private redirect body"
+    server.response_headers["Location"] = "/other"
     with pytest.raises(CatalogError, match="HTTP 303") as error:
         catalog.upsert_semantic_view("db.v", json.dumps(definition))
     assert "private" not in str(error.value)
-    assert len(server.requests) == 3
+    with pytest.raises(CatalogError, match="HTTP 303"):
+        catalog.delete_semantic_view("db.v")
+    assert [request[0] for request in server.requests] == ["POST", "DELETE", "POST", "DELETE"]
     server.status, server.body = 200, {"name": "v", "definition": None}
     with pytest.raises(CatalogError, match="definition must not be null"):
         catalog.get_semantic_view("db.v")
@@ -315,12 +341,121 @@ def test_semantic_view_page_and_validation(transport):
     assert catalog.list_semantic_views_paged("..", 1000, "a+b /") == ([], "keep")
     url = urlsplit(server.requests[0][1])
     assert url.path == "/v1/tenant/databases/%2E%2E/semantic-views"
-    assert parse_qs(url.query) == {"pageToken": ["a+b /"], "maxResults": ["1000"]}
+    assert url.query == "maxResults=1000&pageToken=a%2Bb+%2F"
     server.status, server.body = 404, {"resourceType": "SEMANTIC_VIEW", "resourceName": "v"}
     with pytest.raises(CatalogError) as caught:
         catalog.delete_semantic_view("db.v")
     assert (caught.value.code, caught.value.resource_type) == (404, "SEMANTIC_VIEW")
     assert len(server.requests) == 2
+
+
+@pytest.mark.parametrize("prefix,segment", [("/tenant/", "%2Ftenant%2F"), ("..", "%2E%2E")])
+def test_semantic_view_config_prefix_is_one_opaque_segment(transport, prefix, segment):
+    server, _ = transport
+    server.body = {"overrides": {"prefix": prefix}}
+    catalog = PaimonCatalog(server.options)
+    server.body = {"semanticViews": ["v"]}
+    assert catalog.list_semantic_views_paged("db", page_token="") == (["v"], None)
+    server.body = ""
+    catalog.delete_semantic_view("db.v")
+    path = f"/v1/{segment}/databases/db/semantic-views"
+    assert server.requests[1:] == [("GET", path + "?pageToken=", None), ("DELETE", path + "/v", None)]
+
+
+@pytest.mark.parametrize("database", ["db", "."])
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_semantic_view_compressed_commit_and_error(transport, database, encoding):
+    server, _ = transport
+    catalog = PaimonCatalog({**server.options, "header.Accept-Encoding": encoding}, config_required=False)
+    server.response_headers["Content-Encoding"] = encoding
+    identifier = (database, "v")
+    definition = {"format": "custom", "content": "input"}
+    server.body = {"name": "v", "definition": dict(definition, content="stored")}
+    assert json.loads(catalog.upsert_semantic_view(identifier, json.dumps(definition))) == server.body
+    assert json.loads(catalog.get_semantic_view(identifier)) == server.body
+    server.status, server.body = 404, {"resourceType": "SEMANTIC_VIEW", "resourceName": "v"}
+    with pytest.raises(CatalogError) as caught:
+        catalog.delete_semantic_view(identifier)
+    assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (404, "SEMANTIC_VIEW", "v")
+    assert len(server.requests) == 3
+
+
+def test_semantic_view_reads_and_writes_use_catalog_proxy(transport, monkeypatch):
+    server, _ = transport
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name)
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, server.options["uri"])
+    origin = "http://127.0.0.1:1"
+    catalog = PaimonCatalog(dict(server.options, uri=origin), config_required=False)
+    definition = {"format": "custom", "content": "input"}
+    for db, segment in [("db", "db"), (".", "%2E")]:
+        server.body = {"name": "v", "definition": definition}
+        assert json.loads(catalog.get_semantic_view((db, "v"))) == server.body
+        assert json.loads(catalog.upsert_semantic_view((db, "v"), json.dumps(definition))) == server.body
+        server.body = ""
+        catalog.delete_semantic_view((db, "v"))
+        path = f"{origin}/v1/tenant/databases/{segment}/semantic-views/v"
+        assert [r[1] for r in server.requests[-3:]] == [path] * 3
+
+    tls = PaimonCatalog(dict(server.options, uri="https://127.0.0.1:1"), config_required=False)
+    with pytest.raises(CatalogError):
+        tls.delete_semantic_view((".", "v"))
+    assert server.requests[-1] == ("CONNECT", "127.0.0.1:1", None)
+
+
+@pytest.mark.parametrize("database", ["db", ".."])
+def test_semantic_view_get_redirect_preserves_encoded_segments_and_checks_status(transport, database):
+    server, catalog = transport
+    target = "/v1/tenant/databases/%2E/semantic-views/%2E%2E?revision=2"
+    server.response_headers["Location"] = target
+    view = {"name": "..", "definition": {"format": "yaml", "content": "stored"}}
+    replies = iter([(307, ""), (200, view), (307, ""), (206, view)])
+    server.body = lambda _: next(replies)
+    assert json.loads(catalog.get_semantic_view((database, "v"))) == view
+    assert server.requests[1] == ("GET", target, None)
+    with pytest.raises(CatalogError) as caught:
+        catalog.get_semantic_view((database, "v"))
+    assert caught.value.code == 206
+    assert server.requests[3] == ("GET", target, None)
+
+
+@pytest.mark.parametrize("database", ["db", "."])
+def test_semantic_view_list_checks_status_and_resigns_retries(transport, database):
+    server, _ = transport
+    catalog = PaimonCatalog({
+        **server.options, "token.provider": "dlf", "dlf.region": "cn-hangzhou",
+        "dlf.signing-algorithm": "openapi-v4", "dlf.access-key-id": "test-key",
+        "dlf.access-key-secret": "test-secret",
+    }, config_required=False)
+    page = {"semanticViews": ["v"]}
+    replies = iter([(206, page), (503, ""), (202, page)])
+    server.body = lambda _: next(replies)
+    with pytest.raises(CatalogError) as caught:
+        catalog.list_semantic_views_paged(database)
+    assert caught.value.code == 206
+    assert catalog.list_semantic_views_paged(database, 10, "a+b /") == (["v"], None)
+    assert len(server.requests) == 3
+    assert server.requests[1] == server.requests[2]
+    assert server.requests[1][1].endswith("?maxResults=10&pageToken=a%2Bb+%2F")
+    first, retry = server.headers[1:]
+    assert first["x-acs-action"] == retry["x-acs-action"] == "ListSemanticViews"
+    assert first["x-acs-signature-nonce"] != retry["x-acs-signature-nonce"]
+
+
+@pytest.mark.parametrize("database", ["db", "."])
+def test_semantic_view_only_retries_reads_after_disconnect(transport, database):
+    server, catalog = transport
+    identifier = (database, "v")
+    definition = {"format": "yaml", "content": "input"}
+    view = {"name": "v", "definition": definition}
+    server.body = lambda _: (200, view) if len(server.requests) == 2 else (None, None)
+    assert json.loads(catalog.get_semantic_view(identifier)) == view
+    with pytest.raises(CatalogError):
+        catalog.upsert_semantic_view(identifier, json.dumps(definition))
+    with pytest.raises(CatalogError):
+        catalog.delete_semantic_view(identifier)
+    assert [method for method, _, _ in server.requests] == ["GET", "GET", "POST", "DELETE"]
 
 
 def test_rest_options_token_and_partition_lookups(transport):

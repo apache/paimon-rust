@@ -46,11 +46,7 @@ impl ResourcePaths {
         } else {
             // Encode the prefix, as Java's `ResourcePaths` constructor does: it is
             // server-supplied, and a raw `/`, `?` or `#` would restructure the URL.
-            format!(
-                "/{}/{}",
-                Self::V1,
-                RESTUtil::encode_string(prefix.trim_matches('/'))
-            )
+            format!("/{}/{}", Self::V1, RESTUtil::encode_string(prefix))
         };
         ResourcePaths { base_path }
     }
@@ -384,6 +380,10 @@ mod tests {
 
     #[test]
     fn test_resource_paths_encodes_prefix() {
+        assert_eq!(
+            ResourcePaths::new("/tenant/").databases(),
+            "/v1/%2Ftenant%2F/databases"
+        );
         assert_eq!(
             ResourcePaths::new("clg=paimon").databases(),
             "/v1/clg%3Dpaimon/databases"

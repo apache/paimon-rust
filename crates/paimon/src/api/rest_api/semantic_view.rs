@@ -18,7 +18,7 @@
 //! Semantic views store opaque, format-labelled documents.
 
 use http::Method;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 use super::{HttpClient, Identifier, PagedList, RESTApi};
 use crate::api::management::is_blank;
@@ -106,22 +106,6 @@ impl RESTApi {
             .semantic_view(id.database(), id.object()))
     }
 
-    async fn read_semantic_view<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        params: &[(&str, String)],
-    ) -> Result<T> {
-        if path.split('/').any(|s| matches!(s, "%2E" | "%2E%2E")) {
-            let text = self
-                .client
-                .request_exact(Method::GET, path, params, None)
-                .await?;
-            HttpClient::parse_json(&text)
-        } else {
-            self.client.get(path, Some(params)).await
-        }
-    }
-
     /// Create or replace a semantic view in one request.
     pub async fn upsert_semantic_view(
         &self,
@@ -133,7 +117,7 @@ impl RESTApi {
         let body = serde_json::json!({ "definition": definition }).to_string();
         let text = self
             .client
-            .request_exact(Method::POST, &path, &[], Some(body))
+            .mutate_exact(Method::POST, &path, Some(body))
             .await?;
         if text.trim().is_empty() {
             return Err(invalid_response("Semantic view response body is null"));
@@ -144,7 +128,7 @@ impl RESTApi {
     /// Fetch the complete stored definition.
     pub async fn get_semantic_view(&self, id: &Identifier) -> Result<GetSemanticViewResponse> {
         let path = self.semantic_view_path(id)?;
-        saved_view(self.read_semantic_view(&path, &[]).await?)
+        saved_view(self.client.get_exact(&path, &[]).await?)
     }
 
     /// List one page of visible names with a server-supplied continuation token.
@@ -175,8 +159,7 @@ impl RESTApi {
             params.push((Self::PAGE_TOKEN, token.to_string()));
         }
         let path = self.resource_paths.semantic_views(database);
-        let page: Option<ListSemanticViewsResponse> =
-            self.read_semantic_view(&path, &params).await?;
+        let page: Option<ListSemanticViewsResponse> = self.client.get_exact(&path, &params).await?;
         let page =
             page.ok_or_else(|| invalid_response("Semantic view list response must not be null"))?;
         Ok(PagedList::new(
@@ -189,7 +172,7 @@ impl RESTApi {
     pub async fn delete_semantic_view(&self, id: &Identifier) -> Result<()> {
         let path = self.semantic_view_path(id)?;
         self.client
-            .request_exact(Method::DELETE, &path, &[], None)
+            .mutate_exact(Method::DELETE, &path, None)
             .await?;
         Ok(())
     }
