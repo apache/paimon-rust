@@ -511,6 +511,27 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
     assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
 
 
+def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
+    main, blue, _ = branch_tables
+    assert blue.branch_exists("main")
+    assert blue.list_branches() == ["blue", "empty"]
+    blue.create_branch("sibling", "blue")
+    assert main.branch_exists("sibling")
+    blue.rename_branch("sibling", "renamed")
+    assert not main.branch_exists("sibling")
+    assert main.branch_exists("renamed")
+    blue.fast_forward("renamed")
+    assert blue.latest_snapshot().id() == 1
+    with pytest.raises(ValueError, match="scan.primary-branch"):
+        main.copy({"scan.primary-branch": "renamed"}).drop_branch("renamed")
+    with pytest.raises(ValueError):
+        main.drop_branch("main")
+    with pytest.raises(ValueError):
+        blue.drop_branch("../blue")
+    blue.drop_branch("renamed")
+    assert main.list_branches() == ["blue", "empty"]
+
+
 def test_branch_partition_statistics_are_isolated(branch_tables):
     main, blue, empty = branch_tables
     assert sorted(p["dt"] for p in main.list_partitions()) == ["blue", "main"]

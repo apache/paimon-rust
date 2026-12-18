@@ -36,13 +36,8 @@ const BRANCH_DIR: &str = "branch";
 const BRANCH_PREFIX: &str = "branch-";
 
 impl Table {
-    /// Create a sibling filesystem branch from the current branch's schema or tag.
-    /// Java FileSystemBranchManager uses the source table's metadata managers.
-    pub async fn create_branch(
-        &self,
-        branch_name: &str,
-        from_tag: Option<&str>,
-    ) -> crate::Result<()> {
+    /// Use the loaded filesystem table as the source for branch operations.
+    pub fn filesystem_branch_manager(&self) -> crate::Result<BranchManager> {
         self.schema()
             .core_options()
             .ensure_type_paimon_served(&self.identifier().full_name())?;
@@ -53,14 +48,32 @@ impl Table {
         }
         if self.rest_env().is_some() {
             return Err(crate::Error::Unsupported {
-                message: "Create REST branches through the catalog".into(),
+                message: "Manage REST branches through the catalog".into(),
             });
         }
-        let manager = BranchManager {
+        Ok(BranchManager {
             file_io: self.file_io().clone(),
             table_path: self.location().to_string(),
             source_branch: self.branch().to_string(),
-        };
+        })
+    }
+
+    /// Drop a sibling branch after checking the loaded table's read dependencies.
+    pub async fn drop_branch(&self, name: &str) -> crate::Result<()> {
+        let manager = self.filesystem_branch_manager()?;
+        BranchManager::validate_existing_branch_name(name)?;
+        BranchManager::ensure_branch_deletable(self.schema().options(), name)?;
+        manager.drop_branch(name).await
+    }
+
+    /// Create a sibling filesystem branch from the current branch's schema or tag.
+    /// Java FileSystemBranchManager uses the source table's metadata managers.
+    pub async fn create_branch(
+        &self,
+        branch_name: &str,
+        from_tag: Option<&str>,
+    ) -> crate::Result<()> {
+        let manager = self.filesystem_branch_manager()?;
         BranchManager::validate_branch_name(branch_name)?;
         if manager.branch_exists(branch_name).await? {
             return Err(crate::Error::BranchAlreadyExist {
