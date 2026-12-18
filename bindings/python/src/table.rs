@@ -47,6 +47,10 @@ impl PyTable {
         Self { inner }
     }
 
+    fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
+        paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+    }
+
     fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
         if self.inner.rest_env().is_some() {
             return Err(PyValueError::new_err(
@@ -314,8 +318,13 @@ impl PyTable {
     }
 
     // ---------------- #285: observability ----------------
-    fn latest_snapshot(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
-        let sm = self.inner.snapshot_manager();
+    #[pyo3(signature = (*, branch=None))]
+    fn latest_snapshot(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
         let snap = py.detach(|| {
             runtime()
                 .block_on(sm.get_latest_snapshot())
@@ -324,9 +333,40 @@ impl PyTable {
         Ok(snap.map(PySnapshot::new))
     }
 
-    fn list_snapshots(&self) -> PyResult<Vec<PySnapshot>> {
-        let sm = self.inner.snapshot_manager();
-        let snaps = runtime().block_on(sm.list_all()).map_err(to_py_err)?;
+    #[pyo3(signature = (ids, *, branch=None, max_workers=4))]
+    fn snapshots_by_id(
+        &self,
+        py: Python<'_>,
+        ids: Vec<i64>,
+        branch: Option<&str>,
+        max_workers: usize,
+    ) -> PyResult<Vec<Option<PySnapshot>>> {
+        if max_workers == 0 {
+            return Err(PyValueError::new_err("max_workers must be positive"));
+        }
+        let sm = self.snapshot_manager(branch)?;
+        let snapshots = py
+            .detach(|| runtime().block_on(sm.snapshots_by_id(ids, max_workers)))
+            .map_err(to_py_err)?;
+        Ok(snapshots
+            .into_iter()
+            .map(|snapshot| snapshot.map(PySnapshot::new))
+            .collect())
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_snapshot_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
+        let sm = self.snapshot_manager(branch)?;
+        py.detach(|| runtime().block_on(sm.list_all_ids()))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        let snaps = py
+            .detach(|| runtime().block_on(sm.list_all()))
+            .map_err(to_py_err)?;
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
     }
 
