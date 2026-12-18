@@ -97,7 +97,7 @@ pub(super) fn is_raw_convertible(files: &[DataFileMeta]) -> bool {
 /// is insufficient: all normal files would then be sent to one merge group,
 /// which requires a single shared row-id range.
 fn reader_file_groups(files: &[DataFileMeta]) -> Vec<Vec<DataFileMeta>> {
-    if is_raw_convertible(files) {
+    if files.iter().all(is_data_evolution_normal_file) && is_raw_convertible(files) {
         vec![files.to_vec()]
     } else {
         group_by_overlapping_row_id(files.to_vec())
@@ -376,16 +376,10 @@ impl DataEvolutionReader {
             return false;
         }
 
-        // In an event or creation-time window, dropping a projected vector
-        // during the row-ID prescan can discard rows from an older version.
-        // A normal file fixes the row range, so keep preselection there.
-        let window = CoreOptions::new(&self.table_options)
-            .incremental_or_creation_time_option()
-            .is_some();
-        if splits
-            .iter()
-            .any(|split| (window || split.is_streaming()) && split.has_unanchored_vectors())
-        {
+        // A transported batch split can also contain only column files.
+        // Dropping a projected vector during the prescan can discard rows
+        // from an older version when there is no normal file fixing the range.
+        if splits.iter().any(DataSplit::has_unanchored_vectors) {
             return false;
         }
 
@@ -597,8 +591,6 @@ impl DataEvolutionReader {
             .with_mosaic_prefetch(self.mosaic_prefetch)
             .with_read_timing(self.read_timing.clone());
 
-            let window = CoreOptions::new(&self.table_options)
-                .incremental_or_creation_time_option().is_some();
             'splits: for split in splits {
                 if remaining == Some(0) {
                     break;
@@ -620,9 +612,9 @@ impl DataEvolutionReader {
                     if remaining == Some(0) {
                         break 'splits;
                     }
-                    let column_updates = split.is_streaming() && !files.iter().any(is_data_evolution_normal_file);
+                    let column_updates = !files.iter().any(is_data_evolution_normal_file);
                     if (!column_updates && is_raw_convertible(&files))
-                        || ((column_updates || window) && self.single_data_file_with_vector_marker(&files).await?) {
+                        || (column_updates && self.single_data_file_with_vector_marker(&files).await?) {
                         for file_meta in files {
                             if remaining == Some(0) {
                                 break 'splits;
@@ -772,7 +764,7 @@ impl DataEvolutionReader {
                             }
                         }
                     } else {
-                        let prepared_group = PreparedMergeGroup::new(files, column_updates || window)?;
+                        let prepared_group = PreparedMergeGroup::new(files)?;
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
                         if read_file_index {
@@ -2631,9 +2623,9 @@ struct PreparedMergeGroup {
 }
 
 impl PreparedMergeGroup {
-    fn new(files: Vec<DataFileMeta>, allow_vector_only: bool) -> crate::Result<Self> {
+    fn new(files: Vec<DataFileMeta>) -> crate::Result<Self> {
         let files = normalize_merge_group(files)?;
-        // Normal versions all have one range. Only a column-only window
+        // Normal versions all have one range. A column-only group
         // needs the union of the already grouped, overlapping segments.
         let (first_row_id, logical_row_count) = match files.first() {
             None => (0, 0),
@@ -2643,14 +2635,6 @@ impl PreparedMergeGroup {
                     .expect("validated by normalize_merge_group"),
                 first.row_count,
             ),
-            Some(first) if !allow_vector_only && is_vector_store_file_name(&first.file_name) => {
-                return Err(Error::DataInvalid {
-                    message:
-                        "Field merge split with vector files requires at least one normal data file"
-                            .into(),
-                    source: None,
-                });
-            }
             Some(_) => {
                 let range = column_update_range(&files)?;
                 (range.from(), range.count())
@@ -4540,7 +4524,7 @@ mod tests {
         assert_eq!(groups[1].len(), 2);
         let starts = groups
             .into_iter()
-            .map(|files| PreparedMergeGroup::new(files, false).unwrap().first_row_id)
+            .map(|files| PreparedMergeGroup::new(files).unwrap().first_row_id)
             .collect::<Vec<_>>();
         assert_eq!(starts, [0, 10]);
     }
@@ -4561,11 +4545,13 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_merge_group_rejects_vector_only_split() {
-        // No normal anchor file -> DataInvalid.
-        let files = vec![data_file("v1.vector.parquet", 0, 10, 1, Some(vec!["emb"]))];
-        let err = PreparedMergeGroup::new(files, false);
-        assert!(matches!(err, Err(Error::DataInvalid { .. })));
+    fn test_prepared_merge_group_uses_union_of_vector_ranges() {
+        let group = PreparedMergeGroup::new(vec![
+            data_file("v1.vector.parquet", 7, 10, 1, Some(vec!["emb"])),
+            data_file("v2.vector.parquet", 15, 9, 2, Some(vec!["emb"])),
+        ])
+        .unwrap();
+        assert_eq!((group.first_row_id, group.logical_row_count), (7, 17));
     }
 
     #[test]
@@ -4958,7 +4944,7 @@ mod tests {
             data_file("blob8.blob", 850, 150, 3, Some(vec!["payload"])),
             data_file("blob9.blob", 100, 650, 4, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos: Vec<ResolvedFileInfo> = prepared_group
             .files
             .iter()
@@ -5009,7 +4995,7 @@ mod tests {
             data_file("base-v2.parquet", 0, 4, 2, None),
             data_file("payload.blob", 0, 4, 2, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos = vec![
             resolved_info(vec![1]),
             resolved_info(vec![1]),
@@ -5029,7 +5015,7 @@ mod tests {
     #[test]
     fn test_row_id_pushdown_leaves_missing_columns_for_arrow() {
         let files = vec![data_file("data.parquet", 0, 4, 1, None)];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos = vec![resolved_info(vec![1])];
         let read_type = vec![
             DataField::new(1, "id".to_string(), DataType::Int(IntType::new())),
@@ -5062,7 +5048,7 @@ mod tests {
             data_file("data.parquet", 0, 100, 1, None),
             data_file("payload.blob", 10, 90, 1, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos = vec![resolved_info(vec![1]), resolved_info(vec![2])];
         let read_type = vec![DataField::new(
             1,
@@ -5120,7 +5106,7 @@ mod tests {
                         Some(vec!["payload"]),
                     ),
                 ];
-                let group = PreparedMergeGroup::new(files, false).unwrap();
+                let group = PreparedMergeGroup::new(files).unwrap();
                 let fields = vec![
                     DataField::new(1, "id".into(), DataType::Int(IntType::new())),
                     DataField::new(2, "payload".into(), DataType::Blob(BlobType::new())),
@@ -5143,7 +5129,7 @@ mod tests {
             data_file("data.parquet", 0, 100, 1, None),
             data_file("payload.blob", 0, 101, 1, Some(vec!["payload"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos = vec![resolved_info(vec![1]), resolved_info(vec![2])];
         let read_type = vec![DataField::new(
             1,
@@ -5174,7 +5160,7 @@ mod tests {
             data_file("others.parquet", 0, 3, 1, Some(vec!["id"])),
             data_file("payload.blob", 0, 3, 1, Some(vec!["payload"])),
         ];
-        let group = PreparedMergeGroup::new(files, false).unwrap();
+        let group = PreparedMergeGroup::new(files).unwrap();
         let plan = build_source_plan_with_row_id_pushdown(
             &group,
             &[resolved_info(vec![1]), resolved_info(vec![2])],
@@ -5206,7 +5192,7 @@ mod tests {
             data_file("blob17.blob", 750, 100, 3, Some(vec!["payload2"])),
             data_file("blob18.blob", 850, 150, 3, Some(vec!["payload2"])),
         ];
-        let prepared_group = PreparedMergeGroup::new(files, false).unwrap();
+        let prepared_group = PreparedMergeGroup::new(files).unwrap();
         let file_infos: Vec<ResolvedFileInfo> = prepared_group
             .files
             .iter()
