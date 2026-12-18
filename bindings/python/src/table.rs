@@ -56,6 +56,23 @@ impl PyTable {
         paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
     }
 
+    async fn tag_snapshot(
+        &self,
+        snapshot_id: Option<i64>,
+        snapshot: Option<&PySnapshot>,
+    ) -> paimon::Result<paimon::spec::Snapshot> {
+        match (snapshot_id, snapshot) {
+            (Some(_), Some(_)) => Err(paimon::Error::DataInvalid {
+                message: "Specify only one of snapshot and snapshot_id".into(),
+                source: None,
+            }),
+            (_, Some(snapshot)) => Ok(snapshot.inner.clone()),
+            (_, None) => {
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await
+            }
+        }
+    }
+
     fn filesystem_table(&self) -> PyResult<&paimon::table::Table> {
         if self.inner.rest_env().is_some() {
             return Err(PyValueError::new_err(
@@ -476,12 +493,27 @@ impl PyTable {
         execute(py, self.inner.rollback_to_timestamp(timestamp_millis))
     }
 
+    fn tag_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        execute(py, self.inner.tag_manager().tag_exists(name))
+    }
+
+    /// Return all tag fields, including the local timestamp and fractional retention.
+    fn get_tag_json(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
+        execute(py, self.inner.tag_manager().read_tag_file(name))?
+            .map(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .map(str::to_owned)
+                    .map_err(|err| PyValueError::new_err(format!("Invalid tag metadata: {err}")))
+            })
+            .transpose()
+    }
+
     /// Read the tag names without fetching each snapshot file.
     fn list_tag_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         execute(py, self.inner.tag_manager().list_all_names())
     }
 
-    #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None))]
+    #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None, *, snapshot=None))]
     fn create_tag(
         &self,
         py: Python<'_>,
@@ -489,6 +521,7 @@ impl PyTable {
         snapshot_id: Option<i64>,
         ignore_if_exists: bool,
         time_retained: Option<&str>,
+        snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
         let manager = self.inner.tag_manager();
         execute(py, async {
@@ -501,26 +534,25 @@ impl PyTable {
                     })
                 };
             }
-            let snapshot =
-                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
+            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
             manager
                 .create_with_retention(name, &snapshot, time_retained)
                 .await
         })
     }
 
-    #[pyo3(signature = (name, snapshot_id=None, time_retained=None))]
+    #[pyo3(signature = (name, snapshot_id=None, time_retained=None, *, snapshot=None))]
     fn replace_tag(
         &self,
         py: Python<'_>,
         name: &str,
         snapshot_id: Option<i64>,
         time_retained: Option<&str>,
+        snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
         let manager = self.inner.tag_manager();
         execute(py, async {
-            let snapshot =
-                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await?;
+            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
             manager.replace(name, &snapshot, time_retained).await
         })
     }
