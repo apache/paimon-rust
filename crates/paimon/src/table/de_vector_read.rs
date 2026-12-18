@@ -1240,7 +1240,7 @@ async fn evaluate_batch_vector_search_with_executor(
     }
 
     let deletion_vector_start = timing_enabled.then(Instant::now);
-    let deleted_row_index = if core_options.data_evolution_enabled() {
+    let deleted_row_index = if core_options.deletion_vectors_enabled() {
         match evaluation.table {
             Some(table) => {
                 let ranges = if sources.is_some() {

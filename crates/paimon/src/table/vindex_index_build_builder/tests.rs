@@ -815,19 +815,25 @@ async fn vector_build_with_deletion_vectors_preserves_physical_coverage() {
             );
             // The closest physical vector (row 2) is deleted. Top-K must
             // continue to a live candidate rather than return an empty result.
-            let result = table
-                .new_vector_search_builder()
-                .with_vector_column("embedding")
-                .with_query_vector(vec![1., 1.])
-                .with_limit(1)
-                .with_options(HashMap::from([("ivf.nprobe".into(), "10".into())]))
-                .execute()
-                .await
-                .unwrap();
-            assert_eq!(
-                result.row_ids().unwrap().row_ids,
-                if deleted.len() == 2 { vec![1] } else { vec![] }
-            );
+            for data_evolution in [true, false] {
+                let view = table.copy_with_options(HashMap::from([(
+                    "data-evolution.enabled".into(),
+                    data_evolution.to_string(),
+                )]));
+                let result = view
+                    .new_vector_search_builder()
+                    .with_vector_column("embedding")
+                    .with_query_vector(vec![1., 1.])
+                    .with_limit(1)
+                    .with_options(HashMap::from([("ivf.nprobe".into(), "10".into())]))
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result.row_ids().unwrap().row_ids,
+                    if deleted.len() == 2 { vec![1] } else { vec![] }
+                );
+            }
             assert!(builder.build().await.unwrap().is_empty());
 
             write_vectors(&table, vec![5, 6], vec![vec![3., 3.], vec![4., 4.]]).await;

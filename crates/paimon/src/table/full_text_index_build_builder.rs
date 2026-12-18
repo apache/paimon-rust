@@ -91,7 +91,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             })?;
 
         let table_core_options = CoreOptions::new(self.table.schema().options());
-        validate_table_options(self.table, &table_core_options)?;
+        super::global_index_build_common::validate_build_table(self.table)?;
 
         // Java reads the shard size from the table options merged with the
         // procedure options.
@@ -193,6 +193,8 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         index_field_id: i32,
         index_meta: &[u8],
     ) -> Result<Option<IndexFileMeta>> {
+        // Match GlobalIndexBuilderUtils. The index covers physical row IDs,
+        // so omit deletion files here and apply them at the query snapshot.
         let split = DataSplitBuilder::new()
             .with_snapshot(shard.snapshot_id)
             .with_partition(shard.partition.clone())
@@ -247,18 +249,6 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         })
         .await
     }
-}
-
-fn validate_table_options(table: &Table, core_options: &CoreOptions) -> Result<()> {
-    super::global_index_build_common::validate_build_table(table)?;
-    if core_options.deletion_vectors_enabled() {
-        return Err(Error::Unsupported {
-            message:
-                "Full-text index build does not support tables with deletion-vectors.enabled=true"
-                    .to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// Java `NativeFullTextGlobalIndexWriter` accepts only character strings.
