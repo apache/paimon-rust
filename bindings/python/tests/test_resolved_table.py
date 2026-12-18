@@ -23,7 +23,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext, Table
+from pypaimon_rust import PaimonCatalog, Table
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture
@@ -261,7 +262,7 @@ def test_resolved_rest_response_uses_snapshot_owner_and_refreshes_managed_tokens
             },
         )
         assert table.branch() == expected_branch
-        assert table.rest_table_uuid() == 'table-uuid'
+        assert table.uuid() == 'table-uuid'
         builder = table.new_batch_write_builder()
         builder.new_write().close()
         builder.new_commit().close()

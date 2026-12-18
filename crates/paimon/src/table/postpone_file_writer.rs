@@ -280,7 +280,9 @@ impl PostponeFileWriter {
         );
         let location = self.paths.new_path(&file_name)?;
         let bucket_dir = location.parent();
-        self.file_io.mkdirs(&format!("{bucket_dir}/")).await?;
+        self.file_io
+            .mkdirs_for_write(&format!("{bucket_dir}/"))
+            .await?;
         let physical_schema = build_physical_schema(&user_schema);
         let file_path = location.path.clone();
         self.created_paths.push(file_path.clone());
@@ -308,8 +310,13 @@ impl PostponeFileWriter {
             &self.config.file_compression,
             self.config.file_compression_zstd_level,
             None,
-            None,
-            None,
+            self.config
+                .file_format
+                .eq_ignore_ascii_case("orc")
+                .then_some(self.config.value_fields.as_slice()),
+            (self.config.file_format.eq_ignore_ascii_case("vortex")
+                || self.config.file_format.eq_ignore_ascii_case("orc"))
+            .then_some(&self.config.table_options),
         )
         .await?;
         self.current_writer = Some(with_write_resources(writer, self.resources.as_ref()));

@@ -15,13 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
+import os
 import shutil
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.fixture
@@ -51,6 +54,94 @@ def branch_tables(tmp_path):
     return main, catalog.get_table("bdb.t$branch_blue"), catalog.get_table("bdb.t$branch_empty")
 
 
+@pytest.mark.parametrize("by_name", [True, False])
+def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_tables, by_name):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    main.create_tag("restore", 1, time_retained="1 d")
+    tag = root / "tag" / "tag-restore"
+    saved = json.loads(tag.read_text())
+    saved.update(operation="WRITE", refreshState={"sourceSnapshots": {"db.orders": 3}})
+    tag.write_text(json.dumps(saved))
+    (root / "snapshot" / "snapshot-1").unlink()
+    (root / "snapshot" / "EARLIEST").write_text("2")
+    (root / "changelog").mkdir()
+    shutil.copy(root / "snapshot" / "snapshot-2", root / "changelog" / "changelog-2")
+    # Simulate an earlier attempt which moved LATEST but failed to delete a snapshot.
+    (root / "snapshot" / "LATEST").write_text("1")
+    main.rollback_to(Instant.tag("restore") if by_name else Instant.snapshot(1))
+    assert main.latest_snapshot().id() == 1
+    assert main.list_snapshot_ids() == [1]
+    assert main.list_tag_names() == ["restore"]
+    assert (root / "snapshot" / "EARLIEST").read_text() == "1"
+    del saved["tagCreateTime"], saved["tagTimeRetained"]
+    assert json.loads((root / "snapshot" / "snapshot-1").read_text()) == saved
+    assert (root / "changelog" / "LATEST").read_text() == "-1"
+    assert not (root / "changelog" / "changelog-2").exists()
+    assert blue.list_tag_names() == ["blue"]
+    assert blue.latest_snapshot().id() == 1
+
+
+def test_branch_rollback_only_cleans_selected_branch(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    branch = root / "branch" / "branch-blue"
+    shutil.copy(root / "snapshot" / "snapshot-2", branch / "snapshot" / "snapshot-2")
+    for target in (Instant.snapshot(3), Instant.tag("main")):
+        with pytest.raises(CatalogError) as missing:
+            blue.rollback_to(target)
+        assert missing.value.code == 404
+        assert blue.list_snapshot_ids() == [1, 2]
+    blue.rollback_to(Instant.snapshot(1))
+    assert blue.list_snapshot_ids() == [1]
+    assert main.latest_snapshot().id() == 2
+    assert main.list_tag_names() == ["main"]
+
+
+def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads((root / "schema" / "schema-0").read_text())
+    schema.update(id=3, comment="latest")
+    (root / "schema" / "schema-3").write_text(json.dumps(schema))
+    for path in (str(root), root.as_uri()):
+        table = Table.from_path(path, options={})
+        assert table.schema().comment() == "latest"
+        assert table.latest_snapshot().id() == 2
+        assert table.get_schema(0) is not None
+        assert table.latest_snapshot(branch="blue").id() == 1
+    with pytest.raises(ValueError, match="No schema found"):
+        Table.from_path(str(tmp_path / "missing"))
+    (root / "schema" / "schema-4").write_text("{")
+    with pytest.raises(ValueError, match="parse schema"):
+        Table.from_path(str(root))
+
+
+def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    root = tmp_path / "with space"
+    literal = tmp_path / "with%20space"
+    shutil.copytree(main.location(), root)
+    (literal / "schema").mkdir(parents=True)
+    shutil.copy(root / "schema" / "schema-0", literal / "schema" / "schema-0")
+
+    assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
+    assert Table.from_path(str(literal)).latest_snapshot() is None
+    assert Table.from_path(literal.as_uri()).latest_snapshot() is None
+
+
+def test_table_from_path_reads_typed_options_from_python(branch_tables):
+    main, _, _ = branch_tables
+    path = Path(main.location()) / "schema" / "schema-0"
+    schema = json.loads(path.read_text())
+    schema["options"].update({"bucket": -1, "snapshot.ignore-empty-commit": False})
+    path.write_text(json.dumps(schema))
+    table = Table.from_path(main.location())
+    for stored in (table.schema(), table.get_schema(0)):
+        assert stored.options()["bucket"] == "-1"
+        assert stored.options()["snapshot.ignore-empty-commit"] == "false"
+
+
 def test_branch_identity_and_read(branch_tables):
     main, blue, empty = branch_tables
     assert main.branch() == "main"
@@ -64,20 +155,146 @@ def test_branch_identity_and_read(branch_tables):
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
 
 
+def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads((root / "schema" / "schema-0").read_text())
+    schema.update(id=3, comment="blue schema")
+    version = root / "branch" / "branch-blue" / "schema" / "schema-3"
+    version.write_text(json.dumps(schema))
+    assert main.list_schema_ids() == [0]
+    assert main.get_schema(3) is None
+    assert main.list_schema_ids(branch="blue") == [0, 3]
+    assert main.latest_schema(branch="blue").comment() == "blue schema"
+    assert blue.get_schema(3, branch="main") is None
+    assert [json.loads(s.to_json())["id"] for s in blue.list_schemas()] == [0, 3]
+    assert blue.get_schema(3).comment() == "blue schema"
+    version.unlink()
+    assert blue.get_schema(3).comment() == "blue schema"
+    assert blue.list_schema_ids() == [0]
+    version.with_name("schema-4").write_text("{")
+    with pytest.raises(ValueError, match="parse schema"):
+        blue.get_schema(4)
+    with pytest.raises(ValueError):
+        blue.list_schema_ids(branch="blue/")
+
+
+def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = root / "schema" / "schema-0"
+    os.utime(schema, (1700000000, 1700000000))
+    assert main.uuid() == "bdb.t.1700000000000"
+    branch = root / "branch" / "branch-blue" / "schema"
+    schema = branch / "schema-0"
+    schema.rename(branch / "schema-3")
+    os.utime(branch / "schema-3", (1700000123, 1700000123))
+    assert blue.uuid() == "bdb.t$branch_blue.1700000123000"
+
+
 def test_branch_snapshots_are_isolated(branch_tables):
     main, blue, empty = branch_tables
     assert main.latest_snapshot().id() == 2
     assert blue.latest_snapshot().id() == 1
+    assert blue.latest_snapshot(branch="main").id() == 2
+    assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
     assert [s.id() for s in main.list_snapshots()] == [2, 1]
     assert [s.id() for s in blue.list_snapshots()] == [1]
     assert empty.list_snapshots() == []
 
 
+def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
+    main, blue, empty = branch_tables
+    assert main.snapshot_for_scan({}) is None
+    main.create_tag("2", 1)
+    assert main.snapshot_for_scan({"scan.version": "2"}).id() == 1
+    assert main.snapshot_for_scan({"scan.snapshot-id": "2"}).id() == 2
+    assert blue.snapshot_for_scan({"scan.tag-name": "blue"}).id() == 1
+    first = main.earliest_snapshot().commit_time_ms()
+    assert main.snapshot_for_scan({"scan.creation-time-millis": str(first)}).id() == 1
+    assert main.snapshot_for_scan({"scan.file-creation-time-millis": str(first)}).id() == 2
+    assert empty.snapshot_for_scan({"scan.creation-time-millis": str(first)}) is None
+    with pytest.raises(ValueError):
+        main.snapshot_for_scan({"scan.version": "2", "scan.snapshot-id": "1"})
+    with pytest.raises(ValueError):
+        main.snapshot_for_scan({"scan.creation-time-millis": str(first), "scan.watermark": "1"})
+    for conflict in ({"scan.mode": "latest"}, {"incremental-between": "1,2"}):
+        with pytest.raises(ValueError, match="cannot be used with"):
+            main.snapshot_for_scan({"scan.snapshot-id": "1", **conflict})
+    assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
+
+
+def test_branch_history_boundaries(branch_tables):
+    main, blue, empty = branch_tables
+    first = main.earliest_snapshot()
+    assert first.id() == 1
+    # Java always tries the first ID. The stop ID only bounds retries.
+    assert main.earliest_snapshot(stop_id=0).id() == 1
+    assert blue.earliest_snapshot(branch="main").id() == 1
+    ts = first.commit_time_ms()
+    assert main.earlier_or_equal_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts - 1) is None
+    assert main.earlier_than_time_millis(ts) == 0
+    after = main.latest_snapshot().commit_time_ms() + 1
+    assert main.earlier_or_equal_time_millis(after).id() == 2
+    assert main.earlier_or_equal_time_millis(after, branch="blue").id() == 1
+    assert blue.earlier_than_time_millis(after) == 1
+    assert main.later_or_equal_watermark(1) is None
+    assert empty.earliest_snapshot() is None
+    assert empty.earlier_than_time_millis(ts) is None
+    assert empty.earlier_or_equal_time_millis(ts) is None
+    assert empty.later_or_equal_watermark(1) is None
+
+
+def test_history_excludes_snapshots_before_fast_forward_boundary(branch_tables):
+    main, _, _ = branch_tables
+    snapshots = Path(main.location()) / "snapshot"
+    # A replacement fast-forward moves EARLIEST but keeps older files on disk.
+    for snapshot_id in (1, 2):
+        path = snapshots / f"snapshot-{snapshot_id}"
+        snapshot = json.loads(path.read_text())
+        snapshot.update(timeMillis=1000 * snapshot_id, watermark=10 * snapshot_id)
+        path.write_text(json.dumps(snapshot))
+    (snapshots / "EARLIEST").write_text("2")
+
+    assert main.earliest_snapshot().id() == 2
+    assert main.earlier_or_equal_time_millis(1500) is None
+    assert main.earlier_than_time_millis(1500) is None
+    assert main.earlier_than_time_millis(2000) == 1
+    assert main.later_or_equal_watermark(10).id() == 2
+
+
+@pytest.mark.parametrize("method,args", [
+    ("latest_snapshot", ()),
+    ("earliest_snapshot", ()),
+    ("earlier_or_equal_time_millis", (1,)),
+    ("earlier_than_time_millis", (1,)),
+    ("later_or_equal_watermark", (1,)),
+    ("list_snapshot_ids", ()),
+    ("list_snapshots", ()),
+    ("snapshots_by_id", ([1],)),
+])
+def test_snapshot_lookups_reject_invalid_branch(branch_tables, method, args):
+    _, blue, _ = branch_tables
+    lookup = getattr(blue, method)
+    # A trailing slash can alias blue, and a blank override can select main.
+    for branch in ("blue/", "blue\\", "", "  ", ".", "..", "blue\n"):
+        with pytest.raises(ValueError, match="branch name"):
+            lookup(*args, branch=branch)
+
+
 @pytest.mark.parametrize("branch", ["blue", "empty"])
-def test_branch_write_commit_keeps_main_history(branch_tables, branch):
+@pytest.mark.parametrize("restore", [False, True])
+def test_branch_write_commit_keeps_main_history(tmp_path, branch_tables, branch, restore):
     main, blue, empty = branch_tables
     table = {"blue": blue, "empty": empty}[branch]
+    if restore:
+        catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+        table = catalog.table_from_resolved_schema(
+            f"bdb.t$branch_{branch}", table.location(), table.schema_json()
+        )
+        assert (table.identifier(), table.branch()) == ("bdb.t", branch)
     root = Path(main.location())
     main_snapshots = {
         path.name: path.read_bytes() for path in (root / "snapshot").iterdir()
@@ -108,6 +325,145 @@ def test_branch_write_commit_keeps_main_history(branch_tables, branch):
         assert blue.latest_snapshot().id() == 1
 
 
+def test_fast_forward_replaces_cached_metadata_and_preserves_source(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path), "local-cache.enabled": "true"})
+    main = catalog.get_table("bdb.t")
+    assert main.latest_snapshot().id() == 2
+    builder = blue.new_batch_write_builder()
+    writer, committer = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch(
+            [[3], ["branch"]], schema=pa.schema([("id", pa.int32()), ("dt", pa.string())])
+        ))
+        committer.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        committer.close()
+    blue.create_tag("release", 2, time_retained="1 d")
+    root = Path(main.location())
+    branch = root / "branch" / "branch-blue"
+    # The source and destination now have different commits at snapshot 2.
+    (branch / "snapshot" / "LATEST").write_text("1")
+    catalog.fast_forward("bdb.t", "blue")
+    assert main.latest_snapshot().uuid() == blue.latest_snapshot().uuid()
+    assert main.list_tag_names() == ["blue", "release"]
+    assert (root / "tag" / "tag-release").read_bytes() == (branch / "tag" / "tag-release").read_bytes()
+    assert (root / "snapshot" / "LATEST").read_text() == "2"
+    assert (root / "snapshot" / "EARLIEST").read_text() == "1"
+    for table in (catalog.get_table("bdb.t"), blue):
+        reader = table.new_read_builder()
+        batches = reader.new_read().read(reader.new_scan().plan().splits())
+        assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == [1, 3]
+    # Once the target is a prefix, retries preserve its own tags.
+    main.create_tag("local", 2)
+    catalog.fast_forward("bdb.t", "blue")
+    assert "local" in main.list_tag_names()
+
+
+def test_fast_forward_rejects_gaps_before_changing_current_branch(tmp_path, branch_tables):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    snapshots = Path(blue.location()) / "branch" / "branch-blue" / "snapshot"
+    third = json.loads((snapshots / "snapshot-1").read_text())
+    (snapshots / "snapshot-3").write_text(json.dumps(dict(third, id=3)))
+    with pytest.raises(CatalogError, match="Missing snapshot"):
+        catalog.fast_forward("bdb.t", "blue")
+    assert main.latest_snapshot().id() == 2
+    assert main.list_tag_names() == ["main"]
+
+
+def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    args = blue.location(), blue.schema_json()
+    name = "t.with.dots$branch_blue"
+    for restore in (
+        lambda **kw: catalog.table_from_resolved_schema(("b.db", name), *args, **kw),
+        lambda **kw: Table.from_resolved_schema(*args, database="b.db", table=name, **kw),
+    ):
+        for kwargs in ({}, {"branch": "blue"}):
+            table = restore(**kwargs)
+            assert (table.identifier(), table.branch()) == ("b.db.t.with.dots", "blue")
+            assert table.latest_snapshot().id() == 1
+        for branch in ("main", "other"):
+            with pytest.raises(ValueError, match="conflicts"):
+                restore(branch=branch)
+    with pytest.raises(ValueError, match="system-table"):
+        catalog.table_from_resolved_schema("bdb.t$branch_blue$snapshots", *args)
+
+
+def test_table_tag_metadata_preserves_the_supplied_snapshot_and_ttl(branch_tables):
+    main, blue, _ = branch_tables
+    assert not blue.tag_exists("release")
+    assert blue.get_tag_json("release") is None
+    path = Path(blue.location()) / "branch" / "branch-blue"
+    source = path / "snapshot" / "snapshot-1"
+    metadata = json.loads(source.read_text())
+    metadata.update(operation="WRITE", refreshState={"sourceSnapshots": {"db.orders": 3, "db.items": 0}})
+    source.write_text(json.dumps(metadata))
+    first = blue.latest_snapshot()
+    source.unlink()
+    (path / "tag" / "tag-blue").unlink()
+    blue.create_tag("release", snapshot=first, time_retained="1500 microseconds")
+    assert blue.tag_exists("release")
+    assert not main.tag_exists("release")
+    payload = json.loads(blue.get_tag_json("release"))
+    assert payload.pop("tagTimeRetained") == 0.0015
+    assert payload.pop("tagCreateTime")
+    assert payload == metadata
+    blue.replace_tag("release", snapshot=first)
+    assert json.loads(blue.get_tag_json("release")) == metadata
+    with pytest.raises((CatalogError, ValueError), match="only one"):
+        blue.replace_tag("release", 1, snapshot=first)
+    blue.rollback_to(Instant.tag("release"))
+    assert json.loads(source.read_text()) == metadata
+
+
+@pytest.mark.parametrize("mode", ["process-time", "watermark"])
+def test_auto_tag_is_unique_per_snapshot_on_each_branch(branch_tables, mode):
+    main, blue, _ = branch_tables
+    options = {"tag.automatic-creation": mode}
+    main, blue = main.copy(options), blue.copy(options)
+    first, second = main.snapshots_by_id([1, 2])
+    main.create_tag("2024-02-28", snapshot=first)
+    main.create_tag("2024-02-28", snapshot=first, ignore_if_exists=True)
+    main.create_tag("manual", snapshot=first)
+    blue.create_tag("2024-02-29", snapshot=blue.latest_snapshot())
+    conflict = "Snapshot 1 is already auto-tagged with [2024-02-28]."
+    with pytest.raises(CatalogError) as error:
+        main.create_tag("2024-02-29", snapshot=first)
+    assert error.value.message == conflict
+    assert not main.tag_exists("2024-02-29")
+
+    main.create_tag("2024-02-29", snapshot=second, time_retained="1 d")
+    before = main.get_tag_json("2024-02-29")
+    with pytest.raises(CatalogError) as error:
+        main.replace_tag("2024-02-29", snapshot=first)
+    assert error.value.message == conflict
+    assert main.get_tag_json("2024-02-29") == before
+    main.delete_tag("2024-02-28")
+    main.replace_tag("2024-02-29", snapshot=first)
+    assert json.loads(main.get_tag_json("2024-02-29"))["id"] == first.id()
+
+
+def test_table_tags_use_retained_snapshots_on_the_same_branch(branch_tables):
+    _, blue, _ = branch_tables
+    path = Path(blue.location()) / "branch" / "branch-blue" / "snapshot" / "snapshot-1"
+    path.write_text("invalid")
+    with pytest.raises(CatalogError, match="snapshot JSON invalid"):
+        blue.create_tag("copy", 1)
+    path.unlink()
+    blue.create_tag("copy", 1)
+    blue.replace_tag("copy", 1)
+    # Snapshot 2 is retained on main only.
+    with pytest.raises(CatalogError) as missing:
+        blue.replace_tag("copy", 2)
+    error = missing.value
+    assert (error.code, error.resource_type, error.resource_name) == (404, "SNAPSHOT", "2")
+    assert [(t.name(), t.snapshot_id()) for t in blue.list_tags()] == [("blue", 1), ("copy", 1)]
+
+
 def test_branch_tags_are_isolated(branch_tables):
     main, blue, empty = branch_tables
     assert [(t.name(), t.snapshot_id()) for t in main.list_tags()] == [("main", 2)]
@@ -119,6 +475,34 @@ def test_branch_tags_are_isolated(branch_tables):
         blue.new_read_builder({"scan.tag-name": "main"}).new_scan()
 
 
+def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, branch_tables):
+    _, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    for name in ("１２３", "١٢٣"):
+        with pytest.raises(CatalogError, match="pure numeric") as error:
+            blue.create_branch(name, from_tag="blue")
+        assert error.value.code == 400
+    assert catalog.list_branches("bdb.t") == ["blue", "empty"]
+    blue.create_branch("dev１２３", from_tag="blue")
+    assert catalog.get_table("bdb.t$branch_dev１２３").latest_snapshot().id() == 1
+
+
+def test_legacy_numeric_branches_remain_usable(tmp_path, branch_tables):
+    main, _, empty = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    branches = Path(main.location()) / "branch"
+    # Older Rust versions accepted non-ASCII decimal digits in numeric names.
+    for name in ("１２３", "١٢٣"):
+        shutil.copytree(branches / "branch-blue", branches / ("branch-" + name))
+    catalog.fast_forward("bdb.t$branch_empty", "１２３")
+    assert empty.latest_snapshot().id() == 1
+    with pytest.raises(CatalogError, match="pure numeric"):
+        main.rename_branch("１２３", "４５６")
+    main.rename_branch("１２３", "renamed")
+    catalog.drop_branch("bdb.t", "١٢٣")
+    assert catalog.list_branches("bdb.t") == ["blue", "empty", "renamed"]
+
+
 @pytest.mark.parametrize("suffix", [
     "$branch_missing", "$branch_", "$branch_../escape", "$snapshots", "$branch_blue$snapshots",
 ])
@@ -127,6 +511,108 @@ def test_invalid_branch_and_system_table_identifiers_do_not_read_main(branch_tab
     catalog = PaimonCatalog({"warehouse": str(Path(main.location()).parent.parent)})
     with pytest.raises(ValueError):
         catalog.get_table("bdb.t" + suffix)
+
+
+def test_consumer_manager_is_branch_local_and_expires_by_file_time(branch_tables):
+    main, blue, _ = branch_tables
+    manager = main.consumer_manager()
+    manager.expire(1000000)
+    assert manager.get("a") is None
+    assert manager.min_next_snapshot() is None
+    manager.reset("a", 3)
+    manager.reset("ab", 2)
+    blue.consumer_manager().reset("a", 5)
+    assert main.consumer_manager(branch="blue").get("a") == 5
+    assert blue.consumer_manager(branch="main").list_all() == {"a": 3, "ab": 2}
+    assert manager.min_next_snapshot() == 2
+    manager.clear("a.*", "a")
+    assert manager.list_all_ids() == ["a"]
+    directory = Path(main.location()) / "consumer"
+    (directory / "consumer-bad").write_text("{")
+    (directory / "other").touch()
+    assert manager.list_all_ids() == ["a", "bad"]
+    for name in ("consumer-bad", "other"):
+        os.utime(directory / name, (1000, 1000))
+    manager.expire(1000000)
+    assert manager.list_all_ids() == ["a", "bad"]
+    manager.expire(1000001)
+    assert manager.list_all() == {"a": 3}
+    assert (directory / "other").exists()
+    manager.delete("a")
+    assert manager.list_all_ids() == []
+    assert blue.consumer_manager().get("a") == 5
+    with pytest.raises(ValueError):
+        main.consumer_manager(branch="blue/")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires distinct filenames ending in a space")
+def test_consumer_expiry_distinguishes_trailing_spaces(branch_tables):
+    main, _, _ = branch_tables
+    manager = main.consumer_manager()
+    manager.reset("job", 12)
+    directory = Path(main.location()) / "consumer"
+    # Java can write both IDs. Only the file with a trailing space is old.
+    old = directory / "consumer-job "
+    old.write_text('{"nextSnapshot":2}')
+    os.utime(old, (1000, 1000))
+    manager.expire(1000000)
+    assert old.exists()
+    manager.expire(1000001)
+    assert manager.get("job") == 12
+    assert not old.exists()
+    assert manager.list_all_ids() == ["job"]
+
+
+def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
+    # Java's filesystem catalog returns every partition in a single page.
+    assert token is None
+    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
+    part, = json.loads(rows)
+    assert part["spec"] == {"dt": "blue"}
+    assert part["recordCount"] == part["fileCount"] == 1
+    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
+
+
+def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
+    main, blue, _ = branch_tables
+    assert blue.branch_exists("main")
+    for name in ("", "  "):
+        assert not blue.branch_exists(name)
+        with pytest.raises(ValueError, match="blank"):
+            blue.create_branch(name)
+    assert blue.list_branches() == ["blue", "empty"]
+    blue.create_branch("sibling", "blue")
+    assert main.branch_exists("sibling")
+    blue.rename_branch("sibling", "renamed")
+    assert not main.branch_exists("sibling")
+    assert main.branch_exists("renamed")
+    blue.fast_forward("renamed")
+    assert blue.latest_snapshot().id() == 1
+    with pytest.raises(ValueError, match="scan.primary-branch"):
+        main.copy({"scan.primary-branch": "renamed"}).drop_branch("renamed")
+    with pytest.raises(ValueError):
+        main.drop_branch("main")
+    with pytest.raises(ValueError):
+        blue.drop_branch("../blue")
+    blue.drop_branch("renamed")
+    assert main.list_branches() == ["blue", "empty"]
+
+
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_drop_branch_checks_latest_main_options(tmp_path, branch_tables, key):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t", json.dumps([dict(action="setOption", key=key, value="empty")]))
+    for table in (main, blue):
+        with pytest.raises(ValueError, match=key):
+            table.drop_branch("empty")
+    assert main.branch_exists("empty")
+    catalog.alter_table("bdb.t", json.dumps([dict(action="removeOption", key=key)]))
+    blue.drop_branch("empty")
+    assert not main.branch_exists("empty")
 
 
 def test_branch_partition_statistics_are_isolated(branch_tables):

@@ -402,17 +402,10 @@ impl BufferedPostponeBucketPlanner {
     }
 
     pub(super) fn add(&mut self, batch: RecordBatch) -> Result<Option<RecordBatch>> {
-        // Normalization appends _VALUE_KIND to PK batches. Statistics describe
-        // the logical row while the buffered write retains the event column.
-        let logical_indices = batch
-            .schema()
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| {
-                (field.name() != crate::spec::VALUE_KIND_FIELD_NAME).then_some(index)
-            })
-            .collect::<Vec<_>>();
+        // Normalization expands projections into table order, then appends
+        // _SPARSE_UPDATE (when enabled) and _VALUE_KIND. Size only the logical
+        // row and keep both metadata columns in the batches routed below.
+        let logical_indices = (0..self.planner.fields.len()).collect::<Vec<_>>();
         let logical = batch
             .project(&logical_indices)
             .map_err(|error| data_invalid(error.to_string()))?;
@@ -1277,6 +1270,47 @@ mod tests {
                 .column_by_name(crate::spec::VALUE_KIND_FIELD_NAME)
                 .unwrap(),
             &expected_kinds
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_buckets_preserve_sparse_projections_and_size_logical_rows() {
+        let io = test_file_io();
+        let path = "memory:/buffered_postpone_sparse";
+        setup_dirs(&io, path).await;
+        let schema = crate::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "-2")
+            .option("merge-engine", "sparse-update")
+            // Two logical rows with two INT fields occupy 48 bytes in BinaryRow.
+            .option("postpone.target-size-per-bucket", "48 b")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            io,
+            crate::catalog::Identifier::new("default", "buffered_postpone_sparse"),
+            path.to_string(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        let builder = table.new_postpone_fixed_bucket_write_builder().unwrap();
+        let mut writer = builder.new_write().unwrap();
+        let batch = make_batch(vec![1], vec![42]);
+        writer.write_arrow_batch(&batch).await.unwrap();
+        writer.with_write_type(vec!["id".into()]).unwrap();
+        writer
+            .write_arrow_batch(&batch.project(&[0]).unwrap())
+            .await
+            .unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].total_buckets, Some(1));
+        builder.new_commit().commit(messages).await.unwrap();
+        assert_eq!(
+            crate::table::table_write::tests::read_id_value_rows(&table).await,
+            vec![(1, 42)]
         );
     }
 

@@ -21,6 +21,7 @@ use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::{
     create_format_reader_with_budget, FormatReadFields, MosaicPrefetchOptions,
 };
+use crate::arrow::nested_evolution::projected_source_fields;
 use crate::arrow::schema_evolution::{create_index_mapping, NULL_FIELD_INDEX};
 use crate::arrow::ReadBudget;
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
@@ -106,13 +107,6 @@ struct TimedFileRead {
 
 #[async_trait::async_trait]
 impl FileRead for TimedFileRead {
-    async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-        let start = Instant::now();
-        let result = self.inner.check_shared_metadata_access().await;
-        self.timing.add_file_read(start.elapsed());
-        result
-    }
-
     async fn read(&self, range: Range<u64>) -> crate::Result<bytes::Bytes> {
         let start = Instant::now();
         let result = self.inner.read(range).await;
@@ -126,10 +120,6 @@ impl FileRead for TimedFileRead {
 
     fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
         self.inner.file_format_metadata_cache()
-    }
-
-    fn blob_index_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        self.inner.blob_index_cache()
     }
 }
 
@@ -582,7 +572,7 @@ impl DataFileReader {
         }
 
         let output_read_type = self.read_type.clone();
-        let output_schema = crate::arrow::build_read_arrow_schema(&output_read_type)?;
+        let output_schema = crate::arrow::build_target_arrow_schema(&output_read_type)?;
         let mut read_type = output_read_type.clone();
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
@@ -703,10 +693,28 @@ impl DataFileReader {
         let mosaic_prefetch = self.mosaic_prefetch;
         let read_timing = self.read_timing.clone();
 
-        let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         // What the reader is asked for.
-        let projected_read_fields =
+        let mut projected_read_fields =
             read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
+        // A normal file prefix may also contain ".vector.". Only omit
+        // the sequence for a physical projection of dedicated vector fields.
+        let dedicated_vector = super::source::is_vector_store_file_name(&file_meta.file_name)
+            && file_meta.write_cols.is_some()
+            && data_schema_fields
+                .iter()
+                .all(|field| matches!(field.data_type(), crate::spec::DataType::Vector(_)));
+        if row_tracking_enabled
+            && (dedicated_vector
+                || super::dedicated_format_file_writer::is_blob_or_video_file_name(
+                    &file_meta.file_name,
+                ))
+        {
+            // Dedicated files carry the sequence in their metadata. Do not
+            // bind a synthetic field to a Vortex physical projection.
+            projected_read_fields
+                .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
+        }
         let path_to_read = split.data_file_path(&file_meta);
         let configured_reader = create_format_reader_with_budget(
             &path_to_read,
@@ -1011,7 +1019,7 @@ impl DataFileReader {
         let table_options = Arc::clone(&self.table_options);
         let mosaic_prefetch = self.mosaic_prefetch;
 
-        let target_schema = crate::arrow::build_read_arrow_schema(&read_type)?;
+        let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields = self.physical_data_fields(&file_meta, &file_fields, None)?;
         // What the reader is asked for.
@@ -1095,6 +1103,21 @@ impl DataFileReader {
         }
         .boxed())
     }
+}
+
+/// Filtering may have masked a column or marked a BLOB as resolved. Preserve
+/// those fields as-is unless the projection narrows a ROW to fewer children.
+pub(super) fn projected_schema(
+    target: &arrow_schema::SchemaRef,
+    batch: &RecordBatch,
+) -> arrow_schema::SchemaRef {
+    let mut fields = target.fields().to_vec();
+    for (field, input) in fields.iter_mut().zip(batch.schema_ref().fields()) {
+        if field.name() == input.name() && field.data_type() == input.data_type() {
+            *field = input.clone();
+        }
+    }
+    Arc::new(arrow_schema::Schema::new(fields))
 }
 
 /// Restore an output projection after reading complete predicate ROW inputs.
@@ -1281,51 +1304,6 @@ fn row_tracking_sequence_column(
                 .map_or(max_sequence_number, |array| array.value(index))
         },
     ))))
-}
-
-/// Fallback formats decode complete roots. Keep the decoder's actual types,
-/// but do not resurrect descendants omitted by Java-compatible schema pruning.
-fn projected_source_fields(decoded: &[DataField], projected: &[DataField]) -> Vec<DataField> {
-    decoded
-        .iter()
-        .filter_map(|source| {
-            let projected = projected.iter().find(|field| field.id() == source.id())?;
-            Some(source.clone().with_data_type(projected_source_type(
-                source.data_type(),
-                projected.data_type(),
-            )))
-        })
-        .collect()
-}
-
-fn projected_source_type(decoded: &DataType, projected: &DataType) -> DataType {
-    // Synthetic ROW children describe extraction instructions, not physical
-    // field IDs. Reconciliation must see the decoder's VARIANT/MAP context.
-    if is_variant_extraction_row_type(projected) {
-        return decoded.clone();
-    }
-    match (decoded, projected) {
-        (DataType::Row(source), DataType::Row(target)) => {
-            DataType::Row(crate::spec::RowType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_fields(source.fields(), target.fields()),
-            ))
-        }
-        (DataType::Array(source), DataType::Array(target)) => {
-            DataType::Array(crate::spec::ArrayType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_type(source.element_type(), target.element_type()),
-            ))
-        }
-        (DataType::Map(source), DataType::Map(target)) => {
-            DataType::Map(crate::spec::MapType::with_nullable(
-                decoded.is_nullable(),
-                projected_source_type(source.key_type(), target.key_type()),
-                projected_source_type(source.value_type(), target.value_type()),
-            ))
-        }
-        _ => decoded.clone(),
-    }
 }
 
 fn read_data_fields(
@@ -2718,7 +2696,7 @@ mod row_tests {
                 for batch in batches {
                     assert_eq!(
                         batch.schema(),
-                        crate::arrow::build_read_arrow_schema(&projected).unwrap()
+                        crate::arrow::build_target_arrow_schema(&projected).unwrap()
                     );
                     let profile = batch
                         .column(usize::from(row_id))
@@ -2835,7 +2813,7 @@ mod tests {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let input = file_io.new_input("memory:/timed-file").unwrap();
         let reader = input.reader().await.unwrap();
-        let blob_index_cache = file_io.blob_index_cache();
+        let file_format_metadata_cache = file_io.file_format_metadata_cache();
         let timed = TimedFileRead {
             inner: Box::new(reader),
             timing: Arc::new(DataFileReadTiming::default()),
@@ -2843,11 +2821,11 @@ mod tests {
 
         assert!(std::ptr::eq(
             timed
-                .blob_index_cache()
+                .file_format_metadata_cache()
                 .unwrap()
-                .downcast_ref::<crate::io::BlobIndexCacheContext>()
+                .downcast_ref::<crate::io::FileFormatMetadataCacheContext>()
                 .unwrap(),
-            blob_index_cache.as_ref()
+            file_format_metadata_cache.as_ref()
         ));
     }
 

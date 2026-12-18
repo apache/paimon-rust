@@ -27,6 +27,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::catalog::{execute, resolved_table_identifier};
+use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -36,7 +38,7 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
-#[pyclass(name = "Table", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     pub(crate) inner: Arc<paimon::table::Table>,
 }
@@ -44,6 +46,43 @@ pub struct PyTable {
 impl PyTable {
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
         Self { inner }
+    }
+
+    fn path_file_io(location: &str, options: Option<&Bound<'_, PyDict>>) -> PyResult<FileIO> {
+        let properties = complete_storage_options(
+            options
+                .map(crate::read::extract_options)
+                .transpose()?
+                .unwrap_or_default(),
+        );
+        FileIO::from_path(location)
+            .and_then(|builder| builder.with_props(properties).build())
+            .map_err(to_py_err)
+    }
+
+    fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
+        paimon::table::internal::schema_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+    }
+
+    fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
+        paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+    }
+
+    async fn tag_snapshot(
+        &self,
+        snapshot_id: Option<i64>,
+        snapshot: Option<&PySnapshot>,
+    ) -> paimon::Result<paimon::spec::Snapshot> {
+        match (snapshot_id, snapshot) {
+            (Some(_), Some(_)) => Err(paimon::Error::DataInvalid {
+                message: "Specify only one of snapshot and snapshot_id".into(),
+                source: None,
+            }),
+            (_, Some(snapshot)) => Ok(snapshot.inner.clone()),
+            (_, None) => {
+                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await
+            }
+        }
     }
 }
 
@@ -67,6 +106,40 @@ impl PyTable {
         Ok(pyo3::types::PyBytes::new(py, &result))
     }
 
+    /// Load the latest persisted schema and retain its FileIO for subsequent reads and writes.
+    #[staticmethod]
+    #[pyo3(signature = (location, *, options=None))]
+    fn from_path(
+        py: Python<'_>,
+        location: String,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        // Decode a Python file URI once at the table root. FileIO must keep
+        // literal percent escapes in local paths and partition directories.
+        let location = if location.starts_with("file:/") && location.contains('%') {
+            url::Url::parse(&location)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| PyValueError::new_err(format!("Invalid file URI: {location}")))?
+        } else {
+            location
+        };
+        let file_io = Self::path_file_io(&location, options)?;
+        let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
+        let schema = execute(py, schemas.latest())?
+            .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
+        let table = paimon::table::Table::from_resolved_schema(
+            file_io,
+            Identifier::new("default", "table"),
+            location,
+            Arc::unwrap_or_clone(schema),
+            paimon::catalog::DEFAULT_MAIN_BRANCH,
+        )
+        .map_err(to_py_err)?;
+        Ok(Self::new(Arc::new(table)))
+    }
+
     /// Construct a filesystem table from a Java-format TableSchema JSON document.
     ///
     /// Preserves the caller's resolved schema and complete table options without
@@ -74,32 +147,22 @@ impl PyTable {
     /// `options` configures FileIO, not table reads. `branch` selects the metadata
     /// namespace. REST authorization and credential refresh require a catalog.
     #[staticmethod]
-    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch="main", options=None))]
+    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch=None, options=None))]
     fn from_resolved_schema(
         location: String,
         schema_json: &str,
         database: &str,
         table: &str,
-        branch: &str,
+        branch: Option<&str>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let (identifier, branch) =
+            resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let properties = complete_storage_options(
-            options
-                .map(crate::read::extract_options)
-                .transpose()?
-                .unwrap_or_default(),
-        );
-        let file_io = FileIO::from_path(&location)
-            .and_then(|builder| builder.with_props(properties).build())
-            .map_err(to_py_err)?;
+        let file_io = Self::path_file_io(&location, options)?;
         let table = paimon::table::Table::from_resolved_schema(
-            file_io,
-            Identifier::new(database, table),
-            location,
-            schema,
-            branch,
+            file_io, identifier, location, schema, branch,
         )
         .map_err(to_py_err)?;
         Ok(Self::new(Arc::new(table)))
@@ -197,13 +260,58 @@ impl PyTable {
         self.inner.location().to_string()
     }
 
-    /// REST catalog table identity used by callers with an already resolved schema.
-    fn rest_table_uuid(&self) -> Option<&str> {
-        self.inner.rest_table_uuid()
+    /// Java Table.uuid(), including the filesystem fallback for unregistered tables.
+    fn uuid(&self, py: Python<'_>) -> PyResult<String> {
+        execute(py, self.inner.uuid())
+    }
+
+    /// Full Java TableSchema, including version, schema ID, field IDs and time.
+    fn schema_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.inner.schema())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     fn schema(&self) -> PyTableSchema {
         PyTableSchema::new(self.inner.schema().clone())
+    }
+
+    /// Get a version through the table's schema cache.
+    #[pyo3(signature = (schema_id, *, branch=None))]
+    fn get_schema(
+        &self,
+        py: Python<'_>,
+        schema_id: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.schema_if_exists(schema_id))?
+            .map(|schema| PyTableSchema::new((*schema).clone())))
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn latest_schema(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.latest())?.map(|schema| PyTableSchema::new((*schema).clone())))
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_schema_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
+        let manager = self.schema_manager(branch)?;
+        execute(py, manager.list_all_ids())
+    }
+
+    /// Enumerate the persisted schemas in ascending version order.
+    #[pyo3(signature = (*, branch=None))]
+    fn list_schemas(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(execute(py, manager.list_all())?
+            .into_iter()
+            .map(|schema| PyTableSchema::new(Arc::unwrap_or_clone(schema)))
+            .collect())
     }
 
     /// Create a [`PyReadBuilder`]. With `options`, resolves scan options (incl.
@@ -281,6 +389,16 @@ impl PyTable {
         PyBatchWriteBuilder::new(Arc::clone(&self.inner))
     }
 
+    #[pyo3(signature = (*, branch=None))]
+    fn consumer_manager(
+        &self,
+        branch: Option<&str>,
+    ) -> PyResult<crate::consumer::PyConsumerManager> {
+        let inner = paimon::table::internal::consumer_manager_for_branch(&self.inner, branch)
+            .map_err(to_py_err)?;
+        Ok(crate::consumer::PyConsumerManager { inner })
+    }
+
     fn new_compact_builder(&self) -> crate::compact::PyCompactBuilder {
         crate::compact::PyCompactBuilder::new(Arc::clone(&self.inner))
     }
@@ -299,9 +417,24 @@ impl PyTable {
         PyStreamWriteBuilder::new(Arc::clone(&self.inner))
     }
 
+    /// Resolve explicit selectors on the current branch, including scan.version tag priority.
+    fn snapshot_for_scan(
+        &self,
+        py: Python<'_>,
+        selectors: HashMap<String, String>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let lookup = paimon::table::internal::snapshot_for_scan(&self.inner, &selectors);
+        Ok(execute(py, lookup)?.map(PySnapshot::new))
+    }
+
     // ---------------- #285: observability ----------------
-    fn latest_snapshot(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
-        let sm = self.inner.snapshot_manager();
+    #[pyo3(signature = (*, branch=None))]
+    fn latest_snapshot(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
         let snap = py.detach(|| {
             runtime()
                 .block_on(sm.get_latest_snapshot())
@@ -310,10 +443,205 @@ impl PyTable {
         Ok(snap.map(PySnapshot::new))
     }
 
-    fn list_snapshots(&self) -> PyResult<Vec<PySnapshot>> {
-        let sm = self.inner.snapshot_manager();
-        let snaps = runtime().block_on(sm.list_all()).map_err(to_py_err)?;
+    #[pyo3(signature = (*, branch=None, stop_id=None))]
+    fn earliest_snapshot(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        stop_id: Option<i64>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.earliest_snapshot(stop_id))?.map(PySnapshot::new))
+    }
+
+    #[pyo3(signature = (timestamp_millis, *, branch=None))]
+    fn earlier_or_equal_time_millis(
+        &self,
+        py: Python<'_>,
+        timestamp_millis: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.earlier_or_equal_time_millis(timestamp_millis))?.map(PySnapshot::new))
+    }
+
+    #[pyo3(signature = (timestamp_millis, *, branch=None))]
+    fn earlier_than_time_millis(
+        &self,
+        py: Python<'_>,
+        timestamp_millis: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<i64>> {
+        let sm = self.snapshot_manager(branch)?;
+        execute(py, sm.earlier_than_time_millis(timestamp_millis))
+    }
+
+    #[pyo3(signature = (watermark, *, branch=None))]
+    fn later_or_equal_watermark(
+        &self,
+        py: Python<'_>,
+        watermark: i64,
+        branch: Option<&str>,
+    ) -> PyResult<Option<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        Ok(execute(py, sm.later_or_equal_watermark(watermark))?.map(PySnapshot::new))
+    }
+
+    #[pyo3(signature = (ids, *, branch=None, max_workers=4))]
+    fn snapshots_by_id(
+        &self,
+        py: Python<'_>,
+        ids: Vec<i64>,
+        branch: Option<&str>,
+        max_workers: usize,
+    ) -> PyResult<Vec<Option<PySnapshot>>> {
+        if max_workers == 0 {
+            return Err(PyValueError::new_err("max_workers must be positive"));
+        }
+        let sm = self.snapshot_manager(branch)?;
+        let snapshots = py
+            .detach(|| runtime().block_on(sm.snapshots_by_id(ids, max_workers)))
+            .map_err(to_py_err)?;
+        Ok(snapshots
+            .into_iter()
+            .map(|snapshot| snapshot.map(PySnapshot::new))
+            .collect())
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_snapshot_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
+        let sm = self.snapshot_manager(branch)?;
+        py.detach(|| runtime().block_on(sm.list_all_ids()))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (*, branch=None))]
+    fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
+        let sm = self.snapshot_manager(branch)?;
+        let snaps = py
+            .detach(|| runtime().block_on(sm.list_all()))
+            .map_err(to_py_err)?;
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+    }
+
+    fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
+        execute(py, self.inner.rollback_to(&instant.inner))
+    }
+
+    fn rollback_to_timestamp(&self, py: Python<'_>, timestamp_millis: i64) -> PyResult<()> {
+        execute(py, self.inner.rollback_to_timestamp(timestamp_millis))
+    }
+
+    fn tag_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        execute(py, self.inner.tag_manager().tag_exists(name))
+    }
+
+    /// Return all tag fields, including the local timestamp and fractional retention.
+    fn get_tag_json(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
+        execute(py, self.inner.tag_manager().read_tag_file(name))?
+            .map(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .map(str::to_owned)
+                    .map_err(|err| PyValueError::new_err(format!("Invalid tag metadata: {err}")))
+            })
+            .transpose()
+    }
+
+    /// Read the tag names without fetching each snapshot file.
+    fn list_tag_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        execute(py, self.inner.tag_manager().list_all_names())
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None, *, snapshot=None))]
+    fn create_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        ignore_if_exists: bool,
+        time_retained: Option<&str>,
+        snapshot: Option<&PySnapshot>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if manager.tag_exists(name).await? {
+                return if ignore_if_exists {
+                    Ok(())
+                } else {
+                    Err(paimon::Error::TagAlreadyExist {
+                        tag_name: name.to_string(),
+                    })
+                };
+            }
+            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
+            manager
+                .create_with_retention(name, &snapshot, time_retained)
+                .await
+        })
+    }
+
+    #[pyo3(signature = (name, snapshot_id=None, time_retained=None, *, snapshot=None))]
+    fn replace_tag(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        snapshot_id: Option<i64>,
+        time_retained: Option<&str>,
+        snapshot: Option<&PySnapshot>,
+    ) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
+            manager.replace(name, &snapshot, time_retained).await
+        })
+    }
+
+    fn delete_tag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let manager = self.inner.tag_manager();
+        execute(py, async {
+            if !manager.tag_exists(name).await? {
+                return Ok(false);
+            }
+            manager.delete(name).await?;
+            Ok(true)
+        })
+    }
+
+    fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let manager = self.inner.tag_manager();
+        execute(py, manager.rename(source, target))
+    }
+
+    #[pyo3(signature = (name, from_tag=None))]
+    fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
+        // Preserve PyPaimon's diagnostic for a blank branch name.
+        if name.trim().is_empty() {
+            return Err(PyValueError::new_err("Branch name is blank."));
+        }
+        execute(py, self.inner.create_branch(name, from_tag))
+    }
+
+    fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        execute(py, branches.rename_branch(source, target))
+    }
+
+    fn list_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        execute(py, branches.list_all())
+    }
+
+    fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        execute(py, branches.branch_exists(name))
+    }
+
+    fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        execute(py, self.inner.drop_branch(name))
+    }
+
+    fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        execute(py, self.inner.fast_forward_from_filesystem(name))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {

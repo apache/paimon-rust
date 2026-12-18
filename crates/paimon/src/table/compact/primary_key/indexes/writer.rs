@@ -70,7 +70,7 @@ fn batches(
     Box::pin(try_stream! {
         let mut offset = 0i64;
         let read_size = table.schema().core_options().read_batch_size()?.max(1);
-        let null_schema = crate::arrow::build_read_arrow_schema(std::slice::from_ref(&field))?;
+        let null_schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(&field))?;
         let null_schema = Arc::new(Schema::new(vec![null_schema.field(0).clone().with_nullable(true)]));
         for file in &files {
             let whole = if file.row_count == 0 { vec![] } else { vec![RowRange::new(0, file.row_count - 1)] };

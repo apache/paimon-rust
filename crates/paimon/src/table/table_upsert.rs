@@ -61,6 +61,10 @@ fn needs_zero_width_take_workaround(data_type: &DataType) -> bool {
     }
 }
 
+fn append_columns(batch: &RecordBatch) -> impl Iterator<Item = &String> {
+    batch.schema_ref().fields().iter().map(|field| field.name())
+}
+
 fn selected_rows(batch: &RecordBatch, rows: &[usize]) -> crate::Result<RecordBatch> {
     let indices = rows
         .iter()
@@ -239,12 +243,15 @@ impl TableUpsert {
                 && !inline.contains(logical.name())
                 && (append || matches!(logical.data_type(), crate::spec::DataType::Map(_)))
             {
-                // Named-row Blob maps carry nullable keys and decimal text in
-                // their dedicated physical layout. Keep that transport intact.
+                let target = super::write_batch_normalize::blob_input_field(
+                    field,
+                    logical.data_type(),
+                    [column],
+                );
                 if append {
-                    normalize_blob_write_field(column, field)
+                    normalize_blob_write_field(column, &target)
                 } else {
-                    super::write_batch_normalize::normalize_blob_update_field(column, field)
+                    super::write_batch_normalize::normalize_blob_update_field(column, &target)
                 }
             } else if append {
                 normalize_write_field(column, field, None)
@@ -370,9 +377,11 @@ impl TableUpsert {
             }
             for (partition, rows) in by_partition {
                 let group = groups.entry(partition).or_default();
+                // Types are already validated in table order. A dedicated Blob
+                // map can use either Map or List<Struct> in individual batches.
                 if group
                     .first()
-                    .is_some_and(|first| first.schema() != batch.schema())
+                    .is_some_and(|first| append_columns(first).ne(append_columns(&batch)))
                 {
                     return Err(invalid("upsert_by_key requires appended rows in the same partition to have the same field set"));
                 }
@@ -472,7 +481,12 @@ impl TableUpsert {
     ) -> crate::Result<Plan> {
         // Mutation lookups must include unindexed rows even when queries use
         // fast mode, or a matching target would incorrectly become an insert.
-        let lookup_options = HashMap::from([("scalar-index.search-mode".into(), "full".into())]);
+        // The source key contains a serialized BlobViewStruct. Match its
+        // identity even when the referenced row currently contains NULL.
+        let lookup_options = HashMap::from([
+            ("scalar-index.search-mode".into(), "full".into()),
+            ("blob-view.resolve.enabled".into(), "false".into()),
+        ]);
         let mut lookup_table = self.table.copy_with_options(lookup_options);
         if lookup_table.schema().core_options().global_index_enabled() {
             let snapshot = super::time_travel::resolve_snapshot(&lookup_table).await?;
@@ -562,14 +576,7 @@ impl TableUpsert {
                     .new_write()?
                     .without_column_defaults();
                 append.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())?;
-                append.with_write_type(
-                    group[0]
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| field.name().to_string())
-                        .collect(),
-                )?;
+                append.with_write_type(append_columns(&group[0]).cloned().collect())?;
                 for batch in group {
                     if let Err(error) = append.write_arrow_batch(&batch).await {
                         append.close().await;

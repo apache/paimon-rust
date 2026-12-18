@@ -17,11 +17,12 @@
 
 import pyarrow as pa
 import pytest
-import pypaimon_rust.datafusion as datafusion
 
-from pypaimon_rust.datafusion import (
-    MergeAssignment, PaimonCatalog, SQLContext, WhenMatched, WhenNotMatched,
+import pypaimon_rust
+from pypaimon_rust import (
+    MergeAssignment, PaimonCatalog, Plan, RowIdPlan, WhenMatched, WhenNotMatched,
 )
+from pypaimon_rust.datafusion import SQLContext
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -38,7 +39,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = datafusion.RowIdPlan(plan).groups()
+    groups = RowIdPlan(plan).groups()
     assert len(groups) == 2
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')
@@ -47,7 +48,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     # Include an empty worker after the table has advanced beyond the plan.
     for splits in [[group[2]] for group in groups] + [[]]:
         snapshot_id, worker_splits = pickle.loads(pickle.dumps((plan.snapshot_id(), splits)))
-        worker_plan = datafusion.Plan(snapshot_id, worker_splits)
+        worker_plan = Plan(snapshot_id, worker_splits)
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1)
         for batch in shard.arrow_reader():
@@ -95,8 +96,8 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
     # Keep the legacy sequence input and seed a DV for a different anchor.
     commit(delete(builder.new_update(), [0], 40), 40)
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = datafusion.RowIdPlan(plan).groups()
-    selected = datafusion.Plan(plan.snapshot_id(), [split for first, _, split in groups if first >= 2])
+    groups = RowIdPlan(plan).groups()
+    selected = Plan(plan.snapshot_id(), [split for first, _, split in groups if first >= 2])
     update = builder.new_update().with_plan(selected)
     context.sql('INSERT INTO paimon.arrow_deletes.t (id) VALUES (30)')
 
@@ -112,8 +113,9 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
     # A second preparation from the captured snapshot cannot replace its old
     # index again after the first publication.
     snapshot = table.latest_snapshot().id()
-    with pytest.raises(ValueError, match='missing deletion vector index'):
+    with pytest.raises(RuntimeError, match='missing deletion vector index') as error:
         commit(stale, 42)
+    assert not isinstance(error.value, pypaimon_rust.RowIdExistenceConflict)
     assert table.latest_snapshot().id() == snapshot
     assert rows() == [11, 30]
 
@@ -255,9 +257,9 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
 
 
 def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
-    assert not hasattr(datafusion, '_match_upsert_keys')
-    assert not hasattr(datafusion, 'UpsertKeyMatcher')
-    assert not hasattr(datafusion, 'BatchTableDelete')
+    for name in ('_match_upsert_keys', 'UpsertKeyMatcher', 'BatchTableDelete'):
+        assert not hasattr(pypaimon_rust, name)
+        assert not hasattr(pypaimon_rust.datafusion, name)
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.table_upsert')
@@ -359,6 +361,54 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     with pytest.raises(ValueError, match='column_names cannot be empty'):
         all_columns.update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0], 'score': [2]}))
+
+
+@pytest.mark.parametrize('scenario', ['batch', 'stream', 'disabled', 'over_budget', 'concurrent'])
+def test_row_id_update_after_compaction(tmp_path, scenario):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.updates')
+    context.sql("""CREATE TABLE paimon.updates.t (id INT, name STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'compaction.min.file-num' = '2', 'write-only' = 'true')""")
+    for values in ["(1, 'a'), (2, 'b')", "(3, 'c'), (4, 'd')"]:
+        context.sql('INSERT INTO paimon.updates.t (id, name) VALUES ' + values)
+
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('updates.t')
+    if scenario in ('disabled', 'over_budget'):
+        limit = '0 B' if scenario == 'disabled' else '1 B'
+        table = table.copy({'data-evolution.row-id-conflict-rewrite.max-size': limit})
+    stream = scenario == 'stream'
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['name'])
+    rows = pa.table({'_ROW_ID': [1], 'name': ['B']})
+    messages = (update.update_by_arrow_with_row_id(rows, 7) if stream
+                else update.update_by_arrow_with_row_id(rows))
+    assert table.new_compact_builder().execute()['files_removed'] == 2
+    if scenario == 'concurrent':
+        other = table.new_batch_write_builder()
+        other.new_commit().commit(other.new_update().with_update_type(['name']).update_by_arrow_with_row_id(
+            pa.table({'_ROW_ID': [1], 'name': ['other']})))
+
+    before = table.latest_snapshot().id()
+    commit = builder.new_commit()
+    if scenario in ('batch', 'stream'):
+        commit.commit(7, messages) if stream else commit.commit(messages)
+        assert table.latest_snapshot().id() == before + 1
+        expected = 'B'
+    else:
+        if scenario == 'disabled':
+            with pytest.raises(pypaimon_rust.RowIdExistenceConflict):
+                commit.commit(messages)
+        else:
+            reason = 'max-size' if scenario == 'over_budget' else 'MERGE INTO'
+            with pytest.raises((ValueError, RuntimeError), match=reason) as exc:
+                commit.commit(messages)
+            assert not isinstance(exc.value, pypaimon_rust.RowIdExistenceConflict)
+        assert table.latest_snapshot().id() == before
+        expected = 'other' if scenario == 'concurrent' else 'b'
+    result = pa.Table.from_batches(context.sql('SELECT name FROM paimon.updates.t ORDER BY id'))
+    assert result.column('name').to_pylist() == ['a', expected, 'c', 'd']
 
 
 def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
@@ -511,7 +561,8 @@ def test_stream_row_id_update_and_factory(tmp_path):
 
 
 def test_predicate_update_owns_scan_callbacks_and_preserves_prepared_files(tmp_path):
-    assert not hasattr(datafusion, '_MatchedBatchUpdateWriter')
+    assert not hasattr(pypaimon_rust, '_MatchedBatchUpdateWriter')
+    assert not hasattr(pypaimon_rust.datafusion, '_MatchedBatchUpdateWriter')
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.pred_updates')

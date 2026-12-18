@@ -445,50 +445,19 @@ impl Scan for PkVectorScan {
     async fn plan(&self) -> crate::Result<PkVectorScanPlan> {
         let snapshot_manager = self.table.snapshot_manager();
 
-        let options = self.table.schema().core_options();
-        options.ensure_type_paimon_served(&self.table.identifier().full_name())?;
-        options.ensure_read_authorized()?;
-        options.validate_scan_options()?;
-        options.validate_data_file_path_directory()?;
-        self.table.ensure_read_snapshot_current()?;
-        // Point reads reuse one complete snapshot as Java PrimaryKeyVectorScan
-        // does, including tags whose original snapshot JSON has expired.
-        let incremental = options.incremental_timestamp_window()?.is_some();
-        let snapshot = if incremental {
-            None
-        } else {
-            self.table.resolve_read_snapshot().await?
-        };
-        let table = if incremental {
-            self.table.clone()
-        } else {
-            self.table.copy_with_pinned_snapshot(snapshot.as_ref())
-        };
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
         // Residual filtering prunes files at scan time and checks each
         // surviving candidate downstream.
-        let mut read_builder = table.new_read_builder();
+        let mut read_builder = self.table.new_read_builder();
         if let Some(filter) = &self.filter {
             read_builder.with_filter(filter.clone());
         }
-        let data_plan = read_builder.new_scan().with_scan_all_files().plan().await?;
-        let data_splits = data_plan.splits().to_vec();
-        // Java accepts only a snapshot scan plan, or an empty incremental plan.
-        // Never widen an incremental selection into a full-snapshot search.
-        if incremental && !data_splits.is_empty() {
-            return Err(data_invalid(
-                "Primary-key vector search requires a snapshot scan, not an incremental scan",
-            ));
-        }
-        if incremental {
-            return Ok(PkVectorScanPlan {
-                snapshot: None,
-                payloads: HashMap::new(),
-                snapshot_id: 0,
-                splits: Vec::new(),
-                physical_row_ranges_by_split: None,
-            });
-        }
-        let Some(snapshot) = snapshot else {
+        let Some((snapshot, data_splits)) =
+            read_builder.new_scan().plan_for_pk_search("vector").await?
+        else {
             return Ok(PkVectorScanPlan {
                 snapshot: None,
                 payloads: HashMap::new(),
@@ -1632,6 +1601,22 @@ mod tests {
                     .splits
                     .is_empty()
             );
+        }
+
+        #[tokio::test]
+        async fn empty_changelog_keeps_the_end_snapshot() {
+            let (_tmp, table) = build_pruning_test_table(false).await;
+            let view = table.copy_with_options(HashMap::from([
+                ("incremental-between".into(), "0,1".into()),
+                ("incremental-between-scan-mode".into(), "changelog".into()),
+            ]));
+            let plan = PkVectorScan::new(&view, prune_vector_field_id(&view), None)
+                .plan()
+                .await
+                .unwrap();
+            assert!(plan.splits.is_empty());
+            assert_eq!(plan.snapshot_id, 1);
+            assert_eq!(plan.snapshot.unwrap().id(), 1);
         }
 
         #[tokio::test]

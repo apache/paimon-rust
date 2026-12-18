@@ -50,7 +50,7 @@ cd docs && mkdocs serve
 
 ## Getting help
 
-Submit [issues](https://github.com/apache/paimon-rust/issues/new/choose) for bug report or asking questions in [discussion](https://github.com/apache/paimon-rust/discussions/new?category=q-a).
+Submit [issues](https://github.com/apache/paimon-rust/issues/new/choose) for bug report or asking questions.
 
 ## License
 

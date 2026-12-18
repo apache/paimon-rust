@@ -35,6 +35,7 @@ mod blob_view_struct;
 pub use blob_view_struct::BlobViewStruct;
 
 mod data_file;
+pub(crate) use data_file::creation_time_epoch_millis_in_zone;
 pub use data_file::*;
 
 mod table_type;
@@ -131,6 +132,9 @@ mod predicate;
 pub(crate) use predicate::datum_cmp;
 pub(crate) use predicate::eval_row;
 pub(crate) use predicate::extract_datum;
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
+pub use predicate::invalid_like_escape;
 pub(crate) use predicate::java_cmp;
 pub(crate) use predicate::like_match;
 #[cfg(test)]

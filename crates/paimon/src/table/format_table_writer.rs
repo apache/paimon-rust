@@ -144,18 +144,17 @@ impl FormatTableWriter {
                 message: "target-file-row-num must be positive".into(),
             });
         }
-        let compression = format_table_compression(schema.options(), &format);
-        if format == "orc"
-            && !matches!(
-                compression.to_ascii_lowercase().as_str(),
-                "" | "none" | "uncompressed"
-            )
-        {
-            return Err(crate::Error::Unsupported {
-                message: format!(
-                    "ORC compression '{compression}' is not supported by the current writer"
-                ),
-            });
+        let mut compression = format_table_compression(schema.options(), &format);
+        if format == "orc" {
+            let options = Some(schema.options());
+            compression =
+                crate::arrow::format::orc_compression(&compression, options).to_ascii_lowercase();
+            crate::arrow::format::validate_orc_writer(
+                file_schema.fields(),
+                Some(&file_fields),
+                &compression,
+                options,
+            )?;
         }
         let extension = if matches!(format.as_str(), "csv" | "json" | "text") {
             match TextCompression::from_name(&compression)?.extension() {
@@ -387,7 +386,7 @@ impl FormatTableWriter {
         let staged_path = format!("{}/{}", self.staging_root, file_name);
         self.table
             .file_io()
-            .mkdirs(&format!("{}/", self.staging_root))
+            .mkdirs_for_write(&format!("{}/", self.staging_root))
             .await?;
         self.owned_staging.insert(staged_path.clone());
         let output = self.table.file_io().new_output(&staged_path)?;
@@ -474,12 +473,9 @@ fn format_table_compression(options: &HashMap<String, String>, format: &str) -> 
         .or_else(|| options.get("compression"))
         .cloned()
         .unwrap_or_else(|| {
-            // Java defaults ORC to zstd, but orc-rust 0.8 writes only
-            // uncompressed ORC. Keep the Rust default truthful until the
-            // writer supports that codec; explicit codecs are rejected above.
             match format {
                 "parquet" => "snappy",
-                "avro" | "mosaic" => "zstd",
+                "avro" | "mosaic" | "orc" => "zstd",
                 _ => "none",
             }
             .to_string()

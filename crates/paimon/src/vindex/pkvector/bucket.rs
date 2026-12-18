@@ -454,8 +454,9 @@ pub(crate) async fn bucket_search(
         }
     }
 
-    let mut indexed_heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(indexed_limit + 1);
-    let mut exact_heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(exact_limit + 1);
+    let mut indexed_heap: BinaryHeap<WorstFirst> =
+        BinaryHeap::with_capacity(indexed_limit.min(1024));
+    let mut exact_heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(exact_limit.min(1024));
     let active_source_files: HashSet<String> =
         files_by_name.keys().map(|name| name.to_string()).collect();
     // Active files whose rows an ANN segment already covers; the exact fallback
@@ -771,10 +772,10 @@ pub(crate) async fn bucket_search_batch(
     }
 
     let mut indexed_heaps: Vec<BinaryHeap<WorstFirst>> = (0..queries.len())
-        .map(|_| BinaryHeap::with_capacity(indexed_limit + 1))
+        .map(|_| BinaryHeap::with_capacity(indexed_limit.min(1024)))
         .collect();
     let mut exact_heaps: Vec<BinaryHeap<WorstFirst>> = (0..queries.len())
-        .map(|_| BinaryHeap::with_capacity(exact_limit + 1))
+        .map(|_| BinaryHeap::with_capacity(exact_limit.min(1024)))
         .collect();
     let active_source_files: HashSet<String> =
         files_by_name.keys().map(|name| name.to_string()).collect();

@@ -722,9 +722,7 @@ async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
     assert!(replaced.iter().all(|entry| !indexed.contains(entry)));
 }
 
-#[tokio::test]
-async fn centroid_partition_replacement_requires_valid_matching_partitions() {
-    let path = "memory:/centroid_partition_replace";
+async fn partitioned_centroid_table(path: &str) -> Table {
     let schema = vindex_schema_builder(vindex_e2e_options("8"))
         .column("pt", DataType::Int(IntType::new()))
         .partition_keys(["pt"])
@@ -733,20 +731,256 @@ async fn centroid_partition_replacement_requires_valid_matching_partitions() {
     let table = test_table_with_io(FileIOBuilder::new("memory").build().unwrap(), path, schema);
     setup_dirs(table.file_io(), path).await;
     for (start, pt) in [(0, 1), (2, 0), (4, 1)] {
-        let vectors = build_vector_batch(vec![start, start + 1], vec![vec![1., 0.]; 2]);
-        let mut fields = vectors.schema().fields().to_vec();
-        fields.push(Arc::new(ArrowField::new("pt", ArrowDataType::Int32, true)));
-        let mut columns = vectors.columns().to_vec();
-        columns.push(Arc::new(Int32Array::from(vec![pt; 2])));
-        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
-        let mut writer = TableWrite::new(&table, "centroid-partitions".into()).unwrap();
-        writer.write_arrow_batch(&batch).await.unwrap();
-        TableCommit::new(table.clone(), "centroid-partitions".into())
-            .commit(writer.prepare_commit().await.unwrap())
-            .await
+        append_centroid_partition(&table, start, pt, true).await;
+    }
+    table
+}
+
+async fn append_centroid_partition(table: &Table, start: i32, pt: i32, with_embedding: bool) {
+    let vectors = build_vector_batch(vec![start, start + 1], vec![vec![1., 0.]; 2]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", vectors.column(0).clone()),
+        ("embedding", vectors.column(1).clone()),
+        ("pt", Arc::new(Int32Array::from(vec![pt; 2])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = TableWrite::new(table, "centroid-partitions".into()).unwrap();
+    if !with_embedding {
+        writer
+            .with_write_type(vec!["id".into(), "pt".into()])
             .unwrap();
     }
+    writer.write_arrow_batch(&batch).await.unwrap();
+    TableCommit::new(table.clone(), "centroid-partitions".into())
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+}
 
+async fn prepare_partition_delete(table: &Table, pt: i32) -> Vec<CommitMessage> {
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("pt", Datum::Int(pt))
+        .unwrap();
+    crate::table::TableUpdate::new(table, "centroid-partition-delete".into())
+        .delete_by_predicate(Some(filter))
+        .await
+        .unwrap()
+}
+
+async fn build_partition_centroids(table: &Table, options: HashMap<String, String>) {
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options)
+        .execute()
+        .await
+        .unwrap();
+}
+
+async fn assert_partition_delete_requires_replan(
+    table: &Table,
+    pt: i32,
+    staged: Vec<CommitMessage>,
+) {
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot_id().await.unwrap();
+    let before = active_entries(table).await;
+    let commit = TableCommit::new(table.clone(), "centroid-partition-delete".into());
+    let error = commit.commit(staged).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Delete affects an active centroid index"),
+        "{error}"
+    );
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), snapshot);
+    assert_eq!(active_entries(table).await, before);
+
+    commit
+        .commit(prepare_partition_delete(table, pt).await)
+        .await
+        .unwrap();
+    assert!(prepare_partition_delete(table, pt).await.is_empty());
+    let untouched = before
+        .into_iter()
+        .filter(|entry| {
+            BinaryRow::from_serialized_bytes(&entry.partition)
+                .unwrap()
+                .get_int(0)
+                .unwrap()
+                != pt
+        })
+        .collect::<Vec<_>>();
+    assert!(!untouched.is_empty());
+    assert_eq!(active_entries(table).await, untouched);
+}
+
+#[tokio::test]
+async fn partition_delete_must_retire_a_concurrent_centroid_group() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_delete").await;
+    let staged = prepare_partition_delete(&table, 0).await;
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_partition_delete_requires_replan(&table, 0, staged).await;
+}
+
+#[tokio::test]
+async fn partition_delete_checks_centroid_coverage_when_embedding_was_omitted() {
+    for append_vectors in [false, true] {
+        let table = partitioned_centroid_table("memory:/centroid_omitted_embedding").await;
+        append_centroid_partition(&table, 6, 2, false).await;
+        let staged = prepare_partition_delete(&table, 2).await;
+        assert_eq!(
+            staged[0].deleted_files[0].write_cols.as_deref().unwrap(),
+            ["id", "pt"]
+        );
+        // Both an empty router and a populated router can cover the omitted column.
+        if append_vectors {
+            append_centroid_partition(&table, 8, 2, true).await;
+        }
+        build_partition_centroids(&table, centroid_options()).await;
+        assert_partition_delete_requires_replan(&table, 2, staged).await;
+    }
+}
+
+async fn backfill_partition_vectors(table: &Table) {
+    let vectors = build_vector_batch(vec![6, 7], vec![vec![2., 3.]; 2]);
+    let update = RecordBatch::try_from_iter([
+        (
+            ROW_ID_FIELD_NAME,
+            Arc::new(Int64Array::from(vec![6, 7])) as ArrayRef,
+        ),
+        ("embedding", vectors.column(1).clone()),
+    ])
+    .unwrap();
+    let write = table.new_write_builder();
+    let messages = write
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![update])
+        .await
+        .unwrap();
+    assert_eq!(messages[0].new_files[0].row_id_range(), Some((6, 7)));
+    write.new_commit().commit(messages).await.unwrap();
+}
+
+#[tokio::test]
+async fn partition_delete_rejects_centroid_coverage_from_a_concurrent_vector_backfill() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_backfill").await;
+    append_centroid_partition(&table, 6, 2, false).await;
+    let staged = prepare_partition_delete(&table, 2).await;
+    assert_eq!(staged[0].deleted_files.len(), 1);
+    assert_eq!(staged[0].deleted_files[0].row_id_range(), Some((6, 7)));
+
+    // Removing the original file would leave both rows visible with NULL ids.
+    backfill_partition_vectors(&table).await;
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_partition_delete_requires_replan(&table, 2, staged).await;
+}
+
+async fn rewind_to_snapshot(table: &Table, id: i64) {
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(0))
+        .unwrap()
+        .write(serde_json::to_vec(table.schema()).unwrap().into())
+        .await
+        .unwrap();
+    let base = table.snapshot_manager().get_snapshot(id).await.unwrap();
+    table.tag_manager().create("base", &base).await.unwrap();
+    crate::table::BranchManager::new(table.file_io().clone(), table.location().into())
+        .create_branch_from_tag("dev", "base")
+        .await
+        .unwrap();
+    table.fast_forward_from_filesystem("dev").await.unwrap();
+}
+
+#[tokio::test]
+async fn partition_delete_rejects_vector_backfill_reusing_the_planned_snapshot_id() {
+    let table = partitioned_centroid_table("memory:/centroid_backfill_reused_id").await;
+    let manager = table.snapshot_manager();
+    append_centroid_partition(&table, 6, 2, false).await;
+    append_centroid_partition(&table, 8, 1, true).await;
+    let staged = prepare_partition_delete(&table, 2).await;
+    assert_eq!(staged.len(), 1);
+    let message = CommitMessage::deserialize(
+        crate::table::COMMIT_MESSAGE_SERIALIZER_VERSION,
+        &staged[0].serialize().unwrap(),
+    )
+    .unwrap();
+
+    // Replace the unrelated append with the backfill at the same snapshot ID.
+    rewind_to_snapshot(&table, 4).await;
+    backfill_partition_vectors(&table).await;
+    let latest = manager.get_latest_snapshot_id().await.unwrap();
+    assert_eq!(latest, message.check_from_snapshot);
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_partition_delete_requires_replan(&table, 2, vec![message]).await;
+}
+
+#[tokio::test]
+async fn partition_delete_rechecks_centroids_after_snapshot_id_reuse() {
+    let table = partitioned_centroid_table("memory:/centroid_snapshot_id_reuse").await;
+    let manager = table.snapshot_manager();
+    let staged = prepare_partition_delete(&table, 0).await;
+    assert_eq!(staged[0].check_from_snapshot, Some(3));
+
+    // Snapshot 2 already contains pt=0. Replace snapshot 3's unrelated append
+    // with an index build without changing any of the files staged for deletion.
+    rewind_to_snapshot(&table, 2).await;
+    build_partition_centroids(&table, centroid_options()).await;
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), Some(3));
+    assert_partition_delete_requires_replan(&table, 0, staged).await;
+}
+
+#[tokio::test]
+async fn partial_file_delete_checks_centroid_fields_when_rows_remain_covered() {
+    let table = partitioned_centroid_table("memory:/centroid_partial_delete").await;
+    let update = RecordBatch::try_from_iter([
+        (
+            ROW_ID_FIELD_NAME,
+            Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+        ),
+        ("id", Arc::new(Int32Array::from(vec![42])) as ArrayRef),
+    ])
+    .unwrap();
+    let write = table.new_write_builder();
+    let messages = write
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![update])
+        .await
+        .unwrap();
+    write.new_commit().commit(messages).await.unwrap();
+
+    // Remove just the id update. The original file still covers both rows.
+    let mut staged = prepare_partition_delete(&table, 0).await;
+    staged[0]
+        .deleted_files
+        .retain(|file| file.write_cols.is_some());
+    assert_eq!(staged[0].deleted_files.len(), 1);
+    let commit = TableCommit::new(table.clone(), "centroid-partition-delete".into());
+    let mut options = centroid_options();
+    options.insert("extra_fields".into(), r#"{"id":"bitmap"}"#.into());
+    build_partition_centroids(&table, options).await;
+    let error = commit.commit(staged.clone()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Delete affects an active centroid index"),
+        "{error}"
+    );
+
+    // Rebuild without the bitmap. The id update no longer affects the index.
+    build_partition_centroids(&table, centroid_options()).await;
+    let before = active_entries(&table).await;
+    commit.commit(staged).await.unwrap();
+    assert_eq!(active_entries(&table).await, before);
+}
+
+#[tokio::test]
+async fn centroid_partition_replacement_requires_valid_matching_partitions() {
+    let table = partitioned_centroid_table("memory:/centroid_partition_replace").await;
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_column("embedding")

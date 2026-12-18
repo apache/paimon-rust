@@ -355,7 +355,10 @@ async fn branch_write_row_ids_and_conflicts_use_branch_snapshot_history() {
         .commit(stale)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("multiple MERGE INTO"), "{error}");
+    assert!(
+        error.to_string().contains("multiple 'MERGE INTO'"),
+        "{error}"
+    );
     assert_eq!(latest(&branch).await.id(), 3);
     assert_eq!(latest(&branch).await.next_row_id(), Some(1));
     assert_eq!(latest(&main).await.id(), 2);
@@ -724,6 +727,25 @@ async fn rest_external_table_reads_and_publishes_filesystem_snapshots() {
     }
 
     let empty = external.copy_with_pinned_snapshot(None);
+    for (key, value) in [
+        ("incremental-between", "0,1"),
+        ("incremental-between-timestamp", "0,1"),
+        ("scan.file-creation-time-millis", "0"),
+        ("scan.creation-time-millis", "0"),
+    ] {
+        let extra = std::collections::HashMap::from([(key.into(), value.into())]);
+        let schema = empty.schema().copy_with_options(extra.clone());
+        for changed in [
+            empty.copy_with_options(extra),
+            empty.copy_with_resolved_schema(schema, "main").unwrap(),
+        ] {
+            assert!(changed.resolve_read_snapshot().await.is_err(), "{key}");
+            assert!(
+                changed.new_read_builder().new_scan().plan().await.is_err(),
+                "{key}"
+            );
+        }
+    }
     let key = "index-file-in-data-file-dir";
     let mut options = empty.schema().options().clone();
     options.insert(key.into(), "true".into());

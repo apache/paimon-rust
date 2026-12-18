@@ -1279,8 +1279,7 @@ async fn index_only_data_plan_applies_reader_partitions_across_commits() {
     }
 }
 
-#[tokio::test]
-async fn certified_top_k_preserves_local_and_scheduled_filtered_results() {
+async fn indexed_table_with_distinct_scores() -> Table {
     let table = new_table(false).copy_with_options(HashMap::from([(
         "full-text-index.search-mode".into(),
         "fast".into(),
@@ -1318,6 +1317,63 @@ async fn certified_top_k_preserves_local_and_scheduled_filtered_results() {
         .await
         .unwrap();
     index(&table, "full-text", "text").await;
+    table
+}
+
+#[tokio::test]
+async fn row_range_keeps_top_k_only_on_fully_covered_shards() {
+    let table = indexed_table_with_distinct_scores().await;
+    // Shards [0, 3] and [4, 7] have distinct scores within each shard.
+    for (from, to, left, right) in [
+        (0, 7, Some(1), Some(1)),
+        (1, 7, None, Some(1)),
+        (0, 6, Some(1), None),
+        (1, 6, None, None),
+    ] {
+        let mut builder = query(&table);
+        builder
+            .with_row_range(RowRange::new(from, to))
+            .with_limit(1);
+        let plan = builder.new_scan().unwrap().scan().await.unwrap();
+        let read = builder.new_read().unwrap();
+        let expected = read
+            .read_exhaustive(plan.clone(), None)
+            .await
+            .unwrap()
+            .into_row_ids()
+            .unwrap();
+        let executor = WireExecutor {
+            table: table.clone(),
+            work: Default::default(),
+            batch_sizes: Default::default(),
+            corrupt_scores: false,
+        };
+        let local = read.read(plan.clone()).await.unwrap();
+        let scheduled = read.read_with_executor(plan, &executor).await.unwrap();
+        for result in [local, scheduled] {
+            let actual = result.into_row_ids().unwrap();
+            assert_eq!(actual.row_ids, expected.row_ids);
+            assert_eq!(actual.scores, expected.scores);
+        }
+        let work = executor.work.lock().unwrap();
+        let mut limits = work
+            .iter()
+            .map(|task| {
+                let payload = &task["payload"];
+                let entry: IndexManifestEntry =
+                    serde_json::from_value(payload["entry"].clone()).unwrap();
+                let start = entry.index_file.global_index_meta.unwrap().row_range_start;
+                (start, payload["top_k"].as_u64())
+            })
+            .collect::<Vec<_>>();
+        limits.sort_unstable();
+        assert_eq!(limits, [(0, left), (4, right)], "range [{from}, {to}]");
+    }
+}
+
+#[tokio::test]
+async fn certified_top_k_preserves_local_and_scheduled_filtered_results() {
+    let table = indexed_table_with_distinct_scores().await;
     let filter = PredicateBuilder::new(table.schema().fields())
         .equal("label", Datum::String("keep".into()))
         .unwrap();

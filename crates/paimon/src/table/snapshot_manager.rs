@@ -21,13 +21,45 @@
 use crate::catalog::DEFAULT_MAIN_BRANCH;
 use crate::io::FileIO;
 use crate::spec::Snapshot;
-use futures::future::try_join_all;
+use futures::{stream, StreamExt, TryStreamExt};
+use std::num::NonZeroUsize;
 use std::str;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 const SNAPSHOT_DIR: &str = "snapshot";
 const SNAPSHOT_PREFIX: &str = "snapshot-";
 const LATEST_HINT: &str = "LATEST";
 const EARLIEST_HINT: &str = "EARLIEST";
+
+/// Above this deduplicated ID count, `list_by_ids` lists existing snapshot IDs
+/// and intersects first so large `IN (...)` predicates full of expired IDs do
+/// not issue thousands of 404 point reads.
+const DIRECT_SNAPSHOT_LOOKUP_THRESHOLD: usize = 64;
+
+/// Bound concurrent snapshot reads to CPU count, mirroring Java `SnapshotManager`.
+fn snapshot_read_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+}
+
+fn intersect_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
 
 /// Manager for snapshot files and REST catalog snapshot resolution.
 ///
@@ -38,6 +70,8 @@ pub struct SnapshotManager {
     table_path: String,
     branch: String,
     rest_env: Option<super::RESTEnv>,
+    // A prediction for scheduling I/O only. Always reread LATEST from storage.
+    last_hint: Arc<AtomicI64>,
 }
 
 impl SnapshotManager {
@@ -48,6 +82,17 @@ impl SnapshotManager {
             table_path,
             branch: DEFAULT_MAIN_BRANCH.to_string(),
             rest_env: None,
+            last_hint: Arc::default(),
+        }
+    }
+
+    pub(super) fn for_table(table: &super::Table) -> Self {
+        Self {
+            file_io: table.file_io.clone(),
+            table_path: table.location.clone(),
+            branch: table.branch.clone(),
+            rest_env: table.rest_env.clone(),
+            last_hint: Arc::clone(&table.snapshot_hint),
         }
     }
 
@@ -62,12 +107,15 @@ impl SnapshotManager {
 
     /// Path to the snapshot directory (e.g. `table_path/snapshot`).
     pub fn snapshot_dir(&self) -> String {
-        let branch_path = if self.branch == DEFAULT_MAIN_BRANCH {
+        format!("{}/{SNAPSHOT_DIR}", self.branch_path())
+    }
+
+    pub(super) fn branch_path(&self) -> String {
+        if self.branch == DEFAULT_MAIN_BRANCH {
             self.table_path.clone()
         } else {
             format!("{}/branch/branch-{}", self.table_path, self.branch)
-        };
-        format!("{branch_path}/{SNAPSHOT_DIR}")
+        }
     }
 
     /// Create a SnapshotManager for a branch of this table.
@@ -82,11 +130,12 @@ impl SnapshotManager {
             table_path: self.table_path.clone(),
             branch: branch.to_string(),
             rest_env: self.rest_env.clone(),
+            last_hint: Arc::default(),
         }
     }
 
     /// Path to the LATEST hint file.
-    fn latest_hint_path(&self) -> String {
+    pub(super) fn latest_hint_path(&self) -> String {
         format!("{}/{}", self.snapshot_dir(), LATEST_HINT)
     }
 
@@ -162,12 +211,32 @@ impl SnapshotManager {
 
     async fn latest_snapshot_id_from_filesystem(&self) -> crate::Result<Option<i64>> {
         let hint_path = self.latest_hint_path();
-        if let Some(hint_id) = self.read_hint(&hint_path).await {
-            if hint_id > 0 {
-                let next_path = self.snapshot_path(hint_id + 1);
-                if !self.file_io.exists_file(&next_path).await? {
-                    return Ok(Some(hint_id));
+        let previous = self.last_hint.load(Ordering::Relaxed);
+        let read_hint = self.read_hint(&hint_path);
+        let (hint, probe) = if previous > 0 {
+            let next_path = self.snapshot_path(previous + 1);
+            let (hint, next) = futures::join!(read_hint, self.file_io.exists_file(&next_path));
+            (hint, Some(next))
+        } else {
+            (read_hint.await, None)
+        };
+        let hint = hint.filter(|&id| id > 0 && id < i64::MAX);
+        self.last_hint
+            .store(hint.unwrap_or_default(), Ordering::Relaxed);
+        if let Some(id) = hint {
+            // Ignore even a failed speculative read if LATEST changed. Check the
+            // current file only after ruling out its successor: expiration may
+            // remove both files while the successor check is pending.
+            let has_next = match probe {
+                Some(result) if id == previous => result?,
+                _ => {
+                    self.file_io
+                        .exists_file(&self.snapshot_path(id + 1))
+                        .await?
                 }
+            };
+            if !has_next {
+                return Ok(Some(id));
             }
         }
         self.find_by_list_files(i64::max).await
@@ -215,10 +284,133 @@ impl SnapshotManager {
         Ok(ids)
     }
 
+    /// Exclude old branch files left behind by fast-forward before searching by time.
+    pub(super) async fn retained_ids(&self, first: i64, last: i64) -> crate::Result<Vec<i64>> {
+        let mut ids = self.list_all_ids().await?;
+        ids.retain(|&id| first <= id && id <= last);
+        Ok(ids)
+    }
+
     /// List all snapshots sorted by id ascending.
+    ///
+    /// Reads snapshot files with bounded concurrency and skips snapshots that
+    /// disappear concurrently (e.g. due to snapshot expiration).
     pub async fn list_all(&self) -> crate::Result<Vec<Snapshot>> {
         let ids = self.list_all_ids().await?;
-        try_join_all(ids.into_iter().map(|id| self.get_snapshot(id))).await
+        self.load_snapshots_sorted(ids).await
+    }
+
+    /// Load snapshots for the given ids sorted by id ascending, skipping any
+    /// snapshot that does not exist (e.g. concurrently expired).
+    ///
+    /// Small id sets are read directly without listing the snapshot directory.
+    /// Larger sets are intersected with [`Self::list_all_ids`] first so queries
+    /// containing many expired ids do not amplify object-store GET requests.
+    pub async fn list_by_ids(
+        &self,
+        snapshot_ids: impl IntoIterator<Item = i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
+        let mut ids: Vec<i64> = snapshot_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > DIRECT_SNAPSHOT_LOOKUP_THRESHOLD {
+            let existing = self.list_all_ids().await?;
+            ids = intersect_sorted(&ids, &existing);
+        }
+        self.load_snapshots_sorted(ids).await
+    }
+
+    /// List snapshots whose id falls within the inclusive `[min_id, max_id]`
+    /// bounds, sorted by id ascending.
+    ///
+    /// Reads matching snapshot files with bounded concurrency and skips
+    /// snapshots that disappear concurrently.
+    pub async fn list_in_range(
+        &self,
+        min_id: Option<i64>,
+        max_id: Option<i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
+        if let (Some(min), Some(max)) = (min_id, max_id) {
+            if min > max {
+                return Ok(Vec::new());
+            }
+        }
+        let ids: Vec<i64> = self
+            .list_all_ids()
+            .await?
+            .into_iter()
+            .filter(|&id| min_id.is_none_or(|min| id >= min) && max_id.is_none_or(|max| id <= max))
+            .collect();
+        self.load_snapshots_sorted(ids).await
+    }
+
+    async fn load_snapshots_sorted(&self, ids: Vec<i64>) -> crate::Result<Vec<Snapshot>> {
+        let results = self
+            .snapshots_by_id(ids, snapshot_read_concurrency())
+            .await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Look up only the requested snapshot files, preserving order, duplicates
+    /// and missing IDs even when reads finish out of order.
+    pub async fn snapshots_by_id(
+        &self,
+        ids: Vec<i64>,
+        concurrency: usize,
+    ) -> crate::Result<Vec<Option<Snapshot>>> {
+        stream::iter(ids)
+            .map(|id| self.try_get_snapshot(id))
+            .buffered(concurrency.max(1))
+            .try_collect()
+            .await
+    }
+
+    /// Get a snapshot by id, returning `Ok(None)` if the snapshot does not exist.
+    pub async fn try_get_snapshot(&self, snapshot_id: i64) -> crate::Result<Option<Snapshot>> {
+        match self.get_snapshot(snapshot_id).await {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(crate::Error::SnapshotNotExist { .. }) => Ok(None),
+            Err(crate::Error::IoUnexpected { ref source, .. })
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Expiration may remove the earliest snapshot between checking the hint
+    /// and opening the file. Never advance beyond the scan's captured head.
+    pub(super) async fn earliest_snapshot_through(
+        &self,
+        head: i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        let Some(id) = self.earliest_snapshot_id().await?.filter(|&id| id <= head) else {
+            return Ok(None);
+        };
+        self.retry_earliest_snapshot(id, head).await.map(Some)
+    }
+
+    /// Like Java's retryEarliestSnapshot, always try the first ID. The stop ID
+    /// limits subsequent attempts if expiration removes the file before we open it.
+    pub async fn earliest_snapshot(&self, stop_id: Option<i64>) -> crate::Result<Option<Snapshot>> {
+        let Some(id) = self.earliest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        let stop = stop_id.unwrap_or_else(|| id.saturating_add(300));
+        self.retry_earliest_snapshot(id, stop).await.map(Some)
+    }
+
+    async fn retry_earliest_snapshot(&self, mut id: i64, stop: i64) -> crate::Result<Snapshot> {
+        loop {
+            match self.get_snapshot(id).await {
+                Err(crate::Error::SnapshotNotExist { .. }) if id < stop => id += 1,
+                result => return result,
+            }
+        }
     }
 
     /// Get a snapshot by id.
@@ -263,12 +455,19 @@ impl SnapshotManager {
             // not SnapshotLoader's UnsupportedOperationException fallback.
             return env.load_snapshot(&self.branch).await;
         }
-        let snapshot_id = match self.latest_snapshot_id_from_filesystem().await? {
-            Some(id) => id,
-            None => return Ok(None),
-        };
-        let snapshot = self.get_snapshot(snapshot_id).await?;
-        Ok(Some(snapshot))
+        // Java SnapshotManager.latestSnapshotFromFileSystem re-resolves the
+        // head when expiration races a read. Retry the same ID only once.
+        let mut head = self.latest_snapshot_id_from_filesystem().await?;
+        while let Some(id) = head {
+            if let Some(snapshot) = self.try_get_snapshot(id).await? {
+                return Ok(Some(snapshot));
+            }
+            head = self.latest_snapshot_id_from_filesystem().await?;
+            if head == Some(id) {
+                return self.get_snapshot(id).await.map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Atomically commit a snapshot.
@@ -380,6 +579,14 @@ impl SnapshotManager {
         timestamp_millis: i64,
     ) -> crate::Result<Option<i64>> {
         let ids = self.list_all_ids().await?;
+        self.first_id_at_or_after_in(&ids, timestamp_millis).await
+    }
+
+    pub(super) async fn first_id_at_or_after_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
         let Some(&latest) = ids.last() else {
             return Ok(None);
         };
@@ -396,19 +603,52 @@ impl SnapshotManager {
         Ok(Some(ids.get(lo).copied().unwrap_or(latest + 1)))
     }
 
+    // Fast-forward can leave files before EARLIEST, and REST can publish a head
+    // different from the last file. Probe IDs within those bounds as Java does.
+    async fn history_bounds(&self) -> crate::Result<Option<(Snapshot, i64)>> {
+        let Some(latest) = self.get_latest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .earliest_snapshot_through(latest)
+            .await?
+            .map(|first| (first, latest)))
+    }
+
+    /// Batch TimeTravelUtil.earlierThanTimeMills returns the ID preceding the
+    /// first tie, or no ID when the timestamp predates the retained history.
+    pub async fn earlier_than_time_millis(
+        &self,
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<i64>> {
+        let Some(mut hi) = self.get_latest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        let Some(first) = self.earliest_snapshot_through(hi).await? else {
+            return Ok(Some(hi - 1));
+        };
+        let mut lo = first.id();
+        let time = first.time_millis() as i64;
+        if time >= timestamp_millis {
+            return Ok((time == timestamp_millis).then_some(lo - 1));
+        }
+        while lo < hi {
+            let mid = hi - (hi - lo) / 2;
+            if (self.get_snapshot(mid).await?.time_millis() as i64) < timestamp_millis {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(Some(lo))
+    }
+
     /// Returns the first snapshot whose watermark is later than or equal to the given
     /// `watermark`. Snapshots without a watermark — `None`, or `Some(i64::MIN)`,
     /// Flink's no-watermark sentinel — are skipped. If no such snapshot exists,
     /// returns None.
     ///
-    /// Uses binary search over the actual snapshot ID list to handle gaps from
-    /// deleted snapshots; watermarks are non-decreasing in snapshot order.
-    ///
     /// Reference: [SnapshotManager.laterOrEqualWatermark](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java).
-    /// The Java binary search can retain the raw mid snapshot after walking
-    /// backwards over missing watermark metadata. This implementation only
-    /// returns a snapshot whose own effective watermark satisfies the predicate,
-    /// preserving the method's contract when watermark metadata is sparse.
     pub async fn later_or_equal_watermark(
         &self,
         watermark: i64,
@@ -417,47 +657,38 @@ impl SnapshotManager {
             snapshot.watermark().filter(|w| *w != i64::MIN)
         }
 
-        let ids = self.list_all_ids().await?;
-        if ids.is_empty() {
+        let Some((mut first, mut hi)) = self.history_bounds().await? else {
             return Ok(None);
-        }
+        };
 
         // Find the first snapshot that carries a watermark.
-        let mut lo: usize = 0;
-        let (first, first_watermark) = loop {
-            if lo >= ids.len() {
+        while effective_watermark(&first).is_none() {
+            if first.id() == hi {
                 return Ok(None);
             }
-            let snapshot = self.get_snapshot(ids[lo]).await?;
-            if let Some(w) = effective_watermark(&snapshot) {
-                break (snapshot, w);
-            }
-            lo += 1;
-        };
-        if first_watermark >= watermark {
+            first = self.get_snapshot(first.id() + 1).await?;
+        }
+        if effective_watermark(&first).is_some_and(|w| w >= watermark) {
             return Ok(Some(first));
         }
 
-        let mut hi: usize = ids.len() - 1;
+        let mut lo = first.id();
         let mut result: Option<Snapshot> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             // A snapshot without a watermark takes the ordering position of the
             // nearest earlier snapshot that carries one.
             let mut pos = mid;
-            let mut snapshot = self.get_snapshot(ids[pos]).await?;
+            let mut snapshot = self.get_snapshot(pos).await?;
             while effective_watermark(&snapshot).is_none() && pos > lo {
                 pos -= 1;
-                snapshot = self.get_snapshot(ids[pos]).await?;
+                snapshot = self.get_snapshot(pos).await?;
             }
             match effective_watermark(&snapshot) {
                 // No watermark-bearing snapshot in [lo, mid]: skip the range.
                 None => lo = mid + 1,
                 Some(w) if w >= watermark => {
                     result = Some(snapshot);
-                    if pos == 0 {
-                        break;
-                    }
                     hi = pos - 1;
                 }
                 Some(_) => lo = mid + 1,
@@ -469,34 +700,64 @@ impl SnapshotManager {
     /// Returns the snapshot whose commit time is earlier than or equal to the given
     /// `timestamp_millis`. If no such snapshot exists, returns None.
     ///
-    /// Uses binary search over the actual snapshot ID list to handle gaps from deleted snapshots.
-    ///
     /// Reference: [SnapshotManager.earlierOrEqualTimeMills](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java)
     pub async fn earlier_or_equal_time_millis(
         &self,
         timestamp_millis: i64,
     ) -> crate::Result<Option<Snapshot>> {
-        let ids = self.list_all_ids().await?;
-        if ids.is_empty() {
+        let Some((first, latest)) = self.history_bounds().await? else {
+            return Ok(None);
+        };
+        self.search_earlier_or_equal(first.id(), latest, first, timestamp_millis, |id| id)
+            .await
+    }
+
+    /// Search an already captured, ascending set of snapshot IDs.
+    pub(super) async fn earlier_or_equal_in(
+        &self,
+        ids: &[i64],
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        let last = ids.len() as i64 - 1;
+        self.earlier_or_equal_by(0, last, timestamp_millis, |i| ids[i as usize])
+            .await
+    }
+
+    /// Search either a contiguous range of snapshot IDs or a list with gaps.
+    pub(super) async fn earlier_or_equal_by(
+        &self,
+        lo: i64,
+        hi: i64,
+        timestamp_millis: i64,
+        id_at: impl Fn(i64) -> i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        if lo > hi {
             return Ok(None);
         }
 
-        let earliest_snapshot = self.get_snapshot(ids[0]).await?;
-        if (earliest_snapshot.time_millis() as i64) > timestamp_millis {
+        let first = self.get_snapshot(id_at(lo)).await?;
+        self.search_earlier_or_equal(lo, hi, first, timestamp_millis, id_at)
+            .await
+    }
+
+    async fn search_earlier_or_equal(
+        &self,
+        mut lo: i64,
+        mut hi: i64,
+        first: Snapshot,
+        timestamp_millis: i64,
+        id_at: impl Fn(i64) -> i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        if (first.time_millis() as i64) > timestamp_millis {
             return Ok(None);
         }
 
-        let mut lo: usize = 0;
-        let mut hi: usize = ids.len() - 1;
         let mut result: Option<Snapshot> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let snapshot = self.get_snapshot(ids[mid]).await?;
+            let snapshot = self.get_snapshot(id_at(mid)).await?;
             let commit_time = snapshot.time_millis() as i64;
             if commit_time > timestamp_millis {
-                if mid == 0 {
-                    break;
-                }
                 hi = mid - 1;
             } else if commit_time < timestamp_millis {
                 lo = mid + 1;
@@ -524,6 +785,157 @@ mod tests {
     use crate::io::FileIOBuilder;
     use crate::spec::CommitKind;
 
+    #[tokio::test]
+    async fn repeat_lookup_overlaps_hint_with_successor_and_discards_stale_probe() {
+        #[derive(Debug)]
+        struct Provider {
+            op: opendal::Operator,
+            checks: tokio::sync::Barrier,
+            warm: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if self.warm.load(Ordering::Relaxed)
+                    && matches!(
+                        relative,
+                        "table/snapshot/LATEST" | "table/snapshot/snapshot-2"
+                    )
+                {
+                    self.checks.wait().await;
+                    if relative.ends_with("snapshot-2") {
+                        return Err(crate::Error::SnapshotNotExist { snapshot_id: 2 });
+                    }
+                }
+                Ok((self.op.clone(), relative.to_string()))
+            }
+        }
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        let provider = Arc::new(Provider {
+            op: op.clone(),
+            checks: tokio::sync::Barrier::new(2),
+            warm: false.into(),
+        });
+        let io = FileIOBuilder::new("memory")
+            .with_provider(provider.clone())
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "memory:/table".into());
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), Some(1));
+        provider.warm.store(true, Ordering::Relaxed);
+        op.write("table/snapshot/LATEST", "3").await.unwrap();
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.get_latest_snapshot_id(),
+        )
+        .await
+        .expect("probe must overlap LATEST")
+        .unwrap();
+        assert_eq!(id, Some(3));
+    }
+
+    #[tokio::test]
+    async fn latest_snapshot_follows_head_after_concurrent_expiration() {
+        #[derive(Debug)]
+        struct AdvanceHead(opendal::Operator);
+
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for AdvanceHead {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if relative == "table/snapshot/snapshot-1" {
+                    self.0.write("table/snapshot/LATEST", "3").await.unwrap();
+                    self.0.delete(relative).await.unwrap();
+                }
+                Ok((self.0.clone(), relative.to_string()))
+            }
+        }
+
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        for id in [1, 3] {
+            op.write(
+                &format!("table/snapshot/snapshot-{id}"),
+                serde_json::to_vec(&test_snapshot(id)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        let io = FileIOBuilder::new("memory")
+            .with_provider(std::sync::Arc::new(AdvanceHead(op)))
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "memory:/table".into());
+        assert_eq!(
+            manager.get_latest_snapshot().await.unwrap().unwrap().id(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_snapshot_rejects_expired_cached_hint() {
+        use crate::common::CatalogOptions;
+        use std::sync::Arc;
+        #[derive(Debug)]
+        struct Provider(opendal::Operator);
+        #[async_trait::async_trait]
+        impl crate::io::FileIOProvider for Provider {
+            async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
+                let relative = path.strip_prefix("memory:/").unwrap();
+                if relative == "table/snapshot/snapshot-2" {
+                    tokio::task::yield_now().await;
+                    self.0.delete("table/snapshot/snapshot-1").await.unwrap();
+                    self.0.delete("table/snapshot/snapshot-2").await.unwrap();
+                }
+                Ok((self.0.clone(), relative.to_string()))
+            }
+            async fn create_with_cache_namespace(
+                &self,
+                path: &str,
+            ) -> crate::Result<(opendal::Operator, String, Option<String>)> {
+                Ok((
+                    self.0.clone(),
+                    path.strip_prefix("memory:/").unwrap().to_string(),
+                    Some("fixture".into()),
+                ))
+            }
+        }
+
+        let op =
+            opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap();
+        for id in 1..=3 {
+            op.write(
+                &format!("table/snapshot/snapshot-{id}"),
+                serde_json::to_vec(&test_snapshot(id)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        op.write("table/snapshot/LATEST", "1").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(Provider(op.clone())))
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(
+                CatalogOptions::LOCAL_CACHE_DIR,
+                dir.path().to_str().unwrap(),
+            )
+            .build()
+            .unwrap();
+        let m = SnapshotManager::new(io, "memory:/table".into());
+        assert_eq!(m.get_snapshot(1).await.unwrap().id(), 1);
+        m.last_hint.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            m.get_latest_snapshot().await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 1 })
+        ));
+        assert!(op.exists("table/snapshot/snapshot-3").await.unwrap());
+    }
+
     fn test_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
     }
@@ -539,6 +951,10 @@ mod tests {
     }
 
     fn test_snapshot(id: i64) -> Snapshot {
+        test_snapshot_at(id, 1000 * id as u64)
+    }
+
+    fn test_snapshot_at(id: i64, time: u64) -> Snapshot {
         Snapshot::builder()
             .version(3)
             .id(id)
@@ -548,7 +964,7 @@ mod tests {
             .commit_user("test-user".to_string())
             .commit_identifier(0)
             .commit_kind(CommitKind::APPEND)
-            .time_millis(1000 * id as u64)
+            .time_millis(time)
             .build()
     }
 
@@ -642,6 +1058,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_history_search_stops_at_the_catalog_head() {
+        let fixture = rest_fixture().await;
+        let sm = fixture.table.snapshot_manager();
+        for id in 3..=8 {
+            sm.commit_snapshot(&test_snapshot_with_watermark(id, Some(id)))
+                .await
+                .unwrap();
+        }
+        sm.write_earliest_hint(5).await.unwrap();
+        assert!(sm
+            .earlier_or_equal_time_millis(4500)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(sm.earlier_than_time_millis(4500).await.unwrap(), None);
+        assert_eq!(pick_watermark(&sm, 3).await, Some(5));
+        assert_eq!(
+            sm.earlier_or_equal_time_millis(8000)
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            7
+        );
+        assert_eq!(sm.earlier_than_time_millis(9000).await.unwrap(), Some(7));
+        assert_eq!(pick_watermark(&sm, 7).await, Some(7));
+        assert_eq!(pick_watermark(&sm, 8).await, None);
+        *fixture.response.lock().unwrap() = (200, serde_json::json!({"snapshot": null}));
+        assert!(sm
+            .earlier_or_equal_time_millis(8000)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(sm.earlier_than_time_millis(9000).await.unwrap(), None);
+        assert_eq!(pick_watermark(&sm, 7).await, None);
+    }
+
+    #[tokio::test]
+    async fn rest_history_does_not_silently_lower_the_catalog_head() {
+        let fixture = rest_fixture().await;
+        let sm = fixture.table.snapshot_manager();
+        sm.delete_snapshot(2).await.unwrap();
+        // Java returns the predecessor of the published head when there is no earliest file.
+        assert_eq!(sm.earlier_than_time_millis(8000).await.unwrap(), Some(6));
+
+        sm.commit_snapshot(&test_snapshot_with_watermark(6, Some(6)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            sm.earlier_or_equal_time_millis(7000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+        assert!(matches!(
+            sm.earlier_than_time_millis(8000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+        assert!(matches!(
+            sm.later_or_equal_watermark(7).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 7 })
+        ));
+    }
+
+    #[tokio::test]
     async fn rest_empty_snapshot_is_authoritative() {
         let fixture = rest_fixture().await;
         let sm = fixture.table.snapshot_manager();
@@ -724,18 +1203,9 @@ mod tests {
         let (_, sm) = setup("memory:/test_first_id_at_or_after_time").await;
         assert_eq!(sm.first_id_at_or_after_time_millis(0).await.unwrap(), None);
         for (id, time) in [(2, 1000), (3, 2000), (4, 2000), (6, 3000)] {
-            let snapshot = Snapshot::builder()
-                .version(3)
-                .id(id)
-                .schema_id(0)
-                .base_manifest_list("base-list".to_string())
-                .delta_manifest_list("delta-list".to_string())
-                .commit_user("test-user".to_string())
-                .commit_identifier(0)
-                .commit_kind(CommitKind::APPEND)
-                .time_millis(time)
-                .build();
-            sm.commit_snapshot(&snapshot).await.unwrap();
+            sm.commit_snapshot(&test_snapshot_at(id, time))
+                .await
+                .unwrap();
         }
         for (timestamp, expected) in [
             (500, 2),
@@ -754,6 +1224,61 @@ mod tests {
                 "timestamp {timestamp}"
             );
         }
+        // The batch predecessor searches snapshot IDs directly, unlike the listed-ID helper.
+        assert!(matches!(
+            sm.earlier_than_time_millis(3000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 5 })
+        ));
+        assert!(matches!(
+            sm.earlier_or_equal_time_millis(3000).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 5 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_history_uses_the_predecessor_of_the_first_tie() {
+        let (_, sm) = setup("memory:/batch_history").await;
+        for (id, time) in [(2, 1000), (3, 2000), (4, 2000), (5, 3000), (6, 3000)] {
+            sm.commit_snapshot(&test_snapshot_at(id, time))
+                .await
+                .unwrap();
+        }
+        for (timestamp, expected) in [
+            (500, None),
+            (1000, Some(1)),
+            (1001, Some(2)),
+            (2000, Some(2)),
+            (2001, Some(4)),
+            (3000, Some(4)),
+            (3001, Some(6)),
+        ] {
+            assert_eq!(
+                sm.earlier_than_time_millis(timestamp).await.unwrap(),
+                expected,
+                "timestamp {timestamp}"
+            );
+        }
+        // Java's inclusive search stops at the first midpoint that matches.
+        assert_eq!(
+            sm.earlier_or_equal_time_millis(2000)
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn earliest_stop_id_only_limits_retries() {
+        let (_, sm) = setup("memory:/earliest_stop_id").await;
+        sm.commit_snapshot(&test_snapshot(2)).await.unwrap();
+        assert_eq!(
+            sm.earliest_snapshot(Some(1)).await.unwrap().unwrap().id(),
+            2
+        );
+        assert!(sm.earliest_snapshot_through(1).await.unwrap().is_none());
+        assert_eq!(sm.earliest_snapshot(None).await.unwrap().unwrap().id(), 2);
     }
 
     fn test_snapshot_with_watermark(id: i64, watermark: Option<i64>) -> Snapshot {
@@ -840,8 +1365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_later_or_equal_watermark_with_id_gaps() {
-        // Deleted snapshots leave holes in the id list; selection must still work.
+    async fn test_later_or_equal_watermark_propagates_missing_snapshot() {
         let (_, sm) = setup("memory:/test_watermark_gaps").await;
         sm.commit_snapshot(&test_snapshot_with_watermark(2, Some(100)))
             .await
@@ -854,9 +1378,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(pick_watermark(&sm, 100).await, Some(2));
-        assert_eq!(pick_watermark(&sm, 150).await, Some(9));
-        assert_eq!(pick_watermark(&sm, 300).await, Some(9));
-        assert_eq!(pick_watermark(&sm, 301).await, None);
+        // Snapshot 5 lacks a watermark, so Java probes snapshot 4.
+        assert!(matches!(
+            sm.later_or_equal_watermark(150).await,
+            Err(crate::Error::SnapshotNotExist { snapshot_id: 4 })
+        ));
     }
 
     #[cfg(feature = "storage-oss")]
@@ -1164,8 +1690,7 @@ mod tests {
         assert_eq!(manager.get_snapshot(1).await.unwrap(), winners[0].0);
     }
 
-    #[tokio::test]
-    async fn test_commit_snapshot_refuses_non_atomic_backend_without_writing() {
+    fn non_atomic_backend() -> (FileIO, opendal::Operator) {
         let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
             .unwrap()
             .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
@@ -1176,6 +1701,12 @@ mod tests {
             .with_fs_operator(op.clone())
             .build()
             .unwrap();
+        (io, op)
+    }
+
+    #[tokio::test]
+    async fn test_commit_snapshot_refuses_non_atomic_backend_without_writing() {
+        let (io, op) = non_atomic_backend();
         let manager = SnapshotManager::new(io, "/unsafe-snapshot".into());
         let error = manager
             .commit_snapshot(&test_snapshot(1))
@@ -1187,6 +1718,39 @@ mod tests {
             op.list("/").await.unwrap().is_empty(),
             "unsafe backends must not receive even a staging write"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_tag_without_atomic_publication() -> crate::Result<()> {
+        use crate::catalog::Identifier;
+        use crate::spec::{Schema, TableSchema};
+        use crate::table::{Instant, Table};
+
+        let (io, op) = non_atomic_backend();
+        let table = Table::new(
+            io,
+            Identifier::new("db", "t"),
+            "/t".into(),
+            TableSchema::new(0, &Schema::builder().build()?),
+            None,
+        );
+        let manager = table.snapshot_manager();
+        let snapshot = test_snapshot(1);
+        table.tag_manager().create("saved", &snapshot).await?;
+        op.write(
+            &manager.snapshot_path(2),
+            serde_json::to_vec(&test_snapshot(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        table.rollback_to(&Instant::tag("saved")).await?;
+        assert_eq!(manager.list_all_ids().await?, vec![1]);
+        assert_eq!(manager.get_snapshot(1).await?, snapshot);
+        for path in [manager.earliest_hint_path(), manager.latest_hint_path()] {
+            assert_eq!(manager.read_hint(&path).await, Some(1));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1285,6 +1849,111 @@ mod tests {
         let snaps = sm.list_all().await.unwrap();
         let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
         assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_try_get_snapshot_missing_returns_none() {
+        let (_, sm) = setup("memory:/test_try_get_snapshot").await;
+        sm.commit_snapshot(&test_snapshot(1)).await.unwrap();
+
+        assert_eq!(sm.try_get_snapshot(1).await.unwrap().unwrap().id(), 1);
+        assert!(sm.try_get_snapshot(99).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_by_ids_sorted_deduped_and_skips_missing() {
+        let (_, sm) = setup("memory:/test_list_by_ids").await;
+        for id in [1, 3, 5] {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+
+        let snaps = sm.list_by_ids([5, 2, 1, 5, 99, 3]).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![1, 3, 5]);
+        assert!(sm.list_by_ids(std::iter::empty()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_by_ids_large_set_intersects_with_existing_ids() {
+        let (file_io, sm) = setup("memory:/test_list_by_ids_large").await;
+        for id in [100, 200] {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+        // Unrequested corrupt snapshot must not be read.
+        file_io
+            .new_output(&sm.snapshot_path(300))
+            .unwrap()
+            .write(bytes::Bytes::from_static(b"corrupt"))
+            .await
+            .unwrap();
+
+        // Request > DIRECT_SNAPSHOT_LOOKUP_THRESHOLD ids, mostly expired/missing.
+        let mut requested: Vec<i64> = (1..=250).collect();
+        requested.push(100); // duplicate
+        let snaps = sm.list_by_ids(requested).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![100, 200]);
+
+        // All requested ids expired -> returns empty cleanly.
+        let expired: Vec<i64> = (1000..=1100).collect();
+        assert!(sm.list_by_ids(expired).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_in_range_filters_bounds() {
+        let (_, sm) = setup("memory:/test_list_in_range").await;
+        for id in 1..=5 {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+
+        let ids = |snaps: Vec<Snapshot>| snaps.into_iter().map(|s| s.id()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(sm.list_in_range(Some(2), Some(4)).await.unwrap()),
+            vec![2, 3, 4]
+        );
+        assert_eq!(
+            ids(sm.list_in_range(Some(4), None).await.unwrap()),
+            vec![4, 5]
+        );
+        assert_eq!(
+            ids(sm.list_in_range(None, Some(2)).await.unwrap()),
+            vec![1, 2]
+        );
+        assert!(sm.list_in_range(Some(5), Some(2)).await.unwrap().is_empty());
+        assert_eq!(
+            ids(sm.list_in_range(None, None).await.unwrap()),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_snapshots_sorted_skips_deleted_snapshots() {
+        let (_, sm) = setup("memory:/test_skip_deleted").await;
+        for id in 1..=4 {
+            sm.commit_snapshot(&test_snapshot(id)).await.unwrap();
+        }
+        // Simulate snapshot 2 expiring after list_all_ids returned [1, 2, 3, 4].
+        sm.delete_snapshot(2).await.unwrap();
+
+        let snaps = sm.load_snapshots_sorted(vec![1, 2, 3, 4]).await.unwrap();
+        let ids: Vec<i64> = snaps.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_load_snapshots_sorted_propagates_corrupt_snapshot_error() {
+        let (file_io, sm) = setup("memory:/test_corrupt_snapshot").await;
+        sm.commit_snapshot(&test_snapshot(1)).await.unwrap();
+        let corrupt_path = sm.snapshot_path(2);
+        file_io
+            .new_output(&corrupt_path)
+            .unwrap()
+            .write(bytes::Bytes::from_static(b"not-valid-json"))
+            .await
+            .unwrap();
+
+        let err = sm.list_all().await.unwrap_err();
+        assert!(matches!(err, crate::Error::DataInvalid { .. }));
     }
 
     #[test]

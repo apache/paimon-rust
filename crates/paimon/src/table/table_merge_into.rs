@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::data_evolution_reader::{BlobViewCatalog, BlobViewResolver};
 use super::table_merge_input::MergeInput;
 use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, UInt64Array};
 use arrow_row::{RowConverter, SortField};
@@ -103,6 +104,110 @@ pub async fn evaluate_merge_actions(
     not_matched: &[WhenNotMatched],
     output: MergeActionOutput,
 ) -> crate::Result<MergeActions> {
+    evaluate_actions(
+        schema,
+        matched_batches,
+        unmatched_batches,
+        matched,
+        not_matched,
+        output,
+        None,
+    )
+    .await
+}
+
+/// Keep references in the joined rows for direct assignments and for the
+/// columns omitted by a clause. Only expression inputs need logical values.
+struct MergeViewSide {
+    resolver: BlobViewResolver,
+    fields: HashSet<String>,
+}
+
+impl MergeViewSide {
+    fn new(table: &Table) -> Option<Self> {
+        let options = table.schema().core_options();
+        let fields = options.blob_view_fields();
+        if fields.is_empty() || !options.blob_view_resolve_enabled() {
+            return None;
+        }
+        Some(Self {
+            resolver: BlobViewResolver::new(
+                BlobViewCatalog::for_table(table)?,
+                options.blob_as_descriptor(),
+                crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM,
+            ),
+            fields,
+        })
+    }
+
+    async fn values(
+        &self,
+        batch: RecordBatch,
+        prefix: &str,
+        columns: Option<&[String]>,
+    ) -> crate::Result<RecordBatch> {
+        let fields: HashSet<_> = self
+            .fields
+            .iter()
+            .filter(|name| columns.is_none_or(|columns| columns.contains(name)))
+            .map(|name| format!("{prefix}{name}"))
+            .collect();
+        if fields.is_empty() {
+            return Ok(batch);
+        }
+        self.resolver.resolve_batch(batch, &fields, false).await
+    }
+}
+
+struct MergeViews {
+    target: MergeViewSide,
+    source: Option<MergeViewSide>,
+}
+
+impl MergeViews {
+    fn new(table: &Table, source: &MergeSource) -> Option<Self> {
+        let target = MergeViewSide::new(table)?;
+        let source = match source {
+            MergeSource::Table(source) => MergeViewSide::new(source),
+            MergeSource::SelfTable => MergeViewSide::new(table),
+            MergeSource::Batches(_) => None,
+        };
+        Some(Self { target, source })
+    }
+
+    async fn values(
+        &self,
+        batch: &RecordBatch,
+        condition: Option<&MergeCondition>,
+    ) -> crate::Result<RecordBatch> {
+        let batch = self
+            .target
+            .values(
+                batch.clone(),
+                "t.",
+                condition.map(|c| c.target_columns.as_slice()),
+            )
+            .await?;
+        match &self.source {
+            Some(source) => {
+                source
+                    .values(batch, "s.", condition.map(|c| c.source_columns.as_slice()))
+                    .await
+            }
+            None => Ok(batch),
+        }
+    }
+}
+
+async fn evaluate_actions(
+    schema: SchemaRef,
+    matched_batches: Vec<RecordBatch>,
+    unmatched_batches: Vec<RecordBatch>,
+    matched: &[WhenMatched],
+    not_matched: &[WhenNotMatched],
+    output: MergeActionOutput,
+    views: Option<&MergeViews>,
+) -> crate::Result<MergeActions> {
     let materialize_updates = matches!(output, MergeActionOutput::All | MergeActionOutput::Updates);
     let materialize_deletes = matches!(output, MergeActionOutput::All | MergeActionOutput::Deletes);
     let materialize_inserts = matches!(output, MergeActionOutput::All | MergeActionOutput::Inserts);
@@ -167,7 +272,7 @@ pub async fn evaluate_merge_actions(
             let mut remaining = Vec::new();
             let mut clause_rows = Vec::new();
             for batch in pending {
-                let (selected, rest) = select_clause(batch, &clause.condition).await?;
+                let (selected, rest) = select_clause(batch, &clause.condition, views).await?;
                 if rest.num_rows() > 0 {
                     remaining.push(rest);
                 }
@@ -191,13 +296,17 @@ pub async fn evaluate_merge_actions(
             // Assignment cursors and callbacks cover the complete clause selection,
             // independent of physical input and result chunk boundaries.
             if !clause_rows.is_empty() {
-                actions.updates.extend(assigned(
-                    &clause_rows,
-                    &clause.assignments,
-                    &actions.update_columns,
-                    schema.clone(),
-                    false,
-                )?);
+                actions.updates.extend(
+                    assigned(
+                        &clause_rows,
+                        &clause.assignments,
+                        &actions.update_columns,
+                        schema.clone(),
+                        false,
+                        views,
+                    )
+                    .await?,
+                );
             }
             pending = remaining;
         }
@@ -217,7 +326,7 @@ pub async fn evaluate_merge_actions(
             let mut remaining = Vec::new();
             let mut clause_rows = Vec::new();
             for batch in pending {
-                let (selected, rest) = select_clause(batch, &clause.condition).await?;
+                let (selected, rest) = select_clause(batch, &clause.condition, views).await?;
                 if rest.num_rows() > 0 {
                     remaining.push(rest);
                 }
@@ -232,7 +341,10 @@ pub async fn evaluate_merge_actions(
                     &columns,
                     schema.clone(),
                     true,
-                )? {
+                    views,
+                )
+                .await?
+                {
                     actions.inserts.push(
                         batch
                             .project(&(1..batch.num_columns()).collect::<Vec<_>>())
@@ -343,9 +455,16 @@ fn aliases(target: Option<&RecordBatch>, source: &RecordBatch) -> crate::Result<
 async fn select_clause(
     batch: RecordBatch,
     condition: &Option<MergeCondition>,
+    views: Option<&MergeViews>,
 ) -> crate::Result<(RecordBatch, RecordBatch)> {
     let mask = match condition {
-        Some(condition) => Some((condition.evaluate)(batch.clone()).await?),
+        Some(condition) => {
+            let input = match views {
+                Some(views) => views.values(&batch, Some(condition)).await?,
+                None => batch.clone(),
+            };
+            Some((condition.evaluate)(input).await?)
+        }
         None => None,
     };
     if mask
@@ -387,23 +506,58 @@ fn column_assignment(
     ))
 }
 
-fn assigned(
+async fn assigned(
     batches: &[RecordBatch],
     assignments: &[(String, MergeAssignment)],
     columns: &[String],
     schema: SchemaRef,
     insert: bool,
+    views: Option<&MergeViews>,
 ) -> crate::Result<Vec<RecordBatch>> {
+    let mut logical = Vec::new();
+    if let Some(views) = views {
+        let needs_values = assignments
+            .iter()
+            .any(|(name, assignment)| match assignment {
+                MergeAssignment::Value(UpdateAssignment::Function(_)) => true,
+                MergeAssignment::TargetColumn(column) => {
+                    views.target.fields.contains(column) && !views.target.fields.contains(name)
+                }
+                MergeAssignment::SourceColumn(column) => {
+                    views
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.fields.contains(column))
+                        && !views.target.fields.contains(name)
+                }
+                _ => false,
+            });
+        if needs_values {
+            for batch in batches {
+                logical.push(views.values(batch, None).await?);
+            }
+        }
+    }
+    let inputs = if logical.is_empty() {
+        batches
+    } else {
+        &logical
+    };
     let mut values = Vec::new();
     for name in columns {
+        let direct = if views.is_some_and(|v| v.target.fields.contains(name)) {
+            batches
+        } else {
+            inputs
+        };
         let value = assignments
             .iter()
             .find(|(column, _)| column == name)
             .map(|(_, value)| value);
         let assignment = match value {
             Some(MergeAssignment::Value(value)) => value.clone(),
-            Some(MergeAssignment::SourceColumn(column)) => column_assignment(batches, "s", column)?,
-            Some(MergeAssignment::TargetColumn(column)) => column_assignment(batches, "t", column)?,
+            Some(MergeAssignment::SourceColumn(column)) => column_assignment(direct, "s", column)?,
+            Some(MergeAssignment::TargetColumn(column)) => column_assignment(direct, "t", column)?,
             None if insert => UpdateAssignment::Scalar(arrow_array::new_null_array(
                 schema.field_with_name(name).unwrap().data_type(),
                 1,
@@ -412,7 +566,7 @@ fn assigned(
         };
         values.push((name.clone(), assignment));
     }
-    super::update_assignment::assigned_batches(batches, values, schema)
+    super::update_assignment::assigned_batches(inputs, values, schema)
 }
 
 pub(super) async fn merge_into(
@@ -488,12 +642,13 @@ pub(super) async fn merge_into(
     let _ = DataEvolutionWriter::new(table, update_columns.clone())?;
     let snapshot = super::time_travel::resolve_snapshot(table).await?;
     let scan_table = table
-        .copy_with_options(HashMap::from([(
-            "scalar-index.search-mode".into(),
-            "FULL".into(),
-        )]))
+        .copy_with_options(HashMap::from([
+            ("scalar-index.search-mode".into(), "FULL".into()),
+            ("blob-view.resolve.enabled".into(), "false".into()),
+        ]))
         .copy_with_pinned_snapshot(snapshot.as_ref());
     let self_merge = matches!(source, MergeSource::SelfTable);
+    let views = MergeViews::new(table, &source);
     if self_merge {
         if on != [(ROW_ID.into(), ROW_ID.into())] || !not_matched.is_empty() {
             return Err(invalid(
@@ -555,6 +710,15 @@ pub(super) async fn merge_into(
                     columns.extend(condition.source_columns.clone());
                 }
             }
+            // Preserve direct source references for updates and inserts.
+            let source = if views.as_ref().is_some_and(|v| v.source.is_some()) {
+                Arc::new(source.copy_with_options(HashMap::from([(
+                    "blob-view.resolve.enabled".into(),
+                    "false".into(),
+                )])))
+            } else {
+                source
+            };
             Some(MergeInput::read(&source, &columns).await?)
         }
         MergeSource::SelfTable => None,
@@ -619,6 +783,7 @@ pub(super) async fn merge_into(
     }
     let mut converter = None;
     let mut source_keys = HashMap::<Vec<u8>, Vec<usize>>::new();
+    let (target_keys, source_names): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
     let mut seen_source = vec![false; source.as_ref().map_or(0, |source| source.row_count)];
     if let Some(source) = &source {
         let fields = on
@@ -654,6 +819,13 @@ pub(super) async fn merge_into(
         let key_converter =
             RowConverter::new(fields).map_err(|error| invalid(error.to_string()))?;
         for (chunk, batch) in source.batches.iter().enumerate() {
+            let logical;
+            let batch = if let Some(side) = views.as_ref().and_then(|v| v.source.as_ref()) {
+                logical = side.values(batch.clone(), "", Some(&source_names)).await?;
+                &logical
+            } else {
+                batch
+            };
             let keys = on
                 .iter()
                 .map(|(target, name)| {
@@ -692,9 +864,21 @@ pub(super) async fn merge_into(
     let mut stream = builder.new_read()?.for_update().to_arrow(plan.splits())?;
     while let Some(target) = stream.try_next().await? {
         if let Some(source) = &source {
+            // ON compares logical values, including SQL NULL semantics.
+            // Keep the original batch for gathering references after the join.
+            let logical;
+            let key_batch = if let Some(views) = &views {
+                logical = views
+                    .target
+                    .values(target.clone(), "", Some(&target_keys))
+                    .await?;
+                &logical
+            } else {
+                &target
+            };
             let keys = on
                 .iter()
-                .map(|(name, _)| target.column_by_name(name).unwrap().clone())
+                .map(|(name, _)| key_batch.column_by_name(name).unwrap().clone())
                 .collect::<Vec<_>>();
             let rows = converter
                 .as_ref()
@@ -747,13 +931,14 @@ pub(super) async fn merge_into(
         deletes,
         inserts,
         update_columns,
-    } = evaluate_merge_actions(
+    } = evaluate_actions(
         schema,
         joined,
         unmatched,
         &matched,
         &not_matched,
         MergeActionOutput::All,
+        views.as_ref(),
     )
     .await?;
     // Materialize/validate every action before staging. Once prepared, messages

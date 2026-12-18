@@ -24,6 +24,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+/// Java's DataFilePathFactory.formatIdentifier strips a Hadoop compression
+/// extension but retains the original case of the format name.
+pub(super) fn data_file_format_identifier(file_name: &str) -> Option<&str> {
+    let (stem, extension) = file_name.rsplit_once('.')?;
+    if ["gz", "bz2", "deflate", "snappy", "lz4", "zst"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        stem.rsplit_once('.').map(|(_, format)| format)
+    } else {
+        Some(extension)
+    }
+}
+
 /// Select a location once per new data/changelog/Blob file. Sidecars use the
 /// selected file's parent; they must never advance the external-path provider.
 pub(super) struct DataFilePathFactory {

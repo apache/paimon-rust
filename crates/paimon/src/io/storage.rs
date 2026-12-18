@@ -71,6 +71,17 @@ use crate::error;
 
 use super::FileIOBuilder;
 
+/// Match only the authority of a localhost file URI. Keep the raw path so
+/// partition escapes such as `%2F` stay literal when reading and listing.
+pub(crate) fn localhost_file_uri_path(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(if path.is_empty() { "/" } else { path })
+}
+
 /// The storage carries all supported storage services in paimon
 #[derive(Debug)]
 pub enum Storage {
@@ -441,8 +452,10 @@ impl Storage {
     /// Windows drive paths retain their drive here. LocalFs resolves them
     /// against a drive-scoped operator and removes the drive before IO.
     fn fs_relative_path(path: &str) -> crate::Result<Cow<'_, str>> {
-        // A `file://` / `file:/` URL is already in scheme-relative form.
-        if let Some(stripped) = path.strip_prefix("file:/") {
+        if let Some(stripped) = localhost_file_uri_path(path)
+            .or_else(|| path.strip_prefix("file:"))
+            .and_then(|path| path.strip_prefix('/'))
+        {
             #[cfg(windows)]
             {
                 let drive_path = stripped.trim_start_matches('/');
@@ -572,6 +585,45 @@ impl Storage {
         Self::cached_operator(operators, "S3", bucket, || {
             super::s3_config_build(config, path)
         })
+    }
+
+    /// Whether writing a new file requires calling `create_dir` on its parent
+    /// directory beforehand.
+    ///
+    /// Built-in flat object stores accept object keys directly without directory
+    /// marker objects, and `Hdfs` (`hdfs-native`) creates missing parent
+    /// directories by default (`create_parent = true`). Keep parent directory
+    /// creation enabled for `LocalFs` and `Memory` (which have no remote PUT
+    /// cost and preserve fail-fast / directory semantics), for `Azdls` (a
+    /// hierarchical namespace whose auto-parent behavior is kept conservative
+    /// until verified), and for `CustomFs` (which wraps an unclassified
+    /// caller-supplied operator).
+    pub(crate) fn requires_parent_dir_for_write(&self) -> bool {
+        match self {
+            Storage::CustomFs { .. } => true,
+            #[cfg(feature = "storage-memory")]
+            Storage::Memory { .. } => true,
+            #[cfg(feature = "storage-fs")]
+            Storage::LocalFs { .. } => true,
+            #[cfg(feature = "storage-oss")]
+            Storage::Oss { .. } => false,
+            #[cfg(feature = "storage-oss-cpp")]
+            Storage::OssCpp { .. } => false,
+            #[cfg(feature = "storage-jindo")]
+            Storage::Jindo { .. } => false,
+            #[cfg(feature = "storage-s3")]
+            Storage::S3 { .. } => false,
+            #[cfg(feature = "storage-cos")]
+            Storage::Cos { .. } => false,
+            #[cfg(feature = "storage-azdls")]
+            Storage::Azdls { .. } => true,
+            #[cfg(feature = "storage-obs")]
+            Storage::Obs { .. } => false,
+            #[cfg(feature = "storage-gcs")]
+            Storage::Gcs { .. } => false,
+            #[cfg(feature = "storage-hdfs")]
+            Storage::Hdfs { .. } => false,
+        }
     }
 }
 
@@ -705,8 +757,33 @@ mod fs_relative_path_tests {
     #[test]
     fn file_scheme_is_stripped() {
         assert_eq!(rel("file:/tmp/wh"), "tmp/wh");
+        assert_eq!(rel("file://localhost/tmp/wh/pt=a%2Fb"), "tmp/wh/pt=a%2Fb");
+        assert_eq!(rel("file:/localhost/tmp/wh"), "localhost/tmp/wh");
+        assert_eq!(rel("file:///localhost/tmp/wh"), "//localhost/tmp/wh");
+        assert_eq!(rel("file://localhost.example/wh"), "/localhost.example/wh");
         // `file://` keeps the leading authority slash, matching prior behavior.
         assert_eq!(rel("file:///tmp/wh"), "//tmp/wh");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn localhost_listing_round_trips_literal_partition_paths() {
+        use crate::io::FileIO;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pt=a%2Fb"), b"data").unwrap();
+        let root = format!("file://LocalHost{}", dir.path().display());
+        let io = FileIO::from_path(&root).unwrap().build().unwrap();
+        let entries = io.list_status(&root).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, format!("{root}/pt=a%2Fb"));
+        let contents = io
+            .new_input(&entries[0].path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(&contents[..], b"data");
     }
 
     #[cfg(not(windows))]
@@ -752,6 +829,22 @@ mod tests {
         Operator::from_config(opendal::services::MemoryConfig::default()).unwrap()
     }
 
+    #[tokio::test]
+    async fn localhost_with_or_without_trailing_slash_lists_the_operator_root() {
+        let op = memory_operator();
+        op.write("child", "data").await.unwrap();
+        let io = FileIOBuilder::new("file")
+            .with_fs_operator(op)
+            .build()
+            .unwrap();
+        for root in ["file://localhost", "file://localhost/"] {
+            let entries = io.list_status(root).await.unwrap();
+            assert_eq!(entries.len(), 1, "{root}");
+            assert_eq!(entries[0].path, "file://localhost/child");
+            assert!(io.exists(&entries[0].path).await.unwrap());
+        }
+    }
+
     /// The filesystem operator resolves absolute paths and `file:` URLs with the
     /// local-filesystem rules, against the operator's own root.
     #[test]
@@ -777,6 +870,52 @@ mod tests {
                 storage.create(path).is_err(),
                 "expected {path} to be rejected by the filesystem operator"
             );
+        }
+    }
+
+    #[test]
+    fn requires_parent_dir_for_write_matches_storage_semantics() {
+        let custom = Storage::CustomFs {
+            op: memory_operator(),
+        };
+        assert!(custom.requires_parent_dir_for_write());
+
+        let memory = Storage::build(FileIOBuilder::new("memory")).unwrap();
+        assert!(memory.requires_parent_dir_for_write());
+
+        #[cfg(feature = "storage-fs")]
+        {
+            let local = Storage::build(FileIOBuilder::new("file")).unwrap();
+            assert!(local.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-oss")]
+        {
+            let oss = Storage::build(FileIOBuilder::new("oss").with_props([
+                ("fs.oss.endpoint", "https://oss-cn-shanghai.aliyuncs.com"),
+                ("fs.oss.accessKeyId", "test-ak"),
+                ("fs.oss.accessKeySecret", "test-sk"),
+            ]))
+            .unwrap();
+            assert!(!oss.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-s3")]
+        {
+            let s3 = Storage::build(FileIOBuilder::new("s3").with_props([
+                ("s3.endpoint", "http://127.0.0.1:9000"),
+                ("s3.region", "us-east-1"),
+                ("s3.access-key", "test"),
+                ("s3.secret-key", "test"),
+            ]))
+            .unwrap();
+            assert!(!s3.requires_parent_dir_for_write());
+        }
+
+        #[cfg(feature = "storage-azdls")]
+        {
+            let azdls = Storage::build(FileIOBuilder::new("abfs")).unwrap();
+            assert!(azdls.requires_parent_dir_for_write());
         }
     }
 }

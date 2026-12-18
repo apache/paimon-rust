@@ -324,7 +324,6 @@ async fn scalar_source_projection_does_not_decode_unrelated_evolved_columns() {
         current.location(),
         1,
         i64::MAX,
-        128 * 1024 * 1024,
         i64::MAX,
         &[entry],
         current.schema().fields(),
@@ -421,10 +420,11 @@ async fn vector_source_deletions_skip_schema_casts_without_renumbering_live_rows
     let evolved = table
         .schema()
         .apply_changes(vec![
-            SchemaChange::update_column_type(
-                "embedding".into(),
-                DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
-            ),
+            SchemaChange::UpdateColumnType {
+                field_names: vec!["embedding".into(), "element".into()],
+                new_data_type: DataType::Float(FloatType::new()),
+                keep_nullability: true,
+            },
             SchemaChange::set_option("pk-vector.index.columns".into(), "embedding".into()),
             SchemaChange::set_option(
                 "fields.embedding.pk-vector.index.type".into(),

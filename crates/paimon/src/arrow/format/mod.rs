@@ -19,10 +19,10 @@ mod avro;
 mod avro_write;
 pub(crate) mod blob;
 mod delta_varint;
-mod metadata_cache;
 mod mosaic;
 mod mosaic_write;
 mod orc;
+pub(crate) use orc::{orc_compression, validate_orc_compression, validate_orc_writer};
 pub(crate) mod parquet;
 pub(crate) mod row;
 mod shredding;
@@ -589,7 +589,7 @@ pub(crate) fn create_format_writer_factory(
     // drop a requested MAP layout when selecting an unsupported format.
     if let (Some(fields), Some(options)) = (write_fields, format_options) {
         if !crate::arrow::shredding::map::detect_map_shredding_fields(fields, options)?.is_empty() {
-            crate::spec::map_shredding::validate_format("file.format", file_format)?;
+            crate::spec::map_shredding::validate_write_format("file.format", file_format)?;
         }
     }
     if file_format.eq_ignore_ascii_case("blob") {
@@ -659,17 +659,16 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
         let path = output.location();
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".orc") {
-            if !matches!(
-                compression.to_ascii_lowercase().as_str(),
-                "" | "none" | "uncompressed"
-            ) {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ORC compression '{compression}' is not supported by the current writer"
-                    ),
-                });
-            }
-            Ok(Box::new(orc::OrcFormatWriter::new(output, schema).await?))
+            Ok(Box::new(
+                orc::OrcFormatWriter::new(
+                    output,
+                    schema,
+                    compression,
+                    write_fields,
+                    format_options,
+                )
+                .await?,
+            ))
         } else if let Some((kind, path_compression)) = text::TextKind::from_path(path) {
             let compression = text::TextCompression::from_name(compression)?;
             if compression != path_compression {
@@ -681,8 +680,15 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
                 });
             }
             Ok(Box::new(
-                text::TextFormatWriter::new(output, schema, kind, compression, format_options)
-                    .await?,
+                text::TextFormatWriter::new(
+                    output,
+                    schema,
+                    kind,
+                    compression,
+                    format_options,
+                    write_fields,
+                )
+                .await?,
             ))
         } else if lower.ends_with(".avro") {
             let fields = match write_fields {
@@ -724,7 +730,7 @@ impl FormatWriterFactory for PlainFormatWriterFactory {
             #[cfg(feature = "vortex")]
             if lower.ends_with(".vortex") {
                 return Ok(Box::new(
-                    vortex::VortexFormatWriter::new(output, schema).await?,
+                    vortex::VortexFormatWriter::new(output, schema, format_options).await?,
                 ));
             }
             Err(Error::Unsupported {
@@ -782,6 +788,39 @@ fn timestamp_millis_data_type(data_type: &arrow_schema::DataType) -> arrow_schem
         }
         _ => data_type.clone(),
     }
+}
+
+#[cfg(test)]
+fn test_map_array(
+    offsets: Vec<i32>,
+    validities: Vec<bool>,
+    value_nullable: bool,
+    keys: Vec<&str>,
+    values: Vec<Option<i32>>,
+) -> arrow_array::MapArray {
+    use arrow_array::{Array, Int32Array, MapArray, StringArray, StructArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field};
+
+    let entries = StructArray::new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, value_nullable),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Int32Array::from(values)),
+        ],
+        None,
+    );
+    MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        OffsetBuffer::new(offsets.into()),
+        entries,
+        Some(NullBuffer::from(validities)),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -978,11 +1017,11 @@ mod tests {
             );
             assert!(!io.exists(&path).await.unwrap());
         }
-        // A default layout still reaches the existing ORC type validation;
-        // it must not be rejected as an unsupported shredding configuration.
+        // Ordinary MAPs use the native ORC container writer. Only the
+        // shared-shredding layout above is restricted to Parquet.
         let options = HashMap::from([("fields.tags.map.storage-layout".into(), "default".into())]);
         let output = io.new_output("memory:/ordinary-map/data.orc").unwrap();
-        let error = create_format_writer(
+        let writer = create_format_writer(
             &output,
             schema,
             "none",
@@ -992,14 +1031,8 @@ mod tests {
             Some(&options),
         )
         .await
-        .err()
-        .expect("ORC's existing writer does not support MAP columns");
-        assert!(
-            error
-                .to_string()
-                .contains("ORC writer does not support column"),
-            "{error}"
-        );
+        .unwrap();
+        writer.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -22,6 +22,8 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 
+use super::parse_partition_spec_value;
+use crate::common::number::parse_java_float;
 use crate::io::FileIO;
 use crate::spec::{escape_path_name, is_java_whitespace_only, unescape_path_name, DataType, Datum};
 
@@ -294,6 +296,8 @@ pub fn parse_format_partition_value(value: &str, data_type: &DataType) -> Option
         DataType::SmallInt(_) => value.parse::<i16>().ok().map(Datum::SmallInt),
         DataType::Int(_) => value.parse::<i32>().ok().map(Datum::Int),
         DataType::BigInt(_) => value.parse::<i64>().ok().map(Datum::Long),
+        DataType::Float(_) => parse_partition_spec_value(value, data_type).ok().flatten(),
+        DataType::Double(_) => parse_java_float(value, false).ok().map(Datum::Double),
         DataType::Char(_) | DataType::VarChar(_) => Some(Datum::String(value.to_string())),
         DataType::Date(_) => parse_partition_date(value).map(Datum::Date),
         DataType::Time(_) => value.parse::<i32>().ok().map(Datum::Time),
@@ -388,7 +392,7 @@ fn last_path_segment(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{BooleanType, DateType, VarCharType};
+    use crate::spec::{BooleanType, DateType, DoubleType, FloatType, VarCharType};
 
     #[test]
     fn test_parse_format_partition_value() {
@@ -404,6 +408,36 @@ mod tests {
             parse_format_partition_value("20656", &DataType::Date(DateType::new())),
             Some(Datum::Date(20_656))
         );
+        let float = DataType::Float(FloatType::new());
+        let double = DataType::Double(DoubleType::new());
+        for (text, value) in [("0.1", 0.1), ("1.0E-4", 0.0001), ("-2.5", -2.5)] {
+            assert_eq!(
+                parse_format_partition_value(text, &float),
+                Some(Datum::Float(value as f32))
+            );
+            assert_eq!(
+                parse_format_partition_value(text, &double),
+                Some(Datum::Double(value))
+            );
+        }
+        assert_eq!(
+            parse_format_partition_value("0.10000000149011612", &float),
+            Some(Datum::Float(0.1))
+        );
+        for (text, value) in [
+            ("16777217", 16_777_217.0),
+            ("1.23456789", 1.23456789),
+            ("1e39", 1e39),
+            ("1e-50", 1e-50),
+        ] {
+            assert_eq!(parse_format_partition_value(text, &float), None, "{text}");
+            assert_eq!(
+                parse_format_partition_value(text, &double),
+                Some(Datum::Double(value))
+            );
+        }
+        assert_eq!(parse_format_partition_value("invalid", &float), None);
+        assert_eq!(parse_format_partition_value("invalid", &double), None);
     }
 
     #[test]

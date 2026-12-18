@@ -19,8 +19,9 @@
 
 use std::collections::HashMap;
 
-use super::{is_blob_data_file, is_vector_store_file};
 use crate::spec::{FileKind, ManifestEntry};
+use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
+use crate::table::source::is_vector_store_file_name;
 use crate::Result;
 
 /// Group partitions without changing the file order within a partition. This
@@ -61,6 +62,23 @@ pub(super) fn assign_row_tracking(
     entries: Vec<ManifestEntry>,
 ) -> Result<(Vec<ManifestEntry>, i64)> {
     let mut result = Vec::with_capacity(entries.len());
+    // Java RowTrackingCommitUtils reserves every preassigned ADD range before
+    // allocating IDs, even when a normal append precedes it in the same commit.
+    let mut first_row_id_start = first_row_id_start;
+    for entry in &entries {
+        if *entry.kind() != FileKind::Add {
+            continue;
+        }
+        if let Some(first) = entry.file().first_row_id {
+            let end = first.checked_add(entry.file().row_count).ok_or_else(|| {
+                crate::Error::DataInvalid {
+                    message: format!("Row ID range overflows for '{}'", entry.file().file_name),
+                    source: None,
+                }
+            })?;
+            first_row_id_start = first_row_id_start.max(end);
+        }
+    }
     let mut start = first_row_id_start;
     let mut blob_start_default = first_row_id_start;
     let mut blob_starts: HashMap<String, i64> = HashMap::new();
@@ -87,7 +105,7 @@ pub(super) fn assign_row_tracking(
             && entry.file().first_row_id.is_none()
             && !contains_row_id
         {
-            if is_blob_data_file(entry.file()) {
+            if is_blob_or_video_file_name(&entry.file().file_name) {
                 let blob_field_name = entry
                     .file()
                     .write_cols
@@ -115,7 +133,7 @@ pub(super) fn assign_row_tracking(
                 }
                 entry = entry.with_first_row_id(*blob_start);
                 *blob_start += entry.file().row_count;
-            } else if is_vector_store_file(entry.file()) {
+            } else if is_vector_store_file_name(&entry.file().file_name) {
                 if vector_store_start >= start {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
@@ -131,6 +149,9 @@ pub(super) fn assign_row_tracking(
                 entry = entry.with_first_row_id(start);
                 blob_start_default = start;
                 blob_starts.clear();
+                // Normal files can omit vector columns. Skip their rows before
+                // assigning the vector files belonging to this normal file.
+                vector_store_start = vector_store_start.max(start);
                 start += entry.file().row_count;
             }
         }

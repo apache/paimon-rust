@@ -17,13 +17,13 @@
 
 module github.com/apache/paimon-rust/bindings/go
 
-go 1.22.4
+go 1.25
 
 require (
 	github.com/apache/arrow-go/v18 v18.0.0
 	github.com/ebitengine/purego v0.10.0
 	github.com/jupiterrider/ffi v0.6.0
-	github.com/klauspost/compress v1.17.11
+	github.com/klauspost/compress v1.20.2
 	golang.org/x/sys v0.26.0
 )
 

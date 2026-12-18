@@ -29,7 +29,9 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use opendal::raw::get_basename;
 use std::time::Duration;
 
+mod auto_tag;
 mod cache;
+use auto_tag::AutoTagFormat;
 use cache::InvalidateOnDrop;
 pub(crate) use cache::TagCache;
 
@@ -51,6 +53,7 @@ pub struct TagManager {
     table_path: String,
     branch: String,
     rest_env: Option<RESTEnv>,
+    auto_tag_format: Result<Option<AutoTagFormat>, String>,
 }
 
 impl TagManager {
@@ -60,12 +63,18 @@ impl TagManager {
             table_path,
             branch: DEFAULT_MAIN_BRANCH.to_string(),
             rest_env: None,
+            auto_tag_format: Ok(None),
         }
     }
 
-    pub(crate) fn with_rest_env(mut self, rest_env: Option<RESTEnv>) -> Self {
-        self.rest_env = rest_env;
-        self
+    pub(super) fn for_table(table: &super::Table) -> Self {
+        Self {
+            file_io: table.file_io.clone(),
+            table_path: table.location.clone(),
+            branch: table.branch.clone(),
+            rest_env: table.rest_env.clone(),
+            auto_tag_format: AutoTagFormat::from_options(table.schema.options()),
+        }
     }
 
     fn invalidate_on_write(&self) -> Option<InvalidateOnDrop<'_>> {
@@ -91,6 +100,8 @@ impl TagManager {
     pub fn with_branch(&self, branch_name: &str) -> Self {
         Self {
             branch: branch_name.to_string(),
+            // Like Java copyWithBranch, this path has no schema for the other branch.
+            auto_tag_format: Ok(None),
             ..self.clone()
         }
     }
@@ -110,10 +121,22 @@ impl TagManager {
 
     /// Read the current tag file, or return `None` if it does not exist.
     pub async fn get(&self, tag_name: &str) -> crate::Result<Option<Snapshot>> {
-        self.read_tag_file(tag_name)
+        Ok(self
+            .get_with_bytes(tag_name)
             .await?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e)))
-            .transpose()
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Return the exact tag bytes that selected this snapshot, including retention metadata.
+    pub(super) async fn get_with_bytes(
+        &self,
+        tag_name: &str,
+    ) -> crate::Result<Option<(Snapshot, bytes::Bytes)>> {
+        let Some(bytes) = self.read_tag_file(tag_name).await? else {
+            return Ok(None);
+        };
+        let snapshot = serde_json::from_slice(&bytes).map_err(|e| invalid_tag_json(tag_name, e))?;
+        Ok(Some((snapshot, bytes)))
     }
 
     /// Resolve a scan's tag selector using the cache for this loaded branch.
@@ -141,7 +164,8 @@ impl TagManager {
             .await
     }
 
-    async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
+    /// Read the full tag JSON, retaining the original wall-clock time and duration precision.
+    pub async fn read_tag_file(&self, tag_name: &str) -> crate::Result<Option<bytes::Bytes>> {
         validate_tag_name(tag_name)?;
         let path = self.tag_path(tag_name);
         let input = self.file_io.new_input(&path)?;
@@ -264,6 +288,7 @@ impl TagManager {
         time_retained: Option<&str>,
     ) -> crate::Result<()> {
         validate_tag_name(tag_name)?;
+        self.validate_no_auto_tag(tag_name, snapshot.id()).await?;
         let path = self.tag_path(tag_name);
         let serialize_error = |e| crate::Error::DataInvalid {
             message: format!("failed to serialize snapshot for tag '{tag_name}': {e}"),
@@ -301,7 +326,7 @@ impl TagManager {
         }
         .map_err(serialize_error)?;
         let _invalidate = self.invalidate_on_write();
-        self.file_io.mkdirs(&self.tag_directory()).await?;
+        self.file_io.mkdirs_for_write(&self.tag_directory()).await?;
         let output = self.file_io.new_output(&path)?;
         output.write(bytes::Bytes::from(json)).await
     }
@@ -346,15 +371,13 @@ impl TagManager {
         let src = self.tag_path(tag_name);
         let dst = self.tag_path(target_tag_name);
         if !self.file_io.new_input(&src)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{tag_name}' does not exist"),
-                source: None,
+            return Err(crate::Error::TagNotExist {
+                tag_name: tag_name.to_owned(),
             });
         }
         if self.file_io.new_input(&dst)?.exists().await? {
-            return Err(crate::Error::DataInvalid {
-                message: format!("tag '{target_tag_name}' already exists"),
-                source: None,
+            return Err(crate::Error::TagAlreadyExist {
+                tag_name: target_tag_name.to_owned(),
             });
         }
         let _invalidate = self.invalidate_on_write();
@@ -379,6 +402,17 @@ impl TagManager {
             .buffered(TAG_READ_CONCURRENCY)
             .try_collect()
             .await
+    }
+
+    /// Java Tag.trimToSnapshot, preserving snapshot fields unknown to Rust.
+    pub(super) fn trim_to_snapshot(name: &str, bytes: &[u8]) -> crate::Result<bytes::Bytes> {
+        let mut json: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes).map_err(|e| invalid_tag_json(name, e))?;
+        json.remove(FIELD_TAG_CREATE_TIME);
+        json.remove(FIELD_TAG_TIME_RETAINED);
+        serde_json::to_vec(&json)
+            .map(bytes::Bytes::from)
+            .map_err(|e| invalid_tag_json(name, e))
     }
 }
 
@@ -711,9 +745,15 @@ mod tests {
         assert_eq!(after_retained, before_retained);
 
         // A missing source or an existing target is rejected.
-        assert!(tm.rename("missing", "whatever").await.is_err());
+        assert!(matches!(
+            tm.rename("missing", "whatever").await,
+            Err(crate::Error::TagNotExist { tag_name }) if tag_name == "missing"
+        ));
         tm.create("other", &test_snapshot(8)).await.unwrap();
-        assert!(tm.rename("release", "other").await.is_err());
+        assert!(matches!(
+            tm.rename("release", "other").await,
+            Err(crate::Error::TagAlreadyExist { tag_name }) if tag_name == "other"
+        ));
     }
 
     #[tokio::test]

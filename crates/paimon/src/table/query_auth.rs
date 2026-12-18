@@ -205,10 +205,9 @@ fn contains_field(wide: &crate::spec::DataField, narrow: &crate::spec::DataField
     {
         return matches!(map.key_type(), crate::spec::DataType::VarChar(_))
             && crate::spec::map_selected_keys(narrow).is_ok_and(|keys| keys.is_some())
-            && row
-                .fields()
-                .iter()
-                .all(|child| map.value_type().equals_ignore_nullable(child.data_type()));
+            && row.fields().iter().all(|child| {
+                crate::spec::matches_read_nullability(map.value_type(), child.data_type())
+            });
     }
     contains(wide.data_type(), narrow.data_type())
 }
@@ -234,7 +233,7 @@ fn contains(wide: &crate::spec::DataType, narrow: &crate::spec::DataType) -> boo
         (DataType::Variant(_), DataType::Row(_)) => {
             crate::spec::is_variant_extraction_row_type(narrow)
         }
-        (w, n) => w == n,
+        (w, n) => crate::spec::matches_read_nullability(w, n),
     }
 }
 
@@ -388,6 +387,65 @@ pub(crate) fn reject_noncanonical_leaves(
 mod tests {
     use super::reject_system_columns;
     use crate::table::rest_query_auth_table;
+
+    #[test]
+    fn nullable_read_projection_preserves_authorized_field_identity() {
+        use crate::spec::*;
+        let field = |id, name: &str, ty| DataField::new(id, name.into(), ty);
+        let required = DataType::Int(IntType::with_nullable(false));
+        let nullable = DataType::Int(IntType::new());
+        let schema = [field(1, "id", required.clone())];
+        let read = [field(1, "id", nullable.clone())];
+        super::reject_noncanonical_fields(&read, &schema).unwrap();
+        assert!(super::reject_noncanonical_fields(&schema, &read).is_err());
+        for changed in [
+            field(2, "id", nullable.clone()),
+            field(1, "other", nullable),
+            field(1, "id", DataType::BigInt(BigIntType::new())),
+        ] {
+            assert!(super::reject_noncanonical_fields(&[changed], &schema).is_err());
+        }
+    }
+
+    #[test]
+    fn selected_map_values_can_widen_nullability_but_must_keep_the_full_row() {
+        use crate::spec::*;
+        let value = |id, nullable| {
+            DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+                DataField::new(
+                    id,
+                    "v".into(),
+                    DataType::Int(IntType::with_nullable(nullable)),
+                ),
+            ]))))
+        };
+        let source = |value| {
+            DataField::new(
+                1,
+                "attrs".into(),
+                DataType::Map(MapType::new(
+                    DataType::VarChar(VarCharType::string_type()),
+                    value,
+                )),
+            )
+        };
+        let schema = [source(value(2, false))];
+        for (requested, valid) in [
+            (value(2, true), true),
+            (value(3, true), false),
+            (
+                DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![])))),
+                false,
+            ),
+        ] {
+            let read = [map_selected_keys_field(&source(requested), &["a".into()]).unwrap()];
+            assert_eq!(validate_selected_map_fields(&schema, &read).is_ok(), valid);
+            assert_eq!(
+                super::reject_noncanonical_fields(&read, &schema).is_ok(),
+                valid
+            );
+        }
+    }
 
     #[test]
     fn authorized_map_allows_only_valid_selected_value_types() {

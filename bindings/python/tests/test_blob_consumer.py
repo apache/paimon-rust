@@ -25,7 +25,8 @@ from urllib.parse import urlparse
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 
 def _table(tmp_path, partitioned=False):

@@ -34,7 +34,8 @@ use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::{
-    BigIntType, CoreOptions, DataField, DataType, Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
+    BigIntType, CoreOptions, DataField, DataType, Predicate, PredicateOperator, Snapshot,
+    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
@@ -44,7 +45,9 @@ use crate::BlobReaderRegistry;
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 #[cfg(test)]
 use crate::filter_pushdown::build_pushed_predicate;
-use crate::filter_pushdown::{analyze_filters, classify_filter_pushdown};
+use crate::filter_pushdown::{
+    analyze_filters_with_spatial_envelope, classify_filter_pushdown_with_spatial_envelope,
+};
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 
@@ -52,6 +55,11 @@ mod object;
 pub(crate) use object::ObjectTableProvider;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+
+pub(crate) fn allows_spatial_envelope(table: &Table) -> bool {
+    let options = table.schema().core_options();
+    options.data_evolution_enabled() && !options.query_auth_enabled()
+}
 
 pub(crate) fn datafusion_read_fields(table: &Table) -> Vec<DataField> {
     let mut fields = table.schema().fields().to_vec();
@@ -70,7 +78,7 @@ pub(crate) fn datafusion_arrow_schema(
     schema_force_view_types: bool,
 ) -> DFResult<ArrowSchemaRef> {
     let paimon_schema =
-        paimon::arrow::build_read_arrow_schema(fields).map_err(to_datafusion_error)?;
+        paimon::arrow::build_target_arrow_schema(fields).map_err(to_datafusion_error)?;
     let fields = paimon_schema
         .fields()
         .iter()
@@ -208,6 +216,14 @@ impl PaimonTableProvider {
 
     pub(crate) fn with_pinned_snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.table = self.table.copy_with_pinned_snapshot(Some(snapshot));
+        self
+    }
+
+    pub(crate) fn with_full_scalar_index_search(mut self) -> Self {
+        self.table = self.table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            "FULL".into(),
+        )]));
         self
     }
 
@@ -496,6 +512,31 @@ impl PaimonScanBuilder<'_> {
     }
 }
 
+// The reader checks upstream validity exactly. Keeping a redundant DataFusion
+// residual would project and download the payload. This is a read-time filter,
+// so it cannot make the split row counts exact.
+pub(crate) fn is_exact_read_filter(table: &Table, predicate: &Predicate) -> bool {
+    if table.new_read_builder().is_exact_filter_pushdown(predicate) {
+        return true;
+    }
+    match predicate {
+        Predicate::Leaf {
+            column,
+            op: PredicateOperator::IsNull | PredicateOperator::IsNotNull,
+            ..
+        } => {
+            let options = table.schema().core_options();
+            !options.query_auth_enabled()
+                && options.blob_view_resolve_enabled()
+                && options.blob_view_fields().contains(column)
+        }
+        Predicate::And(children) => children
+            .iter()
+            .all(|child| is_exact_read_filter(table, child)),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl TableProvider for PaimonTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
@@ -531,9 +572,10 @@ impl TableProvider for PaimonTableProvider {
         let case_sensitive = true;
         // Plan splits eagerly so we know partition count upfront.
         let read_fields = datafusion_read_fields(&self.table);
+        let core_options = self.table.schema().core_options();
         // Row ID lookups use range pruning. Mixed predicates keep the regular
         // scan path and DataFusion evaluates the row ID filter on its results.
-        let filter_fields = if self.table.schema().core_options().data_evolution_enabled()
+        let filter_fields = if core_options.data_evolution_enabled()
             && filters.iter().all(|filter| {
                 filter
                     .column_refs()
@@ -544,7 +586,12 @@ impl TableProvider for PaimonTableProvider {
         } else {
             self.table.schema().fields()
         };
-        let filter_analysis = analyze_filters(filters, filter_fields, case_sensitive);
+        let filter_analysis = analyze_filters_with_spatial_envelope(
+            filters,
+            filter_fields,
+            case_sensitive,
+            allows_spatial_envelope(&self.table),
+        );
         let mut read_builder = self.table.new_read_builder();
         read_builder.with_case_sensitive(case_sensitive);
         if let Some(indices) = projection {
@@ -554,7 +601,7 @@ impl TableProvider for PaimonTableProvider {
                 .collect::<Vec<_>>();
             read_builder.with_read_type(read_type);
         }
-        if let Some(filter) = filter_analysis.pushed_predicate.clone() {
+        if let Some(filter) = filter_analysis.scan_predicate {
             read_builder.with_filter(filter);
         }
         let pushed_limit = limit.filter(|_| !filter_analysis.requires_residual);
@@ -646,14 +693,18 @@ impl TableProvider for PaimonTableProvider {
         // SQL reads resolve columns case-sensitively (see `scan`), so classify
         // pushdown the same way.
         let case_sensitive = true;
-        let read_builder = self.table.new_read_builder();
+        let allow_spatial_envelope = allows_spatial_envelope(&self.table);
 
         Ok(filters
             .iter()
             .map(|filter| {
-                classify_filter_pushdown(filter, &fields, case_sensitive, |predicate| {
-                    read_builder.is_exact_filter_pushdown(predicate)
-                })
+                classify_filter_pushdown_with_spatial_envelope(
+                    filter,
+                    &fields,
+                    case_sensitive,
+                    allow_spatial_envelope,
+                    |predicate| is_exact_read_filter(&self.table, predicate),
+                )
             })
             .collect())
     }
@@ -998,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn test_datafusion_read_schema_keeps_cast_nulls_visible_to_optimizers() {
+    fn test_datafusion_schema_uses_declared_nullability() {
         let decimal =
             DataType::Decimal(paimon::spec::DecimalType::with_nullable(false, 3, 2).unwrap());
         let fields = vec![
@@ -1006,14 +1057,8 @@ mod tests {
             DataField::new(1, "values".into(), DataType::Array(ArrayType::new(decimal))),
         ];
         let schema = datafusion_arrow_schema(&fields, false).unwrap();
-        assert!(schema.field(0).is_nullable());
+        assert!(!schema.field(0).is_nullable());
         let ArrowDataType::List(child) = schema.field(1).data_type() else {
-            panic!()
-        };
-        assert!(child.is_nullable());
-        let write_schema = paimon::arrow::build_target_arrow_schema(&fields).unwrap();
-        assert!(!write_schema.field(0).is_nullable());
-        let ArrowDataType::List(child) = write_schema.field(1).data_type() else {
             panic!()
         };
         assert!(!child.is_nullable());

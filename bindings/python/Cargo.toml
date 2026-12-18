@@ -27,6 +27,9 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 doc = false
 
+[features]
+vortex = ["paimon-datafusion/vortex"]
+
 [dependencies]
 arrow = { workspace = true, features = ["pyarrow"] }
 arrow-row = { workspace = true }
@@ -41,8 +44,10 @@ paimon-datafusion = { path = "../../crates/integrations/datafusion" }
 paimon-vindex-core = "0.6.0"
 pyo3 = { version = "0.29", features = ["abi3-py310", "chrono"] }
 roaring = "0.11"
+serde = "1"
 serde_json = "1.0"
 tokio = { workspace = true }
+url = "2.5.2"
 
 [dev-dependencies]
 # Enables `Python::attach` to auto-initialize an interpreter for Rust unit tests.

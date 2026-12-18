@@ -28,6 +28,7 @@
 
 mod audit_read;
 mod commit_messages;
+mod full_text_search;
 mod read_type;
 mod routing;
 mod table_arrow_schema;
@@ -340,8 +341,10 @@ unsafe fn collect_rows(reader: *mut paimon_record_batch_reader) -> Vec<(i32, Str
 unsafe fn read_rows_ffi(table: *const paimon_table) -> Vec<(i32, String)> {
     let rb_result = paimon_table_new_read_builder(table);
     assert!(rb_result.error.is_null());
-    let rb = rb_result.read_builder;
+    read_rows_from_builder_ffi(rb_result.read_builder)
+}
 
+unsafe fn read_rows_from_builder_ffi(rb: *mut paimon_read_builder) -> Vec<(i32, String)> {
     let scan_result = paimon_read_builder_new_scan(rb);
     assert!(scan_result.error.is_null());
     let scan = scan_result.scan;
@@ -1313,6 +1316,36 @@ fn test_read_with_data() {
         vec![(1, "a".into()), (2, "b".into()), (3, "c".into())]
     );
     unsafe { unwrap_table(handle) };
+}
+
+#[test]
+fn test_read_incremental_between_excludes_start_snapshot() {
+    let path = "memory:/read_incremental";
+    let file_io = memory_file_io();
+    setup_table_dirs(&file_io, path);
+    let table = Table::new(
+        file_io,
+        Identifier::new("default", "test"),
+        path.into(),
+        simple_table_schema(),
+        None,
+    );
+    write_data_rust(&table, &[make_batch(vec![1], vec!["a"])]);
+    write_data_rust(&table, &[make_batch(vec![2], vec!["b"])]);
+    let option = paimon_option {
+        key: c"incremental-between".as_ptr(),
+        value: c"1,2".as_ptr(),
+    };
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_read_builder_with_options(handle, &option, 1);
+        assert!(builder.error.is_null());
+        assert_eq!(
+            read_rows_from_builder_ffi(builder.read_builder),
+            [(2, "b".into())]
+        );
+        unwrap_table(handle);
+    }
 }
 
 #[test]
@@ -3879,6 +3912,19 @@ unsafe fn c_vector_builder(
     limit: usize,
     filter: *mut paimon_predicate,
 ) -> *mut paimon_vector_search_builder {
+    let builder = c_vector_query(handle, column, query);
+    assert!(paimon_vector_search_builder_with_limit(builder, limit).is_null());
+    if !filter.is_null() {
+        assert!(paimon_vector_search_builder_with_filter(builder, filter).is_null());
+    }
+    builder
+}
+
+unsafe fn c_vector_query(
+    handle: *const paimon_table,
+    column: &str,
+    query: &[f32],
+) -> *mut paimon_vector_search_builder {
     let builder_result = paimon_table_new_vector_search_builder(handle);
     assert!(builder_result.error.is_null());
     let builder = builder_result.builder;
@@ -3889,10 +3935,6 @@ unsafe fn c_vector_builder(
         paimon_vector_search_builder_with_query_vector(builder, query.as_ptr(), query.len())
             .is_null()
     );
-    assert!(paimon_vector_search_builder_with_limit(builder, limit).is_null());
-    if !filter.is_null() {
-        assert!(paimon_vector_search_builder_with_filter(builder, filter).is_null());
-    }
     builder
 }
 
@@ -4430,6 +4472,111 @@ fn vector_search_append_table_read_matches_rust() {
             );
         }
         unwrap_table(handle);
+    }
+}
+
+#[test]
+fn vector_search_pk_distance_range_before_limit_and_invalid_bounds() {
+    let (query, vectors) = pk_fixture_residual();
+    let table = build_pk_vector_table("memory:/pk_distance_range", &vectors);
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = c_vector_query(handle, VECTOR_COLUMN, &query);
+        assert!(paimon_vector_search_builder_with_distance_range(builder, &4.0, &9.0).is_null());
+        // Invalid updates leave the previous closed interval intact.
+        for err in [
+            paimon_vector_search_builder_with_distance_range(ptr::null_mut(), &1.0, ptr::null()),
+            paimon_vector_search_builder_with_distance_range(builder, ptr::null(), ptr::null()),
+            paimon_vector_search_builder_with_distance_range(builder, &9.0, &4.0),
+            paimon_vector_search_builder_with_distance_range(builder, &f64::NAN, ptr::null()),
+            paimon_vector_search_builder_with_distance_range(builder, ptr::null(), &f64::INFINITY),
+        ] {
+            assert!(!err.is_null());
+            assert_eq!((*err).code, PaimonErrorCode::InvalidInput as i32);
+            paimon_error_free(err);
+        }
+        let hits = c_execute_read_pairs(builder);
+        assert_eq!(hits.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 4]);
+
+        let builder = c_vector_builder(handle, VECTOR_COLUMN, &query, 1, ptr::null_mut());
+        assert!(
+            paimon_vector_search_builder_with_distance_range(builder, &4.0, ptr::null()).is_null()
+        );
+        let hits = c_execute_read_pairs(builder);
+        assert_eq!(hits.iter().map(|p| p.0).collect::<Vec<_>>(), [2]);
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn vector_search_de_distance_range_scored_and_planned_reads() {
+    check_de_distance_range_reads(None, &[2, 4]);
+}
+
+#[test]
+fn vector_search_de_distance_range_intersects_row_range_and_explicit_ids() {
+    // The row range excludes 0, the explicit IDs exclude 2, and the distance excludes 3.
+    check_de_distance_range_reads(Some(&[0, 3, 4]), &[4]);
+}
+
+fn check_de_distance_range_reads(include_row_ids: Option<&[i64]>, expected: &[i64]) {
+    let table = build_append_vector_table("memory:/de_distance_range");
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = c_vector_query(handle, "embedding", &[1.0, 0.0]);
+        let top_k_scan = paimon_vector_search_builder_new_scan(builder);
+        assert!(top_k_scan.error.is_null());
+        let top_k_plan = paimon_vector_scan_plan(top_k_scan.scan);
+        assert!(top_k_plan.error.is_null());
+        paimon_vector_scan_free(top_k_scan.scan);
+        // Rows 0, 2 and 4 have a negative inner product at or below -0.75.
+        assert!(
+            paimon_vector_search_builder_with_distance_range(builder, ptr::null(), &-0.75)
+                .is_null()
+        );
+        assert!(paimon_vector_search_builder_with_row_range(builder, 1, 5).is_null());
+        if let Some(ids) = include_row_ids {
+            let error =
+                paimon_vector_search_builder_with_include_row_ids(builder, ids.as_ptr(), ids.len());
+            assert!(error.is_null());
+        }
+        let result = paimon_vector_search_builder_execute_scored(builder);
+        assert!(result.error.is_null());
+        let next = paimon_record_batch_reader_next(result.reader);
+        assert!(next.error.is_null() && !next.batch.array.is_null());
+        let batch = import_batch(&next.batch);
+        paimon_arrow_batch_free(next.batch);
+        let ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values().as_ref(), expected);
+        let eof = paimon_record_batch_reader_next(result.reader);
+        assert!(eof.error.is_null() && eof.batch.array.is_null());
+        paimon_record_batch_reader_free(result.reader);
+
+        let scan = paimon_vector_search_builder_new_scan(builder);
+        let read = paimon_vector_search_builder_new_read(builder);
+        assert!(scan.error.is_null() && read.error.is_null());
+        paimon_vector_search_builder_free(builder);
+        unwrap_table(handle);
+        let mismatch = paimon_vector_read_read(read.read, top_k_plan.plan);
+        assert!(mismatch.reader.is_null() && !mismatch.error.is_null());
+        assert!(error_message(mismatch.error).contains("with_distance_range before new_scan"));
+        paimon_error_free(mismatch.error);
+        paimon_vector_plan_free(top_k_plan.plan);
+        let plan = paimon_vector_scan_plan(scan.scan);
+        assert!(plan.error.is_null());
+        let hits = vector_plan_pairs(paimon_vector_read_read(read.read, plan.plan));
+        assert_eq!(
+            hits.iter().map(|p| i64::from(p.0)).collect::<Vec<_>>(),
+            expected
+        );
+        paimon_vector_plan_free(plan.plan);
+        paimon_vector_scan_free(scan.scan);
+        paimon_vector_read_free(read.read);
     }
 }
 

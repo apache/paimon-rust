@@ -86,6 +86,7 @@ struct FullTextSearchConfig {
     query_is_dsl: bool,
     limit: Option<usize>,
     include_row_ids: Option<RoaringTreemap>,
+    row_range: Option<RowRange>,
     filter: Option<Predicate>,
 }
 
@@ -137,6 +138,13 @@ impl<'a> FullTextSearchBuilder<'a> {
     /// Set candidate row IDs to include in the search.
     pub fn with_include_row_ids(&mut self, include_row_ids: RoaringTreemap) -> &mut Self {
         self.config.write().unwrap().include_row_ids = Some(include_row_ids);
+        self
+    }
+
+    /// Restrict global row IDs to an inclusive interval before Top-K.
+    /// Replaces the previous interval and intersects any explicit IDs and predicates.
+    pub fn with_row_range(&mut self, range: RowRange) -> &mut Self {
+        self.config.write().unwrap().row_range = Some(range);
         self
     }
 
@@ -267,6 +275,7 @@ struct FullTextSearchEvaluation<'a> {
     next_row_id: Option<i64>,
     partition_filter: Option<&'a Predicate>,
     row_filter: Option<&'a Predicate>,
+    row_range: Option<&'a RowRange>,
     source_splits: Option<&'a [crate::table::SearchScanSplit]>,
     allow_top_k: bool,
 }
@@ -319,7 +328,7 @@ async fn evaluate_full_text_search_with_executor(
         return Ok(SearchResult::empty());
     }
 
-    let deleted_row_index = if core_options.data_evolution_enabled() {
+    let deleted_row_index = if core_options.deletion_vectors_enabled() {
         match evaluation.table {
             Some(table) => {
                 let ranges = if evaluation.source_splits.is_some() {
@@ -368,13 +377,22 @@ async fn evaluate_full_text_search_with_executor(
     }
     let mut merged = SearchResult::empty();
     if !fulltext_entries.is_empty() {
-        let plans = plan_full_text_index_searches(
+        let mut plans = plan_full_text_index_searches(
             fulltext_entries,
             indexed_search.include_row_ids.as_ref(),
         )?;
+        // Keep the range as two bounds. Expanding a global interval into a
+        // bitmap can be arbitrarily expensive on sparse row-ID spaces.
+        if let Some(range) = evaluation.row_range {
+            plans.retain(|plan| {
+                // The planner has already validated the metadata and bounds.
+                let meta = plan.entry.index_file.global_index_meta.as_ref().unwrap();
+                range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
+            });
+        }
         // Raw fallback can replace indexed hits, and deletion vectors are applied
         // after the shard searches. Those paths require exhaustive candidates.
-        let top_k = (evaluation.allow_top_k
+        if evaluation.allow_top_k
             && search_mode == GlobalIndexSearchMode::Fast
             && deleted_row_index.is_none()
             && !core_options.deletion_vectors_enabled()
@@ -383,14 +401,25 @@ async fn evaluate_full_text_search_with_executor(
                     .iter()
                     .all(|split| !matches!(split, crate::table::SearchScanSplit::Raw { .. }))
             })
-            && disjoint_full_text_ranges(&plans))
-        .then_some(search.limit);
+            && disjoint_full_text_ranges(&plans)
+        {
+            // Only a partially covered shard can lose its best hits to the
+            // row-range filter applied after merging.
+            for plan in &mut plans {
+                if evaluation.row_range.is_none_or(|range| {
+                    let meta = plan.entry.index_file.global_index_meta.as_ref().unwrap();
+                    range.from() <= meta.row_range_start && range.to() >= meta.row_range_end
+                }) {
+                    plan.top_k = Some(search.limit);
+                }
+            }
+        }
         let results = if let Some(executor) = executor {
             let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
                 message: "Scheduled full-text search requires table context".into(),
                 source: None,
             })?;
-            execution::search_indexes(table, plans, &search.query_text, top_k, executor).await?
+            execution::search_indexes(table, plans, &search.query_text, executor).await?
         } else {
             let results = plans
                 .into_iter()
@@ -417,7 +446,7 @@ async fn evaluate_full_text_search_with_executor(
                             query_text,
                             limit,
                             local_filter,
-                            top_k,
+                            plan.top_k,
                         )
                         .await?;
                         Ok::<_, crate::Error>(
@@ -512,13 +541,16 @@ async fn evaluate_full_text_search_with_executor(
     }
 
     Ok(merged
-        .without_deleted_row_ranges(deleted_row_index.as_ref())?
+        // Keep the original raw corpus for BM25 statistics, then restrict both
+        // raw and indexed hits before selecting the final top K.
+        .filter_row_ids(evaluation.row_range, deleted_row_index.as_ref())?
         .top_k(search.limit))
 }
 
 struct FullTextIndexSearchPlan {
     entry: IndexManifestEntry,
     local_filter: Option<RoaringTreemap>,
+    top_k: Option<usize>,
 }
 
 fn disjoint_full_text_ranges(plans: &[FullTextIndexSearchPlan]) -> bool {
@@ -569,6 +601,7 @@ fn plan_full_text_index_searches(
             .map(|entry| FullTextIndexSearchPlan {
                 entry: entry.clone(),
                 local_filter: None,
+                top_k: None,
             })
             .collect());
     };
@@ -601,6 +634,7 @@ fn plan_full_text_index_searches(
         plans.push(FullTextIndexSearchPlan {
             entry: entry.clone(),
             local_filter: Some(local_filter),
+            top_k: None,
         });
     }
     Ok(plans)
@@ -1056,6 +1090,7 @@ mod tests {
                 next_row_id: Some(10),
                 partition_filter: None,
                 row_filter: None,
+                row_range: None,
                 source_splits: None,
                 allow_top_k: true,
             },
@@ -1140,6 +1175,39 @@ mod tests {
         .to_row_ranges();
 
         assert_eq!(row_ranges, vec![RowRange::new(1, 1)]);
+
+        // Restrict raw hits without rebuilding BM25 statistics on just that interval.
+        let plan = FullTextScanPlan::new(
+            table.resolve_read_snapshot().await.unwrap(),
+            vec![crate::table::SearchScanSplit::Raw {
+                row_ranges: vec![RowRange::new(0, 1)],
+                scalar_index_files: vec![],
+                index_type: Some(FULL_TEXT_INDEX_TYPE.into()),
+            }],
+        )
+        .unwrap();
+        let mut builder = table.new_full_text_search_builder();
+        builder.with_query("body", &search.query_text).with_limit(2);
+        let all = builder
+            .new_read()
+            .unwrap()
+            .read(plan.clone())
+            .await
+            .unwrap()
+            .into_row_ids()
+            .unwrap();
+        let position = all.row_ids.iter().position(|&id| id == 1).unwrap();
+        builder.with_row_range(RowRange::new(1, 1)).with_limit(1);
+        let hit = builder
+            .new_read()
+            .unwrap()
+            .read(plan)
+            .await
+            .unwrap()
+            .into_row_ids()
+            .unwrap();
+        assert_eq!(hit.row_ids, [1]);
+        assert_eq!(hit.scores, [all.scores[position]]);
     }
 
     #[tokio::test]
@@ -1213,6 +1281,7 @@ mod tests {
                 next_row_id: Some(102),
                 partition_filter: None,
                 row_filter: None,
+                row_range: None,
                 source_splits: None,
                 allow_top_k: true,
             },
@@ -1301,6 +1370,7 @@ mod tests {
                 next_row_id: Some(102),
                 partition_filter: None,
                 row_filter: None,
+                row_range: None,
                 source_splits: None,
                 allow_top_k: true,
             },
@@ -1617,6 +1687,24 @@ mod tests {
             TableSchema::new(0, &schema),
             None,
         )
+    }
+
+    #[test]
+    fn pk_full_text_rejects_a_global_row_range() {
+        let table = pk_full_text_table("pk_ft_global_range", &[]);
+        let mut builder = table.new_full_text_search_builder();
+        builder
+            .with_query("body", r#"{"match":{"query":"alpha"}}"#)
+            .with_limit(1)
+            .with_row_range(RowRange::new(0, 1));
+        assert!(matches!(
+            builder.new_scan(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            builder.new_read(),
+            Err(crate::Error::Unsupported { .. })
+        ));
     }
 
     #[tokio::test]

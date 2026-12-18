@@ -38,8 +38,6 @@ pub use database::*;
 pub use factory::*;
 pub use filesystem::*;
 pub use function::*;
-#[cfg(test)]
-pub(crate) use partition_listing::aggregate_partition_entries;
 pub use partition_listing::list_partitions_from_file_system;
 pub(crate) use partition_listing::{list_partition_entries, FileSystemPartitionEntry};
 pub use rest::*;
@@ -440,6 +438,20 @@ pub trait Catalog: Send + Sync {
     /// * [`crate::Error::DatabaseNotExist`] - database in identifier does not exist.
     /// * [`crate::Error::TableNotExist`] - table does not exist.
     async fn get_table(&self, identifier: &Identifier) -> Result<Table>;
+
+    /// Reuse metadata already resolved by a language binding, including the
+    /// catalog's client, token refresh, FileIO budgets and tag cache.
+    #[cfg(feature = "internal-api")]
+    async fn table_from_rest_response(
+        &self,
+        _identifier: &Identifier,
+        _response: crate::api::GetTableResponse,
+        _token: Option<RESTToken>,
+    ) -> Result<Table> {
+        Err(Error::Unsupported {
+            message: "Expected a REST catalog".to_string(),
+        })
+    }
 
     /// Load a Paimon or native object table, or classify it as
     /// [`LoadedTable::External`] when this reader cannot construct it. One

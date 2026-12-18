@@ -66,6 +66,7 @@ mod dynamic_bucket_assigner;
 mod dynamic_bucket_assigner_router;
 mod dynamic_bucket_index;
 mod external_path;
+mod fast_forward;
 mod file_pruning;
 mod format_partition;
 mod format_partition_location;
@@ -109,12 +110,15 @@ mod managed_blob_reference;
 #[cfg(test)]
 mod managed_blob_table_tests;
 mod managed_blob_writer;
+pub(crate) mod manifest_aggregate;
 #[cfg(test)]
 mod map_shredding_write_tests;
 pub(crate) mod merge_tree_split_generator;
 #[cfg(test)]
 mod mosaic_table_write_tests;
 mod object_table;
+#[cfg(test)]
+mod orc_write_tests;
 mod partition_filter;
 mod partition_row_count;
 mod partition_spec;
@@ -156,6 +160,7 @@ mod read_execution;
 mod read_limit;
 pub mod referenced_files;
 pub(crate) mod rest_env;
+mod rollback;
 pub(crate) mod row_id_predicate;
 mod row_kind_generator;
 mod row_position_selection;
@@ -212,6 +217,7 @@ mod write_batch_normalize;
 pub use write_batch_normalize::normalize_write_array;
 mod write_builder;
 
+pub use crate::vector_search::VectorDistanceRange;
 use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
@@ -302,12 +308,11 @@ pub use vector_scan::{VectorScan, VectorScanPlan};
 pub use vector_search_builder::VectorSearchBuilder;
 pub use write_builder::WriteBuilder;
 
-use crate::catalog::{validate_branch_name, Identifier, DEFAULT_MAIN_BRANCH};
+use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
-    TableSchema, SCAN_SNAPSHOT_ID_OPTION, SCAN_TAG_NAME_OPTION, SCAN_TIMESTAMP_MILLIS_OPTION,
-    SCAN_TIMESTAMP_OPTION, SCAN_VERSION_OPTION, SCAN_WATERMARK_OPTION,
+    TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -336,12 +341,16 @@ pub struct Table {
     location: String,
     schema: TableSchema,
     schema_manager: SchemaManager,
+    snapshot_hint: Arc<std::sync::atomic::AtomicI64>,
     branch: String,
     branch_reference: bool,
     /// Minted only by [`RESTEnv::build_table`]; a [`Table::new`] handle cannot
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    // Retain the issuing catalog for BLOB view dependencies. A standalone
+    // resolved table has no catalog and keeps the serialized view values.
+    filesystem_catalog: Option<Arc<FileSystemCatalog>>,
     external_rest_uuid: Option<String>,
     /// True for a time-traveled or captured read view. Scans and row matching
     /// use its selected snapshot. Writers retain its schema; commits publish
@@ -371,15 +380,26 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_filesystem_catalog(mut self, catalog: &FileSystemCatalog) -> Self {
+        self.filesystem_catalog = Some(Arc::new(catalog.clone()));
+        self
+    }
+
+    fn has_blob_view_catalog(&self) -> bool {
+        self.rest_env.is_some() || self.filesystem_catalog.is_some()
     }
 
     /// Create a table from an already resolved schema without loading a catalog.
@@ -415,10 +435,12 @@ impl Table {
             location,
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
@@ -469,6 +491,25 @@ impl Table {
     /// Get the table's schema.
     pub fn schema(&self) -> &TableSchema {
         &self.schema
+    }
+
+    /// Java PrimaryKeyFileStoreTable permits deduplication DELETEs to omit
+    /// non-key values. Only the physical KV row uses this relaxed declaration.
+    fn delete_not_null_fields(&self) -> Result<Option<HashSet<String>>> {
+        let schema = self.schema();
+        let options = schema.core_options();
+        if schema.primary_keys().is_empty()
+            || options.merge_engine()? != crate::spec::MergeEngine::Deduplicate
+            || schema
+                .partition_keys()
+                .iter()
+                .any(|field| !schema.primary_keys().contains(field))
+        {
+            return Ok(None);
+        }
+        let mut fields: HashSet<_> = schema.primary_keys().iter().cloned().collect();
+        fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
+        Ok(Some(fields))
     }
 
     pub(crate) fn data_fields_extractor(
@@ -528,23 +569,11 @@ impl Table {
     }
 
     pub fn snapshot_manager(&self) -> SnapshotManager {
-        let manager = SnapshotManager::new(self.file_io.clone(), self.location.clone())
-            .with_rest_env(self.rest_env.clone());
-        if self.is_main_branch() {
-            manager
-        } else {
-            manager.with_branch(&self.branch)
-        }
+        SnapshotManager::for_table(self)
     }
 
     pub fn tag_manager(&self) -> TagManager {
-        let manager = TagManager::new(self.file_io.clone(), self.location.clone())
-            .with_rest_env(self.rest_env.clone());
-        if self.is_main_branch() {
-            manager
-        } else {
-            manager.with_branch(&self.branch)
-        }
+        TagManager::for_table(self)
     }
 
     pub fn consumer_manager(&self) -> ConsumerManager {
@@ -688,6 +717,17 @@ impl Table {
         self.rest_env.as_ref()
     }
 
+    /// Java AbstractFileStoreTable.uuid uses the registered UUID when available.
+    /// Otherwise the earliest schema file distinguishes successive tables at one path.
+    pub async fn uuid(&self) -> Result<String> {
+        if let Some(uuid) = self.rest_table_uuid() {
+            return Ok(uuid.to_owned());
+        }
+        let name = self.identifier.with_branch(self.branch())?.full_name();
+        let created = self.schema_manager.earliest_creation_time().await?;
+        Ok(format!("{name}.{created}"))
+    }
+
     /// The registration UUID supplied by a REST catalog, including for external tables.
     pub fn rest_table_uuid(&self) -> Option<&str> {
         self.rest_env()
@@ -788,26 +828,19 @@ impl Table {
         // (a time-travelled schema then has no matching snapshot anymore, and
         // scans of such a copy fail until `copy_with_time_travel` re-resolves
         // it). Unrelated options keep the snapshot/schema pair intact.
-        let selector_changed = extra.keys().any(|k| {
-            k == crate::spec::SCAN_VERSION_OPTION
-                || k == crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION
-                || k == crate::spec::SCAN_TIMESTAMP_OPTION
-                || k == crate::spec::SCAN_WATERMARK_OPTION
-                || k == crate::spec::SCAN_SNAPSHOT_ID_OPTION
-                || k == crate::spec::SCAN_TAG_NAME_OPTION
-                || k == "scan.mode"
-                || k == "incremental-between-timestamp"
-        });
+        let selector_changed = extra.keys().any(|k| SCAN_SELECTORS.contains(&k.as_str()));
         Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
             schema: self.schema.copy_with_options(extra),
             schema_manager: self.schema_manager.clone(),
+            snapshot_hint: Arc::clone(&self.snapshot_hint),
             branch: self.branch.clone(),
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
             applied_dynamic_option_keys,
@@ -843,18 +876,9 @@ impl Table {
             let schema = self
                 .schema
                 .copy_with_replaced_dynamic_options(schema.options().clone());
-            let changed = [
-                SCAN_VERSION_OPTION,
-                SCAN_TIMESTAMP_MILLIS_OPTION,
-                SCAN_TIMESTAMP_OPTION,
-                SCAN_WATERMARK_OPTION,
-                SCAN_SNAPSHOT_ID_OPTION,
-                SCAN_TAG_NAME_OPTION,
-                "scan.mode",
-                "incremental-between-timestamp",
-            ]
-            .iter()
-            .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
+            let changed = SCAN_SELECTORS
+                .iter()
+                .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
             return Ok(Self {
                 schema,
                 travel_snapshot: if changed {
@@ -875,6 +899,7 @@ impl Table {
         Ok(Self {
             schema,
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch: branch.to_string(),
             branch_reference: self.branch_reference || branch != DEFAULT_MAIN_BRANCH,
             time_traveled: false,
@@ -895,9 +920,7 @@ impl Table {
     pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
         let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
         if snapshot.schema_id() != self.schema.id() {
-            let schema = self.schema_manager.schema(snapshot.schema_id()).await?;
-            let options = table.historical_field_options(&schema);
-            table.schema = schema.copy_with_replaced_options(options);
+            table.use_snapshot_schema(snapshot.schema_id()).await?;
         }
         Ok(table)
     }
@@ -911,19 +934,11 @@ impl Table {
     /// `None` captures an empty view, which remains empty after later commits.
     pub fn copy_with_pinned_snapshot(&self, snapshot: Option<&Snapshot>) -> Self {
         let mut options = self.schema.options().clone();
-        for selector in [
-            SCAN_TIMESTAMP_MILLIS_OPTION,
-            SCAN_TIMESTAMP_OPTION,
-            SCAN_WATERMARK_OPTION,
-            SCAN_VERSION_OPTION,
-            SCAN_SNAPSHOT_ID_OPTION,
-            SCAN_TAG_NAME_OPTION,
-            "incremental-between-timestamp",
-            "scan.file-creation-time-millis",
-            "scan.creation-time-millis",
-        ] {
+        for &selector in SCAN_SELECTORS {
             options.remove(selector);
         }
+        options.remove("incremental-between-scan-mode");
+        options.remove("incremental-between-tag-to-snapshot");
         options.insert(
             "scan.mode".to_string(),
             if snapshot.is_some() {
@@ -1097,9 +1112,7 @@ impl Table {
         };
         if let Some(snapshot) = snapshot {
             if snapshot.schema_id() != table.schema.id() {
-                let snapshot_schema = table.schema_manager.schema(snapshot.schema_id()).await?;
-                let options = table.historical_field_options(&snapshot_schema);
-                table.schema = snapshot_schema.copy_with_replaced_options(options);
+                table.use_snapshot_schema(snapshot.schema_id()).await?;
                 table.time_traveled = true;
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
@@ -1110,6 +1123,12 @@ impl Table {
             ));
         }
         Ok(table)
+    }
+
+    async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
+        let schema = self.schema_manager.schema(id).await?;
+        self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
+        Ok(())
     }
 
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
@@ -1209,10 +1228,12 @@ impl Table {
             location: self.location.clone(),
             schema: schema.copy_with_replaced_options(options),
             schema_manager,
+            snapshot_hint: Arc::default(),
             branch,
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,

@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import PaimonCatalog, SQLContext
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.datafusion import SQLContext
 
 # The table created by _make_empty_table is (id INT, name STRING). Paimon INT maps
 # to Arrow int32, so batches must use int32 for id — pyarrow infers Python ints as
@@ -62,6 +63,75 @@ def test_write_commit_read_roundtrip():
         assert batches[0].schema.field("name").type == pa.string()
         result = pa.Table.from_batches(batches).sort_by("id").to_pydict()
         assert result == {"id": [1, 2, 3], "name": ["a", "b", "c"]}
+
+
+@pytest.mark.parametrize("vectors", [[[1.0, 2.0]], [[1.0, 2.0]] * 3, [None] * 3, [[1.0, 2.0], None, [3.0, 4.0]]])
+def test_vortex_vector_roundtrip(tmp_path, vectors):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, embedding VECTOR<FLOAT, 2>) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
+            "'row-tracking.enabled'='true', 'vector.file.format'='vortex')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    write = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        batch = pa.record_batch(
+            [list(range(len(vectors) + 1)), [[0.0, 0.0]] + vectors],
+            schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])).slice(1)
+        write.write_arrow(batch)
+        commit.commit(write.prepare_commit())
+    finally:
+        write.close()
+        commit.close()
+    assert list(tmp_path.rglob("*.vector.vortex"))
+    result = pa.Table.from_batches(ctx.sql("SELECT id, embedding FROM paimon.wdb.t ORDER BY id"))
+    assert result.to_pydict() == batch.to_pydict()
+
+
+def test_vortex_vector_rejects_unknown_write_edition(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, embedding VECTOR<FLOAT, 2>) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
+            "'row-tracking.enabled'='true', 'vector.file.format'='vortex', "
+            "'vortex.write.edition'='core1999.01.0')")
+    write = _get_table(str(tmp_path)).new_batch_write_builder().new_write()
+    try:
+        with pytest.raises(ValueError, match="Unknown Vortex edition: core1999.01.0"):
+            write.write_arrow(pa.record_batch(
+                [[1], [[1.0, 2.0]]],
+                schema=pa.schema([("id", pa.int32()), ("embedding", pa.list_(pa.float32(), 2))])))
+            write.prepare_commit()
+    finally:
+        write.close()
+
+
+def test_vortex_compact_encodings(tmp_path):
+    # Same input as Java VortexWriteEditionTest.testCompactEncodings.
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    batch = _batch(list(range(10000)), [f"value-{i}" for i in range(10000)])
+    sizes = []
+    for name, option in [("normal", ""), ("compact", ", 'vortex.compact-encodings'='true'")]:
+        ctx.sql(f"CREATE TABLE paimon.wdb.{name} (id INT, name STRING) WITH ('file.format'='vortex'{option})")
+        builder = catalog.get_table(f"wdb.{name}").new_batch_write_builder()
+        write, commit = builder.new_write(), builder.new_commit()
+        try:
+            write.write_arrow(batch)
+            commit.commit(write.prepare_commit())
+        finally:
+            write.close()
+            commit.close()
+        files = (tmp_path / "wdb.db" / name).rglob("*.vortex")
+        sizes.append(sum(f.stat().st_size for f in files))
+        result = pa.Table.from_batches(ctx.sql(f"SELECT * FROM paimon.wdb.{name} ORDER BY id"))
+        assert result.to_pydict() == batch.to_pydict()
+    assert 0 < sizes[1] < sizes[0]
 
 
 @pytest.mark.parametrize("direction", [None, "ascending", "descending", "DeScEnDiNg"])
@@ -116,6 +186,24 @@ def test_partial_update_sequence_group_sort_order(
     assert pa.Table.from_batches(ctx.sql(
         "SELECT channel, event_time FROM paimon.wdb.t")).to_pylist() == [
             {"channel": channel, "event_time": event_time}]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_orc_partial_write_omits_unsupported_column(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, amount DECIMAL(10, 2)) WITH ('file.format'='orc')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write().with_write_type(["id"])
+    writer.write_arrow(pa.record_batch([pa.array([42], type=pa.int32())], names=["id"]))
+    messages = writer.prepare_commit(True, 7) if streaming else writer.prepare_commit()
+    commit = builder.new_commit()
+    commit.commit(7, messages) if streaming else commit.commit(messages)
+    writer.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t")).to_pylist() == [
+        {"id": 42, "amount": None}]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -550,6 +638,38 @@ def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
         assert result.to_pydict() == {"id": [1, 2], "name": ["first", "second"]}
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize("predicate, expected", [
+    ({"method": "notLike", "field": "p", "literals": ["%"]}, 0),
+    ({"method": "notLike", "field": "p", "literals": ["a%"]}, 1),
+    ({"method": "isNaN", "field": "score"}, 1),
+])
+def test_global_index_drop_partition_predicates(tmp_path, predicate, expected):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, p STRING, score DOUBLE) "
+            "PARTITIONED BY (score, p) WITH ('bucket'='-1', 'row-tracking.enabled'='true', "
+            "'data-evolution.enabled'='true', 'global-index.enabled'='true')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch(
+            [[1, 2, 3], ["aa", "bb", None], [float("nan"), 1.0, None]],
+            schema=pa.schema([("id", pa.int32()), ("p", pa.string()), ("score", pa.float64())])))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    assert table.new_global_index_build_builder().with_index_column("id").execute() == 3
+    drop = table.new_global_index_drop_builder().with_index_column("id").with_partition_filter(predicate)
+    assert drop.with_dry_run(True).execute() == expected
+    assert drop.with_dry_run(False).execute() == expected
+    remaining = table.new_global_index_drop_builder().with_index_column("id").with_dry_run(True)
+    assert remaining.execute() == 3 - expected
+    assert remaining.with_partition_filter({"method": "isNull", "field": "p"}).execute() == 1
 
 
 def test_write_explicit_row_kinds_use_core_ignore_delete_filter(tmp_path):

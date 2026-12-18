@@ -5012,7 +5012,7 @@ dependencies = [
 
 [[package]]
 name = "paimon"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "apache-avro",
  "arrow-arith",
@@ -5046,6 +5046,8 @@ dependencies = [
  "http",
  "httpdate",
  "hyper",
+ "hyper-tls",
+ "hyper-util",
  "indexmap 2.14.0",
  "jiff",
  "lexical-write-float",
@@ -5081,6 +5083,7 @@ dependencies = [
  "parquet",
  "percent-encoding",
  "pretty_assertions",
+ "prost 0.13.5",
  "rand 0.8.7",
  "regex",
  "reqwest 0.12.28",
@@ -5101,6 +5104,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tower",
+ "tower-http",
  "twox-hash",
  "typed-builder",
  "unicode-segmentation",
@@ -5112,7 +5117,7 @@ dependencies = [
 
 [[package]]
 name = "paimon-c"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5124,6 +5129,7 @@ dependencies = [
  "opendal-core",
  "paimon",
  "paimon-vindex-core",
+ "roaring",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5132,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "paimon-datafusion"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5193,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "paimon-integration-tests"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5222,7 +5228,7 @@ dependencies = [
 
 [[package]]
 name = "paimon-rest-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5238,7 +5244,7 @@ dependencies = [
 
 [[package]]
 name = "paimon-tpcds-bench"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5832,7 +5838,7 @@ dependencies = [
 
 [[package]]
 name = "pypaimon_rust"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow",
  "arrow-row",
@@ -5847,8 +5853,10 @@ dependencies = [
  "paimon-vindex-core",
  "pyo3",
  "roaring",
+ "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

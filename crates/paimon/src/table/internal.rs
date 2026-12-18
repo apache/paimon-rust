@@ -28,6 +28,84 @@ use super::{
     VectorRead, VectorScanPlan,
 };
 
+/// Resolve the specified scan selectors with the loaded table's metadata managers.
+/// An empty selector set leaves the choice of a default snapshot to the caller.
+pub async fn snapshot_for_scan(
+    table: &Table,
+    selectors: &std::collections::HashMap<String, String>,
+) -> crate::Result<Option<crate::spec::Snapshot>> {
+    let options = crate::spec::CoreOptions::new(selectors);
+    options.validate_scan_options()?;
+    let snapshots = table.snapshot_manager();
+    if options.scan_creation_time_millis()?.is_some()
+        || options.scan_file_creation_time_millis()?.is_some()
+    {
+        let head = snapshots.get_latest_snapshot().await?;
+        return Ok(
+            super::time_travel::apply_creation_time(table, options, head)
+                .await?
+                .0,
+        );
+    }
+    super::time_travel::travel_to_snapshot(&snapshots, &table.tag_manager(), selectors).await
+}
+
+/// Validate a branch override before resolving snapshot paths. Keep the shared
+/// hint when the lookup stays on the table's current branch.
+pub fn snapshot_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::SnapshotManager> {
+    let manager = table.snapshot_manager();
+    match branch {
+        Some(name) if name != table.branch() => {
+            crate::catalog::validate_branch_name(name)?;
+            Ok(manager.with_branch(name))
+        }
+        _ => Ok(manager),
+    }
+}
+
+/// Resolve consumer paths relative to the original table, even on a branch handle.
+pub fn consumer_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::ConsumerManager> {
+    if branch.is_none_or(|name| name == table.branch()) {
+        return Ok(table.consumer_manager());
+    }
+    let snapshots = snapshot_manager_for_branch(table, branch)?;
+    Ok(super::ConsumerManager::new(
+        table.file_io().clone(),
+        snapshots.branch_path(),
+    ))
+}
+
+/// Resolve a tag's snapshot using the filesystem catalog's retained-tag fallback.
+pub async fn resolve_tag_snapshot(
+    table: &Table,
+    snapshot_id: Option<i64>,
+) -> crate::Result<crate::spec::Snapshot> {
+    crate::catalog::resolve_tag_snapshot(table, snapshot_id).await
+}
+
+/// Preserve the loaded table's schema cache only when staying on its branch.
+pub fn schema_manager_for_branch(
+    table: &Table,
+    branch: Option<&str>,
+) -> crate::Result<super::SchemaManager> {
+    match branch {
+        Some(name) if name != table.branch() => {
+            let snapshots = snapshot_manager_for_branch(table, Some(name))?;
+            Ok(super::SchemaManager::new(
+                table.file_io().clone(),
+                snapshots.branch_path(),
+            ))
+        }
+        _ => Ok(table.schema_manager().clone()),
+    }
+}
+
 /// Low-level packed video encoder for language bindings. The caller owns the
 /// output stream and publication; table writers should use the normal write API.
 pub struct PackedVideoWriter {

@@ -661,6 +661,48 @@ async fn test_create_table() {
 }
 
 #[tokio::test]
+async fn test_create_table_validates_key_options_before_posting() {
+    let ctx = setup_test_server(vec!["default"]).await;
+    let id = Identifier::new("default", "key_options");
+    let wire = json!({
+        "fields": [
+            {"id": 0, "name": "id", "type": "INT"},
+            {"id": 1, "name": "pt", "type": "INT"}
+        ],
+        "partitionKeys": [],
+        "primaryKeys": [],
+        "options": {"partition": " pt, ", "primary-key": " id, , pt "}
+    });
+    let partition = "/options/partition";
+    let primary = "/options/primary-key";
+    for (path, value, expected) in [
+        (partition, json!("pt, pt"), "Partition key constraint"),
+        (primary, json!("id, id"), "Primary key constraint"),
+        (partition, json!("missing"), "should include all partition"),
+        (primary, json!("missing"), "should include all primary"),
+        ("/partitionKeys", json!(["pt"]), "Cannot define partition"),
+        ("/primaryKeys", json!(["id"]), "Cannot define primary key"),
+    ] {
+        let mut invalid = wire.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        let schema = serde_json::from_value(invalid).unwrap();
+        let error = ctx.api.create_table(&id, schema).await.unwrap_err();
+        assert!(
+            matches!(&error, paimon::Error::ConfigInvalid { message } if message.contains(expected)),
+            "{path}: {error:?}"
+        );
+    }
+    assert!(ctx.server.create_table_bodies().is_empty());
+
+    let schema: paimon::spec::Schema = serde_json::from_value(wire).unwrap();
+    let expected = json!(schema);
+    ctx.api.create_table(&id, schema).await.unwrap();
+    let bodies = ctx.server.create_table_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["schema"], expected);
+}
+
+#[tokio::test]
 async fn test_drop_table() {
     let ctx = setup_test_server(vec!["default"]).await;
 

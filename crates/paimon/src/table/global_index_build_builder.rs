@@ -38,8 +38,8 @@ use crate::{Error, Result};
 /// Sorting and native writer selection are internal implementation details.
 /// Global builds require a row-tracked unaware-bucket table. Data evolution
 /// and the query-side global-index optimization may both be disabled.
-/// Scalar and vindex builds include physical rows deleted by deletion vectors;
-/// queries filter those rows using the snapshot selected for the query.
+/// Indexes cover physical row IDs. Queries apply deletion vectors from their
+/// selected snapshot.
 pub struct GlobalIndexBuildBuilder<'a> {
     table: &'a Table,
     columns: Option<IndexColumns>,

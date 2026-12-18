@@ -109,6 +109,28 @@ impl SchemaManager {
         format!("{}/{}{}", self.schema_directory(), SCHEMA_PREFIX, schema_id)
     }
 
+    /// Java FileSystemSchemaManager uses the file modification time, not the
+    /// timestamp in the schema JSON. Branches may start above schema zero.
+    pub(super) async fn earliest_creation_time(&self) -> crate::Result<i64> {
+        let mut path = self.schema_path(0);
+        if !self.file_io.exists_file(&path).await? {
+            let ids = self.list_all_ids().await?;
+            let id = ids.first().ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("No schema found for table '{}'", self.table_path),
+                source: None,
+            })?;
+            path = self.schema_path(*id);
+        }
+        let status = self.file_io.new_input(&path)?.metadata().await?;
+        status
+            .last_modified
+            .map(|time| time.timestamp_millis())
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("Missing modification time for '{path}'"),
+                source: None,
+            })
+    }
+
     /// List all schema ids sorted ascending. Returns an empty vector if the
     /// schema directory is missing or empty.
     ///
@@ -154,6 +176,23 @@ impl SchemaManager {
         }
     }
 
+    /// Look up an optional version without an extra existence check on cache hits.
+    /// Invalid schemas and storage errors other than a missing file still fail.
+    pub async fn schema_if_exists(
+        &self,
+        schema_id: i64,
+    ) -> crate::Result<Option<Arc<TableSchema>>> {
+        match self.schema(schema_id).await {
+            Ok(schema) => Ok(Some(schema)),
+            Err(crate::Error::IoUnexpected { ref source, .. })
+                if source.kind() == opendal::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Load a schema by ID. Returns cached version if available.
     ///
     /// The cache is shared across all clones of this `SchemaManager`, so loading
@@ -179,6 +218,17 @@ impl SchemaManager {
                 message: format!("Failed to parse schema file: {path}"),
                 source: Some(Box::new(e)),
             })?;
+        // ALTER derives its next file name from the stored ID. A lower ID
+        // would make it retry the same occupied version indefinitely.
+        if schema.id() != schema_id {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Expected schema {schema_id} in '{path}', found {}",
+                    schema.id()
+                ),
+                source: None,
+            });
+        }
         let schema = Arc::new(schema);
 
         // Insert into shared cache (short lock).
@@ -340,6 +390,22 @@ mod tests {
         let file_io = memory_file_io();
         let sm = SchemaManager::new(file_io, "memory:/latest_none".to_string());
         assert!(sm.latest().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_rejects_a_schema_with_a_mismatched_id() {
+        let io = memory_file_io();
+        let manager = SchemaManager::new(io.clone(), "memory:/wrong_id".into());
+        let schema = TableSchema::new(0, &Schema::builder().build().unwrap());
+        io.new_output(&manager.schema_path(1))
+            .unwrap()
+            .write(serde_json::to_vec(&schema).unwrap().into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.latest().await,
+            Err(crate::Error::DataInvalid { .. })
+        ));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 //! Paimon REST protocol onto a real [`FileSystemCatalog`], so the client-side
 //! [`RESTCatalog`](paimon::catalog::RESTCatalog) can be exercised end to end:
 //! metadata CRUD, plus append write + commit + read back (the commit endpoint
-//! persists the posted snapshot via [`SnapshotManager`]).
+//! persists the posted snapshot via [`paimon::table::SnapshotManager`]).
 //!
 //! Because both the server and the client point at the *same* local warehouse,
 //! the client writes data files directly while the server only persists the
@@ -58,8 +58,7 @@ use paimon::api::{
 };
 use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
 use paimon::common::{CatalogOptions, Options};
-use paimon::spec::{Schema, Snapshot};
-use paimon::table::SnapshotManager;
+use paimon::spec::Snapshot;
 use paimon::{Error, FileSystemCatalog};
 
 /// Convenience boxed error type for server construction (covers both
@@ -449,24 +448,11 @@ async fn get_table(path: RestPath, Extension(state): Extension<Arc<AppState>>) -
     let identifier = Identifier::new(path.get("db"), table.clone());
     // Raw metadata, not a constructed table: engine-served types must stay
     // describable so clients can route them.
-    let (location, loaded_schema) = match state.catalog.fetch_table_schema(&identifier).await {
+    let (location, table_schema) = match state.catalog.fetch_table_schema(&identifier).await {
         Ok(loaded) => loaded,
         Err(e) => return error_response(e),
     };
-    let table_schema = &loaded_schema;
-    // Convert the stored `TableSchema` into the DDL `Schema` the response
-    // carries. `Schema` is a field subset of `TableSchema` (both camelCase),
-    // and serde ignores the extra keys, preserving field ids exactly.
-    let schema: Schema =
-        match serde_json::to_value(table_schema).and_then(serde_json::from_value::<Schema>) {
-            Ok(s) => s,
-            Err(e) => {
-                return error_response(Error::DataInvalid {
-                    message: format!("Failed to convert table schema: {e}"),
-                    source: Some(Box::new(e)),
-                })
-            }
-        };
+    let schema = table_schema.to_schema();
 
     let response = GetTableResponse::new(
         // FileSystemCatalog has no UUID concept; the full name is a stable id
@@ -547,8 +533,11 @@ async fn commit(
         Ok(t) => t,
         Err(e) => return error_response(e),
     };
-    let manager = SnapshotManager::new(resolved.file_io().clone(), resolved.location().to_string());
-    match manager.commit_snapshot(&request.snapshot).await {
+    match resolved
+        .snapshot_manager()
+        .commit_snapshot(&request.snapshot)
+        .await
+    {
         Ok(success) => (StatusCode::OK, Json(json!({ "success": success }))).into_response(),
         Err(e) => error_response(e),
     }

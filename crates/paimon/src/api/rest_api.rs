@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::rest_client::HttpClient;
-use crate::catalog::{Function, Identifier, ViewSchema};
+use crate::catalog::{Function, FunctionChange, Identifier, ViewSchema};
 use crate::common::{CatalogOptions, Options};
 use crate::spec::{Partition, PartitionStatistics, Schema, SchemaChange, Snapshot};
 use crate::Result;
@@ -38,17 +38,22 @@ use super::api_request::{
 use super::api_response::{
     AuthTableQueryResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
     GetFunctionResponse, GetTableResponse, GetTagResponse, GetViewResponse, ListBranchesResponse,
-    ListDatabasesResponse, ListFunctionsResponse, ListPartitionsResponse, ListPermissionsResponse,
-    ListPoliciesResponse, ListTablesResponse, ListTagsResponse, ListViewsResponse, PagedList,
+    ListDatabasesResponse, ListFunctionDetailsResponse, ListFunctionsResponse,
+    ListPartitionsResponse, ListPermissionsResponse, ListPoliciesResponse, ListTablesResponse,
+    ListTagsResponse, ListViewsResponse, PagedList,
 };
 use super::auth::{AuthProviderFactory, RESTAuthFunction};
 use super::management::{
     bad_request, DataPolicy, ListPermissionsRequest, ListPoliciesRequest, PermissionAssignment,
     PermissionResource, PolicyType,
 };
+use super::model::Model;
 use super::resource_paths::ResourcePaths;
 use super::rest_error::RestError;
 use super::rest_util::RESTUtil;
+
+mod semantic_view;
+pub use semantic_view::{GetSemanticViewResponse, SemanticViewDefinition};
 
 /// Validate that a string is not empty after trimming.
 ///
@@ -307,6 +312,88 @@ impl RESTApi {
         Ok(())
     }
 
+    // ==================== Model Operations ====================
+
+    /// Create a model and return the metadata stored by the server.
+    pub async fn create_model(&self, identifier: &Identifier, request: &Model) -> Result<Model> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        if request.name != identifier.object() {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Model request name must match the identifier".into(),
+            });
+        }
+        request.validate()?;
+        let path = self.resource_paths.models(identifier.database());
+        let model: Model = self.client.post(&path, request).await?;
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Read the complete model definition.
+    pub async fn get_model(&self, identifier: &Identifier) -> Result<Model> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        let path = self
+            .resource_paths
+            .model(identifier.database(), identifier.object());
+        let model: Model = self.client.get(&path, None::<&[(&str, &str)]>).await?;
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Follow the cursor even on empty pages, as in Java RESTApi.listDataFromPageApi.
+    /// Reject repeated tokens so a malformed response cannot loop forever.
+    pub async fn list_models(&self, database: &str) -> Result<Vec<Model>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ListModelsResponse {
+            models: Option<Vec<Model>>,
+            next_page_token: Option<String>,
+        }
+
+        validate_resource_path(&[(database, "database name")])?;
+        let path = self.resource_paths.models(database);
+        let mut result = Vec::new();
+        let mut params = Vec::new();
+        let mut seen_page_tokens = HashSet::new();
+        loop {
+            let page: ListModelsResponse = self.client.get(&path, Some(&params)).await?;
+            for model in page.models.unwrap_or_default() {
+                model.validate()?;
+                result.push(model);
+            }
+            let Some(token) = page.next_page_token.filter(|t| !t.is_empty()) else {
+                return Ok(result);
+            };
+            if !seen_page_tokens.insert(token.clone()) {
+                return Err(crate::Error::UnexpectedError {
+                    message: format!(
+                        "REST catalog repeated a model page token for database {database}"
+                    ),
+                    source: None,
+                });
+            }
+            params = vec![(Self::PAGE_TOKEN, token)];
+        }
+    }
+
+    /// Delete one model.
+    pub async fn drop_model(&self, identifier: &Identifier) -> Result<()> {
+        validate_resource_path(&[
+            (identifier.database(), "database name"),
+            (identifier.object(), "model name"),
+        ])?;
+        let path = self
+            .resource_paths
+            .model(identifier.database(), identifier.object());
+        self.client.delete_without_response(&path).await
+    }
+
     // ==================== Table Operations ====================
 
     /// List all tables in a database.
@@ -419,6 +506,13 @@ impl RESTApi {
         let table = identifier.object();
         validate_non_empty_multi(&[(database, "database name"), (table, "table name")])?;
         let path = self.resource_paths.table(database, table);
+        self.client.get(&path, None::<&[(&str, &str)]>).await
+    }
+
+    /// Resolve a table by its catalog UUID without a second lookup by name.
+    pub async fn get_table_by_id(&self, table_id: &str) -> Result<GetTableResponse> {
+        validate_non_empty(table_id, "table id")?;
+        let path = self.resource_paths.table_by_id(table_id);
         self.client.get(&path, None::<&[(&str, &str)]>).await
     }
 
@@ -627,6 +721,36 @@ impl RESTApi {
         Ok(())
     }
 
+    /// Apply the changes in order in one request, including comment removal.
+    pub async fn alter_function(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<FunctionChange>,
+    ) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct AlterFunctionRequest {
+            changes: Vec<FunctionChange>,
+        }
+
+        let database = identifier.database();
+        let function = identifier.object();
+        validate_resource_path(&[(database, "database name"), (function, "function name")])?;
+        // RESTFunctionValidator requires at least one letter and a restricted alphabet.
+        if !function.bytes().any(|b| b.is_ascii_alphabetic())
+            || !function
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: format!("Invalid function name: {function}"),
+            });
+        }
+        let path = self.resource_paths.function(database, function);
+        self.client
+            .post_without_response(&path, &AlterFunctionRequest { changes })
+            .await
+    }
+
     /// List persistent functions in a database.
     pub async fn list_functions(&self, database: &str) -> Result<Vec<String>> {
         validate_non_empty(database, "database name")?;
@@ -654,30 +778,87 @@ impl RESTApi {
         page_token: Option<&str>,
         function_name_pattern: Option<&str>,
     ) -> Result<PagedList<String>> {
-        validate_non_empty(database, "database name")?;
+        validate_resource_path(&[(database, "database name")])?;
         let path = self.resource_paths.functions(database);
-        let mut params = Vec::new();
-        if let Some(max_results) = max_results {
-            params.push((Self::MAX_RESULTS, max_results.to_string()));
-        }
-        if let Some(page_token) = page_token {
-            params.push((Self::PAGE_TOKEN, page_token.to_string()));
-        }
-        if let Some(function_name_pattern) = function_name_pattern {
-            params.push((
-                Self::FUNCTION_NAME_PATTERN,
-                function_name_pattern.to_string(),
-            ));
-        }
-        let response: ListFunctionsResponse = if params.is_empty() {
-            self.client.get(&path, None::<&[(&str, &str)]>).await?
-        } else {
-            self.client.get(&path, Some(&params)).await?
-        };
-        Ok(PagedList::new(
-            response.functions.unwrap_or_default(),
+        let params = Self::function_params(max_results, page_token, None, function_name_pattern);
+        let response: ListFunctionsResponse = self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.functions,
             response.next_page_token,
         ))
+    }
+
+    /// List function identifiers across databases without fetching each function.
+    pub async fn list_functions_paged_globally(
+        &self,
+        database_name_pattern: Option<&str>,
+        function_name_pattern: Option<&str>,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+    ) -> Result<PagedList<Identifier>> {
+        let path = self.resource_paths.global_functions();
+        let params = Self::function_params(
+            max_results,
+            page_token,
+            database_name_pattern,
+            function_name_pattern,
+        );
+        let response: ListFunctionsResponse<Identifier> =
+            self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.functions,
+            response.next_page_token,
+        ))
+    }
+
+    /// Read one page of complete function metadata in a single request.
+    pub async fn list_function_details_paged(
+        &self,
+        database: &str,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        function_name_pattern: Option<&str>,
+    ) -> Result<PagedList<GetFunctionResponse>> {
+        validate_resource_path(&[(database, "database name")])?;
+        let path = self.resource_paths.function_details(database);
+        let params = Self::function_params(max_results, page_token, None, function_name_pattern);
+        let response: ListFunctionDetailsResponse = self.client.get(&path, Some(&params)).await?;
+        Ok(Self::function_page(
+            response.function_details,
+            response.next_page_token,
+        ))
+    }
+
+    fn function_page<T>(items: Option<Vec<T>>, token: Option<String>) -> PagedList<T> {
+        // Java treats a null collection as the end, but an empty page can have a cursor.
+        match items {
+            Some(items) => PagedList::new(items, token),
+            None => PagedList::new(Vec::new(), None),
+        }
+    }
+
+    fn function_params(
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        database_pattern: Option<&str>,
+        function_pattern: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        if let Some(limit) = max_results.filter(|limit| *limit > 0) {
+            params.push((Self::MAX_RESULTS, limit.to_string()));
+        }
+        if let Some(token) = page_token {
+            params.push((Self::PAGE_TOKEN, token.to_string()));
+        }
+        for (key, pattern) in [
+            (Self::DATABASE_NAME_PATTERN, database_pattern),
+            (Self::FUNCTION_NAME_PATTERN, function_pattern),
+        ] {
+            if let Some(pattern) = pattern.filter(|s| !s.is_empty()) {
+                params.push((key, pattern.to_string()));
+            }
+        }
+        params
     }
 
     /// Get persistent function information.
@@ -1260,13 +1441,31 @@ impl RESTApi {
 
     // ==================== Commit Operations ====================
 
-    /// Commit a snapshot for a table.
-    ///
-    /// Corresponds to Python `RESTApi.commit_snapshot`.
-    pub async fn commit_snapshot(
+    pub(crate) async fn commit_lock(
         &self,
         identifier: &Identifier,
         table_uuid: &str,
+        commit_user: &str,
+        suffix: &str,
+    ) -> Result<serde_json::Value> {
+        let database = identifier.database();
+        let table = identifier.object();
+        validate_resource_path(&[(database, "database name"), (table, "table name")])?;
+        let path = self.resource_paths.table(database, table);
+        let body = serde_json::json!({"tableId": table_uuid, "commitUser": commit_user});
+        self.client
+            .post(&format!("{path}/commit-lock{suffix}"), &body)
+            .await
+    }
+
+    /// Commit a snapshot for a table.
+    ///
+    /// Java RESTApi.commitSnapshot accepts a nullable table UUID. Pass the
+    /// UUID from the loaded table whenever available to guard against recreation.
+    pub async fn commit_snapshot<'a>(
+        &self,
+        identifier: &Identifier,
+        table_uuid: impl Into<Option<&'a str>>,
         base_snapshot_uuid: Option<&str>,
         snapshot: &Snapshot,
         statistics: &[PartitionStatistics],
@@ -1276,7 +1475,7 @@ impl RESTApi {
         validate_non_empty_multi(&[(database, "database name"), (table, "table name")])?;
         let path = self.resource_paths.commit_table(database, table);
         let request = serde_json::json!({
-            "tableId": table_uuid,
+            "tableId": table_uuid.into(),
             "baseSnapshotUuid": base_snapshot_uuid,
             "snapshot": snapshot,
             "statistics": statistics,

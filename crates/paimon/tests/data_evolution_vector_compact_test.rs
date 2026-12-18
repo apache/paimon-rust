@@ -1234,3 +1234,92 @@ async fn mixed_vector_formats_preserve_values_and_use_configured_output() {
         assert!(plan(&table).await.tasks().is_empty());
     }
 }
+
+#[tokio::test]
+async fn incremental_window_reads_vector_update_without_normal_file() {
+    let t = table(&[]).await;
+    append(&t, 0, 1).await;
+    update(&t, "a", 0, Some(42.0)).await;
+    assert_eq!(rows(&t, &["a"]).await, vec![(0, vec![Some(42.)])]);
+    let window = t.copy_with_options([("incremental-between".into(), "1,2".into())].into());
+    let files = window
+        .new_read_builder()
+        .new_scan()
+        .plan_files()
+        .await
+        .unwrap();
+    assert_eq!(files.files().len(), 1);
+    assert!(files.files()[0]
+        .file()
+        .file_name
+        .ends_with(".vector.parquet"));
+    assert_eq!(files.files()[0].file().row_count, 1);
+    assert_eq!(rows(&window, &["a"]).await, vec![(0, vec![Some(42.)])]);
+    let mut builder = window.new_read_builder();
+    builder.with_projection(&["a", "_SEQUENCE_NUMBER"]).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let sequence = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(
+        sequence.iter().collect::<Vec<_>>(),
+        [Some(files.files()[0].file().max_sequence_number)]
+    );
+}
+
+#[tokio::test]
+async fn incremental_window_merges_vector_columns_without_normal_file() {
+    let t = table(&[]).await;
+    append(&t, 0, 2).await;
+    publish_vector_range(&t, 0, &[("a", &[Some(42.), Some(43.)])]).await;
+    publish_vector_range(&t, 0, &[("b", &[Some(52.), Some(53.)])]).await;
+    let window = t.copy_with_options([("incremental-between".into(), "1,3".into())].into());
+    let files = window
+        .new_read_builder()
+        .new_scan()
+        .plan_files()
+        .await
+        .unwrap();
+    assert_eq!(files.files().len(), 2);
+    assert_eq!(
+        rows(&window, &["a", "b"]).await,
+        vec![
+            (0, vec![Some(42.), Some(52.)]),
+            (1, vec![Some(43.), Some(53.)])
+        ]
+    );
+}
+
+async fn assert_full_vector_range_scan(key: &str, value: &str) {
+    use paimon::table::VectorDistanceRange;
+    let t = table(&[]).await;
+    append(&t, 0, 2).await;
+    let mut search = t.new_vector_search_builder();
+    search
+        .with_vector_column("a")
+        .with_query_vector(vec![1.0, -1.0])
+        .with_distance_range(VectorDistanceRange::at_most(1.0).unwrap())
+        .with_options([(key.into(), value.into())].into());
+    search.new_read().unwrap();
+    search.new_scan().unwrap().plan().await.unwrap();
+}
+
+#[tokio::test]
+async fn vector_range_accepts_deprecated_full_alias() {
+    assert_full_vector_range_scan("scan.mode", "full").await;
+}
+
+#[tokio::test]
+async fn vector_range_allows_auto_without_incremental_bounds() {
+    assert_full_vector_range_scan("incremental-between-scan-mode", "auto").await;
+}

@@ -79,7 +79,11 @@ pub(super) fn entry_supports_predicate(
                 || (op == PredicateOperator::Contains && literals.len() == 1)
         }
         GlobalIndexFileKind::BTree | GlobalIndexFileKind::Bitmap => {
-            !is_multivalue_predicate(op) && op != PredicateOperator::BBoxIntersects
+            !is_multivalue_predicate(op)
+                && !matches!(
+                    op,
+                    PredicateOperator::BBoxIntersects | PredicateOperator::IsNaN
+                )
         }
     }
 }

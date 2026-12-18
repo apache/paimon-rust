@@ -273,23 +273,14 @@ impl GlobalIndexScanner {
         let file_reader = input.reader_with_size(file_size).await?;
 
         let cmp = make_key_comparator(data_type);
-        BTreeIndexReader::open_with_data_block_cache(
-            Box::new(file_reader),
-            file_size,
-            meta,
-            cmp,
-            Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.btree_data_block_cache, |s| &s.btree_cache),
-            ),
-            Arc::from(resolved_path.as_str()),
-        )
-        .await
-        .map(OpenedGlobalIndexReader::BTree)
-        .map_err(|e| crate::Error::DataInvalid {
-            message: format!("Failed to open BTree index file: {resolved_path}"),
-            source: Some(Box::new(e)),
-        })
+        let cache = self.index_context.for_file(&file_reader, file_size);
+        BTreeIndexReader::open_with_cache(Box::new(file_reader), file_size, meta, cmp, cache)
+            .await
+            .map(OpenedGlobalIndexReader::BTree)
+            .map_err(|e| crate::Error::DataInvalid {
+                message: format!("Failed to open BTree index file: {resolved_path}"),
+                source: Some(Box::new(e)),
+            })
     }
 
     async fn open_reader_for_entry(
@@ -328,19 +319,20 @@ impl GlobalIndexScanner {
                 let GlobalIndexEntryMeta::RTree(meta, _) = &entry.meta else {
                     unreachable!("R-tree metadata")
                 };
-                let mut meta = meta.clone();
-                meta.name = entry.resolved_path(&self.table_path);
-                let input = self.file_io.new_input(&meta.name)?;
-                let reader = Arc::new(input.reader_with_size(meta.file_size).await?);
-                let context = self
-                    .field_options(entry)
-                    .and_then(|opts| opts.rtree.as_ref())
-                    .unwrap_or(&self.rtree);
-                let reader = crate::rtree::RTreeIndexReader::new(
-                    vec![crate::rtree::RTreeFileSource { meta, reader }],
+                let input = self
+                    .file_io
+                    .new_input(&entry.resolved_path(&self.table_path))?;
+                let (reader, block_size) = input
+                    .reader_with_size_and_block_size(meta.file_size)
+                    .await?;
+                let reader = crate::rtree::RTreeIndexReader::with_context(
+                    crate::rtree::RTreeFileSource {
+                        meta: meta.clone(),
+                        reader: Arc::new(reader),
+                    },
                     (entry.row_range_end - entry.row_range_start + 1) as u64,
-                    context.cache.clone(),
-                    crate::rtree::RTreeIndexReader::DEFAULT_BATCH_BYTES,
+                    &self.index_context,
+                    block_size,
                 )
                 .map_err(|e| Self::query_error(entry, e))?;
                 Ok(OpenedGlobalIndexReader::RTree(reader))
@@ -385,7 +377,7 @@ impl GlobalIndexScanner {
                 .size
         };
         let file_reader = input
-            .reader()
+            .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         FMGlobalIndexReader::open_with_context(
@@ -394,11 +386,7 @@ impl GlobalIndexScanner {
             manifest_meta,
             self.field_options(entry)
                 .map_or(self.fm_read_options, |s| s.fm_options),
-            Arc::clone(
-                self.field_options(entry)
-                    .map_or(&self.fm_read_context, |s| &s.fm_context),
-            ),
-            entry.file_name.clone(),
+            Arc::clone(&self.index_context),
         )
         .await
     }
@@ -422,10 +410,11 @@ impl GlobalIndexScanner {
                 .size
         };
         let file_reader = input
-            .reader()
+            .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        BitmapGlobalIndexReader::open(Box::new(file_reader), file_size).await
+        let context = &self.index_context;
+        BitmapGlobalIndexReader::open_with_context(Box::new(file_reader), file_size, context).await
     }
 
     pub(super) fn fallback_scan_plan(

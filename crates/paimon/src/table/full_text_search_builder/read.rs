@@ -278,6 +278,7 @@ impl FullTextRead {
                 next_row_id: plan.snapshot().and_then(crate::spec::Snapshot::next_row_id),
                 partition_filter: partition_filter.as_ref(),
                 row_filter: row_filter.as_ref(),
+                row_range: self.context.row_range.as_ref(),
                 source_splits: Some(plan.splits()),
                 allow_top_k,
             },

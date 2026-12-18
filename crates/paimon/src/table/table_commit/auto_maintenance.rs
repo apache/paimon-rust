@@ -19,7 +19,140 @@ use super::*;
 use crate::table::compact::{CompactBuckets, CompactPlan};
 use sha2::{Digest, Sha256};
 
+/// Only automatic rounds own their unpublished files and can replace the plan.
+/// Keep the original baseline for validation and advance the checked interval
+/// only after inspecting every intervening COMPACT and OVERWRITE.
+pub(super) struct AutomaticCompaction {
+    results: Vec<crate::table::CompactResult>,
+    checked_through: i64,
+    overwrite: bool,
+}
+
+impl AutomaticCompaction {
+    /// Return the buckets to replan only when another compactor retired an
+    /// input. Unrelated changes continue through the usual commit validation.
+    pub(super) async fn check_inputs(
+        &mut self,
+        commit: &TableCommit,
+        entries: &[ManifestEntry],
+        latest: &Snapshot,
+        publication_uncertain: bool,
+    ) -> Result<Option<CompactBuckets>> {
+        if latest.id() < self.checked_through {
+            return Err(crate::Error::DataInvalid {
+                message: "Table rolled back after compaction was planned".into(),
+                source: None,
+            });
+        }
+        if latest.id() == self.checked_through {
+            return Ok(None);
+        }
+        let deletes = entries.iter().filter(|e| *e.kind() == FileKind::Delete);
+        let inputs = deletes
+            .clone()
+            .map(commit_file_identifier)
+            .collect::<HashSet<_>>();
+        let buckets = deletes
+            .clone()
+            .map(|e| (physical_partition(e.partition()), e.bucket()))
+            .collect::<HashSet<_>>();
+        let pk_dv =
+            commit.deletion_vectors_enabled && !commit.table.schema().primary_keys().is_empty();
+        let mut replaced = false;
+        for id in self.checked_through + 1..=latest.id() {
+            let loaded;
+            let snapshot = if id == latest.id() {
+                latest
+            } else {
+                loaded = commit.snapshot_manager.get_snapshot(id).await?;
+                &loaded
+            };
+            if !matches!(
+                snapshot.commit_kind(),
+                CommitKind::COMPACT | CommitKind::OVERWRITE
+            ) {
+                continue;
+            }
+            let changes = commit.read_delta_entries(None, snapshot).await?;
+            // Java SnapshotConflictChecker protects the entire bucket for PK
+            // deletion vectors. Overwrite changelog suppression also belongs
+            // to its originating write, even when the latest head is an append.
+            if pk_dv || self.overwrite || snapshot.commit_kind() == &CommitKind::OVERWRITE {
+                if changes
+                    .iter()
+                    .any(|e| buckets.contains(&(physical_partition(e.partition()), e.bucket())))
+                    || (pk_dv && commit.bucket_indexes_changed(snapshot, &buckets).await?)
+                {
+                    if !publication_uncertain {
+                        let _ = commit.abort_compact(&self.results).await;
+                    }
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Concurrent compaction conflict: {} snapshot {} by user {} modified the same partition and bucket. Reload the bucket and recompute compaction.",
+                            snapshot.commit_kind(), id, snapshot.commit_user()
+                        ),
+                        source: None,
+                    });
+                }
+            } else if changes.iter().any(|e| {
+                *e.kind() == FileKind::Delete && inputs.contains(&commit_file_identifier(e))
+            }) {
+                replaced = true;
+            }
+        }
+        self.checked_through = latest.id();
+        if !replaced || publication_uncertain {
+            return Ok(None);
+        }
+        commit.abort_compact(&self.results).await?;
+        Ok(Some(
+            deletes
+                .map(|e| (e.partition().to_vec(), e.bucket(), e.total_buckets()))
+                .collect(),
+        ))
+    }
+}
+
+fn physical_partition(partition: &[u8]) -> &[u8] {
+    if is_empty_partition(partition) {
+        &[]
+    } else {
+        partition
+    }
+}
+
 impl TableCommit {
+    // Java CommitScanner compares both sides to catch index-only DV removals.
+    async fn bucket_indexes_changed(
+        &self,
+        snapshot: &Snapshot,
+        buckets: &HashSet<(&[u8], i32)>,
+    ) -> Result<bool> {
+        let previous = self
+            .snapshot_manager
+            .get_snapshot(snapshot.id() - 1)
+            .await?;
+        if previous.index_manifest() == snapshot.index_manifest() {
+            return Ok(false);
+        }
+        let read = |snapshot: &Snapshot| {
+            let path = snapshot
+                .index_manifest()
+                .map(|name| self.snapshot_manager.manifest_path(name));
+            async move {
+                let Some(path) = path else {
+                    return Ok::<_, crate::Error>(Vec::new());
+                };
+                let mut entries = IndexManifest::read(self.table.file_io(), &path).await?;
+                entries.retain(|e| buckets.contains(&(physical_partition(&e.partition), e.bucket)));
+                entries
+                    .sort_unstable_by(|a, b| a.index_file.file_name.cmp(&b.index_file.file_name));
+                Ok(entries)
+            }
+        };
+        Ok(read(&previous).await? != read(snapshot).await?)
+    }
+
     pub(super) fn auto_compaction_enabled(&self, has_new_files: bool) -> Result<bool> {
         if self.table.schema().core_options().write_only()? || !has_new_files {
             return Ok(false);
@@ -253,19 +386,24 @@ impl TableCommit {
         Ok(table)
     }
 
-    async fn compact_after_write(&self, written: &Snapshot, buckets: CompactBuckets) -> Result<()> {
+    async fn compact_after_write(
+        &self,
+        written: &Snapshot,
+        mut buckets: CompactBuckets,
+    ) -> Result<()> {
         let result = async {
             if buckets.is_empty() {
                 return Ok(());
             }
             let latest = self.snapshot_manager.get_latest_snapshot().await?;
             let commit_user = self.auto_compact_user(written);
+            let overwrite = *written.commit_kind() == CommitKind::OVERWRITE;
             if latest
                 .as_ref()
                 .is_some_and(|latest| latest.id() > written.id())
             {
-                // Another recovery can finish this round while the original
-                // data commit is still waiting in a callback or response.
+                // Another recovery can finish while the data commit is still
+                // waiting in a callback or response.
                 let mut completed = self.clone();
                 completed.commit_user = commit_user.clone();
                 if completed
@@ -275,14 +413,25 @@ impl TableCommit {
                     return Ok(());
                 }
             }
+            let latest = latest
+                .as_ref()
+                .filter(|s| s.id() >= written.id())
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: "Cannot compact after rollback below the data commit".into(),
+                    source: None,
+                })?;
+            // A recovered append must not publish lookup changes for files
+            // introduced by a subsequent overwrite of its buckets.
+            if !overwrite && latest.id() > written.id() {
+                self.exclude_overwritten_buckets(written.id(), latest, &mut buckets)
+                    .await?;
+                if buckets.is_empty() {
+                    return Ok(());
+                }
+            }
             // Suppression must never consume a later append's pending lookup events.
-            let overwrite = *written.commit_kind() == CommitKind::OVERWRITE;
-            let snapshot = if overwrite {
-                Some(written)
-            } else {
-                latest.as_ref()
-            };
-            let table = self.post_commit_table(snapshot).await?;
+            let snapshot = if overwrite { written } else { latest };
+            let table = self.post_commit_table(Some(snapshot)).await?;
             let mut compact = Self::new(table, commit_user);
             compact.snapshot_commit = self.snapshot_commit.clone();
             compact.snapshot_properties = self.snapshot_properties.clone();
@@ -293,75 +442,119 @@ impl TableCommit {
                 Err(error) => return Err(error),
             }
             compact.validate_auto_compaction_policy()?;
-            let builder = compact.table.new_compact_builder();
-            let plan = match builder.new_planner()?.for_write(buckets).plan().await {
-                Ok(plan) => plan,
-                // Some limitations depend on snapshot metadata, for example
-                // global indexes outside Data Evolution mode.
-                Err(crate::Error::Unsupported { .. }) => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            if plan.tasks().is_empty() {
-                return Ok(());
-            }
-            if overwrite
-                && compact
-                    .overwrite_inputs_replaced(
-                        written,
-                        latest.as_ref().expect("written snapshot exists"),
-                        &plan,
-                    )
-                    .await?
-            {
-                return Ok(());
-            }
-            let executor = builder.new_auto_executor()?;
-            let executor = if overwrite {
-                executor.without_changelog()
-            } else {
-                executor
-            };
-            let options = compact.table.schema().core_options();
-            let plain_stateful = !compact.table.schema().primary_keys().is_empty()
-                && matches!(
-                    options.merge_engine()?,
-                    crate::spec::MergeEngine::PartialUpdate | crate::spec::MergeEngine::Aggregation
+            let Some(plan) = compact
+                .prepare_auto_compaction(
+                    &compact.table,
+                    buckets,
+                    overwrite.then_some((written, latest)),
                 )
-                && options.try_changelog_producer()? != crate::spec::ChangelogProducer::Lookup;
-            let prepared = match crate::table::compact::execute_auto_plan(
-                &compact.table,
-                &plan,
-                &executor,
-                options.write_compaction_parallelism()?,
-            )
-            .await
-            {
-                Ok(prepared) => prepared,
-                // These valid raw states have no lossless compact encoding.
-                // Lookup errors must still propagate to preserve changelog delivery.
-                Err(crate::Error::Unsupported { .. }) if plain_stateful => return Ok(()),
-                Err(error) => return Err(error),
+                .await?
+            else {
+                return Ok(());
             };
             compact
-                .try_commit(
-                    CommitEntriesPlan::Compact {
-                        entries: prepared.entries,
-                        changelog_entries: prepared.changelog_entries,
-                        deletion_vector_updates: prepared.deletion_vector_updates,
-                        index_entries: prepared.index_entries,
-                        schema_id: prepared.schema_id,
-                        read_snapshot: prepared.read_snapshot,
-                        planned_snapshot_id: prepared.snapshot_id,
-                    },
-                    None,
-                    written.id(),
-                    true,
-                )
+                .try_commit(plan, None, written.id(), true)
                 .await
                 .map(|_| ())
         }
         .await;
         result.map_err(|error| auto_compaction_error(written.commit_identifier(), error))
+    }
+
+    pub(super) async fn prepare_auto_compaction(
+        &self,
+        table: &Table,
+        buckets: CompactBuckets,
+        overwrite: Option<(&Snapshot, &Snapshot)>,
+    ) -> Result<Option<CommitEntriesPlan>> {
+        let builder = table.new_compact_builder();
+        let plan = match builder.new_planner()?.for_write(buckets).plan().await {
+            Ok(plan) => plan,
+            // Some limitations depend on snapshot metadata, for example
+            // global indexes outside Data Evolution mode.
+            Err(crate::Error::Unsupported { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if plan.tasks().is_empty() {
+            return Ok(None);
+        }
+        if let Some((written, latest)) = overwrite {
+            if self
+                .overwrite_inputs_replaced(written, latest, &plan)
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        let executor = builder.new_auto_executor()?;
+        let executor = if overwrite.is_some() {
+            executor.without_changelog()
+        } else {
+            executor
+        };
+        let options = table.schema().core_options();
+        let plain_stateful = !table.schema().primary_keys().is_empty()
+            && matches!(
+                options.merge_engine()?,
+                crate::spec::MergeEngine::PartialUpdate | crate::spec::MergeEngine::Aggregation
+            )
+            && options.try_changelog_producer()? != crate::spec::ChangelogProducer::Lookup;
+        let (prepared, results) = match crate::table::compact::execute_auto_plan(
+            table,
+            &plan,
+            &executor,
+            options.write_compaction_parallelism()?,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            // These valid raw states have no lossless compact encoding.
+            // Lookup errors must still propagate to preserve changelog delivery.
+            Err(crate::Error::Unsupported { .. }) if plain_stateful => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(CommitEntriesPlan::Compact {
+            entries: prepared.entries,
+            changelog_entries: prepared.changelog_entries,
+            deletion_vector_updates: prepared.deletion_vector_updates,
+            index_entries: prepared.index_entries,
+            schema_id: prepared.schema_id,
+            read_snapshot: prepared.read_snapshot,
+            planned_snapshot_id: prepared.snapshot_id,
+            automatic: Some(AutomaticCompaction {
+                results,
+                overwrite: overwrite.is_some(),
+                checked_through: prepared.snapshot_id,
+            }),
+        }))
+    }
+
+    async fn exclude_overwritten_buckets(
+        &self,
+        from: i64,
+        latest: &Snapshot,
+        buckets: &mut CompactBuckets,
+    ) -> Result<()> {
+        for id in from + 1..=latest.id() {
+            let loaded;
+            let snapshot = if id == latest.id() {
+                latest
+            } else {
+                loaded = self.snapshot_manager.get_snapshot(id).await?;
+                &loaded
+            };
+            if snapshot.commit_kind() == &CommitKind::OVERWRITE {
+                let changes = self.read_delta_entries(None, snapshot).await?;
+                let touched = changes
+                    .iter()
+                    .map(|e| (physical_partition(e.partition()), e.bucket()))
+                    .collect::<HashSet<_>>();
+                buckets.retain(|(partition, bucket, _)| {
+                    !touched.contains(&(physical_partition(partition), *bucket))
+                });
+            }
+        }
+        Ok(())
     }
 
     async fn overwrite_inputs_replaced(

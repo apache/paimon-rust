@@ -142,8 +142,9 @@ Maintenance reuses the global-index builders and their table, column-type,
 and native writer restrictions. Tables must have row tracking enabled, no
 primary key, and `bucket=-1`. Data evolution and the query-side
 `global-index.enabled` option are not prerequisites for building indexes.
-Full-text builds additionally reject deletion-vector tables. Declared columns
-are trimmed; empty names, duplicates, unknown fields, and assigning multiple
+Full-text indexes cover the physical row-ID range. Queries apply deletion
+vectors from the selected snapshot. Declared column names are trimmed.
+Empty names, duplicates, unknown fields, and assigning multiple
 families to one column are rejected before data publication. Each listed column
 has its own index. Use the explicit build API for composite BTree indexes.
 Update the lists and per-column option keys together with schema renames or drops.

@@ -96,7 +96,7 @@ impl BatchVectorRead {
     pub(super) fn new(
         table: &Table,
         queries: &[&[f32]],
-        limit: usize,
+        target: crate::vector_search::VectorSearchTarget,
         options: &HashMap<String, String>,
         filter: Option<&Predicate>,
         expected_distance_metric: Option<&str>,
@@ -104,17 +104,28 @@ impl BatchVectorRead {
     ) -> crate::Result<Self> {
         let column = context.column.as_str();
         let core = CoreOptions::new(table.schema().options());
+        if target.range.is_some() {
+            super::vector_search_common::validate_range_scan_options(
+                table,
+                options,
+                context.prepared_snapshot.is_some(),
+            )?;
+        }
         let reader = if targets_primary_key_column(table, column) {
             let pk_col = core.single_vector_index_column()?;
-            PkVectorSearchParams::validate_inputs(table, filter, &pk_col, queries, limit)?;
+            PkVectorSearchParams::validate_inputs(table, filter, &pk_col, queries, target.limit)?;
             VectorReadKind::PrimaryKey(Box::new(
-                PkVectorRead::new(table, options, filter, &pk_col, queries, limit)
+                PkVectorRead::new(table, options, filter, &pk_col, queries, target)
                     .with_expected_distance_metric(expected_distance_metric),
             ))
         } else {
-            validate_list_queries(table, column, queries, false)?;
+            if target.range.is_some() {
+                validate_range_queries(table, column, queries)?;
+            } else {
+                validate_list_queries(table, column, queries, false)?;
+            }
             VectorReadKind::DataEvolution(
-                DeVectorRead::new(column, queries, limit, options)?
+                DeVectorRead::new(column, queries, target, options)?
                     .with_row_range(context.row_range.clone())
                     .with_expected_distance_metric(expected_distance_metric),
             )
@@ -194,6 +205,7 @@ impl BatchVectorRead {
         let table = self.table_for_plan(&plan)?;
         match &self.reader {
             VectorReadKind::DataEvolution(reader) => {
+                plan.validate_de_search(reader.is_range_search())?;
                 for source in plan.splits() {
                     if let crate::table::SearchScanSplit::Index { index_files, .. } = source {
                         let field_id = crate::table::find_field_id_by_name(
@@ -233,15 +245,48 @@ impl BatchVectorRead {
                 reader.read_with_executor(work, executor).await
             }
             VectorReadKind::PrimaryKey(reader) => {
-                if executor.is_some() {
-                    return Err(crate::Error::Unsupported {
-                        message: "Distributed primary-key vector search is not supported".into(),
-                    });
+                let buckets = self.primary_key_plan(&table, &plan)?;
+                match executor {
+                    Some(executor) => {
+                        reader
+                            .read_scheduled(buckets, plan.splits(), executor)
+                            .await
+                    }
+                    None => reader.read(buckets).await,
                 }
-                reader.read(self.primary_key_plan(&table, &plan)?).await
             }
         }
     }
+}
+
+fn validate_range_queries(table: &Table, column: &str, queries: &[&[f32]]) -> crate::Result<()> {
+    use crate::spec::DataType;
+    let schema = table.schema();
+    if !schema.core_options().data_evolution_enabled() || !schema.primary_keys().is_empty() {
+        return Err(crate::Error::Unsupported {
+            message: "Vector distance ranges require a Data Evolution or PK-vector table".into(),
+        });
+    }
+    let field = schema.fields().iter().find(|f| f.name() == column);
+    let width = match field.map(|field| field.data_type()) {
+        Some(DataType::Vector(v)) if matches!(v.element_type(), DataType::Float(_)) => {
+            v.length() as usize
+        }
+        Some(DataType::Array(a)) if matches!(a.element_type(), DataType::Float(_)) => {
+            queries.first().map_or(0, |q| q.len())
+        }
+        _ => {
+            return Err(crate::Error::Unsupported {
+                message: format!(
+                    "Vector distance ranges require a single-vector column, got '{column}'"
+                ),
+            })
+        }
+    };
+    for query in queries {
+        crate::vindex::pkvector::exact::validate_query(query, width)?;
+    }
+    Ok(())
 }
 
 fn validate_list_queries(

@@ -66,14 +66,7 @@ impl DeletionVector {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        let stats = self.bitmap.statistics();
-        let bytes = stats
-            .n_bytes_array_containers
-            .saturating_add(stats.n_bytes_bitset_containers)
-            .saturating_add(stats.n_bytes_run_containers)
-            .saturating_add(u64::from(stats.n_containers).saturating_mul(64))
-            .saturating_add(64);
-        usize::try_from(bytes).unwrap_or(usize::MAX)
+        crate::common::roaring_bitmap_retained_bytes(&self.bitmap)
     }
 
     /// Number of deleted positions in this vector.
@@ -450,7 +443,7 @@ mod tests {
         assert!(vector.retained_bytes() < 4 * 1024 * 1024);
         assert!(
             vector.retained_bytes()
-                >= vector.bitmap.statistics().n_bytes_bitset_containers as usize
+                >= vector.bitmap.statistics().n_bitset_containers as usize * (65_536 / 8)
         );
     }
     #[test]

@@ -61,28 +61,23 @@ async fn create_sql_context(catalog: Arc<FileSystemCatalog>) -> SQLContext {
     ctx
 }
 
-async fn setup_data_evolution_table(sql_context: &SQLContext) {
+async fn setup_data_evolution_table(sql_context: &SQLContext, deletion_vectors: bool) {
     sql_context
         .sql("CREATE SCHEMA paimon.test_db")
         .await
         .expect("CREATE SCHEMA failed");
     sql_context
-        .sql(
+        .sql(&format!(
             "CREATE TABLE paimon.test_db.target (\
                 id INT NOT NULL, name STRING, value INT\
             ) WITH (\
-                'row-tracking.enabled' = 'true'\
+                'data-evolution.enabled' = 'true',\
+                'row-tracking.enabled' = 'true',\
+                'deletion-vectors.enabled' = '{deletion_vectors}'\
             )",
-        )
+        ))
         .await
         .expect("CREATE TABLE failed");
-}
-
-async fn enable_data_evolution(sql_context: &SQLContext) {
-    sql_context
-        .sql("ALTER TABLE paimon.test_db.target SET TBLPROPERTIES('data-evolution.enabled' = 'true')")
-        .await
-        .expect("ALTER TABLE failed");
 }
 
 async fn collect_rows_3col(sql_context: &SQLContext, sql: &str) -> Vec<(i32, String, i32)> {
@@ -339,13 +334,11 @@ async fn test_merge_update_rejects_unknown_and_duplicate_target_columns() {
 async fn test_row_id_values_after_insert() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     let batches = sql_context
         .sql("SELECT \"_ROW_ID\" FROM paimon.test_db.target ORDER BY \"_ROW_ID\"")
@@ -387,13 +380,11 @@ async fn test_row_id_values_after_insert() {
 async fn test_row_id_stability_after_merge_into() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Capture _ROW_ID -> id mapping before merge
     let before = collect_row_ids(
@@ -453,13 +444,11 @@ async fn test_row_id_stability_after_merge_into() {
 async fn test_multiple_merge_into_different_columns() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // First MERGE: update name for id=1
     register_source(
@@ -510,13 +499,11 @@ async fn test_multiple_merge_into_different_columns() {
 async fn test_merge_into_with_non_paimon_source() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Source is a plain DataFusion in-memory table, not Paimon
     register_source(
@@ -554,13 +541,11 @@ async fn test_merge_into_with_non_paimon_source() {
 async fn test_merge_into_join_on_row_id() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Get _ROW_ID for id=2
     let row_id_map = collect_row_ids(
@@ -609,13 +594,11 @@ async fn test_merge_into_join_on_row_id() {
 async fn test_self_merge() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Self-merge: target used as both target and source
     sql_context
@@ -645,13 +628,11 @@ async fn test_self_merge() {
 async fn test_row_count_after_merge() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Snapshot 1: 3 rows inserted
     let table = catalog
@@ -696,13 +677,11 @@ async fn test_row_count_after_merge() {
 async fn test_merge_into_update_and_insert() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -739,7 +718,7 @@ async fn test_merge_into_update_and_insert() {
 
 #[tokio::test]
 async fn test_conditional_matched_update_and_insert() {
-    let (_tmp, sql_context) = setup_conditional_merge().await;
+    let (_tmp, sql_context) = setup_conditional_merge(false).await;
 
     assert_eq!(
         common::dml_count(
@@ -769,12 +748,7 @@ async fn test_conditional_matched_update_and_insert() {
 
 #[tokio::test]
 async fn test_conditional_matched_delete_and_insert() {
-    let (_tmp, sql_context) = setup_conditional_merge().await;
-    common::exec(
-        &sql_context,
-        "ALTER TABLE paimon.test_db.target SET TBLPROPERTIES('deletion-vectors.enabled' = 'true')",
-    )
-    .await;
+    let (_tmp, sql_context) = setup_conditional_merge(true).await;
 
     assert_eq!(
         common::dml_count(
@@ -801,17 +775,16 @@ async fn test_conditional_matched_delete_and_insert() {
     );
 }
 
-async fn setup_conditional_merge() -> (TempDir, SQLContext) {
+async fn setup_conditional_merge(deletion_vectors: bool) -> (TempDir, SQLContext) {
     let (tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, deletion_vectors).await;
     common::exec(
         &sql_context,
-        "INSERT INTO paimon.test_db.target VALUES \
+        "INSERT INTO paimon.test_db.target (id, name, value) VALUES \
          (1, 'alice', 10), (2, 'bob', 20), (3, 'charlie', 30), (5, 'eve', 50)",
     )
     .await;
-    enable_data_evolution(&sql_context).await;
     // The first three rows match ON and produce TRUE, FALSE, and NULL, respectively.
     register_source(
         &sql_context,
@@ -827,13 +800,11 @@ async fn setup_conditional_merge() -> (TempDir, SQLContext) {
 async fn test_merge_into_insert_only() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -872,7 +843,7 @@ async fn test_merge_into_insert_only() {
 async fn test_merge_into_insert_all_columns() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (2, 'bob', 20)")
@@ -881,8 +852,6 @@ async fn test_merge_into_insert_all_columns() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Source schema matches target: (id, name, value)
     register_source(
@@ -921,7 +890,7 @@ async fn test_merge_into_insert_all_columns() {
 async fn test_merge_into_insert_partial_columns() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (2, 'bob', 20)")
@@ -930,8 +899,6 @@ async fn test_merge_into_insert_partial_columns() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -969,7 +936,7 @@ async fn test_merge_into_insert_partial_columns() {
 async fn test_merge_into_insert_with_predicate() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10)")
@@ -978,8 +945,6 @@ async fn test_merge_into_insert_with_predicate() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Source has 3 rows, only id=1 matches target
     register_source(
@@ -1019,13 +984,11 @@ async fn test_merge_into_insert_with_predicate() {
 async fn test_merge_into_row_id_for_inserted_rows() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (2, 'bob', 20), (3, 'charlie', 30)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // Before merge: _ROW_ID should be 0, 1
     let before = collect_row_ids(
@@ -1083,7 +1046,7 @@ async fn test_merge_into_row_id_for_inserted_rows() {
 async fn test_merge_into_rejects_duplicate_matched_updates() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10)")
@@ -1092,8 +1055,6 @@ async fn test_merge_into_rejects_duplicate_matched_updates() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -1114,23 +1075,10 @@ async fn test_merge_into_rejects_duplicate_matched_updates() {
 async fn test_when_matched_delete_with_deletion_vectors() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, true).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-
-    sql_context
-        .sql(
-            "ALTER TABLE paimon.test_db.target SET TBLPROPERTIES(\
-                'data-evolution.enabled' = 'true',\
-                'deletion-vectors.enabled' = 'true'\
-            )",
-        )
         .await
         .unwrap()
         .collect()
@@ -1166,7 +1114,7 @@ async fn test_when_matched_delete_with_deletion_vectors() {
 async fn test_rejects_multiple_when_matched() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10)")
@@ -1175,8 +1123,6 @@ async fn test_rejects_multiple_when_matched() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -1208,6 +1154,7 @@ async fn test_rejects_partition_column_in_set() {
             "CREATE TABLE paimon.test_db.part_target (\
                 pt STRING, id INT NOT NULL, name STRING\
             ) PARTITIONED BY (pt) WITH (\
+                'data-evolution.enabled' = 'true',\
                 'row-tracking.enabled' = 'true'\
             )",
         )
@@ -1221,8 +1168,6 @@ async fn test_rejects_partition_column_in_set() {
         .collect()
         .await
         .unwrap();
-
-    sql_context.sql("ALTER TABLE paimon.test_db.part_target SET TBLPROPERTIES('data-evolution.enabled' = 'true')").await.unwrap();
 
     register_source(
         &sql_context,
@@ -1248,20 +1193,39 @@ async fn test_rejects_enabling_data_evolution_without_row_tracking() {
         .sql("CREATE SCHEMA paimon.test_db")
         .await
         .unwrap();
-    sql_context
+    let error = sql_context
         .sql(
             "CREATE TABLE paimon.test_db.no_tracking (\
                 id INT NOT NULL, name STRING\
-            )",
+            ) WITH ('data-evolution.enabled' = 'true')",
         )
-        .await
-        .unwrap();
-
-    let error = sql_context
-        .sql("ALTER TABLE paimon.test_db.no_tracking SET TBLPROPERTIES('data-evolution.enabled' = 'true')")
         .await
         .unwrap_err();
     assert!(error.to_string().contains("row-tracking.enabled"));
+}
+
+#[tokio::test]
+async fn test_rejects_enabling_data_evolution_after_first_snapshot() {
+    let (_tmp, sql_context) = common::setup_sql_context().await;
+    common::exec(
+        &sql_context,
+        "CREATE TABLE paimon.test_db.tracked (id INT) WITH ('row-tracking.enabled' = 'true')",
+    )
+    .await;
+
+    common::exec(
+        &sql_context,
+        "INSERT INTO paimon.test_db.tracked VALUES (1)",
+    )
+    .await;
+
+    let error = sql_context
+        .sql("ALTER TABLE paimon.test_db.tracked SET TBLPROPERTIES('data-evolution.enabled' = 'true')")
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Change 'data-evolution.enabled' is not supported yet."));
 }
 
 #[tokio::test]
@@ -1270,13 +1234,11 @@ async fn test_successive_merges_read_file_group() {
     // (base file + partial-column files created by the first merge), not just a single file.
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // First MERGE: update 'name' column → creates a partial-column file for 'name'
     register_source(
@@ -1342,13 +1304,11 @@ async fn test_successive_merges_different_columns_read_file_group() {
     // even though a partial-column file for 'name' now exists.
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10), (2, 'bob', 20)")
         .await.unwrap().collect().await.unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     // First MERGE: update 'name'
     register_source(
@@ -1403,7 +1363,7 @@ async fn test_merge_insert_reordered_columns() {
     // INSERT specifies: (value, name, id) — reversed order
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context).await;
+    setup_data_evolution_table(&sql_context, false).await;
 
     sql_context
         .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10)")
@@ -1412,8 +1372,6 @@ async fn test_merge_insert_reordered_columns() {
         .collect()
         .await
         .unwrap();
-
-    enable_data_evolution(&sql_context).await;
 
     register_source(
         &sql_context,
@@ -1463,6 +1421,7 @@ async fn test_merge_insert_reordered_columns_on_partitioned_table() {
             "CREATE TABLE paimon.test_db.part_tbl (\
                 dt STRING, id INT NOT NULL, name STRING\
             ) PARTITIONED BY (dt) WITH (\
+                'data-evolution.enabled' = 'true',\
                 'row-tracking.enabled' = 'true'\
             )",
         )
@@ -1476,8 +1435,6 @@ async fn test_merge_insert_reordered_columns_on_partitioned_table() {
         .collect()
         .await
         .unwrap();
-
-    sql_context.sql("ALTER TABLE paimon.test_db.part_tbl SET TBLPROPERTIES('data-evolution.enabled' = 'true')").await.unwrap();
 
     register_source(
         &sql_context,

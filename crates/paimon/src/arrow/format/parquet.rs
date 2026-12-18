@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::metadata_cache::FileMetadataCache;
 use super::shredding::PhysicalFormatWriterFactory;
 use super::{
     timestamp_millis_schema, FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult,
@@ -26,6 +25,7 @@ use crate::arrow::read_budget::ReadPermit;
 use crate::arrow::shredding::map::MapShreddingReadPlan;
 use crate::arrow::shredding::ShreddingReadPlan;
 use crate::arrow::{ReadBudget, RowFilter, RowFilterContext};
+use crate::io::metadata_cache::{FileMetadataCache, FormatKey};
 use crate::io::{FileRead, OutputFile};
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
@@ -48,11 +48,12 @@ use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::arrow::{AsyncArrowWriter, ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::{
-    KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+    FooterTail, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::statistics::Statistics as ParquetStatistics;
+use parquet::file::FOOTER_SIZE;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -2094,7 +2095,7 @@ fn parquet_row_filter_literals_supported(
     file_data_type: &DataType,
 ) -> crate::Result<bool> {
     match op {
-        PredicateOperator::BBoxIntersects => Ok(false),
+        PredicateOperator::IsNaN | PredicateOperator::BBoxIntersects => Ok(false),
         PredicateOperator::IsNull | PredicateOperator::IsNotNull => Ok(true),
         PredicateOperator::Eq
         | PredicateOperator::NotEq
@@ -3126,77 +3127,98 @@ fn build_row_ranges_selection(
 // ArrowFileReader — async Parquet IO adapter
 // ---------------------------------------------------------------------------
 
-const PARQUET_METADATA_CACHE_MAX_ENTRIES: usize = 4096;
 const PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ParquetMetadataCacheKey {
-    file: String,
-    size: u64,
-    column_index: u8,
-    offset_index: u8,
+struct ParquetFooter {
+    metadata: Arc<ParquetMetaData>,
+    start: u64,
 }
 
-struct ParquetMetadataCache {
-    inner: FileMetadataCache<ParquetMetadataCacheKey, ParquetMetaData>,
+fn parquet_footer_weight(metadata: &ParquetMetaData) -> usize {
+    metadata
+        .memory_size()
+        .saturating_add(std::mem::size_of::<ParquetFooter>())
+        .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
 }
 
-impl ParquetMetadataCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: FileMetadataCache::new(max_bytes, PARQUET_METADATA_CACHE_MAX_ENTRIES),
-        }
-    }
+fn default_metadata_options(
+    options: Option<&ArrowReaderOptions>,
+    metadata: &ParquetMetaData,
+) -> bool {
+    let Some(options) = options else {
+        return true;
+    };
+    let options = options.metadata_options();
+    options.schema().is_none()
+        && options.encoding_stats_as_mask()
+        && (0..metadata.file_metadata().schema_descr().num_columns()).all(|column| {
+            !options.skip_encoding_stats(column)
+                && !options.skip_column_stats(column)
+                && !options.skip_size_stats(column)
+        })
+}
 
-    async fn load(
-        &self,
-        reader: &mut ArrowFileReader,
-        options: Option<&ArrowReaderOptions>,
-        shared: bool,
-    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
-        let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
-        let key = reader
-            .r
-            .cache_key()
-            .filter(|key| !key.is_empty())
-            .map(|file| ParquetMetadataCacheKey {
-                file: file.to_string(),
-                // Paimon data files are immutable; size separates supported replacements.
-                size: reader.file_size,
-                column_index: page_index_policy_tag(column_index),
-                offset_index: page_index_policy_tag(offset_index),
-            });
-        let key_heap_bytes = key.as_ref().map_or(0, |key| key.file.capacity());
-        let mut loaded = false;
-        let metadata = self
-            .inner
-            .get_or_try_insert_with(
-                key,
+async fn load_cached_parquet_metadata(
+    cache: &FileMetadataCache<FormatKey>,
+    reader: &mut ArrowFileReader,
+    options: Option<&ArrowReaderOptions>,
+) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+    let column_index = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
+    let offset_index = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
+    let Some(file) = cache.format_file_key(reader.r.as_ref()) else {
+        return reader.load_metadata(options).await;
+    };
+    let key_heap_bytes = file.capacity();
+    let size = reader.file_size;
+    let key = |file, column_index, offset_index| FormatKey::Parquet {
+        file,
+        // Paimon data files are immutable; size separates supported replacements.
+        size,
+        column_index: page_index_policy_tag(column_index),
+        offset_index: page_index_policy_tag(offset_index),
+    };
+    let requested = Some(key(file, column_index, offset_index));
+    if column_index == PageIndexPolicy::Skip && offset_index == PageIndexPolicy::Skip {
+        let footer = cache
+            .get_or_try_insert_with_admission(
+                requested,
                 key_heap_bytes,
-                || {
-                    loaded = true;
-                    reader.load_metadata(options)
-                },
-                |metadata| {
-                    metadata
-                        .memory_size()
-                        .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
+                || async { reader.load_footer(options).await.map(Arc::new) },
+                // The cache key does not describe custom footer parsing options.
+                |footer| {
+                    default_metadata_options(options, &footer.metadata)
+                        .then(|| parquet_footer_weight(&footer.metadata))
                 },
             )
             .await?;
-        if shared
-            && !loaded
-            && !reader
-                .r
-                .check_shared_metadata_access()
-                .await
-                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))?
-        {
-            return reader.load_metadata(options).await;
-        }
-        Ok(metadata)
+        return Ok(Arc::clone(&footer.metadata));
     }
+    cache
+        .get_or_try_insert_with(
+            requested,
+            key_heap_bytes,
+            || async {
+                // Only probe the footer on an OffsetIndex miss. Data Evolution
+                // preselection may have already read it without page indexes.
+                if column_index == PageIndexPolicy::Skip {
+                    let footer = cache
+                        .format_file_key(reader.r.as_ref())
+                        .map(|file| key(file, PageIndexPolicy::Skip, PageIndexPolicy::Skip))
+                        .and_then(|key| cache.get::<ParquetFooter>(key))
+                        .filter(|footer| default_metadata_options(options, &footer.metadata));
+                    if let Some(footer) = footer {
+                        return reader.load_offset_index(&footer, offset_index).await;
+                    }
+                }
+                reader.load_metadata(options).await
+            },
+            |metadata| {
+                metadata
+                    .memory_size()
+                    .max(PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES)
+            },
+        )
+        .await
 }
 
 fn page_index_policy_tag(policy: PageIndexPolicy) -> u8 {
@@ -3274,6 +3296,13 @@ impl ArrowFileReader {
         &mut self,
         options: Option<&ArrowReaderOptions>,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        Ok(self.load_footer(options).await?.metadata)
+    }
+
+    async fn load_footer(
+        &mut self,
+        options: Option<&ArrowReaderOptions>,
+    ) -> parquet::errors::Result<ParquetFooter> {
         let metadata_opts = options.map(|o| o.metadata_options().clone());
         let column_index_policy = options.map(|o| o.column_index_policy());
         let offset_index_policy = options.map(|o| o.offset_index_policy());
@@ -3287,13 +3316,76 @@ impl ArrowFileReader {
         if let Some(policy) = offset_index_policy {
             reader = reader.with_offset_index_policy(policy);
         }
-        Ok(Arc::new(reader.load_and_finish(self, file_size).await?))
+        let mut fetch = ParquetMetadataFetch {
+            reader: self,
+            footer_start: None,
+        };
+        let metadata = reader.load_and_finish(&mut fetch, file_size).await?;
+        let start = fetch.footer_start.ok_or_else(|| {
+            parquet::errors::ParquetError::General("Missing Parquet footer length".into())
+        })?;
+        Ok(ParquetFooter {
+            metadata: Arc::new(metadata),
+            start,
+        })
+    }
+
+    async fn load_offset_index(
+        &mut self,
+        footer: &ParquetFooter,
+        policy: PageIndexPolicy,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let mut reader = ParquetMetaDataReader::new_with_metadata(footer.metadata.as_ref().clone())
+            .with_offset_index_policy(policy);
+        reader
+            .load_page_index(&mut ParquetMetadataFetch {
+                reader: self,
+                footer_start: Some(footer.start),
+            })
+            .await?;
+        Ok(Arc::new(reader.finish()?))
     }
 }
 
-impl MetadataFetch for ArrowFileReader {
+// The async Parquet reader does not retain the footer length. Once the
+// footer has been read, every subsequent index fetch must precede it.
+struct ParquetMetadataFetch<'a> {
+    reader: &'a mut ArrowFileReader,
+    footer_start: Option<u64>,
+}
+
+impl MetadataFetch for &mut ParquetMetadataFetch<'_> {
     fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        self.read_bytes(range)
+        if let Some(start) = self.footer_start {
+            if range.start > range.end || range.end > start {
+                let error = parquet::errors::ParquetError::General(format!(
+                    "Invalid Parquet index range {range:?} before footer at {start}"
+                ));
+                return futures::future::ready(Err(error)).boxed();
+            }
+            return self.reader.read_bytes(range);
+        }
+
+        // When the tail prefetch is too short, Arrow requests the exact
+        // serialized footer (excluding the final length and magic) next.
+        if range.end != self.reader.file_size {
+            self.footer_start = Some(range.start);
+            return self.reader.read_bytes(range);
+        }
+        async move {
+            let start = range.start;
+            let bytes = self.reader.read_bytes(range).await?;
+            if let Some(tail) = bytes.last_chunk::<FOOTER_SIZE>() {
+                let length = FooterTail::try_new(tail)?.metadata_length() as u64;
+                self.footer_start = self
+                    .reader
+                    .file_size
+                    .checked_sub(length + FOOTER_SIZE as u64)
+                    .filter(|&offset| offset >= start);
+            }
+            Ok(bytes)
+        }
+        .boxed()
     }
 }
 
@@ -3317,8 +3409,7 @@ impl AsyncFileReader for ArrowFileReader {
             // Two-phase range optimization:
             // Phase 1: Merge nearby ranges based on coalesce threshold.
             let coalesced = merge_byte_ranges(&ranges, coalesce_bytes);
-            // Phase 2: Split large merged ranges to utilize concurrency,
-            // but only at original range boundaries.
+            // Phase 2: Split large merged ranges at aligned block boundaries.
             let fetch_ranges = split_ranges_for_concurrency(coalesced, concurrency);
 
             // Fetch merged ranges concurrently.
@@ -3429,14 +3520,10 @@ impl AsyncFileReader for ArrowFileReader {
             }) else {
                 return self.load_metadata(options.as_ref()).await;
             };
-            if context.max_bytes() == 0 {
+            let Some(cache) = context.metadata_cache() else {
                 return self.load_metadata(options.as_ref()).await;
-            }
-            let shared = context.parquet_metadata_is_shared();
-            context
-                .get_or_init(ParquetMetadataCache::new)
-                .load(self, options.as_ref(), shared)
-                .await
+            };
+            load_cached_parquet_metadata(&cache, self, options.as_ref()).await
         })
     }
 }
@@ -3502,11 +3589,16 @@ fn split_ranges_for_concurrency(merged: Vec<Range<u64>>, concurrency: usize) -> 
 
     let mut result = Vec::with_capacity(merged.len());
 
-    for range in &merged {
+    for range in merged {
         let length = range.end - range.start;
+        // Check before alignment so a short range crossing a block boundary
+        // still needs only one request.
+        if length < 2 * IO_BLOCK_SIZE {
+            result.push(range);
+            continue;
+        }
         let raw_size = IO_BLOCK_SIZE.max(length.div_ceil(concurrency as u64));
-        // Round up to the nearest multiple of IO_BLOCK_SIZE (4 MB) so that
-        // every split boundary is 4 MB-aligned relative to the range start.
+        // Round up to keep split boundaries aligned after the first chunk.
         let expected_size = raw_size.div_ceil(IO_BLOCK_SIZE) * IO_BLOCK_SIZE;
         let min_tail_size = expected_size.max(IO_BLOCK_SIZE * 2);
 
@@ -4158,6 +4250,16 @@ mod tests {
         let merged = vec![0..20 * mb];
         let result = super::split_ranges_for_concurrency(merged, 4);
         assert_eq!(result, vec![0..8 * mb, 8 * mb..16 * mb, 16 * mb..20 * mb]);
+    }
+
+    #[test]
+    fn test_keep_short_ranges_crossing_block_boundaries() {
+        let block = super::IO_BLOCK_SIZE;
+        let merged = vec![block - 1..block + 1, 2 * block + 1..4 * block];
+        assert_eq!(
+            super::split_ranges_for_concurrency(merged.clone(), 10),
+            merged
+        );
     }
 
     #[test]
@@ -6326,13 +6428,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::io::FileRead for TrackingFileRead {
-        async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-            self.read(0..1).await?;
-            Ok(true)
-        }
-
         async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
             self.ranges.lock().unwrap().push(range.clone());
+            if self.metadata_cache.is_some() {
+                // Allow another reader to join an in-flight cache load.
+                tokio::task::yield_now().await;
+            }
             // Count each source allocation until its last slice is dropped, not slice lengths.
             let data = self.data[range.start as usize..range.end as usize]
                 .to_vec()
@@ -6360,6 +6461,401 @@ mod tests {
         }
     }
 
+    async fn assert_metadata_upgrade_reuses_footer(offset_index_disabled: bool) {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, offset_index_disabled)
+                .await,
+        );
+        let file_size = data.len() as u64;
+        let tracker = TrackingFileRead::new(data).with_cache_key("storage-a\0upgrade.parquet");
+        let mut reader = super::ArrowFileReader::new(file_size, Arc::new(tracker.clone()));
+        let base = reader.get_metadata(None).await.unwrap();
+        assert!(base.offset_index().is_none());
+        let index_ranges = base
+            .row_groups()
+            .iter()
+            .flat_map(|group| group.columns())
+            .filter_map(|column| {
+                Some(
+                    column.offset_index_offset()? as u64
+                        ..column.offset_index_offset()? as u64
+                            + column.offset_index_length()? as u64,
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected_reads = if index_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let range = index_ranges.iter().map(|r| r.start).min().unwrap()
+                ..index_ranges.iter().map(|r| r.end).max().unwrap();
+            vec![range]
+        };
+        tracker.reset();
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+        let mut reader = super::ArrowFileReader::new(file_size, Arc::new(tracker.clone()));
+        let upgraded = reader.get_metadata(Some(&options)).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &reader.get_metadata(Some(&options)).await.unwrap(),
+            &upgraded
+        ));
+        let upgrade_reads = tracker.ranges.lock().unwrap().clone();
+        assert_eq!(upgraded.file_metadata().num_rows(), 64);
+        assert_eq!(upgraded.num_row_groups(), 8);
+        assert_eq!(upgraded.offset_index().is_none(), offset_index_disabled);
+        let batches = ParquetFormatReader::default()
+            .read_batch_stream(
+                Box::new(tracker.clone()),
+                file_size,
+                &[int_field("id"), int_field("value")],
+                None,
+                Some(8),
+                Some(vec![RowRange::new(13, 13), RowRange::new(42, 42)]),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for (column, expected) in [(0, vec![13, 42]), (1, vec![130, 420])] {
+            let actual = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(column)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            upgrade_reads, expected_reads,
+            "a policy upgrade must fetch only missing indexes"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrades_missing_optional_index_without_io() {
+        assert_metadata_upgrade_reuses_footer(true).await;
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrades_offset_index_without_rereading_footer() {
+        assert_metadata_upgrade_reuses_footer(false).await;
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_stays_within_one_catalog() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let file_size = data.len() as u64;
+        // Even with the legacy shared option, only readers in this catalog
+        // can reuse the footer, and they need no separate access probe.
+        let props = HashMap::from([("file-format.metadata-cache.shared".into(), "true".into())]);
+        let catalog = || crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap();
+        let context = catalog();
+        let cache = context.metadata_cache().unwrap();
+        let tracker = TrackingFileRead::new(data.clone())
+            .with_cache_key("f")
+            .with_metadata_cache(context);
+        let mut reader = super::ArrowFileReader::new(file_size, Arc::new(tracker.clone()));
+        reader.get_metadata(None).await.unwrap();
+        let footer_bytes = cache.retained_bytes();
+        tracker.reset();
+
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+        let mut first = super::ArrowFileReader::new(file_size, Arc::new(tracker.clone()));
+        let mut second = super::ArrowFileReader::new(file_size, Arc::new(tracker.clone()));
+        let (a, b) = tokio::try_join!(
+            first.get_metadata(Some(&options)),
+            second.get_metadata(Some(&options))
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(a.offset_index().is_some());
+        assert_eq!(tracker.read_count(), 1);
+        assert!(tracker.bytes_read() < file_size);
+        let index_bytes = a
+            .memory_size()
+            .max(super::PARQUET_METADATA_CACHE_MIN_ENTRY_BYTES);
+        assert_eq!(
+            cache.retained_bytes(),
+            footer_bytes
+                + super::FileMetadataCache::<super::FormatKey>::entry_weight(1, index_bytes)
+        );
+
+        let other = TrackingFileRead::new(data)
+            .with_cache_key("f")
+            .with_metadata_cache(catalog());
+        let mut reader = super::ArrowFileReader::new(file_size, Arc::new(other.clone()));
+        reader.get_metadata(Some(&options)).await.unwrap();
+        assert_eq!(*other.ranges.lock().unwrap(), vec![0..file_size]);
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_preserves_absent_required_index_behavior() {
+        let data =
+            Bytes::from(write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, true).await);
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+        let mut uncached = super::ArrowFileReader::new(
+            data.len() as u64,
+            Arc::new(TrackingFileRead::new(data.clone())),
+        );
+        // Arrow 59 returns no index when every column lacks an index range,
+        // even for Required. Preserve the cold-read behavior.
+        let expected = uncached.get_metadata(Some(&options)).await.unwrap();
+        assert!(expected.offset_index().is_none());
+        let tracker =
+            TrackingFileRead::new(data.clone()).with_cache_key("required-index/absent.parquet");
+        let mut reader = super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
+        reader.get_metadata(None).await.unwrap();
+        tracker.reset();
+        for _ in 0..2 {
+            let mut reader =
+                super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
+            let metadata = reader.get_metadata(Some(&options)).await.unwrap();
+            assert!(metadata.offset_index().is_none());
+            assert_eq!(
+                metadata.file_metadata().num_rows(),
+                expected.file_metadata().num_rows()
+            );
+        }
+        assert_eq!(
+            tracker.read_count(),
+            0,
+            "missing required indexes are known from the cached footer"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_retries_invalid_index_without_poisoning_footer() {
+        let mut data = write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await;
+        let metadata = load_metadata_with_page_index(&data, false);
+        let column = metadata.row_group(0).column(0);
+        let offset = column.offset_index_offset().unwrap() as usize;
+        let length = column.offset_index_length().unwrap() as usize;
+        data[offset..offset + length].fill(0xff);
+        let data = Bytes::from(data);
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+        let mut uncached = super::ArrowFileReader::new(
+            data.len() as u64,
+            Arc::new(TrackingFileRead::new(data.clone())),
+        );
+        let expected = uncached
+            .get_metadata(Some(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        let tracker =
+            TrackingFileRead::new(data.clone()).with_cache_key("invalid-index/data.parquet");
+        let mut reader = super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
+        let base = reader.get_metadata(None).await.unwrap();
+        tracker.reset();
+        for _ in 0..2 {
+            let mut reader =
+                super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
+            assert_eq!(
+                reader
+                    .get_metadata(Some(&options))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert!(Arc::ptr_eq(
+                &reader.get_metadata(None).await.unwrap(),
+                &base
+            ));
+        }
+        {
+            let reads = tracker.ranges.lock().unwrap();
+            assert_eq!(reads.len(), 2, "failed index loads must remain retryable");
+            assert_eq!(reads[0], reads[1]);
+            assert!(
+                reads.iter().all(|range| range.end < data.len() as u64),
+                "index errors must not cause footer reloads"
+            );
+        }
+        tracker.reset();
+        let optional =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+        for _ in 0..2 {
+            let metadata = reader.get_metadata(Some(&optional)).await.unwrap();
+            assert!(metadata.offset_index().is_none());
+            assert_eq!(metadata.file_metadata().num_rows(), 64);
+        }
+        assert_eq!(
+            tracker.read_count(),
+            1,
+            "Optional ignores invalid index data"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_rejects_out_of_bounds_index_without_io() {
+        assert_invalid_index_range_rejected(1_000_000, 0).await;
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_rejects_index_overlapping_footer() {
+        assert_invalid_index_range_rejected(0, 0).await;
+        assert_invalid_index_range_rejected(0, super::METADATA_SIZE_HINT).await;
+    }
+
+    async fn parquet_with_footer_padding(padding: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        let schema = writer_arrow_schema();
+        let mut writer = AsyncArrowWriter::try_new(&mut data, schema.clone(), None).unwrap();
+        writer
+            .append_key_value_metadata(super::KeyValue::new("padding".into(), "x".repeat(padding)));
+        writer
+            .write(&writer_test_batch(&schema, vec![1, 2], vec![10, 20]))
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+        data
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrades_after_a_split_footer_read() {
+        let data = Bytes::from(parquet_with_footer_padding(super::METADATA_SIZE_HINT).await);
+        let size = data.len() as u64;
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+        let mut cold =
+            super::ArrowFileReader::new(size, Arc::new(TrackingFileRead::new(data.clone())));
+        let expected = cold.get_metadata(Some(&options)).await.unwrap();
+        assert!(expected.offset_index().is_some());
+        let tracker = TrackingFileRead::new(data).with_cache_key("large-footer.parquet");
+        let mut reader = super::ArrowFileReader::new(size, Arc::new(tracker.clone()));
+        reader.get_metadata(None).await.unwrap();
+        assert_eq!(tracker.read_count(), 2);
+        tracker.reset();
+        assert_eq!(reader.get_metadata(Some(&options)).await.unwrap(), expected);
+        assert_eq!(tracker.read_count(), 1);
+        assert!(tracker.bytes_read() < super::METADATA_SIZE_HINT as u64);
+    }
+
+    async fn assert_invalid_index_range_rejected(past_footer_start: usize, padding: usize) {
+        use parquet::file::metadata::{FooterTail, ParquetMetaDataWriter};
+        use parquet::file::FOOTER_SIZE;
+
+        let mut data = parquet_with_footer_padding(padding).await;
+        let metadata = load_metadata_with_page_index(&data, false);
+        let tail = FooterTail::try_from(&data[data.len() - FOOTER_SIZE..]).unwrap();
+        let footer_start = data.len() - FOOTER_SIZE - tail.metadata_length();
+        data.truncate(footer_start);
+        let mut groups = metadata.row_groups().to_vec();
+        let mut columns = groups[0].columns().to_vec();
+        columns[0] = columns[0]
+            .clone()
+            .into_builder()
+            .set_offset_index_offset(Some((footer_start + past_footer_start) as i64))
+            .build()
+            .unwrap();
+        groups[0] = groups[0]
+            .clone()
+            .into_builder()
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+        let metadata = metadata
+            .as_ref()
+            .clone()
+            .into_builder()
+            .set_row_groups(groups)
+            .build();
+        ParquetMetaDataWriter::new(&mut data, &metadata)
+            .finish()
+            .unwrap();
+        let data = Bytes::from(data);
+        let file_size = data.len() as u64;
+        for policy in [PageIndexPolicy::Optional, PageIndexPolicy::Required] {
+            let options = super::ArrowReaderOptions::new().with_offset_index_policy(policy);
+            let cold = TrackingFileRead::new(data.clone());
+            let mut reader = super::ArrowFileReader::new(file_size, Arc::new(cold.clone()));
+            assert!(reader.get_metadata(Some(&options)).await.is_err());
+            assert_eq!(cold.read_count(), if padding == 0 { 1 } else { 2 });
+
+            let warm = TrackingFileRead::new(data.clone())
+                .with_cache_key(&format!("out-of-bounds-{policy:?}/data.parquet"));
+            let mut reader = super::ArrowFileReader::new(file_size, Arc::new(warm.clone()));
+            let footer = reader.get_metadata(None).await.unwrap();
+            warm.reset();
+            assert!(reader.get_metadata(Some(&options)).await.is_err());
+            assert_eq!(
+                warm.read_count(),
+                0,
+                "invalid index ranges must not reach storage"
+            );
+            assert!(Arc::ptr_eq(
+                &reader.get_metadata(None).await.unwrap(),
+                &footer
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_metadata_cache_upgrade_preserves_metadata_parsing_options() {
+        use super::ArrowReaderOptions;
+        use parquet::file::metadata::ParquetStatisticsPolicy;
+
+        let data =
+            Bytes::from(write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, true).await);
+        let schema = load_metadata_with_page_index(&data, false)
+            .file_metadata()
+            .schema_descr_ptr();
+        let custom_options = [
+            ArrowReaderOptions::new().with_parquet_schema(schema),
+            ArrowReaderOptions::new().with_encoding_stats_as_mask(false),
+            ArrowReaderOptions::new().with_encoding_stats_policy(ParquetStatisticsPolicy::SkipAll),
+            ArrowReaderOptions::new().with_column_stats_policy(ParquetStatisticsPolicy::SkipAll),
+            ArrowReaderOptions::new().with_size_stats_policy(ParquetStatisticsPolicy::SkipAll),
+        ];
+        for (index, custom) in custom_options.into_iter().enumerate() {
+            for custom_base in [false, true] {
+                let (base_options, options) = if custom_base {
+                    (custom.clone(), ArrowReaderOptions::new())
+                } else {
+                    (ArrowReaderOptions::new(), custom.clone())
+                };
+                let options = options.with_offset_index_policy(PageIndexPolicy::Optional);
+                let mut uncached = super::ArrowFileReader::new(
+                    data.len() as u64,
+                    Arc::new(TrackingFileRead::new(data.clone())),
+                );
+                let expected = uncached.get_metadata(Some(&options)).await.unwrap();
+                let tracker = TrackingFileRead::new(data.clone()).with_cache_key(&format!(
+                    "metadata-options-{index}-{custom_base}/data.parquet"
+                ));
+                let mut reader =
+                    super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
+                reader.get_metadata(Some(&base_options)).await.unwrap();
+                tracker.reset();
+                let actual = reader.get_metadata(Some(&options)).await.unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "option {index}, custom base {custom_base}"
+                );
+                assert_eq!(
+                    *tracker.ranges.lock().unwrap(),
+                    vec![0..data.len() as u64],
+                    "different footer parsing options must reload the footer"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn parquet_metadata_cache_reuses_metadata_across_readers() {
         let data = Bytes::from(
@@ -6377,116 +6873,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parquet_metadata_cache_shares_independently_created_contexts() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::parquet_metadata_cache_shares_independently_created_contexts",
-        ) {
-            return;
-        }
+    async fn parquet_alone_can_fill_the_format_budget() {
         let data = Bytes::from(
             write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
         );
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let mut trackers = Vec::new();
-        let mut metadata = Vec::new();
-        for _ in 0..40 {
-            let context = crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap();
-            let tracker = TrackingFileRead::new(data.clone())
-                .with_cache_key("process-sharing-test\0data.parquet")
-                .with_metadata_cache(context);
+        let probe = TrackingFileRead::new(data.clone());
+        let mut reader = super::ArrowFileReader::new(data.len() as u64, Arc::new(probe));
+        let bytes = super::parquet_footer_weight(&reader.get_metadata(None).await.unwrap());
+        let budget = 2 * super::FileMetadataCache::<super::FormatKey>::entry_weight(1, bytes);
+        let context = crate::io::FileFormatMetadataCacheContext::from_props(&HashMap::from([(
+            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_MAX_SIZE.into(),
+            budget.to_string(),
+        )]))
+        .unwrap();
+        let trackers = ["a", "b", "c"].map(|key| {
+            TrackingFileRead::new(data.clone())
+                .with_cache_key(key)
+                .with_metadata_cache(Arc::clone(&context))
+        });
+        for i in [0, 1, 0, 2, 0, 1] {
             let mut reader =
-                super::ArrowFileReader::new(data.len() as u64, Arc::new(tracker.clone()));
-            metadata.push(reader.get_metadata(None).await.unwrap());
-            trackers.push(tracker);
+                super::ArrowFileReader::new(data.len() as u64, Arc::new(trackers[i].clone()));
+            reader.get_metadata(None).await.unwrap();
         }
+        assert_eq!(context.metadata_cache().unwrap().retained_bytes(), budget);
         assert_eq!(
-            trackers
-                .iter()
-                .map(TrackingFileRead::read_count)
-                .sum::<usize>(),
-            40
+            trackers.each_ref().map(TrackingFileRead::read_count),
+            [1, 2, 1]
         );
-        assert!(trackers
-            .iter()
-            .skip(1)
-            .all(|reader| reader.bytes_read() == 1));
-        assert!(metadata
-            .iter()
-            .all(|value| Arc::ptr_eq(value, &metadata[0])));
-    }
-
-    #[tokio::test]
-    async fn shared_metadata_rejects_an_unauthorized_reader() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::shared_metadata_rejects_an_unauthorized_reader",
-        ) {
-            return;
-        }
-        struct DeniedReader(TrackingFileRead, bool, Arc<AtomicUsize>);
-        #[async_trait::async_trait]
-        impl crate::io::FileRead for DeniedReader {
-            async fn read(&self, _: std::ops::Range<u64>) -> crate::Result<Bytes> {
-                Err(crate::Error::from(opendal::Error::new(
-                    opendal::ErrorKind::PermissionDenied,
-                    "denied",
-                )))
-            }
-            async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-                self.2.fetch_add(1, AtomicOrdering::SeqCst);
-                if !self.1 {
-                    return Ok(false);
-                }
-                self.read(0..1).await?;
-                Ok(true)
-            }
-            fn cache_key(&self) -> Option<&str> {
-                self.0.cache_key()
-            }
-            fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-                self.0.file_format_metadata_cache()
-            }
-        }
-        let data = Bytes::from(
-            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
-        );
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let first = TrackingFileRead::new(data.clone())
-            .with_cache_key("authorization-test/data.parquet")
-            .with_metadata_cache(
-                crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            );
-        let mut allowed = super::ArrowFileReader::new(data.len() as u64, Arc::new(first));
-        allowed.get_metadata(None).await.unwrap();
-        let second = TrackingFileRead::new(data.clone())
-            .with_cache_key("authorization-test/data.parquet")
-            .with_metadata_cache(
-                crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap(),
-            );
-        for supports_check in [true, false] {
-            let checks = Arc::new(AtomicUsize::new(0));
-            let mut denied = super::ArrowFileReader::new(
-                data.len() as u64,
-                Arc::new(DeniedReader(second.clone(), supports_check, checks.clone())),
-            );
-            assert!(denied
-                .get_metadata(None)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("denied"));
-            assert_eq!(checks.load(AtomicOrdering::SeqCst), 1);
-        }
     }
 
     #[cfg(feature = "storage-fs")]
     #[tokio::test]
-    async fn parquet_metadata_cache_reuses_metadata_across_file_io_instances() {
+    async fn parquet_metadata_cache_isolates_independent_catalogs() {
+        let data = write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.parquet");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, &data).unwrap();
+        let open = || {
+            crate::io::FileIO::from_path(path)
+                .unwrap()
+                .build()
+                .unwrap()
+                .new_input(path)
+                .unwrap()
+        };
+        let size = data.len() as u64;
+        let mut first = super::ArrowFileReader::new(
+            size,
+            Arc::new(open().reader_with_size(size).await.unwrap()),
+        );
+        let metadata = first.get_metadata(None).await.unwrap();
+        let mut second = super::ArrowFileReader::new(
+            size,
+            Arc::new(open().reader_with_size(size).await.unwrap()),
+        );
+        assert!(!Arc::ptr_eq(
+            &metadata,
+            &second.get_metadata(None).await.unwrap()
+        ));
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[tokio::test]
+    async fn parquet_metadata_cache_reuses_metadata_within_one_context() {
         let data = Bytes::from(
             write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
         );
@@ -6519,146 +6970,6 @@ mod tests {
         let second_metadata = second_reader.get_metadata(None).await.unwrap();
 
         assert!(Arc::ptr_eq(&first_metadata, &second_metadata));
-    }
-
-    #[cfg(feature = "storage-memory")]
-    #[tokio::test]
-    async fn shared_metadata_separates_recycled_memory_storage_identities() {
-        if !crate::io::run_isolated_metadata_cache_test(
-            "arrow::format::parquet::tests::shared_metadata_separates_recycled_memory_storage_identities",
-        ) {
-            return;
-        }
-        use crate::io::FileRead;
-
-        struct RecycledMemoryReader {
-            inner: Arc<dyn FileRead>,
-            key: String,
-        }
-        impl RecycledMemoryReader {
-            fn new(inner: impl FileRead) -> Self {
-                let mut parts = inner.cache_key().unwrap().split('\0').collect::<Vec<_>>();
-                assert_eq!(parts.len(), 5);
-                assert_eq!(parts[1], "memory");
-                // Simulate OpenDAL reusing an address-based service name. Keep
-                // the real FileIO namespace, root and path; do not rely on malloc.
-                parts[2] = "recycled-memory-address";
-                let key = parts.join("\0");
-                Self {
-                    inner: Arc::new(inner),
-                    key,
-                }
-            }
-        }
-        #[async_trait::async_trait]
-        impl FileRead for RecycledMemoryReader {
-            async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
-                self.inner.read(range).await
-            }
-            async fn check_shared_metadata_access(&self) -> crate::Result<bool> {
-                self.inner.check_shared_metadata_access().await
-            }
-            fn cache_key(&self) -> Option<&str> {
-                Some(&self.key)
-            }
-            fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-                self.inner.file_format_metadata_cache()
-            }
-        }
-        fn parquet_data(name: &str, value: i32) -> Bytes {
-            let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-                name,
-                ArrowDataType::Int32,
-                false,
-            )]));
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int32Array::from(vec![value; 4]))],
-            )
-            .unwrap();
-            let mut data = Vec::new();
-            let mut writer = parquet::arrow::ArrowWriter::try_new(&mut data, schema, None).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-            Bytes::from(data)
-        }
-
-        let first_data = parquet_data("first", 1);
-        let second_data = parquet_data("other", 9);
-        assert_eq!(first_data.len(), second_data.len());
-        let props = HashMap::from([(
-            crate::common::CatalogOptions::FILE_FORMAT_METADATA_CACHE_SHARED.to_string(),
-            "true".to_string(),
-        )]);
-        let _keep_pool_alive =
-            crate::io::FileFormatMetadataCacheContext::from_props(&props).unwrap();
-        let path = "memory:/recycled-identity.parquet";
-        let first = FileIOBuilder::new("memory")
-            .with_props(props.clone())
-            .build()
-            .unwrap();
-        first
-            .new_output(path)
-            .unwrap()
-            .write(first_data.clone())
-            .await
-            .unwrap();
-        let mut reader = super::ArrowFileReader::new(
-            first_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                first.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        let first_metadata = reader.get_metadata(None).await.unwrap();
-        assert_eq!(
-            first_metadata
-                .file_metadata()
-                .schema_descr()
-                .column(0)
-                .name(),
-            "first"
-        );
-        let clone = first.clone();
-        let mut cloned_reader = super::ArrowFileReader::new(
-            first_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                clone.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        assert!(Arc::ptr_eq(
-            &first_metadata,
-            &cloned_reader.get_metadata(None).await.unwrap()
-        ));
-        drop(cloned_reader);
-        drop(clone);
-        drop(reader);
-        drop(first);
-
-        let second = FileIOBuilder::new("memory")
-            .with_props(props)
-            .build()
-            .unwrap();
-        second
-            .new_output(path)
-            .unwrap()
-            .write(second_data.clone())
-            .await
-            .unwrap();
-        let mut reader = super::ArrowFileReader::new(
-            second_data.len() as u64,
-            Arc::new(RecycledMemoryReader::new(
-                second.new_input(path).unwrap().reader().await.unwrap(),
-            )),
-        );
-        let metadata = reader.get_metadata(None).await.unwrap();
-        assert_eq!(
-            metadata.file_metadata().schema_descr().column(0).name(),
-            "other"
-        );
-        match metadata.row_group(0).column(0).statistics().unwrap() {
-            ParquetStatistics::Int32(stats) => assert_eq!(stats.min_opt(), Some(&9)),
-            _ => panic!("expected Int32 statistics"),
-        }
     }
 
     #[tokio::test]

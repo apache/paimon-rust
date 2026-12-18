@@ -39,20 +39,12 @@ enum PyIndexColumns {
     Columns(Vec<String>),
 }
 
-#[pyclass(
-    name = "GlobalIndexBuildPlan",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "GlobalIndexBuildPlan", module = "pypaimon_rust", frozen)]
 pub struct PyGlobalIndexBuildPlan {
     inner: GlobalIndexBuildPlan,
 }
 
-#[pyclass(
-    name = "GlobalIndexBuildShard",
-    module = "pypaimon_rust.datafusion",
-    frozen
-)]
+#[pyclass(name = "GlobalIndexBuildShard", module = "pypaimon_rust", frozen)]
 pub struct PyGlobalIndexBuildShard {
     inner: GlobalIndexBuildShard,
 }
@@ -125,7 +117,7 @@ build_plan_pickle!(PyGlobalIndexBuildShard, {
     }
 });
 
-#[pyclass(name = "GlobalIndexBuildBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "GlobalIndexBuildBuilder", module = "pypaimon_rust")]
 pub struct PyGlobalIndexBuildBuilder {
     table: Arc<Table>,
     columns: Option<PyIndexColumns>,
@@ -167,7 +159,7 @@ impl PyGlobalIndexBuildBuilder {
 }
 
 /// Parameter transport for metadata-only index drops; planning stays in core.
-#[pyclass(name = "GlobalIndexDropBuilder", module = "pypaimon_rust.datafusion")]
+#[pyclass(name = "GlobalIndexDropBuilder", module = "pypaimon_rust")]
 pub struct PyGlobalIndexDropBuilder {
     table: Arc<Table>,
     columns: Option<PyIndexColumns>,

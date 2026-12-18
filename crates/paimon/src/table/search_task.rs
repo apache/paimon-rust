@@ -240,7 +240,13 @@ impl SearchTask {
             .copy_with_resolved_schema(self.schema.clone(), &self.branch)?
             .copy_with_pinned_snapshot(self.snapshot.as_ref());
         let payload = match self.kind.as_str() {
+            "pk-vector-bucket" => {
+                super::pk_vector_read::execute_bucket(&pinned, &self.payload).await?
+            }
             "vector-index"
+            | "vector-range-index"
+            | "vector-range-index-centroid-bitmap"
+            | "vector-range-rows"
             | "vector-index-filtered"
             | "vector-index-centroid"
             | "vector-index-centroid-bitmap"

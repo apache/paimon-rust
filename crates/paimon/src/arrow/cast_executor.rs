@@ -389,7 +389,7 @@ impl CastExecutor {
     }
 }
 
-fn strict_cast(source: &ArrayRef, target: &ArrowType) -> crate::Result<ArrayRef> {
+pub(super) fn strict_cast(source: &ArrayRef, target: &ArrowType) -> crate::Result<ArrayRef> {
     arrow_cast::cast_with_options(
         source,
         target,
@@ -442,7 +442,7 @@ fn storage_error() -> crate::Error {
     }
 }
 
-fn timestamp_ticks(millis: i64, nanos: u32, target: &ArrowType) -> crate::Result<i64> {
+pub(super) fn timestamp_ticks(millis: i64, nanos: u32, target: &ArrowType) -> crate::Result<i64> {
     let ArrowType::Timestamp(unit, _) = target else {
         unreachable!()
     };

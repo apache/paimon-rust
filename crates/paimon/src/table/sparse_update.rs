@@ -104,7 +104,7 @@ impl WriteProjection {
                 if index.is_none()
                     && !field.data_type().is_nullable()
                     && defaults
-                        .value(field.name())
+                        .value(field.name())?
                         .is_none_or(|value| value.is_null(0))
                 {
                     return Err(Error::DataInvalid {
@@ -148,7 +148,7 @@ impl WriteProjection {
             let field = self.schema.field(position);
             let column = match index {
                 Some(index) => batch.column(*index).clone(),
-                None => match defaults.value(field.name()) {
+                None => match defaults.value(field.name())? {
                     Some(value) => arrow_select::take::take(
                         value.as_ref(),
                         default_indices.get_or_insert_with(|| UInt32Array::from(vec![0; rows])),

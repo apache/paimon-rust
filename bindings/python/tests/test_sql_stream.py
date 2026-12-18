@@ -18,7 +18,8 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.datafusion import RecordBatchReader, SQLContext, SQLOptions
+from pypaimon_rust import RecordBatchReader
+from pypaimon_rust.datafusion import SQLContext, SQLOptions
 
 
 @pytest.fixture

@@ -550,6 +550,7 @@ async fn branch_snapshot_and_combined_delta_use_independent_snapshot_histories()
     assert_eq!(metadata["commitKind"], serde_json::json!("APPEND"));
     metadata["id"] = serde_json::json!(2);
     metadata["baseManifestList"] = serde_json::json!(snapshot.delta_manifest_list());
+    metadata["baseManifestListSize"] = serde_json::json!(snapshot.delta_manifest_list_size());
     metadata["totalRecordCount"] = serde_json::json!(2);
     table
         .file_io()

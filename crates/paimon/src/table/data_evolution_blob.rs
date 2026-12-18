@@ -17,11 +17,16 @@
 
 //! Sparse Blob updates compatible with Java BlobFallbackRecordReader.
 
+use super::super::update_input::{cast_update_value, CastMode};
+use super::super::write_batch_normalize::{
+    blob_input_field, is_blob_map_pair_list, normalize_blob_update_field,
+};
 use super::{matched_column, FileRowRange};
 use crate::spec::{CoreOptions, DataField, DataFileMeta};
 use crate::table::Table;
 use crate::Result;
 use arrow_array::RecordBatch;
+use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -146,13 +151,29 @@ pub(super) fn delta_batch(
     } else {
         row_count
     };
-    let target = update_arrow_type(field, batches)?;
-    let mut arrays = vec![arrow_array::new_null_array(&target, 1)];
-    for batch in batches {
-        arrays.push(super::super::update_input::cast_update_value(
-            &matched_column(batch, field.name())?,
-            &target,
-            super::super::update_input::CastMode::RowUpdate,
+    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(field))?;
+    let inputs = batches
+        .iter()
+        .map(|batch| matched_column(batch, field.name()))
+        .collect::<Result<Vec<_>>>()?;
+    // One layout for interleave, including mixed Arrow and row updates.
+    let declared = schema.field(0);
+    let target = blob_input_field(declared, field.data_type(), &inputs);
+    let mut arrays = vec![arrow_array::new_null_array(target.data_type(), 1)];
+    for mut input in inputs {
+        if matches!(declared.data_type(), DataType::Map(..)) {
+            if is_blob_map_pair_list(&input) {
+                input = normalize_blob_update_field(&input, &target)?.1;
+            } else if matches!(target.data_type(), DataType::List(_)) {
+                // Preserve MAP constructor and validation rules before changing
+                // layout. A direct ROW cast can fill unmatched field names with NULL.
+                input = cast_update_value(&input, declared.data_type(), CastMode::RowUpdate)?;
+            }
+        }
+        arrays.push(cast_update_value(
+            &input,
+            target.data_type(),
+            CastMode::RowUpdate,
         )?);
     }
     let mut indices = vec![(0, 0); length];
@@ -198,13 +219,8 @@ pub(super) fn delta_batch(
     })?;
     // Unchanged positions are NULL in Arrow and placeholders on disk, even
     // for a non-nullable logical Blob column.
-    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(field))?;
     let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-        vec![schema
-            .field(0)
-            .clone()
-            .with_data_type(target)
-            .with_nullable(true)],
+        vec![target.with_nullable(true)],
         schema.metadata().clone(),
     ));
     let batch =
@@ -216,30 +232,4 @@ pub(super) fn delta_batch(
         batch,
         has_baseline.then(|| matches.iter().map(|(offset, _, _)| *offset).collect()),
     ))
-}
-
-/// Preserve Java's nullable map keys through a list of key/value structs.
-/// This representation is used only by the row-aware Blob update transport.
-fn update_arrow_type(field: &DataField, batches: &[RecordBatch]) -> Result<arrow_schema::DataType> {
-    use arrow_schema::DataType;
-    let target = crate::arrow::paimon_type_to_arrow(field.data_type())?;
-    let DataType::Map(_, _) = &target else {
-        return Ok(target);
-    };
-    let list_input = batches
-        .iter()
-        .map(|batch| matched_column(batch, field.name()))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .any(|array| {
-            matches!(array.data_type(), DataType::List(entry)
-            if matches!(entry.data_type(), DataType::Struct(fields) if fields.len() == 2))
-        });
-    if !list_input {
-        return Ok(target);
-    }
-    Ok(
-        super::super::write_batch_normalize::blob_map_row_type(&target)
-            .expect("logical Blob maps have key/value entries"),
-    )
 }

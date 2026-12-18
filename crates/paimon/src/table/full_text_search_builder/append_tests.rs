@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Non-data-evolution append search uses real Parquet data and global indexes.
+//! Full-text search on row-tracked append tables without data evolution.
 
 use super::*;
 use crate::deletion_vector::DeletionVector;
@@ -237,6 +237,43 @@ async fn delete_row(table: &Table, row_id: i64) {
 }
 
 #[tokio::test]
+async fn full_text_build_keeps_deleted_row_ids_in_partial_and_fully_deleted_shards() {
+    for table in [append_table(false), new_table(false)] {
+        let table = table.copy_with_options(HashMap::from([
+            ("deletion-vectors.enabled".into(), "true".into()),
+            ("full-text-index.search-mode".into(), "fast".into()),
+        ]));
+        append(&table, 0, 4).await;
+        append(&table, 4, 1).await;
+        delete_row(&table, 1).await;
+        delete_row(&table, 4).await;
+        let messages = table
+            .new_global_index_build_builder()
+            .with_index_type("full-text")
+            .with_index_column("text")
+            .build()
+            .await
+            .unwrap();
+        let mut shards = messages
+            .iter()
+            .flat_map(|message| &message.new_index_files)
+            .map(|file| {
+                let meta = file.global_index_meta.as_ref().unwrap();
+                (meta.row_range_start, meta.row_range_end, file.row_count)
+            })
+            .collect::<Vec<_>>();
+        shards.sort_unstable();
+        assert_eq!(shards, [(0, 3, 4), (4, 4, 1)]);
+        TableCommit::new(table.clone(), "build".into())
+            .commit(messages)
+            .await
+            .unwrap();
+        // Row 3 has no document. Row 2 keeps its original position after the gap.
+        assert_eq!(ids(query(&table).execute().await.unwrap()), vec![0, 2]);
+    }
+}
+
+#[tokio::test]
 async fn deletion_vectors_filter_exact_index_hits_before_top_k_and_pin_snapshot() {
     let table = append_table(false);
     append(&table, 0, 4).await;
@@ -339,18 +376,46 @@ async fn empty_filtered_plans_stay_empty_after_index_build() {
 }
 
 #[tokio::test]
+async fn append_filters_cover_indexed_and_unindexed_rows_across_formats() {
+    for format in ["parquet", "orc", "avro", "row", "mosaic", "vortex"] {
+        if format == "vortex" && !cfg!(feature = "vortex") {
+            continue;
+        }
+        let table = append_table(false).copy_with_options(HashMap::from([
+            ("file.format".into(), format.into()),
+            ("scalar-index.search-mode".into(), "full".into()),
+        ]));
+        append(&table, 0, 4).await;
+        index(&table, "full-text", "text").await;
+        // Only the first four rows are indexed. Row 3 has a null document.
+        append(&table, 4, 4).await;
+        for (mode, expected) in [
+            ("fast", vec![1]),
+            ("full", vec![1, 5, 7]),
+            ("detail", vec![1, 5, 7]),
+        ] {
+            let view = table.copy_with_options(HashMap::from([(
+                "full-text-index.search-mode".into(),
+                mode.into(),
+            )]));
+            assert_eq!(
+                ids(query(&view)
+                    .with_filter(keep_filter(&view))
+                    .execute()
+                    .await
+                    .unwrap()),
+                expected,
+                "format={format}, mode={mode}",
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn unsupported_append_filter_combinations_fail_before_empty_snapshot() {
     let table = append_table(false);
     for (option, value, expected) in [
-        (
-            "row-tracking.enabled",
-            "false",
-            "row-tracked Parquet append",
-        ),
-        ("file.format", "orc", "row-tracked Parquet append"),
-        ("file.format", "avro", "row-tracked Parquet append"),
-        ("full-text-index.search-mode", "full", "FAST"),
-        ("full-text-index.search-mode", "detail", "FAST"),
+        ("row-tracking.enabled", "false", "row-tracked append"),
         ("query-auth.enabled", "true", "query"),
     ] {
         let table = table.copy_with_options(HashMap::from([(option.into(), value.into())]));
@@ -384,5 +449,5 @@ async fn unsupported_append_filter_combinations_fail_before_empty_snapshot() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("row-tracked Parquet append"));
+        .contains("row-tracked append"));
 }

@@ -51,6 +51,13 @@ pub(crate) fn supports_cast(source: &DataType, target: &DataType, allow_explicit
         // A compatible Arrow storage type alone cannot change the meaning of WKB.
         let compatible = |from, to| supports_cast(from, to, allow_explicit);
         return match (source, target) {
+            // Java resolves the enclosing string cast before visiting any
+            // children. A null spatial child never invokes a scalar cast.
+            (DataType::Array(_) | DataType::Map(_) | DataType::Row(_), t)
+                if allow_explicit && is_character_string(t) =>
+            {
+                true
+            }
             (DataType::Array(a), DataType::Array(b)) => {
                 compatible(a.element_type(), b.element_type())
             }

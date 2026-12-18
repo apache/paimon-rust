@@ -53,6 +53,15 @@ use std::sync::Arc;
 #[path = "data_evolution_blob.rs"]
 mod blob_updates;
 
+/// Both sides of a rewrite must retain inline BLOB references, including
+/// views whose upstream value is currently null.
+pub(super) fn rewrite_read_table(table: &Table) -> Table {
+    table.copy_with_options(HashMap::from([
+        ("blob-as-descriptor".into(), "true".into()),
+        ("blob-view.resolve.enabled".into(), "false".into()),
+    ]))
+}
+
 /// Engine-agnostic writer for partial-column updates via `_ROW_ID`.
 ///
 /// Usage:
@@ -73,6 +82,7 @@ pub struct DataEvolutionWriter {
     read_snapshot_id: Option<i64>,
     update_columns: Vec<String>,
     write_fields: Vec<DataField>,
+    projected_input: Option<Vec<String>>,
     matched_batches: Vec<RecordBatch>,
     matched_batch_groups: Vec<usize>,
     next_group_id: usize,
@@ -164,11 +174,29 @@ impl DataEvolutionWriter {
             read_snapshot_id: None,
             update_columns,
             write_fields,
+            projected_input: None,
             matched_batches: Vec::new(),
             matched_batch_groups: Vec::new(),
             next_group_id: 1,
             blob_uri_reader_factory: None,
         })
+    }
+
+    /// A staged file contains projected ROW arrays, including their null
+    /// bitmaps, while a user assignment supplies individual dotted paths.
+    pub(super) fn use_projected_input(&mut self) {
+        self.projected_input = Some(
+            self.write_fields
+                .iter()
+                .map(|field| field.name().to_owned())
+                .collect(),
+        );
+    }
+
+    fn input_columns(&self) -> &[String] {
+        self.projected_input
+            .as_deref()
+            .unwrap_or(&self.update_columns)
     }
 
     pub(super) fn with_blob_uri_reader_factory(
@@ -276,7 +304,7 @@ impl DataEvolutionWriter {
             .map(super::update_input::normalize_row_ids)
             .collect::<Result<Vec<_>>>()?;
         for batch in &batches {
-            validate_update_columns(batch, &self.update_columns)?;
+            validate_update_columns(batch, self.input_columns())?;
         }
         let group_id = self.next_group_id;
         self.next_group_id += 1;
@@ -322,13 +350,7 @@ impl DataEvolutionWriter {
         if self.matched_batches.is_empty() {
             return Ok(Vec::new());
         }
-        // Rewriting an inline Blob column must preserve references for rows
-        // without an update. Resolving them would replace descriptors with
-        // payload bytes and unnecessarily require the external files to exist.
-        let read_table = index.read_table.copy_with_options(HashMap::from([
-            ("blob-as-descriptor".to_string(), "true".to_string()),
-            ("blob-view.resolve.enabled".to_string(), "false".to_string()),
-        ]));
+        let read_table = rewrite_read_table(&index.read_table);
         let file_index = &index.files;
         if file_index.is_empty() {
             return Err(crate::Error::DataInvalid {
@@ -400,12 +422,19 @@ impl DataEvolutionWriter {
                 }
 
                 // Read original columns from the entire file group (base + partial-column files).
-                let mut col_refs: Vec<&str> = normal_fields.iter().map(DataField::name).collect();
                 // Anchor row counts even when all ordinary SET columns were
                 // added after the original files were written.
-                col_refs.push("_ROW_ID");
                 let mut rb = read_table.new_read_builder();
-                rb.with_projection(&col_refs)?;
+                if self.projected_input.is_some() {
+                    let mut fields = normal_fields.clone();
+                    fields.push(crate::spec::row_id_data_field());
+                    rb.with_read_type(fields);
+                } else {
+                    let mut col_refs: Vec<&str> =
+                        normal_fields.iter().map(DataField::name).collect();
+                    col_refs.push("_ROW_ID");
+                    rb.with_projection(&col_refs)?;
+                }
                 rb.with_row_ranges(vec![RowRange::new(
                     file_range.first_row_id,
                     file_range.last_row_id,
@@ -460,7 +489,7 @@ impl DataEvolutionWriter {
                             field,
                             field.name(),
                             original_batch.column(index),
-                            &self.update_columns,
+                            self.input_columns(),
                             &self.matched_batches,
                             &sorted_matches,
                         )
@@ -475,6 +504,15 @@ impl DataEvolutionWriter {
                         }
                     })?;
 
+                // Staging can copy untouched rows. Conflict recovery re-encodes
+                // the staged values too, possibly in a different file format.
+                if self.projected_input.is_some() || sorted_matches.len() < row_count {
+                    crate::arrow::format::text::validate_rewrite(
+                        &updated_batch,
+                        &normal_fields,
+                        self.table.schema().options(),
+                    )?;
+                }
                 writer
                     .write_partial_batch(
                         file_range.partition.clone(),
@@ -617,11 +655,11 @@ impl DataEvolutionDeleteWriter {
             let files = split
                 .data_files()
                 .iter()
-                .filter(|file| file.first_row_id.is_some())
+                .filter(|file| file.first_row_id.is_some() && is_data_evolution_normal_file(file))
                 .cloned()
                 .collect::<Vec<_>>();
 
-            for group in group_by_normal_row_id(files) {
+            for group in group_by_overlapping_row_id(files) {
                 let anchor = data_evolution_anchor_file(&group)?;
                 let first_row_id =
                     anchor
@@ -930,12 +968,7 @@ fn apply_field_updates(
     matches: &[(usize, usize, usize)],
 ) -> Result<ArrayRef> {
     if update_columns.iter().any(|column| column == path) {
-        let updated = interleave_updated_leaf(path, original, matched_batches, matches)?;
-        // Readers allow runtime NULLs and relax nested field nullability.
-        // Restore the declared write layout, validating only visible children,
-        // before constructing a partial-column file with the table schema.
-        let target = crate::arrow::paimon_type_to_arrow(write_field.data_type())?;
-        return super::write_batch_normalize::normalize_write_array(&updated, &target);
+        return interleave_updated_leaf(path, original, matched_batches, matches);
     }
 
     let DataType::Row(row) = write_field.data_type() else {
@@ -1111,23 +1144,17 @@ impl RowIdFileIndex {
                 .cloned()
                 .collect();
 
-            let groups = group_by_normal_row_id(all_files);
-            for group in groups {
-                // Compute the overall row_id range for this group.
-                // The base file has the widest range; partial-column files share it.
-                let normal = group
-                    .iter()
-                    .filter(|file| is_data_evolution_normal_file(file))
-                    .collect::<Vec<_>>();
-                let first_row_id = normal.iter().filter_map(|f| f.first_row_id).min().unwrap();
-                let last_row_id = group
-                    .iter()
-                    .filter(|file| is_data_evolution_normal_file(file))
-                    .filter_map(|f| f.row_id_range().map(|(_, end)| end))
-                    .max()
-                    .unwrap();
-                // The actual row count is the max among the group (base file's count).
-                let row_count = normal.iter().map(|f| f.row_count).max().unwrap();
+            for group in group_by_normal_row_id(all_files) {
+                // Every normal version covers the same rows. Dedicated files
+                // may extend beyond this group and never determine its bounds.
+                let (first_row_id, last_row_id) =
+                    group[0]
+                        .row_id_range()
+                        .ok_or_else(|| crate::Error::DataInvalid {
+                            message: format!("Invalid row range for {}", group[0].file_name),
+                            source: None,
+                        })?;
+                let row_count = group[0].row_count;
 
                 file_index.push(FileRowRange {
                     first_row_id,
@@ -1310,16 +1337,9 @@ pub(super) fn group_by_normal_row_id(files: Vec<DataFileMeta>) -> Vec<Vec<DataFi
     group_by_overlapping_row_id(normal)
         .into_iter()
         .map(|mut group| {
-            let first = group
-                .iter()
-                .filter_map(|file| file.first_row_id)
-                .min()
-                .unwrap();
-            let last = group
-                .iter()
-                .filter_map(|file| file.row_id_range().map(|(_, last)| last))
-                .max()
-                .unwrap();
+            let Some((first, last)) = group[0].row_id_range() else {
+                return group;
+            };
             group.extend(
                 dedicated
                     .iter()
@@ -1933,7 +1953,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_row_updates_restore_declared_child_nullability() {
+    fn whole_row_updates_observe_declared_child_nullability() {
         let write_field = DataField::new(
             0,
             "value".into(),
@@ -1951,7 +1971,11 @@ mod tests {
                 validity.map(NullBuffer::from),
             ))
         };
-        let original = row(vec![Some("old"), Some("keep")], None::<Vec<bool>>);
+        let original: ArrayRef = Arc::new(StructArray::new(
+            vec![arrow_schema::Field::new("text", ArrowDataType::Utf8, false)].into(),
+            vec![Arc::new(StringArray::from(vec!["old", "keep"]))],
+            None,
+        ));
         let updates = RecordBatch::try_from_iter([
             (
                 "_ROW_ID",
@@ -1985,8 +2009,7 @@ mod tests {
                 .value(1),
             "中文"
         );
-        // Required children are enforced for a visible ROW, including when
-        // Arrow's runtime read type had relaxed their nullability.
+        // Only a NULL parent may mask a NULL in a required child.
         let invalid = RecordBatch::try_from_iter([
             ("_ROW_ID", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
             ("value", row(vec![None], None::<Vec<bool>>)),
@@ -2935,26 +2958,15 @@ mod tests {
         );
         let separate = make_test_file_meta("separate.parquet", 50, Some(200), 1, None);
 
-        let groups = group_by_overlapping_row_id(vec![base, partial1, partial2, separate]);
+        let groups = group_by_normal_row_id(vec![base, partial1, partial2, separate]);
 
         // Should produce 2 groups: [base, partial1, partial2] and [separate]
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].len(), 3);
         assert_eq!(groups[1].len(), 1);
 
-        // Build FileRowRange from first group
-        let group = &groups[0];
-        let first_row_id = group.iter().filter_map(|f| f.first_row_id).min().unwrap();
-        let last_row_id = group
-            .iter()
-            .filter_map(|f| f.row_id_range().map(|(_, end)| end))
-            .max()
-            .unwrap();
-        let row_count = group.iter().map(|f| f.row_count).max().unwrap();
-
-        assert_eq!(first_row_id, 0);
-        assert_eq!(last_row_id, 99);
-        assert_eq!(row_count, 100);
+        assert_eq!(groups[0][0].row_id_range(), Some((0, 99)));
+        assert_eq!(groups[1][0].row_id_range(), Some((200, 249)));
     }
 
     #[test]
@@ -2963,11 +2975,14 @@ mod tests {
             make_test_file_meta("first.parquet", 2, Some(0), 1, None),
             make_test_file_meta("second.parquet", 2, Some(4), 1, None),
             make_test_file_meta("payload.blob", 8, Some(0), 1, Some(vec!["payload".into()])),
+            make_test_file_meta("v.vector.parquet", 3, Some(1), 1, Some(vec!["v".into()])),
             make_test_file_meta("other.blob", 1, Some(10), 1, Some(vec!["payload".into()])),
         ]);
         assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(groups[0][2].file_name, "v.vector.parquet");
+        assert_eq!(groups[1].len(), 2);
         for (group, expected) in groups.iter().zip([(0, 1), (4, 5)]) {
-            assert_eq!(group.len(), 2);
             assert_eq!(
                 data_evolution_anchor_file(group).unwrap().row_id_range(),
                 Some(expected)

@@ -54,6 +54,10 @@ use futures::{stream, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod scheduled;
+#[cfg(any(feature = "internal-api", test))]
+pub(super) use scheduled::execute_bucket;
+
 pub(super) struct PkVectorSearchBatch {
     pub(super) candidates: Vec<Vec<PkVectorCandidate>>,
     pub(super) source_splits: Vec<PkVectorSearchSplit>,
@@ -67,7 +71,7 @@ pub(super) struct PkVectorRead {
     filter: Option<Predicate>,
     vector_column: String,
     queries: Vec<Vec<f32>>,
-    limit: usize,
+    target: crate::vector_search::VectorSearchTarget,
     expected_distance_metric: Option<String>,
 }
 
@@ -84,7 +88,7 @@ impl PkVectorRead {
         filter: Option<&Predicate>,
         vector_column: &str,
         queries: &[&[f32]],
-        limit: usize,
+        target: impl Into<crate::vector_search::VectorSearchTarget>,
     ) -> Self {
         Self {
             table: table.clone(),
@@ -92,7 +96,7 @@ impl PkVectorRead {
             filter: filter.cloned(),
             vector_column: vector_column.to_string(),
             queries: queries.iter().map(|query| query.to_vec()).collect(),
-            limit,
+            target: target.into(),
             expected_distance_metric: None,
         }
     }
@@ -101,6 +105,14 @@ impl PkVectorRead {
     pub(super) async fn search(
         &self,
         plan: PkVectorScanPlan,
+    ) -> crate::Result<PkVectorSearchBatch> {
+        self.search_impl(plan, None).await
+    }
+
+    async fn search_impl(
+        &self,
+        plan: PkVectorScanPlan,
+        scheduled: Option<(&dyn super::SearchTaskExecutor, &[super::SearchScanSplit])>,
     ) -> crate::Result<PkVectorSearchBatch> {
         let core = CoreOptions::new(self.table.schema().options());
         let queries: Vec<&[f32]> = self.queries.iter().map(Vec::as_slice).collect();
@@ -125,56 +137,74 @@ impl PkVectorRead {
             self.filter.as_ref(),
             &self.vector_column,
             &queries,
-            self.limit,
+            self.target,
             metadata_type,
         )?;
-        // The payload's training metric governs ANN scores, raw fallback and
-        // refinement. Schema/query options cannot reinterpret an existing index.
-        // One payload establishes the metric; the search scorer validates every
-        // other payload against it without serializing extra remote header reads.
+        // The native index scores Top-K with its training metric. Keep it
+        // separate from Java's table metric and check every segment against
+        // the first non-empty payload, including across scheduled buckets.
         if let Some(segment) = plan
             .splits
             .iter()
             .flat_map(|split| &split.ann_segments)
             .find(|segment| segment.row_count > 0)
         {
-            let metric = VectorSearchMetric::from_vindex(
+            params.index_metric = VectorSearchMetric::from_vindex(
                 read_vector_index_header(self.table.file_io(), &segment.path, segment.file_size)
                     .await?
                     .metric,
             );
-            params.metric = metric;
-            params.vector_options.metric = metric.as_str().into();
+            // Range bounds apply to native distances, not converted scores.
+            if params.distance_range.is_some() {
+                verify_segment_metric(params.table_metric, params.index_metric)?;
+            }
         }
         if let Some(expected) = &self.expected_distance_metric {
             let expected = VectorSearchMetric::parse(expected)?;
-            if expected != params.metric {
+            if expected != params.index_metric {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
                         "Vector search metric mismatch: query expects {}, but index uses {}",
                         expected.as_str(),
-                        params.metric.as_str()
+                        params.index_metric.as_str()
                     ),
                     source: None,
                 });
             }
         }
-        let candidates = search_pk_candidates_batch_with_plan(
+        let searches = match scheduled {
+            Some((executor, sources)) => {
+                self.search_buckets(executor, sources, &plan, &params)
+                    .await?
+            }
+            None => {
+                search_pk_raw_candidates_batch_with_plan(
+                    &self.table,
+                    self.filter.as_ref(),
+                    &core,
+                    &self.vector_column,
+                    &queries,
+                    self.target.limit,
+                    &plan,
+                    &params,
+                )
+                .await?
+            }
+        };
+        let candidates = finish_searches(
             &self.table,
-            self.filter.as_ref(),
-            &core,
-            &self.vector_column,
             &queries,
-            self.limit,
+            self.target.limit,
             &plan,
             &params,
+            searches,
         )
         .await?;
         Ok(PkVectorSearchBatch {
             candidates,
             source_splits: plan.splits,
             snapshot_id: plan.snapshot_id,
-            metric: params.metric,
+            metric: params.table_metric,
         })
     }
 }
@@ -183,7 +213,21 @@ impl Read for PkVectorRead {
     type Plan = PkVectorScanPlan;
 
     async fn read(&self, plan: PkVectorScanPlan) -> crate::Result<Vec<GlobalIndexResult>> {
-        let result = self.search(plan).await?;
+        self.materialize(self.search(plan).await?)
+    }
+}
+
+impl PkVectorRead {
+    pub(super) async fn read_scheduled(
+        &self,
+        plan: PkVectorScanPlan,
+        sources: &[super::SearchScanSplit],
+        executor: &dyn super::SearchTaskExecutor,
+    ) -> crate::Result<Vec<GlobalIndexResult>> {
+        self.materialize(self.search_impl(plan, Some((executor, sources))).await?)
+    }
+
+    fn materialize(&self, result: PkVectorSearchBatch) -> crate::Result<Vec<GlobalIndexResult>> {
         let table = Arc::new(self.table.clone());
         result
             .candidates
@@ -339,12 +383,14 @@ async fn search_pk_raw_candidates_batch_with_plan(
             .collect());
     }
 
-    let metric = params.metric;
+    let metric = params.table_metric;
+    let index_metric = params.index_metric;
     let concurrency = params.concurrency;
     let index_type = params.vector_options.index_type.as_deref().unwrap_or("");
     let vector_field = params.vector_field.clone();
     let skip_exact_fallback = params.skip_exact_fallback;
     let indexed_limit = params.indexed_limit;
+    let distance_range = params.distance_range;
 
     // All valid segments use the format selected from the captured plan. An empty plan returns
     // above before opening readers or resolving concurrency limits.
@@ -424,16 +470,42 @@ async fn search_pk_raw_candidates_batch_with_plan(
                     let range_io_stats = source.range_io_stats();
                     let mut reader = VindexVectorGlobalIndexReader::new(io_meta, options.clone())
                         .with_batch_index_parallelism(batch_index_parallelism);
-                    let results = reader.visit_batch_vector_search_validated(
-                        searches,
+                    reader.load_validated(
                         |_| Ok(source),
                         |metadata| {
                             verify_segment_metric(
-                                metric,
+                                index_metric,
                                 VectorSearchMetric::from_vindex(metadata.metric),
                             )
                         },
                     )?;
+                    let results = match distance_range {
+                        Some(range) => {
+                            // Ordinals concatenate source files. Keep the same
+                            // file-name/position tie break as the bucket heap.
+                            let mut end = 0u64;
+                            let files = segment
+                                .source_meta
+                                .source_files()
+                                .iter()
+                                .map(|file| {
+                                    end += file.row_count() as u64;
+                                    (end, file.file_name())
+                                })
+                                .collect::<Vec<_>>();
+                            let file_name = |id| {
+                                files
+                                    .get(files.partition_point(|&(end, _)| end <= id))
+                                    .map(|(_, name)| *name)
+                            };
+                            reader.search_loaded_range_distances(searches, range, |a, b| {
+                                a.1.total_cmp(&b.1)
+                                    .then_with(|| file_name(a.0).cmp(&file_name(b.0)))
+                                    .then_with(|| a.0.cmp(&b.0))
+                            })?
+                        }
+                        None => reader.search_loaded_batch(searches, None)?,
+                    };
                     if let Some(stats) = range_io_stats {
                         log_vindex_range_io_stats(&segment.path, searches.len(), &stats);
                     }
@@ -449,9 +521,10 @@ async fn search_pk_raw_candidates_batch_with_plan(
             }
         },
     );
-    let ann_searcher: Arc<dyn PkVectorAnnSearcher> = Arc::new(VindexAnnSearcher::new_with_source(
-        field_name, scorer, loader,
-    ));
+    let ann_searcher: Arc<dyn PkVectorAnnSearcher> = Arc::new(
+        VindexAnnSearcher::new_with_source(field_name, scorer, loader)
+            .with_distance_range(distance_range),
+    );
 
     // Resolve data predicates before recall so both ANN and exact Top-K honor
     // them. Partition-only predicates were already applied by the scan. The
@@ -467,6 +540,7 @@ async fn search_pk_raw_candidates_batch_with_plan(
     // per-query bounded heaps (all queries share one stream).
     let reader_for_factory = reader.clone();
     let vector_field_for_factory = vector_field.clone();
+    let dimension = params.dimension;
     // The plan's own per-file selection, so an exact fallback reads only the rows an
     // engine-supplied split allows. `is_excluded` still rejects on top of it, but it
     // cannot un-read a row.
@@ -495,14 +569,22 @@ async fn search_pk_raw_candidates_batch_with_plan(
                     .cloned()
             });
             Box::pin(async move {
-                let factory = DataFilePkVectorReaderFactory::new(reader, data_split, vector_field)?;
+                let dimension = dimension.ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!("Missing PK vector dimension for '{}'", vector_field.name()),
+                    source: None,
+                })?;
+                let factory =
+                    DataFilePkVectorReaderFactory::new(reader, data_split, vector_field, dimension);
                 let query_refs: Vec<&[f32]> = owned_queries.iter().map(|q| q.as_slice()).collect();
                 factory
                     .search_file(
                         &active,
                         &query_refs,
                         metric,
-                        exact_limit,
+                        crate::vector_search::VectorSearchTarget {
+                            limit: exact_limit,
+                            range: distance_range,
+                        },
                         is_excluded,
                         allowed_rows.as_deref(),
                     )
@@ -543,22 +625,15 @@ async fn search_pk_raw_candidates_batch_with_plan(
 /// per query: the raw layer above, followed by the optional exact rerank of the
 /// approximate candidates and the merge with the exact-fallback candidates.
 #[allow(clippy::too_many_arguments)]
-async fn search_pk_candidates_batch_with_plan(
+async fn finish_searches(
     table: &Table,
-    filter: Option<&Predicate>,
-    core: &CoreOptions<'_>,
-    pk_col: &str,
     queries: &[&[f32]],
     limit: usize,
     plan: &PkVectorScanPlan,
     params: &PkVectorSearchParams,
+    searches: Vec<OrchestratorSearchResult>,
 ) -> crate::Result<Vec<Vec<PkVectorCandidate>>> {
-    let searches = search_pk_raw_candidates_batch_with_plan(
-        table, filter, core, pk_col, queries, limit, plan, params,
-    )
-    .await?;
-
-    let metric = params.metric;
+    let metric = params.table_metric;
     let refine_factor = params.refine_factor;
     let vector_field = params.vector_field.clone();
 
@@ -568,6 +643,11 @@ async fn search_pk_candidates_batch_with_plan(
     // best-first list bounded to the caller's limit. With no refine factor the
     // rerank is a plain merge, byte-identical to the no-rerank path. Each query
     // reranks its OWN indexed candidates.
+    if searches.len() != queries.len() {
+        return Err(super::search_task::invalid(
+            "Primary-key vector batch result count does not match query count",
+        ));
+    }
     let mut per_query_candidates = Vec::with_capacity(searches.len());
     for (query_index, search) in searches.into_iter().enumerate() {
         let query_vector = queries[query_index];

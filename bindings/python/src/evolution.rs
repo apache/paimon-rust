@@ -48,12 +48,12 @@ fn cast_array_for_schema_evolution(
     Ok(output.to_data().to_pyarrow(py)?.unbind())
 }
 
-/// Transport the core runtime schema; Python does not duplicate read nullability.
+/// Use the same declared Arrow fields as the Rust reader and writer.
 #[pyfunction]
 fn read_arrow_schema(py: Python<'_>, fields: &str) -> PyResult<Py<PyAny>> {
     let fields: Vec<DataField> = serde_json::from_str(fields)
         .map_err(|error| PyValueError::new_err(format!("Invalid Paimon fields: {error}")))?;
-    let schema = paimon::arrow::build_read_arrow_schema(&fields).map_err(to_py_err)?;
+    let schema = paimon::arrow::build_target_arrow_schema(&fields).map_err(to_py_err)?;
     Ok(schema.as_ref().to_pyarrow(py)?.unbind())
 }
 
