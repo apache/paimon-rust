@@ -48,6 +48,18 @@ impl PyTable {
         Self { inner }
     }
 
+    fn path_file_io(location: &str, options: Option<&Bound<'_, PyDict>>) -> PyResult<FileIO> {
+        let properties = complete_storage_options(
+            options
+                .map(crate::read::extract_options)
+                .transpose()?
+                .unwrap_or_default(),
+        );
+        FileIO::from_path(location)
+            .and_then(|builder| builder.with_props(properties).build())
+            .map_err(to_py_err)
+    }
+
     fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
         paimon::table::internal::schema_manager_for_branch(&self.inner, branch).map_err(to_py_err)
     }
@@ -103,6 +115,29 @@ impl PyTable {
         Ok(pyo3::types::PyBytes::new(py, &result))
     }
 
+    /// Load the latest persisted schema and retain its FileIO for subsequent reads and writes.
+    #[staticmethod]
+    #[pyo3(signature = (location, *, options=None))]
+    fn from_path(
+        py: Python<'_>,
+        location: String,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let file_io = Self::path_file_io(&location, options)?;
+        let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
+        let schema = execute(py, schemas.latest())?
+            .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
+        let table = paimon::table::Table::from_resolved_schema(
+            file_io,
+            Identifier::new("default", "table"),
+            location,
+            Arc::unwrap_or_clone(schema),
+            paimon::catalog::DEFAULT_MAIN_BRANCH,
+        )
+        .map_err(to_py_err)?;
+        Ok(Self::new(Arc::new(table)))
+    }
+
     /// Construct a filesystem table from a Java-format TableSchema JSON document.
     ///
     /// Preserves the caller's resolved schema and complete table options without
@@ -123,15 +158,7 @@ impl PyTable {
             resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let properties = complete_storage_options(
-            options
-                .map(crate::read::extract_options)
-                .transpose()?
-                .unwrap_or_default(),
-        );
-        let file_io = FileIO::from_path(&location)
-            .and_then(|builder| builder.with_props(properties).build())
-            .map_err(to_py_err)?;
+        let file_io = Self::path_file_io(&location, options)?;
         let table = paimon::table::Table::from_resolved_schema(
             file_io, identifier, location, schema, branch,
         )
