@@ -158,6 +158,11 @@ contains a NULL key. The map itself and its values can be NULL when allowed
 by the schema. MULTISET counts are non-null `Int32` values.
 Row, Avro, and Parquet retain their Java-compatible file encodings.
 
+Dedicated `MAP<K, BLOB>` files also accept row writes and row-ID updates as
+lists of key/value pairs. When the logical key is nullable, this input can
+encode one NULL key per map using Java's `-1` key length. Reading such a map
+as an Arrow `MapArray` still returns an error.
+
 ## Parquet Page Pruning
 
 Parquet Page Index pruning is enabled by default. Set

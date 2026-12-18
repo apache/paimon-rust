@@ -30,7 +30,7 @@ use crate::{Error, Result};
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Int16Array, Int32Array,
     Int64Array, Int8Array, LargeBinaryArray, ListArray, MapArray, RecordBatch, StringArray,
-    Time32MillisecondArray,
+    StructArray, Time32MillisecondArray,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -500,7 +500,7 @@ impl BlobFormatWriter {
     async fn write_collection(
         &mut self,
         values: &LargeBinaryArray,
-        keys: Option<Vec<Vec<u8>>>,
+        keys: Option<Vec<Option<Vec<u8>>>>,
     ) -> Result<()> {
         let (start, mut hasher) = self.start_record().await?;
         let (magic, version) = if keys.is_some() {
@@ -518,6 +518,10 @@ impl BlobFormatWriter {
         let key_lengths = if let Some(keys) = keys {
             let mut lengths = Vec::with_capacity(keys.len());
             for key in keys {
+                let Some(key) = key else {
+                    lengths.push(-1);
+                    continue;
+                };
                 lengths.push(
                     i64::try_from(key.len()).map_err(|_| invalid("BLOB MAP key exceeds i64"))?,
                 );
@@ -597,11 +601,7 @@ impl FormatFileWriter for BlobFormatWriter {
                         .await?;
                 }
                 BlobFieldKind::Map(key_type) => {
-                    let entries = column
-                        .as_any()
-                        .downcast_ref::<MapArray>()
-                        .ok_or_else(|| invalid("MAP<X, BLOB> writer requires MapArray"))?
-                        .value(row);
+                    let entries = map_entries(column.as_ref(), row)?;
                     // Java validates all keys before starting the record.
                     let keys = serialize_map_keys(entries.column(0).as_ref(), key_type)?;
                     self.write_collection(blob_values(entries.column(1).as_ref())?, Some(keys))
@@ -679,13 +679,38 @@ fn validate_key_type(key_type: &DataType) -> Result<()> {
     }
 }
 
-fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Vec<u8>>> {
-    if array.null_count() != 0 {
+/// Arrow Map cannot represent NULL keys. Row updates may transport entries
+/// as a list of key/value structs. Physical bytes still use Java's map layout.
+fn map_entries(array: &dyn Array, row: usize) -> Result<StructArray> {
+    if let Some(map) = array.as_any().downcast_ref::<MapArray>() {
+        return Ok(map.value(row));
+    }
+    if let Some(list) = array.as_any().downcast_ref::<ListArray>() {
+        if let Some(entries) = list.value(row).as_any().downcast_ref::<StructArray>() {
+            if entries.num_columns() == 2 && entries.null_count() == 0 {
+                return Ok(entries.clone());
+            }
+        }
+    }
+    Err(invalid(
+        "MAP<X, BLOB> writer requires MapArray or a list of key/value structs",
+    ))
+}
+
+fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Option<Vec<u8>>>> {
+    if !key_type.is_nullable() && array.null_count() != 0 {
         return Err(invalid("MAP<X, BLOB> keys cannot be NULL"));
     }
     let mut seen = HashSet::new();
     let mut keys = Vec::with_capacity(array.len());
     for row in 0..array.len() {
+        if array.is_null(row) {
+            if !seen.insert(None) {
+                return Err(invalid("MAP<X, BLOB> keys must be unique"));
+            }
+            keys.push(None);
+            continue;
+        }
         macro_rules! fixed {
             ($array:ty) => {
                 array
@@ -756,10 +781,10 @@ fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Vec<
                 })
             }
         };
-        if !seen.insert(key.clone()) {
+        if !seen.insert(Some(key.clone())) {
             return Err(invalid("MAP<X, BLOB> keys must be unique"));
         }
-        keys.push(key);
+        keys.push(Some(key));
     }
     Ok(keys)
 }
@@ -895,7 +920,11 @@ mod tests {
             ),
         ];
         for (data_type, array) in types {
-            let keys = serialize_map_keys(array.as_ref(), &data_type).unwrap();
+            let keys = serialize_map_keys(array.as_ref(), &data_type)
+                .unwrap()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>();
             let bytes: Vec<_> = keys.iter().cloned().map(Bytes::from).collect();
             let restored = super::super::decode_blob_map_keys(&bytes, &data_type).unwrap();
             assert_eq!(restored.to_data(), array.to_data(), "{data_type:?}");
@@ -930,17 +959,23 @@ mod tests {
     }
 
     #[test]
-    fn map_keys_reject_null_but_allow_empty_strings() {
+    fn nullable_map_keys_distinguish_java_null_and_empty_encodings() {
         let kind = DataType::VarChar(VarCharType::new(10).unwrap());
-        let keys = StringArray::from(vec![None, Some("")]);
-        assert!(serialize_map_keys(&keys, &kind)
-            .unwrap_err()
-            .to_string()
-            .contains("cannot be NULL"));
-        let keys = StringArray::from(vec!["", "normal"]);
+        let keys = StringArray::from(vec![None, Some(""), Some("normal")]);
         assert_eq!(
             serialize_map_keys(&keys, &kind).unwrap(),
-            vec![vec![], b"normal".to_vec()]
+            vec![None, Some(vec![]), Some(b"normal".to_vec())]
         );
+        assert!(
+            serialize_map_keys(&keys, &kind.copy_with_nullable(false).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be NULL")
+        );
+        let duplicate = StringArray::from(vec![None::<&str>, None]);
+        assert!(serialize_map_keys(&duplicate, &kind)
+            .unwrap_err()
+            .to_string()
+            .contains("unique"));
     }
 }
