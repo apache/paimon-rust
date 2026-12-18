@@ -209,13 +209,15 @@ pub struct GetFunctionResponse {
     /// Declared return parameters.
     pub return_params: Option<Vec<DataField>>,
     /// Whether the function is deterministic.
+    #[serde(default)]
     pub deterministic: bool,
     /// Engine-specific function definitions.
+    #[serde(default, deserialize_with = "deserialize_null_to_default")]
     pub definitions: HashMap<String, FunctionDefinition>,
     /// Optional function comment.
     pub comment: Option<String>,
     /// Function options.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_to_default")]
     pub options: HashMap<String, String>,
 }
 
@@ -433,10 +435,17 @@ pub struct ListViewsResponse {
 /// Response for listing persistent functions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ListFunctionsResponse {
-    /// Function names.
-    pub functions: Option<Vec<String>>,
+pub struct ListFunctionsResponse<T = String> {
+    /// Function names within a database or identifiers across databases.
+    pub functions: Option<Vec<T>>,
     /// Token for the next page.
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListFunctionDetailsResponse {
+    pub function_details: Option<Vec<GetFunctionResponse>>,
     pub next_page_token: Option<String>,
 }
 

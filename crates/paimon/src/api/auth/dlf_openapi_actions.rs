@@ -262,6 +262,12 @@ const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/v1/{prefix}/databases/{database}/function-details",
+        "ListFunctionDetails",
+    ),
+    ("GET", "/v1/{prefix}/functions", "ListFunctionsGlobally"),
+    (
+        "GET",
         "/v1/{prefix}/databases/{database}/functions/{function}",
         "GetFunction",
     ),

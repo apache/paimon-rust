@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use serde_with::{serde_as, DefaultOnNull};
 
 use crate::spec::DataField;
 
@@ -109,13 +110,43 @@ impl Function {
     }
 }
 
+/// A change in an ordered REST alter-function request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum FunctionChange {
+    SetOption {
+        key: String,
+        value: String,
+    },
+    RemoveOption {
+        key: String,
+    },
+    UpdateComment {
+        comment: Option<String>,
+    },
+    AddDefinition {
+        name: String,
+        definition: FunctionDefinition,
+    },
+    UpdateDefinition {
+        name: String,
+        definition: FunctionDefinition,
+    },
+    DropDefinition {
+        name: String,
+    },
+}
+
 /// Engine-specific implementation of a catalog function.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FunctionDefinition {
     /// A function loaded from external resources.
     File {
-        #[serde(rename = "fileResources")]
+        // PyPaimon serializes an empty resource list as null.
+        #[serde(rename = "fileResources", default)]
+        #[serde_as(deserialize_as = "DefaultOnNull")]
         file_resources: Vec<FunctionFileResource>,
         language: String,
         #[serde(rename = "className")]
