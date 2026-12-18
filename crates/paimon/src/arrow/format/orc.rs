@@ -1474,7 +1474,17 @@ fn build_range_row_selection(total_rows: usize, row_ranges: &[RowRange]) -> RowS
         .collect();
     local_ranges.sort_by_key(|&(s, _)| s);
 
-    RowSelection::from_consecutive_ranges(local_ranges.into_iter().map(|(s, e)| s..e), total_rows)
+    // `from_consecutive_ranges` panics when a range starts before the previous one
+    // ended, and split row ranges need not be disjoint.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(local_ranges.len());
+    for (start, end) in local_ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+
+    RowSelection::from_consecutive_ranges(merged.into_iter().map(|(s, e)| s..e), total_rows)
 }
 
 /// Rows in an ORC file, read from its footer alone.
@@ -1814,6 +1824,49 @@ mod tests {
         let ranges = vec![RowRange::new(10, 20)];
         let sel = build_range_row_selection(5, &ranges);
         let expected: orc_rust::row_selection::RowSelection = vec![RowSelector::skip(5)].into();
+        assert_eq!(sel, expected);
+    }
+
+    #[test]
+    fn test_build_range_row_selection_overlapping_ranges() {
+        let ranges = vec![RowRange::new(0, 2), RowRange::new(1, 3)];
+        let sel = build_range_row_selection(10, &ranges);
+        let expected: orc_rust::row_selection::RowSelection =
+            vec![RowSelector::select(4), RowSelector::skip(6)].into();
+        assert_eq!(sel, expected);
+    }
+
+    #[test]
+    fn test_build_range_row_selection_duplicate_ranges() {
+        let ranges = vec![RowRange::new(2, 4), RowRange::new(2, 4)];
+        let sel = build_range_row_selection(6, &ranges);
+        let expected: orc_rust::row_selection::RowSelection = vec![
+            RowSelector::skip(2),
+            RowSelector::select(3),
+            RowSelector::skip(1),
+        ]
+        .into();
+        assert_eq!(sel, expected);
+    }
+
+    #[test]
+    fn test_build_range_row_selection_nested_ranges() {
+        let ranges = vec![RowRange::new(0, 9), RowRange::new(2, 3)];
+        let sel = build_range_row_selection(10, &ranges);
+        let expected: orc_rust::row_selection::RowSelection = vec![RowSelector::select(10)].into();
+        assert_eq!(sel, expected);
+    }
+
+    #[test]
+    fn test_build_range_row_selection_unsorted_ranges() {
+        let ranges = vec![RowRange::new(4, 5), RowRange::new(0, 1)];
+        let sel = build_range_row_selection(6, &ranges);
+        let expected: orc_rust::row_selection::RowSelection = vec![
+            RowSelector::select(2),
+            RowSelector::skip(2),
+            RowSelector::select(2),
+        ]
+        .into();
         assert_eq!(sel, expected);
     }
 
