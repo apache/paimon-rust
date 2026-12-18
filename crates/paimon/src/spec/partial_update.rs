@@ -20,6 +20,9 @@ use std::collections::{HashMap, HashSet};
 use super::aggregation::{is_known_aggregator_name, validate_aggregator_for_type};
 use crate::spec::DataField;
 
+mod history;
+pub(crate) use history::HistoricalSequenceGroups;
+
 const MERGE_ENGINE_OPTION: &str = "merge-engine";
 const PARTIAL_UPDATE_ENGINE: &str = "partial-update";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";

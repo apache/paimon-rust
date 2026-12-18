@@ -26,7 +26,7 @@ use bytes::Bytes;
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::io::FileBlockCache;
-use paimon::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema};
+use paimon::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, SchemaChange, TableSchema};
 use paimon::table::{BranchManager, CommitMessage, Table};
 
 fn batch(extra: bool, values: &[[i32; 4]]) -> RecordBatch {
@@ -243,6 +243,77 @@ async fn historical_writers_and_committers_use_latest_publication_state() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn reselecting_a_snapshot_rebuilds_sequence_group_options_from_the_loaded_table() {
+    let path = "memory:/reselect_group";
+    let default = "fields.default-aggregate-function";
+    let aggregate = "fields.value.aggregate-function";
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "partial-update")
+        .option("fields.pt.sequence-group", "value")
+        .option(default, "sum")
+        .build()
+        .unwrap();
+    let (io, original) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, original.schema()).await;
+    for row in [[1, 100, 7, 0], [1, 101, 5, 0]] {
+        publish(
+            &original,
+            write(&original, batch(false, &[row]), false).await,
+        )
+        .await;
+    }
+    let max = original
+        .schema()
+        .apply_changes(vec![
+            SchemaChange::remove_option(default.into()),
+            SchemaChange::set_option(aggregate.into(), "max".into()),
+        ])
+        .unwrap();
+    persist_table_schema(&io, path, &max).await;
+    let intermediate = original.copy_with_resolved_schema(max, "main").unwrap();
+    let data = batch(false, &[[2, 102, 1, 0]]);
+    publish(&intermediate, write(&intermediate, data, false).await).await;
+    let renamed = intermediate
+        .schema()
+        .apply_changes(vec![SchemaChange::rename_column(
+            "value".into(),
+            "total".into(),
+        )])
+        .unwrap();
+    persist_table_schema(&io, path, &renamed).await;
+    let latest = original.copy_with_resolved_schema(renamed, "main").unwrap();
+    let version = |n: &str| HashMap::from([("scan.version".into(), n.into())]);
+    let sum = latest
+        .copy_with_time_travel_strict(version("2"))
+        .await
+        .unwrap();
+    let max = latest
+        .copy_with_time_travel_strict(version("3"))
+        .await
+        .unwrap();
+    assert_eq!(rows(&sum).await[0][2], Some(12));
+    assert_eq!(rows(&max).await[0][2], Some(7));
+
+    let forward = sum.copy_with_time_travel(version("3")).await.unwrap();
+    let back = max
+        .copy_with_resolved_snapshot(sum.travel_snapshot().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows(&forward).await, rows(&max).await);
+    assert_eq!(rows(&back).await, rows(&sum).await);
+
+    // A default expanded for the historical read is still an inherited value.
+    let overridden = sum.copy_with_options(HashMap::from([(default.into(), "max".into())]));
+    assert_eq!(rows(&overridden).await[0][2], Some(7));
 }
 
 #[tokio::test]

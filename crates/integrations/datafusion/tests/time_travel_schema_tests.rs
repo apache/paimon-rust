@@ -225,6 +225,205 @@ async fn test_version_as_of_uses_snapshot_schema() {
     assert_eq!(total_rows(&batches), 5);
 }
 
+async fn assert_snapshot_row(
+    ctx: &SQLContext,
+    version: &str,
+    projection: &str,
+    expected: &[(&str, i32)],
+) {
+    use datafusion::scalar::ScalarValue;
+
+    let sql = format!("SELECT {projection} FROM paimon.default.events VERSION AS OF {version}");
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    assert_eq!(total_rows(&batches), 1, "{sql}");
+    let row = batches.iter().find(|b| b.num_rows() == 1).unwrap();
+    assert_eq!(row.num_columns(), expected.len(), "{sql}");
+    for (i, &(name, value)) in expected.iter().enumerate() {
+        assert_eq!(row.schema().field(i).name(), name, "{sql}");
+        let actual = ScalarValue::try_from_array(row.column(i), 0).unwrap();
+        assert_eq!(actual, ScalarValue::from(value), "{name} in {sql}");
+    }
+}
+
+#[tokio::test]
+async fn test_time_travel_after_sequence_group_column_rename() {
+    for rename in ["ts TO event_time", "amount TO total", "tax TO vat"] {
+        let (_tmp, catalog) = common::create_test_env();
+        let ctx = create_sql_context(catalog.clone()).await;
+        for sql in [
+            "CREATE TABLE paimon.default.events (id INT, ts INT, amount INT, tax INT, PRIMARY KEY (id))
+             WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.ts.sequence-group'='amount',
+                   'fields.ts.sequence-group.sort-order'='descending')",
+            "INSERT INTO paimon.default.events VALUES (1, 100, 7, 9)",
+            "CALL sys.create_tag(table => 'default.events', tag => 'before')",
+            &format!("ALTER TABLE paimon.default.events RENAME COLUMN {rename}"),
+        ] {
+            common::exec(&ctx, sql).await;
+        }
+
+        let ctx = create_sql_context(catalog).await;
+        let expected = [("id", 1), ("ts", 100), ("amount", 7), ("tax", 9)];
+        for version in ["1", "'before'"] {
+            assert_snapshot_row(&ctx, version, "*", &expected).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_time_travel_after_swapping_sequence_group_columns() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE TABLE paimon.default.events (id INT, ts INT, amount INT, tax INT, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.ts.sequence-group'='amount',
+               'fields.amount.aggregate-function'='sum')",
+        "INSERT INTO paimon.default.events VALUES (1, 100, 7, 9)",
+        "INSERT INTO paimon.default.events VALUES (1, 101, 5, 1)",
+        "CALL sys.create_tag(table => 'default.events', tag => 'before')",
+        "ALTER TABLE paimon.default.events RENAME COLUMN amount TO tmp",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tax TO amount",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tmp TO tax",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+
+    // Both names still exist, but SUM must follow the original amount column.
+    let ctx = create_sql_context(catalog).await;
+    let expected = [("id", 1), ("ts", 101), ("amount", 12), ("tax", 1)];
+    for version in ["2", "'before'"] {
+        assert_snapshot_row(&ctx, version, "*", &expected).await;
+        assert_snapshot_row(&ctx, version, "amount", &[("amount", 12)]).await;
+    }
+    let current =
+        common::collect_id_value(&ctx, "SELECT id, tax AS value FROM paimon.default.events").await;
+    assert_eq!(current, [(1, 12)]);
+}
+
+#[tokio::test]
+async fn test_swapped_ungrouped_column_keeps_its_historical_default() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    for sql in [
+        "CREATE TABLE paimon.default.events (id INT, ts INT, amount INT, tax INT, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.ts.sequence-group'='amount',
+               'fields.amount.aggregate-function'='sum', 'fields.default-aggregate-function'='last_non_null_value')",
+        "INSERT INTO paimon.default.events VALUES (1, 100, 7, 9)",
+        "INSERT INTO paimon.default.events VALUES (1, 101, 5, 1)",
+        "ALTER TABLE paimon.default.events SET (
+            'fields.tax.aggregate-function'='last_non_null_value', 'fields.default-aggregate-function'='sum')",
+        "ALTER TABLE paimon.default.events RENAME COLUMN amount TO tmp",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tax TO amount",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tmp TO tax",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+
+    assert_snapshot_row(&ctx, "1", "amount, tax", &[("amount", 7), ("tax", 9)]).await;
+    assert_snapshot_row(&ctx, "2", "amount, tax", &[("amount", 12), ("tax", 1)]).await;
+    assert_snapshot_row(&ctx, "2", "amount", &[("amount", 12)]).await;
+}
+
+#[tokio::test]
+async fn test_unchanged_member_keeps_its_aggregate_after_a_group_column_swap() {
+    for renamed in ["amount", "ts"] {
+        let (_tmp, ctx) = common::setup_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.default.events (
+                id INT, ts INT, amount INT, tax INT, fee INT, PRIMARY KEY (id)
+             ) WITH ('bucket'='1', 'merge-engine'='partial-update',
+                     'fields.ts.sequence-group'='amount,tax,fee', 'fields.tax.aggregate-function'='sum')",
+            "INSERT INTO paimon.default.events VALUES (1, 100, 7, 9, 2)",
+            "INSERT INTO paimon.default.events VALUES (1, 101, 5, 1, 3)",
+            &format!("ALTER TABLE paimon.default.events RENAME COLUMN {renamed} TO tmp"),
+            &format!("ALTER TABLE paimon.default.events RENAME COLUMN fee TO {renamed}"),
+            "ALTER TABLE paimon.default.events RENAME COLUMN tmp TO fee",
+            "ALTER TABLE paimon.default.events SET ('fields.tax.aggregate-function'='max')",
+            "SET 'paimon.scan.version'='2'",
+        ] {
+            common::exec(&ctx, sql).await;
+        }
+
+        // The ordering field ID for tax is unchanged even if ts itself was renamed.
+        let query = "SELECT id, tax AS value FROM paimon.default.events";
+        assert_eq!(common::collect_id_value(&ctx, query).await, [(1, 9)]);
+    }
+}
+
+#[tokio::test]
+async fn test_historical_scan_does_not_apply_its_sum_to_new_writes() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE TABLE paimon.default.events (id INT, ts INT, amount INT, tax INT, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.ts.sequence-group'='amount,tax',
+               'fields.amount.aggregate-function'='sum', 'fields.tax.aggregate-function'='max')",
+        "INSERT INTO paimon.default.events VALUES (1, 99, 3, 4)",
+        "ALTER TABLE paimon.default.events RENAME COLUMN amount TO tmp",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tax TO amount",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tmp TO tax",
+        "ALTER TABLE paimon.default.events SET ('fields.tax.aggregate-function'='max')",
+        "SET 'paimon.scan.version'='1'",
+        "INSERT INTO paimon.default.events VALUES (2, 100, 7, 9), (2, 101, 5, 1)",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+
+    // Both columns now use MAX. The old amount (now tax) must not sum 7 and 5.
+    let ctx = create_sql_context(catalog).await;
+    let sql = "SELECT id, tax AS value FROM paimon.default.events WHERE id=2";
+    assert_eq!(common::collect_id_value(&ctx, sql).await, [(2, 7)]);
+}
+
+#[tokio::test]
+async fn test_historical_group_precedes_later_whole_row_deletion() {
+    use paimon::{catalog::Identifier, spec::SchemaChange, Catalog};
+
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE TABLE paimon.default.events (id INT, ts INT, amount INT, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'merge-engine'='partial-update', 'fields.ts.sequence-group'='amount')",
+        "INSERT INTO paimon.default.events VALUES (1, 101, 7)",
+        "INSERT INTO paimon.default.events VALUES (1, 100, 5)",
+        "ALTER TABLE paimon.default.events RENAME COLUMN amount TO total",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+    let id = Identifier::new("default", "events");
+    let delete = "partial-update.remove-record-on-delete";
+    let changes = vec![
+        SchemaChange::remove_option("fields.ts.sequence-group".into()),
+        SchemaChange::set_option(delete.into(), "true".into()),
+    ];
+    catalog.alter_table(&id, changes, false).await.unwrap();
+    let query = "SELECT id, amount AS value FROM paimon.default.events VERSION AS OF 2";
+    assert_eq!(common::collect_id_value(&ctx, query).await, [(1, 7)]);
+}
+
+#[tokio::test]
+async fn test_renamed_group_does_not_inherit_a_new_default_aggregate() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = create_sql_context(catalog).await;
+    for sql in [
+        "CREATE TABLE paimon.default.events (
+            id INT, ts INT, amount INT, tax INT, seq INT, price INT, PRIMARY KEY (id)
+         ) WITH ('bucket'='1', 'merge-engine'='partial-update',
+                 'fields.ts.sequence-group'='amount,tax', 'fields.seq.sequence-group'='price')",
+        "INSERT INTO paimon.default.events VALUES (1, 100, 7, 9, 100, 8)",
+        "INSERT INTO paimon.default.events VALUES (1, 101, NULL, 1, 101, NULL)",
+        "ALTER TABLE paimon.default.events SET (
+            'fields.ts.sequence-group'='amount', 'fields.amount.aggregate-function'='last_value',
+            'fields.default-aggregate-function'='last_non_null_value')",
+        "ALTER TABLE paimon.default.events RENAME COLUMN tax TO vat",
+        "SET 'paimon.scan.version'='2'",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+
+    // The original group accepts NULL. Only the unrelated price group inherits the new default.
+    let sql = "SELECT id, price AS value FROM paimon.default.events WHERE amount IS NULL";
+    assert_eq!(common::collect_id_value(&ctx, sql).await, [(1, 8)]);
+}
+
 #[tokio::test]
 async fn test_version_as_of_java_watermark_prefix() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

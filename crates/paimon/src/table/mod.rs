@@ -313,8 +313,8 @@ pub use write_builder::WriteBuilder;
 use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
-    bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
-    TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
+    bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, HistoricalSequenceGroups,
+    PartitionComputer, Snapshot, TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -362,6 +362,8 @@ pub struct Table {
     /// Captured snapshot or empty view, so scans don't resolve latest again.
     /// Cleared when [`Table::copy_with_options`] changes the selector.
     travel_snapshot: Option<ReadSnapshot>,
+    /// Sequence group changes scoped to the selected read schema.
+    historical_groups: Option<Arc<HistoricalSequenceGroups>>,
     /// Explicit options remain overrides across later time-travel copies.
     applied_dynamic_option_keys: HashSet<String>,
 }
@@ -393,6 +395,7 @@ impl Table {
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
+            historical_groups: None,
             applied_dynamic_option_keys: HashSet::new(),
         }
     }
@@ -463,6 +466,7 @@ impl Table {
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
+            historical_groups: None,
             applied_dynamic_option_keys: HashSet::new(),
         })
     }
@@ -904,6 +908,10 @@ impl Table {
     pub fn copy_with_options(&self, extra: HashMap<String, String>) -> Self {
         let mut applied_dynamic_option_keys = self.applied_dynamic_option_keys.clone();
         applied_dynamic_option_keys.extend(extra.keys().cloned());
+        let historical_groups = self
+            .historical_groups
+            .clone()
+            .or_else(|| HistoricalSequenceGroups::before_overrides(&self.schema, &extra));
         // Changing the time-travel selector invalidates the resolved snapshot
         // (a time-travelled schema then has no matching snapshot anymore, and
         // scans of such a copy fail until `copy_with_time_travel` re-resolves
@@ -913,7 +921,13 @@ impl Table {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
-            schema: self.schema.copy_with_options(extra),
+            schema: match &self.historical_groups {
+                Some(groups) => {
+                    groups.apply_overrides(&self.schema, &self.applied_dynamic_option_keys, extra)
+                }
+                None => self.schema.copy_with_options(extra),
+            },
+            historical_groups,
             schema_manager: self.schema_manager.clone(),
             snapshot_hint: Arc::clone(&self.snapshot_hint),
             branch: self.branch.clone(),
@@ -972,6 +986,7 @@ impl Table {
                 } else {
                     self.travel_snapshot.clone()
                 },
+                historical_groups: None,
                 applied_dynamic_option_keys: HashSet::new(),
                 ..self.clone()
             });
@@ -992,6 +1007,7 @@ impl Table {
             travel_snapshot: None,
             // Not the schema the catalog loaded, so not a handle it authorizes.
             query_auth_session: None,
+            historical_groups: None,
             applied_dynamic_option_keys: HashSet::new(),
             ..self.clone()
         })
@@ -1221,16 +1237,23 @@ impl Table {
 
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
         let schema = self.schema_manager.schema(id).await?;
-        self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
+        self.apply_snapshot_schema(&schema);
         Ok(())
     }
 
-    fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
+    fn apply_snapshot_schema(&mut self, historical_schema: &TableSchema) {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
             BLOB_VIEW_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
+        self.historical_groups = HistoricalSequenceGroups::restore(
+            &self.schema,
+            historical_schema,
+            self.historical_groups.as_deref(),
+            &self.applied_dynamic_option_keys,
+            &mut options,
+        );
         // Canonical and fallback keys form one override group in Java
         // AbstractFileStoreTable.excludeCurrentSchemaFieldOptions.
         for keys in [
@@ -1253,7 +1276,7 @@ impl Table {
                 }
             }
         }
-        options
+        self.schema = historical_schema.copy_with_replaced_options(options);
     }
 
     pub async fn copy_with_branch(&self, branch_name: &str) -> Result<Self> {
@@ -1332,13 +1355,14 @@ impl Table {
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,
+            historical_groups: None,
             applied_dynamic_option_keys: HashSet::new(),
         })
     }
 
     /// Whether this copy has a time-traveled schema or an explicitly pinned
-    /// read view (including an empty view). Ordinary writes and commits reject
-    /// it; row-level updates retain its snapshot as their conflict baseline.
+    /// read view (including an empty view). Writers accept its input schema
+    /// and row-level updates retain its snapshot as their conflict baseline.
     pub fn is_time_traveled(&self) -> bool {
         self.time_traveled
     }

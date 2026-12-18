@@ -293,6 +293,13 @@ impl TableWrite {
 
     pub(crate) fn new(table: &Table, commit_user: String) -> crate::Result<Self> {
         super::write_builder::ensure_table_write_authorized(table)?;
+        let mut table = table.clone();
+        // A scan can restore historical aggregates. Do not use them to merge new rows.
+        if let Some(groups) = table.historical_groups.take() {
+            let mut options = table.schema.options().clone();
+            groups.reset(&mut options, &table.applied_dynamic_option_keys);
+            table.schema = table.schema.copy_with_replaced_options(options);
+        }
         CoreOptions::new(table.schema().options()).validate_data_file_path_directory()?;
         let is_overwrite = false;
         let schema = table.schema();
@@ -545,7 +552,6 @@ impl TableWrite {
 
         Ok(Self {
             format_writer: None,
-            table: table.clone(),
             branch_schema_checked: table.is_main_branch() || table.rest_env.is_some(),
             write_schema,
             write_fields: fields.to_vec(),
@@ -593,6 +599,7 @@ impl TableWrite {
             file_index_options: file_index_options.map(Arc::new),
             resources: None,
             failed: false,
+            table,
         })
     }
 

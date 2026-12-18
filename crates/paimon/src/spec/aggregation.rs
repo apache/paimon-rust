@@ -291,6 +291,23 @@ fn parse_field_scoped_option_key(key: &str) -> Option<(&str, FieldScopedOptionKi
     None
 }
 
+/// The top-level column of an aggregation option, including options read
+/// directly by the numeric and merge-map aggregators.
+pub(super) fn aggregation_option_field(key: &str) -> Option<&str> {
+    if let Some((field, _)) = parse_field_scoped_option_key(key) {
+        return Some(field);
+    }
+    let inner = key.strip_prefix(FIELDS_PREFIX)?;
+    [
+        ".sum.fail-on-overflow",
+        ".product.fail-on-overflow",
+        ".ts-field",
+        ".overwrite-on-equal-ts",
+    ]
+    .into_iter()
+    .find_map(|suffix| inner.strip_suffix(suffix))
+}
+
 /// Field-scoped option suffixes whose key names a single column
 /// (`fields.<col>.<suffix>`) while the value carries no column names, so the
 /// column rename/drop path can keep them in sync with the schema by rewriting

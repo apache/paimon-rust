@@ -46,7 +46,7 @@ pub(crate) use core_options::TimeTravelSelector;
 pub use core_options::*;
 
 mod partial_update;
-pub(crate) use partial_update::PartialUpdateConfig;
+pub(crate) use partial_update::{HistoricalSequenceGroups, PartialUpdateConfig};
 
 mod aggregation;
 pub(crate) use aggregation::{
