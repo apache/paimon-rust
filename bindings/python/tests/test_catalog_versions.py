@@ -183,6 +183,63 @@ def test_native_tag_ignore_existing_is_the_core_catalog_contract(transport):
     assert len(server.requests) == 1
 
 
+def test_model_metadata_round_trip_and_empty_page(transport):
+    server, catalog = transport
+    identifier = ("db/one", "model+#")
+    definition = {"type": "provider", "provider": "custom", "providerModel": "v1",
+                  "inputs": [{"name": "video", "dataType": "BLOB", "modality": "video"}],
+                  "options": {"mode": "fast"}}
+    request = {"name": identifier[1], "definition": definition}
+    stored = dict(request, comment="returned by service")
+    server.body = stored
+    assert json.loads(catalog.create_model(identifier, json.dumps(request))) == stored
+    assert json.loads(catalog.get_model(identifier)) == stored
+    path = "/v1/tenant/databases/db%2Fone/models"
+    assert server.requests == [("POST", path, request), ("GET", path + "/model%2B%23", None)]
+
+    pages = iter([{"models": [], "nextPageToken": "a+b /"}, {"models": [stored], "nextPageToken": ""}])
+    server.body = lambda _: (200, next(pages))
+    assert json.loads(catalog.list_models("db/one")) == [stored]
+    assert server.requests[2] == ("GET", path, None)
+    assert parse_qs(urlsplit(server.requests[3][1]).query) == {"pageToken": ["a+b /"]}
+    server.body = ""
+    catalog.drop_model(identifier)
+    assert server.requests[4:] == [("DELETE", path + "/model%2B%23", None)]
+
+
+@pytest.mark.parametrize("tokens", [("a", "a"), ("a", "b", "a")])
+def test_list_models_rejects_repeated_page_tokens(transport, tokens):
+    server, catalog = transport
+    page_tokens = iter(tokens)
+    server.body = lambda _: (200, {"models": [], "nextPageToken": next(page_tokens, None)})
+
+    with pytest.raises(CatalogError, match="model page token"):
+        catalog.list_models("db")
+    assert len(server.requests) == len(tokens)
+
+
+def test_model_validation_and_missing_resource(transport):
+    server, catalog = transport
+    field = {"name": "x", "dataType": "INT"}
+    model = {"name": "m", "definition": {"type": "provider", "provider": "custom", "providerModel": "v1",
+                                         "inputs": [field, field]}}
+    with pytest.raises(ValueError, match="duplicate field"):
+        catalog.create_model("db.m", json.dumps(model))
+    with pytest.raises(ValueError, match="must match"):
+        catalog.create_model("db.other", json.dumps(model))
+    for component in (".", ".."):
+        with pytest.raises(ValueError):
+            catalog.drop_model(("db", component))
+        with pytest.raises(ValueError):
+            catalog.list_models(component)
+    assert server.requests == []
+    server.status, server.body = 404, {"resourceType": "MODEL", "resourceName": "m"}
+    with pytest.raises(CatalogError) as caught:
+        catalog.drop_model("db.m")
+    assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (404, "MODEL", "m")
+    assert len(server.requests) == 1
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")

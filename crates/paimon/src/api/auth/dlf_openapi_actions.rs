@@ -283,6 +283,26 @@ const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/v1/{prefix}/databases/{database}/models",
+        "ListModels",
+    ),
+    (
+        "POST",
+        "/v1/{prefix}/databases/{database}/models",
+        "CreateModel",
+    ),
+    (
+        "GET",
+        "/v1/{prefix}/databases/{database}/models/{model}",
+        "GetModel",
+    ),
+    (
+        "DELETE",
+        "/v1/{prefix}/databases/{database}/models/{model}",
+        "DropModel",
+    ),
+    (
+        "GET",
         "/v1/{prefix}/permissions",
         "ListPermissionAssignments",
     ),
