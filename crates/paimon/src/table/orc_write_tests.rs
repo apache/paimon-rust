@@ -264,65 +264,55 @@ fn orc_rejects_incompatible_logical_types_before_opening_files() {
 }
 
 #[tokio::test]
-async fn orc_string_width_is_applied_before_bucketing_dedup_and_indexing() {
-    use crate::spec::{BinaryRow, Datum, PredicateBuilder};
-    for primary_key in [true, false] {
-        let schema = Schema::builder()
+async fn orc_changelog_does_not_change_parquet_primary_keys() {
+    let table = table(
+        Schema::builder()
             .column("code", DataType::VarChar(VarCharType::new(2).unwrap()))
             .column("value", DataType::Int(IntType::new()))
-            .option("file.format", "orc");
-        let schema = if primary_key {
-            schema.primary_key(["code"]).option("bucket", "4")
-        } else {
-            schema.option("file-index.bitmap.columns", "code")
-        };
-        let table = table(schema.build().unwrap());
-        let batch = RecordBatch::try_new(
-            crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
-            vec![
-                Arc::new(StringArray::from(vec!["abc", "abd"])),
-                Arc::new(Int32Array::from(vec![1, 2])),
-            ],
-        )
+            .primary_key(["code"])
+            .option("bucket", "1")
+            .option("file.format", "parquet")
+            .option("changelog-producer", "input")
+            .option("changelog-file.format", "orc")
+            .build()
+            .unwrap(),
+    );
+    let batch = RecordBatch::try_new(
+        crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+        vec![
+            Arc::new(StringArray::from(vec!["abc", "abd"])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+        ],
+    )
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    let message = &messages[0];
+    // Only the ORC encoder applies VARCHAR(2). Both keys must survive KV deduplication.
+    assert_eq!(message.new_files[0].row_count, 2);
+    let log = &message.new_changelog_files[0];
+    let path = format!("{}/bucket-0/{}", table.location(), log.file_name);
+    let bytes = table
+        .file_io()
+        .new_input(&path)
+        .unwrap()
+        .read()
+        .await
         .unwrap();
-        let builder = table.new_write_builder();
-        let mut writer = builder.new_write().unwrap();
-        writer.write_arrow_batch(&batch).await.unwrap();
-        let messages = writer.prepare_commit().await.unwrap();
-        assert_eq!(messages.len(), 1);
-        let file = &messages[0].new_files[0];
-        if primary_key {
-            for key in [&file.min_key, &file.max_key] {
-                assert_eq!(
-                    BinaryRow::from_serialized_bytes(key)
-                        .unwrap()
-                        .get_string(0)
-                        .unwrap(),
-                    "ab"
-                );
-            }
-            assert_eq!(file.row_count, 1);
-        }
-        builder.new_commit().commit(messages).await.unwrap();
-        let mut reader = table.new_read_builder();
-        reader.with_filter(
-            PredicateBuilder::new(table.schema().fields())
-                .equal("code", Datum::String("ab".into()))
-                .unwrap(),
-        );
-        let plan = reader.new_scan().plan().await.unwrap();
-        let batches = reader
-            .new_read()
-            .unwrap()
-            .to_arrow(plan.splits())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(batches.len(), 1);
-        let expected = if primary_key { vec![2] } else { vec![1, 2] };
-        assert_eq!(batches[0].column(1).as_ref(), &Int32Array::from(expected));
-    }
+    let changelog = orc_rust::ArrowReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changelog.column_by_name("code").unwrap().as_ref(),
+        &StringArray::from(vec!["ab", "ab"])
+    );
+    builder.new_commit().commit(messages).await.unwrap();
+    assert_eq!(read(&table).await.columns(), batch.columns());
 }
 
 #[tokio::test]

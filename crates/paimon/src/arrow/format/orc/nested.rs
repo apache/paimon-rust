@@ -302,7 +302,7 @@ impl<'a> Stripe<'a> {
     fn primitive(&mut self, id: u32, array: ArrayRef) -> Result<u32> {
         let bound = self.bounds.get(id as usize).copied().flatten();
         let array = match bound {
-            Some(bound) => bound.apply(&array, true)?,
+            Some(bound) => bound.apply(&array)?,
             None => array,
         };
         self.statistics.add(id as usize, &array);

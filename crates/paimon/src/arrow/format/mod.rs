@@ -22,9 +22,7 @@ mod delta_varint;
 mod mosaic;
 mod mosaic_write;
 mod orc;
-pub(crate) use orc::{
-    normalize_orc_write_strings, orc_compression, validate_orc_compression, validate_orc_writer,
-};
+pub(crate) use orc::{orc_compression, validate_orc_compression, validate_orc_writer};
 pub(crate) mod parquet;
 pub(crate) mod row;
 mod shredding;

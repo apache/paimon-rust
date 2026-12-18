@@ -298,12 +298,11 @@ impl StringBound {
         }
     }
 
-    // The logical value participates in routing, indexes and key comparisons.
-    // Only the physical ORC CHAR value is padded with ASCII spaces.
-    fn apply(self, array: &ArrayRef, physical: bool) -> crate::Result<ArrayRef> {
+    // Apply the declared width only when encoding the ORC leaf.
+    fn apply(self, array: &ArrayRef) -> crate::Result<ArrayRef> {
         match array.data_type() {
-            ArrowDataType::Utf8 => self.fit::<i32>(array, physical),
-            ArrowDataType::LargeUtf8 => self.fit::<i64>(array, physical),
+            ArrowDataType::Utf8 => self.fit::<i32>(array),
+            ArrowDataType::LargeUtf8 => self.fit::<i64>(array),
             _ => Err(Error::DataInvalid {
                 message: format!("Expected an ORC string, got {}", array.data_type()),
                 source: None,
@@ -311,15 +310,16 @@ impl StringBound {
         }
     }
 
-    fn fit<O: OffsetSizeTrait>(self, array: &ArrayRef, physical: bool) -> crate::Result<ArrayRef> {
+    fn fit<O: OffsetSizeTrait>(self, array: &ArrayRef) -> crate::Result<ArrayRef> {
         use arrow_array::builder::GenericStringBuilder;
         let strings = array
             .as_any()
             .downcast_ref::<GenericStringArray<O>>()
             .unwrap();
         let width = self.length as usize;
-        let pad = self.fixed && physical;
-        if pad && (strings.len() - strings.null_count()).saturating_mul(width) > O::MAX_OFFSET {
+        if self.fixed
+            && (strings.len() - strings.null_count()).saturating_mul(width) > O::MAX_OFFSET
+        {
             return Err(Error::DataInvalid {
                 message: "Padded ORC CHAR column exceeds Arrow offset capacity".into(),
                 source: None,
@@ -340,12 +340,12 @@ impl StringBound {
             } else {
                 s.len()
             };
-            let text = if self.fixed && !physical {
-                s[..end].trim_end_matches(' ')
+            let text = &s[..end];
+            let spaces = if self.fixed {
+                width - text.chars().count()
             } else {
-                &s[..end]
+                0
             };
-            let spaces = if pad { width - text.chars().count() } else { 0 };
             if builder.is_none() && text.len() == s.len() && spaces == 0 {
                 continue;
             }
@@ -760,45 +760,7 @@ fn has_leaf(ty: &DataType, test: fn(&DataType) -> bool) -> bool {
     }
 }
 
-/// Use the same keys and values for partitioning, deduplication, indexes,
-/// and the logical data that an ORC reader returns.
-pub(crate) fn normalize_orc_write_strings<'a>(
-    batch: RecordBatch,
-    fields: impl IntoIterator<Item = (usize, &'a DataField)>,
-) -> crate::Result<RecordBatch> {
-    let mut columns = None;
-    for (i, field) in fields {
-        let ty = field.data_type();
-        if !has_leaf(ty, |t| StringBound::of(t).is_some()) {
-            continue;
-        }
-        let array = normalize_orc_strings(batch.column(i), ty, true)?;
-        if !Arc::ptr_eq(&array, batch.column(i)) {
-            columns.get_or_insert_with(|| batch.columns().to_vec())[i] = array;
-        }
-    }
-    match columns {
-        Some(columns) => RecordBatch::try_new(batch.schema(), columns)
-            .map_err(|e| write_error(e, "Cannot normalize ORC string columns")),
-        None => Ok(batch),
-    }
-}
-
 fn normalize_orc_char(array: &ArrayRef, logical_type: &DataType) -> crate::Result<ArrayRef> {
-    normalize_orc_strings(array, logical_type, false)
-}
-
-fn normalize_orc_strings(
-    array: &ArrayRef,
-    logical_type: &DataType,
-    writing: bool,
-) -> crate::Result<ArrayRef> {
-    if writing {
-        if let Some(bound) = StringBound::of(logical_type) {
-            return bound.apply(array, false);
-        }
-    }
-    let normalize = |a: &ArrayRef, ty: &DataType| normalize_orc_strings(a, ty, writing);
     // ORC CHAR pads on disk; the Java ORC reader removes trailing ASCII spaces.
     // Do not trim VARCHAR, Unicode whitespace, or leading spaces.
     let invalid = || Error::DataInvalid {
@@ -831,7 +793,7 @@ fn normalize_orc_strings(
                 .as_any()
                 .downcast_ref::<ListArray>()
                 .ok_or_else(invalid)?;
-            vec![normalize(values.values(), ty.element_type())?.to_data()]
+            vec![normalize_orc_char(values.values(), ty.element_type())?.to_data()]
         }
         DataType::Map(_) | DataType::Multiset(_) => {
             let count_type = DataType::Int(crate::spec::IntType::new());
@@ -849,8 +811,8 @@ fn normalize_orc_strings(
                 .to_data()
                 .into_builder()
                 .child_data(vec![
-                    normalize(values.keys(), key_type)?.to_data(),
-                    normalize(values.values(), value_type)?.to_data(),
+                    normalize_orc_char(values.keys(), key_type)?.to_data(),
+                    normalize_orc_char(values.values(), value_type)?.to_data(),
                 ])
                 .build()
                 .map_err(|e| Error::DataInvalid {
@@ -870,7 +832,9 @@ fn normalize_orc_strings(
                 .zip(values.columns())
                 .map(|(field, column)| {
                     match ty.fields().iter().find(|f| f.name() == field.name()) {
-                        Some(field) => normalize(column, field.data_type()).map(|a| a.to_data()),
+                        Some(field) => {
+                            normalize_orc_char(column, field.data_type()).map(|a| a.to_data())
+                        }
                         None => Ok(column.to_data()),
                     }
                 })
@@ -1584,7 +1548,7 @@ mod tests {
         };
         let values: ArrayRef = Arc::new(StringArray::from(vec!["", ""]));
         assert!(matches!(
-            bound.apply(&values, true),
+            bound.apply(&values),
             Err(Error::DataInvalid { .. })
         ));
     }
