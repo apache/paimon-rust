@@ -1441,56 +1441,127 @@ async fn distance_range_pk_raw_and_f32_indexes_agree_at_simd_boundaries() {
 
 #[tokio::test]
 async fn scheduled_primary_key_batch_preserves_snapshot_query_order_and_refinement() {
-    use crate::table::{SearchTask, SearchTaskExecutor, SearchTaskResult};
-    struct Executor(Table);
+    use crate::table::search_task::SEARCH_TASK_WINDOW;
+    use crate::table::{
+        SearchScanSplit, SearchTask, SearchTaskExecutor, SearchTaskResult, VectorScanPlan,
+    };
+    use std::sync::Mutex;
+    struct Executor {
+        table: Table,
+        sizes: Mutex<Vec<usize>>,
+    }
 
     #[async_trait::async_trait]
     impl SearchTaskExecutor for Executor {
         async fn execute(&self, tasks: Vec<SearchTask>) -> crate::Result<Vec<SearchTaskResult>> {
+            self.sizes.lock().unwrap().push(tasks.len());
             let (context, frames) = SearchTask::serialize_batch(&tasks)?;
             let mut results = Vec::new();
             for frame in frames.into_iter().rev() {
-                let task = SearchTask::deserialize_with_context(&frame, &context)?;
-                results.push(task.execute(&self.0).await?);
+                let result = self.table.execute_search_task(&frame, &context).await?;
+                results.push(SearchTaskResult::deserialize(&result)?);
             }
             Ok(results)
         }
     }
 
-    let table = build_committed_pk_vector_table(&[[0., 1.], [1., 0.], [2., 0.], [3., 0.]]).await;
-    let executor = Executor(table.clone());
+    let original =
+        build_committed_pk_vector_table(&[[-2., 0.], [0., 0.], [1., 0.], [3., 0.], [4., 0.]]).await;
+    let table = original.copy_with_options(HashMap::from([
+        (
+            "fields.embedding.distance.metric".into(),
+            "inner_product".into(),
+        ),
+        ("vector-index.search-mode".into(), "detail".into()),
+    ]));
+    let executor = Executor {
+        table: original,
+        sizes: Mutex::default(),
+    };
     let mut builder = table.new_batch_vector_search_builder();
     builder
         .with_vector_column("embedding")
-        .with_query_vectors(vec![vec![0., 1.], vec![3., 0.], vec![0., 1.]])
+        .with_query_vectors(vec![vec![1., 0.], vec![-2., 0.], vec![1., 0.]])
         .with_limit(2)
         .with_options(HashMap::from([("ivf.refine_factor".into(), "2".into())]));
-    let plan = builder.new_scan().unwrap().plan().await.unwrap();
-    assert!(!plan.splits().is_empty());
+    let source = builder.new_scan().unwrap().plan().await.unwrap();
+    let SearchScanSplit::PrimaryKey {
+        data_split,
+        payloads,
+        ..
+    } = &source.splits()[0]
+    else {
+        panic!("expected a primary-key bucket");
+    };
+    // Reuse the file in distinct buckets with different physical selections.
+    // Query 0 needs the raw hit in window two and the ANN hit in window three.
+    let middle = SEARCH_TASK_WINDOW as i32;
+    let last = 2 * middle;
+    let file = &data_split.data_files()[0].file_name;
+    let splits = (0..=last)
+        .rev()
+        .map(|bucket| {
+            let raw = bucket == middle;
+            let pos = if raw {
+                4
+            } else if bucket == last {
+                3
+            } else {
+                0
+            };
+            SearchScanSplit::PrimaryKey {
+                data_split: DataSplitBuilder::new()
+                    .with_snapshot(data_split.snapshot_id())
+                    .with_partition(data_split.partition().clone())
+                    .with_bucket(bucket)
+                    .with_total_buckets(last + 1)
+                    .with_bucket_path(data_split.bucket_path().to_string())
+                    .with_data_files(data_split.data_files().to_vec())
+                    .build()
+                    .unwrap(),
+                payloads: if raw { vec![] } else { payloads.clone() },
+                uncovered_data_files: if raw { vec![file.clone()] } else { vec![] },
+                row_ranges_by_file: HashMap::from([(file.clone(), vec![RowRange::new(pos, pos)])]),
+            }
+        })
+        .collect();
+    let plan = VectorScanPlan::new(source.snapshot().cloned(), splits).unwrap();
     let reader = builder.new_read().unwrap();
     let local = reader.read(plan.clone()).await.unwrap();
     let scheduled = reader
         .read_with_executor(plan.clone(), &executor)
         .await
         .unwrap();
+    assert_eq!(
+        *executor.sizes.lock().unwrap(),
+        [SEARCH_TASK_WINDOW, SEARCH_TASK_WINDOW, 1]
+    );
     assert_eq!(scheduled.len(), 3);
+    let hits = |result: &GlobalIndexResult| {
+        result
+            .positions()
+            .unwrap()
+            .iter()
+            .map(|p| (p.bucket, p.row_position, p.score))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hits(&scheduled[0]), [(middle, 4, 4.), (last, 3, 3.)]);
+    assert_eq!(hits(&scheduled[1]), [(0, 0, 4.), (1, 0, 4.)]);
+    assert_eq!(hits(&scheduled[2]), hits(&scheduled[0]));
     for (expected, actual) in local.iter().zip(&scheduled) {
         assert_eq!(actual.snapshot_id(), plan.snapshot_id());
-        let hits = |result: &GlobalIndexResult| {
-            result
-                .positions()
-                .unwrap()
-                .iter()
-                .map(|p| (p.bucket, p.data_file_name.clone(), p.row_position, p.score))
-                .collect::<Vec<_>>()
-        };
         assert_eq!(hits(expected), hits(actual));
-        assert_eq!(hits(actual).len(), 2);
+        assert!(actual
+            .positions()
+            .unwrap()
+            .iter()
+            .all(|p| &p.data_file_name == file));
     }
-    let empty = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), vec![]).unwrap();
+    let empty = VectorScanPlan::new(plan.snapshot().cloned(), vec![]).unwrap();
     let results = reader.read_with_executor(empty, &executor).await.unwrap();
     assert_eq!(results.len(), 3);
     assert!(results
         .iter()
         .all(|result| result.positions().unwrap().is_empty()));
+    assert_eq!(executor.sizes.lock().unwrap().len(), 3);
 }
