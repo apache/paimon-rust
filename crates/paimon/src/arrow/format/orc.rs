@@ -24,8 +24,8 @@ use crate::spec::{
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
 use arrow_array::{
-    Array, ArrayRef, LargeStringArray, ListArray, MapArray, RecordBatch, RecordBatchOptions,
-    StringArray, StructArray,
+    Array, ArrayRef, GenericStringArray, LargeStringArray, ListArray, MapArray, OffsetSizeTrait,
+    RecordBatch, RecordBatchOptions, StringArray, StructArray,
 };
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use async_trait::async_trait;
@@ -44,6 +44,19 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+
+mod nested;
+mod statistics;
+use statistics::FileStatistics;
+
+// Unlike a read failure, an encoding failure (e.g. an unrepresentable
+// timestamp) identifies invalid input to the writer.
+fn write_error<E: StdError + Send + Sync + 'static>(error: E, context: &str) -> Error {
+    Error::DataInvalid {
+        message: format!("{context}: {error}"),
+        source: Some(Box::new(error)),
+    }
+}
 
 const DEFAULT_BATCH_SIZE: usize = 8192;
 const ORC_IN_PREDICATE_MAX_LITERALS: usize = 20;
@@ -157,7 +170,7 @@ enum WriterCommand {
     Create(
         u64,
         SchemaRef,
-        Option<CompressionType>,
+        OrcWriteOptions,
         oneshot::Sender<crate::Result<()>>,
     ),
     Write(u64, RecordBatch, oneshot::Sender<crate::Result<()>>),
@@ -166,9 +179,34 @@ enum WriterCommand {
     Drop(u64),
 }
 
-struct WorkerWriter {
+enum WorkerWriter {
+    Flat(FlatWriter),
+    Nested(nested::NestedWriter),
+}
+
+struct FlatWriter {
     writer: orc_rust::ArrowWriter<SharedBuffer>,
     encoded: Arc<Mutex<Vec<u8>>>,
+    codec: Option<CompressionType>,
+    statistics: FileStatistics,
+}
+
+impl FlatWriter {
+    fn write(&mut self, batch: &RecordBatch) -> crate::Result<()> {
+        self.writer
+            .write(batch)
+            .map_err(|e| write_error(e, "Failed to write ORC batch"))?;
+        self.statistics.add_batch(batch);
+        Ok(())
+    }
+
+    fn close(self) -> crate::Result<Vec<u8>> {
+        self.writer
+            .close()
+            .map_err(|e| write_error(e, "Failed to close ORC writer"))?;
+        let bytes = std::mem::take(&mut *self.encoded.lock().unwrap());
+        self.statistics.finish_flat(bytes, self.codec)
+    }
 }
 
 #[derive(Clone)]
@@ -225,6 +263,7 @@ pub(crate) fn validate_orc_compression(
         "snappy" => Some(CompressionType::Snappy),
         "zlib" => Some(CompressionType::Zlib),
         "lz4" => Some(CompressionType::Lz4),
+        "lzo" => Some(CompressionType::Lzo),
         _ => {
             return Err(Error::Unsupported {
                 message: format!(
@@ -236,55 +275,245 @@ pub(crate) fn validate_orc_compression(
     Ok(codec)
 }
 
-/// Validate the codec and physical schema before opening any output. orc-rust
-/// 0.9 still panics for unsupported column encoders, including nested types.
-pub(crate) fn validate_orc_writer<'a>(
-    fields: impl IntoIterator<Item = &'a arrow_schema::FieldRef>,
-    compression: &str,
-    options: Option<&HashMap<String, String>>,
-) -> crate::Result<Option<CompressionType>> {
-    let codec = validate_orc_compression(compression, options)?;
-    for field in fields {
-        let supported = match field.data_type() {
-            ArrowDataType::Float32
-            | ArrowDataType::Float64
-            | ArrowDataType::Int8
-            | ArrowDataType::Int16
-            | ArrowDataType::Int32
-            | ArrowDataType::Int64
-            | ArrowDataType::Utf8
-            | ArrowDataType::LargeUtf8
-            | ArrowDataType::Binary
-            | ArrowDataType::LargeBinary
-            | ArrowDataType::Boolean
-            | ArrowDataType::Date32
-            | ArrowDataType::Timestamp(_, None) => true,
-            ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
-                // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
-                // default legacy reader adds the JVM's local time-zone offset.
-                if !options
-                    .and_then(|options| options.get("orc.timestamp-ltz.legacy.type"))
-                    .is_some_and(|value| value.eq_ignore_ascii_case("false"))
-                {
-                    return Err(Error::Unsupported {
-                        message: format!("ORC TIMESTAMP_LTZ column '{}' requires orc.timestamp-ltz.legacy.type=false", field.name()),
-                    });
-                }
-                true
+#[derive(Clone, Copy)]
+struct StringBound {
+    length: u32,
+    fixed: bool,
+}
+
+impl StringBound {
+    fn of(ty: &DataType) -> Option<Self> {
+        match ty {
+            DataType::Char(t) => Some(Self {
+                length: t.length() as u32,
+                fixed: true,
+            }),
+            DataType::VarChar(t) if t.length() < crate::spec::VarCharType::MAX_LENGTH => {
+                Some(Self {
+                    length: t.length(),
+                    fixed: false,
+                })
             }
-            _ => false,
-        };
-        if !supported {
-            return Err(Error::Unsupported {
-                message: format!(
-                    "ORC writer does not support column '{}' ({:?})",
-                    field.name(),
-                    field.data_type()
-                ),
-            });
+            _ => None,
         }
     }
-    Ok(codec)
+
+    // Apply the declared width only when encoding the ORC leaf.
+    fn apply(self, array: &ArrayRef) -> crate::Result<ArrayRef> {
+        match array.data_type() {
+            ArrowDataType::Utf8 => self.fit::<i32>(array),
+            ArrowDataType::LargeUtf8 => self.fit::<i64>(array),
+            _ => Err(Error::DataInvalid {
+                message: format!("Expected an ORC string, got {}", array.data_type()),
+                source: None,
+            }),
+        }
+    }
+
+    fn fit<O: OffsetSizeTrait>(self, array: &ArrayRef) -> crate::Result<ArrayRef> {
+        use arrow_array::builder::GenericStringBuilder;
+        let strings = array
+            .as_any()
+            .downcast_ref::<GenericStringArray<O>>()
+            .unwrap();
+        let width = self.length as usize;
+        if self.fixed
+            && (strings.len() - strings.null_count()).saturating_mul(width) > O::MAX_OFFSET
+        {
+            return Err(Error::DataInvalid {
+                message: "Padded ORC CHAR column exceeds Arrow offset capacity".into(),
+                source: None,
+            });
+        }
+        // Allocate only when the first string actually changes. Count Unicode
+        // code points and preserve trailing spaces in VARCHAR.
+        let mut builder: Option<GenericStringBuilder<O>> = None;
+        for (i, value) in strings.iter().enumerate() {
+            let Some(s) = value else {
+                if let Some(b) = &mut builder {
+                    b.append_null();
+                }
+                continue;
+            };
+            let end = if s.len() > width {
+                s.char_indices().nth(width).map_or(s.len(), |(i, _)| i)
+            } else {
+                s.len()
+            };
+            let text = &s[..end];
+            let spaces = if self.fixed {
+                width - text.chars().count()
+            } else {
+                0
+            };
+            if builder.is_none() && text.len() == s.len() && spaces == 0 {
+                continue;
+            }
+            let b = builder.get_or_insert_with(|| {
+                let mut b = GenericStringBuilder::<O>::with_capacity(strings.len(), 0);
+                b.extend(strings.iter().take(i));
+                b
+            });
+            if b.values_slice().len().saturating_add(text.len() + spaces) > O::MAX_OFFSET {
+                return Err(Error::DataInvalid {
+                    message: "Padded ORC CHAR column exceeds Arrow offset capacity".into(),
+                    source: None,
+                });
+            }
+            if spaces == 0 {
+                b.append_value(text);
+            } else {
+                use std::fmt::Write;
+                write!(b, "{text:<width$}").unwrap();
+                b.append_value("");
+            }
+        }
+        Ok(match builder {
+            Some(mut b) => Arc::new(b.finish()),
+            None => array.clone(),
+        })
+    }
+}
+
+pub(crate) struct OrcWriteOptions {
+    codec: Option<CompressionType>,
+    // Indexed by ORC column id, including the root but not Arrow's MAP entries wrapper.
+    bounds: Vec<Option<StringBound>>,
+}
+
+fn field_type<'a>(fields: &'a [DataField], index: usize, name: &str) -> Option<&'a DataType> {
+    fields
+        .get(index)
+        .filter(|f| f.name() == name)
+        .or_else(|| fields.iter().find(|f| f.name() == name))
+        .map(DataField::data_type)
+}
+
+// ORC ROW fields use names. MAP key/value names vary across Arrow producers.
+fn child_type<'a>(parent: &'a DataType, index: usize, name: &str) -> Option<&'a DataType> {
+    match parent {
+        DataType::Row(row) => field_type(row.fields(), index, name),
+        DataType::Array(array) => Some(array.element_type()),
+        DataType::Map(map) if index == 0 => Some(map.key_type()),
+        DataType::Map(map) => Some(map.value_type()),
+        DataType::Multiset(set) if index == 0 => Some(set.element_type()),
+        _ => None,
+    }
+}
+
+/// Validate the codec and physical schema before opening any output. orc-rust
+/// 0.9 still panics for unsupported leaf encoders.
+pub(crate) fn validate_orc_writer<'a>(
+    fields: impl IntoIterator<Item = &'a arrow_schema::FieldRef>,
+    logical_fields: Option<&[DataField]>,
+    compression: &str,
+    options: Option<&HashMap<String, String>>,
+) -> crate::Result<OrcWriteOptions> {
+    let codec = validate_orc_compression(compression, options)?;
+    let mut bounds = vec![None];
+    for (i, field) in fields.into_iter().enumerate() {
+        let logical = logical_fields.and_then(|fields| field_type(fields, i, field.name()));
+        validate_field(field, logical, options, &mut bounds)?;
+    }
+    Ok(OrcWriteOptions { codec, bounds })
+}
+
+fn validate_field(
+    field: &arrow_schema::FieldRef,
+    logical: Option<&DataType>,
+    options: Option<&HashMap<String, String>>,
+    bounds: &mut Vec<Option<StringBound>>,
+) -> crate::Result<()> {
+    // These have ordinary Arrow representations, but Java's OrcTypeUtil
+    // cannot construct a reader for the corresponding logical types.
+    if let Some(
+        ty @ (DataType::Vector(_)
+        | DataType::Variant(_)
+        | DataType::Geometry(_)
+        | DataType::Geography(_)),
+    ) = logical
+    {
+        return Err(Error::Unsupported {
+            message: format!(
+                "ORC writer does not support column '{}' ({ty})",
+                field.name()
+            ),
+        });
+    }
+    // Deserialized schemas can contain lengths outside the constructor's range.
+    match logical {
+        Some(DataType::Char(t)) => {
+            crate::spec::CharType::new(t.length())?;
+        }
+        Some(DataType::VarChar(t)) => {
+            crate::spec::VarCharType::new(t.length())?;
+        }
+        _ => {}
+    }
+    bounds.push(logical.and_then(StringBound::of));
+    let mut visit = |(i, child): (usize, &arrow_schema::FieldRef)| {
+        let ty = logical.and_then(|parent| child_type(parent, i, child.name()));
+        validate_field(child, ty, options, bounds)
+    };
+    let supported = match field.data_type() {
+        ArrowDataType::List(child) | ArrowDataType::LargeList(child) => return visit((0, child)),
+        ArrowDataType::Map(entries, _) => {
+            if let ArrowDataType::Struct(fields) = entries.data_type() {
+                if fields.len() == 2 {
+                    return fields.iter().enumerate().try_for_each(visit);
+                }
+            }
+            false
+        }
+        ArrowDataType::Struct(fields) => {
+            if fields.is_empty() {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "ORC cannot round-trip empty ROW<> column '{}'",
+                        field.name()
+                    ),
+                });
+            }
+            return fields.iter().enumerate().try_for_each(visit);
+        }
+        ArrowDataType::Float32
+        | ArrowDataType::Float64
+        | ArrowDataType::Int8
+        | ArrowDataType::Int16
+        | ArrowDataType::Int32
+        | ArrowDataType::Int64
+        | ArrowDataType::Utf8
+        | ArrowDataType::LargeUtf8
+        | ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::Boolean
+        | ArrowDataType::Date32
+        | ArrowDataType::Timestamp(_, None) => true,
+        ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
+            // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
+            // default legacy reader adds the JVM's local time-zone offset.
+            if !options
+                .and_then(|options| options.get("orc.timestamp-ltz.legacy.type"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+            {
+                return Err(Error::Unsupported {
+                        message: format!("ORC TIMESTAMP_LTZ column '{}' requires orc.timestamp-ltz.legacy.type=false", field.name()),
+                    });
+            }
+            true
+        }
+        _ => false,
+    };
+    if !supported {
+        return Err(Error::Unsupported {
+            message: format!(
+                "ORC writer does not support column '{}' ({:?})",
+                field.name(),
+                field.data_type()
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl OrcFormatWriter {
@@ -292,9 +521,10 @@ impl OrcFormatWriter {
         output: &OutputFile,
         schema: SchemaRef,
         compression: &str,
+        logical_fields: Option<&[DataField]>,
         options: Option<&HashMap<String, String>>,
     ) -> crate::Result<Self> {
-        let codec = validate_orc_writer(schema.fields(), compression, options)?;
+        let config = validate_orc_writer(schema.fields(), logical_fields, compression, options)?;
         let output = output.writer().await?;
         let writer_id = NEXT_ORC_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let worker = orc_worker(writer_id)?;
@@ -303,7 +533,7 @@ impl OrcFormatWriter {
             .send(WriterCommand::Create(
                 writer_id,
                 schema.clone(),
-                codec,
+                config,
                 ready_tx,
             ))
             .map_err(|_| worker_stopped())?;
@@ -374,8 +604,22 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
     let mut writers: HashMap<u64, WorkerWriter> = HashMap::new();
     while let Some(command) = commands.blocking_recv() {
         match command {
-            WriterCommand::Create(id, schema, codec, done) => {
+            WriterCommand::Create(id, schema, config, done) => {
+                let OrcWriteOptions { codec, bounds } = config;
+                if schema.fields().iter().any(|f| f.data_type().is_nested())
+                    || matches!(codec, Some(CompressionType::Lzo))
+                    || bounds.iter().any(Option::is_some)
+                {
+                    if done.send(Ok(())).is_ok() {
+                        writers.insert(
+                            id,
+                            WorkerWriter::Nested(nested::NestedWriter::new(schema, codec, bounds)),
+                        );
+                    }
+                    continue;
+                }
                 let encoded = Arc::new(Mutex::new(Vec::new()));
+                let statistics = FileStatistics::flat(schema.fields().len());
                 let mut builder =
                     orc_rust::ArrowWriterBuilder::new(SharedBuffer(encoded.clone()), schema)
                         .with_stripe_byte_size(usize::MAX);
@@ -388,7 +632,15 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
                 });
                 if done
                     .send(result.map(|writer| {
-                        writers.insert(id, WorkerWriter { writer, encoded });
+                        writers.insert(
+                            id,
+                            WorkerWriter::Flat(FlatWriter {
+                                writer,
+                                encoded,
+                                codec,
+                                statistics,
+                            }),
+                        );
                     }))
                     .is_err()
                 {
@@ -396,48 +648,34 @@ fn run_orc_worker(mut commands: mpsc::UnboundedReceiver<WriterCommand>) {
                 }
             }
             WriterCommand::Write(id, batch, done) => {
-                let result = writers
-                    .get_mut(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state
-                            .writer
-                            .write(&batch)
-                            .map_err(|error| Error::DataInvalid {
-                                message: format!("Failed to write ORC batch: {error}"),
-                                source: Some(Box::new(error)),
-                            })
-                    });
+                let result = match writers.get_mut(&id) {
+                    Some(WorkerWriter::Nested(writer)) => {
+                        writer.write(&batch);
+                        Ok(())
+                    }
+                    Some(WorkerWriter::Flat(state)) => state.write(&batch),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Flush(id, done) => {
-                let result = writers
-                    .get_mut(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state
-                            .writer
-                            .flush_stripe()
-                            .map_err(|error| Error::DataInvalid {
-                                message: format!("Failed to flush ORC stripe: {error}"),
-                                source: Some(Box::new(error)),
-                            })?;
-                        Ok(std::mem::take(&mut *state.encoded.lock().unwrap()))
-                    });
+                let result = match writers.get_mut(&id) {
+                    Some(WorkerWriter::Nested(writer)) => writer.flush(),
+                    Some(WorkerWriter::Flat(state)) => state
+                        .writer
+                        .flush_stripe()
+                        .map_err(|e| write_error(e, "Failed to flush ORC stripe"))
+                        .map(|_| std::mem::take(&mut *state.encoded.lock().unwrap())),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Close(id, done) => {
-                let result = writers
-                    .remove(&id)
-                    .ok_or_else(worker_stopped)
-                    .and_then(|state| {
-                        state.writer.close().map_err(|error| Error::DataInvalid {
-                            message: format!("Failed to close ORC writer: {error}"),
-                            source: Some(Box::new(error)),
-                        })?;
-                        let encoded = std::mem::take(&mut *state.encoded.lock().unwrap());
-                        Ok(encoded)
-                    });
+                let result = match writers.remove(&id) {
+                    Some(WorkerWriter::Nested(writer)) => writer.close(),
+                    Some(WorkerWriter::Flat(state)) => state.close(),
+                    None => Err(worker_stopped()),
+                };
                 let _ = done.send(result);
             }
             WriterCommand::Drop(id) => {
@@ -509,6 +747,16 @@ impl FormatFileWriter for OrcFormatWriter {
         self.publish_encoded(encoded).await?;
         self.output.close().await?;
         Ok(FormatWriteResult::new(self.bytes_written as u64))
+    }
+}
+
+fn has_leaf(ty: &DataType, test: fn(&DataType) -> bool) -> bool {
+    match ty {
+        DataType::Array(a) => has_leaf(a.element_type(), test),
+        DataType::Map(m) => has_leaf(m.key_type(), test) || has_leaf(m.value_type(), test),
+        DataType::Multiset(m) => has_leaf(m.element_type(), test),
+        DataType::Row(r) => r.fields().iter().any(|f| has_leaf(f.data_type(), test)),
+        _ => test(ty),
     }
 }
 
@@ -696,69 +944,164 @@ fn read_orc_selection(
 struct OrcTimestampReadPlan {
     decode_schema: SchemaRef,
     output_schema: SchemaRef,
-    nanos_per_tick: Vec<(usize, i128)>,
 }
 
 impl OrcTimestampReadPlan {
-    fn create(projected: &SchemaRef, fields: &[DataField]) -> crate::Result<Option<Self>> {
-        use arrow_schema::{SchemaBuilder, TimeUnit};
+    fn create(
+        schema: impl FnOnce() -> SchemaRef,
+        fields: &[DataField],
+    ) -> crate::Result<Option<Self>> {
+        use arrow_schema::SchemaBuilder;
 
-        let mut decode = SchemaBuilder::from(projected.as_ref());
-        let mut output = SchemaBuilder::from(projected.as_ref());
-        let mut nanos_per_tick = Vec::new();
-        for column in fields {
-            let precision = match column.data_type() {
-                DataType::Timestamp(t) => t.precision(),
-                DataType::LocalZonedTimestamp(t) => t.precision(),
-                _ => continue,
-            };
+        let mut timestamps = fields
+            .iter()
+            .filter(|f| {
+                has_leaf(f.data_type(), |t| {
+                    matches!(t, DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_))
+                })
+            })
+            .peekable();
+        if timestamps.peek().is_none() {
+            return Ok(None);
+        }
+        let projected = schema();
+        let mut schemas = None;
+        for column in timestamps {
             let Some((index, field)) = projected.fields().find(column.name()) else {
                 continue;
             };
-            let ArrowDataType::Timestamp(_, zone) = field.data_type() else {
-                continue;
-            };
-            let unit = crate::arrow::timestamp_time_unit(precision)?;
-            let divisor = match unit {
-                TimeUnit::Second => 1_000_000_000,
-                TimeUnit::Millisecond => 1_000_000,
-                TimeUnit::Microsecond => 1_000,
-                TimeUnit::Nanosecond => continue,
-            };
-            Arc::make_mut(decode.field_mut(index)).set_data_type(ArrowDataType::Decimal128(38, 9));
-            Arc::make_mut(output.field_mut(index))
-                .set_data_type(ArrowDataType::Timestamp(unit, zone.clone()));
-            nanos_per_tick.push((index, divisor));
+            let ty = column.data_type();
+            let decoded = Self::field(field, ty, true)?;
+            if decoded != *field {
+                let (decode, output) = schemas.get_or_insert_with(|| {
+                    (
+                        SchemaBuilder::from(projected.as_ref()),
+                        SchemaBuilder::from(projected.as_ref()),
+                    )
+                });
+                *decode.field_mut(index) = decoded;
+                *output.field_mut(index) = Self::field(field, ty, false)?;
+            }
         }
-        Ok((!nanos_per_tick.is_empty()).then(|| Self {
+        Ok(schemas.map(|(decode, output)| Self {
             decode_schema: Arc::new(decode.finish()),
             output_schema: Arc::new(output.finish()),
-            nanos_per_tick,
         }))
     }
 
-    fn restore(&self, batch: RecordBatch) -> crate::Result<RecordBatch> {
-        use arrow_array::{types::Int64Type, Decimal128Array};
+    // Keep ORC's nested field names and nullability. The MAP entries Struct
+    // has no corresponding logical type, so pass the MAP through to its children.
+    fn field(
+        field: &arrow_schema::FieldRef,
+        logical: &DataType,
+        decode: bool,
+    ) -> crate::Result<arrow_schema::FieldRef> {
+        use arrow_schema::TimeUnit;
+        let ty = match (field.data_type(), logical) {
+            (ArrowDataType::Timestamp(_, zone), _) => {
+                let precision = match logical {
+                    DataType::Timestamp(t) => t.precision(),
+                    DataType::LocalZonedTimestamp(t) => t.precision(),
+                    _ => return Ok(field.clone()),
+                };
+                let unit = crate::arrow::timestamp_time_unit(precision)?;
+                if unit == TimeUnit::Nanosecond {
+                    return Ok(field.clone());
+                }
+                if decode {
+                    ArrowDataType::Decimal128(38, 9)
+                } else {
+                    ArrowDataType::Timestamp(unit, zone.clone())
+                }
+            }
+            (ArrowDataType::List(child), DataType::Array(array)) => {
+                ArrowDataType::List(Self::field(child, array.element_type(), decode)?)
+            }
+            (ArrowDataType::Map(entries, sorted), DataType::Map(_) | DataType::Multiset(_)) => {
+                ArrowDataType::Map(Self::field(entries, logical, decode)?, *sorted)
+            }
+            (ArrowDataType::Struct(fields), _) => {
+                let children = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, child)| match child_type(logical, i, child.name()) {
+                        Some(ty) => Self::field(child, ty, decode),
+                        None => Ok(child.clone()),
+                    })
+                    .collect::<crate::Result<Vec<_>>>()?;
+                ArrowDataType::Struct(children.into())
+            }
+            _ => return Ok(field.clone()),
+        };
+        Ok(Arc::new(field.as_ref().clone().with_data_type(ty)))
+    }
 
+    fn restore(&self, batch: RecordBatch) -> crate::Result<RecordBatch> {
         let (_, mut columns, _) = batch.into_parts();
-        for &(index, divisor) in &self.nanos_per_tick {
-            let field = self.output_schema.field(index);
-            let nanos = columns[index]
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .ok_or_else(|| Error::DataInvalid {
-                    message: format!("Expected ORC timestamp nanoseconds for '{}'", field.name()),
-                    source: None,
-                })?;
-            // Match Arrow timestamp casts, truncating toward zero before narrowing.
-            let ticks = nanos
-                .try_unary::<_, Int64Type, _>(|value| i64::try_from(value / divisor))
-                .map_err(|e| orc_error(e, "ORC timestamp is out of range"))?;
-            columns[index] = arrow_cast::cast(&ticks, field.data_type())
-                .map_err(|e| orc_error(e, "Failed to restore ORC timestamp"))?;
+        for (array, field) in columns.iter_mut().zip(self.output_schema.fields()) {
+            if array.data_type() != field.data_type() {
+                *array = arrow_array::make_array(Self::restore_data(
+                    array.to_data(),
+                    field.data_type(),
+                )?);
+            }
         }
         RecordBatch::try_new(self.output_schema.clone(), columns)
             .map_err(|e| orc_error(e, "Failed to restore ORC batch"))
+    }
+
+    fn restore_data(
+        data: arrow_data::ArrayData,
+        target: &ArrowDataType,
+    ) -> crate::Result<arrow_data::ArrayData> {
+        use arrow_array::{types::Int64Type, Decimal128Array};
+        use arrow_schema::TimeUnit;
+        if data.data_type() == target {
+            return Ok(data);
+        }
+        let children = match target {
+            ArrowDataType::Timestamp(unit, _)
+                if data.data_type() == &ArrowDataType::Decimal128(38, 9) =>
+            {
+                let divisor = match unit {
+                    TimeUnit::Second => 1_000_000_000,
+                    TimeUnit::Millisecond => 1_000_000,
+                    TimeUnit::Microsecond => 1_000,
+                    TimeUnit::Nanosecond => 1,
+                };
+                // Match Arrow casts, truncating toward zero before narrowing.
+                let ticks = Decimal128Array::from(data)
+                    .try_unary::<_, Int64Type, _>(|value| i64::try_from(value / divisor))
+                    .map_err(|e| orc_error(e, "ORC timestamp is out of range"))?;
+                return arrow_cast::cast(&ticks, target)
+                    .map(|a| a.to_data())
+                    .map_err(|e| orc_error(e, "Failed to restore ORC timestamp"));
+            }
+            ArrowDataType::List(child) | ArrowDataType::Map(child, _) => vec![Self::restore_data(
+                data.child_data()[0].clone(),
+                child.data_type(),
+            )?],
+            ArrowDataType::Struct(fields) => data
+                .child_data()
+                .iter()
+                .zip(fields)
+                .map(|(child, field)| Self::restore_data(child.clone(), field.data_type()))
+                .collect::<crate::Result<Vec<_>>>()?,
+            _ => {
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "Unexpected ORC timestamp conversion from {} to {target}",
+                        data.data_type()
+                    ),
+                    source: None,
+                })
+            }
+        };
+        data.into_builder()
+            .data_type(target.clone())
+            .child_data(children)
+            .build()
+            .map_err(|e| orc_error(e, "Failed to restore nested ORC timestamp"))
     }
 }
 
@@ -797,16 +1140,12 @@ impl FormatFileReader for OrcFormatReader {
 
         let mut builder = builder.with_projection(projection);
 
-        let timestamp_plan = if scan_fields.iter().any(|field| {
-            matches!(
-                field.data_type(),
-                DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
-            )
-        }) {
-            OrcTimestampReadPlan::create(&builder.schema(), &scan_fields)?
-        } else {
-            None
-        };
+        // Shared-shredded maps store timestamps in both direct fields and
+        // the overflow map. Decode the physical layout before assembly.
+        let physical_fields = map_read_plan
+            .as_ref()
+            .map_or(scan_fields.as_slice(), |p| p.physical_fields());
+        let timestamp_plan = OrcTimestampReadPlan::create(|| builder.schema(), physical_fields)?;
         if let Some(plan) = &timestamp_plan {
             builder = builder.with_schema(plan.decode_schema.clone());
         }
@@ -840,7 +1179,11 @@ impl FormatFileReader for OrcFormatReader {
         // columns; DataFileReader projects to the requested output by name afterwards.
         // Own the predicate context (scan_fields + cloned FilePredicates) for the
         // 'static stream.
-        let logical_fields = scan_fields.clone();
+        let char_fields = scan_fields
+            .iter()
+            .filter(|f| has_leaf(f.data_type(), |t| matches!(t, DataType::Char(_))))
+            .map(|f| (f.name().to_owned(), f.data_type().clone()))
+            .collect::<HashMap<_, _>>();
         let residual: Option<(FilePredicates, Vec<DataField>)> = predicates.map(|fp| {
             (
                 FilePredicates {
@@ -862,23 +1205,14 @@ impl FormatFileReader for OrcFormatReader {
                     Some(plan) => plan.assemble_batch(&batch)?,
                     None => batch,
                 };
-                let schema = batch.schema();
-                let columns = schema
-                    .fields()
-                    .iter()
-                    .zip(batch.columns())
-                    .map(|(field, column)| {
-                        match logical_fields.iter().find(|f| f.name() == field.name()) {
-                            Some(field) => normalize_orc_char(column, field.data_type()),
-                            None => Ok(Arc::clone(column)),
+                if !char_fields.is_empty() {
+                    let schema = batch.schema();
+                    let mut columns = batch.columns().to_vec();
+                    for (field, column) in schema.fields().iter().zip(&mut columns) {
+                        if let Some(ty) = char_fields.get(field.name()) {
+                            *column = normalize_orc_char(column, ty)?;
                         }
-                    })
-                    .collect::<crate::Result<Vec<_>>>()?;
-                if columns
-                    .iter()
-                    .zip(batch.columns())
-                    .any(|(a, b)| !Arc::ptr_eq(a, b))
-                {
+                    }
                     batch =
                         RecordBatch::try_new(schema, columns).map_err(|e| Error::DataInvalid {
                             message: format!("Failed to rebuild ORC batch: {e}"),
@@ -1205,6 +1539,20 @@ impl AsyncChunkReader for OrcFileReader {
 mod tests {
     use super::*;
     use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
+
+    #[test]
+    fn orc_char_padding_checks_arrow_offset_capacity_before_allocating() {
+        // Use a synthetic width to exercise the same check as many CHAR(255) rows.
+        let bound = StringBound {
+            length: i32::MAX as u32,
+            fixed: true,
+        };
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["", ""]));
+        assert!(matches!(
+            bound.apply(&values),
+            Err(Error::DataInvalid { .. })
+        ));
+    }
 
     #[test]
     fn orc_char_normalization_preserves_nulls_slices_and_non_padding_whitespace() {
@@ -2054,6 +2402,7 @@ mod tests {
             schema.clone(),
             "zstd",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2070,6 +2419,16 @@ mod tests {
 
         let input = file_io.new_input(path).unwrap();
         let size = input.metadata().await.unwrap().size;
+        let mut bytes = input.read().await.unwrap();
+        let footer = orc_rust::reader::metadata::read_metadata(&mut bytes).unwrap();
+        let stats = footer.column_file_statistics();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].number_of_values(), 4);
+        assert_eq!(stats[1].number_of_values(), 4);
+        assert!(matches!(
+            stats[1].type_statistics(),
+            Some(orc_rust::statistics::TypeStatistics::Integer { min: 1, max: 4, .. })
+        ));
         let read_fields = [field(0, "id", DataType::Int(IntType::new()))];
         let mut stream = OrcFormatReader
             .read_batch_stream(
@@ -2113,6 +2472,7 @@ mod tests {
                 &file_io.new_output(&path).unwrap(),
                 schema.clone(),
                 "zstd",
+                None,
                 None,
             )
             .await

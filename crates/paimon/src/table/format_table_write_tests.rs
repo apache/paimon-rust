@@ -1307,6 +1307,7 @@ async fn orc_compression_is_written_to_the_file_and_read_back() {
         (Some("ZLIB"), None, "Zlib"),
         (Some("lz4"), None, "Lz4"),
         (Some("none"), None, "None"),
+        (Some("LZO"), None, "Lzo"),
         (Some("lzo"), Some("zlib"), "Zlib"),
     ] {
         let mut options = vec![("file.format", "orc")];
@@ -1341,7 +1342,10 @@ fn orc_rejects_compression_it_cannot_write() {
     let table = memory_table(
         "format_orc_unsupported_compression",
         false,
-        &[("file.format", "orc"), ("file.compression", "lzo")],
+        &[
+            ("file.format", "orc"),
+            ("file.compression", "invalid-codec"),
+        ],
     );
     let error = table.new_write_builder().new_write().err().unwrap();
     assert!(error.to_string().contains("ORC compression"), "{error}");

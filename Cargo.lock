@@ -5083,6 +5083,7 @@ dependencies = [
  "parquet",
  "percent-encoding",
  "pretty_assertions",
+ "prost 0.13.5",
  "rand 0.8.7",
  "regex",
  "reqwest 0.12.28",
