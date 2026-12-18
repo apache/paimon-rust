@@ -58,11 +58,19 @@ impl Table {
         })
     }
 
-    /// Drop a sibling branch after checking the loaded table's read dependencies.
+    /// Check both the loaded view and main's current read dependencies before deletion.
     pub async fn drop_branch(&self, name: &str) -> crate::Result<()> {
         let manager = self.filesystem_branch_manager()?;
         BranchManager::validate_existing_branch_name(name)?;
         BranchManager::ensure_branch_deletable(self.schema().options(), name)?;
+        // A sibling branch or an older main handle may predate an ALTER on main.
+        let main = SchemaManager::new(self.file_io().clone(), self.location().to_owned())
+            .latest()
+            .await?
+            .ok_or_else(|| crate::Error::TableNotExist {
+                full_name: self.identifier().full_name(),
+            })?;
+        BranchManager::ensure_branch_deletable(main.options(), name)?;
         manager.drop_branch(name).await
     }
 
@@ -202,7 +210,7 @@ impl BranchManager {
         // FileSystemBranchManager checks the table root for main. A blank
         // name is not an alias for it, including for create-if-absent.
         if branch_name == DEFAULT_MAIN_BRANCH {
-            return self.file_io.exists(&self.table_path).await;
+            return self.file_io.exists_dir(&self.table_path).await;
         }
         if branch_name.trim().is_empty() {
             return Ok(false);
@@ -341,6 +349,7 @@ impl BranchManager {
 
     /// Drop an existing branch.
     pub async fn drop_branch(&self, branch_name: &str) -> crate::Result<()> {
+        Self::validate_existing_branch_name(branch_name)?;
         if !self.branch_exists(branch_name).await? {
             return Err(crate::Error::DataInvalid {
                 message: format!("Branch name '{}' doesn't exist.", branch_name),
@@ -644,6 +653,8 @@ mod tests {
         write_schema(&file_io, &schema_manager, &test_schema()).await;
 
         let bm = BranchManager::new(file_io.clone(), table_path.clone());
+        assert!(bm.branch_exists(DEFAULT_MAIN_BRANCH).await.unwrap());
+        assert!(bm.drop_branch(DEFAULT_MAIN_BRANCH).await.is_err());
         bm.create_branch("my_branch").await.unwrap();
 
         assert!(bm.branch_exists("my_branch").await.unwrap());

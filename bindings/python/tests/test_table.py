@@ -535,6 +535,20 @@ def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
     assert main.list_branches() == ["blue", "empty"]
 
 
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_drop_branch_checks_latest_main_options(tmp_path, branch_tables, key):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t", json.dumps([dict(action="setOption", key=key, value="empty")]))
+    for table in (main, blue):
+        with pytest.raises(ValueError, match=key):
+            table.drop_branch("empty")
+    assert main.branch_exists("empty")
+    catalog.alter_table("bdb.t", json.dumps([dict(action="removeOption", key=key)]))
+    blue.drop_branch("empty")
+    assert not main.branch_exists("empty")
+
+
 def test_branch_partition_statistics_are_isolated(branch_tables):
     main, blue, empty = branch_tables
     assert sorted(p["dt"] for p in main.list_partitions()) == ["blue", "main"]
