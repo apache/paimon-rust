@@ -283,7 +283,10 @@ impl BranchManager {
 
         // Reopening the source path could copy a concurrent replacement of the tag.
         let tag_dst = tag_manager.with_branch(branch_name).tag_path(tag_name);
-        self.file_io.new_output(&tag_dst)?.write(tag_bytes).await?;
+        self.file_io
+            .new_output(&tag_dst)?
+            .write(tag_bytes.clone())
+            .await?;
 
         // Copy the live snapshot, or restore an expired snapshot from the tag.
         let snapshot_manager = SnapshotManager::new(self.file_io.clone(), self.table_path.clone())
@@ -295,23 +298,9 @@ impl BranchManager {
         if self.file_io.exists(&snap_src).await? {
             self.file_io.copy_file(&snap_src, &snap_dst).await?;
         } else {
-            // Keep snapshot fields unknown to Rust, excluding Java's tag-only metadata.
-            let tag_bytes = self.file_io.new_input(&tag_dst)?.read().await?;
-            let mut snapshot_json: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&tag_bytes).map_err(|e| crate::Error::DataInvalid {
-                    message: format!("tag '{tag_name}' JSON invalid: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
-            snapshot_json.remove("tagCreateTime");
-            snapshot_json.remove("tagTimeRetained");
-            let json =
-                serde_json::to_vec(&snapshot_json).map_err(|e| crate::Error::DataInvalid {
-                    message: format!("failed to serialize snapshot: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
             self.file_io
                 .new_output(&snap_dst)?
-                .write(bytes::Bytes::from(json))
+                .write(TagManager::trim_to_snapshot(tag_name, &tag_bytes)?)
                 .await?;
         }
 

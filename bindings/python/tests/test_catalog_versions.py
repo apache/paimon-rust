@@ -162,6 +162,45 @@ def test_rollback_instants_and_guards_are_forwarded(transport, instant, payload,
     assert body == expected
 
 
+@pytest.fixture
+def rollback_table(transport, tmp_path):
+    server, catalog = transport
+    response = dict(id="main-id", database="db", name="t", schemaId=2, path=str(tmp_path),
+                    isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                                  partitionKeys=[], primaryKeys=[], options={}))
+    return server, catalog.table_from_rest_response("db.t", json.dumps(response))
+
+
+def test_table_rollback_uses_copied_branch_identity(rollback_table):
+    server, main = rollback_table
+    blue = main.copy_with_resolved_schema(main.schema_json(), branch="blue")
+    blue.rollback_to(Instant.tag("release"))
+    main.rollback_to(Instant.snapshot(7))
+    assert server.requests == [
+        ("POST", "/v1/tenant/databases/db/tables/t%24branch_blue/rollback",
+         {"instant": {"type": "tag", "tagName": "release"}}),
+        ("POST", "/v1/tenant/databases/db/tables/t/rollback",
+         {"instant": {"type": "snapshot", "snapshotId": 7}, "tableId": "main-id"}),
+    ]
+
+
+def test_table_rollback_timestamp_requires_catalog_snapshot(rollback_table, tmp_path):
+    server, table = rollback_table
+    snapshots = tmp_path / "snapshot"
+    snapshots.mkdir()
+    (snapshots / "snapshot-6").write_text(json.dumps(dict(SNAPSHOT, id=6, timeMillis=100)))
+    # REST has already published snapshot 7, but only 6 is visible on disk.
+    with pytest.raises(CatalogError) as missing:
+        table.rollback_to_timestamp(123)
+    assert missing.value.code == 404
+    assert server.requests == [("GET", "/v1/tenant/databases/db/tables/t/snapshot", None)]
+
+    (snapshots / "snapshot-7").write_text(json.dumps(SNAPSHOT))
+    table.rollback_to_timestamp(123)
+    assert server.requests[-1] == ("POST", "/v1/tenant/databases/db/tables/t/rollback",
+                                   {"instant": {"type": "snapshot", "snapshotId": 7}, "tableId": "main-id"})
+
+
 @pytest.mark.parametrize("operation", ["create_tag", "delete_tag", "rollback_to"])
 @pytest.mark.parametrize("status", [400, 403, 409, 429, 500, 501, 503])
 def test_failed_mutations_are_not_replayed(transport, operation, status):
