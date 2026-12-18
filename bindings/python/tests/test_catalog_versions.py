@@ -268,6 +268,61 @@ def test_partition_page_uses_catalog_fallback_on_501(transport, tmp_path, patter
         assert parse_qs(urlsplit(server.requests[0][1]).query)["partitionNamePattern"] == [pattern]
 
 
+@pytest.mark.parametrize("identifier,suffix", [
+    (("db/one", "view+%"), "db%2Fone/semantic-views/view%2B%25"),
+    ((".", ".."), "%2E/semantic-views/%2E%2E"),
+    (("..", "%2E"), "%2E%2E/semantic-views/%252E"),
+])
+def test_semantic_view_uses_exact_path_and_saved_document(transport, identifier, suffix):
+    server, catalog = transport
+    path = "/v1/tenant/databases/" + suffix
+    definition = {"format": "provider-yaml", "content": "# 文档\r\nversion: 1\n"}
+    server.body = {"name": "saved", "definition": dict(definition, content="stored")}
+    assert json.loads(catalog.upsert_semantic_view(identifier, json.dumps(definition))) == server.body
+    assert json.loads(catalog.get_semantic_view(identifier)) == server.body
+    server.body = ""
+    catalog.delete_semantic_view(identifier)
+    assert server.requests == [("POST", path, {"definition": definition}),
+                               ("GET", path, None), ("DELETE", path, None)]
+
+
+def test_semantic_view_status_and_incomplete_responses(transport):
+    server, catalog = transport
+    definition = {"format": "custom", "content": "input"}
+    server.status, server.body = 202, {"name": "v", "definition": definition}
+    assert json.loads(catalog.upsert_semantic_view("db.v", json.dumps(definition))) == server.body
+    server.status, server.body = 204, ""
+    catalog.delete_semantic_view("db.v")
+    server.status, server.body = 303, "private redirect body"
+    with pytest.raises(CatalogError, match="HTTP 303") as error:
+        catalog.upsert_semantic_view("db.v", json.dumps(definition))
+    assert "private" not in str(error.value)
+    assert len(server.requests) == 3
+    server.status, server.body = 200, {"name": "v", "definition": None}
+    with pytest.raises(CatalogError, match="definition must not be null"):
+        catalog.get_semantic_view("db.v")
+
+
+def test_semantic_view_page_and_validation(transport):
+    server, catalog = transport
+    for limit in (0, -1, 1001):
+        with pytest.raises(ValueError, match="max_results"):
+            catalog.list_semantic_views_paged("db", limit)
+    with pytest.raises(ValueError, match="1 MiB"):
+        catalog.upsert_semantic_view("db.v", json.dumps({"format": "yaml", "content": "华" * 349526}))
+    assert server.requests == []
+    server.body = {"semanticViews": None, "nextPageToken": "keep"}
+    assert catalog.list_semantic_views_paged("..", 1000, "a+b /") == ([], "keep")
+    url = urlsplit(server.requests[0][1])
+    assert url.path == "/v1/tenant/databases/%2E%2E/semantic-views"
+    assert parse_qs(url.query) == {"pageToken": ["a+b /"], "maxResults": ["1000"]}
+    server.status, server.body = 404, {"resourceType": "SEMANTIC_VIEW", "resourceName": "v"}
+    with pytest.raises(CatalogError) as caught:
+        catalog.delete_semantic_view("db.v")
+    assert (caught.value.code, caught.value.resource_type) == (404, "SEMANTIC_VIEW")
+    assert len(server.requests) == 2
+
+
 def test_rest_options_token_and_partition_lookups(transport):
     server, catalog = transport
     assert catalog.rest_options()["prefix"] == "tenant"

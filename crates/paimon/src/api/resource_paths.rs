@@ -157,6 +157,35 @@ impl ResourcePaths {
         )
     }
 
+    /// Preserve dot-only names in every semantic-view path segment, including the prefix.
+    pub fn semantic_views(&self, database: &str) -> String {
+        let base = match self.base_path.as_str() {
+            "/v1/." => "/v1/%2E",
+            "/v1/.." => "/v1/%2E%2E",
+            base => base,
+        };
+        format!(
+            "{base}/databases/{}/semantic-views",
+            Self::semantic_segment(database)
+        )
+    }
+
+    /// A semantic view has its own endpoint, independent of persistent SQL views.
+    pub fn semantic_view(&self, database: &str, name: &str) -> String {
+        format!(
+            "{}/{}",
+            self.semantic_views(database),
+            Self::semantic_segment(name)
+        )
+    }
+
+    fn semantic_segment(value: &str) -> String {
+        match value {
+            "." | ".." => value.replace('.', "%2E"),
+            _ => RESTUtil::encode_string(value),
+        }
+    }
+
     /// Get the views endpoint path for a database.
     pub fn views(&self, database_name: &str) -> String {
         format!(

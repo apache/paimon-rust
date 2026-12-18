@@ -5046,6 +5046,8 @@ dependencies = [
  "http",
  "httpdate",
  "hyper",
+ "hyper-tls",
+ "hyper-util",
  "indexmap 2.14.0",
  "jiff",
  "lexical-write-float",

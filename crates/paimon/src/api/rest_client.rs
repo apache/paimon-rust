@@ -28,9 +28,16 @@ use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::time::Duration;
 
+type ExactPathClient = hyper_util::client::legacy::Client<
+    hyper_tls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    reqwest::Body,
+>;
+
 /// Asynchronous HTTP client for REST API calls.
 pub struct HttpClient {
     client: reqwest::Client,
+    exact_path_client: tokio::sync::OnceCell<ExactPathClient>,
+    user_agent: String,
     base_url: String,
     auth_function: Option<RESTAuthFunction>,
 }
@@ -60,6 +67,8 @@ impl HttpClient {
     ) -> Result<Self> {
         Ok(HttpClient {
             client: Self::build_client(agent)?,
+            exact_path_client: tokio::sync::OnceCell::new(),
+            user_agent: agent.to_string(),
             base_url: Self::normalize_uri(base_url)?,
             auth_function,
         })
@@ -68,6 +77,7 @@ impl HttpClient {
     /// Replace the default User-Agent, e.g. after options are merged with the server config.
     pub(crate) fn set_user_agent(&mut self, agent: &str) -> Result<()> {
         self.client = Self::build_client(agent)?;
+        self.user_agent = agent.to_string();
         Ok(())
     }
 
@@ -506,6 +516,124 @@ impl HttpClient {
         })
     }
 
+    /// The URL parser removes even percent-encoded dot segments. Use an HTTP URI
+    /// directly for paths containing such names and mutations that must not redirect.
+    /// The catalog still owns the transport, credentials and error handling.
+    pub(super) async fn request_exact(
+        &self,
+        method: http::Method,
+        path: &str,
+        params: &[(&str, String)],
+        body: Option<String>,
+    ) -> Result<String> {
+        // Normalize the gateway exactly as reqwest does, before appending opaque names.
+        let base = reqwest::Url::parse(&self.base_url).map_err(|_| Error::ConfigInvalid {
+            message: "Invalid REST base URI".into(),
+        })?;
+        let mut url = format!("{}{path}", base.as_str().trim_end_matches('/'));
+        let read = method == http::Method::GET;
+        if !params.is_empty() {
+            url.push('?');
+            url::form_urlencoded::Serializer::new(&mut url)
+                .extend_pairs(params)
+                .finish();
+        }
+        let params = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        let headers = self
+            .build_auth_headers(method.as_str(), path, body.as_deref(), params)
+            .await?;
+        let mut builder = http::Request::builder().method(method).uri(url);
+        if body.is_some() {
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        let mut request = builder
+            .body(reqwest::Body::from(body.unwrap_or_default()))
+            .map_err(|_| Error::ConfigInvalid {
+                message: "Invalid REST URI".into(),
+            })?;
+        if let Ok(agent) = HeaderValue::from_str(&self.user_agent) {
+            request
+                .headers_mut()
+                .insert(http::header::USER_AGENT, agent);
+        }
+        request.headers_mut().extend(Self::header_map(&headers)?);
+
+        let client = self
+            .exact_path_client
+            .get_or_try_init(|| async {
+                let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+                http.enforce_http(false);
+                let tls = native_tls::TlsConnector::new().map_err(|e| Error::UnexpectedError {
+                    message: "Failed to initialize REST TLS".into(),
+                    source: Some(Box::new(e)),
+                })?;
+                let connector = hyper_tls::HttpsConnector::from((http, tls.into()));
+                Ok::<_, Error>(
+                    hyper_util::client::legacy::Client::builder(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .retry_canceled_requests(false)
+                    .build(connector),
+                )
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(180), async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|e| Error::UnexpectedError {
+                    message: "REST request failed".into(),
+                    source: Some(Box::new(e)),
+                })?;
+            let status = response.status();
+            let response = reqwest::Response::from(response.map(reqwest::Body::wrap));
+            if read && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                // Re-sign a redirected GET within this catalog. Never forward credentials
+                // to another origin or turn a redirected write into a successful read.
+                let target = response
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|h| h.to_str().ok())
+                    .filter(|s| s.starts_with('/'))
+                    .and_then(|s| base.join(s).ok())
+                    .filter(|target| target.origin() == base.origin());
+                if let Some(target) = target {
+                    let params = target.query_pairs().into_owned().collect();
+                    let headers = self
+                        .build_auth_headers("GET", target.path(), None, params)
+                        .await?;
+                    let request = Self::apply_headers(self.client.get(target), &headers)?;
+                    let redirected = request.send().await.map_err(|e| Error::UnexpectedError {
+                        message: "REST redirect failed".into(),
+                        source: Some(Box::new(e.without_url())),
+                    })?;
+                    return Self::response_text(redirected).await;
+                }
+            }
+            // Java RESTUtil.isSuccessful accepts these three statuses. A redirect
+            // body can contain a document or a signed URL and is never an error message.
+            if !status.is_client_error()
+                && !status.is_server_error()
+                && !matches!(status.as_u16(), 200 | 202 | 204)
+            {
+                return Err(RestError::Unexpected {
+                    code: status.as_u16().into(),
+                    message: format!("HTTP {status}"),
+                }
+                .into());
+            }
+            Self::response_text(response).await
+        })
+        .await
+        .map_err(|_| Error::UnexpectedError {
+            message: "REST request timed out".into(),
+            source: None,
+        })?
+    }
+
     /// Set the authentication function for this client.
     pub fn set_auth_function(&mut self, auth_function: RESTAuthFunction) {
         self.auth_function = Some(auth_function);
@@ -533,12 +661,15 @@ impl HttpClient {
         request: reqwest::RequestBuilder,
         headers: &HashMap<String, String>,
     ) -> Result<reqwest::RequestBuilder> {
-        let headers = HeaderMap::try_from(headers).map_err(|error| Error::UnexpectedError {
+        // Replace JSON's default Content-Type rather than append a second value.
+        Ok(request.headers(Self::header_map(headers)?))
+    }
+
+    fn header_map(headers: &HashMap<String, String>) -> Result<HeaderMap> {
+        HeaderMap::try_from(headers).map_err(|error| Error::UnexpectedError {
             message: "Invalid REST request headers".to_string(),
             source: Some(Box::new(error)),
-        })?;
-        // Replace JSON's default Content-Type rather than append a second value.
-        Ok(request.headers(headers))
+        })
     }
 
     fn request_url(&self, path: &str) -> String {
@@ -587,7 +718,7 @@ impl HttpClient {
         Self::parse_json(&text)
     }
 
-    fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    pub(super) fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T> {
         // Handle empty response body - return null as default for types like serde_json::Value
         if text.trim().is_empty() {
             return serde_json::from_str("null").map_err(|e| Error::UnexpectedError {
