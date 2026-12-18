@@ -42,7 +42,8 @@ pub struct RowIdPlan {
 
 impl RowIdPlan {
     pub fn from_plan(plan: Plan) -> crate::Result<Self> {
-        if plan.snapshot_id().is_none() && !plan.splits().is_empty() {
+        // Staged files are readable, but cannot establish a conflict baseline.
+        if !plan.splits().is_empty() && plan.snapshot_id().is_none_or(|id| id <= 0) {
             return Err(invalid("A row-ID plan requires its captured snapshot ID"));
         }
         let mut groups = Vec::new();
