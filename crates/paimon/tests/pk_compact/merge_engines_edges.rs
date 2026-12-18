@@ -48,7 +48,7 @@ async fn assert_unsafe_aggregate_compaction_rejected(table: &Table) {
 }
 
 #[tokio::test]
-async fn partial_update_retract_only_aggregate_state_refuses_lossy_compaction() {
+async fn partial_update_retract_only_aggregate_state_survives_compaction() {
     for aggregate_option in [
         "fields.value.aggregate-function",
         "fields.default-aggregate-function",
@@ -63,29 +63,22 @@ async fn partial_update_retract_only_aggregate_state_refuses_lossy_compaction() 
             write_batch(table, &update(Some(10), Some(10), None, 3)).await;
             write_batch(table, &update(Some(11), Some(5), None, 3)).await;
         }
+        // The two retractions compact into one UPDATE_BEFORE that a later
+        // merge retracts again.
         let builder = rewritten.new_compact_builder();
         let plan = builder.new_planner().unwrap().plan().await.unwrap();
-        let paths_before = rewritten
-            .file_io()
-            .list_status_recursive(rewritten.location())
-            .await
-            .unwrap();
-        let error = builder
+        let result = builder
             .new_executor()
             .unwrap()
             .execute(&plan.tasks()[0])
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("DELETE aggregate state"));
-        assert_eq!(
-            rewritten
-                .file_io()
-                .list_status_recursive(rewritten.location())
-                .await
-                .unwrap()
-                .len(),
-            paths_before.len()
-        );
+            .unwrap();
+        builder
+            .new_commit()
+            .unwrap()
+            .commit_compact(vec![result])
+            .await
+            .unwrap();
         for table in [&control, &rewritten] {
             write_batch(table, &update(Some(12), Some(3), None, 0)).await;
         }

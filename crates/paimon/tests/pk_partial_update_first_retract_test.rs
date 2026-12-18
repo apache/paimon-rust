@@ -188,6 +188,46 @@ async fn retraction_only_commit_before_update() {
     }
 }
 
+/// UPDATE_BEFORE rows merged in one flush stay UPDATE_BEFORE, so a sequence
+/// group that removes the row on DELETE still subtracts them later.
+#[tokio::test]
+async fn retraction_only_commit_with_remove_record_on_sequence_group() {
+    for (together, compacted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let table = table_with(
+            false,
+            &[
+                ("bucket", "1"),
+                ("partial-update.remove-record-on-sequence-group", "seq"),
+            ],
+        )
+        .await;
+        write(
+            &table,
+            &[(Insert, 40, Some(1)), (Insert, 50, Some(2))],
+            false,
+        )
+        .await;
+        let retractions = [(UpdateBefore, 40, Some(3)), (UpdateBefore, 50, Some(4))];
+        if together {
+            write(&table, &retractions, false).await;
+        } else {
+            for retraction in retractions {
+                write(&table, &[retraction], false).await;
+            }
+        }
+        let case = format!("together={together}, compacted={compacted}");
+        assert_eq!(amounts(&table).await, vec![Some(0)], "{case}");
+        if compacted {
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(0)], "{case}");
+        }
+        write(&table, &[(UpdateAfter, 60, Some(5))], false).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)], "{case}");
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)], "{case}");
+    }
+}
+
 /// Retractions whose sequence group is skipped leave a required sum unchanged.
 #[tokio::test]
 async fn required_sum_with_skipped_sequence_group() {

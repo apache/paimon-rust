@@ -1095,6 +1095,12 @@ impl PartialUpdateMergeFunction {
             }
         } else if saw_add {
             RowKind::Insert
+        } else if self.sequence_group_enabled && !self.ignore_delete {
+            // The groups only retracted, and none removed the row. A DELETE
+            // would remove the row when a later merge replays this result
+            // with partial-update.remove-record-on-sequence-group, so keep
+            // the retraction an UPDATE_BEFORE.
+            RowKind::UpdateBefore
         } else {
             RowKind::Delete
         };
