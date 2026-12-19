@@ -273,3 +273,83 @@ pub async fn prepare_commit_with_identifier(
         .prepare_commit_with_identifier(commit_identifier)
         .await
 }
+
+/// Resolve named partitions with the schema and options used by the scan.
+/// Only the resulting values travel with a split, never a table or its credentials.
+#[derive(Clone)]
+pub struct SplitPartitions(Option<crate::spec::PartitionComputer>);
+
+impl SplitPartitions {
+    pub fn new(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
+        if schema.partition_keys().is_empty() {
+            return Ok(Self(None));
+        }
+        let options = schema.core_options();
+        Ok(Self(Some(crate::spec::PartitionComputer::new(
+            schema.partition_keys(),
+            schema.fields(),
+            options.partition_default_name(),
+            options.legacy_partition_name(),
+        )?)))
+    }
+
+    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
+        if let Some(computer) = &self.0 {
+            split.partition_spec = Some(computer.generate_part_values(split.partition())?.into());
+        } else if split.partition().arity() != 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Partitioned split requires a partitioned schema".into(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn capture_plan(&self, mut plan: super::Plan) -> crate::Result<super::Plan> {
+        if self.0.is_some() {
+            for split in &mut plan.splits {
+                self.capture(split)?;
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// Java split frames carry the binary row without partition field names or types.
+pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> {
+    if split.partition().arity() == 0 {
+        Some(&[])
+    } else {
+        split.partition_spec.as_deref()
+    }
+}
+
+// Only primary-key search sources expose a nested data split.
+fn capture_search_partitions(
+    table: &Table,
+    sources: &mut [super::SearchScanSplit],
+) -> crate::Result<()> {
+    let partitions = SplitPartitions::new(table.schema())?;
+    for source in sources {
+        if let super::SearchScanSplit::PrimaryKey { data_split, .. } = source {
+            partitions.capture(data_split)?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn plan_vector_with_partitions(
+    scan: &super::VectorScan,
+) -> crate::Result<VectorScanPlan> {
+    let mut plan = scan.plan().await?;
+    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    Ok(plan)
+}
+
+pub async fn plan_full_text_with_partitions(
+    scan: &super::FullTextScan,
+) -> crate::Result<super::FullTextScanPlan> {
+    let mut plan = scan.scan().await?;
+    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    Ok(plan)
+}

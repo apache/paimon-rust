@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use paimon::spec::Predicate;
+use paimon::table::internal::plan_vector_with_partitions;
 use paimon::table::{
     BatchVectorRead, HybridSearchRouteBuilder, Table, VectorRead, VectorScan, VectorScanPlan,
     VectorSearchBuilder,
@@ -260,7 +261,7 @@ pub struct PyVectorScan {
 impl PyVectorScan {
     fn scan(&self, py: Python<'_>) -> PyResult<PyVectorScanPlan> {
         let inner = py
-            .detach(|| runtime().block_on(self.inner.plan()))
+            .detach(|| runtime().block_on(plan_vector_with_partitions(&self.inner)))
             .map_err(to_py_err)?;
         Ok(PyVectorScanPlan { inner })
     }
