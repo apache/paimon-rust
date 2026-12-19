@@ -82,6 +82,21 @@ impl<'a> PartialUpdateConfig<'a> {
             .is_some_and(|value| value.eq_ignore_ascii_case(PARTIAL_UPDATE_ENGINE))
     }
 
+    pub(crate) fn has_first_value_resets(
+        &self,
+        fields: &[DataField],
+        primary_keys: &[String],
+    ) -> crate::Result<bool> {
+        let functions = self.validated_aggregate_functions(fields, primary_keys)?;
+        Ok(self.remove_record_on_sequence_group().is_some()
+            && functions.values().any(|function| {
+                matches!(
+                    crate::spec::canonical_aggregator_name(function),
+                    "first_value" | "first_non_null_value"
+                )
+            }))
+    }
+
     pub(crate) fn validate_create_mode(
         &self,
         has_primary_keys: bool,
