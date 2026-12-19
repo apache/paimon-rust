@@ -1105,25 +1105,13 @@ impl FormatFileReader for ParquetFormatReader {
             crate::arrow::residual::widen_scan_fields(read_fields, predicates)
         };
 
-        // A format table has a logical schema but its files can omit nullable
-        // fields. Only pad columns absent from the physical schema. A column
-        // omitted by a bad projection must still trip the residual guard.
-        let mut missing = Vec::new();
-        if !all_enforced {
-            for field in &scan_fields {
-                if !is_row_tracking_column(field.name())
-                    && batch_stream_builder
-                        .schema()
-                        .index_of(field.name())
-                        .is_err()
-                {
-                    missing.push(
-                        crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?
-                            .with_nullable(true),
-                    );
-                }
-            }
-        }
+        let missing = if all_enforced {
+            Vec::new()
+        } else {
+            crate::arrow::residual::missing_scan_fields(&scan_fields, |name| {
+                batch_stream_builder.schema().index_of(name).is_ok()
+            })?
+        };
 
         // Build the MAP plan before the projection mask: a selected-key MAP
         // can then decode only __field_mapping plus the direct/overflow
@@ -1467,8 +1455,11 @@ impl FormatFileReader for ParquetFormatReader {
                             None => batch,
                         };
                         let batch = match &residual {
-                            Some(predicates) => crate::arrow::residual::filter_record_batch_by_predicates(
-                                pad_missing_columns(batch, &missing)?, predicates, &scan_fields,
+                            Some(predicates) => crate::arrow::residual::filter_record_batch_with_missing_columns(
+                                batch,
+                                predicates,
+                                &scan_fields,
+                                &missing,
                             )?,
                             None => batch,
                         };
@@ -1512,34 +1503,15 @@ impl FormatFileReader for ParquetFormatReader {
                 Some(plan) => plan.assemble_batch(&batch)?,
                 None => batch,
             };
-            crate::arrow::residual::filter_record_batch_by_predicates(
-                pad_missing_columns(batch, &missing)?,
+            crate::arrow::residual::filter_record_batch_with_missing_columns(
+                batch,
                 &residual_predicates,
                 &scan_fields,
+                &missing,
             )
         });
         Ok(stream.boxed())
     }
-}
-
-fn pad_missing_columns(
-    batch: RecordBatch,
-    missing: &[arrow_schema::Field],
-) -> crate::Result<RecordBatch> {
-    if missing.is_empty() {
-        return Ok(batch);
-    }
-    let (schema, mut columns, rows) = batch.into_parts();
-    let mut fields = schema.fields().to_vec();
-    for field in missing {
-        fields.push(Arc::new(field.clone()));
-        columns.push(arrow_array::new_null_array(field.data_type(), rows));
-    }
-    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
-    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| Error::DataInvalid {
-        message: format!("Failed to pad missing Parquet columns: {error}"),
-        source: Some(Box::new(error)),
-    })
 }
 
 /// Shredded object-field residuals (`typed_value.<key>.value`) that every row group's
@@ -8290,6 +8262,11 @@ mod tests {
             names.extend((0..col.len()).map(|i| col.value(i).to_string()));
         }
         names
+    }
+
+    #[tokio::test]
+    async fn test_parquet_missing_partition_column() {
+        crate::arrow::format::missing_column_tests::check_missing_partition_column("parquet").await;
     }
 
     #[tokio::test]
