@@ -783,7 +783,7 @@ pub fn visible_generic_list<O: OffsetSizeTrait>(
     })
 }
 
-fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
+pub(super) fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
     if let Some(list) = source
         .as_any()
         .downcast_ref::<arrow_array::LargeListArray>()

@@ -72,8 +72,11 @@ pub(super) fn array_row_meta(file: &str, bytes: &[u8]) -> Result<GlobalIndexEntr
         source: None,
     };
     let mut words = bytes
-        .chunks_exact(4)
-        .map(|b| i32::from_be_bytes(b.try_into().unwrap()));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(i32::from_be_bytes);
     if words.next() != Some(1) {
         return Err(invalid());
     }

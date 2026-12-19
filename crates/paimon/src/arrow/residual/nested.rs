@@ -102,10 +102,7 @@ fn descend<'a>(
 ) -> Result<ArrayRef> {
     // Project the flattened ROW values while preserving list offsets and parent nulls.
     if let DataType::Array(array) = source_type {
-        let list = values
-            .as_any()
-            .downcast_ref::<arrow_array::ListArray>()
-            .ok_or_else(|| invalid("Array field predicate requires a list of rows"))?;
+        let list = crate::arrow::nested_evolution::visible_list(&values)?;
         let arrow_schema::DataType::List(field) = target else {
             return Err(invalid("Array field predicate must project a list"));
         };
@@ -240,7 +237,7 @@ mod tests {
     #[test]
     fn array_row_membership_preserves_offsets_and_nulls() {
         use crate::spec::ArrayType;
-        use arrow_array::ListArray;
+        use arrow_array::{FixedSizeListArray, LargeListArray, ListArray};
         use arrow_buffer::OffsetBuffer;
         let ty = DataType::Row(RowType::new(vec![int(2, "key")]));
         let fields = [DataField::new(
@@ -262,10 +259,22 @@ mod tests {
             Some(NullBuffer::from(vec![true, true, true, false, true])),
         );
         let lists = ListArray::new(
-            element,
+            element.clone(),
             OffsetBuffer::new(vec![0, 1, 3, 4, 5, 5].into()),
             Arc::new(rows),
             Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        let fixed = FixedSizeListArray::new(
+            element.clone(),
+            1,
+            lists.values().clone(),
+            lists.nulls().cloned(),
+        );
+        let large = LargeListArray::new(
+            element.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 3, 4, 5].into()),
+            lists.values().clone(),
+            lists.nulls().cloned(),
         );
         let batch = batch(&fields, vec![Arc::new(lists)]).slice(1, 4);
         let b = PredicateBuilder::new(&fields);
@@ -278,6 +287,12 @@ mod tests {
         );
         let all = b.array_contains_all(&key, vec![]).unwrap();
         assert_eq!(mask(&batch, &all, &fields), [true, true, false, true]);
+        for list in [Arc::new(fixed) as ArrayRef, Arc::new(large)] {
+            let batch = RecordBatch::try_from_iter([("items", list)])
+                .unwrap()
+                .slice(1, 4);
+            assert_eq!(mask(&batch, &contains, &fields), [true, false, false, true]);
+        }
     }
 
     #[test]
