@@ -297,6 +297,66 @@ impl std::fmt::Debug for FileIO {
     }
 }
 
+// Signers add the expiry to the current timestamp. Bound it before any
+// storage access so even an arbitrary C duration cannot overflow that sum.
+pub(crate) fn validate_presign_read(
+    range: &std::ops::Range<u64>,
+    expires: std::time::Duration,
+) -> crate::Result<()> {
+    use std::time::Duration;
+    if !(Duration::from_secs(1)..=Duration::from_secs(7 * 24 * 60 * 60)).contains(&expires) {
+        return Err(Error::DataInvalid {
+            message: "Presigned read expiry must be between 1 second and 7 days".into(),
+            source: None,
+        });
+    }
+    if range.is_empty() {
+        return Err(Error::DataInvalid {
+            message: "Presigned reads require a nonempty range".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Resolve and validate the object once so metadata and signing use the same key.
+pub(crate) struct PresignTarget {
+    op: Operator,
+    relative_path: String,
+}
+
+impl PresignTarget {
+    pub(crate) async fn size(&self) -> crate::Result<u64> {
+        Ok(self.op.stat(&self.relative_path).await?.content_length())
+    }
+
+    pub(crate) async fn sign(
+        &self,
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> crate::Result<opendal::raw::PresignedRequest> {
+        self.op
+            .presign_read_options(
+                &self.relative_path,
+                expires,
+                opendal::options::ReadOptions {
+                    range: range.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| match err.kind() {
+                opendal::ErrorKind::Unsupported => Error::IoUnsupported {
+                    message: err.message().to_owned(),
+                },
+                opendal::ErrorKind::ConfigInvalid => Error::ConfigInvalid {
+                    message: err.message().to_owned(),
+                },
+                _ => err.into(),
+            })
+    }
+}
+
 impl FileIO {
     /// Attach an externally managed block cache.
     ///
@@ -372,6 +432,26 @@ impl FileIO {
             file_format_metadata_cache: self.file_format_metadata_cache(),
             global_index_cache: Arc::clone(&self.global_index_cache),
         }
+    }
+
+    pub(crate) async fn presign_target(&self, path: &str) -> crate::Result<PresignTarget> {
+        let (op, relative_path) = self.create(path).await?;
+        validate_object_path(path, &relative_path)?;
+        // Browsers resolve dot segments before sending the signed request.
+        if relative_path
+            .split('/')
+            .any(|part| matches!(part, "." | ".."))
+        {
+            return Err(Error::ConfigInvalid {
+                message: "Cannot presign an object path with dot segments".into(),
+            });
+        }
+        if !op.info().capability().presign_read {
+            return Err(Error::IoUnsupported {
+                message: "Storage backend does not support presigned reads".into(),
+            });
+        }
+        Ok(PresignTarget { op, relative_path })
     }
 
     pub(crate) fn create_static(&self, path: &str) -> crate::Result<(Operator, String)> {
@@ -630,7 +710,7 @@ impl FileIO {
         for entry in entries {
             let entry_path = entry.path();
             if matches!(self.backend, FileIOBackend::Provider { .. }) {
-                validate_provider_path(path, entry_path)?;
+                validate_object_path(path, entry_path)?;
             }
             if entry_path.trim_start_matches('/') == list_path_normalized {
                 continue;
@@ -703,7 +783,7 @@ impl FileIO {
             })? {
                 let entry_path = entry.path();
                 if has_provider {
-                    validate_provider_path(&path, entry_path)?;
+                    validate_object_path(&path, entry_path)?;
                 }
                 if entry_path.trim_start_matches('/') == list_path_normalized {
                     continue;
@@ -1080,7 +1160,7 @@ async fn resolve_provider(
     path: &str,
 ) -> crate::Result<(Operator, String)> {
     let (op, relative_path) = provider.create(path).await?;
-    validate_provider_path(path, &relative_path)?;
+    validate_object_path(path, &relative_path)?;
     Ok((op, relative_path))
 }
 
@@ -1089,11 +1169,11 @@ async fn resolve_provider_with_cache_namespace(
     path: &str,
 ) -> crate::Result<(Operator, String, Option<String>)> {
     let (op, relative_path, cache_namespace) = provider.create_with_cache_namespace(path).await?;
-    validate_provider_path(path, &relative_path)?;
+    validate_object_path(path, &relative_path)?;
     Ok((op, relative_path, cache_namespace))
 }
 
-fn validate_provider_path(path: &str, relative_path: &str) -> Result<()> {
+fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
     // Filesystem paths retain their existing separator normalization. Object
     // keys must not silently resolve to another object through OpenDAL's path
     // normalization (e.g. `a//b` -> `a/b` or `key ` -> `key`).
@@ -1103,8 +1183,7 @@ fn validate_provider_path(path: &str, relative_path: &str) -> Result<()> {
         && normalize_path(relative_path) != relative_path
     {
         return Err(Error::ConfigInvalid {
-            message: "FileIOProvider returned an object path that OpenDAL would normalize"
-                .to_string(),
+            message: "Object path would be changed by OpenDAL normalization".to_string(),
         });
     }
     Ok(())
@@ -2300,6 +2379,21 @@ mod file_action_test {
 
     fn setup_memory_file_io() -> FileIO {
         FileIOBuilder::new("memory").build().unwrap()
+    }
+
+    #[test]
+    fn presign_read_rejects_invalid_expiry_before_storage_access() {
+        use std::time::Duration;
+        for expires in [
+            Duration::from_millis(999),
+            Duration::from_secs(604_800) + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            assert!(matches!(
+                validate_presign_read(&(0..1), expires),
+                Err(crate::Error::DataInvalid { .. })
+            ));
+        }
     }
 
     #[tokio::test]
