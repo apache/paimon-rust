@@ -589,13 +589,10 @@ pub fn data_file_to_file_index_file_name(file_name: &str) -> String {
 }
 
 fn join_path(parent: &str, file_name: &str) -> String {
-    let parent = parent.trim_end_matches('/');
     if parent.is_empty() {
         file_name.to_string()
-    } else if parent == "/" {
-        format!("/{file_name}")
     } else {
-        format!("{parent}/{file_name}")
+        format!("{}/{file_name}", parent.trim_end_matches('/'))
     }
 }
 
@@ -1005,6 +1002,15 @@ mod tests {
                 "s3://external/table/data-0.row.index".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn data_file_paths_preserve_root_for_external_sidecars() {
+        let mut file = data_file("data-0.row");
+        assert_eq!(file.data_file_path(""), "data-0.row");
+        assert_eq!(file.data_file_path("/"), "/data-0.row");
+        file.external_path = Some("/data-0.row".to_string());
+        assert_eq!(file.data_file_index_path("bucket-0"), "/data-0.row.index");
     }
 
     #[test]
