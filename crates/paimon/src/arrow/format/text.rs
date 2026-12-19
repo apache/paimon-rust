@@ -1155,6 +1155,18 @@ fn parse_csv_line(line: &str, options: &TextOptions) -> crate::Result<Vec<Option
     Ok(fields)
 }
 
+// Java Base64.getDecoder() accepts a final group without padding, but
+// rejects partial padding, whitespace and the URL-safe alphabet.
+fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, PAD};
+    let config = if value.ends_with('=') { PAD } else { NO_PAD };
+    GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        config.with_decode_allow_trailing_bits(true),
+    )
+    .decode(value)
+}
+
 fn csv_cast_column(
     column: &ArrayRef,
     target: &DataType,
@@ -1186,12 +1198,10 @@ fn csv_cast_column(
             .map(|value| {
                 value
                     .map(|value| {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(value)
-                            .map_err(|e| Error::DataInvalid {
-                                message: format!("Invalid Base64 in CSV binary field: {e}"),
-                                source: Some(Box::new(e)),
-                            })
+                        decode_base64(value).map_err(|e| Error::DataInvalid {
+                            message: format!("Invalid Base64 in CSV binary field: {e}"),
+                            source: Some(Box::new(e)),
+                        })
                     })
                     .transpose()
             })
@@ -1345,12 +1355,10 @@ fn transform_json_value(
                     source: Some(Box::new(e)),
                 })?
             } else {
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .map_err(|e| Error::DataInvalid {
-                        message: format!("Invalid Base64 in JSON binary field: {e}"),
-                        source: Some(Box::new(e)),
-                    })?
+                decode_base64(encoded).map_err(|e| Error::DataInvalid {
+                    message: format!("Invalid Base64 in JSON binary field: {e}"),
+                    source: Some(Box::new(e)),
+                })?
             };
             *value = serde_json::Value::String(if to_java {
                 base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -1627,6 +1635,19 @@ fn append_csv_row<'a>(
 mod tests {
     use super::*;
     use arrow_schema::{Field, Schema, TimeUnit};
+
+    #[test]
+    fn csv_and_json_decode_optional_base64_padding_like_java() {
+        for encoded in ["AQI", "AQI="] {
+            assert_eq!(decode_base64(encoded).unwrap(), vec![1, 2]);
+        }
+        for encoded in ["AQ", "AQ=="] {
+            assert_eq!(decode_base64(encoded).unwrap(), vec![1]);
+        }
+        for invalid in ["A", "AQ=", "AQI==", "A QI", "-_8="] {
+            assert!(decode_base64(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn csv_blank_rows_need_a_visible_quote() {
