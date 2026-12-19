@@ -233,3 +233,65 @@ def test_writer_thread_handoff_keeps_exclusive_access(tmp_path, stream):
                 'id': [1, 2, 3], 'payload': [b'payload', None, b'']}
     finally:
         writer.close()
+
+
+def test_read_blobs_from_projected_descriptors(tmp_path):
+    _, table = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(_batch())
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    scan = table.copy({'blob-as-descriptor': 'true'}).new_read_builder()
+    splits = scan.new_scan().plan().splits()
+    rows = pa.Table.from_batches(scan.new_read().read_arrow(splits)).to_pylist()
+    by_id = {r['id']: r['payload'] for r in rows}
+    assert by_id[2] is None
+    assert list(table.stream_blobs([by_id[3], by_id[1]])) == [(0, [b'', b'payload'])]
+    assert table.read_blobs([]) == []
+    assert table.read_blobs((by_id[3], by_id[1], by_id[1])) == [b'', b'payload', b'payload']
+    with pytest.raises(TypeError):
+        table.read_blobs([None])
+    with pytest.raises(ValueError, match='input indices'):
+        table.read_blobs([by_id[1], b'bad'])
+    assert table.read_blobs([by_id[1]]) == [b'payload']
+
+
+def test_stream_blobs_boundaries_and_close(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / 'values.bin'
+    source.write_bytes(b'abcdefgh')
+    uri = source.as_uri().encode()
+
+    def descriptor(offset, length):
+        return (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+                + uri + struct.pack('<qq', offset, length))
+
+    inputs = [descriptor(2, 2), descriptor(0, 2), descriptor(0, 2),
+              descriptor(0, 5), descriptor(3, -1), descriptor(1, 0)]
+    assert list(table.stream_blobs([])) == []
+    assert sorted(table.stream_blobs(inputs, batch_size=3, max_buffered_bytes=4)) == [
+        (0, [b'cd', b'ab']), (2, [b'ab']), (3, [b'abcde']), (4, [b'defgh']), (5, [b''])]
+    assert list(table.stream_blobs(inputs, batch_size=2, prefetch=1)) == [
+        (0, [b'cd', b'ab']), (2, [b'ab', b'abcde']), (4, [b'defgh']), (5, [b''])]
+    reader = table.stream_blobs(inputs * 10, batch_size=1)
+    assert next(reader)[1]
+    reader.close()
+    reader.close()
+    assert list(reader) == []
+    for kwargs in [{'batch_size': 0}, {'prefetch': 0}, {'prefetch': 9}, {'max_buffered_bytes': 0}]:
+        with pytest.raises(ValueError):
+            table.stream_blobs(inputs, **kwargs)
+    with pytest.raises(ValueError):
+        table.stream_blobs([descriptor(-1, 1)])
+    with pytest.raises(TypeError):
+        table.stream_blobs([None])
+
+    reader = table.stream_blobs(inputs)
+    source.unlink()
+    with pytest.raises(ValueError):
+        next(reader)
+    assert list(reader) == []

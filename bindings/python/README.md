@@ -201,6 +201,36 @@ makes them run alone. Known-size BLOBs remain budgeted when grouped with
 unknown-size splits. Oversized groups also run alone. Decoder memory and
 caller-held batches are excluded; descriptor reads are unaffected.
 
+### Read selected BLOBs in two stages
+
+After scanning descriptors, use `table.read_blobs(descriptors)` to fetch a
+single batch in input order, or `table.stream_blobs(descriptors)` to overlap
+downloads with processing. Both accept a sequence of non-null serialized
+descriptors and use the table's FileIO. Skip nulls before fetching.
+
+```python
+from contextlib import closing
+
+source = table.copy({"blob-as-descriptor": "true"})
+builder = source.new_read_builder().with_projection(["image"])
+splits = builder.new_scan().plan().splits()
+for batch in builder.new_read().read_arrow(splits):
+    descriptors = [d for d in batch.column(0).to_pylist() if d is not None]
+    with closing(source.stream_blobs(descriptors)) as batches:
+        for start, images in batches:
+            # images[i] belongs to descriptors[start + i].
+            process(start, images)
+```
+
+The reader copies the descriptor sequence up front and starts I/O on first
+iteration. Batches arrive in completion order. Set `prefetch=1` for input order.
+Defaults are 256 descriptors per batch and up to 8 batches in flight. Each batch
+uses its own Core BLOB reader. The 512 MiB `max_buffered_bytes` budget counts
+declared payload lengths in pending reads and completed batches waiting for
+delivery. Unknown-length or oversized values run alone. The budget excludes
+descriptors, temporary buffers and batches already delivered to the consumer.
+Close the iterator when stopping early.
+
 ### Scan statistics
 
 Every scan collects lightweight counters during ordinary metadata planning:
