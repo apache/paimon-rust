@@ -1,0 +1,505 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A partial-update merge that starts with a retraction must not count the
+//! retracted value twice (apache/paimon#11273).
+
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, Int8Array, RecordBatch,
+};
+use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
+use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
+use futures::TryStreamExt;
+use paimon::spec::{
+    BigIntType, DataType, DecimalType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME,
+};
+use paimon::table::{CompactResult, Table};
+use RowKind::{Insert, UpdateAfter, UpdateBefore};
+
+async fn table(required: bool) -> Table {
+    table_with(required, &[("bucket", "1")]).await
+}
+
+async fn table_with(required: bool, options: &[(&str, &str)]) -> Table {
+    let mut schema = Schema::builder()
+        .primary_key(["id"])
+        .option("merge-engine", "partial-update")
+        .option("fields.seq.sequence-group", "amount")
+        .option("fields.amount.aggregate-function", "sum")
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column(
+            "amount",
+            DataType::BigInt(BigIntType::with_nullable(!required)),
+        )
+        .column("seq", DataType::Int(IntType::new()));
+    for (key, value) in options {
+        schema = schema.option(*key, *value);
+    }
+    let schema = schema.build().unwrap();
+    let path = format!("memory:/pu-first-retract-{}", uuid::Uuid::new_v4());
+    let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, &path).await;
+    persist_table_schema(&file_io, &path, table.schema()).await;
+    table
+}
+
+async fn write(table: &Table, rows: &[(RowKind, i64, Option<i32>)], required: bool) {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&batch(rows, required))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+}
+
+fn batch(rows: &[(RowKind, i64, Option<i32>)], required: bool) -> RecordBatch {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowType::Int32, false),
+        Field::new("amount", ArrowType::Int64, !required),
+        Field::new("seq", ArrowType::Int32, true),
+        Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int8Array::from(
+                rows.iter().map(|row| row.0.to_value()).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+async fn compact(table: &Table) {
+    let builder = table.new_compact_builder();
+    let plan = builder.new_planner().unwrap().plan().await.unwrap();
+    let executor = builder.new_executor().unwrap();
+    let mut results: Vec<CompactResult> = Vec::new();
+    for task in plan.tasks() {
+        results.push(executor.execute(task).await.unwrap());
+    }
+    builder
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+}
+
+async fn amounts(table: &Table) -> Vec<Option<i64>> {
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let amounts = batch
+                .column_by_name("amount")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .clone();
+            (0..amounts.len()).map(move |row| (!amounts.is_null(row)).then(|| amounts.value(row)))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn retraction_and_update_in_one_commit() {
+    for (required, compacted, amount) in [
+        (false, false, 90),
+        (false, false, 60),
+        (true, false, 60),
+        (false, true, 60),
+    ] {
+        let table = table(required).await;
+        write(&table, &[(Insert, 90, Some(1))], required).await;
+        if compacted {
+            compact(&table).await;
+        }
+        write(
+            &table,
+            &[(UpdateBefore, 90, Some(2)), (UpdateAfter, amount, Some(3))],
+            required,
+        )
+        .await;
+        assert_eq!(amounts(&table).await, vec![Some(amount)]);
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(amount)]);
+    }
+}
+
+#[tokio::test]
+async fn retraction_only_commit_before_update() {
+    for required in [false, true] {
+        let table = table(required).await;
+        write(
+            &table,
+            &[(Insert, 40, Some(1)), (Insert, 50, Some(2))],
+            required,
+        )
+        .await;
+        write(
+            &table,
+            &[(UpdateBefore, 40, Some(3)), (UpdateBefore, 50, Some(4))],
+            required,
+        )
+        .await;
+        assert_eq!(amounts(&table).await, vec![Some(0)]);
+        write(&table, &[(UpdateAfter, 60, Some(5))], required).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)]);
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)]);
+    }
+}
+
+/// UPDATE_BEFORE rows merged in one flush stay UPDATE_BEFORE, so a sequence
+/// group that removes the row on DELETE still subtracts them later.
+#[tokio::test]
+async fn retraction_only_commit_with_remove_record_on_sequence_group() {
+    for (together, compacted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let table = table_with(
+            false,
+            &[
+                ("bucket", "1"),
+                ("partial-update.remove-record-on-sequence-group", "seq"),
+            ],
+        )
+        .await;
+        write(
+            &table,
+            &[(Insert, 40, Some(1)), (Insert, 50, Some(2))],
+            false,
+        )
+        .await;
+        let retractions = [(UpdateBefore, 40, Some(3)), (UpdateBefore, 50, Some(4))];
+        if together {
+            write(&table, &retractions, false).await;
+        } else {
+            for retraction in retractions {
+                write(&table, &[retraction], false).await;
+            }
+        }
+        let case = format!("together={together}, compacted={compacted}");
+        assert_eq!(amounts(&table).await, vec![Some(0)], "{case}");
+        if compacted {
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(0)], "{case}");
+        }
+        write(&table, &[(UpdateAfter, 60, Some(5))], false).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)], "{case}");
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(60)], "{case}");
+    }
+}
+
+/// Retractions whose sequence group is skipped leave a required sum unchanged.
+#[tokio::test]
+async fn required_sum_with_skipped_sequence_group() {
+    let table = table(true).await;
+    write(&table, &[(Insert, 17, Some(1))], true).await;
+    write(
+        &table,
+        &[(UpdateBefore, 1, None), (UpdateBefore, 2, None)],
+        true,
+    )
+    .await;
+    assert_eq!(amounts(&table).await, vec![Some(17)]);
+    write(
+        &table,
+        &[(UpdateBefore, 3, None), (UpdateAfter, 5, Some(2))],
+        true,
+    )
+    .await;
+    assert_eq!(amounts(&table).await, vec![Some(22)]);
+}
+
+async fn try_write(
+    table: &Table,
+    rows: &[(RowKind, i64, Option<i32>)],
+    required: bool,
+) -> paimon::Result<()> {
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write()?;
+    writer.write_arrow_batch(&batch(rows, required)).await?;
+    let messages = writer.prepare_commit().await?;
+    builder.new_commit().commit(messages).await
+}
+
+/// Retractions that sum to the minimum of a checked sum merge with the
+/// inserts of the same commit. When a key only has such retractions, no
+/// retraction can represent them, so the commit fails as in Java
+/// (apache/paimon#11636) and the key does not become a row.
+#[tokio::test]
+async fn checked_sum_retracted_to_its_minimum() {
+    let inserts = [
+        (Insert, -1, Some(1)),
+        (Insert, i64::MAX, Some(2)),
+        (Insert, 1, Some(3)),
+    ];
+    let retractions = [
+        (UpdateBefore, i64::MAX, Some(4)),
+        (UpdateBefore, 1, Some(5)),
+    ];
+    let options = [
+        ("bucket", "1"),
+        ("fields.amount.sum.fail-on-overflow", "true"),
+    ];
+    for required in [false, true] {
+        let table = table_with(required, &options).await;
+        write(&table, &[&inserts[..], &retractions[..]].concat(), required).await;
+        assert_eq!(amounts(&table).await, vec![Some(-1)]);
+        compact(&table).await;
+        assert_eq!(amounts(&table).await, vec![Some(-1)]);
+        write(&table, &[(UpdateBefore, -1, Some(6))], required).await;
+        assert_eq!(amounts(&table).await, vec![Some(0)]);
+
+        let table = table_with(required, &options).await;
+        assert!(try_write(&table, &retractions, required).await.is_err());
+        assert_eq!(amounts(&table).await, Vec::<Option<i64>>::new());
+    }
+}
+
+/// The postpone writer checks that a retraction is supported without summing it.
+#[tokio::test]
+async fn postpone_writer_keeps_a_retraction_of_the_minimum() {
+    let table = table_with(
+        true,
+        &[
+            ("bucket", "-2"),
+            ("fields.amount.sum.fail-on-overflow", "true"),
+        ],
+    )
+    .await;
+    write(&table, &[(Insert, i64::MIN, Some(1))], true).await;
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    writer
+        .write_arrow_batch(&batch(&[(UpdateBefore, i64::MIN, Some(2))], true))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    assert_eq!(messages[0].new_files[0].delete_row_count, Some(1));
+}
+
+/// A NULL sequence leaves the group untouched, so the postpone writer accepts
+/// a retraction of the minimum that no merge would negate.
+#[tokio::test]
+async fn postpone_writer_commits_a_null_sequence_retraction_of_the_minimum() {
+    let table = table_with(
+        true,
+        &[
+            ("bucket", "-2"),
+            ("fields.amount.sum.fail-on-overflow", "true"),
+        ],
+    )
+    .await;
+    write(&table, &[(UpdateBefore, i64::MIN, None)], true).await;
+}
+
+/// A checked sum whose update pair passes through `0 - i64::MIN` in one
+/// commit keeps the value, as it does when the pair is split.
+#[tokio::test]
+async fn checked_sum_update_pair_of_the_minimum() {
+    let options = [
+        ("bucket", "1"),
+        ("fields.amount.sum.fail-on-overflow", "true"),
+    ];
+    let pair = [
+        (UpdateBefore, i64::MIN, Some(2)),
+        (UpdateAfter, i64::MIN, Some(3)),
+    ];
+    for required in [false, true] {
+        for split in [false, true] {
+            let table = table_with(required, &options).await;
+            write(&table, &[(Insert, i64::MIN, Some(1))], required).await;
+            if split {
+                for row in pair {
+                    write(&table, &[row], required).await;
+                }
+            } else {
+                write(&table, &pair, required).await;
+            }
+            assert_eq!(amounts(&table).await, vec![Some(i64::MIN)]);
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(i64::MIN)]);
+        }
+    }
+}
+
+async fn decimal_table(precision: u32) -> Table {
+    let schema = Schema::builder()
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "partial-update")
+        .option("fields.seq.sequence-group", "amount")
+        .option("fields.amount.aggregate-function", "sum")
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column(
+            "amount",
+            DataType::Decimal(DecimalType::new(precision, 0).unwrap()),
+        )
+        .column("seq", DataType::Int(IntType::new()))
+        .build()
+        .unwrap();
+    let path = format!("memory:/pu-first-retract-decimal-{}", uuid::Uuid::new_v4());
+    let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, &path).await;
+    persist_table_schema(&file_io, &path, table.schema()).await;
+    table
+}
+
+async fn write_decimal(table: &Table, precision: u8, rows: &[(RowKind, i128, i32)]) {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowType::Int32, false),
+        Field::new("amount", ArrowType::Decimal128(precision, 0), true),
+        Field::new("seq", ArrowType::Int32, true),
+        Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
+    ]));
+    let amounts = Decimal128Array::from(rows.iter().map(|row| row.1).collect::<Vec<_>>())
+        .with_precision_and_scale(precision, 0)
+        .unwrap();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(amounts),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int8Array::from(
+                rows.iter().map(|row| row.0.to_value()).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+}
+
+async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let amounts = batch
+                .column_by_name("amount")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .clone();
+            (0..amounts.len()).map(move |row| (!amounts.is_null(row)).then(|| amounts.value(row)))
+        })
+        .collect()
+}
+
+/// A merge that starts with a retraction sums DECIMAL(2, 0) values exactly,
+/// although its partial sums such as 160 do not fit the type.
+#[tokio::test]
+async fn decimal_sum_leaves_its_precision_within_a_commit() {
+    let retractions = [
+        (UpdateBefore, -80, 2),
+        (UpdateBefore, -80, 3),
+        (UpdateBefore, 60, 4),
+        (UpdateBefore, 60, 5),
+    ];
+    let updates = [
+        (UpdateBefore, -80, 2),
+        (UpdateAfter, 60, 3),
+        (UpdateBefore, 60, 4),
+        (UpdateAfter, -70, 5),
+    ];
+    for (rows, expected) in [(retractions, -40), (updates, -70)] {
+        for split in [false, true] {
+            let table = decimal_table(2).await;
+            write_decimal(&table, 2, &[(Insert, -80, 1)]).await;
+            if split {
+                for row in rows {
+                    write_decimal(&table, 2, &[row]).await;
+                }
+            } else {
+                write_decimal(&table, 2, &rows).await;
+            }
+            assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
+            compact(&table).await;
+            assert_eq!(decimal_amounts(&table).await, vec![Some(expected)]);
+        }
+    }
+}
+
+/// A partial sum of a DECIMAL(38, 0) update within one commit can leave
+/// i128 although the change and every stored amount fit.
+#[tokio::test]
+async fn decimal_sum_leaves_i128_within_a_commit() {
+    let u = 10i128.pow(36);
+    for sign in [1, -1] {
+        let updates = [
+            (UpdateBefore, -90 * u * sign, 2),
+            (UpdateAfter, 90 * u * sign, 3),
+            (UpdateBefore, 90 * u * sign, 4),
+            (UpdateAfter, -70 * u * sign, 5),
+        ];
+        for split in [false, true] {
+            let table = decimal_table(38).await;
+            write_decimal(&table, 38, &[(Insert, -90 * u * sign, 1)]).await;
+            if split {
+                for row in updates {
+                    write_decimal(&table, 38, &[row]).await;
+                }
+            } else {
+                write_decimal(&table, 38, &updates).await;
+            }
+            let expected = vec![Some(-70 * u * sign)];
+            assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
+            compact(&table).await;
+            assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
+        }
+    }
+}
