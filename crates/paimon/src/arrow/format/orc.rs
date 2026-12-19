@@ -158,6 +158,7 @@ static ORC_WORKER_POOL: Mutex<Option<Vec<mpsc::UnboundedSender<WriterCommand>>>>
 /// Paimon's async FileWrite so a file does not retain every input batch.
 pub(crate) struct OrcFormatWriter {
     schema: SchemaRef,
+    physical_schema: SchemaRef,
     worker: mpsc::UnboundedSender<WriterCommand>,
     writer_id: u64,
     output: Box<dyn FileWrite>,
@@ -488,6 +489,7 @@ fn validate_field(
         | ArrowDataType::LargeBinary
         | ArrowDataType::Boolean
         | ArrowDataType::Date32
+        | ArrowDataType::Time32(arrow_schema::TimeUnit::Millisecond)
         | ArrowDataType::Timestamp(_, None) => true,
         ArrowDataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {
             // orc-rust writes TIMESTAMP_INSTANT as epoch time. Java's
@@ -516,6 +518,23 @@ fn validate_field(
     Ok(())
 }
 
+// Java OrcTypeUtil stores TIME as an INT containing milliseconds since midnight.
+// Both Arrow representations have the same buffers, including in nested columns.
+fn orc_physical_field(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
+    let ty = match field.data_type() {
+        ArrowDataType::Time32(arrow_schema::TimeUnit::Millisecond) => ArrowDataType::Int32,
+        ArrowDataType::List(child) => ArrowDataType::List(orc_physical_field(child)),
+        ArrowDataType::Map(entries, sorted) => {
+            ArrowDataType::Map(orc_physical_field(entries), *sorted)
+        }
+        ArrowDataType::Struct(fields) => {
+            ArrowDataType::Struct(fields.iter().map(orc_physical_field).collect())
+        }
+        _ => return field.clone(),
+    };
+    Arc::new(field.as_ref().clone().with_data_type(ty))
+}
+
 impl OrcFormatWriter {
     pub(crate) async fn new(
         output: &OutputFile,
@@ -525,6 +544,14 @@ impl OrcFormatWriter {
         options: Option<&HashMap<String, String>>,
     ) -> crate::Result<Self> {
         let config = validate_orc_writer(schema.fields(), logical_fields, compression, options)?;
+        let physical_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            schema
+                .fields()
+                .iter()
+                .map(orc_physical_field)
+                .collect::<Vec<_>>(),
+            schema.metadata().clone(),
+        ));
         let output = output.writer().await?;
         let writer_id = NEXT_ORC_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let worker = orc_worker(writer_id)?;
@@ -532,7 +559,7 @@ impl OrcFormatWriter {
         worker
             .send(WriterCommand::Create(
                 writer_id,
-                schema.clone(),
+                physical_schema.clone(),
                 config,
                 ready_tx,
             ))
@@ -540,6 +567,7 @@ impl OrcFormatWriter {
         ready_rx.await.map_err(|_| worker_stopped())??;
         Ok(Self {
             schema,
+            physical_schema,
             worker,
             writer_id,
             output,
@@ -702,8 +730,13 @@ impl FormatFileWriter for OrcFormatWriter {
             });
         }
         let (done, result) = oneshot::channel();
+        let encoded = if self.physical_schema != self.schema {
+            OrcTemporalReadPlan::convert_batch(batch.clone(), &self.physical_schema)?
+        } else {
+            batch.clone()
+        };
         self.worker
-            .send(WriterCommand::Write(self.writer_id, batch.clone(), done))
+            .send(WriterCommand::Write(self.writer_id, encoded, done))
             .map_err(|_| worker_stopped())?;
         result.await.map_err(|_| worker_stopped())??;
         self.pending_bytes = self
@@ -941,38 +974,44 @@ fn read_orc_selection(
 /// nanoseconds overflows outside 1677..2262, while asking orc-rust for a
 /// coarser unit rejects files with extra fractional digits. Its Decimal128(38,9)
 /// decoder provides the full epoch nanoseconds for both timestamp kinds.
-struct OrcTimestampReadPlan {
+struct OrcTemporalReadPlan {
     decode_schema: SchemaRef,
     output_schema: SchemaRef,
 }
 
-impl OrcTimestampReadPlan {
+impl OrcTemporalReadPlan {
     fn create(
         schema: impl FnOnce() -> SchemaRef,
         fields: &[DataField],
     ) -> crate::Result<Option<Self>> {
         use arrow_schema::SchemaBuilder;
 
-        let mut timestamps = fields
+        let mut temporal = fields
             .iter()
             .filter(|f| {
                 has_leaf(f.data_type(), |t| {
-                    matches!(t, DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_))
+                    matches!(
+                        t,
+                        DataType::Time(_)
+                            | DataType::Timestamp(_)
+                            | DataType::LocalZonedTimestamp(_)
+                    )
                 })
             })
             .peekable();
-        if timestamps.peek().is_none() {
+        if temporal.peek().is_none() {
             return Ok(None);
         }
         let projected = schema();
         let mut schemas = None;
-        for column in timestamps {
+        for column in temporal {
             let Some((index, field)) = projected.fields().find(column.name()) else {
                 continue;
             };
             let ty = column.data_type();
             let decoded = Self::field(field, ty, true)?;
-            if decoded != *field {
+            let restored = Self::field(field, ty, false)?;
+            if decoded != *field || restored != *field {
                 let (decode, output) = schemas.get_or_insert_with(|| {
                     (
                         SchemaBuilder::from(projected.as_ref()),
@@ -980,7 +1019,7 @@ impl OrcTimestampReadPlan {
                     )
                 });
                 *decode.field_mut(index) = decoded;
-                *output.field_mut(index) = Self::field(field, ty, false)?;
+                *output.field_mut(index) = restored;
             }
         }
         Ok(schemas.map(|(decode, output)| Self {
@@ -998,6 +1037,9 @@ impl OrcTimestampReadPlan {
     ) -> crate::Result<arrow_schema::FieldRef> {
         use arrow_schema::TimeUnit;
         let ty = match (field.data_type(), logical) {
+            (ArrowDataType::Int32, DataType::Time(_)) if !decode => {
+                ArrowDataType::Time32(TimeUnit::Millisecond)
+            }
             (ArrowDataType::Timestamp(_, zone), _) => {
                 let precision = match logical {
                     DataType::Timestamp(t) => t.precision(),
@@ -1037,8 +1079,12 @@ impl OrcTimestampReadPlan {
     }
 
     fn restore(&self, batch: RecordBatch) -> crate::Result<RecordBatch> {
+        Self::convert_batch(batch, &self.output_schema)
+    }
+
+    fn convert_batch(batch: RecordBatch, schema: &SchemaRef) -> crate::Result<RecordBatch> {
         let (_, mut columns, _) = batch.into_parts();
-        for (array, field) in columns.iter_mut().zip(self.output_schema.fields()) {
+        for (array, field) in columns.iter_mut().zip(schema.fields()) {
             if array.data_type() != field.data_type() {
                 *array = arrow_array::make_array(Self::restore_data(
                     array.to_data(),
@@ -1046,7 +1092,7 @@ impl OrcTimestampReadPlan {
                 )?);
             }
         }
-        RecordBatch::try_new(self.output_schema.clone(), columns)
+        RecordBatch::try_new(schema.clone(), columns)
             .map_err(|e| orc_error(e, "Failed to restore ORC batch"))
     }
 
@@ -1060,6 +1106,16 @@ impl OrcTimestampReadPlan {
             return Ok(data);
         }
         let children = match target {
+            ArrowDataType::Time32(TimeUnit::Millisecond)
+                if data.data_type() == &ArrowDataType::Int32 =>
+            {
+                vec![]
+            }
+            ArrowDataType::Int32
+                if data.data_type() == &ArrowDataType::Time32(TimeUnit::Millisecond) =>
+            {
+                vec![]
+            }
             ArrowDataType::Timestamp(unit, _)
                 if data.data_type() == &ArrowDataType::Decimal128(38, 9) =>
             {
@@ -1145,8 +1201,8 @@ impl FormatFileReader for OrcFormatReader {
         let physical_fields = map_read_plan
             .as_ref()
             .map_or(scan_fields.as_slice(), |p| p.physical_fields());
-        let timestamp_plan = OrcTimestampReadPlan::create(|| builder.schema(), physical_fields)?;
-        if let Some(plan) = &timestamp_plan {
+        let temporal_plan = OrcTemporalReadPlan::create(|| builder.schema(), physical_fields)?;
+        if let Some(plan) = &temporal_plan {
             builder = builder.with_schema(plan.decode_schema.clone());
         }
 
@@ -1197,7 +1253,7 @@ impl FormatFileReader for OrcFormatReader {
         Ok(stream
             .map(move |r| {
                 let batch = r?;
-                let batch = match &timestamp_plan {
+                let batch = match &temporal_plan {
                     Some(plan) => plan.restore(batch)?,
                     None => batch,
                 };
