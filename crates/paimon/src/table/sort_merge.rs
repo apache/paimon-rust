@@ -488,6 +488,8 @@ struct RuntimeSequenceGroup {
 impl PartialUpdateMergeFunction {
     /// Java replaces the current row with the DELETE value. Later inserts may
     /// leave some columns null, so their merge must start from that value.
+    /// It also resets the field aggregators, so later records aggregate from
+    /// scratch.
     fn replace_with_source(
         selected_by_col: &mut [Option<(usize, usize)>],
         aggregators: Option<&mut [Option<Box<dyn FieldAggregator>>]>,
@@ -500,6 +502,7 @@ impl PartialUpdateMergeFunction {
         if let Some(aggregators) = aggregators {
             for (index, aggregator) in aggregators.iter_mut().enumerate() {
                 if let Some(aggregator) = aggregator {
+                    aggregator.reset();
                     aggregator.replace_with_delete(
                         batch_buffer[batch_idx].column_for_output(index, source_output_col_indices),
                         row_idx,
