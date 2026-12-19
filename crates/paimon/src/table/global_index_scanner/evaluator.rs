@@ -31,7 +31,7 @@ use super::query_plan::{
 };
 #[cfg(test)]
 use super::row_ranges::unindexed_ranges_for_coverage;
-use super::row_ranges::{bitmap_to_ranges, intersect_sorted_ranges};
+use super::row_ranges::{intersect_sorted_ranges, IndexRows};
 use super::GlobalIndexScanner;
 use crate::btree::key_serde::normalize_key_literal;
 use crate::btree::query::extract_between;
@@ -58,13 +58,13 @@ type EvaluateFuture<'a> = std::pin::Pin<
 type PredicateTuple<'a> = (PredicateOperator, &'a [Datum], &'a DataType);
 
 pub(super) struct GlobalIndexScanResult {
-    pub(super) row_ranges: Vec<RowRange>,
+    pub(super) rows: IndexRows,
     pub(super) evaluated_field_ids: HashSet<i32>,
     pub(super) indexed_coverage: Vec<RowRange>,
     /// False when an AND conjunct was declined or only some constraints were
     /// selected for a field. Contributing field IDs alone cannot prove exactness.
     pub(super) fully_evaluated: bool,
-    /// Rows in `row_ranges` that are only candidates: a bitmap answers floating
+    /// Rows in `rows` that are only candidates: a bitmap answers floating
     /// ranges and negations with every non-null row. Callers check this against
     /// the rows they actually use.
     pub(super) candidate_ranges: Vec<RowRange>,
@@ -72,7 +72,7 @@ pub(super) struct GlobalIndexScanResult {
 
 /// Row ranges, indexed coverage, whether every predicate was evaluated, and
 /// the candidate-only part of the row ranges.
-type LeafResult = (Vec<RowRange>, Vec<RowRange>, bool, Vec<RowRange>);
+type LeafResult = (IndexRows, Vec<RowRange>, bool, Vec<RowRange>);
 
 /// Candidate ranges restricted to rows that are still in `row_ranges`.
 fn candidates_within(candidates: Vec<RowRange>, row_ranges: &[RowRange]) -> Vec<RowRange> {
@@ -410,7 +410,7 @@ impl GlobalIndexScanner {
                                     candidate_ranges,
                                 )| {
                                     GlobalIndexScanResult {
-                                        row_ranges,
+                                        rows: row_ranges,
                                         evaluated_field_ids: HashSet::from([field_id]),
                                         indexed_coverage,
                                         fully_evaluated,
@@ -422,7 +422,7 @@ impl GlobalIndexScanner {
                 }
                 Predicate::And(_) => {
                     let mut children = predicate.clone().split_and();
-                    let mut row_ranges: Option<Vec<RowRange>> = None;
+                    let mut row_ranges: Option<IndexRows> = None;
                     let mut indexed_coverage: Option<Vec<RowRange>> = None;
                     let mut evaluated_field_ids = HashSet::new();
                     let mut fully_evaluated = true;
@@ -437,10 +437,8 @@ impl GlobalIndexScanner {
                         fully_evaluated &= result.fully_evaluated;
                         candidate_ranges.extend(result.candidate_ranges);
                         row_ranges = Some(match row_ranges {
-                            None => result.row_ranges,
-                            Some(existing) => {
-                                intersect_sorted_ranges(&existing, &result.row_ranges)
-                            }
+                            None => result.rows,
+                            Some(existing) => existing.intersect(result.rows),
                         });
                         indexed_coverage = Some(match indexed_coverage {
                             None => result.indexed_coverage,
@@ -560,7 +558,7 @@ impl GlobalIndexScanner {
                                 candidate_ranges.extend(candidates);
                                 *row_ranges = Some(match row_ranges.take() {
                                     None => ranges,
-                                    Some(existing) => intersect_sorted_ranges(&existing, &ranges),
+                                    Some(existing) => existing.intersect(ranges),
                                 });
                                 *indexed_coverage = Some(match indexed_coverage.take() {
                                     None => coverage,
@@ -582,10 +580,8 @@ impl GlobalIndexScanner {
                             fully_evaluated &= child_result.fully_evaluated;
                             candidate_ranges.extend(child_result.candidate_ranges);
                             row_ranges = Some(match row_ranges {
-                                None => child_result.row_ranges,
-                                Some(existing) => {
-                                    intersect_sorted_ranges(&existing, &child_result.row_ranges)
-                                }
+                                None => child_result.rows,
+                                Some(existing) => existing.intersect(child_result.rows),
                             });
                             evaluated_field_ids.extend(child_result.evaluated_field_ids);
                             indexed_coverage = Some(match indexed_coverage {
@@ -601,8 +597,8 @@ impl GlobalIndexScanner {
                     }
 
                     Ok(row_ranges.map(|row_ranges| GlobalIndexScanResult {
-                        candidate_ranges: candidates_within(candidate_ranges, &row_ranges),
-                        row_ranges,
+                        candidate_ranges: candidates_within(candidate_ranges, &row_ranges.ranges),
+                        rows: row_ranges,
                         evaluated_field_ids,
                         indexed_coverage: indexed_coverage.unwrap_or_default(),
                         fully_evaluated,
@@ -615,7 +611,7 @@ impl GlobalIndexScanner {
                             return Ok(Some(result));
                         }
                     }
-                    let mut all_ranges: Vec<RowRange> = Vec::new();
+                    let mut all_ranges = IndexRows::default();
                     let mut candidate_ranges = Vec::new();
                     // Rows some arm proves match. Another arm's candidates must not
                     // turn them back into candidates.
@@ -631,18 +627,18 @@ impl GlobalIndexScanner {
                         match result {
                             Some(child_result) => {
                                 fully_evaluated &= child_result.fully_evaluated;
-                                if child_result.fully_evaluated {
+                                if child_result.fully_evaluated && !self.defer_bitmap_ranges {
                                     if child_result.candidate_ranges.is_empty() {
                                         exact_ranges
-                                            .extend(child_result.row_ranges.iter().cloned());
+                                            .extend(child_result.rows.ranges.iter().cloned());
                                     } else {
                                         exact_ranges.extend(exclude_row_ranges(
-                                            &child_result.row_ranges,
+                                            &child_result.rows.ranges,
                                             &child_result.candidate_ranges,
                                         ));
                                     }
                                 }
-                                all_ranges.extend(child_result.row_ranges);
+                                all_ranges.extend(child_result.rows);
                                 candidate_ranges.extend(child_result.candidate_ranges);
                                 evaluated_field_ids.extend(child_result.evaluated_field_ids);
                                 indexed_coverage = Some(match indexed_coverage {
@@ -656,17 +652,13 @@ impl GlobalIndexScanner {
                             None => return Ok(None),
                         }
                     }
-                    let row_ranges = if all_ranges.is_empty() {
-                        Vec::new()
-                    } else {
-                        crate::table::merge_row_ranges(all_ranges)
-                    };
+                    let rows = all_ranges.merged();
                     Ok(Some(GlobalIndexScanResult {
                         candidate_ranges: exclude_row_ranges(
-                            &candidates_within(candidate_ranges, &row_ranges),
+                            &candidates_within(candidate_ranges, &rows.ranges),
                             &exact_ranges,
                         ),
-                        row_ranges,
+                        rows,
                         evaluated_field_ids,
                         indexed_coverage: indexed_coverage.unwrap_or_default(),
                         fully_evaluated,
@@ -737,7 +729,7 @@ impl GlobalIndexScanner {
             )
         };
         if between.as_ref().is_some_and(|range| range.is_empty()) {
-            return Ok(Some((Vec::new(), coverage(), true, Vec::new())));
+            return Ok(Some((IndexRows::default(), coverage(), true, Vec::new())));
         }
 
         let effective_predicates = if between.is_some() {
@@ -926,15 +918,27 @@ impl GlobalIndexScanner {
         // row (see `bitmap_meta_may_match`), so its results are candidates
         // only. Sorted indexes answer them exactly. Only rows a bitmap shard
         // actually returns are candidates.
-        let bitmap_superset_ops = predicates.iter().any(|(op, _, data_type)| {
-            is_floating_point(data_type) && is_bitmap_floating_residual_sensitive_op(*op)
-        });
+        let track_candidates = !self.defer_bitmap_ranges
+            && predicates.iter().any(|(op, _, data_type)| {
+                is_floating_point(data_type) && is_bitmap_floating_residual_sensitive_op(*op)
+            });
         let mut bitmap_ranges = Vec::new();
         // Rows a BTree proves. A bitmap may cover the same rows, and its
         // candidates must not undo these.
         let mut exact_ranges = Vec::new();
         let mut query_plans = Vec::with_capacity(entries.len());
-        let mut all_matching_ranges = Vec::new();
+        let mut all_matching_ranges = IndexRows::default();
+        let mut add_whole_shard = |entry: &GlobalIndexEntry| {
+            let range = RowRange::new(entry.row_range_start, entry.row_range_end);
+            if track_candidates {
+                match entry.index_type {
+                    GlobalIndexFileKind::Bitmap => bitmap_ranges.push(range.clone()),
+                    GlobalIndexFileKind::BTree => exact_ranges.push(range.clone()),
+                    _ => {}
+                }
+            }
+            all_matching_ranges.ranges.push(range);
+        };
         let mut fully_evaluated = true;
         for (entry_idx, entry) in entries.iter().enumerate() {
             if (between.is_none() || between_all_matches[entry_idx])
@@ -942,15 +946,7 @@ impl GlobalIndexScanner {
                     .iter()
                     .all(|matches| matches[entry_idx])
             {
-                let range = RowRange::new(entry.row_range_start, entry.row_range_end);
-                match entry.index_type {
-                    GlobalIndexFileKind::Bitmap => bitmap_ranges.push(range.clone()),
-                    GlobalIndexFileKind::BTree => exact_ranges.push(range.clone()),
-                    GlobalIndexFileKind::Multivalue
-                    | GlobalIndexFileKind::FM
-                    | GlobalIndexFileKind::RTree => {}
-                }
-                all_matching_ranges.push(range);
+                add_whole_shard(entry);
                 continue;
             }
             // Also check if between range may match
@@ -1020,15 +1016,7 @@ impl GlobalIndexScanner {
                 // Only a proven identity remains (other conjuncts may have
                 // declined their budget). Preserve its indexed domain and
                 // leave the residual filter to the ordinary table reader.
-                let range = RowRange::new(entry.row_range_start, entry.row_range_end);
-                match entry.index_type {
-                    GlobalIndexFileKind::Bitmap => bitmap_ranges.push(range.clone()),
-                    GlobalIndexFileKind::BTree => exact_ranges.push(range.clone()),
-                    GlobalIndexFileKind::Multivalue
-                    | GlobalIndexFileKind::FM
-                    | GlobalIndexFileKind::RTree => {}
-                }
-                all_matching_ranges.push(range);
+                add_whole_shard(entry);
                 continue;
             }
             query_plans.push(EntryQueryPlan {
@@ -1070,38 +1058,29 @@ impl GlobalIndexScanner {
                 let result = self
                     .query_entry(entry, data_type, between, &plan, effective_predicates)
                     .await?;
-                let ranges = result.bitmap.as_ref().map(|bitmap| {
-                    bitmap_to_ranges(bitmap)
-                        .into_iter()
-                        .map(|range| {
-                            RowRange::new(
-                                range.from() + entry.row_range_start,
-                                range.to() + entry.row_range_start,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let is_bitmap = matches!(entry.index_type, GlobalIndexFileKind::Bitmap);
-                let is_btree = matches!(entry.index_type, GlobalIndexFileKind::BTree);
-                Ok((ranges, result.declined, is_bitmap, is_btree))
+                Ok((result.bitmap, result.declined, entry))
             });
         let (all_ranges, declined, bitmap_ranges, exact_ranges) = try_fold_bounded(
             futures,
             self.global_index_thread_num,
             (all_matching_ranges, false, bitmap_ranges, exact_ranges),
             |(all_ranges, declined, bitmap_ranges, exact_ranges),
-             (ranges, file_declined, is_bitmap, is_btree)| {
+             (bitmap, file_declined, entry)| {
                 if file_declined {
                     *declined = true;
                     return;
                 }
-                if let Some(ranges) = ranges {
-                    if is_bitmap {
-                        bitmap_ranges.extend(ranges.iter().cloned());
-                    } else if is_btree {
-                        exact_ranges.extend(ranges.iter().cloned());
+                if let Some(bitmap) = bitmap {
+                    let start = all_ranges.ranges.len();
+                    all_ranges.add_bitmap(bitmap, entry.row_range_start, self.defer_bitmap_ranges);
+                    if track_candidates {
+                        let added = &all_ranges.ranges[start..];
+                        match entry.index_type {
+                            GlobalIndexFileKind::Bitmap => bitmap_ranges.extend_from_slice(added),
+                            GlobalIndexFileKind::BTree => exact_ranges.extend_from_slice(added),
+                            _ => {}
+                        }
                     }
-                    all_ranges.extend(ranges);
                 }
             },
         )
@@ -1112,10 +1091,10 @@ impl GlobalIndexScanner {
         }
 
         Ok(Some((
-            crate::table::merge_row_ranges(all_ranges),
+            all_ranges.merged(),
             coverage(),
             fully_evaluated,
-            if !bitmap_superset_ops || bitmap_ranges.is_empty() {
+            if bitmap_ranges.is_empty() {
                 Vec::new()
             } else if fully_evaluated {
                 exclude_row_ranges(&bitmap_ranges, &exact_ranges)
