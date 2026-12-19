@@ -608,6 +608,44 @@ async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
 }
 
 #[tokio::test]
+async fn descending_composite_first_value_keeps_the_last_older_non_null_input() {
+    let mut options = group_options(true, true);
+    options.extend([
+        (
+            "fields.seq_left,seq_tie.sequence-group.sort-order",
+            "descending",
+        ),
+        (
+            "fields.left_value.aggregate-function",
+            "first_non_null_value",
+        ),
+    ]);
+    let add = |tie, value, seq, amount| {
+        event(
+            RowKind::Insert,
+            (Some(10), value),
+            (Some(seq), Some(amount)),
+            Some(tie),
+        )
+    };
+    // With tie 5 in a previous file, 9 and 8 are older, 7 is null, and
+    // 4 advances the sequence. All five inputs contribute to the sum.
+    let events = [
+        add(5, Some(70), 1, 20),
+        add(9, Some(90), 2, 2),
+        add(8, Some(80), 3, 3),
+        add(7, None, 4, 4),
+        add(4, Some(40), 5, 5),
+    ];
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(10), Some(80), Some(5), Some(34), Some(4)],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn older_insert_after_delete_initializes_first_value_across_merge_boundaries() {
     let mut options = group_options(false, false);
     options.push(("fields.left_value.aggregate-function", "first_value"));

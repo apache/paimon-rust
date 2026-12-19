@@ -214,10 +214,9 @@ impl MergeFunction for CompactReducer {
                 // A partial-update reducer initializes from the first retract
                 // and then retracts its payload. Replaying an accumulated
                 // DELETE can cancel its own state. Keep the sources until
-                // replay is safe. An
-                // UPDATE_BEFORE state only comes from remove-record-on-delete
-                // without sequence groups, where a replayed UPDATE_BEFORE
-                // writes its non-null fields like an INSERT.
+                // replay is safe. An UPDATE_BEFORE state only comes from
+                // remove-record-on-delete without sequence groups, where a
+                // replayed UPDATE_BEFORE writes its non-null fields like an INSERT.
                 return Err(crate::Error::Unsupported {
                     message:
                         "Compaction cannot preserve DELETE aggregate state for this merge engine"
@@ -266,7 +265,15 @@ fn new_merge_function(
     if config.merge_engine == MergeEngine::Deduplicate {
         return Ok(Box::new(CompactDeduplicate));
     }
-    let inner = KeyValueFileReader::new_unwrapped_merge_function(config, fields)?;
+    // With only bucket sequence numbers, future writes follow the complete
+    // state being compacted. Check the actual first-value flags before
+    // replacing a restored row with an INSERT.
+    let check_first_values = config.merge_engine == MergeEngine::PartialUpdate
+        && config.sequence_fields.is_empty()
+        && crate::spec::PartialUpdateConfig::new(&config.table_options)
+            .has_first_value_resets(&config.table_fields, &config.primary_keys)?;
+    let inner =
+        KeyValueFileReader::new_unwrapped_merge_function(config, fields, check_first_values)?;
     if config.merge_engine == MergeEngine::SparseUpdate
         && sparse_update::uses_lookup(&config.table_options)
     {
@@ -328,15 +335,11 @@ fn new_merge_function(
             reject_retract_group: !(config.merge_engine == MergeEngine::PartialUpdate
                 && crate::spec::CoreOptions::new(&config.table_options).ignore_delete())
                 && aggregate_functions.iter().any(|function| {
-                    matches!(
-                        crate::spec::canonical_aggregator_name(function),
-                        "first_value"
-                            | "first_non_null_value"
-                            | "collect"
-                            | "nested_update"
-                            | "nested_partial_update"
-                            | "listagg"
-                    )
+                    match crate::spec::canonical_aggregator_name(function) {
+                        "first_value" | "first_non_null_value" => !check_first_values,
+                        "collect" | "nested_update" | "nested_partial_update" | "listagg" => true,
+                        _ => false,
+                    }
                 }),
         })
     })
@@ -369,6 +372,28 @@ fn read_type(table: &Table) -> Vec<DataField> {
 
 fn new_reader(table: &Table, resources: Option<ResourceContext>) -> Result<KeyValueFileReader> {
     new_reader_with_projection(table, resources, read_type(table))
+}
+
+/// A writer needs the winning sequence even for a key whose last state was
+/// a DELETE. Only keys and ordering columns are projected, so there are no
+/// aggregate payloads to persist or replay.
+pub(in crate::table) fn read_group_sequences(
+    table: &Table,
+    resources: Option<ResourceContext>,
+    fields: Vec<DataField>,
+    split: &DataSplit,
+) -> Result<crate::table::ArrowRecordBatchStream> {
+    new_reader_with_projection(table, resources, fields)?.read_with_merge_function(
+        std::slice::from_ref(split),
+        |config, fields| {
+            Ok(Box::new(CompactReducer {
+                inner: KeyValueFileReader::new_merge_function(config, fields)?,
+                reduce_singletons: false,
+                reject_delete_state: false,
+                reject_retract_group: false,
+            }))
+        },
+    )
 }
 
 fn new_reader_with_projection(

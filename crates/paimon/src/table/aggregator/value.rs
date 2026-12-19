@@ -214,6 +214,19 @@ macro_rules! pick_agg {
             fn result(&self) -> crate::Result<ArrayRef> {
                 Ok(self.0.result())
             }
+            fn first_value_replayable(&self, has_sequence: bool) -> bool {
+                // DELETE installs a payload without initializing either first
+                // value. An INSERT with a sequence initializes first_value even
+                // for NULL, but first_non_null_value only for a non-null cell.
+                match self.0.policy {
+                    PickPolicy::First => self.0.initialized == has_sequence,
+                    PickPolicy::FirstNonNull => {
+                        self.0.initialized
+                            == (has_sequence && self.0.winner_is_null() == Some(false))
+                    }
+                    _ => true,
+                }
+            }
         }
     };
 }

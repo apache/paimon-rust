@@ -116,6 +116,11 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
 
     /// Materialize the current accumulator as a 1-row Arrow array.
     fn result(&self) -> crate::Result<ArrayRef>;
+
+    /// Whether replaying the result as an INSERT restores the first-value flag.
+    fn first_value_replayable(&self, _has_sequence: bool) -> bool {
+        true
+    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -255,6 +260,9 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn result(&self) -> crate::Result<ArrayRef> {
         self.0.result()
+    }
+    fn first_value_replayable(&self, has_sequence: bool) -> bool {
+        self.0.first_value_replayable(has_sequence)
     }
 }
 

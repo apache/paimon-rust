@@ -17,6 +17,193 @@
 
 use super::*;
 
+async fn first_value_table(function: &str) -> Table {
+    partial(&[
+        ("fields.version.sequence-group", "value"),
+        ("partial-update.remove-record-on-sequence-group", "version"),
+        ("fields.value.aggregate-function", function),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn first_value_compacts_many_versions_in_one_flush() {
+    let table = first_value_table("first_value").await;
+    write_batch(&table, &update(Some(1), Some(10), None, 0)).await;
+    let adds = (2..=257)
+        .map(|version| update(Some(version), Some(version), None, 0))
+        .collect::<Vec<_>>();
+    let batch = arrow_select::concat::concat_batches(&adds[0].schema(), &adds).unwrap();
+    write_batch(&table, &batch).await;
+
+    let metrics = compact(&table).await;
+    assert_eq!(metrics.files_removed, 2);
+    assert_eq!(metrics.rows_written, 1);
+    assert_eq!(state(&table).await, vec![(Some(257), Some(10), None)]);
+}
+
+#[tokio::test]
+async fn first_value_compacts_adds_that_cross_an_earlier_sequence() {
+    for kind in [0, 3] {
+        let table = first_value_table("first_value").await;
+        write_batch(&table, &update(Some(150), None, None, kind)).await;
+        let adds = (1..=300)
+            .map(|version| update(Some(version), Some(version), None, 0))
+            .collect::<Vec<_>>();
+        let batch = arrow_select::concat::concat_batches(&adds[0].schema(), &adds).unwrap();
+        write_batch(&table, &batch).await;
+        // The last reversed input wins before the forward inputs resume.
+        let expected = vec![(Some(300), Some(149), None)];
+        assert_eq!(state(&table).await, expected);
+        assert!(compact(&table).await.files_removed <= 4);
+        assert_eq!(state(&table).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn reversed_updates_preserve_other_aggregates_across_prepares() {
+    let table = partial(&[
+        ("fields.version.sequence-group", "value,other"),
+        ("partial-update.remove-record-on-sequence-group", "version"),
+        ("fields.value.aggregate-function", "first_value"),
+        ("fields.other.aggregate-function", "last_non_null_value"),
+    ])
+    .await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&update(Some(10), Some(10), None, 0))
+        .await
+        .unwrap();
+    let first = writer.prepare_commit().await.unwrap();
+    let updates = (1..=6)
+        .map(|v| update(Some(v), Some(v), Some(v), 0))
+        .collect::<Vec<_>>();
+    let batch = arrow_select::concat::concat_batches(&updates[0].schema(), &updates).unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let second = writer.prepare_commit().await.unwrap();
+    let commit = builder.new_commit();
+    commit.commit(first).await.unwrap();
+    commit.commit(second).await.unwrap();
+
+    // The last reversed input replaces first_value, but only the first
+    // non-null reversed input can fill the other column.
+    let expected = vec![(Some(10), Some(6), Some(1))];
+    assert_eq!(state(&table).await, expected);
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    assert_eq!(compact(&table).await.rows_written, 1);
+    assert_eq!(state(&table).await, expected);
+
+    // A retained writer must not need the compacted files after they expire.
+    for split in plan.splits() {
+        for file in split.data_files() {
+            table
+                .file_io()
+                .delete_file(&split.data_file_path(file))
+                .await
+                .unwrap();
+        }
+    }
+    writer.write_arrow_batch(&batch).await.unwrap();
+    commit
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(state(&table).await, expected);
+}
+
+#[tokio::test]
+async fn first_value_compacts_repeated_resets_in_one_flush() {
+    let table = first_value_table("first_value").await;
+    write_batch(&table, &update(Some(1), Some(10), None, 0)).await;
+    let rows = (2..=301)
+        .map(|version| {
+            let kind = if version % 2 == 0 { 3 } else { 0 };
+            update(Some(version), Some(version), None, kind)
+        })
+        .collect::<Vec<_>>();
+    let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+    write_batch(&table, &batch).await;
+    assert!(compact(&table).await.files_removed <= 3);
+    assert_eq!(state(&table).await, vec![(Some(301), Some(301), None)]);
+}
+
+#[tokio::test]
+async fn stale_ignored_deletes_do_not_create_a_run_per_retraction() {
+    let table = partial(&[
+        ("fields.version.sequence-group", "value"),
+        ("partial-update.remove-record-on-sequence-group", "version"),
+        ("fields.value.aggregate-function", "first_value"),
+        ("fields.value.ignore-retract", "true"),
+    ])
+    .await;
+    write_batch(&table, &update(Some(500), Some(10), None, 0)).await;
+    let mut rows = (1..=256)
+        .map(|version| update(Some(version), None, None, 3))
+        .collect::<Vec<_>>();
+    rows.push(update(Some(501), Some(20), None, 0));
+    let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+    write_batch(&table, &batch).await;
+    assert!(compact(&table).await.files_removed <= 3);
+    assert_eq!(state(&table).await, vec![(Some(501), Some(10), None)]);
+}
+
+#[tokio::test]
+async fn fail_before_publishing_more_ordered_retracts_than_the_reader_can_merge() {
+    let table = partial(&[
+        ("fields.version.sequence-group", "value,other"),
+        ("partial-update.remove-record-on-sequence-group", "version"),
+        ("fields.value.aggregate-function", "first_value"),
+        ("fields.value.ignore-retract", "true"),
+        ("fields.other.aggregate-function", "sum"),
+    ])
+    .await;
+    let rows = (1..=257)
+        .map(|version| update(Some(version), None, Some(1), 1))
+        .collect::<Vec<_>>();
+    let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let result = writer.prepare_commit().await;
+    assert!(result.is_err_and(|e| e.to_string().contains("overlapping sorted runs")));
+}
+
+#[tokio::test]
+async fn first_value_compacts_delete_and_reinsert_in_one_flush() {
+    for function in [
+        "first_value",
+        "first_non_null_value",
+        "first_not_null_value",
+    ] {
+        let table = first_value_table(function).await;
+        let rows = [
+            update(Some(10), Some(70), None, 0),
+            update(Some(11), None, None, 3),
+            update(Some(12), Some(80), None, 0),
+        ];
+        let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+        write_batch(&table, &batch).await;
+        assert_eq!(state(&table).await, vec![(Some(12), Some(80), None)]);
+        assert_eq!(compact(&table).await.rows_written, 1);
+        assert_eq!(state(&table).await, vec![(Some(12), Some(80), None)]);
+        write_batch(&table, &update(Some(13), Some(90), None, 0)).await;
+        assert_eq!(state(&table).await, vec![(Some(13), Some(80), None)]);
+    }
+}
+
+#[tokio::test]
+async fn first_non_null_delete_payload_is_not_an_initialized_first_value() {
+    let table = first_value_table("first_non_null_value").await;
+    write_batch(&table, &update(Some(10), Some(70), None, 3)).await;
+    write_batch(&table, &update(Some(11), None, None, 0)).await;
+    assert_eq!(state(&table).await, vec![(Some(11), Some(70), None)]);
+    assert_unsafe_aggregate_compaction_rejected(&table).await;
+    write_batch(&table, &update(Some(12), Some(80), None, 0)).await;
+    assert_eq!(state(&table).await, vec![(Some(12), Some(80), None)]);
+    assert_eq!(compact(&table).await.rows_written, 1);
+    assert_eq!(state(&table).await, vec![(Some(12), Some(80), None)]);
+}
+
 async fn assert_unsafe_aggregate_compaction_rejected(table: &Table) {
     let builder = table.new_compact_builder();
     let plan = builder.new_planner().unwrap().plan().await.unwrap();
