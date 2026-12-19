@@ -28,14 +28,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::Column;
+use datafusion::common::{Column, TableReference};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext};
-use datafusion::sql::sqlparser::ast::{AssignmentTarget, TableFactor, Update};
+use datafusion::sql::planner::object_name_to_table_reference;
+use datafusion::sql::sqlparser::ast::{AssignmentTarget, ObjectName, TableFactor, Update};
 
 use futures::TryStreamExt;
-use paimon::spec::{CoreOptions, RowKind};
+use paimon::spec::{CoreOptions, DataField, DataType, RowKind};
 use paimon::table::{CopyOnWriteMergeWriter, Table};
 
 use crate::error::to_datafusion_error;
@@ -142,8 +143,8 @@ async fn execute_primary_key_update(
         ));
     }
     let schema = table.schema();
-    let (columns, expressions) = extract_set_assignments(update, enable_ident_normalization)?;
-    validate_update_columns(&columns, schema.fields())?;
+    let (columns, expressions) =
+        extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
     for column in &columns {
         if schema.primary_keys().contains(column) || schema.partition_keys().contains(column) {
             return Err(DataFusionError::Plan(format!(
@@ -213,8 +214,7 @@ async fn execute_update_once(
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     // 1. Extract SET assignments
-    let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
-    validate_update_columns(&columns, table.schema().fields())?;
+    let (columns, exprs) = extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
 
     // 2. Plan the target rows with filtering, ordering, and limit.
     let table_ref = update.table.to_string();
@@ -324,8 +324,7 @@ async fn execute_cow_update_once(
     table: &Table,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
-    let (columns, exprs) = extract_set_assignments(update, enable_ident_normalization)?;
-    validate_update_columns(&columns, table.schema().fields())?;
+    let (columns, exprs) = extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
 
     let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), None)
         .await
@@ -440,23 +439,29 @@ async fn execute_cow_update_inner(
     Ok(total_count)
 }
 
-/// Extract column names and expressions from UPDATE SET assignments.
+/// Resolve SET targets before planning expressions or opening a writer.
 fn extract_set_assignments(
+    ctx: &SQLContext,
     update: &Update,
+    table: &Table,
     enable_ident_normalization: bool,
 ) -> DFResult<(Vec<String>, Vec<String>)> {
+    let TableFactor::Table { name, .. } = &update.table.relation else {
+        return Err(DataFusionError::Plan("Expected a table in UPDATE".into()));
+    };
+    // Resolve omitted namespaces on the target only. A qualifier may omit
+    // them, but every part it supplies must match the actual target.
+    let target = object_name_to_table_reference(name.clone(), enable_ident_normalization)?
+        .resolve(&ctx.current_catalog_name(), table.identifier().database())
+        .into();
+    let fields = table.schema().fields();
     let mut columns = Vec::new();
     let mut exprs = Vec::new();
     for assignment in &update.assignments {
         let col_name = match &assignment.target {
-            AssignmentTarget::ColumnName(name) => name
-                .0
-                .last()
-                .and_then(|p| p.as_ident())
-                .map(|ident| normalize_schema_identifier(ident, enable_ident_normalization))
-                .ok_or_else(|| {
-                    DataFusionError::Plan(format!("Invalid column name in SET: {name}"))
-                })?,
+            AssignmentTarget::ColumnName(name) => {
+                resolve_set_column(name, &target, fields, enable_ident_normalization)?
+            }
             AssignmentTarget::Tuple(_) => {
                 return Err(DataFusionError::Plan(
                     "Tuple assignment in UPDATE SET is not supported".to_string(),
@@ -466,7 +471,52 @@ fn extract_set_assignments(
         columns.push(col_name);
         exprs.push(assignment.value.to_string());
     }
+    validate_update_columns(&columns, fields)?;
     Ok((columns, exprs))
+}
+
+fn resolve_set_column(
+    name: &ObjectName,
+    target: &TableReference,
+    fields: &[DataField],
+    normalize: bool,
+) -> DFResult<String> {
+    // A quoted name such as "payload.value" is a single top-level column.
+    let invalid = || DataFusionError::Plan(format!("Invalid column name in SET: {name}"));
+    let (column, prefix) = name.0.split_last().ok_or_else(invalid)?;
+    let column = normalize_schema_identifier(column.as_ident().ok_or_else(invalid)?, normalize);
+    if prefix.is_empty() {
+        return Ok(column);
+    }
+
+    let qualifier = object_name_to_table_reference(ObjectName(prefix.to_vec()), normalize)?;
+    if !qualifier.resolved_eq(target) {
+        return Err(DataFusionError::Plan(format!(
+            "UPDATE assignment target '{name}' must reference a top-level column of '{target}'"
+        )));
+    }
+    // A table and a ROW field can share a name. Never silently choose the
+    // top-level column when the same path also identifies a nested field.
+    let nested = [
+        qualifier.catalog(),
+        qualifier.schema(),
+        Some(qualifier.table()),
+    ]
+    .into_iter()
+    .flatten()
+    .try_fold(fields, |fields, part| {
+        let field = fields.iter().find(|field| field.name() == part)?;
+        match field.data_type() {
+            DataType::Row(row) => Some(row.fields()),
+            _ => None,
+        }
+    });
+    if nested.is_some_and(|fields| fields.iter().any(|field| field.name() == column)) {
+        return Err(DataFusionError::Plan(format!(
+            "Ambiguous UPDATE assignment target '{name}': use an unqualified top-level column"
+        )));
+    }
+    Ok(column)
 }
 
 #[cfg(test)]
@@ -539,15 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_set_assignments_normalizes_identifiers() {
+    fn test_resolve_set_column_normalizes_identifiers() {
+        let target = TableReference::full("paimon", "db", "t");
         for (sql, enabled, expected) in [
             ("UPDATE t SET VALUE = 1", true, "value"),
             ("UPDATE t SET \"VALUE\" = 1", true, "VALUE"),
             ("UPDATE t SET VALUE = 1", false, "VALUE"),
+            ("UPDATE t SET DB.T.VALUE = 1", true, "value"),
+            (r#"UPDATE t SET "t"."Value.Name" = 1"#, true, "Value.Name"),
         ] {
             let update = parse_update(sql);
-            let (columns, _) = extract_set_assignments(&update, enabled).unwrap();
-            assert_eq!(columns, [expected]);
+            let AssignmentTarget::ColumnName(name) = &update.assignments[0].target else {
+                panic!("expected column assignment");
+            };
+            assert_eq!(
+                resolve_set_column(name, &target, &[], enabled).unwrap(),
+                expected
+            );
         }
     }
 
