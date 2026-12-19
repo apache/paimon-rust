@@ -215,6 +215,25 @@ for batch in batches:
 filters or a zero limit produce no splits. It returns `None` when no snapshot
 exists or the scan is for a format table without Paimon snapshots.
 
+Inspect a split before scheduling it. Both regular and format tables expose the
+same metadata without another file listing.
+
+```python
+for split in splits:
+    print(split.partition(), split.total_size())
+    for file in split.files():
+        print(file.path, file.file_size)
+```
+
+A split can reference several files. Pass the original split to the reader so
+it can apply row selections, merges and deletions. `total_size()` sums known
+physical data file sizes in bytes, even for partial row selections.
+`partition()` returns string values in partition key order and `{}` for an
+unpartitioned table. Pickle preserves this information. Java split frames
+omit partition names and types, so use
+`Split.deserialize(data, schema=table.schema())` to recover named values
+with the source schema and partition options.
+
 Use an explicit snapshot range to plan a single incremental batch:
 
 ```python

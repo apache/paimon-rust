@@ -568,6 +568,11 @@ struct ColumnUpdateSelection {
 pub struct DataSplit {
     snapshot_id: i64,
     partition: Arc<BinaryRow>,
+    /// Optional named values captured by bindings for transport to workers.
+    /// The reader and the Java wire format only use the binary partition.
+    #[cfg(feature = "internal-api")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) partition_spec: Option<Arc<[(String, String)]>>,
     bucket: i32,
     bucket_path: Arc<str>,
     total_buckets: Option<i32>,
@@ -679,6 +684,14 @@ impl DataSplit {
 
     pub fn data_files(&self) -> &[DataFileMeta] {
         &self.data_files
+    }
+
+    /// Physical bytes of the data files, even when the split selects only some rows.
+    /// Unknown (negative) sizes contribute zero, as in [`Plan::planned_data_file_bytes`].
+    pub fn total_size(&self) -> u64 {
+        self.data_files.iter().fold(0_u64, |total, file| {
+            total.saturating_add(u64::try_from(file.file_size).unwrap_or(0))
+        })
     }
 
     /// Deletion files for each data file (same order as `data_files`); `None` = no deletion file for that data file.
@@ -1844,6 +1857,8 @@ impl DataSplitBuilder {
             query_auth_response: None,
             snapshot_id: self.snapshot_id,
             partition: Arc::new(partition),
+            #[cfg(feature = "internal-api")]
+            partition_spec: None,
             bucket: self.bucket,
             bucket_path: bucket_path.into(),
             total_buckets: Some(self.total_buckets),
@@ -1871,7 +1886,7 @@ impl Default for DataSplitBuilder {
 /// Reference: [org.apache.paimon.table.source.PlanImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/PlanImpl.java)
 #[derive(Debug, Clone)]
 pub struct Plan {
-    splits: Vec<DataSplit>,
+    pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
 }
@@ -1930,15 +1945,15 @@ impl Plan {
     }
 
     fn refresh_final_stats(&mut self) {
-        let (files, bytes) = self.splits.iter().flat_map(DataSplit::data_files).fold(
-            (0, 0_u64),
-            |(files, bytes), file| {
+        let (files, bytes) = self
+            .splits
+            .iter()
+            .fold((0, 0_u64), |(files, bytes), split| {
                 (
-                    files + 1,
-                    bytes.saturating_add(u64::try_from(file.file_size).unwrap_or(0)),
+                    files + split.data_files().len(),
+                    bytes.saturating_add(split.total_size()),
                 )
-            },
-        );
+            });
         self.scan_stats.final_splits = self.splits.len();
         self.scan_stats.splits_after_limit = self.splits.len();
         self.scan_stats.final_files = files;
@@ -2085,6 +2100,7 @@ mod tests {
 
         let plan = Plan::new(vec![split(vec![first, second, overflow, unknown], true)]);
 
+        assert_eq!(plan.splits()[0].total_size(), u64::MAX);
         assert_eq!(plan.planned_data_file_bytes(), u64::MAX);
         assert_eq!(plan.stats().final_files, 4);
         assert_eq!(plan.stats().planned_data_file_bytes, u64::MAX);

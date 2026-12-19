@@ -80,6 +80,7 @@ from . import (
     ShardTableUpdator as ShardTableUpdator,
     Snapshot as Snapshot,
     Split as Split,
+    SplitFile as SplitFile,
     StreamTableCommit as StreamTableCommit,
     StreamTableScan as StreamTableScan,
     StreamTableUpdate as StreamTableUpdate,
