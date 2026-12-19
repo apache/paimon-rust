@@ -363,7 +363,6 @@ impl<'a> FormatTableScan<'a> {
         let Some((parent, file_name)) = split_parent_and_file(&status.path) else {
             return Ok(None);
         };
-        let parent = parent.to_string();
         let file_name = file_name.to_string();
         let file_size = i64::try_from(status.size).map_err(|_| crate::Error::DataInvalid {
             message: format!(
@@ -383,7 +382,7 @@ impl<'a> FormatTableScan<'a> {
             let core_options = CoreOptions::new(self.table.schema().options());
             let Some(partition) = partition_row_from_path(
                 table_path,
-                &parent,
+                parent,
                 partition_fields,
                 self.table.schema().partition_keys(),
                 core_options.partition_default_name(),
@@ -398,17 +397,7 @@ impl<'a> FormatTableScan<'a> {
             partition
         };
 
-        Ok(Some(
-            DataSplitBuilder::new()
-                .with_snapshot(0)
-                .with_partition(partition)
-                .with_bucket(0)
-                .with_bucket_path(parent)
-                .with_total_buckets(1)
-                .with_data_files(vec![data_file])
-                .with_raw_convertible(true)
-                .build()?,
-        ))
+        build_file_split(parent, partition, data_file).map(Some)
     }
 
     fn partition_matches(&self, partition: &BinaryRow) -> crate::Result<bool> {
@@ -562,6 +551,76 @@ fn split_parent_and_file(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim_end_matches('/');
     let slash = trimmed.rfind('/')?;
     Some((&trimmed[..slash], &trimmed[slash + 1..]))
+}
+
+fn build_file_split(
+    parent: &str,
+    partition: BinaryRow,
+    file: DataFileMeta,
+) -> crate::Result<crate::DataSplit> {
+    DataSplitBuilder::new()
+        .with_snapshot(0)
+        .with_partition(partition)
+        .with_bucket(0)
+        .with_bucket_path(parent.to_string())
+        .with_total_buckets(1)
+        .with_data_files(vec![file])
+        .with_raw_convertible(true)
+        .build()
+}
+
+#[cfg(feature = "internal-api")]
+pub(super) fn split_for_file(
+    table: &Table,
+    path: &str,
+    size: i64,
+    partition: &HashMap<String, Option<String>>,
+) -> crate::Result<crate::DataSplit> {
+    if !table.is_format_table() {
+        return Err(crate::Error::Unsupported {
+            message: "Explicit file splits require a Format Table".into(),
+        });
+    }
+    let extension = supported_format_table_extension(&table.schema().core_options().file_format())?;
+    if !path.to_ascii_lowercase().ends_with(extension) {
+        return Err(crate::Error::DataInvalid {
+            message: format!("Format Table file '{path}' must have the '{extension}' extension"),
+            source: None,
+        });
+    }
+    let fields = table.schema().partition_fields();
+    let keys = table.schema().partition_keys();
+    let invalid_partition = || crate::Error::DataInvalid {
+        message: format!("Expected values for all Format Table partition keys {keys:?}"),
+        source: None,
+    };
+    if partition.len() != fields.len() {
+        return Err(invalid_partition());
+    }
+    let mut row = BinaryRowBuilder::new(fields.len() as i32);
+    for (index, field) in fields.iter().enumerate() {
+        let name = field.name();
+        let data_type = field.data_type();
+        match partition.get(name).ok_or_else(&invalid_partition)? {
+            None => row.write_null(index, data_type),
+            Some(value) => {
+                let datum = parse_format_partition_value(value, data_type).ok_or_else(|| {
+                    crate::Error::DataInvalid {
+                        message: format!(
+                            "Invalid Format Table partition value '{value}' for '{name}'"
+                        ),
+                        source: None,
+                    }
+                })?;
+                row.write_datum(index, &datum, data_type);
+            }
+        }
+    }
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut file = data_file_meta(name.to_string(), size, table.schema().id());
+    // An explicitly supplied file can be outside the table's partition directory.
+    file.external_path = Some(path.to_string());
+    build_file_split(parent, row.build(), file)
 }
 
 fn join_path(parent: &str, child: &str) -> String {

@@ -20,6 +20,7 @@ import pickle
 import tempfile
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pypaimon_rust import PaimonCatalog, Split
@@ -592,6 +593,30 @@ def test_format_table_rejects_row_ranges():
 
         with pytest.raises(NotImplementedError, match="not supported for format tables"):
             table.new_read_builder().with_row_ranges([]).new_scan().plan()
+
+
+def test_format_read_restores_files_with_explicit_partitions(tmp_path):
+    warehouse = tmp_path / "warehouse"
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(warehouse)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT, p INT) PARTITIONED BY (p) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    table = PaimonCatalog({"warehouse": str(warehouse)}).get_table("rdb.ft")
+    path = tmp_path / "literal %2F#1.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int32())}), path)
+
+    first = table._format_split_for_file(str(path), path.stat().st_size, {"p": "27"})
+    second = table._format_split_for_file(str(path), path.stat().st_size, {"p": None})
+    assert first.files()[0].path == str(path)
+    assert first.partition() == {"p": "27"}
+    builder = table.new_read_builder().with_limit(3)
+    batches = builder.new_read().read([first, second], ordered=True)
+    assert pa.Table.from_batches(batches).to_pydict() == {"id": [1, 2, 1], "p": [27, 27, None]}
+    with pytest.raises(ValueError, match="partition keys"):
+        table._format_split_for_file(str(path), path.stat().st_size, {})
+    with pytest.raises(ValueError, match="Invalid Format Table partition value"):
+        table._format_split_for_file(str(path), path.stat().st_size, {"p": "not-an-int"})
 
 
 @pytest.mark.parametrize("predicate, expected", [

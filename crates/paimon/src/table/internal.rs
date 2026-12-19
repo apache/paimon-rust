@@ -28,6 +28,18 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
+/// Restore the Format Table file and typed partition from a binding's split.
+pub fn format_split_for_file(
+    table: &Table,
+    path: &str,
+    size: i64,
+    partition: &std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<super::DataSplit> {
+    let mut split = super::format_table_scan::split_for_file(table, path, size, partition)?;
+    SplitPartitions::new(table.schema())?.capture(&mut split)?;
+    Ok(split)
+}
+
 /// Read system metadata using the catalog URI for managed file paths when the
 /// binding decoded the table location for FileIO.
 pub fn new_system_read_with_catalog_location(

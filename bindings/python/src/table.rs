@@ -355,6 +355,18 @@ impl PyTable {
         }
     }
 
+    fn _format_split_for_file(
+        &self,
+        path: &str,
+        size: i64,
+        partition: std::collections::HashMap<String, Option<String>>,
+    ) -> PyResult<crate::read::PySplit> {
+        let inner =
+            paimon::table::internal::format_split_for_file(&self.inner, path, size, &partition)
+                .map_err(to_py_err)?;
+        Ok(crate::read::PySplit { inner })
+    }
+
     /// Read metadata through the core system reader.
     fn new_system_read(&self, name: &str) -> PyResult<crate::system_table::PySystemRead> {
         Ok(crate::system_table::PySystemRead {
