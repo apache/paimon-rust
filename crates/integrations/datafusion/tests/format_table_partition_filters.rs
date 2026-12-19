@@ -144,13 +144,19 @@ async fn test_filter_on_a_partition_column_reads_the_directory_value() {
 async fn test_scan_floating_point_partitions() {
     let mut mismatches = Vec::new();
     let table = format!("paimon.{DATABASE}.{TABLE}");
-    for ty in ["FLOAT", "DOUBLE"] {
+    for (ty, only_value) in [
+        ("FLOAT", false),
+        ("DOUBLE", false),
+        ("FLOAT", true),
+        ("DOUBLE", true),
+    ] {
         let (_tmp, context) = common::setup_sql_context().await;
         common::exec(
             &context,
             &format!(
                 "CREATE TABLE {table} (id BIGINT, pt {ty}) PARTITIONED BY (pt) \
-                 WITH ('type' = 'format-table', 'file.format' = 'parquet')"
+                 WITH ('type' = 'format-table', 'file.format' = 'parquet', \
+                       'format-table.partition-path-only-value' = '{only_value}')"
             ),
         )
         .await;
@@ -167,13 +173,16 @@ async fn test_scan_floating_point_partitions() {
         for (filter, expected) in [
             (String::new(), vec![31, 32, 33, 34, 35]),
             (format!(" WHERE pt = {value}"), vec![31]),
+            (format!(" WHERE pt = CAST(0.0001 AS {ty})"), vec![35]),
             (format!(" WHERE pt >= {value}"), vec![31, 32, 33, 34]),
             (" WHERE id = 31".to_string(), vec![31]),
         ] {
             let sql = format!("SELECT * FROM {table}{filter}");
             let actual = ids(&context, &sql).await;
             if actual != expected {
-                mismatches.push(format!("{ty} {sql}: expected {expected:?}, got {actual:?}"));
+                mismatches.push(format!(
+                    "{ty} only_value={only_value} {sql}: expected {expected:?}, got {actual:?}"
+                ));
             }
         }
     }
