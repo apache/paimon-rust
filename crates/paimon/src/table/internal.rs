@@ -24,9 +24,19 @@
 
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 use super::{
-    BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, Table, TableWrite,
-    VectorRead, VectorScanPlan,
+    BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
+    TableWrite, VectorRead, VectorScanPlan,
 };
+
+/// Read system metadata using the catalog URI for managed file paths when the
+/// binding decoded the table location for FileIO.
+pub fn new_system_read_with_catalog_location(
+    table: &Table,
+    name: &str,
+    catalog_location: &str,
+) -> crate::Result<SystemRead> {
+    SystemRead::new(table.clone(), name, Some(catalog_location))
+}
 
 /// Final location of a staged Format Table file. Ordinary manifest messages
 /// have no single publication target.

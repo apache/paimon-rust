@@ -49,6 +49,9 @@ const TABLES: &[(&str, Builder)] = &[
     ("buckets", |table| metadata::build(table, "buckets")),
     ("consumers", |table| metadata::build(table, "consumers")),
     ("files", |table| metadata::build(table, "files")),
+    ("file_indexes", |table| {
+        metadata::build(table, "file_indexes")
+    }),
     ("file_key_ranges", |table| {
         metadata::build(table, "file_key_ranges")
     }),
@@ -71,6 +74,7 @@ const SYSTEM_TABLE_NAMES: &[&str] = &[
     "buckets",
     "consumers",
     "files",
+    "file_indexes",
     "file_key_ranges",
     "manifests",
     "options",

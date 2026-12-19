@@ -70,7 +70,12 @@ impl PySystemRead {
     fn read(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let batch = py
             .detach(|| runtime().block_on(self.inner.read()))
-            .map_err(to_py_err)?;
+            .map_err(|error| match error {
+                paimon::Error::FileIndexFormatInvalid { .. } => {
+                    pyo3::exceptions::PyOSError::new_err(error.to_string())
+                }
+                _ => to_py_err(error),
+            })?;
         Ok(batch.to_pyarrow(py)?.unbind())
     }
 }

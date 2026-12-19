@@ -27,6 +27,7 @@ use std::sync::Arc;
 mod branches;
 mod buckets;
 mod consumers;
+mod file_indexes;
 mod files;
 mod manifests;
 mod options;
@@ -41,6 +42,7 @@ const NAMES: &[&str] = &[
     "branches",
     "buckets",
     "consumers",
+    "file_indexes",
     "files",
     "file_key_ranges",
     "manifests",
@@ -61,10 +63,11 @@ pub struct SystemRead {
     projection: Option<Vec<usize>>,
     predicate: Option<Predicate>,
     limit: Option<usize>,
+    file_path_roots: Option<files::FilePathRoots>,
 }
 
 impl SystemRead {
-    pub(crate) fn new(table: Table, name: &str) -> Result<Self> {
+    pub(super) fn new(table: Table, name: &str, catalog_location: Option<&str>) -> Result<Self> {
         let options = CoreOptions::new(table.schema().options());
         if options.table_type()?.requires_table_engine() {
             return Err(invalid("System tables require a Paimon table"));
@@ -96,6 +99,8 @@ impl SystemRead {
                 ))
             })
             .collect::<Result<_>>()?;
+        let file_path_roots =
+            catalog_location.map(|location| files::FilePathRoots::new(&table, location));
         Ok(Self {
             table,
             name,
@@ -103,6 +108,7 @@ impl SystemRead {
             projection: None,
             predicate: None,
             limit: None,
+            file_path_roots,
         })
     }
 
@@ -189,12 +195,20 @@ impl SystemRead {
             "consumers" => {
                 consumers::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
+            "file_indexes" => {
+                file_indexes::read(
+                    &self.table,
+                    self.predicate.as_ref(),
+                    &self.fields,
+                    self.file_path_roots.as_ref(),
+                )
+                .await?
+            }
             "files" | "file_key_ranges" => {
                 files::read(
                     &self.table,
                     self.name == "file_key_ranges",
-                    needed.as_deref(),
-                    self.predicate.as_ref(),
+                    self.file_path_roots.as_ref(),
                 )
                 .await?
             }
@@ -282,6 +296,7 @@ fn schema_for_name(name: &str) -> SchemaRef {
         "buckets" => buckets::buckets_schema(),
         "consumers" => consumers::consumers_schema(),
         "files" => files::files_schema(),
+        "file_indexes" => file_indexes::schema(),
         "file_key_ranges" => files::key_ranges_schema(),
         "manifests" => manifests::manifests_schema(),
         "options" => options::options_schema(),
