@@ -1244,6 +1244,12 @@ UPDATE paimon.my_db.t SET name = 'a_new' WHERE id = 1;
 
 For data-evolution row-tracking tables without primary keys, updates are executed with row-id-based partial-column writes.
 
+For both table types, `SET` accepts top-level columns, optionally qualified by
+the target table name. Nested field assignments are unsupported. For example,
+`SET "payload.value" = 1` targets a column whose name contains a dot. If
+`t.value` could also name a field of a ROW column called `t`, use `SET value = 1`
+to update the top-level column.
+
 Ordinary primary-key tables using `merge-engine=deduplicate` support `UPDATE` by
 writing complete updated rows with the `UPDATE_AFTER` row kind. All SET
 expressions use the original row; unassigned columns retain their values.

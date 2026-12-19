@@ -24,7 +24,8 @@ mod common;
 use paimon_datafusion::SQLContext;
 
 use common::{
-    assert_sql_error, create_sql_context, create_test_env, dml_count, exec, query_int_str_int,
+    assert_sql_error, collect_three_ints, create_sql_context, create_test_env, dml_count, exec,
+    query_int_str_int, setup_sql_context,
 };
 
 // ======================= Helpers =======================
@@ -152,6 +153,113 @@ async fn test_update_rejects_unsupported_clauses_before_writing() {
             assert_sql_error(&sql_context, sql, error).await;
             assert_eq!(query(&sql_context).await, before, "{sql}");
         }
+    }
+}
+
+#[tokio::test]
+async fn test_update_rejects_nested_and_invalid_assignment_targets_before_writing() {
+    for options in [
+        "",
+        "WITH ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')",
+        "WITH ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+               'data-evolution.nested-field.enabled' = 'true')",
+    ] {
+        let (_tmp, ctx) = setup_sql_context().await;
+        exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE paimon.test_db.t (
+                    id INT, value INT, payload STRUCT<value INT>, t STRUCT<value INT>
+                ) {options}"
+            ),
+        )
+        .await;
+        exec(
+            &ctx,
+            "INSERT INTO paimon.test_db.t (id, value, payload, t) VALUES
+             (1, 10, named_struct('value', CAST(20 AS INT)), named_struct('value', CAST(30 AS INT)))",
+        )
+        .await;
+
+        // Even with a bare UPDATE target, explicit catalogs and schemas must match.
+        // t.value could refer to the target table or the ROW column named t.
+        ctx.set_current_database("test_db").await.unwrap();
+        let select = "SELECT value, get_field(payload, 'value') AS nested_value,
+                             get_field(t, 'value') AS t_value FROM paimon.test_db.t";
+        for target in [
+            "payload.value",
+            "t.payload.value",
+            "wrong.value",
+            "other_db.t.value",
+            "other_catalog.test_db.t.value",
+            "t.value",
+        ] {
+            let sql = format!("UPDATE t SET {target} = 99 WHERE id = 1");
+            assert_sql_error(&ctx, &sql, target).await;
+            let rows = ctx.sql(select).await.unwrap().collect().await.unwrap();
+            assert_eq!(collect_three_ints(&rows), vec![(10, 20, 30)], "{sql}");
+        }
+
+        exec(
+            &ctx,
+            "UPDATE t SET paimon.test_db.t.value = 11 WHERE id = 1",
+        )
+        .await;
+        let rows = ctx.sql(select).await.unwrap().collect().await.unwrap();
+        assert_eq!(collect_three_ints(&rows), vec![(11, 20, 30)]);
+    }
+}
+
+#[tokio::test]
+async fn test_update_distinguishes_table_qualifiers_and_quoted_dotted_columns() {
+    for options in [
+        "",
+        "WITH ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')",
+    ] {
+        let (_tmp, ctx) = setup_sql_context().await;
+        exec(
+            &ctx,
+            &format!(
+                r#"CREATE TABLE paimon.test_db.t (
+                    id INT, value INT, payload STRUCT<value INT>, "payload.value" INT
+                ) {options}"#
+            ),
+        )
+        .await;
+        exec(
+            &ctx,
+            r#"INSERT INTO paimon.test_db.t (id, value, payload, "payload.value")
+               VALUES (1, 10, named_struct('value', CAST(20 AS INT)), 30)"#,
+        )
+        .await;
+        assert_sql_error(
+            &ctx,
+            "UPDATE paimon.test_db.t SET value = 11, t.value = 12",
+            "Duplicate column 'value' in UPDATE",
+        )
+        .await;
+        assert_sql_error(
+            &ctx,
+            "UPDATE paimon.test_db.t SET payload.value = 99",
+            "top-level column",
+        )
+        .await;
+        exec(
+            &ctx,
+            r#"UPDATE paimon.test_db.t SET t.value = 11, "payload.value" = 31 WHERE id = 1"#,
+        )
+        .await;
+        let rows = ctx
+            .sql(
+                r#"SELECT value, get_field(payload, 'value') AS nested_value, "payload.value"
+                   FROM paimon.test_db.t"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(collect_three_ints(&rows), vec![(11, 20, 31)]);
     }
 }
 
