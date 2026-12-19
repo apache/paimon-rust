@@ -296,7 +296,10 @@ impl PyBatchWriteBuilder {
     fn new_commit(&self) -> PyResult<PyBatchTableCommit> {
         let table = &self.context.table;
         let ignore_empty = boolean_option(table, "snapshot.ignore-empty-commit", true)?;
-        let dynamic = boolean_option(table, "dynamic-partition-overwrite", true)?
+        // FormatTableCommit resolves dynamic overwrite only when its static
+        // prefix is empty. Preserve an explicit spec even for zero input rows.
+        let dynamic = !CoreOptions::new(table.schema().options()).is_format_table()
+            && boolean_option(table, "dynamic-partition-overwrite", true)?
             && !table.schema().partition_keys().is_empty();
         Ok(PyBatchTableCommit {
             context: CommitContext::new(table, &self.context.commit_user, ignore_empty)?,
