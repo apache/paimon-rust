@@ -2546,7 +2546,6 @@ impl<'a> PaimonTableScan<'a> {
     /// committed only once the accumulated known row count reaches the limit;
     /// if it never does, the original split list is returned unchanged. The
     /// caller or query engine must still enforce the final LIMIT.
-    #[cfg(test)]
     fn apply_limit_pushdown(&self, splits: Vec<DataSplit>) -> Vec<DataSplit> {
         let limit = match self.limit {
             Some(l) => l,
@@ -3628,7 +3627,15 @@ impl<'a> PaimonTableScan<'a> {
                 (splits, split_candidates_built, false)
             };
         let splits = if let Some(selection) = append_row_position_selection {
-            selection.select_append_splits(splits, core_options.row_tracking_enabled())?
+            let selected =
+                selection.select_append_splits(splits, core_options.row_tracking_enabled())?;
+            // Positions are assigned from all candidates. A file-wide deletion
+            // count cannot tell us how many rows survive inside a partial file.
+            if !deletion_vectors_enabled && self.can_push_down_limit_hint(effective_row_ranges) {
+                self.apply_limit_pushdown(selected)
+            } else {
+                selected
+            }
         } else {
             splits
         };
