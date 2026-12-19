@@ -317,7 +317,7 @@ async fn resolve_stats_schema(
 /// Partition values absent from every physical provider come from the split,
 /// not from NULL-filled data columns. File statistics cannot evaluate them;
 /// retain these candidates for the reader's exact filter after restoration.
-pub(super) fn predicates_reference_unwritten_partitions<'a>(
+fn predicates_reference_unwritten_partitions<'a>(
     predicates: &[Predicate],
     table_fields: &[DataField],
     partition_fields: &[DataField],
@@ -348,6 +348,7 @@ pub(super) fn predicates_reference_unwritten_partitions<'a>(
     !missing.is_empty()
 }
 
+/// Check file statistics using data-column conjuncts supplied by the caller.
 pub(super) async fn data_file_matches_predicates_for_table(
     table: &Table,
     file: &DataFileMeta,
@@ -364,14 +365,6 @@ pub(super) async fn data_file_matches_predicates_for_table(
     }
 
     if file.schema_id == table.schema().id() {
-        if predicates_reference_unwritten_partitions(
-            predicates,
-            table.schema().fields(),
-            &table.schema().partition_fields(),
-            [(file, table.schema().fields())],
-        ) {
-            return true;
-        }
         return data_file_matches_predicates_with_key_stats(
             file,
             predicates,
@@ -385,15 +378,6 @@ pub(super) async fn data_file_matches_predicates_for_table(
     let Some(resolved) = resolve_stats_schema(table, file.schema_id, schema_cache).await else {
         return true;
     };
-    if predicates_reference_unwritten_partitions(
-        predicates,
-        table.schema().fields(),
-        &table.schema().partition_fields(),
-        [(file, resolved.file_fields.as_slice())],
-    ) {
-        return true;
-    }
-
     matches_file_stats(
         file,
         predicates,

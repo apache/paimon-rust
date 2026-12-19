@@ -25,6 +25,7 @@ use crate::spec::{
     eval_row, BinaryRow, BucketFunctionType, CoreOptions, DataField, DataFileMeta,
     PartitionComputer, Predicate,
 };
+use crate::table::bucket_filter::exclude_partition_conjuncts;
 use crate::table::bucket_function::batch_bucket_ids;
 use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_writer::DataFileWriter;
@@ -65,6 +66,11 @@ impl FileInfo {
             return (0..files.len()).collect();
         }
         let (partition_predicate, data_predicates) = split_scan_predicates(table, predicate);
+        let data_predicates = exclude_partition_conjuncts(
+            &data_predicates,
+            table.schema().fields(),
+            &table.schema().partition_fields(),
+        );
         let partition_arity = table.schema().partition_keys().len();
         let mut schema_cache = HashMap::new();
         let mut candidates = Vec::new();
