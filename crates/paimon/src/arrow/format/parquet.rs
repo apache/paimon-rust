@@ -1105,6 +1105,26 @@ impl FormatFileReader for ParquetFormatReader {
             crate::arrow::residual::widen_scan_fields(read_fields, predicates)
         };
 
+        // A format table has a logical schema but its files can omit nullable
+        // fields. Only pad columns absent from the physical schema. A column
+        // omitted by a bad projection must still trip the residual guard.
+        let mut missing = Vec::new();
+        if !all_enforced {
+            for field in &scan_fields {
+                if !is_row_tracking_column(field.name())
+                    && batch_stream_builder
+                        .schema()
+                        .index_of(field.name())
+                        .is_err()
+                {
+                    missing.push(
+                        crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?
+                            .with_nullable(true),
+                    );
+                }
+            }
+        }
+
         // Build the MAP plan before the projection mask: a selected-key MAP
         // can then decode only __field_mapping plus the direct/overflow
         // children which may contain the requested keys.
@@ -1448,7 +1468,7 @@ impl FormatFileReader for ParquetFormatReader {
                         };
                         let batch = match &residual {
                             Some(predicates) => crate::arrow::residual::filter_record_batch_by_predicates(
-                                batch, predicates, &scan_fields,
+                                pad_missing_columns(batch, &missing)?, predicates, &scan_fields,
                             )?,
                             None => batch,
                         };
@@ -1493,13 +1513,33 @@ impl FormatFileReader for ParquetFormatReader {
                 None => batch,
             };
             crate::arrow::residual::filter_record_batch_by_predicates(
-                batch,
+                pad_missing_columns(batch, &missing)?,
                 &residual_predicates,
                 &scan_fields,
             )
         });
         Ok(stream.boxed())
     }
+}
+
+fn pad_missing_columns(
+    batch: RecordBatch,
+    missing: &[arrow_schema::Field],
+) -> crate::Result<RecordBatch> {
+    if missing.is_empty() {
+        return Ok(batch);
+    }
+    let (schema, mut columns, rows) = batch.into_parts();
+    let mut fields = schema.fields().to_vec();
+    for field in missing {
+        fields.push(Arc::new(field.clone()));
+        columns.push(arrow_array::new_null_array(field.data_type(), rows));
+    }
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| Error::DataInvalid {
+        message: format!("Failed to pad missing Parquet columns: {error}"),
+        source: Some(Box::new(error)),
+    })
 }
 
 /// Shredded object-field residuals (`typed_value.<key>.value`) that every row group's
@@ -8212,10 +8252,17 @@ mod tests {
         let file_size = input.metadata().await.unwrap().size;
         let reader_input = input.reader().await.unwrap();
 
+        // A format table can declare columns absent from this physical file.
+        let mut file_fields = id_name_age_file_fields();
+        file_fields.push(residual_test_field(
+            3,
+            "score",
+            DataType::Int(IntType::new()),
+        ));
         let predicates = FilePredicates {
             predicates: vec![predicate],
             row_filter_factory: None,
-            file_fields: id_name_age_file_fields(),
+            file_fields,
         };
 
         let reader = ParquetFormatReader::default();
@@ -8243,6 +8290,17 @@ mod tests {
             names.extend((0..col.len()).map(|i| col.value(i).to_string()));
         }
         names
+    }
+
+    #[tokio::test]
+    async fn test_parquet_filter_on_missing_column() {
+        let fields = id_name_age_file_fields();
+        let predicate = |op| residual_leaf("score", 3, DataType::Int(IntType::new()), op, vec![]);
+        let read = &fields[1..2];
+        let all = read_names_under_predicate(read, predicate(PredicateOperator::IsNull)).await;
+        assert_eq!(all, ["a", "b", "c", "d", "e"]);
+        let none = read_names_under_predicate(read, predicate(PredicateOperator::IsNotNull)).await;
+        assert!(none.is_empty());
     }
 
     #[tokio::test]
