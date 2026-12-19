@@ -390,11 +390,11 @@ pub enum Predicate {
         /// multiple for In/NotIn).
         literals: Vec<Datum>,
     },
-    /// A comparison on a field inside a ROW. Like Java's NestedFieldTransform,
+    /// A comparison on a field inside a ROW or `ARRAY<ROW>`. Like Java's nested transforms,
     /// this is distinct from a top-level leaf: root-column statistics and file
     /// indexes cannot be used to prune it. Paths retain stable field identities.
     NestedLeaf {
-        /// Enclosing top-level ROW field in the predicate schema.
+        /// Enclosing top-level field in the predicate schema.
         root: Box<DataField>,
         /// Index of the root in the current evaluation schema.
         index: usize,
@@ -1902,7 +1902,9 @@ impl PredicateBuilder {
         })
     }
 
-    /// Resolve a nested ROW input independently of a predicate operator.
+    /// Resolve a nested ROW input or project one child of an `ARRAY<ROW>`.
+    /// For example, pass `builder.nested_field("items", &["id"])?` to
+    /// `array_contains` to test membership in the array of item IDs.
     /// Path components are separate names, so dots in real column names remain
     /// unambiguous. NULL at any parent yields NULL during evaluation.
     ///
@@ -1925,7 +1927,10 @@ impl PredicateBuilder {
             });
         }
         let root = self.fields[index].clone();
-        let mut current = root.data_type();
+        let mut current = match root.data_type() {
+            DataType::Array(array) if path.len() == 1 => array.element_type(),
+            ty => ty,
+        };
         let mut resolved = Vec::with_capacity(path.len());
         for name in path {
             let DataType::Row(row) = current else {
@@ -1949,8 +1954,14 @@ impl PredicateBuilder {
                     message: format!("Nested field '{name}' is missing or ambiguous"),
                 });
             }
-            resolved.push(field[0].clone());
             current = field[0].data_type();
+            let mut child = field[0].clone();
+            if matches!(root.data_type(), DataType::Array(_)) {
+                // A null ROW element also produces a null child value.
+                let element = current.copy_with_nullable(true)?;
+                child = child.with_data_type(DataType::Array(crate::spec::ArrayType::new(element)));
+            }
+            resolved.push(child);
         }
         Ok(FieldRef {
             root: Box::new(root),

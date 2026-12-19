@@ -46,7 +46,10 @@ use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
 use crate::fm_index::{manifest_row_range, FMReadOptions};
 use crate::io::index_cache::IndexReadContext;
 use crate::io::FileIO;
-use crate::spec::{DataField, FileKind, GlobalIndexSearchMode, IndexManifestEntry, Predicate};
+use crate::spec::{
+    DataField, DataType, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry,
+    Predicate,
+};
 use crate::table::RowRange;
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -150,6 +153,25 @@ struct FieldReadOptions {
     btree_fallback: i64,
     bitmap_fallback: i64,
     fm_options: FMReadOptions,
+}
+
+/// Search prefilters track coverage by parent column, so only ordinary
+/// scalar scans can use the child-specific coverage of these files.
+pub(super) fn is_array_row_multivalue(file: &IndexFileMeta, fields: &[DataField]) -> bool {
+    if !file
+        .index_type
+        .eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE)
+    {
+        return false;
+    }
+    let Some(meta) = &file.global_index_meta else {
+        return false;
+    };
+    let ty = fields
+        .iter()
+        .find(|f| f.id() == meta.index_field_id)
+        .map(DataField::data_type);
+    matches!(ty, Some(DataType::Array(a)) if matches!(a.element_type(), DataType::Row(_)))
 }
 
 pub(super) fn sorted_file_meta(file_name: &str, bytes: &[u8]) -> Result<BTreeIndexMeta> {
@@ -327,6 +349,8 @@ impl GlobalIndexScanner {
                     first_row_id,
                     row_count,
                 }
+            } else if is_array_row_multivalue(&entry.index_file, schema_fields) {
+                entry::array_row_meta(&entry.index_file.file_name, index_meta)?
             } else {
                 GlobalIndexEntryMeta::Sorted(sorted_file_meta(
                     &entry.index_file.file_name,

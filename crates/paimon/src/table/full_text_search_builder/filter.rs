@@ -18,7 +18,7 @@
 //! Java full-text scalar coverage and exact candidate refinement.
 
 use super::*;
-use crate::table::global_index_scanner::GlobalIndexScanner;
+use crate::table::global_index_scanner::{is_array_row_multivalue, GlobalIndexScanner};
 use crate::table::global_index_schema::GlobalIndexSchema;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
 use crate::table::global_index_types::normalize_queryable_global_index_type;
@@ -132,6 +132,7 @@ pub(super) async fn matching_indexed_rows(
         .iter()
         .filter(|entry| {
             normalize_queryable_global_index_type(&entry.index_file.index_type).is_some()
+                && !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields)
         })
         .cloned()
         .collect::<Vec<_>>();
