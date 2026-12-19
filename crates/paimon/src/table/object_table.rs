@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
 use crate::catalog::Identifier;
 use crate::io::FileIO;
 use crate::spec::{
@@ -68,7 +70,7 @@ pub struct ObjectTable {
     file_io: FileIO,
     identifier: Identifier,
     location: String,
-    comment: Option<String>,
+    schema: Arc<TableSchema>,
 }
 
 impl ObjectTable {
@@ -129,7 +131,7 @@ impl ObjectTable {
             file_io,
             identifier,
             location,
-            comment: schema.comment().map(str::to_string),
+            schema: Arc::new(schema.clone()),
         })
     }
 
@@ -146,7 +148,12 @@ impl ObjectTable {
     }
 
     pub fn comment(&self) -> Option<&str> {
-        self.comment.as_deref()
+        self.schema.comment()
+    }
+
+    /// Catalog metadata retained for clients that transport a resolved table to workers.
+    pub fn schema(&self) -> &TableSchema {
+        &self.schema
     }
 
     /// Fixed schema matching Java Paimon's `ObjectTable.SCHEMA`.

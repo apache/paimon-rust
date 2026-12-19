@@ -52,6 +52,7 @@ use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 
 mod object;
+pub use object::object_table_batch;
 pub(crate) use object::ObjectTableProvider;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";

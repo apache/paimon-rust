@@ -41,7 +41,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
 use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
-use crate::table::PyTable;
+use crate::table::{PyObjectTable, PyTable};
 
 type Properties = HashMap<String, String>;
 type StringPage = (Vec<String>, Option<String>);
@@ -261,6 +261,59 @@ impl PaimonCatalog {
         let id = catalog_table_identifier(identifier)?;
         let table = execute(py, self.catalog.get_table(&id))?;
         Ok(PyTable::new(Arc::new(table)))
+    }
+
+    /// Load a native table or a read-only object table in one metadata lookup.
+    fn load_table(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        use paimon::catalog::LoadedTable;
+        let id = catalog_table_identifier(identifier)?;
+        match execute(py, self.catalog.load_table(&id))? {
+            LoadedTable::Paimon(table) => {
+                Ok(Py::new(py, PyTable::new(Arc::from(table)))?.into_any())
+            }
+            LoadedTable::Object(inner) => Ok(Py::new(py, PyObjectTable { inner })?.into_any()),
+            LoadedTable::External(metadata) => Err(PyNotImplementedError::new_err(format!(
+                "Table '{}' requires a '{}' engine",
+                id.full_name(),
+                metadata.declared()
+            ))),
+            _ => Err(PyNotImplementedError::new_err("Unsupported table type")),
+        }
+    }
+
+    #[pyo3(signature = (identifier, response_json, *, initial_data_token=None))]
+    fn object_table_from_rest_response(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        response_json: &str,
+        initial_data_token: Option<(Properties, i64)>,
+    ) -> PyResult<PyObjectTable> {
+        let id = catalog_table_identifier(identifier)?;
+        let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
+        let inner = execute(
+            py,
+            self.rest_catalog()?.object_table_from_rest_response(
+                &id,
+                decode(response_json)?,
+                token,
+            ),
+        )?;
+        Ok(PyObjectTable { inner })
+    }
+
+    fn object_table_from_resolved_schema(
+        &self,
+        identifier: &Bound<'_, PyAny>,
+        location: &str,
+        schema_json: &str,
+    ) -> PyResult<PyObjectTable> {
+        let id = catalog_table_identifier(identifier)?;
+        let inner = self
+            .filesystem()?
+            .object_table_from_resolved_schema(id, location, &decode(schema_json)?)
+            .map_err(to_catalog_py_err)?;
+        Ok(PyObjectTable { inner })
     }
 
     /// Effective options after applying REST defaults and overrides.

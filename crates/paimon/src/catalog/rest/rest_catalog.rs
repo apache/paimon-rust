@@ -125,6 +125,28 @@ impl RESTCatalog {
         self.data_token_enabled
     }
 
+    /// Reuse a resolved object table response, including the original token refresh policy.
+    pub async fn object_table_from_rest_response(
+        &self,
+        identifier: &Identifier,
+        response: crate::api::GetTableResponse,
+        token: Option<super::RESTToken>,
+    ) -> Result<crate::table::ObjectTable> {
+        identifier.validate()?;
+        RESTEnv::build_object_table(
+            identifier,
+            response,
+            self.api.clone(),
+            self.options.clone(),
+            self.data_token_enabled,
+            self.local_cache.clone(),
+            self.file_io_cache.clone(),
+            token,
+            self.fuse_resolver.clone(),
+        )
+        .await
+    }
+
     #[cfg(test)]
     fn has_local_cache(&self) -> bool {
         self.local_cache.is_some()
@@ -358,18 +380,10 @@ impl Catalog for RESTCatalog {
             let options = crate::spec::CoreOptions::new(schema.options());
             let declared = options.table_type()?;
             if declared == crate::spec::TableType::ObjectTable {
-                return RESTEnv::build_object_table(
-                    identifier,
-                    response,
-                    self.api.clone(),
-                    self.options.clone(),
-                    self.data_token_enabled,
-                    self.local_cache.clone(),
-                    self.file_io_cache.clone(),
-                    self.fuse_resolver.clone(),
-                )
-                .await
-                .map(crate::catalog::LoadedTable::Object);
+                return self
+                    .object_table_from_rest_response(identifier, response, None)
+                    .await
+                    .map(crate::catalog::LoadedTable::Object);
             }
             if declared.requires_table_engine() {
                 return crate::catalog::LoadedTable::external_with_fields(

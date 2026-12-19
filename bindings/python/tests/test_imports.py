@@ -25,7 +25,7 @@ from pypaimon_rust import RawFullTextSearchSplit, datafusion
 
 def test_native_classes_have_one_identity_across_import_paths():
     for name in (
-        "PaimonCatalog", "CatalogError", "Table", "TableSchema", "ReadBuilder",
+        "PaimonCatalog", "CatalogError", "Table", "ObjectTable", "TableSchema", "ReadBuilder",
         "Split", "BatchWriteBuilder", "MergeBatchExecution", "VectorSearchBuilder",
         "GlobalIndexBuildBuilder", "Snapshot",
     ):

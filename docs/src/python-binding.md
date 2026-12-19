@@ -65,6 +65,21 @@ print(catalog.list_tables("default"))
 table = catalog.get_table("default.my_table")
 ```
 
+### Object tables
+
+`load_table` resolves a catalog entry in one request and returns a `Table` or a
+read-only `ObjectTable`. Object tables list files recursively when `read_arrow`
+is called. The result is a PyArrow record batch. The limit stops the listing
+after the requested number of files.
+
+```python
+from pypaimon_rust import ObjectTable
+
+objects = catalog.load_table("default.objects")
+if isinstance(objects, ObjectTable):
+    batch = objects.read_arrow(projection=["path", "length"], limit=10)
+```
+
 ### Alibaba Cloud OSS
 
 ```python

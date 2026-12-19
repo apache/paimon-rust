@@ -147,6 +147,23 @@ impl TableProvider for ObjectTableProvider {
     }
 }
 
+/// Materialize a native object listing with the same projection as the SQL reader.
+pub fn object_table_batch(
+    entries: &[ObjectEntry],
+    columns: Option<&[String]>,
+) -> DFResult<RecordBatch> {
+    let schema = datafusion_arrow_schema(&ObjectTable::fields(), false)?;
+    let projection: Vec<usize> = match columns {
+        Some(names) => names
+            .iter()
+            .map(|name| schema.index_of(name))
+            .collect::<Result<_, _>>()?,
+        None => (0..schema.fields().len()).collect(),
+    };
+    let projected = Arc::new(schema.project(&projection)?);
+    object_entries_to_batch(entries, &projection, &projected)
+}
+
 fn object_entries_to_batch(
     entries: &[ObjectEntry],
     projection: &[usize],
