@@ -38,10 +38,10 @@ use crate::btree::query::extract_between;
 use crate::btree::{make_key_comparator, serialize_datum, MAX_INTERVALS};
 #[cfg(test)]
 use crate::spec::GlobalIndexSearchMode;
-use crate::spec::{DataType, Datum, Predicate, PredicateOperator};
+use crate::spec::{DataField, DataType, Datum, Predicate, PredicateOperator};
 use crate::table::bitmap_global_index_format::is_bitmap_floating_residual_sensitive_op;
 use crate::table::bitmap_global_index_format::{
-    make_bitmap_key_comparator, serialize_bitmap_datum,
+    array_child_keys, make_bitmap_key_comparator, serialize_bitmap_datum,
 };
 use crate::table::source::exclude_row_ranges;
 use crate::table::RowRange;
@@ -375,6 +375,21 @@ impl GlobalIndexScanner {
                 }
             }
             match predicate {
+                Predicate::NestedLeaf {
+                    root,
+                    path,
+                    op,
+                    literals,
+                    ..
+                } if matches!(root.data_type(), DataType::Array(_))
+                    && is_multivalue_predicate(*op) =>
+                {
+                    let [child] = path.as_slice() else {
+                        return Ok(None);
+                    };
+                    self.evaluate_array_child(root.id(), child, *op, literals)
+                        .await
+                }
                 Predicate::Leaf {
                     column,
                     op,
@@ -399,26 +414,8 @@ impl GlobalIndexScanner {
                     }
                     let predicates = [(*op, literals.as_slice(), data_type)];
                     let selected_entries = select_entries_for_predicates(entries, &predicates);
-                    self.evaluate_leaf(&selected_entries, &predicates)
+                    self.evaluate_single(field_id, &selected_entries, &predicates[0])
                         .await
-                        .map(|result| {
-                            result.map(
-                                |(
-                                    row_ranges,
-                                    indexed_coverage,
-                                    fully_evaluated,
-                                    candidate_ranges,
-                                )| {
-                                    GlobalIndexScanResult {
-                                        rows: row_ranges,
-                                        evaluated_field_ids: HashSet::from([field_id]),
-                                        indexed_coverage,
-                                        fully_evaluated,
-                                        candidate_ranges,
-                                    }
-                                },
-                            )
-                        })
                 }
                 Predicate::And(_) => {
                     let mut children = predicate.clone().split_and();
@@ -667,6 +664,98 @@ impl GlobalIndexScanner {
                 _ => Ok(None),
             }
         })
+    }
+
+    async fn evaluate_array_child(
+        &self,
+        field_id: i32,
+        child: &DataField,
+        op: PredicateOperator,
+        literals: &[Datum],
+    ) -> Result<Option<GlobalIndexScanResult>> {
+        let Some(entries) = self.entries_for_field(field_id) else {
+            return Ok(None);
+        };
+        let all = op == PredicateOperator::ArrayContainsAll;
+        if all && literals.is_empty() {
+            return Ok(None);
+        }
+        let (whole, split) =
+            super::entry::array_child_entries(entries, child.id(), all && literals.len() > 1);
+        if whole.is_empty() && split.is_empty() {
+            return Ok(None);
+        }
+        let Some((binary, keys)) = array_child_keys(child, literals) else {
+            return Ok(None);
+        };
+        // Only ranges split by key need a union across files before intersecting keys.
+        let mut split_matches: Option<GlobalIndexScanResult> = None;
+        if !split.is_empty() {
+            let mut seen = HashSet::new();
+            for key in &keys {
+                if matches!(key, Datum::Bytes(bytes) if !seen.insert(bytes)) {
+                    continue;
+                }
+                let lookup = (
+                    PredicateOperator::ArrayContains,
+                    std::slice::from_ref(key),
+                    &binary,
+                );
+                let Some(mut result) = self.evaluate_single(field_id, &split, &lookup).await?
+                else {
+                    return Ok(None);
+                };
+                if let Some(previous) = split_matches {
+                    result.rows = previous.rows.intersect(result.rows);
+                    result.fully_evaluated &= previous.fully_evaluated;
+                    result.candidate_ranges.extend(previous.candidate_ranges);
+                    result.candidate_ranges =
+                        candidates_within(result.candidate_ranges, &result.rows.ranges);
+                }
+                split_matches = Some(result);
+            }
+        }
+        if whole.is_empty() {
+            return Ok(split_matches);
+        }
+        let Some(mut result) = self
+            .evaluate_single(field_id, &whole, &(op, &keys, &binary))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(split) = split_matches {
+            result.rows.extend(split.rows);
+            result.rows = result.rows.merged();
+            result.fully_evaluated &= split.fully_evaluated;
+            result.candidate_ranges.extend(split.candidate_ranges);
+            result.candidate_ranges = crate::table::merge_row_ranges(result.candidate_ranges);
+            result.indexed_coverage.extend(split.indexed_coverage);
+            result.indexed_coverage = crate::table::merge_row_ranges(result.indexed_coverage);
+        }
+        Ok(Some(result))
+    }
+
+    async fn evaluate_single(
+        &self,
+        field_id: i32,
+        entries: &[&GlobalIndexEntry],
+        predicate: &PredicateTuple<'_>,
+    ) -> Result<Option<GlobalIndexScanResult>> {
+        Ok(self
+            .evaluate_leaf(entries, std::slice::from_ref(predicate))
+            .await?
+            .map(
+                |(row_ranges, indexed_coverage, fully_evaluated, candidate_ranges)| {
+                    GlobalIndexScanResult {
+                        rows: row_ranges,
+                        evaluated_field_ids: HashSet::from([field_id]),
+                        indexed_coverage,
+                        fully_evaluated,
+                        candidate_ranges,
+                    }
+                },
+            ))
     }
 
     /// Evaluate multiple predicates against the same set of index entries.

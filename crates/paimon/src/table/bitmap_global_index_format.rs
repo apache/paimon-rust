@@ -16,9 +16,9 @@
 
 //! Shared key and wire-format primitives for Java-compatible bitmap indexes.
 
-use crate::btree::key_serde::{fixed_key_bytes, KeyComparator};
+use crate::btree::key_serde::{fixed_key_bytes, normalize_key_literal, KeyComparator};
 use crate::btree::{make_key_comparator, serialize_datum};
-use crate::spec::{DataType, Datum, PredicateOperator};
+use crate::spec::{ArrayType, DataField, DataType, Datum, PredicateOperator, VarBinaryType};
 use std::cmp::Ordering;
 
 pub(super) const MAGIC: i32 = 0x4247_4958;
@@ -72,6 +72,30 @@ pub(crate) fn serialize_bitmap_datum(datum: &Datum, data_type: &DataType) -> Vec
         }
         _ => serialize_datum(datum, data_type),
     }
+}
+
+/// Java multivalue indexes store the big-endian child ID followed by the scalar bitmap key.
+pub(super) fn array_child_keys(
+    child: &DataField,
+    literals: &[Datum],
+) -> Option<(DataType, Vec<Datum>)> {
+    let DataType::Array(projected) = child.data_type() else {
+        return None;
+    };
+    let ty = projected.element_type();
+    let mut keys = Vec::with_capacity(literals.len());
+    for mut value in literals.iter().cloned() {
+        if !normalize_key_literal(&mut value, ty) {
+            return None;
+        }
+        let mut key = child.id().to_be_bytes().to_vec();
+        key.extend(serialize_bitmap_datum(&value, ty));
+        keys.push(Datum::Bytes(key));
+    }
+    let binary = DataType::Array(ArrayType::new(
+        DataType::VarBinary(VarBinaryType::default()),
+    ));
+    Some((binary, keys))
 }
 
 pub(crate) fn is_bitmap_floating_residual_sensitive_op(op: PredicateOperator) -> bool {

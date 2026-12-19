@@ -24,9 +24,9 @@ use crate::spec::{
 };
 use crate::table::de_vector_scan::DeVectorScanPlan;
 use crate::table::global_index_scanner::{
-    deleted_row_ranges_for_data_evolution_dvs, search_limit_with_deleted_rows,
-    unindexed_ranges_for_global_index_entries, unindexed_ranges_for_indexed_coverage,
-    GlobalIndexScanner, RowRangeIndex,
+    deleted_row_ranges_for_data_evolution_dvs, is_array_row_multivalue,
+    search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
+    unindexed_ranges_for_indexed_coverage, GlobalIndexScanner, RowRangeIndex,
 };
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
 use crate::table::global_index_types::normalize_queryable_global_index_type;
@@ -880,6 +880,7 @@ pub(super) fn scalar_filter_scanner(
     // definitions, even though ordinary table scans can use composite indexes.
     let scalar_entries: Vec<_> = entries
         .iter()
+        .filter(|entry| !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields))
         .filter(|entry| {
             entry
                 .index_file
@@ -1817,6 +1818,7 @@ pub(super) fn scalar_coverage_gaps(
         data_ranges,
         |file| {
             normalize_queryable_global_index_type(&file.index_type).is_some()
+                && !is_array_row_multivalue(file, evaluation.schema_fields)
                 && file
                     .global_index_meta
                     .as_ref()

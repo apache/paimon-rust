@@ -88,6 +88,12 @@ impl<'a> GlobalIndexSchema<'a> {
             _ => UNKNOWN_SCHEMA_ID,
         };
         let read_schema = self.table.schema();
+        // A child ID alone cannot establish the encoding of a key after type evolution.
+        if source_schema_id == UNKNOWN_SCHEMA_ID
+            && super::global_index_scanner::is_array_row_multivalue(file, read_schema.fields())
+        {
+            return false;
+        }
         let source_fields =
             if source_schema_id == UNKNOWN_SCHEMA_ID || source_schema_id == read_schema.id() {
                 None

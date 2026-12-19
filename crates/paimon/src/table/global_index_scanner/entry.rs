@@ -48,19 +48,77 @@ impl GlobalIndexEntry {
 
 pub(super) fn sorted_entry_meta(entry: &GlobalIndexEntry) -> &BTreeIndexMeta {
     match &entry.meta {
-        GlobalIndexEntryMeta::Sorted(meta) => meta,
+        GlobalIndexEntryMeta::Sorted(meta) | GlobalIndexEntryMeta::ArrayRow(_, meta) => meta,
         _ => unreachable!("expected sorted index metadata"),
     }
 }
 
 pub(super) enum GlobalIndexEntryMeta {
     Sorted(BTreeIndexMeta),
+    ArrayRow(Vec<i32>, BTreeIndexMeta),
     RTree(crate::rtree::RTreeFileMeta, crate::rtree::Metadata),
     FM {
         bytes: Vec<u8>,
         first_row_id: u64,
         row_count: u64,
     },
+}
+
+/// Java MultiValueIndexFileMeta prefixes sorted bounds with big-endian
+/// version, child count and field IDs. Coverage belongs to the file, not the table options.
+pub(super) fn array_row_meta(file: &str, bytes: &[u8]) -> Result<GlobalIndexEntryMeta> {
+    let invalid = || Error::DataInvalid {
+        message: format!("Invalid ARRAY<ROW> multivalue metadata for '{file}'"),
+        source: None,
+    };
+    let mut words = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(i32::from_be_bytes);
+    if words.next() != Some(1) {
+        return Err(invalid());
+    }
+    let count = words.next().filter(|n| *n > 0).ok_or_else(invalid)? as usize;
+    if count > words.len() {
+        return Err(invalid());
+    }
+    let ids = words.take(count).collect();
+    let bounds = super::sorted_file_meta(file, &bytes[8 + 4 * count..])?;
+    Ok(GlobalIndexEntryMeta::ArrayRow(ids, bounds))
+}
+
+pub(super) fn array_child_entries(
+    entries: &[GlobalIndexEntry],
+    child_id: i32,
+    separate_split_keys: bool,
+) -> (Vec<&GlobalIndexEntry>, Vec<&GlobalIndexEntry>) {
+    // Every key file for a source range must cover the same child.
+    let range = |e: &GlobalIndexEntry| (e.row_range_start, e.row_range_end);
+    let mut coverage = HashMap::new();
+    for entry in entries {
+        if let GlobalIndexEntryMeta::ArrayRow(ids, _) = &entry.meta {
+            let (covered, count) = coverage.entry(range(entry)).or_insert((true, 0usize));
+            *covered &= ids.contains(&child_id);
+            *count += 1;
+        }
+    }
+    let mut whole = Vec::new();
+    let mut split = Vec::new();
+    for entry in entries {
+        if !matches!(entry.meta, GlobalIndexEntryMeta::ArrayRow(..)) {
+            continue;
+        }
+        if let Some(&(true, count)) = coverage.get(&range(entry)) {
+            if separate_split_keys && count > 1 {
+                split.push(entry);
+            } else {
+                whole.push(entry);
+            }
+        }
+    }
+    (whole, split)
 }
 
 struct FMFileRowRange<'a> {

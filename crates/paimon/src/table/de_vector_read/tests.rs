@@ -2152,6 +2152,39 @@ async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
 }
 
 #[test]
+fn array_row_index_does_not_cover_vector_prefilter_column() {
+    use crate::spec::{ArrayType, RowType};
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let options = HashMap::new();
+    let row = DataType::Row(RowType::new(vec![make_field(2, "a"), make_field(3, "b")]));
+    let fields = [DataField::new(
+        1,
+        "items".into(),
+        DataType::Array(ArrayType::new(row)),
+    )];
+    let evaluation = eval_context(&io, &options, &fields, Some(10));
+    let entries = [make_vector_entry(
+        "items.index",
+        "multivalue",
+        FileKind::Add,
+        1,
+    )];
+    assert!(scalar_filter_scanner(evaluation, &entries)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        scalar_coverage_gaps(
+            evaluation,
+            &entries,
+            &HashSet::from([1]),
+            GlobalIndexSearchMode::Full,
+            &[]
+        ),
+        [RowRange::new(0, 9)]
+    );
+}
+
+#[test]
 fn scalar_coverage_gaps_use_single_field_definitions() {
     let io = FileIOBuilder::new("memory").build().unwrap();
     let options = HashMap::new();
