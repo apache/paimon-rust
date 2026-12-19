@@ -48,36 +48,10 @@ pub(crate) async fn evaluate_file_index(
         return Ok(FileIndexResult::Remain);
     }
 
-    let file_index = if let Some(embedded) = &file.embedded_index {
-        FileIndexFormatReader::get_file_index_from_bytes(Bytes::copy_from_slice(embedded)).await?
-    } else {
-        let sidecars = file
-            .extra_files
-            .iter()
-            .filter(|name| name.ends_with(DATA_FILE_INDEX_SUFFIX))
-            .collect::<Vec<_>>();
-        match sidecars.as_slice() {
-            [] => return Ok(FileIndexResult::Remain),
-            [sidecar] => {
-                let path = file.aligned_file_path(bucket_path, sidecar);
-                FileIndexFormatReader::get_file_index(file_io.new_input(&path)?).await?
-            }
-            _ => {
-                return Err(Error::DataInvalid {
-                    message: format!(
-                        "Found more than one index file for data file '{}': {}",
-                        file.file_name,
-                        sidecars
-                            .iter()
-                            .map(|name| name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" and ")
-                    ),
-                    source: None,
-                })
-            }
-        }
+    let Some(source) = index_source(bucket_path, file)? else {
+        return Ok(FileIndexResult::Remain);
     };
+    let file_index = source.read(file_io).await?;
 
     let readers = file_index
         .create_index_readers(data_fields, &required_columns)
@@ -86,6 +60,61 @@ pub(crate) async fn evaluate_file_index(
         return Ok(FileIndexResult::Remain);
     }
     Ok(FileIndexPredicate::new(readers).evaluate(&predicate))
+}
+
+/// The embedded index takes precedence over any recorded sidecars.
+pub(crate) enum IndexSource<'a> {
+    Embedded(&'a [u8]),
+    File(String),
+}
+
+impl IndexSource<'_> {
+    pub(crate) async fn read(
+        &self,
+        file_io: &FileIO,
+    ) -> crate::Result<crate::file_index::FileIndex> {
+        match self {
+            Self::Embedded(bytes) => {
+                FileIndexFormatReader::get_file_index_from_bytes(Bytes::copy_from_slice(bytes))
+                    .await
+            }
+            Self::File(path) => {
+                FileIndexFormatReader::get_file_index(file_io.new_input(path)?).await
+            }
+        }
+    }
+}
+
+pub(crate) fn index_source<'a>(
+    bucket_path: &str,
+    file: &'a DataFileMeta,
+) -> crate::Result<Option<IndexSource<'a>>> {
+    if let Some(bytes) = &file.embedded_index {
+        return Ok(Some(IndexSource::Embedded(bytes)));
+    }
+    let sidecars = file
+        .extra_files
+        .iter()
+        .filter(|name| name.ends_with(DATA_FILE_INDEX_SUFFIX))
+        .collect::<Vec<_>>();
+    match sidecars.as_slice() {
+        [] => Ok(None),
+        [name] => Ok(Some(IndexSource::File(
+            file.aligned_file_path(bucket_path, name),
+        ))),
+        _ => Err(Error::DataInvalid {
+            message: format!(
+                "Found more than one index file for data file '{}': {}",
+                file.file_name,
+                sidecars
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+            source: None,
+        }),
+    }
 }
 
 fn remap_predicates(

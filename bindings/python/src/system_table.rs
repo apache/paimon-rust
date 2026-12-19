@@ -62,6 +62,11 @@ impl PySystemRead {
         Ok(slf)
     }
 
+    fn with_file_path_root(mut slf: PyRefMut<'_, Self>, root: String) -> PyRefMut<'_, Self> {
+        slf.inner.with_file_path_root(root);
+        slf
+    }
+
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.inner.with_limit(limit);
         slf
@@ -70,7 +75,12 @@ impl PySystemRead {
     fn read(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let batch = py
             .detach(|| runtime().block_on(self.inner.read()))
-            .map_err(to_py_err)?;
+            .map_err(|error| match error {
+                paimon::Error::FileIndexFormatInvalid { .. } => {
+                    pyo3::exceptions::PyOSError::new_err(error.to_string())
+                }
+                _ => to_py_err(error),
+            })?;
         Ok(batch.to_pyarrow(py)?.unbind())
     }
 }

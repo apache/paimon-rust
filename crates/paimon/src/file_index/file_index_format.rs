@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use indexmap::IndexMap;
 
 use crate::{
     file_index::{
@@ -29,7 +30,9 @@ use crate::{
     Error,
 };
 
-const FIXED_HEADER_LENGTH: usize = 16;
+const PREFIX_LENGTH: u64 = 12;
+const V2_TRAILER_LENGTH: u64 = 12;
+const V2_TAIL_MAGIC: &[u8; 8] = b"PAFIDX02";
 const MIN_HEADER_LENGTH: usize = 24;
 
 /// Marks the beginning of a file index file.
@@ -39,16 +42,13 @@ pub const MAGIC: u64 = 1493475289347502;
 pub const EMPTY_INDEX_FLAG: i32 = -1;
 
 #[derive(Debug)]
-struct IndexInfo {
-    start_pos: i32,
-    length: i32,
+struct IndexInfo<T = i32> {
+    start_pos: T,
+    length: T,
 }
 
-#[repr(i32)]
-#[derive(Debug, PartialEq, Eq)]
-enum Version {
-    V1 = 1,
-}
+const V1: i32 = 1;
+const V2: i32 = 2;
 
 fn format_invalid(message: impl Into<String>) -> Error {
     Error::FileIndexFormatInvalid {
@@ -286,7 +286,7 @@ pub(crate) fn serialize_column_indexes(
     let mut head_buffer = BytesMut::with_capacity(head_length);
 
     head_buffer.put_u64(MAGIC);
-    head_buffer.put_i32(Version::V1 as i32);
+    head_buffer.put_i32(V1);
     head_buffer.put_i32(head_length_i32);
     head_buffer.put_i32(usize_to_i32(body_info.len(), "column count")?);
 
@@ -362,12 +362,29 @@ fn resolve_index_data_type(
     }
 }
 
+type IndexDirectory = IndexMap<String, IndexMap<String, IndexInfo<i64>>>;
+
 pub struct FileIndex {
     reader: Box<dyn FileRead>,
-    header: HashMap<String, HashMap<String, IndexInfo>>,
+    header: IndexDirectory,
+    pub(crate) file_size: u64,
 }
 
 impl FileIndex {
+    /// Inspect the directory in file order without fetching any index payload.
+    pub(crate) fn index_metas(&self) -> impl Iterator<Item = (&str, &str, i64, bool)> {
+        self.header.iter().flat_map(|(column, entries)| {
+            entries.iter().map(move |(kind, info)| {
+                (
+                    column.as_str(),
+                    kind.as_str(),
+                    info.length,
+                    info.start_pos == i64::from(EMPTY_INDEX_FLAG),
+                )
+            })
+        })
+    }
+
     /// Constructs readers for the required columns described by this outer-format file.
     pub(crate) async fn create_index_readers(
         &self,
@@ -389,7 +406,7 @@ impl FileIndex {
                 if !FileIndexerFactory::is_supported(identifier) {
                     continue;
                 }
-                if info.start_pos == EMPTY_INDEX_FLAG {
+                if info.start_pos == i64::from(EMPTY_INDEX_FLAG) {
                     column_readers.push(Box::new(EmptyFileIndexReader) as Box<dyn FileIndexReader>);
                     continue;
                 }
@@ -448,9 +465,9 @@ impl FileIndex {
 
     async fn get_bytes_with_start_and_length(
         &self,
-        index_info: &IndexInfo,
+        index_info: &IndexInfo<i64>,
     ) -> crate::Result<Option<Bytes>> {
-        if index_info.start_pos == EMPTY_INDEX_FLAG {
+        if index_info.start_pos == i64::from(EMPTY_INDEX_FLAG) {
             return Ok(None);
         }
         let start = index_info.start_pos as u64;
@@ -495,93 +512,112 @@ impl FileIndexFormatReader {
         reader: Box<dyn FileRead>,
         file_size: u64,
     ) -> crate::Result<FileIndex> {
-        let mut file_reader = Self { reader, file_size };
+        let file_reader = Self { reader, file_size };
         let header = file_reader.read_header().await?;
         Ok(FileIndex {
             header,
             reader: file_reader.reader,
+            file_size,
         })
     }
 
-    async fn read_header(&mut self) -> crate::Result<HashMap<String, HashMap<String, IndexInfo>>> {
-        if self.file_size < FIXED_HEADER_LENGTH as u64 {
-            return Err(format_invalid(format!(
-                "truncated fixed header: need {FIXED_HEADER_LENGTH} bytes, but file has {}",
-                self.file_size
-            )));
+    async fn read_header(&self) -> crate::Result<IndexDirectory> {
+        if self.file_size < PREFIX_LENGTH {
+            return Err(format_invalid("truncated file index prefix"));
         }
-
-        let fixed_header = self
-            .read_exact_range(0, FIXED_HEADER_LENGTH as u64, "fixed header")
-            .await?;
-        let mut fixed = fixed_header.as_ref();
-
-        let magic = read_u64(&mut fixed, "magic")?;
+        let prefix = self.read_exact_range(0, PREFIX_LENGTH, "prefix").await?;
+        let mut prefix = prefix.as_ref();
+        let magic = read_u64(&mut prefix, "magic")?;
         if magic != MAGIC {
             return Err(format_invalid(format!(
                 "expected magic {MAGIC}, but found {magic}"
             )));
         }
 
-        let version = read_i32(&mut fixed, "version")?;
-        if version != Version::V1 as i32 {
-            return Err(format_invalid(format!(
-                "unsupported file index version: expected {}, but found {version}",
-                Version::V1 as i32
-            )));
-        }
-
-        let head_length = read_i32(&mut fixed, "header length")?;
-        let head_length = usize::try_from(head_length)
-            .map_err(|_| format_invalid(format!("negative header length: {head_length}")))?;
-        if head_length < MIN_HEADER_LENGTH {
-            return Err(format_invalid(format!(
-                "header length {head_length} is smaller than the minimum {MIN_HEADER_LENGTH}"
-            )));
-        }
-        if head_length as u64 > self.file_size {
-            return Err(format_invalid(format!(
-                "header length {head_length} exceeds file size {}",
-                self.file_size
-            )));
-        }
-
-        let encoded_header = self
-            .read_exact_range(
-                FIXED_HEADER_LENGTH as u64,
-                head_length as u64,
-                "variable header",
-            )
-            .await?;
-        let mut buffer = encoded_header.as_ref();
-        let column_number = read_count(&mut buffer, "column count")?;
-        let mut header = HashMap::new();
-
-        for _ in 0..column_number {
-            let column_name = read_java_utf(&mut buffer, "column name")?;
-            let index_number = read_count(&mut buffer, "index count")?;
-            let mut index_info_map = HashMap::new();
-
-            for _ in 0..index_number {
-                let index_name = read_java_utf(&mut buffer, "index name")?;
-                let start_pos = read_i32(&mut buffer, "index start position")?;
-                let length = read_i32(&mut buffer, "index length")?;
-                Self::validate_index_range(start_pos, length, head_length as u64, self.file_size)?;
-                index_info_map.insert(index_name, IndexInfo { start_pos, length });
+        // V1 stores the directory before the payload. V2 streams the payload
+        // first, with 64-bit ranges in a footer located by a fixed trailer.
+        let version = read_i32(&mut prefix, "version")?;
+        let (directory, payload) = match version {
+            V1 => {
+                if self.file_size < MIN_HEADER_LENGTH as u64 {
+                    return Err(format_invalid("truncated V1 file index header"));
+                }
+                let start = PREFIX_LENGTH + 4;
+                let size = self
+                    .read_exact_range(PREFIX_LENGTH, start, "header length")
+                    .await?;
+                let end = read_count(&mut size.as_ref(), "header length")? as u64;
+                if !(MIN_HEADER_LENGTH as u64..=self.file_size).contains(&end) {
+                    return Err(format_invalid(format!("invalid V1 header length {end}")));
+                }
+                (start..end, end..self.file_size)
             }
-
-            header.insert(column_name, index_info_map);
+            V2 => {
+                let end = self
+                    .file_size
+                    .checked_sub(V2_TRAILER_LENGTH)
+                    .filter(|end| *end >= PREFIX_LENGTH + 4)
+                    .ok_or_else(|| format_invalid("truncated V2 file index trailer"))?;
+                let tail = self
+                    .read_exact_range(end, self.file_size, "trailer")
+                    .await?;
+                let mut tail = tail.as_ref();
+                let size = read_count(&mut tail, "footer length")? as u64;
+                if tail != V2_TAIL_MAGIC {
+                    return Err(format_invalid("invalid V2 file index tail magic"));
+                }
+                if size < 4 || size > end - PREFIX_LENGTH {
+                    return Err(format_invalid(format!("invalid V2 footer length {size}")));
+                }
+                let start = end - size;
+                (start..end, PREFIX_LENGTH..start)
+            }
+            _ => {
+                return Err(format_invalid(format!(
+                    "unsupported file index version {version}"
+                )))
+            }
+        };
+        let encoded = self
+            .read_exact_range(directory.start, directory.end, "directory")
+            .await?;
+        let mut buffer = encoded.as_ref();
+        let read_position = |buffer: &mut &[u8], field: &str| -> crate::Result<i64> {
+            if version == V2 {
+                Ok(i64::from_be_bytes(
+                    take_bytes(buffer, 8, field)?.try_into().unwrap(),
+                ))
+            } else {
+                read_i32(buffer, field).map(i64::from)
+            }
+        };
+        let mut header = IndexDirectory::new();
+        for _ in 0..read_count(&mut buffer, "column count")? {
+            let column = read_java_utf(&mut buffer, "column name")?;
+            let entries = header.entry(column.clone()).or_default();
+            for _ in 0..read_count(&mut buffer, "index count")? {
+                let name = read_java_utf(&mut buffer, "index name")?;
+                let start_pos = read_position(&mut buffer, "index start position")?;
+                let length = read_position(&mut buffer, "index length")?;
+                Self::validate_index_range(start_pos, length, payload.start, payload.end)?;
+                if entries
+                    .insert(name.clone(), IndexInfo { start_pos, length })
+                    .is_some()
+                {
+                    return Err(format_invalid(format!(
+                        "duplicate index '{name}' for column '{column}'"
+                    )));
+                }
+            }
         }
 
-        let redundant_length = read_count(&mut buffer, "redundant length")?;
-        take_bytes(&mut buffer, redundant_length, "redundant bytes")?;
+        if version == V1 {
+            let redundant_length = read_count(&mut buffer, "redundant length")?;
+            take_bytes(&mut buffer, redundant_length, "redundant bytes")?;
+        }
         if !buffer.is_empty() {
-            return Err(format_invalid(format!(
-                "{} trailing bytes remain in the file index header",
-                buffer.len()
-            )));
+            return Err(format_invalid("trailing bytes in the file index directory"));
         }
-
         Ok(header)
     }
 
@@ -602,12 +638,12 @@ impl FileIndexFormatReader {
     }
 
     fn validate_index_range(
-        start_pos: i32,
-        length: i32,
-        head_length: u64,
-        file_size: u64,
+        start_pos: i64,
+        length: i64,
+        payload_start: u64,
+        payload_end: u64,
     ) -> crate::Result<()> {
-        if start_pos == EMPTY_INDEX_FLAG {
+        if start_pos == i64::from(EMPTY_INDEX_FLAG) {
             if length == 0 {
                 return Ok(());
             }
@@ -625,17 +661,17 @@ impl FileIndexFormatReader {
         }
 
         let start = start_pos as u64;
-        if start < head_length {
+        if start < payload_start {
             return Err(format_invalid(format!(
-                "index start position {start} overlaps header ending at {head_length}"
+                "index start position {start} overlaps header ending at {payload_start}"
             )));
         }
         let end = start
             .checked_add(length as u64)
             .ok_or_else(|| format_invalid("file index range overflow"))?;
-        if end > file_size {
+        if end > payload_end {
             return Err(format_invalid(format!(
-                "index range {start}..{end} exceeds file size {file_size}"
+                "index range {start}..{end} exceeds payload end {payload_end}"
             )));
         }
         Ok(())
@@ -717,6 +753,63 @@ mod file_index_format_tests {
         }
     }
 
+    // Java FileIndexFormatV2 wrote the same index payloads used by
+    // PyPaimon's FileIndexesTable interoperability tests.
+    const JAVA_V2: &str = concat!(
+        "00054e4ed01a35ae00000002010203040500000002",
+        "000269640000000200066269746d6170000000000000000c0000000000000003",
+        "000c626c6f6f6d2d66696c746572000000000000000f0000000000000002",
+        "0009e58897eda0bdedb9820000000200066269746d6170ffffffffffffffff0000000000000000",
+        "0006637573746f6d00000000000000110000000000000000000000815041464944583032"
+    );
+
+    #[tokio::test]
+    async fn java_directories_need_no_payload_reads() -> crate::Result<()> {
+        for (fixture, payload) in [(JAVA_V1_SIMPLE, 42..45), (JAVA_V2, 12..17)] {
+            let data = Bytes::from(hex::decode(fixture).unwrap());
+            let size = data.len() as u64;
+            let ranges = Arc::new(Mutex::new(Vec::new()));
+            let reader = TrackingFileRead {
+                data,
+                ranges: ranges.clone(),
+            };
+            let index =
+                FileIndexFormatReader::get_file_index_from_reader(Box::new(reader), size).await?;
+            assert!(ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|range| range.end <= payload.start || range.start >= payload.end));
+            if fixture == JAVA_V2 {
+                assert_eq!(
+                    index.index_metas().collect::<Vec<_>>(),
+                    vec![
+                        ("id", "bitmap", 3, false),
+                        ("id", "bloom-filter", 2, false),
+                        ("列🙂", "bitmap", 0, true),
+                        ("列🙂", "custom", 0, false),
+                    ]
+                );
+                let entries = index.get_column_index("id").await?;
+                assert_eq!(entries["bitmap"].as_deref(), Some(&[1, 2, 3][..]));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_invalid_v2_footer_and_payload_ranges() {
+        let valid = hex::decode(JAVA_V2).unwrap();
+        for offset in [valid.len() - 1, valid.len() - 12, 37, 45] {
+            let mut invalid = valid.clone();
+            invalid[offset] ^= 0x80;
+            assert!(matches!(
+                FileIndexFormatReader::get_file_index_from_bytes(invalid.into()).await,
+                Err(Error::FileIndexFormatInvalid { .. })
+            ));
+        }
+    }
+
     #[test]
     fn test_resolve_index_data_type_matches_java_nested_name_rules() {
         let value_type = DataType::BigInt(BigIntType::new());
@@ -769,28 +862,29 @@ mod file_index_format_tests {
         data.extend_from_slice(&unrelated_payload);
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let file_index = FileIndex {
+            file_size: 0,
             reader: Box::new(TrackingFileRead {
                 data: data.freeze(),
                 ranges: Arc::clone(&ranges),
             }),
-            header: HashMap::from([
+            header: IndexMap::from([
                 (
                     "required".to_string(),
-                    HashMap::from([(
+                    IndexMap::from([(
                         BITMAP_INDEX.to_string(),
                         IndexInfo {
                             start_pos: 0,
-                            length: required_end as i32,
+                            length: required_end as i64,
                         },
                     )]),
                 ),
                 (
                     "unrelated".to_string(),
-                    HashMap::from([(
+                    IndexMap::from([(
                         "unknown".to_string(),
                         IndexInfo {
-                            start_pos: required_end as i32,
-                            length: unrelated_payload.len() as i32,
+                            start_pos: required_end as i64,
+                            length: unrelated_payload.len() as i64,
                         },
                     )]),
                 ),
@@ -1277,25 +1371,26 @@ mod file_index_format_tests {
         data.extend_from_slice(&unknown_payload);
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let file_index = FileIndex {
+            file_size: 0,
             reader: Box::new(TrackingFileRead {
                 data: data.freeze(),
                 ranges: Arc::clone(&ranges),
             }),
-            header: HashMap::from([(
+            header: IndexMap::from([(
                 "a".to_string(),
-                HashMap::from([
+                IndexMap::from([
                     (
                         BITMAP_INDEX.to_string(),
                         IndexInfo {
                             start_pos: 0,
-                            length: supported_end as i32,
+                            length: supported_end as i64,
                         },
                     ),
                     (
                         "unknown".to_string(),
                         IndexInfo {
-                            start_pos: supported_end as i32,
-                            length: unknown_payload.len() as i32,
+                            start_pos: supported_end as i64,
+                            length: unknown_payload.len() as i64,
                         },
                     ),
                 ]),

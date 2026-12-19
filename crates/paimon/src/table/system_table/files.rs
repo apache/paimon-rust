@@ -83,10 +83,9 @@ pub(super) fn files_schema() -> SchemaRef {
 pub(super) async fn read(
     table: &Table,
     key_ranges: bool,
-    _projection: Option<&[usize]>,
-    _predicate: Option<&crate::spec::Predicate>,
+    root: Option<&str>,
 ) -> Result<RecordBatch> {
-    let rows = collect_file_rows(table, !key_ranges).await?;
+    let rows = collect_file_rows(table, !key_ranges, root).await?;
 
     let schema = if key_ranges {
         key_ranges_schema()
@@ -128,12 +127,20 @@ struct FileRow {
     write_cols: Option<Vec<String>>,
 }
 
-async fn collect_file_rows(table: &Table, include_stats: bool) -> crate::Result<Vec<FileRow>> {
+pub(super) async fn plan_files(table: &Table) -> Result<crate::table::Plan> {
     let mut scan = table.new_read_builder().new_scan().with_scan_all_files();
     if let Some(bucket) = table.schema().core_options().scan_bucket()? {
         scan = scan.with_bucket(bucket)?;
     }
-    let scan = scan.plan().await?;
+    scan.plan().await
+}
+
+async fn collect_file_rows(
+    table: &Table,
+    include_stats: bool,
+    root: Option<&str>,
+) -> crate::Result<Vec<FileRow>> {
+    let scan = plan_files(table).await?;
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
     schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
@@ -147,6 +154,7 @@ async fn collect_file_rows(table: &Table, include_stats: bool) -> crate::Result<
                 &partition_fields,
                 &mut schema_cache,
                 include_stats,
+                root,
             )
             .await?,
         );
@@ -160,6 +168,7 @@ async fn data_split_rows(
     partition_fields: &[DataField],
     schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
     include_stats: bool,
+    root: Option<&str>,
 ) -> crate::Result<Vec<FileRow>> {
     let partition = format_partition(split.partition(), partition_fields)?;
     let mut rows = Vec::with_capacity(split.data_files().len());
@@ -177,10 +186,7 @@ async fn data_split_rows(
         rows.push(FileRow {
             partition: partition.clone(),
             bucket: split.bucket(),
-            file_path: file
-                .external_path
-                .clone()
-                .unwrap_or_else(|| java_file_path(&split.data_file_path(file))),
+            file_path: file_path(table, split, file, root),
             file_format: data_file_format_identifier(&file.file_name)?,
             schema_id: file.schema_id,
             level: file.level,
@@ -214,7 +220,7 @@ async fn schema_for_id(
     Ok(schema)
 }
 
-fn format_partition(
+pub(super) fn format_partition(
     partition: &BinaryRow,
     partition_fields: &[DataField],
 ) -> crate::Result<Option<String>> {
@@ -452,6 +458,29 @@ where
     }
     out.push('}');
     out
+}
+
+pub(super) fn file_path(
+    table: &Table,
+    split: &DataSplit,
+    file: &DataFileMeta,
+    root: Option<&str>,
+) -> String {
+    file.external_path
+        .clone()
+        .unwrap_or_else(|| display_path(table, &split.data_file_path(file), root))
+}
+
+pub(super) fn display_path(table: &Table, path: &str, root: Option<&str>) -> String {
+    if let Some(root) = root {
+        if let Some(suffix) = path
+            .strip_prefix(table.location().trim_end_matches('/'))
+            .filter(|s| s.starts_with('/'))
+        {
+            return format!("{}{suffix}", root.trim_end_matches('/'));
+        }
+    }
+    java_file_path(path)
 }
 
 fn java_file_path(path: &str) -> String {
