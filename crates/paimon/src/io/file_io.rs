@@ -335,7 +335,8 @@ impl PresignTarget {
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
     ) -> crate::Result<opendal::raw::PresignedRequest> {
-        self.op
+        let request = self
+            .op
             .presign_read_options(
                 &self.relative_path,
                 expires,
@@ -353,7 +354,27 @@ impl PresignTarget {
                     message: err.message().to_owned(),
                 },
                 _ => err.into(),
-            })
+            })?;
+        // Anonymous S3 and GCS operators advertise presigning but skip the signer.
+        let (signature, expiry) = match self.op.info().scheme() {
+            "s3" => ("X-Amz-Signature", "X-Amz-Expires"),
+            "gcs" => ("X-Goog-Signature", "X-Goog-Expires"),
+            _ => return Ok(request),
+        };
+        let query = request.uri().query().unwrap_or_default();
+        let param = |name: &str| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value)
+        };
+        if param(signature).is_none_or(|value| value.is_empty())
+            || param(expiry).and_then(|value| value.parse().ok()) != Some(expires.as_secs())
+        {
+            return Err(Error::IoUnsupported {
+                message: "Storage did not return a signed request with the requested expiry".into(),
+            });
+        }
+        Ok(request)
     }
 }
 
@@ -438,15 +459,18 @@ impl FileIO {
         let (op, relative_path) = self.create(path).await?;
         validate_object_path(path, &relative_path)?;
         // Browsers resolve dot segments before sending the signed request.
-        if relative_path
+        let info = op.info();
+        if info
+            .root()
             .split('/')
+            .chain(relative_path.split('/'))
             .any(|part| matches!(part, "." | ".."))
         {
             return Err(Error::ConfigInvalid {
                 message: "Cannot presign an object path with dot segments".into(),
             });
         }
-        if !op.info().capability().presign_read {
+        if !info.capability().presign_read {
             return Err(Error::IoUnsupported {
                 message: "Storage backend does not support presigned reads".into(),
             });

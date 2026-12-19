@@ -855,18 +855,51 @@ mod tests {
     }
 
     #[cfg(feature = "storage-oss")]
-    #[tokio::test]
-    async fn presign_unknown_length_uses_metadata_permit_and_checks_offset() {
-        #[derive(Debug)]
-        struct Provider(opendal::Operator);
+    #[derive(Debug)]
+    struct PresignProvider(opendal::Operator);
 
-        #[async_trait::async_trait]
-        impl crate::io::FileIOProvider for Provider {
-            async fn create(&self, _: &str) -> Result<(opendal::Operator, String)> {
-                Ok((self.0.clone(), "payload".into()))
+    #[cfg(feature = "storage-oss")]
+    #[async_trait::async_trait]
+    impl crate::io::FileIOProvider for PresignProvider {
+        async fn create(&self, _: &str) -> Result<(opendal::Operator, String)> {
+            Ok((self.0.clone(), "payload".into()))
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_rejects_dot_segments_in_provider_root() {
+        for root in ["a/./b", "a/../b"] {
+            let op = opendal::Operator::new(
+                opendal_service_oss::Oss::default()
+                    .bucket("bucket")
+                    .endpoint("http://127.0.0.1:1")
+                    .access_key_id("test-key")
+                    .access_key_secret("test-secret")
+                    .root(root),
+            )
+            .unwrap();
+            let io = crate::io::FileIOBuilder::new("memory")
+                .build()
+                .unwrap()
+                .with_provider(Arc::new(PresignProvider(op)));
+            let reader = BlobReader::from_file_io(io);
+            for length in [1, -1] {
+                let descriptor =
+                    BlobDescriptor::new("oss://bucket/payload".into(), 0, length).serialize();
+                assert!(matches!(
+                    reader
+                        .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(60))
+                        .await,
+                    Err(Error::ConfigInvalid { .. })
+                ));
             }
         }
+    }
 
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_unknown_length_uses_metadata_permit_and_checks_offset() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app =
@@ -888,7 +921,7 @@ mod tests {
         let io = crate::io::FileIOBuilder::new("memory")
             .build()
             .unwrap()
-            .with_provider(Arc::new(Provider(op)));
+            .with_provider(Arc::new(PresignProvider(op)));
         let uri = "oss://bucket/payload";
         let mut reader = BlobReader::from_file_io(io);
         reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);

@@ -412,6 +412,51 @@ func TestBlobReaderPresignInvalidOSSInput(t *testing.T) {
 	}
 }
 
+func TestBlobReaderPresignRejectsAnonymousStorage(t *testing.T) {
+	for _, tc := range []struct {
+		scheme  string
+		options map[string]string
+	}{
+		{"s3", map[string]string{"s3.anonymous": "true", "s3.region": "us-east-1", "s3.endpoint": "http://127.0.0.1:1"}},
+		{"gs", map[string]string{"gcs.allow-anonymous": "true", "gcs.endpoint": "http://127.0.0.1:1"}},
+	} {
+		t.Run(tc.scheme, func(t *testing.T) {
+			reader, err := paimon.NewBlobReader(tc.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			descriptor := blobDescriptorV2(tc.scheme+"://test-bucket/shared.blob", 0, 10)
+			request, err := reader.PresignBlob(descriptor, 0, 1, time.Minute)
+			var pe *paimon.Error
+			if !errors.As(err, &pe) || pe.Code() != paimon.CodeUnsupported || request.URL != "" {
+				t.Fatal("expected CodeUnsupported and no URL for anonymous storage")
+			}
+		})
+	}
+}
+
+func TestBlobReaderPresignS3Expiry(t *testing.T) {
+	reader, err := paimon.NewBlobReader(map[string]string{
+		"s3.endpoint":   "http://127.0.0.1:1",
+		"s3.region":     "us-east-1",
+		"s3.access-key": "test-access",
+		"s3.secret-key": "test-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	request, err := reader.PresignBlob(blobDescriptorV2("s3://test-bucket/shared.blob", 0, 10), 0, 1, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(request.URL)
+	if err != nil || u.Query().Get("X-Amz-Signature") == "" || u.Query().Get("X-Amz-Expires") != "60" {
+		t.Fatal("expected a signed S3 request with a 60-second expiry")
+	}
+}
+
 func TestBlobReaderPresignRejectsSSEC(t *testing.T) {
 	const testKey = "synthetic-customer-key"
 	reader, err := paimon.NewBlobReader(map[string]string{

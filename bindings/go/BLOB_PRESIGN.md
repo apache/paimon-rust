@@ -70,4 +70,4 @@ keys or secret keys to the browser.
 Presigning requires an OpenDAL backend that supports signed reads. For OSS,
 use the default backend (`fs.oss.impl=legacy`) and a bucket that accepts
 Signature V1. Jindo and OSS C++ do not support presigning.
-Requests requiring sensitive headers, including S3 SSE-C, are rejected.
+Anonymous S3/GCS requests and requests requiring sensitive headers (such as S3 SSE-C) are rejected.
