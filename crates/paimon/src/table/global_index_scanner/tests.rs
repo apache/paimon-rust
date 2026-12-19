@@ -2464,25 +2464,36 @@ async fn array_row_multivalue_requires_compatible_child_keys_after_widening() {
     }
 }
 
-#[tokio::test]
-async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
-    use crate::spec::{ArrayType, IntType, PredicateBuilder, RowType, VarBinaryType};
-    let int = DataType::Int(IntType::new());
-    let row = DataType::Row(RowType::new(vec![
-        DataField::new(2, "a".into(), int.clone()),
-        DataField::new(3, "b".into(), int),
-    ]));
-    let fields = [DataField::new(
-        1,
-        "items".into(),
-        DataType::Array(ArrayType::new(row)),
-    )];
-    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
-    let path = "memory:/array-row";
+#[test]
+fn array_row_meta_rejects_invalid_headers_and_missing_bounds() {
+    let bounds = BTreeIndexMeta::new(None, None, false).serialize();
+    for words in [&[2, 1, 2][..], &[1, 0], &[1, -1]] {
+        let mut bytes = words
+            .iter()
+            .copied()
+            .flat_map(i32::to_be_bytes)
+            .collect::<Vec<_>>();
+        bytes.extend_from_slice(&bounds);
+        assert!(array_row_meta("items.index", &bytes).is_err(), "{words:?}");
+    }
+    for words in [[1, 2, 2], [1, 1, 2]] {
+        let bytes = words
+            .into_iter()
+            .flat_map(i32::to_be_bytes)
+            .collect::<Vec<_>>();
+        assert!(array_row_meta("items.index", &bytes).is_err(), "{words:?}");
+    }
+}
+
+async fn array_row_entries(
+    io: &FileIO,
+    path: &str,
+    keys: &[(i32, i64, &[i32])],
+) -> Vec<IndexManifestEntry> {
+    use crate::spec::VarBinaryType;
     let mut entries = Vec::new();
-    // Two key files for a on rows 0..1, one for b on 2..3 and one for both a keys on 6..7.
-    for (id, value, start) in [(2i32, 1i32, 0), (2, 2, 0), (3, 1, 2), (2, 1, 6)] {
-        let name = format!("{start}-{id}-{value}.index");
+    for (n, &(id, start, values)) in keys.iter().enumerate() {
+        let name = format!("{start}-{id}-{n}.index");
         let output = VecFileWrite::new();
         let mut writer = BitmapGlobalIndexWriter::new(
             Box::new(output.clone()),
@@ -2490,11 +2501,9 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
             BlockCompressionType::None,
             make_bitmap_key_comparator(&DataType::VarBinary(VarBinaryType::default())),
         );
-        let key = [id.to_be_bytes(), value.to_le_bytes()].concat();
-        writer.write(Some(&key), 0).unwrap();
-        if start == 6 {
-            let second = [id.to_be_bytes(), 2i32.to_le_bytes()].concat();
-            writer.write(Some(&second), 0).unwrap();
+        for value in values {
+            let key = [id.to_be_bytes(), value.to_le_bytes()].concat();
+            writer.write(Some(&key), 0).unwrap();
         }
         let result = writer.finish().await.unwrap();
         let bytes = output.to_vec();
@@ -2521,6 +2530,154 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
         meta.index_meta = Some(header);
         entries.push(entry);
     }
+    entries
+}
+
+fn array_row_type() -> DataType {
+    use crate::spec::{ArrayType, IntType, RowType};
+    let int = DataType::Int(IntType::new());
+    let row = DataType::Row(RowType::new(vec![
+        DataField::new(2, "a".into(), int.clone()),
+        DataField::new(3, "b".into(), int),
+    ]));
+    DataType::Array(ArrayType::new(row))
+}
+
+#[tokio::test]
+async fn array_row_full_scan_preserves_matches_outside_child_coverage() -> Result<()> {
+    use crate::spec::{
+        BinaryRow, DataEvolutionIndexSourceMeta, IntType, PredicateBuilder, Schema, TableSchema,
+        VarCharType,
+    };
+    use crate::table::{CommitMessage, Table, TableCommit, TableWrite};
+    use arrow_array::Int32Array;
+    use futures::TryStreamExt;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("items", array_row_type())
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .option("bucket", "-1")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .option("global-index.search-mode", "full")
+        .option("scalar-index.prefilter.search-mode", "full")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        crate::io::FileIOBuilder::new("memory").build().unwrap(),
+        crate::catalog::Identifier::new("default", "items"),
+        "memory:/array-row-full".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let json = r#"
+        {"id":0,"items":[{"a":1}],"text":"paimon"}
+        {"id":1,"items":[],"text":"paimon"}
+        {"id":2,"items":[{"a":1,"b":1}],"text":"paimon"}
+        {"id":3,"items":null,"text":"paimon"}
+    "#;
+    let arrow_schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
+    let batch = arrow_json::ReaderBuilder::new(arrow_schema)
+        .build(std::io::Cursor::new(json))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut write = TableWrite::new(&table, "data".into())?;
+    write.write_arrow_batch(&batch).await?;
+    TableCommit::new(table.clone(), "data".into())
+        .commit(write.prepare_commit().await?)
+        .await?;
+
+    // Only a is indexed on 0..1 and only b on 2..3.
+    let entries = array_row_entries(
+        table.file_io(),
+        table.location(),
+        &[(2, 0, &[1]), (3, 2, &[1])],
+    )
+    .await;
+    let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);
+    for entry in entries {
+        let mut file = entry.index_file;
+        file.row_count = 2;
+        file.global_index_meta.as_mut().unwrap().source_meta =
+            Some(DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)?.serialize());
+        message.new_index_files.push(file);
+    }
+    TableCommit::new(table.clone(), "index".into())
+        .commit(vec![message])
+        .await?;
+    let builder = PredicateBuilder::new(table.schema().fields());
+    let a = builder.nested_field("items", &["a"])?;
+    let filter = builder.array_contains(a, Datum::Int(1))?;
+    let mut read = table.new_read_builder();
+    read.with_filter(filter.clone());
+    let plan = read.new_scan().plan().await?;
+    let ranges = plan
+        .splits()
+        .iter()
+        .flat_map(|split| split.row_ranges().unwrap_or_default())
+        .cloned()
+        .collect();
+    assert_eq!(
+        crate::table::merge_row_ranges(ranges),
+        [RowRange::new(0, 0), RowRange::new(2, 3)]
+    );
+    let batches = read
+        .new_read()?
+        .to_arrow(plan.splits())?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let mut ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 2]);
+
+    // The full-text prefilter must also retain row 2, where only b was indexed.
+    table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("text")
+        .execute()
+        .await?;
+    let result = table
+        .new_full_text_search_builder()
+        .with_query("text", r#"{"match":{"query":"paimon"}}"#)
+        .with_limit(4)
+        .with_filter(filter)
+        .execute()
+        .await?;
+    let mut matches = result.into_row_ids()?.row_ids;
+    matches.sort_unstable();
+    assert_eq!(matches, [0, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
+    use crate::spec::PredicateBuilder;
+    let fields = [DataField::new(1, "items".into(), array_row_type())];
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/array-row";
+    // Two key files for a on rows 0..1, one for b on 2..3 and one for both a keys on 6..7.
+    let mut entries = array_row_entries(
+        &io,
+        path,
+        &[(2, 0, &[1]), (2, 0, &[2]), (3, 2, &[1]), (2, 6, &[1, 2])],
+    )
+    .await;
     // Files with conflicting child coverage cannot establish coverage for either child.
     for mut entry in [entries[0].clone(), entries[2].clone()] {
         let meta = entry.index_file.global_index_meta.as_mut().unwrap();
@@ -2550,6 +2707,12 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     );
     // One lookup per split key and one batched lookup for the single-file range.
     assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 3);
+
+    scanner.defer_bitmap_ranges = true;
+    let deferred = scanner.evaluate(&all).await.unwrap().unwrap();
+    assert_eq!(deferred.rows.try_ranges(2).unwrap(), result.rows.ranges);
+    assert_eq!(deferred.indexed_coverage, result.indexed_coverage);
+    scanner.defer_bitmap_ranges = false;
 
     let contains = builder.array_contains(&a, Datum::Int(1)).unwrap();
     let single = scanner.evaluate(&contains).await.unwrap().unwrap();
