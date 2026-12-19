@@ -690,6 +690,12 @@ class CommitMessage:
         """Java CommitMessageSerializer v14 body, without a version header."""
         ...
 
+class TwoPhaseCommitMessage(CommitMessage):
+    """Staged Format Table file. Transfer it between workers with pickle."""
+    def target_path(self) -> str:
+        """Final path after the commit publishes this file."""
+        ...
+
 class BatchTableWrite:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
