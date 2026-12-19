@@ -325,6 +325,43 @@ fn decimal_datum(value: &Bound<'_, PyAny>, dec: &DecimalType) -> PyResult<Datum>
 /// Java Decimal.compareTo permits a different precision and scale. Keep the
 /// strict column conversion above for partition writes and other stored values.
 fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<Datum> {
+    // Python datetime cannot represent all Arrow timestamps. In particular
+    // the minimum i64 nanosecond tick must not pass through pandas.NaT.
+    if matches!(
+        data_type,
+        DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
+    ) && !value.is_instance_of::<PyDateTime>()
+        && value.is_instance(&value.py().import("pyarrow")?.getattr("TimestampScalar")?)?
+    {
+        let ty = value.getattr("type")?;
+        let zoned = !ty.getattr("tz")?.is_none();
+        if zoned != matches!(data_type, DataType::LocalZonedTimestamp(_)) {
+            return Err(PyValueError::new_err(
+                "timestamp scalar timezone does not match field",
+            ));
+        }
+        let ticks: i64 = value.getattr("value")?.extract()?;
+        let (millis, nanos) = match ty.getattr("unit")?.extract::<String>()?.as_str() {
+            "s" => (
+                ticks
+                    .checked_mul(1000)
+                    .ok_or_else(|| PyValueError::new_err("timestamp seconds overflow"))?,
+                0,
+            ),
+            "ms" => (ticks, 0),
+            "us" => micros_to_millis_nanos(ticks),
+            "ns" => (
+                ticks.div_euclid(1_000_000),
+                ticks.rem_euclid(1_000_000) as i32,
+            ),
+            _ => return Err(PyValueError::new_err("invalid timestamp unit")),
+        };
+        return Ok(if zoned {
+            Datum::LocalZonedTimestamp { millis, nanos }
+        } else {
+            Datum::Timestamp { millis, nanos }
+        });
+    }
     let DataType::Decimal(column) = data_type else {
         return py_to_datum(value, data_type);
     };
@@ -541,6 +578,17 @@ fn leaf_to_predicate(
     .map_err(to_py_err)?;
     let data_type = field.data_type().clone();
     let literals_obj = node.get_item("literals")?;
+    let literal_type = match method {
+        "arrayContains" | "arraysOverlap" | "arrayContainsAll" => {
+            let DataType::Array(array) = &data_type else {
+                return Err(PyValueError::new_err(format!(
+                    "{method} requires an ARRAY field"
+                )));
+            };
+            array.element_type()
+        }
+        _ => &data_type,
+    };
 
     // Convert literals (DataType-driven), wrapping NotImplemented type messages
     // with field context.
@@ -556,7 +604,7 @@ fn leaf_to_predicate(
                     continue;
                 }
                 out.push(Some(
-                    predicate_datum(&item, &data_type)
+                    predicate_datum(&item, literal_type)
                         .map_err(|e| with_field_context(e, &field_name, &data_type))?,
                 ));
             }
@@ -577,6 +625,34 @@ fn leaf_to_predicate(
     };
 
     let result = match method {
+        // Match the null and empty set semantics of the REST predicate reader.
+        "arrayContains" => {
+            let items = to_nullable_datums(literals_obj)?;
+            match items.as_slice() {
+                [Some(value)] => pb.array_contains(&field, value.clone()),
+                [None] => Ok(Predicate::AlwaysFalse),
+                _ => return Err(PyValueError::new_err("arrayContains requires one literal")),
+            }
+        }
+        "arraysOverlap" => {
+            let items: Vec<_> = to_nullable_datums(literals_obj)?
+                .into_iter()
+                .flatten()
+                .collect();
+            if items.is_empty() {
+                Ok(Predicate::AlwaysFalse)
+            } else {
+                pb.arrays_overlap(&field, items)
+            }
+        }
+        "arrayContainsAll" => {
+            let items = to_nullable_datums(literals_obj)?;
+            if items.iter().any(Option::is_none) {
+                Ok(Predicate::AlwaysFalse)
+            } else {
+                pb.array_contains_all(&field, items.into_iter().flatten().collect())
+            }
+        }
         "equal" => pb.equal(&field, one(to_datums(literals_obj)?)?),
         "notEqual" => pb.not_equal(&field, one(to_datums(literals_obj)?)?),
         "lessThan" => pb.less_than(&field, one(to_datums(literals_obj)?)?),
