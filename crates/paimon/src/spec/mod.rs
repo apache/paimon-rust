@@ -130,9 +130,11 @@ pub use partition_utils::{
     decode_java_utf8, format_java_double, format_java_float, is_java_whitespace_only,
 };
 mod predicate;
+pub(crate) use predicate::array_child;
 pub(crate) use predicate::datum_cmp;
 pub(crate) use predicate::eval_row;
 pub(crate) use predicate::extract_datum;
+pub(crate) use predicate::impossible_array_literal;
 #[cfg(feature = "internal-api")]
 #[doc(hidden)]
 pub use predicate::invalid_like_escape;
