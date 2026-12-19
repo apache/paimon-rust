@@ -189,6 +189,144 @@ async fn test_scan_floating_point_partitions() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+#[tokio::test]
+async fn test_scan_decimal_partitions() {
+    let mut mismatches = Vec::new();
+    let table = format!("paimon.{DATABASE}.{TABLE}");
+    let large = "12345678901234567890.1234";
+    for (ty, positive, negative, only_value) in [
+        ("DECIMAL(10,2)", "12.34", "-2.50", false),
+        ("DECIMAL(10,2)", "12.34", "-2.50", true),
+        ("DECIMAL(25,4)", large, "-2.5000", false),
+        ("DECIMAL(25,4)", large, "-2.5000", true),
+    ] {
+        let (_tmp, context) = common::setup_sql_context().await;
+        common::exec(
+            &context,
+            &format!(
+                "CREATE TABLE {table} (id BIGINT, pt {ty}) PARTITIONED BY (pt) \
+                 WITH ('type' = 'format-table', 'file.format' = 'parquet', \
+                       'format-table.partition-path-only-value' = '{only_value}')"
+            ),
+        )
+        .await;
+        let positive = format!("CAST('{positive}' AS {ty})");
+        let negative = format!("CAST('{negative}' AS {ty})");
+        common::exec(
+            &context,
+            &format!("INSERT INTO {table} VALUES (1, {positive}), (2, {negative}), (3, NULL)"),
+        )
+        .await;
+
+        for (filter, expected) in [
+            (String::new(), vec![1, 2, 3]),
+            (" WHERE id = 1".to_string(), vec![1]),
+            (format!(" WHERE pt = {positive}"), vec![1]),
+            (format!(" WHERE pt = {negative}"), vec![2]),
+            (format!(" WHERE pt >= {positive}"), vec![1]),
+            (format!(" WHERE pt <= {negative}"), vec![2]),
+            (" WHERE pt IS NULL".to_string(), vec![3]),
+            (" WHERE pt IS NOT NULL".to_string(), vec![1, 2]),
+        ] {
+            let sql = format!("SELECT id FROM {table}{filter}");
+            let actual = ids(&context, &sql).await;
+            if actual != expected {
+                mismatches.push(format!(
+                    "{ty} only_value={only_value} {sql}: expected {expected:?}, got {actual:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn test_overwrite_decimal_partition_preserves_precision() {
+    let (_tmp, context) = common::setup_sql_context().await;
+    let table = format!("paimon.{DATABASE}.{TABLE}");
+    common::exec(
+        &context,
+        &format!(
+            "CREATE TABLE {table} (id BIGINT, pt DECIMAL(25,4)) PARTITIONED BY (pt) \
+             WITH ('type' = 'format-table', 'file.format' = 'parquet')"
+        ),
+    )
+    .await;
+    // Converting the first literal through Float64 would overwrite the second partition.
+    let target = "12345678901234567890.1234";
+    let other = "12345678901234566902.5792";
+    common::exec(
+        &context,
+        &format!(
+            "INSERT INTO {table} VALUES (1, CAST('{target}' AS DECIMAL(25,4))), \
+             (2, CAST('{other}' AS DECIMAL(25,4)))"
+        ),
+    )
+    .await;
+    common::exec(
+        &context,
+        &format!("INSERT OVERWRITE {table} PARTITION (pt = {target}) SELECT CAST(4 AS BIGINT)"),
+    )
+    .await;
+    let select = format!("SELECT id FROM {table}");
+    assert_eq!(ids(&context, &select).await, [2, 4]);
+    assert_eq!(
+        ids(
+            &context,
+            &format!("{select} WHERE pt = CAST('{target}' AS DECIMAL(25,4))")
+        )
+        .await,
+        [4]
+    );
+
+    common::assert_sql_error(
+        &context,
+        &format!(
+            "INSERT OVERWRITE {table} PARTITION (pt = 1000000000000000000000) \
+             SELECT CAST(5 AS BIGINT)"
+        ),
+        "Invalid partition value",
+    )
+    .await;
+    assert_eq!(ids(&context, &select).await, [2, 4]);
+}
+
+#[tokio::test]
+async fn test_overwrite_decimal_partition_respects_literal_type() {
+    let (_tmp, context) = common::setup_sql_context().await;
+    let table = format!("paimon.{DATABASE}.{TABLE}");
+    common::exec(
+        &context,
+        &format!(
+            "CREATE TABLE {table} (id BIGINT, pt DECIMAL(10,2)) PARTITIONED BY (pt) \
+             WITH ('type' = 'format-table', 'file.format' = 'parquet')"
+        ),
+    )
+    .await;
+
+    let select = format!("SELECT id FROM {table}");
+    let overwrite = |literal: &str, id: i64| {
+        format!("INSERT OVERWRITE {table} PARTITION (pt = {literal}) SELECT CAST({id} AS BIGINT)")
+    };
+    for (literal, id, expected) in [
+        ("DECIMAL '1.23'", 4, "1.23"),
+        ("DECIMAL(10,2) '1.23'", 5, "1.23"),
+        ("DECIMAL(4,1) '1.23'", 6, "1.20"),
+    ] {
+        common::exec(&context, &overwrite(literal, id)).await;
+        let sql = format!("{select} WHERE pt = CAST('{expected}' AS DECIMAL(10,2))");
+        assert_eq!(ids(&context, &sql).await, [id], "{literal}");
+    }
+
+    common::assert_sql_error(
+        &context,
+        &overwrite("DECIMAL(3,2) '12.34'", 7),
+        "Invalid partition value",
+    )
+    .await;
+    assert_eq!(ids(&context, &select).await, [5, 6]);
+}
+
 /// U+180E (MONGOLIAN VOWEL SEPARATOR) is `Character.isWhitespace` only on legacy
 /// JDK 8 (Unicode 6.2); on the supported modern JVMs (Java 11/17, Unicode >= 6.3)
 /// it is a format character. A modern JVM therefore keeps it as a literal
