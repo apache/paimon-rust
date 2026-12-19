@@ -28,6 +28,55 @@ use super::{
     VectorRead, VectorScanPlan,
 };
 
+/// Final location of a staged Format Table file. Ordinary manifest messages
+/// have no single publication target.
+pub fn format_target_path(message: &CommitMessage) -> Option<&str> {
+    message
+        .format_file
+        .as_ref()
+        .map(|file| file.target_path.as_str())
+}
+
+/// Opaque same-version state for transferring a prepared Format Table write
+/// to a worker. Java's manifest message serializer cannot encode a staged file.
+pub fn format_message_state(message: &CommitMessage) -> crate::Result<Vec<u8>> {
+    let file = message
+        .format_file
+        .as_ref()
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: "Expected a Format Table commit message".into(),
+            source: None,
+        })?;
+    serde_json::to_vec(&(&message.partition, file)).map_err(|err| crate::Error::DataInvalid {
+        message: format!("Cannot serialize Format Table message: {err}"),
+        source: None,
+    })
+}
+
+/// Restore the file, including the abort decision shared by commit message clones.
+pub fn format_message_from_state(state: &[u8], location: &str) -> crate::Result<CommitMessage> {
+    let (partition, file): (Vec<u8>, super::commit_message::FormatFileCommit) =
+        serde_json::from_slice(state).map_err(|err| crate::Error::DataInvalid {
+            message: format!("Invalid Format Table message: {err}"),
+            source: None,
+        })?;
+    let root = location.trim_end_matches('/');
+    if !file.staged_path.starts_with(&format!("{root}/_temporary/"))
+        || !file.target_path.starts_with(&format!("{root}/"))
+        || [&file.staged_path, &file.target_path]
+            .iter()
+            .any(|path| path.split(['/', '\\']).any(|part| part == ".."))
+    {
+        return Err(crate::Error::DataInvalid {
+            message: "Format Table message does not belong to this table".into(),
+            source: None,
+        });
+    }
+    let mut message = CommitMessage::new(partition, 0, vec![]);
+    message.format_file = Some(file);
+    Ok(message)
+}
+
 /// Resolve the specified scan selectors with the loaded table's metadata managers.
 /// An empty selector set leaves the choice of a default snapshot to the caller.
 pub async fn snapshot_for_scan(

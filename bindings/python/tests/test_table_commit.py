@@ -17,6 +17,7 @@
 
 import base64
 import json
+import pickle
 from pathlib import Path
 
 import pyarrow as pa
@@ -146,7 +147,12 @@ def test_static_deserialize_checks_version_and_payload():
     for invalid in (b"", body[:-1], body + b"extra"):
         with pytest.raises(ValueError):
             CommitMessage.deserialize(invalid)
-    assert CommitMessage.deserialize(body).serialize() == body
+    message = CommitMessage.deserialize(body)
+    assert type(message) is CommitMessage
+    assert not hasattr(message, "target_path")
+    with pytest.raises(TypeError):
+        pickle.dumps(message)
+    assert message.serialize() == body
     assert CommitMessage.deserialize(body, version=14).serialize() == body
 
 

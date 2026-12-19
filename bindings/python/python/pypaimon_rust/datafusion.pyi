@@ -93,6 +93,7 @@ from . import (
     TableSnapshot as TableSnapshot,
     TableUpdateByRowId as TableUpdateByRowId,
     Tag as Tag,
+    TwoPhaseCommitMessage as TwoPhaseCommitMessage,
     UriReader as UriReader,
     UriReaderFactory as UriReaderFactory,
     VectorRead as VectorRead,
