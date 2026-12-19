@@ -32,7 +32,7 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyModuleNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::blob_uri_reader::{
@@ -1102,16 +1102,23 @@ impl WriteState {
         &mut self,
         py: Python<'_>,
         commit_identifier: i64,
-    ) -> PyResult<Vec<PyCommitMessage>> {
+    ) -> PyResult<Vec<Py<PyCommitMessage>>> {
         let inner = self.writer_mut()?;
         let result = py.detach(|| runtime().block_on(inner.prepare_commit(commit_identifier)));
         self.prune_callbacks();
         let messages = result.map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        wrap_messages(messages, &self.table_location, &self.commit_user)
+            .into_iter()
+            .map(|message| {
+                if paimon::table::internal::format_target_path(&message.inner).is_some() {
+                    Ok(Bound::new(py, (PyTwoPhaseCommitMessage, message))?
+                        .into_super()
+                        .unbind())
+                } else {
+                    Py::new(py, message)
+                }
+            })
+            .collect()
     }
 }
 
@@ -1489,7 +1496,7 @@ impl PyBatchTableWrite {
         self.state.write_arrow(py, batch, bucket)
     }
 
-    fn prepare_commit(&mut self, py: Python<'_>) -> PyResult<Vec<PyCommitMessage>> {
+    fn prepare_commit(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyCommitMessage>>> {
         if self.prepared {
             return Err(PyRuntimeError::new_err(
                 "BatchTableWrite only supports one-time committing.",
@@ -1567,7 +1574,7 @@ impl PyStreamTableWrite {
         py: Python<'_>,
         wait_compaction: bool,
         commit_identifier: i64,
-    ) -> PyResult<Vec<PyCommitMessage>> {
+    ) -> PyResult<Vec<Py<PyCommitMessage>>> {
         let _ = wait_compaction;
         self.state.prepare_commit(py, commit_identifier)
     }
@@ -1923,8 +1930,8 @@ struct MessageOrigin {
 }
 
 /// A commit message produced by `prepare_commit` or decoded from the Java v14 body.
-/// Serialized messages contain no table, commit user, or operation context.
-#[pyclass(name = "CommitMessage", module = "pypaimon_rust")]
+/// The Java body contains no table, commit user, or operation context.
+#[pyclass(name = "CommitMessage", module = "pypaimon_rust", subclass)]
 pub struct PyCommitMessage {
     inner: CommitMessage,
     origin: Option<MessageOrigin>,
@@ -3309,32 +3316,31 @@ batch = pa.RecordBatch.from_pylist([
     }
 }
 
+/// A staged Format Table file. Its pickle retains the writer's table and commit user.
+#[pyclass(name = "TwoPhaseCommitMessage", module = "pypaimon_rust", extends = PyCommitMessage)]
+pub struct PyTwoPhaseCommitMessage;
+
 type FormatMessagePickle = (Py<PyAny>, (Py<PyBytes>, String, String));
 
 #[pymethods]
-impl PyCommitMessage {
-    /// File published by a Format Table commit, or None for a manifest message.
-    fn format_target_path(&self) -> Option<&str> {
-        paimon::table::internal::format_target_path(&self.inner)
+impl PyTwoPhaseCommitMessage {
+    /// Final path after the commit publishes this file.
+    fn target_path(slf: PyRef<'_, Self>) -> PyResult<String> {
+        paimon::table::internal::format_target_path(&slf.as_super().inner)
+            .map(str::to_owned)
+            .ok_or_else(|| PyRuntimeError::new_err("Missing staged Format Table file"))
     }
 
-    /// Only staged Format Table files use this private pickle representation.
-    /// Preserve the table and commit user checks across worker boundaries.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<FormatMessagePickle> {
-        let message = slf.borrow();
-        let Some(origin) = message
+        let message = slf.as_super().borrow();
+        let origin = message
             .origin
             .as_ref()
-            .filter(|_| message.format_target_path().is_some())
-        else {
-            return Err(PyTypeError::new_err(
-                "Use serialize() for manifest commit messages",
-            ));
-        };
+            .ok_or_else(|| PyRuntimeError::new_err("Missing Format Table writer origin"))?;
         let state =
             paimon::table::internal::format_message_state(&message.inner).map_err(to_py_err)?;
         Ok((
-            slf.get_type().unbind().into_any(),
+            slf.get_type().getattr("_restore")?.unbind(),
             (
                 PyBytes::new(slf.py(), &state).unbind(),
                 origin.table_location.clone(),
@@ -3343,23 +3349,28 @@ impl PyCommitMessage {
         ))
     }
 
-    #[new]
-    fn from_format_state(
+    #[classmethod]
+    fn _restore(
+        cls: &Bound<'_, PyType>,
         state: &[u8],
         table_location: String,
         commit_user: String,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Py<Self>> {
         let inner = paimon::table::internal::format_message_from_state(state, &table_location)
             .map_err(to_py_err)?;
-        Ok(Self {
+        let message = PyCommitMessage {
             inner,
             origin: Some(MessageOrigin {
                 table_location,
                 commit_user,
             }),
-        })
+        };
+        Py::new(cls.py(), (Self, message))
     }
+}
 
+#[pymethods]
+impl PyCommitMessage {
     /// Export the Java `CommitMessageSerializer` v14 body (no version header).
     fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self.inner.serialize().map_err(to_py_err)?;

@@ -682,15 +682,18 @@ class CompactBuilder:
         ...
 
 class CommitMessage:
-    def format_target_path(self) -> Optional[str]:
-        """Final path of a staged Format Table file, or None for a manifest message."""
-        ...
     @staticmethod
     def deserialize(data: bytes, *, version: int = 14) -> "CommitMessage":
         """Decode a Java body; table, commit user and overwrite mode come from the committer."""
         ...
     def serialize(self) -> bytes:
         """Java CommitMessageSerializer v14 body, without a version header."""
+        ...
+
+class TwoPhaseCommitMessage(CommitMessage):
+    """Staged Format Table file. Transfer it between workers with pickle."""
+    def target_path(self) -> str:
+        """Final path after the commit publishes this file."""
         ...
 
 class BatchTableWrite:

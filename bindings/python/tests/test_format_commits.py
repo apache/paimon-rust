@@ -22,6 +22,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
+from pypaimon_rust import CommitMessage, TwoPhaseCommitMessage
 from pypaimon_rust.datafusion import Table
 
 
@@ -44,18 +45,35 @@ def test_format_files_survive_worker_transfer(tmp_path):
         writer.write_arrow(pa.record_batch([pa.array([42], pa.int32())], names=["id"]))
         messages = writer.prepare_commit()
         writer.close()
-        return pickle.loads(pickle.dumps(messages))
+        assert len(messages) == 1
+        message = messages[0]
+        assert isinstance(message, CommitMessage)
+        assert type(message) is TwoPhaseCommitMessage
+        with pytest.raises(NotImplementedError, match="two-phase"):
+            message.serialize()
+        restored = pickle.loads(pickle.dumps(messages))
+        assert type(restored[0]) is TwoPhaseCommitMessage
+        assert restored[0].target_path() == message.target_path()
+        return restored
 
     messages = prepare()
-    path = Path(messages[0].format_target_path())
+    # Only the private pickle hook can reconstruct a staged file.
+    _, state = messages[0].__reduce__()
+    for cls in (CommitMessage, TwoPhaseCommitMessage):
+        with pytest.raises(TypeError):
+            cls(*state)
+    path = Path(messages[0].target_path())
     assert not path.exists()
     wrong = table.new_batch_write_builder().with_commit_user("other").new_commit()
     with pytest.raises(ValueError, match="commit_user"):
         wrong.commit(messages)
+    other = Table.from_resolved_schema(str(tmp_path / "other"), json.dumps(schema))
+    with pytest.raises(ValueError, match="different table"):
+        other.new_batch_write_builder().with_commit_user("writer").new_commit().abort(messages)
     builder.new_commit().commit(messages)
     assert path.is_file()
     another = prepare()
     builder.new_commit().abort(another)
-    assert not Path(another[0].format_target_path()).exists()
+    assert not Path(another[0].target_path()).exists()
     assert not list((tmp_path / "_temporary").rglob("*.parquet"))
     assert path.is_file()
