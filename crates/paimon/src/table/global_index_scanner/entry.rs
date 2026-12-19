@@ -89,30 +89,33 @@ pub(super) fn array_row_meta(file: &str, bytes: &[u8]) -> Result<GlobalIndexEntr
 pub(super) fn array_child_entries(
     entries: &[GlobalIndexEntry],
     child_id: i32,
-) -> (Vec<&GlobalIndexEntry>, bool) {
+    separate_split_keys: bool,
+) -> (Vec<&GlobalIndexEntry>, Vec<&GlobalIndexEntry>) {
     // Every key file for a source range must cover the same child.
     let range = |e: &GlobalIndexEntry| (e.row_range_start, e.row_range_end);
-    let mut covered = HashMap::new();
-    let mut split_keys = false;
+    let mut coverage = HashMap::new();
     for entry in entries {
         if let GlobalIndexEntryMeta::ArrayRow(ids, _) = &entry.meta {
-            let has_child = ids.contains(&child_id);
-            covered
-                .entry(range(entry))
-                .and_modify(|all| {
-                    split_keys = true;
-                    *all &= has_child;
-                })
-                .or_insert(has_child);
+            let (covered, count) = coverage.entry(range(entry)).or_insert((true, 0usize));
+            *covered &= ids.contains(&child_id);
+            *count += 1;
         }
     }
-    let entries = entries
-        .iter()
-        .filter(|e| {
-            e.index_type == GlobalIndexFileKind::Multivalue && covered.get(&range(e)) == Some(&true)
-        })
-        .collect::<Vec<_>>();
-    (entries, split_keys)
+    let mut whole = Vec::new();
+    let mut split = Vec::new();
+    for entry in entries {
+        if !matches!(entry.meta, GlobalIndexEntryMeta::ArrayRow(..)) {
+            continue;
+        }
+        if let Some(&(true, count)) = coverage.get(&range(entry)) {
+            if separate_split_keys && count > 1 {
+                split.push(entry);
+            } else {
+                whole.push(entry);
+            }
+        }
+    }
+    (whole, split)
 }
 
 struct FMFileRowRange<'a> {

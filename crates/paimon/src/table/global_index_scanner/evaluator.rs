@@ -38,12 +38,10 @@ use crate::btree::query::extract_between;
 use crate::btree::{make_key_comparator, serialize_datum, MAX_INTERVALS};
 #[cfg(test)]
 use crate::spec::GlobalIndexSearchMode;
-use crate::spec::{
-    ArrayType, DataField, DataType, Datum, Predicate, PredicateOperator, VarBinaryType,
-};
+use crate::spec::{DataField, DataType, Datum, Predicate, PredicateOperator};
 use crate::table::bitmap_global_index_format::is_bitmap_floating_residual_sensitive_op;
 use crate::table::bitmap_global_index_format::{
-    make_bitmap_key_comparator, serialize_bitmap_datum,
+    array_child_keys, make_bitmap_key_comparator, serialize_bitmap_datum,
 };
 use crate::table::source::exclude_row_ranges;
 use crate::table::RowRange;
@@ -675,54 +673,56 @@ impl GlobalIndexScanner {
         op: PredicateOperator,
         literals: &[Datum],
     ) -> Result<Option<GlobalIndexScanResult>> {
-        let DataType::Array(projected) = child.data_type() else {
-            return Ok(None);
-        };
         let Some(entries) = self.entries_for_field(field_id) else {
             return Ok(None);
         };
-        let (entries, split_keys) = super::entry::array_child_entries(entries, child.id());
-        if entries.is_empty() || (op == PredicateOperator::ArrayContainsAll && literals.is_empty())
-        {
+        let all = op == PredicateOperator::ArrayContainsAll;
+        if all && literals.is_empty() {
             return Ok(None);
         }
-
-        // Java stores the big-endian child ID followed by the scalar bitmap key.
-        let ty = projected.element_type();
-        let mut keys = Vec::with_capacity(literals.len());
-        for mut value in literals.iter().cloned() {
-            if !normalize_key_literal(&mut value, ty) {
-                return Ok(None);
-            }
-            let mut key = child.id().to_be_bytes().to_vec();
-            key.extend(serialize_bitmap_datum(&value, ty));
-            keys.push(Datum::Bytes(key));
+        let (whole, split) =
+            super::entry::array_child_entries(entries, child.id(), all && literals.len() > 1);
+        if whole.is_empty() && split.is_empty() {
+            return Ok(None);
         }
-        let binary = DataType::Array(ArrayType::new(
-            DataType::VarBinary(VarBinaryType::default()),
-        ));
-        // When a range is split by key, union files for each key before intersecting rows.
-        if op == PredicateOperator::ArrayContainsAll && split_keys && keys.len() > 1 {
-            let mut matches: Option<GlobalIndexScanResult> = None;
+        let Some((binary, keys)) = array_child_keys(child, literals) else {
+            return Ok(None);
+        };
+        // Only ranges split by key need a union across files before intersecting keys.
+        let mut split_matches: Option<GlobalIndexScanResult> = None;
+        if !split.is_empty() {
             for key in &keys {
                 let lookup = (
                     PredicateOperator::ArrayContains,
                     std::slice::from_ref(key),
                     &binary,
                 );
-                let Some(mut result) = self.evaluate_single(field_id, &entries, &lookup).await?
+                let Some(mut result) = self.evaluate_single(field_id, &split, &lookup).await?
                 else {
                     return Ok(None);
                 };
-                if let Some(previous) = matches {
+                if let Some(previous) = split_matches {
                     result.rows = previous.rows.intersect(result.rows);
                 }
-                matches = Some(result);
+                split_matches = Some(result);
             }
-            return Ok(matches);
         }
-        self.evaluate_single(field_id, &entries, &(op, &keys, &binary))
-            .await
+        if whole.is_empty() {
+            return Ok(split_matches);
+        }
+        let Some(mut result) = self
+            .evaluate_single(field_id, &whole, &(op, &keys, &binary))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(split) = split_matches {
+            result.rows.extend(split.rows);
+            result.rows = result.rows.merged();
+            result.indexed_coverage.extend(split.indexed_coverage);
+            result.indexed_coverage = crate::table::merge_row_ranges(result.indexed_coverage);
+        }
+        Ok(Some(result))
     }
 
     async fn evaluate_single(

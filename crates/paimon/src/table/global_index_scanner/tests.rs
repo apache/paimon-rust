@@ -2428,9 +2428,9 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
     let path = "memory:/array-row";
     let mut entries = Vec::new();
-    // Two key files for a on rows 0..1, then a shard indexing only b on rows 2..3.
-    for (id, value, start) in [(2i32, 1i32, 0), (2, 2, 0), (3, 1, 2)] {
-        let name = format!("{id}-{value}.index");
+    // Two key files for a on rows 0..1, one for b on 2..3 and one for both a keys on 6..7.
+    for (id, value, start) in [(2i32, 1i32, 0), (2, 2, 0), (3, 1, 2), (2, 1, 6)] {
+        let name = format!("{start}-{id}-{value}.index");
         let output = VecFileWrite::new();
         let mut writer = BitmapGlobalIndexWriter::new(
             Box::new(output.clone()),
@@ -2440,6 +2440,10 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
         );
         let key = [id.to_be_bytes(), value.to_le_bytes()].concat();
         writer.write(Some(&key), 0).unwrap();
+        if start == 6 {
+            let second = [id.to_be_bytes(), 2i32.to_le_bytes()].concat();
+            writer.write(Some(&second), 0).unwrap();
+        }
         let result = writer.finish().await.unwrap();
         let bytes = output.to_vec();
         let mut entry = make_global_index_entry_with_type(
@@ -2472,34 +2476,40 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
         meta.row_range_end = 5;
         entries.push(entry);
     }
-    let scanner = GlobalIndexScanner::create(&io, path, 2, 0, 0, &entries, &fields)
+    let mut scanner = GlobalIndexScanner::create(&io, path, 2, 0, 0, &entries, &fields)
         .unwrap()
         .unwrap();
     let builder = PredicateBuilder::new(&fields);
     let a = builder.nested_field("items", &["a"]).unwrap();
     let b = builder.nested_field("items", &["b"]).unwrap();
-    for (predicate, offset) in [
-        (builder.array_contains(&a, Datum::Int(1)).unwrap(), 0),
-        (
-            builder
-                .array_contains_all(&a, vec![Datum::Int(1), Datum::Int(2)])
-                .unwrap(),
-            0,
-        ),
-        (
-            builder
-                .arrays_overlap(&b, vec![Datum::Int(1), Datum::Int(2)])
-                .unwrap(),
-            2,
-        ),
-    ] {
-        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-        assert_eq!(result.rows.ranges, vec![RowRange::new(offset, offset)]);
-        assert_eq!(
-            result.indexed_coverage,
-            vec![RowRange::new(offset, offset + 1)]
-        );
-    }
+    let probe = Arc::new(QueryIoProbe::default());
+    scanner.query_io_probe = Some(probe.clone());
+    let all = builder
+        .array_contains_all(&a, vec![Datum::Int(1), Datum::Int(2)])
+        .unwrap();
+    let result = scanner.evaluate(&all).await.unwrap().unwrap();
+    assert_eq!(
+        result.rows.ranges,
+        [RowRange::new(0, 0), RowRange::new(6, 6)]
+    );
+    assert_eq!(
+        result.indexed_coverage,
+        [RowRange::new(0, 1), RowRange::new(6, 7)]
+    );
+    // One lookup per split key and one batched lookup for the single-file range.
+    assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 3);
+
+    let contains = builder.array_contains(&a, Datum::Int(1)).unwrap();
+    let single = scanner.evaluate(&contains).await.unwrap().unwrap();
+    assert_eq!(single.rows.ranges, result.rows.ranges);
+    assert_eq!(single.indexed_coverage, result.indexed_coverage);
+
+    let overlap = builder
+        .arrays_overlap(&b, vec![Datum::Int(1), Datum::Int(2)])
+        .unwrap();
+    let result = scanner.evaluate(&overlap).await.unwrap().unwrap();
+    assert_eq!(result.rows.ranges, [RowRange::new(2, 2)]);
+    assert_eq!(result.indexed_coverage, [RowRange::new(2, 3)]);
     let empty = builder.array_contains_all(a, vec![]).unwrap();
     assert!(scanner.evaluate(&empty).await.unwrap().is_none());
 }
