@@ -77,6 +77,7 @@ pub(crate) fn serialize_bitmap_datum(datum: &Datum, data_type: &DataType) -> Vec
 /// Java multivalue indexes store the big-endian child ID followed by the scalar bitmap key.
 pub(super) fn array_child_keys(
     child: &DataField,
+    op: PredicateOperator,
     literals: &[Datum],
 ) -> Option<(DataType, Vec<Datum>)> {
     let DataType::Array(projected) = child.data_type() else {
@@ -84,13 +85,28 @@ pub(super) fn array_child_keys(
     };
     let ty = projected.element_type();
     let mut keys = Vec::with_capacity(literals.len());
+    let mut impossible = false;
     for mut value in literals.iter().cloned() {
-        if !normalize_key_literal(&mut value, ty) {
+        crate::spec::validate_datum_matches_type(&value, ty).ok()?;
+        if matches!(
+            value,
+            Datum::Timestamp { nanos, .. } | Datum::LocalZonedTimestamp { nanos, .. }
+                if !(0..1_000_000).contains(&nanos)
+        ) {
             return None;
+        }
+        if crate::spec::impossible_array_literal(&value, ty)
+            || !normalize_key_literal(&mut value, ty)
+        {
+            impossible = true;
+            continue;
         }
         let mut key = child.id().to_be_bytes().to_vec();
         key.extend(serialize_bitmap_datum(&value, ty));
         keys.push(Datum::Bytes(key));
+    }
+    if impossible && op != PredicateOperator::ArraysOverlap {
+        keys.clear();
     }
     let binary = DataType::Array(ArrayType::new(
         DataType::VarBinary(VarBinaryType::default()),

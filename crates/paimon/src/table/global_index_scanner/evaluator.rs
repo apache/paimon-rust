@@ -577,11 +577,22 @@ impl GlobalIndexScanner {
 
                     // Evaluate non-leaf children concurrently in predicate order.
                     let stream = futures::stream::iter(0..non_leaf_children.len())
-                        .map(|index| self.evaluate(non_leaf_children[index]))
+                        .map(|index| {
+                            let future = self.evaluate(non_leaf_children[index]);
+                            async move { future.await.map(|result| (index, result)) }
+                        })
                         .buffered(self.global_index_thread_num);
                     futures::pin_mut!(stream);
-                    while let Some(result) = stream.try_next().await? {
+                    while let Some((index, result)) = stream.try_next().await? {
                         if let Some(child_result) = result {
+                            if child_result.fully_evaluated
+                                && child_result.rows.is_empty()
+                                && matches!(non_leaf_children[index], Predicate::NestedLeaf { .. })
+                            {
+                                // This conjunct rules out its entire covered range
+                                // even where another child has no index.
+                                return Ok(Some(child_result));
+                            }
                             fully_evaluated &= child_result.fully_evaluated;
                             candidate_ranges.extend(child_result.candidate_ranges);
                             row_ranges = Some(match row_ranges {
@@ -684,18 +695,39 @@ impl GlobalIndexScanner {
         let Some(entries) = self.entries_for_field(field_id) else {
             return Ok(None);
         };
-        let all = op == PredicateOperator::ArrayContainsAll;
-        if all && literals.is_empty() {
+        let DataType::Array(projected) = child.data_type() else {
+            return Ok(None);
+        };
+        let current = self
+            .schema_fields
+            .iter()
+            .find(|field| field.id() == field_id)
+            .and_then(|root| crate::spec::array_child(root, child.id()));
+        if !current.is_some_and(|field| {
+            field
+                .data_type()
+                .equals_ignore_nullable(projected.element_type())
+        }) || (op == PredicateOperator::ArrayContainsAll && literals.is_empty())
+        {
             return Ok(None);
         }
-        let (whole, split) =
-            super::entry::array_child_entries(entries, child.id(), all && literals.len() > 1);
+        let Some((binary, keys)) = array_child_keys(child, op, literals) else {
+            return Ok(None);
+        };
+        // Empty overlap has an exact empty answer in the covered shards.
+        let op = if keys.is_empty() {
+            PredicateOperator::ArraysOverlap
+        } else {
+            op
+        };
+        let (whole, split) = super::entry::array_child_entries(
+            entries,
+            child.id(),
+            op == PredicateOperator::ArrayContainsAll && keys.len() > 1,
+        );
         if whole.is_empty() && split.is_empty() {
             return Ok(None);
         }
-        let Some((binary, keys)) = array_child_keys(child, literals) else {
-            return Ok(None);
-        };
         // Only ranges split by key need a union across files before intersecting keys.
         let mut split_matches: Option<GlobalIndexScanResult> = None;
         if !split.is_empty() {
