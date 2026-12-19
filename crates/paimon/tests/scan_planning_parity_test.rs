@@ -168,7 +168,7 @@ async fn read_column(builder: &ReadBuilder<'_>, plan: &Plan, column: usize) -> V
 }
 
 #[tokio::test]
-async fn append_stats_pruning_then_positions_then_reader_limit() {
+async fn append_stats_pruning_then_positions_then_limit() {
     for row_tracking in [false, true] {
         let schema = Schema::builder()
             .column("id", DataType::Int(IntType::new()))
@@ -183,6 +183,22 @@ async fn append_stats_pruning_then_positions_then_reader_limit() {
         persist_table_schema(&io, path, table.schema()).await;
         for start in [0, 3, 6] {
             append_ids(&table, start, start + 3).await;
+        }
+        for (shard, expected) in [(false, 2), (true, 5)] {
+            let mut builder = table.new_read_builder();
+            builder.with_limit(1);
+            let scan = builder.new_scan();
+            let scan = if shard {
+                scan.with_row_position_shard(1, 2)
+            } else {
+                scan.with_row_position_slice(2, 8)
+            }
+            .unwrap();
+            let plan = scan.plan().await.unwrap();
+            assert_eq!(plan.stats().split_candidates_built, 3);
+            assert!(!plan.stats().limit_early_stopped);
+            assert_eq!(plan.splits().len(), 1);
+            assert_eq!(read_ids(&table, &plan).await, vec![expected]);
         }
         let predicate = PredicateBuilder::new(table.schema().fields())
             .greater_or_equal("id", Datum::Int(3))
