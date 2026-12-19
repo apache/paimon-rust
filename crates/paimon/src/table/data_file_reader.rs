@@ -611,15 +611,18 @@ impl DataFileReader {
                 })
             })
         });
-        let partition_predicate = refs.iter().any(|(_, index)| {
-            table_fields.get(*index).is_some_and(|target| {
-                partition_fields
-                    .iter()
-                    .any(|field| field.id() == target.id())
-                    && !data_schema_fields
+        // A file with `write_cols = None` can still physically omit a partition
+        // column that `missing_file_column` restores from `split.partition()`.
+        // Evaluate partition predicates after reconciliation so format readers
+        // never treat an absent partition column as NULL. Physically present
+        // columns keep their file values, including explicit NULLs.
+        let partition_predicate = refs.iter().any(|(name, index)| {
+            !crate::spec::is_row_tracking_column(name)
+                && table_fields.get(*index).is_some_and(|target| {
+                    partition_fields
                         .iter()
                         .any(|field| field.id() == target.id())
-            })
+                })
         });
         let post_read_filter = evolved_predicate
             || partition_predicate

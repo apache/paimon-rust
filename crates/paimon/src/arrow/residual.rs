@@ -69,13 +69,69 @@ use std::sync::Arc;
 
 mod nested;
 
+/// Only pad fields absent from the physical file. A bad projection must
+/// still trip the residual guard for a column that exists in the file.
+pub(crate) fn missing_scan_fields(
+    scan_fields: &[DataField],
+    mut is_present: impl FnMut(&str) -> bool,
+) -> crate::Result<Vec<arrow_schema::Field>> {
+    let mut missing = Vec::new();
+    for field in scan_fields {
+        if !is_row_tracking_column(field.name()) && !is_present(field.name()) {
+            missing.push(
+                crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?
+                    .with_nullable(true),
+            );
+        }
+    }
+    Ok(missing)
+}
+
+/// Make missing fields visible only during filtering. DataFileReader needs
+/// their absence from the result to restore partition values from the split.
+pub(crate) fn filter_record_batch_with_missing_columns(
+    batch: RecordBatch,
+    predicates: &FilePredicates,
+    scan_fields: &[DataField],
+    missing: &[arrow_schema::Field],
+) -> crate::Result<RecordBatch> {
+    if missing.is_empty() {
+        return filter_record_batch_by_predicates(batch, predicates, scan_fields);
+    }
+
+    let present_columns = batch.num_columns();
+    let padded = pad_missing_columns(batch, missing)?;
+    let filtered = filter_record_batch_by_predicates(padded, predicates, scan_fields)?;
+    filtered
+        .project(&(0..present_columns).collect::<Vec<_>>())
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Failed to project physical columns after filtering: {error}"),
+            source: Some(Box::new(error)),
+        })
+}
+
+fn pad_missing_columns(
+    batch: RecordBatch,
+    missing: &[arrow_schema::Field],
+) -> crate::Result<RecordBatch> {
+    let (schema, mut columns, rows) = batch.into_parts();
+    let mut fields = schema.fields().to_vec();
+    for field in missing {
+        fields.push(Arc::new(field.clone()));
+        columns.push(arrow_array::new_null_array(field.data_type(), rows));
+    }
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| Error::DataInvalid {
+        message: format!("Failed to pad missing columns: {error}"),
+        source: Some(Box::new(error)),
+    })
+}
+
 /// Filter a [`RecordBatch`] to exactly the rows satisfying `predicates`.
 ///
-/// `scan_fields` describes the columns actually present in `batch` (in order);
-/// `predicates.file_fields` describes the full file schema the predicate indices
-/// point into. Each leaf's `file_field` is resolved to a `batch` column via
-/// [`same_data_field`]. When no predicate produces a mask (e.g. empty predicate
-/// list), the batch is returned unchanged.
+/// Predicate indices refer to `predicates.file_fields`. Resolve batch columns
+/// by name since they may be ordered differently from `scan_fields`. When no
+/// predicate produces a mask, the batch is returned unchanged.
 pub(crate) fn filter_record_batch_by_predicates(
     batch: RecordBatch,
     predicates: &FilePredicates,
