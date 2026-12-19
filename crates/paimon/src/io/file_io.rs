@@ -335,6 +335,7 @@ impl PresignTarget {
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
     ) -> crate::Result<opendal::raw::PresignedRequest> {
+        let started = Utc::now();
         let request = self
             .op
             .presign_read_options(
@@ -355,8 +356,10 @@ impl PresignTarget {
                 },
                 _ => err.into(),
             })?;
-        // Anonymous S3 and GCS operators advertise presigning but skip the signer.
-        let (signature, expiry) = match self.op.info().scheme() {
+        // Anonymous operators advertise presigning but skip the signer.
+        let scheme = self.op.info().scheme();
+        let (signature, expiry) = match scheme {
+            "oss" => ("Signature", "Expires"),
             "s3" => ("X-Amz-Signature", "X-Amz-Expires"),
             "gcs" => ("X-Goog-Signature", "X-Goog-Expires"),
             _ => return Ok(request),
@@ -367,9 +370,19 @@ impl PresignTarget {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value)
         };
-        if param(signature).is_none_or(|value| value.is_empty())
-            || param(expiry).and_then(|value| value.parse().ok()) != Some(expires.as_secs())
-        {
+        let valid_expiry = param(expiry)
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|value| {
+                if scheme == "oss" {
+                    // OSS V1 uses Unix seconds. Signing can cross a second boundary.
+                    let earliest = (started + expires).timestamp() as u64;
+                    let latest = (Utc::now() + expires).timestamp() as u64;
+                    (earliest..=latest).contains(&value)
+                } else {
+                    value == expires.as_secs()
+                }
+            });
+        if param(signature).is_none_or(|value| value.is_empty()) || !valid_expiry {
             return Err(Error::IoUnsupported {
                 message: "Storage did not return a signed request with the requested expiry".into(),
             });

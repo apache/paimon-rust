@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -493,6 +494,7 @@ func TestBlobReaderPresign(t *testing.T) {
 	}
 	defer reader.Close()
 	descriptor := blobDescriptorV2("oss://test-bucket/shared.blob", 4, 100)
+	earliest := time.Now().Add(time.Minute).Unix()
 	request, err := reader.PresignBlob(descriptor, 10, 30, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -501,8 +503,12 @@ func TestBlobReaderPresign(t *testing.T) {
 		t.Fatal("incorrect signed range metadata")
 	}
 	u, err := url.Parse(request.URL)
-	if err != nil || u.Host != "test-bucket.oss-cn-shanghai.aliyuncs.com" || u.RawQuery == "" {
+	if err != nil || u.Host != "test-bucket.oss-cn-shanghai.aliyuncs.com" || u.Query().Get("Signature") == "" {
 		t.Fatal("invalid signed URL")
+	}
+	expires, err := strconv.ParseInt(u.Query().Get("Expires"), 10, 64)
+	if err != nil || expires < earliest || expires > time.Now().Add(time.Minute).Unix() {
+		t.Fatal("expected an OSS expiry one minute after signing")
 	}
 	const maxExpiry = 7 * 24 * time.Hour
 	for _, expiry := range []time.Duration{time.Second - 1, maxExpiry + 1, time.Duration(1<<63 - 1)} {

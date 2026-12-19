@@ -868,6 +868,32 @@ mod tests {
 
     #[cfg(feature = "storage-oss")]
     #[tokio::test]
+    async fn presign_rejects_anonymous_oss_provider() {
+        let op = opendal::Operator::new(
+            opendal_service_oss::Oss::default()
+                .bucket("bucket")
+                .endpoint("http://127.0.0.1:1")
+                .skip_signature(),
+        )
+        .unwrap();
+        let io = crate::io::FileIOBuilder::new("memory")
+            .build()
+            .unwrap()
+            .with_provider(Arc::new(PresignProvider(op)));
+        let reader = BlobReader::from_file_io(io);
+        let descriptor = BlobDescriptor::new("oss://bucket/payload".into(), 0, 1).serialize();
+        for seconds in [60, 120] {
+            assert!(matches!(
+                reader
+                    .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(seconds))
+                    .await,
+                Err(Error::IoUnsupported { .. })
+            ));
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
     async fn presign_rejects_dot_segments_in_provider_root() {
         for root in ["a/./b", "a/../b"] {
             let op = opendal::Operator::new(
