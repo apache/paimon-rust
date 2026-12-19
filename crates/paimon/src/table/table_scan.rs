@@ -20,7 +20,7 @@
 //! Reference: [pypaimon.read.table_scan.TableScan](https://github.com/apache/paimon/blob/release-1.3/paimon-python/pypaimon/read/table_scan.py)
 //! and [FullStartingScanner](https://github.com/apache/paimon/blob/release-1.3/paimon-python/pypaimon/read/scanner/full_starting_scanner.py).
 
-use super::bucket_filter::{compute_target_buckets, BucketSelector};
+use super::bucket_filter::{compute_target_buckets, exclude_partition_conjuncts, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
@@ -438,12 +438,6 @@ async fn read_all_manifest_entries(
                         }
                     }
                     if (!data_predicates.is_empty() || !key_predicates.is_empty())
-                        && !super::stats_filter::predicates_reference_unwritten_partitions(
-                            data_predicates,
-                            schema_fields,
-                            partition_fields,
-                            [(entry.file(), schema_fields)],
-                        )
                         && !data_file_matches_predicates_with_key_stats(
                             entry.file(),
                             data_predicates,
@@ -2853,7 +2847,11 @@ impl<'a> PaimonTableScan<'a> {
                 &self.table.schema().trimmed_primary_keys(),
             )
         } else {
-            self.data_predicates.clone()
+            exclude_partition_conjuncts(
+                &self.data_predicates,
+                self.table.schema().fields(),
+                &self.table.schema().partition_fields(),
+            )
         }
     }
 
