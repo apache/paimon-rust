@@ -368,6 +368,31 @@ async fn orc_append_validates_only_the_selected_columns() {
 }
 
 #[tokio::test]
+async fn orc_time_uses_java_integer_milliseconds() {
+    use crate::spec::TimeType;
+    use arrow_array::Time32MillisecondArray;
+
+    let table = table(
+        Schema::builder()
+            .column("clock", DataType::Time(TimeType::new(3).unwrap()))
+            .option("file.format", "orc")
+            .build()
+            .unwrap(),
+    );
+    let times = Time32MillisecondArray::from(vec![Some(0), None, Some(86_399_999)]);
+    let batch = RecordBatch::try_from_iter([("clock", Arc::new(times) as ArrayRef)]).unwrap();
+    let bytes = write_and_commit(&table, &batch).await;
+    let physical = orc_rust::ArrowReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(physical.column(0).data_type(), &ArrowType::Int32);
+    assert_eq!(read(&table).await.column(0), batch.column(0));
+}
+
+#[tokio::test]
 async fn orc_timestamp_units_round_trip_in_one_file() {
     let table = table(
         Schema::builder()
