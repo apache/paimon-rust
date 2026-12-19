@@ -32,7 +32,7 @@ mod row_ranges;
 
 pub(crate) use deletion_vectors::deleted_row_ranges_for_data_evolution_dvs;
 use entry::{validate_fm_file_sets, GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
-pub(super) use row_ranges::intersect_sorted_ranges;
+pub(super) use row_ranges::{intersect_sorted_ranges, IndexRows};
 pub(crate) use row_ranges::{
     search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
     unindexed_ranges_for_indexed_coverage, RowRangeIndex,
@@ -118,6 +118,9 @@ pub(crate) struct GlobalIndexScanner {
     file_io: FileIO,
     table_path: String,
     global_index_thread_num: usize,
+    /// Only ordinary bounded batch scans defer expansion. Search prefilters
+    /// need exactness metadata and always use the original range path.
+    defer_bitmap_ranges: bool,
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
@@ -377,6 +380,7 @@ impl GlobalIndexScanner {
             file_io: file_io.clone(),
             table_path: table_path.trim_end_matches('/').to_string(),
             global_index_thread_num,
+            defer_bitmap_ranges: false,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
             index_context,
@@ -546,7 +550,7 @@ impl GlobalIndexScanner {
         };
         let exact = result.fully_evaluated
             && self.is_exact_predicate(predicate, &result.evaluated_field_ids);
-        Ok(Some((result.row_ranges, exact, result.candidate_ranges)))
+        Ok(Some((result.rows.ranges, exact, result.candidate_ranges)))
     }
 
     /// Coverage of indexes which actually contributed to this evaluation.
@@ -577,7 +581,7 @@ impl GlobalIndexScanner {
         {
             return Ok(None);
         }
-        Ok(Some(result.row_ranges))
+        Ok(Some(result.rows.ranges))
     }
 
     fn is_exact_predicate(
@@ -618,7 +622,7 @@ impl GlobalIndexScanner {
         Ok(self
             .evaluate(predicate)
             .await?
-            .map(|result| result.row_ranges))
+            .map(|result| result.rows.ranges))
     }
 }
 
@@ -645,21 +649,42 @@ pub(crate) struct GlobalIndexEvaluation<'a> {
 pub(crate) async fn evaluate_global_index(
     evaluation: GlobalIndexEvaluation<'_>,
 ) -> Result<Option<Vec<RowRange>>> {
-    evaluate_global_index_impl(evaluation, None).await
+    Ok(evaluate_global_index_impl(evaluation, None, false)
+        .await?
+        .map(|rows| rows.ranges))
 }
 
-pub(crate) async fn evaluate_global_index_with_options(
+pub(super) enum ScalarSelection {
+    Ranges(Vec<RowRange>),
+    FileGroups(IndexRows),
+}
+
+pub(super) async fn evaluate_global_index_with_options(
     evaluation: GlobalIndexEvaluation<'_>,
     options: &HashMap<String, String>,
-) -> Result<Option<Vec<RowRange>>> {
-    evaluate_global_index_impl(evaluation, Some(options)).await
+    limit: usize,
+) -> Result<Option<ScalarSelection>> {
+    let mode = evaluation.search_mode;
+    let Some(rows) = evaluate_global_index_impl(evaluation, Some(options), limit > 0).await? else {
+        return Ok(None);
+    };
+    if limit == 0 {
+        return Ok(Some(ScalarSelection::Ranges(rows.ranges)));
+    }
+    Ok(match rows.try_ranges(limit) {
+        Some(ranges) => Some(ScalarSelection::Ranges(ranges)),
+        // FAST candidates cannot safely prune groups outside index coverage.
+        None if mode == GlobalIndexSearchMode::Fast => None,
+        None => Some(ScalarSelection::FileGroups(rows)),
+    })
 }
 
 async fn evaluate_global_index_impl(
     evaluation: GlobalIndexEvaluation<'_>,
     options: Option<&HashMap<String, String>>,
-) -> Result<Option<Vec<RowRange>>> {
-    let scanner = match GlobalIndexScanner::create_with_fm_options(
+    defer_bitmap_ranges: bool,
+) -> Result<Option<IndexRows>> {
+    let mut scanner = match GlobalIndexScanner::create_with_fm_options(
         evaluation.file_io,
         evaluation.table_path,
         evaluation.global_index_thread_num,
@@ -678,20 +703,21 @@ async fn evaluate_global_index_impl(
         }
         None => return Ok(None),
     };
+    scanner.defer_bitmap_ranges = defer_bitmap_ranges;
     let combined = Predicate::and(evaluation.predicates.to_vec());
 
     let scan_result = match scanner.evaluate(&combined).await? {
         Some(scan_result) => scan_result,
         None => return Ok(None),
     };
-    let mut row_ranges = scan_result.row_ranges;
-    row_ranges.extend(unindexed_ranges_for_indexed_coverage(
+    let mut rows = scan_result.rows;
+    rows.ranges.extend(unindexed_ranges_for_indexed_coverage(
         &scan_result.indexed_coverage,
         evaluation.search_mode,
         evaluation.next_row_id,
         evaluation.data_ranges,
     ));
-    Ok(Some(super::merge_row_ranges(row_ranges)))
+    Ok(Some(rows.merged()))
 }
 
 #[cfg(test)]

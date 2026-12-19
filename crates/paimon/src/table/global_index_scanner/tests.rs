@@ -178,7 +178,8 @@ async fn shared_field_options_control_range_read_fallback() {
             .await
             .unwrap()
             .unwrap()
-            .row_ranges,
+            .rows
+            .ranges,
         vec![RowRange::new(25, 99)]
     );
     let other = Predicate::Leaf {
@@ -981,7 +982,7 @@ async fn test_rectangular_or_keeps_composite_point_lookups_above_interval_limit(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(0, 1)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(0, 1)]);
 
     let at_limit = b
         .is_in("value", (1..=128).map(Datum::Int).collect())
@@ -1000,7 +1001,7 @@ async fn test_rectangular_or_keeps_composite_point_lookups_above_interval_limit(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(0, 1)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(0, 1)]);
 
     // An unrelated composite definition must not disable the scalar-only
     // rectangular rewrite, even when the rectangle exceeds 256 cells.
@@ -1152,7 +1153,7 @@ async fn test_batched_or_all_match_without_index_io() {
     let probe = Arc::new(QueryIoProbe::default());
     scanner.query_io_probe = Some(Arc::clone(&probe));
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(0, 19_999)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(0, 19_999)]);
     assert!(
         !result.fully_evaluated,
         "unindexed residuals still require filtering"
@@ -1571,7 +1572,7 @@ async fn test_btree_equality_skips_redundant_not_null() {
             let probe = Arc::new(QueryIoProbe::default());
             scanner.query_io_probe = Some(probe.clone());
             let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-            assert_eq!(result.row_ranges, expected, "{name}, reverse={reverse}");
+            assert_eq!(result.rows.ranges, expected, "{name}, reverse={reverse}");
             assert_eq!(
                 probe.predicate_queries.load(TestOrdering::SeqCst),
                 queries,
@@ -1703,7 +1704,7 @@ async fn test_bitmap_equality_keeps_not_null_query() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.row_ranges, vec![RowRange::new(105, 106)]);
+        assert_eq!(result.rows.ranges, vec![RowRange::new(105, 106)]);
         assert_eq!(result.indexed_coverage, vec![RowRange::new(100, 109)]);
         assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 2);
     }
@@ -1787,7 +1788,7 @@ async fn test_scalar_optimization_query_counts() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.row_ranges, expected);
+            assert_eq!(result.rows.ranges, expected);
             assert_eq!(
                 (
                     probe.predicate_queries.load(TestOrdering::SeqCst),
@@ -2591,7 +2592,7 @@ async fn test_composite_interval_limit_keeps_suffix_scalar_index() {
         .collect::<RoaringTreemap>();
     assert_eq!(expected.iter().collect::<Vec<_>>(), vec![1, 3]);
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-    assert_eq!(result.row_ranges, bitmap_to_ranges(&expected));
+    assert_eq!(result.rows.ranges, bitmap_to_ranges(&expected));
     assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2]));
     assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 1);
 }
@@ -3756,7 +3757,7 @@ async fn test_multi_field_and_shares_query_concurrency_budget() {
 
         let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
 
-        assert_eq!(result.row_ranges, vec![RowRange::new(25, 25)]);
+        assert_eq!(result.rows.ranges, vec![RowRange::new(25, 25)]);
         assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
         assert_eq!(probe.peak(), expected_peak);
     }
@@ -3818,7 +3819,7 @@ async fn test_or_and_nested_predicates_share_query_budget() {
             scanner.query_io_probe = Some(Arc::clone(&probe));
 
             let result = scanner.evaluate(predicate).await.unwrap().unwrap();
-            assert_eq!(result.row_ranges, vec![RowRange::new(25, 25)]);
+            assert_eq!(result.rows.ranges, vec![RowRange::new(25, 25)]);
             assert_eq!(result.indexed_coverage, vec![RowRange::new(0, 99)]);
             assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
             assert_eq!(probe.peak(), limit);
@@ -3853,7 +3854,7 @@ async fn test_or_reuses_one_btree_reader_for_same_file() {
 
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
     assert_eq!(
-        result.row_ranges,
+        result.rows.ranges,
         [5, 10, 15, 20].map(|row| RowRange::new(row, row)).to_vec()
     );
     assert_eq!(probe.peak(), 1);
@@ -3885,7 +3886,7 @@ async fn test_or_batches_btree_equalities_with_unindexed_residuals() {
 
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
     assert_eq!(
-        result.row_ranges,
+        result.rows.ranges,
         [5, 10, 15, 20].map(|row| RowRange::new(row, row)).to_vec()
     );
     assert_eq!(result.indexed_coverage, vec![RowRange::new(0, 99)]);
@@ -3982,7 +3983,7 @@ async fn test_or_fallback_and_cancel_leave_reader_usable() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(25, 25)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(25, 25)]);
 }
 
 #[tokio::test]
@@ -4036,7 +4037,7 @@ async fn test_or_index_open_error_releases_file_lock_and_budget() {
     .unwrap()
     .unwrap();
     assert_eq!(
-        result.row_ranges,
+        result.rows.ranges,
         vec![RowRange::new(25, 25), RowRange::new(30, 30)]
     );
 }
@@ -4120,7 +4121,7 @@ async fn test_compound_and_preserves_serial_results() {
         for limit in [1, 2, 4] {
             let (scanner, _probe, _tmp) = setup_compound_and_scanner(limit);
             let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-            assert_eq!(result.row_ranges, vec![RowRange::new(35, 35)]);
+            assert_eq!(result.rows.ranges, vec![RowRange::new(35, 35)]);
             assert_eq!(result.indexed_coverage, vec![RowRange::new(30, 99)]);
             assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
         }
@@ -4168,7 +4169,7 @@ async fn test_compound_and_finishes_leaf_groups_before_starting_branches() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(35, 35)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(35, 35)]);
     assert_eq!(result.indexed_coverage, vec![RowRange::new(30, 99)]);
     assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
     assert_eq!(probe.range_queries.load(TestOrdering::SeqCst), 1);
@@ -4187,7 +4188,7 @@ async fn test_compound_and_ignores_unsupported_children_and_keeps_empty_results(
     ]);
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
     assert_eq!(
-        result.row_ranges,
+        result.rows.ranges,
         vec![RowRange::new(35, 35), RowRange::new(55, 55)]
     );
     assert_eq!(result.indexed_coverage, vec![RowRange::new(30, 119)]);
@@ -4207,7 +4208,7 @@ async fn test_compound_and_ignores_unsupported_children_and_keeps_empty_results(
         compound_and_children().remove(1),
     ]);
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-    assert!(result.row_ranges.is_empty());
+    assert!(result.rows.ranges.is_empty());
     assert_eq!(result.indexed_coverage, vec![RowRange::new(30, 99)]);
     assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
     assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 4);
@@ -4236,7 +4237,7 @@ async fn test_compound_and_reuses_one_reader_for_same_file() {
         Predicate::or(vec![int_eq("id", 0, 20), int_eq("id", 0, 30)]),
     ]);
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-    assert_eq!(result.row_ranges, vec![RowRange::new(10, 10)]);
+    assert_eq!(result.rows.ranges, vec![RowRange::new(10, 10)]);
     assert_eq!(result.indexed_coverage, vec![RowRange::new(0, 99)]);
     assert_eq!(result.evaluated_field_ids, HashSet::from([1]));
     assert_eq!(probe.peak(), 1);
@@ -4367,7 +4368,7 @@ async fn test_compound_and_bounds_future_creation_and_releases_cancelled_queries
     .unwrap()
     .unwrap();
     assert_eq!(
-        result.row_ranges,
+        result.rows.ranges,
         vec![RowRange::new(25, 25), RowRange::new(30, 30)]
     );
     assert_eq!(probe.btree_opens.load(TestOrdering::SeqCst), 1);

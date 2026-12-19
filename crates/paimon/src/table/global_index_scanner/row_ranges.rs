@@ -19,30 +19,176 @@
 
 use crate::spec::{FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry};
 use crate::table::{merge_row_ranges, source, RowRange};
-use roaring::RoaringTreemap;
-use std::collections::{HashMap, HashSet};
+use roaring::{RoaringBitmap, RoaringTreemap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Convert a RoaringTreemap to merged RowRanges (already sorted and deduplicated).
-pub(super) fn bitmap_to_ranges(bitmap: &RoaringTreemap) -> Vec<RowRange> {
-    let mut ranges: Vec<RowRange> = Vec::new();
-    // Walk containers/runs instead of every set bit. Adjacent high-32 partitions
-    // must still be joined to preserve the canonical range layout.
-    for (high, low) in bitmap.bitmaps() {
+fn bitmap_runs(bitmap: &RoaringTreemap) -> impl Iterator<Item = RowRange> + '_ {
+    bitmap.bitmaps().flat_map(|(high, low)| {
         let base = u64::from(high) << 32;
         let mut iter = low.iter();
-        while let Some(range) = iter.next_range() {
+        std::iter::from_fn(move || {
+            let range = iter.next_range()?;
             let start = (base | u64::from(*range.start())) as i64;
             let end = (base | u64::from(*range.end())) as i64;
-            if let Some(last) = ranges.last_mut() {
-                if last.to().checked_add(1) == Some(start) {
-                    *last = RowRange::new(last.from(), end);
-                    continue;
-                }
+            Some(RowRange::new(start, end))
+        })
+    })
+}
+
+/// Merge adjacent runs (including across high-32 partitions) before counting.
+fn collect_ranges(runs: impl Iterator<Item = RowRange>, limit: usize) -> Option<Vec<RowRange>> {
+    let mut ranges: Vec<RowRange> = Vec::new();
+    for run in runs {
+        if let Some(last) = ranges.last_mut() {
+            if run.from() <= last.to().saturating_add(1) {
+                *last = RowRange::new(last.from(), last.to().max(run.to()));
+                continue;
             }
-            ranges.push(RowRange::new(start, end));
+        }
+        if ranges.len() == limit {
+            return None;
+        }
+        ranges.push(run);
+    }
+    Some(ranges)
+}
+
+pub(super) fn bitmap_to_ranges(bitmap: &RoaringTreemap) -> Vec<RowRange> {
+    collect_ranges(bitmap_runs(bitmap), usize::MAX).expect("unlimited range collection")
+}
+
+/// Intersect one high-32 partition with its matching shards.
+fn clip_to_shards(key: u32, hits: &RoaringBitmap, shards: &[RowRange]) -> RoaringBitmap {
+    let mut mask = RoaringBitmap::new();
+    let (Some(min), Some(max)) = (hits.min(), hits.max()) else {
+        return mask;
+    };
+    let base = i64::from(key) << 32;
+    let start = base | i64::from(min);
+    let end = base | i64::from(max);
+    let first = shards.partition_point(|r| r.to() < start);
+    for shard in &shards[first..] {
+        let Some(overlap) = shard.intersect_inclusive(start, end) else {
+            break;
+        };
+        if overlap.from() == start && overlap.to() == end {
+            return hits.clone();
+        }
+        let from = overlap.from() as u32;
+        let to = overlap.to() as u32;
+        // A range mask needs one container per 16-bit block. For sparse spans,
+        // copying the hits can be cheaper than allocating containers for gaps.
+        let containers = (to >> 16) - (from >> 16) + 1;
+        if containers > 1 && hits.range_cardinality(from..=to) < u64::from(containers) {
+            mask.extend(hits.range(from..=to));
+        } else {
+            mask.insert_range(from..=to);
         }
     }
-    ranges
+    hits & &mask
+}
+
+/// Bounded scans defer expanding index hits until all predicates and coverage
+/// gaps have been combined. Keep whole shards and gaps as intervals: a single
+/// gap can span billions of row IDs.
+#[derive(Default)]
+pub(in crate::table) struct IndexRows {
+    pub(super) ranges: Vec<RowRange>,
+    bitmap: RoaringTreemap,
+}
+
+impl IndexRows {
+    pub(super) fn add_bitmap(&mut self, bitmap: RoaringTreemap, offset: i64, bounded: bool) {
+        if !bounded {
+            self.ranges.extend(
+                bitmap_to_ranges(&bitmap)
+                    .into_iter()
+                    .map(|r| RowRange::new(offset + r.from(), offset + r.to())),
+            );
+        } else if offset == 0 {
+            self.bitmap |= bitmap;
+        } else {
+            for run in bitmap_runs(&bitmap) {
+                let start = (offset + run.from()) as u64;
+                if run.from() == run.to() {
+                    self.bitmap.insert(start);
+                } else {
+                    self.bitmap.insert_range(start..=(offset + run.to()) as u64);
+                }
+            }
+        }
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.ranges.extend(other.ranges);
+        self.bitmap |= other.bitmap;
+    }
+
+    pub(super) fn merged(mut self) -> Self {
+        self.ranges = merge_row_ranges(self.ranges);
+        self
+    }
+
+    pub(super) fn intersect(self, other: Self) -> Self {
+        if self.ranges.is_empty() && other.ranges.is_empty() {
+            return Self {
+                ranges: Vec::new(),
+                bitmap: self.bitmap & other.bitmap,
+            };
+        }
+
+        // Pair matching high keys so all unions use RoaringBitmap's ordered container merge.
+        let empty = RoaringBitmap::new();
+        let mut partitions = BTreeMap::new();
+        for (key, hits) in self.bitmap.bitmaps() {
+            partitions.insert(key, (hits, &empty));
+        }
+        for (key, hits) in other.bitmap.bitmaps() {
+            partitions.entry(key).or_insert((&empty, &empty)).1 = hits;
+        }
+        let bitmap = RoaringTreemap::from_bitmaps(partitions.into_iter().filter_map(
+            |(key, (left, right))| {
+                let mut result = left & right;
+                for (hits, shards) in [(left, &other.ranges), (right, &self.ranges)] {
+                    let clipped = clip_to_shards(key, hits, shards);
+                    if result.is_empty() {
+                        result = clipped;
+                    } else if !clipped.is_empty() {
+                        result = &result | &clipped;
+                    }
+                }
+                (!result.is_empty()).then_some((key, result))
+            },
+        ));
+        Self {
+            ranges: intersect_sorted_ranges(&self.ranges, &other.ranges),
+            bitmap,
+        }
+    }
+
+    pub(super) fn try_ranges(&self, limit: usize) -> Option<Vec<RowRange>> {
+        let mut intervals = self.ranges.iter().peekable();
+        let mut hits = bitmap_runs(&self.bitmap).peekable();
+        let runs = std::iter::from_fn(|| match (intervals.peek(), hits.peek()) {
+            (Some(a), Some(b)) if a.from() <= b.from() => intervals.next().cloned(),
+            (_, Some(_)) => hits.next(),
+            _ => intervals.next().cloned(),
+        });
+        collect_ranges(runs, limit)
+    }
+
+    pub(in crate::table) fn intersects(&self, from: i64, to: i64) -> bool {
+        if from > to {
+            return false;
+        }
+        let i = self.ranges.partition_point(|r| r.to() < from);
+        self.ranges.get(i).is_some_and(|r| r.from() <= to)
+            || (to >= 0
+                && self
+                    .bitmap
+                    .range_cardinality(from.max(0) as u64..=to as u64)
+                    > 0)
+    }
 }
 
 /// Intersect two sorted range lists using RowRangeIndex for efficient binary search.
@@ -289,4 +435,160 @@ fn lower_bound(sorted: &[i64], target: i64) -> usize {
         }
     }
     left
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersects_handles_reversed_and_negative_bounds() {
+        for bounded in [false, true] {
+            let mut rows = IndexRows::default();
+            rows.add_bitmap([0, 1, 2].into_iter().collect(), 0, bounded);
+            assert!(!rows.intersects(2, 1));
+            assert!(!rows.intersects(-3, -1));
+            assert!(rows.intersects(-1, 0));
+        }
+    }
+
+    #[test]
+    fn range_limit_stops_at_first_disjoint_run_over_budget() {
+        let mut runs = (0..100_000).map(|i| RowRange::new(i * 2, i * 2));
+        assert_eq!(collect_ranges(&mut runs, 2), None);
+        assert_eq!(runs.next(), Some(RowRange::new(6, 6)));
+    }
+
+    #[test]
+    fn bounded_selection_merges_shards_gaps_and_high_keys() {
+        let boundary = 1_i64 << 32;
+        let mut rows = IndexRows::default();
+        rows.add_bitmap([0, 2, 3].into_iter().collect(), boundary - 3, true);
+        rows.add_bitmap([0, 1].into_iter().collect(), boundary, true);
+        assert_eq!(rows.try_ranges(1), None);
+        rows.ranges.push(RowRange::new(boundary - 2, boundary - 2));
+        assert_eq!(
+            rows.try_ranges(1),
+            Some(vec![RowRange::new(boundary - 3, boundary + 1)])
+        );
+    }
+
+    #[test]
+    fn intersect_mixed_shards_before_counting_ranges() {
+        let mut left = IndexRows::default();
+        left.add_bitmap([0, 2, 4, 6].into_iter().collect(), 0, true);
+        left.ranges.push(RowRange::new(10, 15));
+        let mut right = IndexRows::default();
+        right.add_bitmap([0, 8, 12].into_iter().collect(), 0, true);
+        right
+            .ranges
+            .extend([RowRange::new(3, 5), RowRange::new(14, 20)]);
+        let rows = left.intersect(right);
+        assert_eq!(
+            rows.try_ranges(4),
+            Some(vec![
+                RowRange::new(0, 0),
+                RowRange::new(4, 4),
+                RowRange::new(12, 12),
+                RowRange::new(14, 15),
+            ])
+        );
+    }
+
+    #[test]
+    fn mixed_intersection_clips_runs_across_shards_and_high_keys() {
+        let boundary = 1_i64 << 32;
+        let mut hits = IndexRows::default();
+        hits.bitmap
+            .insert_range((boundary - 10) as u64..=(boundary + 4) as u64);
+        hits.bitmap.insert((boundary + 6) as u64);
+        hits.bitmap.insert((boundary + 9) as u64);
+        let mut shards = IndexRows::default();
+        shards.ranges.extend([
+            RowRange::new(0, boundary - 12),
+            RowRange::new(boundary - 8, boundary - 6),
+            RowRange::new(boundary - 2, boundary + 6),
+        ]);
+
+        let rows = hits.intersect(shards);
+        assert!(rows.try_ranges(2).is_none());
+        assert_eq!(
+            rows.try_ranges(3),
+            Some(vec![
+                RowRange::new(boundary - 8, boundary - 6),
+                RowRange::new(boundary - 2, boundary + 4),
+                RowRange::new(boundary + 6, boundary + 6),
+            ])
+        );
+    }
+
+    #[test]
+    fn mixed_intersection_keeps_fully_covered_partitions() {
+        let start = 1_i64 << 32;
+        let mut hits = IndexRows::default();
+        hits.add_bitmap([0, 2, 65_536].into_iter().collect(), start, true);
+        hits.bitmap.insert(i64::MAX as u64);
+        let mut shards = IndexRows::default();
+        shards.ranges.push(RowRange::new(start, start + 65_536));
+        shards.bitmap.insert(i64::MAX as u64);
+
+        let expected = hits.bitmap.clone();
+        assert_eq!(shards.intersect(hits).bitmap, expected);
+    }
+
+    #[test]
+    fn mixed_intersection_clips_dense_hits_and_sparse_gaps() {
+        let mut expected: RoaringBitmap = (0..200_000).step_by(2).collect();
+        let mut hits = expected.clone();
+        let mut shards = vec![RowRange::new(0, 199_999)];
+        assert_eq!(clip_to_shards(0, &hits, &shards), expected);
+        hits.insert(200_000);
+        assert_eq!(clip_to_shards(0, &hits, &shards), expected);
+
+        shards.push(RowRange::new(300_000, i64::from(u32::MAX)));
+        hits.extend([1 << 31, u32::MAX]);
+        expected.extend([1 << 31, u32::MAX]);
+        assert_eq!(clip_to_shards(0, &hits, &shards), expected);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark; no wall-clock assertions"]
+    fn benchmark_mixed_shard_intersection() {
+        use std::time::Instant;
+
+        let shard_rows = 25_000_000;
+        for count in [64, 128, 256] {
+            let mut hits = IndexRows::default();
+            let mut shards = IndexRows::default();
+            for i in 0..count {
+                let start = i * shard_rows;
+                let end = start + shard_rows;
+                hits.bitmap
+                    .extend((start as u64..end as u64).step_by(65_536));
+                if i % 2 == 0 {
+                    shards.ranges.push(RowRange::new(start, end - 1));
+                }
+            }
+            let expected = hits.bitmap.len() / 2;
+            let started = Instant::now();
+            let rows = hits.intersect(shards);
+            eprintln!("shards={count} intersection={:?}", started.elapsed());
+            assert_eq!(rows.bitmap.len(), expected);
+        }
+
+        let expected = RoaringTreemap::from_sorted_iter((0..shard_rows as u64).step_by(2)).unwrap();
+        for extra in [false, true] {
+            let mut hits = IndexRows::default();
+            hits.add_bitmap(expected.clone(), 0, true);
+            if extra {
+                hits.bitmap.insert(shard_rows as u64);
+            }
+            let mut shards = IndexRows::default();
+            shards.ranges.push(RowRange::new(0, shard_rows - 1));
+            let started = Instant::now();
+            let rows = hits.intersect(shards);
+            eprintln!("dense extra={extra} intersection={:?}", started.elapsed());
+            assert_eq!(rows.bitmap, expected);
+        }
+    }
 }
