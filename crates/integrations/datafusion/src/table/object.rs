@@ -18,10 +18,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{
-    new_null_array, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
-    StringViewArray,
-};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType};
@@ -33,7 +29,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
-use paimon::table::{ObjectEntry, ObjectTable};
+use paimon::table::ObjectTable;
 
 use crate::error::to_datafusion_error;
 
@@ -84,7 +80,8 @@ impl PartitionStream for ObjectPartitionStream {
                 .chunks(batch_size)
                 .map(move |chunk| {
                     let entries = chunk.into_iter().collect::<DFResult<Vec<_>>>()?;
-                    object_entries_to_batch(&entries, &projection, &batch_schema)
+                    ObjectTable::entries_to_batch(&entries, &projection, &batch_schema)
+                        .map_err(to_datafusion_error)
                 });
             Ok::<_, DataFusionError>(RecordBatchStreamAdapter::new(schema, Box::pin(batches)))
         };
@@ -144,87 +141,6 @@ impl TableProvider for ObjectTableProvider {
             "Object table '{}' is read-only",
             self.table.identifier().full_name()
         )))
-    }
-}
-
-/// Materialize a native object listing with the same projection as the SQL reader.
-pub fn object_table_batch(
-    entries: &[ObjectEntry],
-    columns: Option<&[String]>,
-) -> DFResult<RecordBatch> {
-    let schema = datafusion_arrow_schema(&ObjectTable::fields(), false)?;
-    let projection: Vec<usize> = match columns {
-        Some(names) => names
-            .iter()
-            .map(|name| schema.index_of(name))
-            .collect::<Result<_, _>>()?,
-        None => (0..schema.fields().len()).collect(),
-    };
-    let projected = Arc::new(schema.project(&projection)?);
-    object_entries_to_batch(entries, &projection, &projected)
-}
-
-fn object_entries_to_batch(
-    entries: &[ObjectEntry],
-    projection: &[usize],
-    schema: &SchemaRef,
-) -> DFResult<RecordBatch> {
-    let columns = projection
-        .iter()
-        .enumerate()
-        .map(|(output_index, source_index)| -> DFResult<ArrayRef> {
-            let data_type = schema.field(output_index).data_type();
-            Ok(match source_index {
-                0 => string_array(entries.iter().map(ObjectEntry::path), data_type),
-                1 => string_array(entries.iter().map(ObjectEntry::name), data_type),
-                2 => Arc::new(Int64Array::from_iter_values(
-                    entries.iter().map(ObjectEntry::length),
-                )),
-                3 => Arc::new(Int64Array::from_iter_values(
-                    entries.iter().map(ObjectEntry::mtime),
-                )),
-                4 => Arc::new(Int64Array::from_iter_values(
-                    entries.iter().map(ObjectEntry::atime),
-                )),
-                5 => owner_array(entries, data_type),
-                index => {
-                    return Err(DataFusionError::Internal(format!(
-                        "Object table projection index {index} is out of range"
-                    )));
-                }
-            })
-        })
-        .collect::<DFResult<Vec<_>>>()?;
-    let options = RecordBatchOptions::new().with_row_count(Some(entries.len()));
-    Ok(RecordBatch::try_new_with_options(
-        Arc::clone(schema),
-        columns,
-        &options,
-    )?)
-}
-
-fn string_array<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-    data_type: &datafusion::arrow::datatypes::DataType,
-) -> ArrayRef {
-    if matches!(data_type, datafusion::arrow::datatypes::DataType::Utf8View) {
-        Arc::new(StringViewArray::from_iter_values(values))
-    } else {
-        Arc::new(StringArray::from_iter_values(values))
-    }
-}
-
-fn owner_array(
-    entries: &[ObjectEntry],
-    data_type: &datafusion::arrow::datatypes::DataType,
-) -> ArrayRef {
-    let owners = entries.iter().map(ObjectEntry::owner).collect::<Vec<_>>();
-    if owners.iter().all(Option::is_none) {
-        new_null_array(data_type, entries.len())
-    } else if matches!(data_type, datafusion::arrow::datatypes::DataType::Utf8View) {
-        Arc::new(StringViewArray::from(owners))
-    } else {
-        Arc::new(StringArray::from(owners))
     }
 }
 

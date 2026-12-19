@@ -16,11 +16,12 @@
 # under the License.
 
 import json
+import pickle
 
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import ObjectTable, PaimonCatalog, Table
+from pypaimon_rust import PaimonCatalog, Table
 
 
 def test_object_table_load_read_and_restore(tmp_path):
@@ -31,32 +32,47 @@ def test_object_table_load_read_and_restore(tmp_path):
         "fields": [], "primaryKeys": [], "partitionKeys": [],
         "options": {"type": "object-table", "path": str(root)}, "comment": "objects",
     }))
-    table = catalog.load_table(("d", "objects"))
-    assert isinstance(table, ObjectTable)
+    table = catalog.get_table(("d", "objects"))
+    assert isinstance(table, Table)
     assert table.location() == str(root)
     schema = table.schema_json()
     assert json.loads(schema)["comment"] == "objects"
+    splits = table.new_read_builder().new_scan().plan().splits()
+    assert len(splits) == 1 and not splits[0].files()
+    splits = pickle.loads(pickle.dumps(splits))
     (root / "nested").mkdir(parents=True)
     (root / "nested" / "a.txt").write_bytes(b"abc")
     (root / "b").write_bytes(b"data")
 
     catalog.drop_table("d.objects")
-    for view in [table, ObjectTable.from_resolved_schema(schema)]:
-        batch = view.read_arrow()
+    for view in [table, Table.from_resolved_schema("memory:/metadata", schema)]:
+        builder = view.new_read_builder()
+        batch, = builder.new_read().read(splits)
         assert isinstance(batch, pa.RecordBatch)
         assert batch.schema.names == ["path", "name", "length", "mtime", "atime", "owner"]
         assert sorted(batch.column("path").to_pylist()) == ["b", "nested/a.txt"]
-        projected = view.read_arrow(projection=["length", "name"], limit=1)
+        builder.with_projection(["length", "name"]).with_limit(1)
+        projected, = builder.new_read().read(splits)
         assert projected.schema.names == ["length", "name"]
         assert projected.num_rows == 1
         assert projected.to_pylist()[0] in [{"length": 3, "name": "a.txt"}, {"length": 4, "name": "b"}]
-        assert view.read_arrow(limit=0).num_rows == 0
+        assert builder.with_limit(0).new_read().read(splits) == []
+        builder.with_projection(["name"]).with_limit(1).with_filter({
+            "method": "equal", "field": "length", "literals": [3],
+        })
+        filtered, = builder.new_read().read(splits)
+        assert filtered.to_pydict() == {"name": ["a.txt"]}
 
-    with pytest.raises(ValueError, match="unknown"):
-        table.read_arrow(projection=["unknown"])
+    with pytest.raises(ValueError, match="(?i)unknown"):
+        table.new_read_builder().with_projection(["unknown"]).new_read().read(splits)
+    with pytest.raises(NotImplementedError, match="object-table"):
+        table.new_batch_write_builder().new_write()
+    assert table.copy({}).location() == str(root)
+    with pytest.raises(NotImplementedError, match="snapshot"):
+        table.copy_with_pinned_snapshot(None).new_read_builder().new_scan().plan()
 
 
-def test_load_table_from_rest_response_restores_object_table_without_refetch(tmp_path):
+def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path):
     catalog = PaimonCatalog({
         "metastore": "rest", "warehouse": "wh", "uri": "http://127.0.0.1:1",
         "token.provider": "bear", "token": "token", "data-token.enabled": "true",
@@ -66,24 +82,17 @@ def test_load_table_from_rest_response_restores_object_table_without_refetch(tmp
         "schema": {"fields": [], "options": {"type": "object-table", "path": "unused"},
                    "partitionKeys": [], "primaryKeys": []},
     })
-    table = catalog.load_table_from_rest_response(
+    table = catalog.table_from_rest_response(
         ("d", "t"), response, initial_data_token=({}, 2**63 - 1),
     )
-    assert isinstance(table, ObjectTable)
-    assert json.loads(table.schema_json())["id"] == 3
-    (tmp_path / "a").write_bytes(b"abc")
-    assert table.read_arrow(projection=["path"]).to_pydict() == {"path": ["a"]}
-    with pytest.raises(NotImplementedError, match="object-table"):
-        catalog.table_from_rest_response(("d", "t"), response)
-
-
-def test_load_table_keeps_regular_table(tmp_path):
-    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
-    catalog.create_database("d")
-    catalog.create_table("d.t", json.dumps({
-        "fields": [{"id": 0, "name": "v", "type": "INT"}],
-        "primaryKeys": [], "partitionKeys": [], "options": {"bucket": "-1"},
-    }))
-    table = catalog.load_table("d.t")
     assert isinstance(table, Table)
-    assert json.loads(table.schema_json()) == json.loads(catalog.get_table("d.t").schema_json())
+    assert json.loads(table.schema_json())["id"] == 3
+    assert table.location() == str(tmp_path)
+    (tmp_path / "a").write_bytes(b"abc")
+    builder = table.new_read_builder().with_projection(["path"])
+    batch, = builder.new_read().read(builder.new_scan().plan().splits())
+    assert batch.to_pydict() == {"path": ["a"]}
+
+    branch_response = dict(json.loads(response), name="t$branch_main")
+    with pytest.raises(NotImplementedError, match="branch"):
+        catalog.table_from_rest_response(("d", "t$branch_main"), json.dumps(branch_response))

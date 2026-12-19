@@ -412,6 +412,26 @@ impl RESTEnv {
         initial_token: Option<RESTToken>,
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<Table> {
+        if response
+            .schema
+            .as_ref()
+            .is_some_and(|schema| CoreOptions::new(schema.options()).is_object_table())
+        {
+            let uuid = response.id.clone();
+            return Self::build_object_table(
+                identifier,
+                response,
+                api,
+                options,
+                data_token_enabled,
+                local_cache,
+                file_io_cache,
+                initial_token,
+                fuse_resolver,
+            )
+            .await
+            .map(|object| Table::from_object_table(object, uuid));
+        }
         let identifier = response_identifier(identifier, &response)?;
         let schema = response.schema.ok_or_else(|| Error::DataInvalid {
             message: format!("Table {} response missing schema", identifier.full_name()),
@@ -514,7 +534,7 @@ impl RESTEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn build_object_table(
+    async fn build_object_table(
         identifier: &Identifier,
         response: crate::api::GetTableResponse,
         api: Arc<RESTApi>,
@@ -526,6 +546,7 @@ impl RESTEnv {
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<ObjectTable> {
         let identifier = response_identifier(identifier, &response)?;
+        ObjectTable::validate_identifier(&identifier)?;
         let schema = response.schema.ok_or_else(|| Error::DataInvalid {
             message: format!("Table {} response missing schema", identifier.full_name()),
             source: None,

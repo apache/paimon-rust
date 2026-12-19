@@ -58,7 +58,7 @@ use paimon::api::{
 };
 use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
 use paimon::common::{CatalogOptions, Options};
-use paimon::spec::Snapshot;
+use paimon::spec::{Snapshot, TableType};
 use paimon::{Error, FileSystemCatalog};
 
 /// Convenience boxed error type for server construction (covers both
@@ -451,6 +451,16 @@ async fn get_table(path: RestPath, Extension(state): Extension<Arc<AppState>>) -
     let (location, table_schema) = match state.catalog.fetch_table_schema(&identifier).await {
         Ok(loaded) => loaded,
         Err(e) => return error_response(e),
+    };
+    let options = table_schema.core_options();
+    let location = if matches!(options.table_type(), Ok(TableType::ObjectTable)) {
+        options
+            .path()
+            .filter(|path| !path.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or(location)
+    } else {
+        location
     };
     let schema = table_schema.to_schema();
 

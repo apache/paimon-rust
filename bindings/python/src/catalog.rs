@@ -27,7 +27,7 @@ use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use paimon::api::rest_api::RESTApi;
 use paimon::api::{CreateFunctionRequest, ListPermissionsRequest, ListPoliciesRequest, PagedList};
 use paimon::catalog::{
-    FileSystemCatalog, Function, Identifier, LoadedTable, ParsedObjectName, RESTCatalog, RESTToken,
+    FileSystemCatalog, Function, Identifier, ParsedObjectName, RESTCatalog, RESTToken,
 };
 use paimon::spec::{Schema, SchemaChange};
 use paimon::{Catalog, CatalogFactory, Options};
@@ -41,7 +41,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
 use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
-use crate::table::{PyObjectTable, PyTable};
+use crate::table::PyTable;
 
 type Properties = HashMap<String, String>;
 type StringPage = (Vec<String>, Option<String>);
@@ -64,23 +64,6 @@ fn encode(value: &impl Serialize) -> PyResult<String> {
 
 fn page<T: Serialize>(result: PagedList<T>) -> PyResult<(String, Option<String>)> {
     Ok((encode(&result.elements)?, result.next_page_token))
-}
-
-fn loaded_table_to_python(
-    py: Python<'_>,
-    identifier: &Identifier,
-    loaded: LoadedTable,
-) -> PyResult<Py<PyAny>> {
-    match loaded {
-        LoadedTable::Paimon(table) => Ok(Py::new(py, PyTable::new(Arc::from(table)))?.into_any()),
-        LoadedTable::Object(inner) => Ok(Py::new(py, PyObjectTable { inner })?.into_any()),
-        LoadedTable::External(metadata) => Err(PyNotImplementedError::new_err(format!(
-            "Table '{}' requires a '{}' engine",
-            identifier.full_name(),
-            metadata.declared()
-        ))),
-        _ => Err(PyNotImplementedError::new_err("Unsupported table type")),
-    }
 }
 
 // PyPaimon leaves the page size to the server for non-positive limits.
@@ -280,13 +263,6 @@ impl PaimonCatalog {
         Ok(PyTable::new(Arc::new(table)))
     }
 
-    /// Load a native table or a read-only object table in one metadata lookup.
-    fn load_table(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let id = catalog_table_identifier(identifier)?;
-        let loaded = execute(py, self.catalog.load_table(&id))?;
-        loaded_table_to_python(py, &id, loaded)
-    }
-
     /// Effective options after applying REST defaults and overrides.
     fn rest_options(&self) -> PyResult<Properties> {
         Ok(self.rest_catalog()?.options().to_map().clone())
@@ -310,25 +286,6 @@ impl PaimonCatalog {
 
     fn get_table_by_id(&self, py: Python<'_>, table_id: &str) -> PyResult<String> {
         encode(&execute(py, self.rest()?.get_table_by_id(table_id))?)
-    }
-
-    /// Restore either supported table type from a captured REST response.
-    #[pyo3(signature = (identifier, response_json, *, initial_data_token=None))]
-    fn load_table_from_rest_response(
-        &self,
-        py: Python<'_>,
-        identifier: &Bound<'_, PyAny>,
-        response_json: &str,
-        initial_data_token: Option<(Properties, i64)>,
-    ) -> PyResult<Py<PyAny>> {
-        let id = catalog_table_identifier(identifier)?;
-        let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
-        let loaded = execute(
-            py,
-            self.catalog
-                .load_table_from_rest_response(&id, decode(response_json)?, token),
-        )?;
-        loaded_table_to_python(py, &id, loaded)
     }
 
     /// Bind a previously resolved REST table without repeating config or get-table.

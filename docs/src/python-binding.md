@@ -67,22 +67,20 @@ table = catalog.get_table("default.my_table")
 
 ### Object tables
 
-`load_table` resolves a catalog entry in one request and returns a `Table` or a
-read-only `ObjectTable`. Object tables list files recursively when `read_arrow`
-is called. The result is a PyArrow record batch. The limit stops the listing
-after the requested number of files.
+`get_table` returns a read-only `Table` for object tables. Planning captures
+one directory split. Reading lists the files and yields PyArrow batches with
+the requested metadata columns.
 
 ```python
-from pypaimon_rust import ObjectTable
-
-objects = catalog.load_table("default.objects")
-if isinstance(objects, ObjectTable):
-    batch = objects.read_arrow(projection=["path", "length"], limit=10)
+objects = catalog.get_table("default.objects")
+builder = objects.new_read_builder().with_projection(["path", "length"]).with_limit(10)
+splits = builder.new_scan().plan().splits()
+batches = builder.new_read().read(splits)
 ```
 
-`load_table_from_rest_response` restores either table type from a captured REST
-response. For a filesystem object table, pass its `schema_json()` and the
-original storage options to `ObjectTable.from_resolved_schema`.
+`table_from_rest_response` restores an object table from its captured REST
+response. `Table.from_resolved_schema` restores a filesystem object table from
+its location, `schema_json()` and storage options.
 
 ### Alibaba Cloud OSS
 

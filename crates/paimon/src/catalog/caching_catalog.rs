@@ -49,15 +49,6 @@ impl CachingCatalog {
     pub fn invalidate_all(&self) {
         self.tags.invalidate_all();
     }
-
-    fn attach_tag_cache(&self, table: LoadedTable) -> LoadedTable {
-        match table {
-            LoadedTable::Paimon(table) => {
-                LoadedTable::Paimon(Box::new((*table).with_tag_cache(Some(self.tags.clone()))))
-            }
-            other => other,
-        }
-    }
 }
 
 #[async_trait]
@@ -125,23 +116,13 @@ impl Catalog for CachingCatalog {
     }
 
     async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
-        self.wrapped
-            .load_table(identifier)
-            .await
-            .map(|table| self.attach_tag_cache(table))
-    }
-
-    #[cfg(feature = "internal-api")]
-    async fn load_table_from_rest_response(
-        &self,
-        identifier: &Identifier,
-        response: crate::api::GetTableResponse,
-        token: Option<super::RESTToken>,
-    ) -> Result<LoadedTable> {
-        self.wrapped
-            .load_table_from_rest_response(identifier, response, token)
-            .await
-            .map(|table| self.attach_tag_cache(table))
+        let loaded = self.wrapped.load_table(identifier).await?;
+        Ok(match loaded {
+            LoadedTable::Paimon(table) => {
+                LoadedTable::Paimon(Box::new((*table).with_tag_cache(Some(self.tags.clone()))))
+            }
+            other => other,
+        })
     }
 
     async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {

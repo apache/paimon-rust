@@ -314,9 +314,17 @@ impl FileSystemCatalog {
         table_path: String,
         schema: TableSchema,
     ) -> Result<Table> {
-        // Fail closed: constructed as Paimon, raw `get_table` paths (writes,
-        // procedures, time travel) would misread it.
-        let declared = CoreOptions::new(schema.options()).table_type()?;
+        let options = schema.core_options();
+        let declared = options.table_type()?;
+        let parsed = identifier.parsed_object_name()?;
+        if options.is_object_table() {
+            return self.table_from_resolved_schema(
+                identifier.clone(),
+                table_path,
+                schema,
+                parsed.branch_or_default(),
+            );
+        }
         if declared.requires_table_engine() {
             return Err(Error::Unsupported {
                 message: format!(
@@ -327,7 +335,6 @@ impl FileSystemCatalog {
             });
         }
 
-        let parsed = identifier.parsed_object_name()?;
         if let Some(branch) = parsed.branch() {
             return self.table_from_resolved_schema(
                 Identifier::new(identifier.database(), parsed.table()),
@@ -355,20 +362,28 @@ impl FileSystemCatalog {
         schema: TableSchema,
         branch: impl Into<String>,
     ) -> Result<Table> {
+        let options = schema.core_options();
+        let file_io = if options.is_object_table() {
+            let object_path = options
+                .path()
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(&location);
+            self.build_file_io(object_path)?
+        } else {
+            self.file_io.clone()
+        };
         Ok(
-            Table::from_resolved_schema(
-                self.file_io.clone(),
-                identifier,
-                location,
-                schema,
-                branch,
-            )?
-            .with_filesystem_catalog(self),
+            Table::from_resolved_schema(file_io, identifier, location, schema, branch)?
+                .with_filesystem_catalog(self),
         )
     }
 
     async fn table_for_branch_change(&self, identifier: &Identifier) -> Result<Table> {
         let table = self.get_table(identifier).await?;
+        table
+            .schema()
+            .core_options()
+            .ensure_type_paimon_served(&identifier.full_name())?;
         if table.is_format_table() {
             return Err(Error::Unsupported {
                 message: "Format tables do not support branches.".into(),
@@ -525,20 +540,7 @@ impl Catalog for FileSystemCatalog {
         let (table_path, schema) = self.fetch_table_schema(identifier).await?;
         let options = CoreOptions::new(schema.options());
         let declared = options.table_type()?;
-        if declared == crate::spec::TableType::ObjectTable {
-            let object_path = options
-                .path()
-                .filter(|path| !path.trim().is_empty())
-                .unwrap_or(&table_path);
-            return ObjectTable::try_new_with_default_location(
-                self.build_file_io(object_path)?,
-                identifier.clone(),
-                &schema,
-                Some(&table_path),
-            )
-            .map(crate::catalog::LoadedTable::Object);
-        }
-        if declared.requires_table_engine() {
+        if declared.requires_table_engine() && declared != crate::spec::TableType::ObjectTable {
             return crate::catalog::LoadedTable::external_with_fields(
                 declared,
                 schema.fields().to_vec(),
@@ -547,7 +549,7 @@ impl Catalog for FileSystemCatalog {
             );
         }
         self.build_table(identifier, table_path, schema)
-            .map(|table| crate::catalog::LoadedTable::Paimon(Box::new(table)))
+            .map(Table::into_loaded_table)
     }
 
     async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {
@@ -879,6 +881,10 @@ impl Catalog for FileSystemCatalog {
 
     async fn list_branches(&self, identifier: &Identifier) -> Result<Vec<String>> {
         let table = self.get_table(identifier).await?;
+        table
+            .schema()
+            .core_options()
+            .ensure_type_paimon_served(&identifier.full_name())?;
         BranchManager::new(self.file_io.clone(), table.location().to_string())
             .list_all()
             .await
@@ -2872,6 +2878,26 @@ mod tests {
             table.schema().core_options().path(),
             Some(table_path.as_str())
         );
+
+        let table = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(table.schema().fields(), ObjectTable::fields());
+        assert_eq!(table.location(), table_path);
+        assert!(matches!(
+            table.snapshot_manager().get_latest_snapshot().await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            table.tag_manager().list_all_names().await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            catalog.list_branches(&identifier).await,
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            table.new_stream_scan(),
+            Err(Error::Unsupported { .. })
+        ));
     }
 
     #[tokio::test]
@@ -2964,28 +2990,23 @@ mod tests {
             .await
             .unwrap();
 
-        for (name, declared) in [("obj_t", "object-table"), ("lance_t", "lance-table")] {
-            let schema = Schema::builder()
-                .column(
-                    "id",
-                    crate::spec::DataType::Int(crate::spec::IntType::new()),
-                )
-                .option("type", declared)
-                .build()
-                .unwrap();
-            let identifier = Identifier::new("db1", name);
-            catalog
-                .create_table(&identifier, schema, false)
-                .await
-                .unwrap();
+        let schema = Schema::builder()
+            .column(
+                "id",
+                crate::spec::DataType::Int(crate::spec::IntType::new()),
+            )
+            .option("type", "lance-table")
+            .build()
+            .unwrap();
+        let identifier = Identifier::new("db1", "lance_t");
+        catalog
+            .create_table(&identifier, schema, false)
+            .await
+            .unwrap();
 
-            let err = catalog.get_table(&identifier).await.unwrap_err();
-            assert!(
-                matches!(err, Error::Unsupported { ref message }
-                    if message.contains("cannot be read as a Paimon table")),
-                "{declared}: {err:?}"
-            );
-        }
+        let err = catalog.get_table(&identifier).await.unwrap_err();
+        assert!(matches!(err, Error::Unsupported { ref message }
+            if message.contains("cannot be read as a Paimon table")));
     }
 
     #[tokio::test]

@@ -125,46 +125,7 @@ impl RESTCatalog {
         self.data_token_enabled
     }
 
-    async fn build_loaded_table(
-        &self,
-        identifier: &Identifier,
-        response: GetTableResponse,
-        token: Option<super::RESTToken>,
-    ) -> Result<LoadedTable> {
-        identifier.validate()?;
-        if let Some(schema) = response.schema.as_ref() {
-            let options = CoreOptions::new(schema.options());
-            let declared = options.table_type()?;
-            if declared == TableType::ObjectTable {
-                return RESTEnv::build_object_table(
-                    identifier,
-                    response,
-                    self.api.clone(),
-                    self.options.clone(),
-                    self.data_token_enabled,
-                    self.local_cache.clone(),
-                    self.file_io_cache.clone(),
-                    token,
-                    self.fuse_resolver.clone(),
-                )
-                .await
-                .map(LoadedTable::Object);
-            }
-            if declared.requires_table_engine() {
-                return LoadedTable::external_with_fields(
-                    declared,
-                    schema.fields().to_vec(),
-                    &options,
-                    &identifier.full_name(),
-                );
-            }
-        }
-        self.build_paimon_table(identifier, response, token)
-            .await
-            .map(|table| LoadedTable::Paimon(Box::new(table)))
-    }
-
-    async fn build_paimon_table(
+    async fn build_table_from_response(
         &self,
         identifier: &Identifier,
         response: GetTableResponse,
@@ -397,22 +358,28 @@ impl Catalog for RESTCatalog {
         token: Option<super::RESTToken>,
     ) -> Result<Table> {
         identifier.validate()?;
-        self.build_paimon_table(identifier, response, token).await
-    }
-
-    #[cfg(feature = "internal-api")]
-    async fn load_table_from_rest_response(
-        &self,
-        identifier: &Identifier,
-        response: GetTableResponse,
-        token: Option<super::RESTToken>,
-    ) -> Result<LoadedTable> {
-        self.build_loaded_table(identifier, response, token).await
+        self.build_table_from_response(identifier, response, token)
+            .await
     }
 
     async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
+        identifier.validate()?;
         let response = RESTEnv::fetch_table_response(identifier, &self.api).await?;
-        self.build_loaded_table(identifier, response, None).await
+        if let Some(schema) = response.schema.as_ref() {
+            let options = CoreOptions::new(schema.options());
+            let declared = options.table_type()?;
+            if declared.requires_table_engine() && declared != TableType::ObjectTable {
+                return LoadedTable::external_with_fields(
+                    declared,
+                    schema.fields().to_vec(),
+                    &options,
+                    &identifier.full_name(),
+                );
+            }
+        }
+        self.build_table_from_response(identifier, response, None)
+            .await
+            .map(Table::into_loaded_table)
     }
 
     async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {

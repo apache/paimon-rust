@@ -18,11 +18,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::pyarrow::ToPyArrow;
-use futures::TryStreamExt;
 use paimon::catalog::{Identifier, RESTToken};
 use paimon::io::FileIO;
-use paimon::spec::TableSchema;
+use paimon::spec::{TableSchema, TableType};
 use paimon::Options;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
@@ -32,74 +30,13 @@ use pyo3::types::PyDict;
 use crate::catalog::{execute, resolved_table_identifier};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
-use crate::error::{df_to_py_err, to_py_err};
+use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
 use crate::schema::PyTableSchema;
 use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
-
-/// Read-only file metadata. Opening an object table does not list its directories.
-#[pyclass(name = "ObjectTable", module = "pypaimon_rust")]
-pub struct PyObjectTable {
-    pub(crate) inner: paimon::table::ObjectTable,
-}
-
-#[pymethods]
-impl PyObjectTable {
-    #[staticmethod]
-    #[pyo3(signature = (schema_json, *, options=None))]
-    fn from_resolved_schema(
-        schema_json: &str,
-        options: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
-        let schema: TableSchema = serde_json::from_str(schema_json)
-            .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let core_options = schema.core_options();
-        let path = core_options
-            .path()
-            .ok_or_else(|| PyValueError::new_err("Object table requires a path"))?;
-        let io = PyTable::path_file_io(path, options)?;
-        let inner =
-            paimon::table::ObjectTable::try_new(io, Identifier::new("default", "table"), &schema)
-                .map_err(to_py_err)?;
-        Ok(Self { inner })
-    }
-
-    fn location(&self) -> &str {
-        self.inner.location()
-    }
-
-    fn schema_json(&self) -> PyResult<String> {
-        serde_json::to_string(self.inner.schema())
-            .map_err(|err| PyValueError::new_err(err.to_string()))
-    }
-
-    /// Recursively enumerate files in listing order, stopping at the requested limit.
-    #[pyo3(signature = (*, projection=None, limit=None))]
-    fn read_arrow(
-        &self,
-        py: Python<'_>,
-        projection: Option<Vec<String>>,
-        limit: Option<usize>,
-    ) -> PyResult<Py<PyAny>> {
-        let batch = py.detach(|| {
-            let entries = runtime()
-                .block_on(async {
-                    self.inner
-                        .stream_objects(limit)
-                        .await?
-                        .try_collect::<Vec<_>>()
-                        .await
-                })
-                .map_err(to_py_err)?;
-            paimon_datafusion::object_table_batch(&entries, projection.as_deref())
-                .map_err(df_to_py_err)
-        })?;
-        Ok(batch.to_pyarrow(py)?.unbind())
-    }
-}
 
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
@@ -121,6 +58,21 @@ impl PyTable {
         FileIO::from_path(location)
             .and_then(|builder| builder.with_props(properties).build())
             .map_err(to_py_err)
+    }
+
+    fn resolved_file_io_path<'a>(schema: &'a TableSchema, location: &'a str) -> &'a str {
+        if matches!(
+            schema.core_options().table_type(),
+            Ok(TableType::ObjectTable)
+        ) {
+            return schema
+                .options()
+                .get("path")
+                .map(String::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(location);
+        }
+        location
     }
 
     fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
@@ -192,6 +144,12 @@ impl PyTable {
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
             .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
+        let io_path = Self::resolved_file_io_path(&schema, &location);
+        let file_io = if io_path != location {
+            Self::path_file_io(io_path, options)?
+        } else {
+            file_io
+        };
         let table = paimon::table::Table::from_resolved_schema(
             file_io,
             Identifier::new("default", "table"),
@@ -223,7 +181,8 @@ impl PyTable {
             resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let file_io = Self::path_file_io(&location, options)?;
+        let io_path = Self::resolved_file_io_path(&schema, &location);
+        let file_io = Self::path_file_io(io_path, options)?;
         let table = paimon::table::Table::from_resolved_schema(
             file_io, identifier, location, schema, branch,
         )

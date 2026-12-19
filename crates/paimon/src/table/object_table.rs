@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use crate::catalog::Identifier;
-use crate::io::FileIO;
+use crate::io::{FileIO, FileIOProvider};
 use crate::spec::{
     BigIntType, CoreOptions, DataField, DataType, Schema, TableSchema, TableType, VarCharType,
     PATH_OPTION,
@@ -73,6 +73,19 @@ pub struct ObjectTable {
     schema: Arc<TableSchema>,
 }
 
+/// Keep generic file-store managers away from the object directory.
+#[derive(Debug)]
+struct ObjectTableMetadata;
+
+#[async_trait::async_trait]
+impl FileIOProvider for ObjectTableMetadata {
+    async fn create(&self, _path: &str) -> Result<(opendal::Operator, String)> {
+        Err(Error::Unsupported {
+            message: "Object tables do not have file-store metadata".into(),
+        })
+    }
+}
+
 impl ObjectTable {
     pub(crate) fn normalize_creation(schema: &Schema, default_location: &str) -> Result<Schema> {
         let mut options = schema.options().clone();
@@ -100,12 +113,22 @@ impl ObjectTable {
         Self::try_new_with_default_location(file_io, identifier, schema, None)
     }
 
+    pub(super) fn validate_identifier(identifier: &Identifier) -> Result<()> {
+        if identifier.parsed_object_name()?.branch().is_some() {
+            return Err(Error::Unsupported {
+                message: "Object tables do not support branch reads".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_new_with_default_location(
         file_io: FileIO,
         identifier: Identifier,
         schema: &TableSchema,
         default_location: Option<&str>,
     ) -> Result<Self> {
+        Self::validate_identifier(&identifier)?;
         let options = CoreOptions::new(schema.options());
         if options.table_type()? != TableType::ObjectTable {
             return Err(Error::Unsupported {
@@ -146,6 +169,12 @@ impl ObjectTable {
 
     pub fn file_io(&self) -> &FileIO {
         &self.file_io
+    }
+
+    pub(super) fn metadata_file_io(&self) -> FileIO {
+        self.file_io
+            .clone()
+            .with_internal_provider(Arc::new(ObjectTableMetadata), false)
     }
 
     pub fn location(&self) -> &str {

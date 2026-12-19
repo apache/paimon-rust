@@ -117,6 +117,6 @@ pub use physical_plan::PaimonTableScan;
 pub use procedures::execute_procedure;
 pub use relation_planner::PaimonRelationPlanner;
 pub use sql_context::{SQLContext, SQLContextBuilder};
-pub use table::{object_table_batch, PaimonTableProvider};
+pub use table::PaimonTableProvider;
 pub use variant_functions::register_variant_functions;
 pub use vector_search::{register_vector_search, VectorSearchFunction};

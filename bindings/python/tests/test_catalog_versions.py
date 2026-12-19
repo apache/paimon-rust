@@ -350,16 +350,13 @@ def test_catalog_reuses_one_rest_response(transport, tmp_path, options):
                            primaryKeys=[], options=options))
     response = catalog.get_table_response(("db", "t"))
     assert json.loads(response)["owner"] == "owner"
-    for restore in (catalog.table_from_rest_response, catalog.load_table_from_rest_response):
-        table = restore(("db", "t"), response)
-        assert isinstance(table, Table)
-        assert table.uuid() == "uuid"
-        assert json.loads(table.schema_json())["id"] == 7
+    table = catalog.table_from_rest_response(("db", "t"), response)
+    assert isinstance(table, Table)
+    assert table.uuid() == "uuid"
+    assert json.loads(table.schema_json())["id"] == 7
     assert len(server.requests) == 1
     with pytest.raises(ValueError):
         catalog.table_from_rest_response("db.other", response)
-    with pytest.raises(ValueError):
-        catalog.load_table_from_rest_response("db.other", response)
     assert len(server.requests) == 1
     assert json.loads(catalog.get_table_by_id("u/+~"))["id"] == "uuid"
     assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
