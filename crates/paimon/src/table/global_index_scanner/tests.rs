@@ -2413,6 +2413,98 @@ async fn test_missing_global_index_meta_returns_error() {
 }
 
 #[tokio::test]
+async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
+    use crate::spec::{ArrayType, IntType, PredicateBuilder, RowType, VarBinaryType};
+    let int = DataType::Int(IntType::new());
+    let row = DataType::Row(RowType::new(vec![
+        DataField::new(2, "a".into(), int.clone()),
+        DataField::new(3, "b".into(), int),
+    ]));
+    let fields = [DataField::new(
+        1,
+        "items".into(),
+        DataType::Array(ArrayType::new(row)),
+    )];
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/array-row";
+    let mut entries = Vec::new();
+    // Two key files for a on rows 0..1, then a shard indexing only b on rows 2..3.
+    for (id, value, start) in [(2i32, 1i32, 0), (2, 2, 0), (3, 1, 2)] {
+        let name = format!("{id}-{value}.index");
+        let output = VecFileWrite::new();
+        let mut writer = BitmapGlobalIndexWriter::new(
+            Box::new(output.clone()),
+            1,
+            BlockCompressionType::None,
+            make_bitmap_key_comparator(&DataType::VarBinary(VarBinaryType::default())),
+        );
+        let key = [id.to_be_bytes(), value.to_le_bytes()].concat();
+        writer.write(Some(&key), 0).unwrap();
+        let result = writer.finish().await.unwrap();
+        let bytes = output.to_vec();
+        let mut entry = make_global_index_entry_with_type(
+            MULTIVALUE_GLOBAL_INDEX_TYPE,
+            &name,
+            1,
+            start,
+            start + 1,
+            &result.meta,
+        );
+        entry.index_file.file_size = bytes.len() as i64;
+        io.new_output(&format!("{path}/index/{name}"))
+            .unwrap()
+            .write(bytes.into())
+            .await
+            .unwrap();
+        let meta = entry.index_file.global_index_meta.as_mut().unwrap();
+        let mut header = [1i32, 1, id]
+            .into_iter()
+            .flat_map(i32::to_be_bytes)
+            .collect::<Vec<_>>();
+        header.extend(meta.index_meta.take().unwrap());
+        meta.index_meta = Some(header);
+        entries.push(entry);
+    }
+    // Files with conflicting child coverage cannot establish coverage for either child.
+    for mut entry in [entries[0].clone(), entries[2].clone()] {
+        let meta = entry.index_file.global_index_meta.as_mut().unwrap();
+        meta.row_range_start = 4;
+        meta.row_range_end = 5;
+        entries.push(entry);
+    }
+    let scanner = GlobalIndexScanner::create(&io, path, 2, 0, 0, &entries, &fields)
+        .unwrap()
+        .unwrap();
+    let builder = PredicateBuilder::new(&fields);
+    let a = builder.nested_field("items", &["a"]).unwrap();
+    let b = builder.nested_field("items", &["b"]).unwrap();
+    for (predicate, offset) in [
+        (builder.array_contains(&a, Datum::Int(1)).unwrap(), 0),
+        (
+            builder
+                .array_contains_all(&a, vec![Datum::Int(1), Datum::Int(2)])
+                .unwrap(),
+            0,
+        ),
+        (
+            builder
+                .arrays_overlap(&b, vec![Datum::Int(1), Datum::Int(2)])
+                .unwrap(),
+            2,
+        ),
+    ] {
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert_eq!(result.rows.ranges, vec![RowRange::new(offset, offset)]);
+        assert_eq!(
+            result.indexed_coverage,
+            vec![RowRange::new(offset, offset + 1)]
+        );
+    }
+    let empty = builder.array_contains_all(a, vec![]).unwrap();
+    assert!(scanner.evaluate(&empty).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_evaluate_java_bitmap_golden_index_eq_and_null() {
     let data_type = DataType::VarChar(crate::spec::VarCharType::string_type());
     let (file_io, table_path, file_name, meta, tmp) = setup_java_bitmap_testdata_table();

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Exact nested ROW predicates. Metadata pruning must never interpret the
+//! Exact nested ROW and ARRAY<ROW> predicates. Metadata pruning must never interpret the
 //! enclosing ROW's statistics as statistics of a descendant.
 
 use crate::spec::{DataField, DataType, Datum, PredicateOperator};
@@ -100,6 +100,35 @@ fn descend<'a>(
     path: &'a [DataField],
     target: &arrow_schema::DataType,
 ) -> Result<ArrayRef> {
+    // Project the flattened ROW values while preserving list offsets and parent nulls.
+    if let DataType::Array(array) = source_type {
+        let list = values
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .ok_or_else(|| invalid("Array field predicate requires a list of rows"))?;
+        let arrow_schema::DataType::List(field) = target else {
+            return Err(invalid("Array field predicate must project a list"));
+        };
+        let child = descend(
+            list.values().clone(),
+            array.element_type(),
+            path,
+            field.data_type(),
+        )?;
+        let field = field
+            .as_ref()
+            .clone()
+            .with_data_type(child.data_type().clone())
+            .with_nullable(true);
+        return arrow_array::ListArray::try_new(
+            field.into(),
+            list.offsets().clone(),
+            child,
+            list.nulls().cloned(),
+        )
+        .map(|list| std::sync::Arc::new(list) as ArrayRef)
+        .map_err(|e| invalid(e.to_string()));
+    }
     let mut nulls = None;
     let len = values.len();
     for expected in path {
@@ -206,6 +235,49 @@ mod tests {
             .values()
             .iter()
             .collect()
+    }
+
+    #[test]
+    fn array_row_membership_preserves_offsets_and_nulls() {
+        use crate::spec::ArrayType;
+        use arrow_array::ListArray;
+        use arrow_buffer::OffsetBuffer;
+        let ty = DataType::Row(RowType::new(vec![int(2, "key")]));
+        let fields = [DataField::new(
+            1,
+            "items".into(),
+            DataType::Array(ArrayType::new(ty)),
+        )];
+        let ArrowType::List(element) =
+            crate::arrow::paimon_type_to_arrow(fields[0].data_type()).unwrap()
+        else {
+            unreachable!()
+        };
+        let ArrowType::Struct(children) = element.data_type() else {
+            unreachable!()
+        };
+        let rows = StructArray::new(
+            children.clone(),
+            vec![Arc::new(Int32Array::from(vec![9, 1, 2, 1, 1]))],
+            Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        let lists = ListArray::new(
+            element,
+            OffsetBuffer::new(vec![0, 1, 3, 4, 5, 5].into()),
+            Arc::new(rows),
+            Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        let batch = batch(&fields, vec![Arc::new(lists)]).slice(1, 4);
+        let b = PredicateBuilder::new(&fields);
+        let key = b.nested_field("items", &["key"]).unwrap();
+        let contains = b.array_contains(&key, Datum::Int(1)).unwrap();
+        contains.validate_nested_fields(&fields).unwrap();
+        assert_eq!(
+            mask(&batch, &contains, &fields),
+            [true, false, false, false]
+        );
+        let all = b.array_contains_all(&key, vec![]).unwrap();
+        assert_eq!(mask(&batch, &all, &fields), [true, true, false, true]);
     }
 
     #[test]

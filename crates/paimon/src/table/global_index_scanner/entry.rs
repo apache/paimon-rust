@@ -48,19 +48,71 @@ impl GlobalIndexEntry {
 
 pub(super) fn sorted_entry_meta(entry: &GlobalIndexEntry) -> &BTreeIndexMeta {
     match &entry.meta {
-        GlobalIndexEntryMeta::Sorted(meta) => meta,
+        GlobalIndexEntryMeta::Sorted(meta) | GlobalIndexEntryMeta::ArrayRow(_, meta) => meta,
         _ => unreachable!("expected sorted index metadata"),
     }
 }
 
 pub(super) enum GlobalIndexEntryMeta {
     Sorted(BTreeIndexMeta),
+    ArrayRow(Vec<i32>, BTreeIndexMeta),
     RTree(crate::rtree::RTreeFileMeta, crate::rtree::Metadata),
     FM {
         bytes: Vec<u8>,
         first_row_id: u64,
         row_count: u64,
     },
+}
+
+/// Java MultiValueIndexFileMeta prefixes sorted bounds with big-endian
+/// version, child count and field IDs. Coverage belongs to the file, not the table options.
+pub(super) fn array_row_meta(file: &str, bytes: &[u8]) -> Result<GlobalIndexEntryMeta> {
+    let invalid = || Error::DataInvalid {
+        message: format!("Invalid ARRAY<ROW> multivalue metadata for '{file}'"),
+        source: None,
+    };
+    let mut words = bytes
+        .chunks_exact(4)
+        .map(|b| i32::from_be_bytes(b.try_into().unwrap()));
+    if words.next() != Some(1) {
+        return Err(invalid());
+    }
+    let count = words.next().filter(|n| *n > 0).ok_or_else(invalid)? as usize;
+    if count > words.len() {
+        return Err(invalid());
+    }
+    let ids = words.take(count).collect();
+    let bounds = super::sorted_file_meta(file, &bytes[8 + 4 * count..])?;
+    Ok(GlobalIndexEntryMeta::ArrayRow(ids, bounds))
+}
+
+pub(super) fn array_child_entries(
+    entries: &[GlobalIndexEntry],
+    child_id: i32,
+) -> (Vec<&GlobalIndexEntry>, bool) {
+    // Every key file for a source range must cover the same child.
+    let range = |e: &GlobalIndexEntry| (e.row_range_start, e.row_range_end);
+    let mut covered = HashMap::new();
+    let mut split_keys = false;
+    for entry in entries {
+        if let GlobalIndexEntryMeta::ArrayRow(ids, _) = &entry.meta {
+            let has_child = ids.contains(&child_id);
+            covered
+                .entry(range(entry))
+                .and_modify(|all| {
+                    split_keys = true;
+                    *all &= has_child;
+                })
+                .or_insert(has_child);
+        }
+    }
+    let entries = entries
+        .iter()
+        .filter(|e| {
+            e.index_type == GlobalIndexFileKind::Multivalue && covered.get(&range(e)) == Some(&true)
+        })
+        .collect::<Vec<_>>();
+    (entries, split_keys)
 }
 
 struct FMFileRowRange<'a> {
