@@ -24,8 +24,8 @@ mod common;
 use paimon_datafusion::SQLContext;
 
 use common::{
-    assert_sql_error, collect_three_ints, create_sql_context, create_test_env, dml_count, exec,
-    query_int_str_int, setup_sql_context,
+    assert_sql_error, collect_id_value, collect_three_ints, create_sql_context, create_test_env,
+    dml_count, exec, query_int_str_int, setup_sql_context,
 };
 
 // ======================= Helpers =======================
@@ -208,6 +208,40 @@ async fn test_update_rejects_nested_and_invalid_assignment_targets_before_writin
         let rows = ctx.sql(select).await.unwrap().collect().await.unwrap();
         assert_eq!(collect_three_ints(&rows), vec![(11, 20, 30)]);
     }
+}
+
+#[tokio::test]
+async fn test_update_assignment_qualifier_matches_resolved_catalog() {
+    let (_lower_dir, lower) = create_test_env();
+    let (_mixed_dir, mixed) = create_test_env();
+    let mut ctx = SQLContext::new();
+    ctx.register_catalog("prod", lower).await.unwrap();
+    ctx.register_catalog("Prod", mixed).await.unwrap();
+    for (catalog, value) in [("Prod", 10), ("prod", 20)] {
+        let db = format!(r#""{catalog}".test_db"#);
+        exec(&ctx, &format!("CREATE SCHEMA {db}")).await;
+        exec(&ctx, &format!("CREATE TABLE {db}.t (id INT, value INT)")).await;
+        exec(&ctx, &format!("INSERT INTO {db}.t VALUES (1, {value})")).await;
+    }
+
+    let target = r#"SELECT id, value FROM "Prod".test_db.t"#;
+    let other = r#"SELECT id, value FROM "prod".test_db.t"#;
+    assert_sql_error(
+        &ctx,
+        r#"UPDATE Prod.test_db.t SET "prod".test_db.t.value = 99"#,
+        "must reference a top-level column of 'Prod.test_db.t'",
+    )
+    .await;
+    assert_eq!(collect_id_value(&ctx, target).await, vec![(1, 10)]);
+    assert_eq!(collect_id_value(&ctx, other).await, vec![(1, 20)]);
+
+    exec(
+        &ctx,
+        r#"UPDATE Prod.test_db.t SET "Prod".test_db.t.value = 99"#,
+    )
+    .await;
+    assert_eq!(collect_id_value(&ctx, target).await, vec![(1, 99)]);
+    assert_eq!(collect_id_value(&ctx, other).await, vec![(1, 20)]);
 }
 
 #[tokio::test]

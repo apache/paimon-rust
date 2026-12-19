@@ -232,7 +232,8 @@ impl Mutation {
                 .unwrap() else {
                     unreachable!()
                 };
-                crate::update::execute_update(ctx, &update, table.clone(), true).await
+                let catalog = ctx.current_catalog_name();
+                crate::update::execute_update(ctx, &update, table.clone(), &catalog, true).await
             }
         }
     }
