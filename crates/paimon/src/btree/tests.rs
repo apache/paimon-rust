@@ -1797,3 +1797,59 @@ async fn test_java_compat_int_lz4() {
     assert_eq!(bm.len(), 1);
     assert!(bm.contains(50));
 }
+
+#[tokio::test]
+async fn test_lazy_btree_payloads_share_the_catalog_content_budget() {
+    let buf = VecFileWrite::new();
+    let mut writer = BTreeIndexWriter::with_comparator_and_options(
+        Box::new(buf.clone()),
+        64,
+        BlockCompressionType::None,
+        1,
+        true,
+        int_cmp,
+    );
+    writer.write(None, 10).await.unwrap();
+    writer.write(Some(&int_key(1)), 11).await.unwrap();
+    let result = writer.finish().await.unwrap();
+    let data = Bytes::from(buf.to_vec());
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    for budget in [1024 * 1024, 0] {
+        let cache = data_block_cache(budget);
+        let open = || {
+            BTreeIndexReader::open_with_cache(
+                Box::new(RecordingFileRead {
+                    data: data.clone(),
+                    ranges: ranges.clone(),
+                }),
+                data.len() as u64,
+                &result.meta,
+                int_cmp,
+                cache.for_key("memory:/lazy.btree"),
+            )
+        };
+        let first = open().await.unwrap();
+        assert_eq!(cache.content.entries.retained_bytes(), 0);
+        ranges.lock().unwrap().clear();
+        assert!(first.null_bitmap().await.unwrap().contains(10));
+        assert_eq!(ranges.lock().unwrap().len(), 1);
+        let null_weight = cache.content.entries.retained_bytes();
+        assert_eq!(null_weight > 0, budget > 0);
+        assert!(first.query_equal(&int_key(1)).await.unwrap().contains(11));
+        assert_eq!(ranges.lock().unwrap().len(), 3);
+        assert_eq!(
+            cache.content.entries.retained_bytes() > null_weight,
+            budget > 0
+        );
+
+        // Keep the first reader alive while another scan opens the same file.
+        ranges.lock().unwrap().clear();
+        let second = open().await.unwrap();
+        assert!(second.null_bitmap().await.unwrap().contains(10));
+        assert!(second.query_equal(&int_key(1)).await.unwrap().contains(11));
+        assert_eq!(
+            ranges.lock().unwrap().len(),
+            if budget == 0 { 3 } else { 0 }
+        );
+    }
+}
