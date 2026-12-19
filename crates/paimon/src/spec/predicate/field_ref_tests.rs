@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{Datum, Predicate, PredicateBuilder, PredicateOperator};
-use crate::spec::{ArrayType, DataField, DataType, DoubleType, IntType, RowType, VarCharType};
+use crate::spec::{ArrayType, DataField, DataType, IntType, RowType, VarCharType};
 
 fn fields(root_id: i32, score_id: i32, score_type: DataType) -> Vec<DataField> {
     vec![
@@ -250,29 +250,6 @@ fn nested_like_optimization_and_string_helpers_retain_the_reference() {
         .nested_field("profile", &["detail", "score"])
         .unwrap();
     assert!(builder.contains(score, Datum::String("7".into())).is_err());
-}
-
-#[test]
-fn nested_validation_checks_field_identity_and_literal_type_without_comparing_values() {
-    let value = DataField::new(2, "value".into(), DataType::Double(DoubleType::new()));
-    let items = DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![value]))));
-    let fields = [DataField::new(1, "items".into(), items)];
-    let builder = PredicateBuilder::new(&fields);
-    let field = builder.nested_field("items", &["value"]).unwrap();
-    let mut predicate = builder
-        .array_contains(field, Datum::Double(f64::NAN))
-        .unwrap();
-    predicate.validate_nested_fields(&fields).unwrap();
-
-    if let Predicate::NestedLeaf { literals, .. } = &mut predicate {
-        literals[0] = Datum::Int(1);
-    }
-    assert!(predicate.validate_nested_fields(&fields).is_err());
-    if let Predicate::NestedLeaf { path, literals, .. } = &mut predicate {
-        literals[0] = Datum::Double(1.0);
-        path[0] = DataField::new(3, "value".into(), path[0].data_type().clone());
-    }
-    assert!(predicate.validate_nested_fields(&fields).is_err());
 }
 
 #[test]

@@ -435,10 +435,11 @@ impl Predicate {
         let names = path.iter().map(DataField::name).collect::<Vec<_>>();
         let builder = PredicateBuilder::new(fields);
         let field = builder.nested_field(root.name(), &names)?;
-        if field.index != *index || field.root != *root || field.path != *path {
+        let canonical = builder.leaf(&field, *op, literals.clone())?;
+        if fields.get(*index) != Some(root.as_ref()) || &canonical != self {
             return Err(Error::DataInvalid { message: "Nested predicate does not match the table schema; build filters with PredicateBuilder".into(), source: None });
         }
-        PredicateBuilder::validate_leaf(field.data_type(), *op, literals)
+        Ok(())
     }
     /// Combine predicates with AND, with recursive flattening and constant absorption.
     ///
@@ -2291,27 +2292,19 @@ impl PredicateBuilder {
         op: PredicateOperator,
         literals: Vec<Datum>,
     ) -> Result<Predicate> {
-        Self::validate_leaf(field.data_type(), op, &literals)?;
-        Ok(field.predicate(op, literals))
-    }
-
-    fn validate_leaf(
-        data_type: &DataType,
-        op: PredicateOperator,
-        literals: &[Datum],
-    ) -> Result<()> {
+        let data_type = field.data_type();
         if op == PredicateOperator::BBoxIntersects {
             if !matches!(data_type, DataType::Geometry(_)) {
                 return Err(Error::ConfigInvalid {
                     message: format!("BBOX_INTERSECTS requires GEOMETRY, got {data_type:?}"),
                 });
             }
-            crate::rtree::BoundingBox::from_literals(literals).map_err(|e| {
+            crate::rtree::BoundingBox::from_literals(&literals).map_err(|e| {
                 Error::ConfigInvalid {
                     message: e.to_string(),
                 }
             })?;
-            return Ok(());
+            return Ok(field.predicate(op, literals));
         }
         let literal_type = if matches!(
             op,
@@ -2328,11 +2321,11 @@ impl PredicateBuilder {
         } else {
             data_type
         };
-        Self::validate_literal_count(op, literals)?;
-        for literal in literals {
+        Self::validate_literal_count(op, &literals)?;
+        for literal in &literals {
             validate_datum_matches_type(literal, literal_type)?;
         }
-        Ok(())
+        Ok(field.predicate(op, literals))
     }
 
     fn resolve_input<'a>(&self, input: impl Into<PredicateField<'a>>) -> Result<Cow<'a, FieldRef>> {
