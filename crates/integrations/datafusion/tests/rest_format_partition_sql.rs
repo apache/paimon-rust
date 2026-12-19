@@ -28,7 +28,10 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use paimon::api::ConfigResponse;
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
-use paimon::spec::{BigIntType, BooleanType, DataType, DateType, IntType, Schema, VarCharType};
+use paimon::spec::{
+    BigIntType, BooleanType, DataType, DateType, DoubleType, FloatType, IntType, Schema,
+    VarCharType,
+};
 use paimon::{CatalogOptions, Options};
 use paimon_datafusion::SQLContext;
 use parquet::arrow::ArrowWriter;
@@ -347,6 +350,48 @@ async fn test_partition_literals() {
             column,
         )
         .await;
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_floating_point_partition_commands() {
+    for ty in [
+        DataType::Float(FloatType::new()),
+        DataType::Double(DoubleType::new()),
+    ] {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let schema = format_table_schema(&[("pt", ty)]);
+        let (_server, context) = setup_rest_table(&temp_dir, schema).await;
+
+        common::exec(
+            &context,
+            &format!("ALTER TABLE {TABLE_NAME} ADD PARTITION (pt = 0.0001)"),
+        )
+        .await;
+        assert!(temp_dir.path().join("pt=1.0E-4").is_dir());
+        common::exec(
+            &context,
+            &format!("INSERT INTO {TABLE_NAME} VALUES (0.1, 1), (0.0001, 2)"),
+        )
+        .await;
+        assert_eq!(show_partitions(&context, "").await, ["pt=0.1", "pt=1.0E-4"]);
+        assert_eq!(
+            show_partitions(&context, " PARTITION (pt = 0.0001)").await,
+            ["pt=1.0E-4"]
+        );
+        let select = format!("SELECT id FROM {TABLE_NAME}");
+        assert_eq!(ids(&context, &select).await, [1, 2]);
+
+        common::exec(
+            &context,
+            &format!(
+                "INSERT OVERWRITE {TABLE_NAME} PARTITION (pt = 0.0001) \
+                 SELECT CAST(3 AS BIGINT) AS id"
+            ),
+        )
+        .await;
+        assert_eq!(ids(&context, &select).await, [1, 3]);
     }
 }
 
