@@ -17,7 +17,7 @@
 
 use super::{FilePredicates, FormatFileReader, FormatFileWriter, FormatWriteResult};
 use crate::arrow::residual::{
-    filter_record_batch_by_predicates, same_data_field, widen_scan_fields,
+    filter_record_batch_with_missing_columns, missing_scan_fields, widen_scan_fields,
 };
 use crate::io::{FileRead, OutputFile};
 use crate::spec::{DataField, Predicate};
@@ -79,7 +79,6 @@ impl FormatFileReader for VortexFormatReader {
         row_selection: Option<Vec<RowRange>>,
     ) -> crate::Result<ArrowRecordBatchStream> {
         let bytes = reader.read(0..file_size).await?;
-        let target_schema = crate::arrow::build_target_arrow_schema(read_fields)?;
         let read_fields = read_fields.to_vec();
         let predicates = predicates.map(|fp| FilePredicates {
             predicates: fp.predicates.clone(),
@@ -87,14 +86,10 @@ impl FormatFileReader for VortexFormatReader {
             file_fields: fp.file_fields.clone(),
         });
         let scan_fields = widen_scan_fields(&read_fields, predicates.as_ref());
-        let scan_schema = crate::arrow::build_target_arrow_schema(&scan_fields)?;
         let _permit = acquire_vortex_io_permit().await?;
 
-        let target_schema_for_scan = target_schema.clone();
         let plan = VortexReadPlan {
-            target_schema: target_schema_for_scan,
             read_fields,
-            scan_schema,
             scan_fields,
             predicates,
             row_selection,
@@ -112,9 +107,7 @@ impl FormatFileReader for VortexFormatReader {
 }
 
 struct VortexReadPlan {
-    target_schema: SchemaRef,
     read_fields: Vec<DataField>,
-    scan_schema: SchemaRef,
     scan_fields: Vec<DataField>,
     predicates: Option<FilePredicates>,
     row_selection: Option<Vec<RowRange>>,
@@ -138,9 +131,7 @@ fn read_vortex_batches(
     plan: VortexReadPlan,
 ) -> crate::Result<Vec<RecordBatch>> {
     let VortexReadPlan {
-        target_schema,
         read_fields,
-        scan_schema,
         scan_fields,
         predicates,
         row_selection,
@@ -162,26 +153,55 @@ fn read_vortex_batches(
             crate::table::row_id_predicate::reject_row_id_filter(&fp.predicates, "this read")?;
         }
         let row_count = if constant_predicates_match(predicates.as_ref()) {
-            match &row_selection {
-                Some(ranges) => ranges.iter().map(|r| r.count() as usize).sum(),
-                None => vortex_file.row_count() as usize,
-            }
+            selected_row_count(row_selection.as_deref(), vortex_file.row_count())
         } else {
             0
         };
-        let batch = RecordBatch::try_new_with_options(
-            target_schema,
-            vec![],
-            &arrow_array::RecordBatchOptions::new().with_row_count(Some(row_count)),
-        )
-        .map_err(|e| Error::DataInvalid {
-            message: format!("Failed to build empty RecordBatch: {e}"),
-            source: None,
-        })?;
-        return Ok(vec![batch]);
+        return Ok(vec![empty_batch(row_count)?]);
     }
 
-    if scan_schema
+    let DType::Struct(physical_fields, _) = vortex_file.dtype() else {
+        return Err(Error::DataInvalid {
+            message: "Vortex file root dtype must be a struct".to_string(),
+            source: None,
+        });
+    };
+    // Vortex binds projections against the physical schema. Only the residual
+    // needs nulls for missing fields; DataFileReader reconciles the output.
+    let is_present = |name: &str| physical_fields.find(name).is_some();
+    let present_scan_fields: Vec<_> = scan_fields
+        .iter()
+        .filter(|field| is_present(field.name()))
+        .cloned()
+        .collect();
+    let present_read_fields: Vec<_> = read_fields
+        .into_iter()
+        .filter(|field| is_present(field.name()))
+        .collect();
+    let present_scan_schema = crate::arrow::build_target_arrow_schema(&present_scan_fields)?;
+    let present_target_schema = crate::arrow::build_target_arrow_schema(&present_read_fields)?;
+    let missing = if predicates.is_some() {
+        missing_scan_fields(&scan_fields, is_present)?
+    } else {
+        Vec::new()
+    };
+    let filter_and_project = |batch| {
+        filter_and_project_batch(
+            batch,
+            &present_target_schema,
+            &present_read_fields,
+            &scan_fields,
+            &missing,
+            predicates.as_ref(),
+        )
+    };
+
+    if present_scan_fields.is_empty() {
+        let rows = selected_row_count(row_selection.as_deref(), vortex_file.row_count());
+        return Ok(vec![filter_and_project(empty_batch(rows)?)?]);
+    }
+
+    if present_scan_schema
         .fields()
         .iter()
         .any(|field| matches!(field.data_type(), ArrowDataType::Struct(_)))
@@ -189,7 +209,7 @@ fn read_vortex_batches(
         // Preserve each ROW's independent validity when walking recursive
         // layouts, including files written by older Vortex versions. Apply
         // selection and outer projection after reconstructing complete ROWs.
-        let names = scan_schema
+        let names = present_scan_schema
             .fields()
             .iter()
             .map(|field| field.name().clone())
@@ -216,18 +236,11 @@ fn read_vortex_batches(
                 source: None,
             })?;
         }
-        let batch = vortex_array_to_record_batch(&session, array, &scan_schema)?;
-        return Ok(vec![filter_and_project_batch(
-            batch,
-            &target_schema,
-            &read_fields,
-            &scan_fields,
-            predicates.as_ref(),
-        )?]);
+        let batch = vortex_array_to_record_batch(&session, array, &present_scan_schema)?;
+        return Ok(vec![filter_and_project(batch)?]);
     }
 
-    // Build projection expression for requested fields.
-    let projected_names: Vec<&str> = scan_fields.iter().map(|f| f.name()).collect();
+    let projected_names: Vec<&str> = present_scan_fields.iter().map(DataField::name).collect();
 
     let mut scan_builder = vortex_file.scan().map_err(|e| Error::DataInvalid {
         message: format!("Failed to create Vortex scan: {e}"),
@@ -284,14 +297,8 @@ fn read_vortex_batches(
         else {
             continue;
         };
-        let batch = vortex_array_to_record_batch(&session, vortex_array, &scan_schema)?;
-        batches.push(filter_and_project_batch(
-            batch,
-            &target_schema,
-            &read_fields,
-            &scan_fields,
-            predicates.as_ref(),
-        )?);
+        let batch = vortex_array_to_record_batch(&session, vortex_array, &present_scan_schema)?;
+        batches.push(filter_and_project(batch)?);
     }
 
     Ok(batches)
@@ -355,15 +362,41 @@ fn as_single_row_range(ranges: &[RowRange], total_rows: u64) -> Option<std::ops:
     None
 }
 
+fn selected_row_count(ranges: Option<&[RowRange]>, total_rows: u64) -> usize {
+    let Some(ranges) = ranges else {
+        return total_rows as usize;
+    };
+    if let Some(range) = as_single_row_range(ranges, total_rows) {
+        return (range.end - range.start) as usize;
+    }
+    let Selection::IncludeRoaring(rows) = row_ranges_to_selection(ranges, total_rows) else {
+        unreachable!()
+    };
+    rows.len() as usize
+}
+
+fn empty_batch(row_count: usize) -> crate::Result<RecordBatch> {
+    RecordBatch::try_new_with_options(
+        Arc::new(arrow_schema::Schema::empty()),
+        vec![],
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )
+    .map_err(|e| Error::DataInvalid {
+        message: format!("Failed to build empty RecordBatch: {e}"),
+        source: None,
+    })
+}
+
 fn filter_and_project_batch(
     batch: RecordBatch,
     target_schema: &SchemaRef,
     read_fields: &[DataField],
     scan_fields: &[DataField],
+    missing: &[arrow_schema::Field],
     predicates: Option<&FilePredicates>,
 ) -> crate::Result<RecordBatch> {
     let filtered = match predicates {
-        Some(fp) => filter_record_batch_by_predicates(batch, fp, scan_fields)?,
+        Some(fp) => filter_record_batch_with_missing_columns(batch, fp, scan_fields, missing)?,
         None => batch,
     };
 
@@ -379,36 +412,28 @@ fn filter_and_project_batch(
         });
     }
 
-    let columns = projection_indices(read_fields, scan_fields)?
-        .into_iter()
-        .map(|index| filtered.column(index).clone())
-        .collect::<Vec<_>>();
+    // Missing fields in scan_fields have no position in the physical batch.
+    let schema = filtered.schema();
+    let columns = read_fields
+        .iter()
+        .map(|field| {
+            let index = schema
+                .index_of(field.name())
+                .map_err(|error| Error::DataInvalid {
+                    message: format!(
+                        "Projected Vortex field {} was not included in the scan",
+                        field.name()
+                    ),
+                    source: Some(Box::new(error)),
+                })?;
+            Ok(filtered.column(index).clone())
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
 
     RecordBatch::try_new(target_schema.clone(), columns).map_err(|e| Error::DataInvalid {
         message: format!("Failed to project Vortex RecordBatch: {e}"),
         source: None,
     })
-}
-
-fn projection_indices(
-    read_fields: &[DataField],
-    scan_fields: &[DataField],
-) -> crate::Result<Vec<usize>> {
-    read_fields
-        .iter()
-        .map(|field| {
-            scan_fields
-                .iter()
-                .position(|scan_field| same_data_field(scan_field, field))
-                .ok_or_else(|| Error::DataInvalid {
-                    message: format!(
-                        "Projected Vortex field {} was not included in the scan",
-                        field.name()
-                    ),
-                    source: None,
-                })
-        })
-        .collect()
 }
 
 /// Convert paimon `RowRange`s (inclusive [from, to]) to a Vortex `Selection`.
@@ -750,7 +775,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrow::format::FormatFileWriter;
+    use crate::arrow::format::{missing_column_tests, FormatFileWriter};
     use crate::io::FileIOBuilder;
     use crate::spec::{DataField, DataType, Datum, VarCharType};
     use arrow_array::{Int32Array, StringArray};
@@ -758,6 +783,125 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use std::ops::Range;
+
+    #[tokio::test]
+    async fn test_vortex_missing_partition_column() {
+        missing_column_tests::check_missing_partition_column("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_column_empty_file() {
+        missing_column_tests::check_empty_file("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_column_predicates() {
+        missing_column_tests::check_predicates("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_columns_only() {
+        missing_column_tests::check_all_missing("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_struct_root() {
+        missing_column_tests::check_missing_struct("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_column_format_table() {
+        missing_column_tests::check_format_table("vortex").await;
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_column_preserves_projection_order() {
+        let file = missing_column_tests::TestFile::new("vortex", false).await;
+        let fields = file.fields();
+        let read = [fields[2].clone(), fields[1].clone(), fields[0].clone()];
+        let fp = file.filter(PredicateBuilder::new(fields).is_null("score").unwrap());
+        for filter in [None, Some(&fp)] {
+            for (ranges, ids) in [
+                (None, vec![1, 2, 3, 4, 5]),
+                (Some(missing_column_tests::selection()), vec![2, 4]),
+            ] {
+                let batch = file.read(&read, filter, ranges).await.unwrap();
+                assert_eq!(batch.num_columns(), 2);
+                assert_eq!(batch.schema().field(0).name(), "age");
+                assert_eq!(batch.schema().field(1).name(), "id");
+                let ages = Int32Array::from_iter_values(ids.iter().map(|id| id * 10));
+                assert_eq!(batch.column(0).as_ref(), &ages);
+                assert_eq!(batch.column(1).as_ref(), &Int32Array::from(ids));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_scalar_with_present_struct() {
+        use arrow_array::StructArray;
+
+        let file = missing_column_tests::TestFile::new("vortex", true).await;
+        let fields = file.fields();
+        let p = PredicateBuilder::new(fields);
+        let null = file.filter(p.is_null("score").unwrap());
+        let not_null = file.filter(p.is_not_null("score").unwrap());
+        for (ranges, values) in [
+            (None, vec![Some(1), None, Some(3), None, Some(5)]),
+            (Some(missing_column_tests::selection()), vec![None, None]),
+        ] {
+            for (read, filter) in [(&fields[2..], None), (&fields[3..], Some(&null))] {
+                let batch = file.read(read, filter, ranges.clone()).await.unwrap();
+                assert_eq!(batch.num_columns(), 1);
+                let profile = batch
+                    .column_by_name("profile")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .unwrap();
+                assert_eq!(
+                    profile.column(0).as_ref(),
+                    &Int32Array::from(values.clone())
+                );
+            }
+            let batch = file
+                .read(&fields[3..], Some(&not_null), ranges)
+                .await
+                .unwrap();
+            assert_eq!(batch.num_rows(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_projection_counts_selected_rows() {
+        let file = missing_column_tests::TestFile::new("vortex", false).await;
+        let fields = file.fields();
+        let fp = file.filter(PredicateBuilder::new(fields).is_null("score").unwrap());
+        for read in [&fields[..0], &fields[2..3]] {
+            for (ranges, count) in [
+                (None, 5),
+                (Some(vec![RowRange::new(3, 10)]), 2),
+                (Some(vec![RowRange::new(0, 2), RowRange::new(2, 6)]), 5),
+                (Some(vec![]), 0),
+            ] {
+                for filter in [None, Some(&fp)] {
+                    let batch = file.read(read, filter, ranges.clone()).await.unwrap();
+                    assert_eq!((batch.num_columns(), batch.num_rows()), (0, count));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vortex_missing_projection_rejects_row_id_filter() {
+        let file = missing_column_tests::TestFile::new("vortex", false).await;
+        let fp = file.filter(crate::spec::row_id_leaf(
+            crate::spec::PredicateOperator::Eq,
+            vec![Datum::Long(1)],
+        ));
+        let read = [file.fields()[2].clone(), crate::spec::row_id_data_field()];
+        let error = file.read(&read, Some(&fp), None).await.unwrap_err();
+        assert!(matches!(error, Error::Unsupported { message } if message.contains("_ROW_ID")));
+    }
 
     #[test]
     fn legacy_vector_chunks_do_not_store_a_fixed_size_list_scalar() {

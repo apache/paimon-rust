@@ -19,6 +19,8 @@ mod avro;
 mod avro_write;
 pub(crate) mod blob;
 mod delta_varint;
+#[cfg(test)]
+mod missing_column_tests;
 mod mosaic;
 mod mosaic_write;
 mod orc;
