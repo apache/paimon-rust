@@ -80,9 +80,9 @@ pub(super) async fn stale_centroid_groups(
     Ok(stale)
 }
 
-/// Find R-tree files whose indexed column was updated after their build snapshot.
+/// Find single-column files whose indexed column was updated after their build snapshot.
 /// Files without a Data Evolution source snapshot need an explicit drop and rebuild.
-pub(super) async fn stale_rtree_files(
+pub(super) async fn stale_single_column_index_files(
     table: &Table,
     data: &[ManifestEntry],
     entries: &[&IndexManifestEntry],
@@ -707,7 +707,7 @@ mod tests {
         )];
 
         assert_eq!(
-            stale_rtree_files(
+            stale_single_column_index_files(
                 &table,
                 &filtered,
                 &[&indexes[0], &indexes[1]],

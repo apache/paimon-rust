@@ -16,6 +16,7 @@
 // under the License.
 
 //! Native scalar payload writing, independent of PK/DE source planning.
+use super::array_row::ArrayRowKeys;
 use super::extraction::collect_sorted_rows;
 use super::{error, IndexPayload};
 use crate::btree::key_serde::KeyComparator;
@@ -23,7 +24,8 @@ use crate::btree::{make_key_comparator, serialize_datum, BTreeIndexWriter};
 use crate::fm_index::{FMGlobalIndexWriter, FMOptions, FMWriteOptions};
 use crate::io::OutputFile;
 use crate::spec::{
-    extract_datum_from_arrow, CoreOptions, DataField, DataType, Datum, RowType, ROW_ID_FIELD_NAME,
+    extract_datum_from_arrow, CoreOptions, DataField, DataType, Datum, RowType, VarBinaryType,
+    ROW_ID_FIELD_NAME,
 };
 use crate::table::bitmap_global_index_format::{
     make_bitmap_key_comparator, serialize_bitmap_datum,
@@ -47,6 +49,7 @@ pub(in crate::table) struct ScalarIndexOptions {
     kind: &'static str,
     write: WriteOptions,
     buffer_size: usize,
+    array_row_keys: Option<ArrayRowKeys>,
 }
 impl ScalarIndexOptions {
     pub fn from_options(kind: &str, options: &HashMap<String, String>) -> Result<Self> {
@@ -59,18 +62,25 @@ impl ScalarIndexOptions {
                 kind,
                 write: WriteOptions::FM(FMOptions::from_options(options)?.write),
                 buffer_size: 0,
+                array_row_keys: None,
             })
         } else {
             Ok(Self {
                 kind,
                 write: WriteOptions::Sorted(SortedIndexWriteOptions::from_options(kind, options)?),
                 buffer_size: CoreOptions::new(options).write_buffer_size()?,
+                array_row_keys: None,
             })
         }
     }
 
     pub fn index_type(&self) -> &'static str {
         self.kind
+    }
+
+    pub(in crate::table) fn with_array_row_keys(mut self, keys: Option<ArrayRowKeys>) -> Self {
+        self.array_row_keys = keys;
+        self
     }
 }
 
@@ -98,7 +108,10 @@ pub(in crate::table) async fn write_payload(
     let kind = options.index_type();
     let count = super::row_count(&range)?;
     let composite = DataType::Row(RowType::new(fields.iter().map(|f| (*f).clone()).collect()));
-    let key_type = if fields.len() > 1 {
+    let binary = DataType::VarBinary(VarBinaryType::default());
+    let key_type = if options.array_row_keys.is_some() {
+        &binary
+    } else if fields.len() > 1 {
         &composite
     } else {
         super::fields::index_key_type(kind, fields[0])?
@@ -115,6 +128,7 @@ pub(in crate::table) async fn write_payload(
                 fields,
                 kind,
                 range,
+                options.array_row_keys.clone(),
                 serialize,
                 options.buffer_size,
                 cmp,
@@ -161,7 +175,12 @@ pub(in crate::table) async fn write_payload(
                     writer.finish().await
                 }
                 .map_err(error)?;
-                (result.row_count, result.meta.serialize())
+                let bounds = result.meta.serialize();
+                let metadata = match &options.array_row_keys {
+                    Some(keys) => keys.metadata(bounds),
+                    None => bounds,
+                };
+                (result.row_count, metadata)
             }
         }
     };
