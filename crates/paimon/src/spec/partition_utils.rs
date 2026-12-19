@@ -375,7 +375,7 @@ fn assemble_partition_path(part_values: &[(String, String)]) -> String {
 }
 
 /// Format a single partition field value to its string representation.
-fn format_partition_value(
+pub(crate) fn format_partition_value(
     row: &BinaryRow,
     pos: usize,
     data_type: &DataType,
