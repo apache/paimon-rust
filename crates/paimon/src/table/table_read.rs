@@ -34,12 +34,11 @@ use crate::spec::{
 use crate::DataSplit;
 use arrow_array::{
     builder::StringBuilder, Array, ArrayRef, FixedSizeListArray, ListArray, MapArray, RecordBatch,
-    RecordBatchOptions, StringArray, StructArray, UInt32Array,
+    RecordBatchOptions, StringArray, StructArray,
 };
 use arrow_schema::Schema as ArrowSchema;
-use arrow_select::concat::concat as arrow_concat;
-use arrow_select::take::take;
-use futures::{stream, StreamExt};
+use arrow_select::interleave::interleave;
+use futures::{stream, StreamExt, TryStreamExt};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -830,7 +829,7 @@ impl<'a> PaimonTableRead<'a> {
         plan: &IncrementalPlan,
     ) -> crate::Result<ArrowRecordBatchStream> {
         if plan.mode() == IncrementalScanMode::Diff {
-            return self.to_incremental_diff_arrow(plan);
+            return self.diff_stream(plan, DiffOutput::AfterImage);
         }
 
         let mut data_splits = Vec::new();
@@ -875,52 +874,13 @@ impl<'a> PaimonTableRead<'a> {
         })
     }
 
-    fn to_incremental_diff_arrow(
-        &self,
-        plan: &IncrementalPlan,
-    ) -> crate::Result<ArrowRecordBatchStream> {
-        let pairs = diff_pairs(plan)?;
-        let parallel = CoreOptions::new(self.table.schema().options()).diff_parallelism();
-        let table = self.table.clone();
-        let read_type = self.read_type.clone();
-        let data_predicates = self.data_predicates.clone();
-        let partition_predicate = self.partition_predicate.clone();
-        let parquet_read_budget = self.parquet_read_budget()?;
-        let blob_parallelism = self.blob_parallelism;
-
-        Ok(Box::pin(async_stream::try_stream! {
-            let mut workers = stream::iter(pairs.into_iter().map(|(before, after)| {
-                let table = table.clone();
-                let read_type = read_type.clone();
-                let data_predicates = data_predicates.clone();
-                let partition_predicate = partition_predicate.clone();
-                let parquet_read_budget = Arc::clone(&parquet_read_budget);
-                let worker: ArrowRecordBatchStream = Box::pin(async_stream::try_stream! {
-                    let pair_read = PaimonTableRead::new(&table, read_type, data_predicates)
-                        .with_partition_predicate(partition_predicate)
-                        .with_parquet_read_budget(parquet_read_budget)
-                        .with_blob_parallelism(blob_parallelism);
-                    let mut pair_stream = pair_read.to_diff_after_image_stream(&before, &after)?;
-                    while let Some(batch) = pair_stream.next().await {
-                        yield batch?;
-                    }
-                });
-                worker
-            }))
-            .flatten_unordered(parallel);
-            while let Some(batch) = workers.next().await {
-                yield batch?;
-            }
-        }))
-    }
-
     /// Returns an audit-log stream for a planned incremental scan.
     pub fn to_audit_log_arrow(
         &self,
         plan: &IncrementalPlan,
     ) -> crate::Result<ArrowRecordBatchStream> {
         match plan.mode() {
-            IncrementalScanMode::Diff => self.audit_diff_stream(plan),
+            IncrementalScanMode::Diff => self.diff_stream(plan, DiffOutput::AuditLog),
             IncrementalScanMode::Delta => {
                 self.audit_raw_stream(plan, !self.table.schema().primary_keys().is_empty())
             }
@@ -1062,14 +1022,7 @@ impl<'a> PaimonTableRead<'a> {
 
         let mut read_type = user_read_type.clone();
         if include_sequence {
-            read_type.insert(
-                0,
-                DataField::new(
-                    SEQUENCE_NUMBER_FIELD_ID,
-                    SEQUENCE_NUMBER_FIELD_NAME.to_string(),
-                    DataType::BigInt(BigIntType::new()),
-                ),
-            );
+            read_type.insert(0, sequence_number_field());
         }
         if has_value_kind {
             read_type.push(DataField::new(
@@ -1132,222 +1085,46 @@ impl<'a> PaimonTableRead<'a> {
         }))
     }
 
-    fn audit_diff_stream(&self, plan: &IncrementalPlan) -> crate::Result<ArrowRecordBatchStream> {
+    fn diff_stream(
+        &self,
+        plan: &IncrementalPlan,
+        output: DiffOutput,
+    ) -> crate::Result<ArrowRecordBatchStream> {
         let pairs = diff_pairs(plan)?;
         let parallel = CoreOptions::new(self.table.schema().options()).diff_parallelism();
         let table = self.table.clone();
-        let read_type = self.read_type.clone();
+        let fields = self.read_type.clone();
         let data_predicates = self.data_predicates.clone();
         let partition_predicate = self.partition_predicate.clone();
         let parquet_read_budget = self.parquet_read_budget()?;
         let blob_parallelism = self.blob_parallelism;
+        if pairs.is_empty() {
+            return Ok(Box::pin(stream::empty()));
+        }
 
         Ok(Box::pin(async_stream::try_stream! {
+            let diff = Arc::new(DiffRead::new(&table, fields, output)?);
+            let read = PaimonTableRead::new(&table, diff.read_type.clone(), data_predicates)
+                .with_partition_predicate(partition_predicate)
+                .with_parquet_read_budget(parquet_read_budget)
+                .with_blob_parallelism(blob_parallelism);
+            let options = CoreOptions::new(table.schema().options());
             let mut workers = stream::iter(pairs.into_iter().map(|(before, after)| {
-                let table = table.clone();
-                let read_type = read_type.clone();
-                let data_predicates = data_predicates.clone();
-                let partition_predicate = partition_predicate.clone();
-                let parquet_read_budget = Arc::clone(&parquet_read_budget);
-                let worker: ArrowRecordBatchStream = Box::pin(async_stream::try_stream! {
-                    let pair_read = PaimonTableRead::new(&table, read_type, data_predicates)
-                        .with_partition_predicate(partition_predicate)
-                        .with_parquet_read_budget(parquet_read_budget)
-                        .with_blob_parallelism(blob_parallelism);
-                    let mut pair_stream =
-                        pair_read.to_audit_log_arrow_for_diff(&before, &after)?;
-                    while let Some(batch) = pair_stream.next().await {
-                        yield batch?;
-                    }
-                });
-                worker
+                let before = read.read_pk_sorted_for_diff(&before, &options)?;
+                let after = read.read_pk_sorted_for_diff(&after, &options)?;
+                Ok::<_, crate::Error>(Arc::clone(&diff).read_pair(before, after))
             }))
-            .flatten_unordered(parallel);
+            .try_flatten_unordered(parallel);
             while let Some(batch) = workers.next().await {
                 yield batch?;
             }
         }))
     }
 
-    fn to_audit_log_arrow_for_diff(
-        &self,
-        before: &[DataSplit],
-        after: &[DataSplit],
-    ) -> crate::Result<ArrowRecordBatchStream> {
-        let include_sequence = audit_sequence_number_enabled(self.table);
-        let audit_schema = audit_schema_for_read_type(&self.read_type, include_sequence)?;
-
-        let mut diff_read_type = self.table.schema().fields().to_vec();
-        let key_indices = primary_key_indices(self.table, &diff_read_type)?;
-        ensure_diff_supported_read_type(&diff_read_type, &key_indices)?;
-        if include_sequence {
-            diff_read_type.insert(
-                0,
-                DataField::new(
-                    SEQUENCE_NUMBER_FIELD_ID,
-                    SEQUENCE_NUMBER_FIELD_NAME.to_string(),
-                    DataType::BigInt(BigIntType::new()),
-                ),
-            );
-        }
-
-        let key_indices = primary_key_indices(self.table, &diff_read_type)?;
-        let value_indices = value_indices_for_diff(self.table, &diff_read_type);
-
-        let before = before.to_vec();
-        let after = after.to_vec();
-        let table = self.table.clone();
-        let read_type_for_output = self.read_type.clone();
-        let data_predicates = self.data_predicates.clone();
-        let partition_predicate = self.partition_predicate.clone();
-        let parquet_read_budget = self.parquet_read_budget()?;
-        let blob_parallelism = self.blob_parallelism;
-
-        Ok(Box::pin(async_stream::try_stream! {
-            let core_options = CoreOptions::new(table.schema().options());
-            let pair_read = PaimonTableRead::new(&table, diff_read_type.clone(), data_predicates)
-                .with_partition_predicate(partition_predicate)
-                .with_parquet_read_budget(parquet_read_budget)
-                .with_blob_parallelism(blob_parallelism);
-            let before_stream =
-                pair_read.read_pk_sorted_for_diff_with_type(&before, &core_options, &diff_read_type)?;
-            let after_stream =
-                pair_read.read_pk_sorted_for_diff_with_type(&after, &core_options, &diff_read_type)?;
-            let mut bc = ArrowCursor::new(before_stream).await?;
-            let mut ac = ArrowCursor::new(after_stream).await?;
-            let mut data_col_indices: Option<Vec<usize>> = None;
-            let mut builder = AuditBatchBuilder::new(audit_schema.clone());
-
-            while bc.alive() || ac.alive() {
-                let indices = data_col_indices.get_or_insert_with(|| {
-                    let sample = if bc.alive() {
-                        bc.batch()
-                    } else {
-                        ac.batch()
-                    };
-                    diff_output_col_indices(sample, &read_type_for_output, include_sequence)
-                        .expect("diff output column indices")
-                });
-                if !builder.has_data_columns() {
-                    builder.set_data_col_indices(indices.clone());
-                }
-                match cursor_cmp(&bc, &ac, &key_indices, &value_indices)? {
-                    CursorOrd::BeforeOnly => {
-                        builder.push("-D", bc.batch(), bc.row());
-                        bc.advance().await?;
-                    }
-                    CursorOrd::AfterOnly => {
-                        builder.push("+I", ac.batch(), ac.row());
-                        ac.advance().await?;
-                    }
-                    CursorOrd::EqualSame => {
-                        bc.advance().await?;
-                        ac.advance().await?;
-                    }
-                    CursorOrd::EqualDiff => {
-                        builder.push("-U", bc.batch(), bc.row());
-                        builder.push("+U", ac.batch(), ac.row());
-                        bc.advance().await?;
-                        ac.advance().await?;
-                    }
-                }
-                if builder.len() >= DIFF_BATCH_SIZE {
-                    yield builder.flush()?;
-                }
-            }
-            if builder.len() > 0 {
-                yield builder.flush()?;
-            }
-        }))
-    }
-
-    fn to_diff_after_image_stream(
-        &self,
-        before: &[DataSplit],
-        after: &[DataSplit],
-    ) -> crate::Result<ArrowRecordBatchStream> {
-        let diff_read_type = self.table.schema().fields().to_vec();
-        let key_indices = primary_key_indices(self.table, &diff_read_type)?;
-        ensure_diff_supported_read_type(&diff_read_type, &key_indices)?;
-        let value_indices = value_indices_for_diff(self.table, &diff_read_type);
-        let output_schema = crate::arrow::build_target_arrow_schema(&self.read_type)?;
-        let output_col_indices = self
-            .read_type
-            .iter()
-            .map(|field| {
-                diff_read_type
-                    .iter()
-                    .position(|candidate| candidate.id() == field.id())
-                    .ok_or_else(|| crate::Error::DataInvalid {
-                        message: format!("Diff read missing projected column '{}'", field.name()),
-                        source: None,
-                    })
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
-
-        let table = self.table.clone();
-        let data_predicates = self.data_predicates.clone();
-        let partition_predicate = self.partition_predicate.clone();
-        let before = before.to_vec();
-        let after = after.to_vec();
-        let parquet_read_budget = self.parquet_read_budget()?;
-        let blob_parallelism = self.blob_parallelism;
-
-        Ok(Box::pin(async_stream::try_stream! {
-            let core_options = CoreOptions::new(table.schema().options());
-            let pair_read = PaimonTableRead::new(&table, diff_read_type.clone(), data_predicates)
-                .with_partition_predicate(partition_predicate)
-                .with_parquet_read_budget(parquet_read_budget)
-                .with_blob_parallelism(blob_parallelism);
-            let before_stream = pair_read.read_pk_sorted_for_diff_with_type(
-                &before,
-                &core_options,
-                &diff_read_type,
-            )?;
-            let after_stream = pair_read.read_pk_sorted_for_diff_with_type(
-                &after,
-                &core_options,
-                &diff_read_type,
-            )?;
-            let mut bc = ArrowCursor::new(before_stream).await?;
-            let mut ac = ArrowCursor::new(after_stream).await?;
-            let mut builder =
-                DiffAfterImageBatchBuilder::new(output_schema.clone(), output_col_indices.clone());
-
-            while bc.alive() || ac.alive() {
-                match cursor_cmp(&bc, &ac, &key_indices, &value_indices)? {
-                    CursorOrd::BeforeOnly => {
-                        bc.advance().await?;
-                    }
-                    CursorOrd::AfterOnly => {
-                        builder.push(ac.batch(), ac.row());
-                        ac.advance().await?;
-                    }
-                    CursorOrd::EqualSame => {
-                        bc.advance().await?;
-                        ac.advance().await?;
-                    }
-                    CursorOrd::EqualDiff => {
-                        builder.push(ac.batch(), ac.row());
-                        bc.advance().await?;
-                        ac.advance().await?;
-                    }
-                }
-                if builder.len() >= DIFF_BATCH_SIZE {
-                    yield builder.flush()?;
-                }
-            }
-            if builder.len() > 0 {
-                yield builder.flush()?;
-            }
-        }))
-    }
-
-    fn read_pk_sorted_for_diff_with_type(
+    fn read_pk_sorted_for_diff(
         &self,
         splits: &[DataSplit],
         core_options: &CoreOptions,
-        read_type: &[DataField],
     ) -> crate::Result<ArrowRecordBatchStream> {
         let splits = self.matching_splits(splits)?;
         if splits.is_empty() {
@@ -1365,7 +1142,7 @@ impl<'a> PaimonTableRead<'a> {
                 schema_manager: self.table.schema_manager().clone(),
                 table_schema_id: self.table.schema().id(),
                 table_fields: self.table.schema.fields().to_vec(),
-                read_type: read_type.to_vec(),
+                read_type: self.read_type.clone(),
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
@@ -2343,6 +2120,14 @@ fn row_kind_field() -> DataField {
     )
 }
 
+fn sequence_number_field() -> DataField {
+    DataField::new(
+        SEQUENCE_NUMBER_FIELD_ID,
+        SEQUENCE_NUMBER_FIELD_NAME.to_string(),
+        DataType::BigInt(BigIntType::new()),
+    )
+}
+
 fn audit_schema_for_read_type(
     read_type: &[DataField],
     include_sequence: bool,
@@ -2350,11 +2135,7 @@ fn audit_schema_for_read_type(
     let mut fields = Vec::with_capacity(read_type.len() + 2);
     fields.push(row_kind_field());
     if include_sequence {
-        fields.push(DataField::new(
-            SEQUENCE_NUMBER_FIELD_ID,
-            SEQUENCE_NUMBER_FIELD_NAME.to_string(),
-            DataType::BigInt(BigIntType::new()),
-        ));
+        fields.push(sequence_number_field());
     }
     fields.extend(read_type.iter().cloned());
     crate::arrow::build_target_arrow_schema(&fields)
@@ -2417,6 +2198,7 @@ struct ArrowCursor {
     stream: ArrowRecordBatchStream,
     batch: Option<RecordBatch>,
     row: usize,
+    output_slot: Option<usize>,
 }
 
 impl ArrowCursor {
@@ -2425,6 +2207,7 @@ impl ArrowCursor {
             stream,
             batch: None,
             row: 0,
+            output_slot: None,
         };
         cursor.advance().await?;
         Ok(cursor)
@@ -2454,6 +2237,7 @@ impl ArrowCursor {
                 Some(Ok(batch)) if batch.num_rows() > 0 => {
                     self.batch = Some(batch);
                     self.row = 0;
+                    self.output_slot = None;
                     return Ok(());
                 }
                 Some(Ok(_)) => continue,
@@ -2467,173 +2251,201 @@ impl ArrowCursor {
     }
 }
 
-struct AuditBatchBuilder {
-    schema: Arc<ArrowSchema>,
-    rowkind: StringBuilder,
-    row_indices: Vec<(usize, usize)>,
-    pinned_batches: Vec<RecordBatch>,
-    data_col_indices: Vec<usize>,
-    len: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOutput {
+    AfterImage,
+    AuditLog,
 }
 
-impl AuditBatchBuilder {
-    fn new(schema: Arc<ArrowSchema>) -> Self {
-        Self {
+/// The two outputs compare the same full rows, even when a changed column
+/// (or a sibling of a projected ROW child) is absent from the output.
+struct DiffRead {
+    read_type: Vec<DataField>,
+    key_indices: Vec<usize>,
+    value_indices: Vec<usize>,
+    output: DiffOutput,
+    schema: Arc<ArrowSchema>,
+    projection: Vec<(usize, DataField)>,
+}
+
+impl DiffRead {
+    fn new(table: &Table, fields: Vec<DataField>, output: DiffOutput) -> crate::Result<Self> {
+        let include_sequence =
+            output == DiffOutput::AuditLog && audit_sequence_number_enabled(table);
+        let schema = match output {
+            DiffOutput::AfterImage => crate::arrow::build_target_arrow_schema(&fields)?,
+            DiffOutput::AuditLog => audit_schema_for_read_type(&fields, include_sequence)?,
+        };
+        let mut read_type = table.schema().fields().to_vec();
+        let mut projection = Vec::with_capacity(fields.len() + usize::from(include_sequence));
+        if include_sequence {
+            let sequence = sequence_number_field();
+            read_type.insert(0, sequence.clone());
+            projection.push((0, sequence));
+        }
+        let key_indices = primary_key_indices(table, &read_type)?;
+        ensure_diff_supported_read_type(&read_type, &key_indices)?;
+        let value_indices = value_indices_for_diff(table, &read_type);
+        let by_id: std::collections::HashMap<_, _> = read_type
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.id(), index))
+            .collect();
+        for field in fields {
+            let &index = by_id
+                .get(&field.id())
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!("Diff read missing projected column '{}'", field.name()),
+                    source: None,
+                })?;
+            projection.push((index, field));
+        }
+        Ok(Self {
+            read_type,
+            key_indices,
+            value_indices,
+            output,
             schema,
-            rowkind: StringBuilder::new(),
-            row_indices: Vec::new(),
-            pinned_batches: Vec::new(),
-            data_col_indices: Vec::new(),
-            len: 0,
-        }
+            projection,
+        })
     }
 
-    fn has_data_columns(&self) -> bool {
-        !self.data_col_indices.is_empty()
-    }
-
-    fn set_data_col_indices(&mut self, indices: Vec<usize>) {
-        self.data_col_indices = indices;
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn push(&mut self, kind: &str, batch: &RecordBatch, row: usize) {
-        self.rowkind.append_value(kind);
-        let batch_id = self.pin_batch(batch);
-        self.row_indices.push((batch_id, row));
-        self.len += 1;
-    }
-
-    fn pin_batch(&mut self, batch: &RecordBatch) -> usize {
-        if let Some(last) = self.pinned_batches.last() {
-            if std::ptr::eq(batch, last) {
-                return self.pinned_batches.len() - 1;
+    fn read_pair(
+        self: Arc<Self>,
+        before: ArrowRecordBatchStream,
+        after: ArrowRecordBatchStream,
+    ) -> ArrowRecordBatchStream {
+        Box::pin(async_stream::try_stream! {
+            let mut bc = ArrowCursor::new(before).await?;
+            let mut ac = ArrowCursor::new(after).await?;
+            let audit = self.output == DiffOutput::AuditLog;
+            let mut builder = DiffBatchBuilder::new(&self);
+            while bc.alive() || ac.alive() {
+                match cursor_cmp(&bc, &ac, &self.key_indices, &self.value_indices)? {
+                    CursorOrd::BeforeOnly => {
+                        if audit {
+                            builder.push("-D", &mut bc)?;
+                        }
+                        bc.advance().await?;
+                    }
+                    CursorOrd::AfterOnly => {
+                        builder.push("+I", &mut ac)?;
+                        ac.advance().await?;
+                    }
+                    CursorOrd::EqualSame => {
+                        bc.advance().await?;
+                        ac.advance().await?;
+                    }
+                    CursorOrd::EqualDiff => {
+                        if audit {
+                            builder.push("-U", &mut bc)?;
+                        }
+                        builder.push("+U", &mut ac)?;
+                        bc.advance().await?;
+                        ac.advance().await?;
+                    }
+                }
+                // Keep both images of an audit update in the same output batch.
+                if builder.is_full() {
+                    yield builder.flush(&mut bc, &mut ac)?;
+                }
             }
-        }
-        let batch_id = self.pinned_batches.len();
-        self.pinned_batches.push(batch.clone());
-        batch_id
-    }
-
-    fn flush(&mut self) -> crate::Result<RecordBatch> {
-        let mut columns: Vec<ArrayRef> = vec![Arc::new(self.rowkind.finish())];
-        self.rowkind = StringBuilder::new();
-        for &col_idx in &self.data_col_indices {
-            let taken: Vec<ArrayRef> = self
-                .row_indices
-                .iter()
-                .map(|(batch_id, row)| {
-                    take(
-                        self.pinned_batches[*batch_id].column(col_idx).as_ref(),
-                        &UInt32Array::from(vec![*row as u32]),
-                        None,
-                    )
-                    .map_err(|e| crate::Error::UnexpectedError {
-                        message: format!("Failed to take audit diff column: {e}"),
-                        source: Some(Box::new(e)),
-                    })
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            let refs: Vec<&dyn Array> = taken.iter().map(|array| array.as_ref()).collect();
-            columns.push(
-                arrow_concat(&refs).map_err(|e| crate::Error::UnexpectedError {
-                    message: format!("Failed to concat audit diff column: {e}"),
-                    source: Some(Box::new(e)),
-                })?,
-            );
-        }
-        self.row_indices.clear();
-        self.pinned_batches.clear();
-        self.len = 0;
-        RecordBatch::try_new(self.schema.clone(), columns).map_err(|e| {
-            crate::Error::UnexpectedError {
-                message: format!("Failed to build audit diff batch: {e}"),
-                source: Some(Box::new(e)),
+            if !builder.indices.is_empty() {
+                yield builder.flush(&mut bc, &mut ac)?;
             }
         })
     }
 }
 
-struct DiffAfterImageBatchBuilder {
-    schema: Arc<ArrowSchema>,
-    row_indices: Vec<(usize, usize)>,
-    pinned_batches: Vec<RecordBatch>,
-    col_indices: Vec<usize>,
-    len: usize,
+/// Save one set of projected arrays per contributing input batch. The two
+/// cursors alternate for updates, so each keeps its own slot until flush.
+struct DiffBatchBuilder<'a> {
+    diff: &'a DiffRead,
+    rowkind: Option<StringBuilder>,
+    indices: Vec<(usize, usize)>,
+    inputs: Vec<Vec<ArrayRef>>,
 }
 
-impl DiffAfterImageBatchBuilder {
-    fn new(schema: Arc<ArrowSchema>, col_indices: Vec<usize>) -> Self {
+impl<'a> DiffBatchBuilder<'a> {
+    fn new(diff: &'a DiffRead) -> Self {
         Self {
-            schema,
-            row_indices: Vec::new(),
-            pinned_batches: Vec::new(),
-            col_indices,
-            len: 0,
+            diff,
+            rowkind: (diff.output == DiffOutput::AuditLog).then(StringBuilder::new),
+            indices: Vec::new(),
+            inputs: Vec::new(),
         }
     }
 
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn push(&mut self, batch: &RecordBatch, row: usize) {
-        let batch_id = self.pin_batch(batch);
-        self.row_indices.push((batch_id, row));
-        self.len += 1;
-    }
-
-    fn pin_batch(&mut self, batch: &RecordBatch) -> usize {
-        if let Some(last) = self.pinned_batches.last() {
-            if std::ptr::eq(batch, last) {
-                return self.pinned_batches.len() - 1;
+    fn push(&mut self, kind: &str, cursor: &mut ArrowCursor) -> crate::Result<()> {
+        if let Some(rowkind) = &mut self.rowkind {
+            rowkind.append_value(kind);
+        }
+        // A count or rowkind-only read needs no input arrays.
+        if self.diff.projection.is_empty() {
+            self.indices.push((0, cursor.row()));
+            return Ok(());
+        }
+        let slot = if let Some(slot) = cursor.output_slot {
+            slot
+        } else {
+            let mut columns = Vec::with_capacity(self.diff.projection.len());
+            for (index, target) in &self.diff.projection {
+                let source = &self.diff.read_type[*index];
+                let array = cursor.batch().column(*index);
+                columns.push(if source == target {
+                    Arc::clone(array)
+                } else {
+                    crate::arrow::nested_evolution::evolve_field(array, source, target)?
+                });
             }
-        }
-        let batch_id = self.pinned_batches.len();
-        self.pinned_batches.push(batch.clone());
-        batch_id
+            let slot = self.inputs.len();
+            self.inputs.push(columns);
+            cursor.output_slot = Some(slot);
+            slot
+        };
+        self.indices.push((slot, cursor.row()));
+        Ok(())
     }
 
-    fn flush(&mut self) -> crate::Result<RecordBatch> {
-        let row_count = self.len;
-        let mut columns = Vec::with_capacity(self.col_indices.len());
-        for &col_idx in &self.col_indices {
-            let taken: Vec<ArrayRef> = self
-                .row_indices
+    fn is_full(&self) -> bool {
+        // A sparse diff may select just one row from each large input batch.
+        const MAX_INPUT_BATCHES: usize = 32;
+        self.indices.len() >= DIFF_BATCH_SIZE || self.inputs.len() >= MAX_INPUT_BATCHES
+    }
+
+    fn flush(
+        &mut self,
+        before: &mut ArrowCursor,
+        after: &mut ArrowCursor,
+    ) -> crate::Result<RecordBatch> {
+        let mut columns = Vec::<ArrayRef>::with_capacity(self.diff.schema.fields().len());
+        if let Some(rowkind) = &mut self.rowkind {
+            columns.push(Arc::new(rowkind.finish()));
+        }
+        for index in 0..self.diff.projection.len() {
+            let arrays: Vec<&dyn Array> = self
+                .inputs
                 .iter()
-                .map(|(batch_id, row)| {
-                    take(
-                        self.pinned_batches[*batch_id].column(col_idx).as_ref(),
-                        &UInt32Array::from(vec![*row as u32]),
-                        None,
-                    )
-                    .map_err(|e| crate::Error::UnexpectedError {
-                        message: format!("Failed to take diff after-image column: {e}"),
-                        source: Some(Box::new(e)),
-                    })
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            let refs: Vec<&dyn Array> = taken.iter().map(|array| array.as_ref()).collect();
-            columns.push(
-                arrow_concat(&refs).map_err(|e| crate::Error::UnexpectedError {
-                    message: format!("Failed to concat diff after-image column: {e}"),
+                .map(|batch| batch[index].as_ref())
+                .collect();
+            columns.push(interleave(&arrays, &self.indices).map_err(|e| {
+                crate::Error::UnexpectedError {
+                    message: format!("Failed to interleave diff column {index}: {e}"),
                     source: Some(Box::new(e)),
-                })?,
-            );
+                }
+            })?);
         }
-        self.row_indices.clear();
-        self.pinned_batches.clear();
-        self.len = 0;
-        let options = RecordBatchOptions::new().with_row_count(Some(row_count));
-        RecordBatch::try_new_with_options(self.schema.clone(), columns, &options).map_err(|e| {
-            crate::Error::UnexpectedError {
-                message: format!("Failed to build diff after-image batch: {e}"),
+        let options = RecordBatchOptions::new().with_row_count(Some(self.indices.len()));
+        self.indices.clear();
+        self.inputs.clear();
+        before.output_slot = None;
+        after.output_slot = None;
+        RecordBatch::try_new_with_options(self.diff.schema.clone(), columns, &options).map_err(
+            |e| crate::Error::UnexpectedError {
+                message: format!("Failed to build diff batch: {e}"),
                 source: Some(Box::new(e)),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -2655,34 +2467,6 @@ fn diff_pairs(plan: &IncrementalPlan) -> crate::Result<Vec<(Vec<DataSplit>, Vec<
             }),
         })
         .collect()
-}
-
-fn diff_output_col_indices(
-    batch: &RecordBatch,
-    read_type: &[DataField],
-    include_sequence: bool,
-) -> crate::Result<Vec<usize>> {
-    let mut indices = Vec::with_capacity(read_type.len() + usize::from(include_sequence));
-    if include_sequence {
-        indices.push(
-            batch
-                .schema()
-                .index_of(SEQUENCE_NUMBER_FIELD_NAME)
-                .map_err(|e| crate::Error::DataInvalid {
-                    message: format!("Diff read missing _SEQUENCE_NUMBER: {e}"),
-                    source: None,
-                })?,
-        );
-    }
-    for field in read_type {
-        indices.push(batch.schema().index_of(field.name()).map_err(|e| {
-            crate::Error::DataInvalid {
-                message: format!("Diff read missing column '{}': {e}", field.name()),
-                source: None,
-            }
-        })?);
-    }
-    Ok(indices)
 }
 
 fn value_indices_for_diff(table: &Table, fields: &[DataField]) -> Vec<usize> {
@@ -3106,7 +2890,6 @@ pub(super) mod tests {
     };
     use crate::table::query_auth_table;
     use crate::table::source::DataSplitBuilder;
-    use futures::TryStreamExt;
 
     #[test]
     fn test_prepend_insert_row_kind_preserves_zero_column_row_count() {

@@ -18,11 +18,13 @@ mod common;
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, Int32Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType as ArrowDataType;
+use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use indexmap::IndexMap;
@@ -44,7 +46,7 @@ type StringBag = Option<Vec<(&'static str, i32)>>;
 #[derive(Clone)]
 struct NestedRow {
     id: i32,
-    payload: Option<Option<i32>>,
+    payload: Option<(Option<i32>, Option<i32>)>,
     items: Option<Vec<Option<i32>>>,
     attributes: StringMap,
     bag: StringBag,
@@ -61,8 +63,12 @@ impl NestedRow {
         }
     }
 
-    fn payload(mut self, value: Option<i32>) -> Self {
-        self.payload = Some(value);
+    fn payload(self, child: Option<i32>) -> Self {
+        self.payload_with_sibling(None, child)
+    }
+
+    fn payload_with_sibling(mut self, sibling: Option<i32>, child: Option<i32>) -> Self {
+        self.payload = Some((sibling, child));
         self
     }
 
@@ -87,11 +93,10 @@ fn nested_schema() -> TableSchema {
         .column("id", DataType::Int(IntType::new()))
         .column(
             "payload",
-            DataType::Row(RowType::new(vec![DataField::new(
-                2,
-                "child".to_string(),
-                DataType::Int(IntType::new()),
-            )])),
+            DataType::Row(RowType::new(vec![
+                DataField::new(2, "sibling".to_string(), DataType::Int(IntType::new())),
+                DataField::new(3, "child".to_string(), DataType::Int(IntType::new())),
+            ])),
         )
         .column(
             "items",
@@ -163,14 +168,11 @@ fn nested_batch(table: &Table, rows: &[NestedRow]) -> RecordBatch {
     let ArrowDataType::Struct(payload_fields) = schema.field(1).data_type() else {
         panic!("expected payload struct")
     };
-    let child = Int32Array::from(
-        rows.iter()
-            .map(|row| row.payload.flatten())
-            .collect::<Vec<_>>(),
-    );
+    let sibling = Int32Array::from_iter(rows.iter().map(|row| row.payload.and_then(|p| p.0)));
+    let child = Int32Array::from_iter(rows.iter().map(|row| row.payload.and_then(|p| p.1)));
     let payload = StructArray::try_new(
         payload_fields.clone(),
-        vec![Arc::new(child)],
+        vec![Arc::new(sibling), Arc::new(child)],
         Some(NullBuffer::from(
             rows.iter()
                 .map(|row| row.payload.is_some())
@@ -395,6 +397,160 @@ async fn diff_nested_null_empty_and_projection_semantics() {
         .await
         .unwrap();
     assert_eq!(ids_at(&batches, 0), vec![1, 2, 3, 4, 5, 6]);
+}
+
+#[tokio::test]
+async fn diff_projects_nested_children_after_comparing_full_rows() {
+    let table = nested_table("memory:/incremental_diff/nested_projection").await;
+    let before = [
+        NestedRow::new(1).payload_with_sibling(Some(10), Some(7)),
+        NestedRow::new(2).payload(None),
+        NestedRow::new(3),
+    ];
+    let after = [
+        NestedRow::new(1).payload_with_sibling(Some(20), Some(7)),
+        NestedRow::new(2),
+        NestedRow::new(3).payload(Some(8)),
+    ];
+    write_batch(&table, &nested_batch(&table, &before)).await;
+    write_batch(&table, &nested_batch(&table, &after)).await;
+
+    // Project only the second child. The first row changes only in its sibling.
+    let payload = &table.schema().fields()[1];
+    let DataType::Row(row) = payload.data_type() else {
+        panic!("expected payload row")
+    };
+    let projected = payload
+        .clone()
+        .with_name("projected_payload".to_string())
+        .with_data_type(DataType::Row(RowType::new(vec![row.fields()[1].clone()])));
+    let plan = diff_plan(&table, 1, 2).await;
+    let read = table
+        .new_read_builder()
+        .with_read_type(vec![projected])
+        .new_read()
+        .unwrap();
+    let batches: Vec<RecordBatch> = read
+        .to_incremental_arrow(&plan)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let diff = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(diff.num_columns(), 1);
+    assert_eq!(diff.schema().field(0).name(), "projected_payload");
+    let payload = diff.column(0).as_struct();
+    assert_eq!(payload.column_names(), ["child"]);
+    assert_eq!(
+        payload.column(0).as_ref(),
+        &Int32Array::from(vec![Some(7), None, Some(8)])
+    );
+    assert!(payload.is_null(1));
+
+    let batches: Vec<RecordBatch> = read
+        .to_audit_log_arrow(&plan)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let audit = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(audit.num_columns(), 2);
+    assert_eq!(audit.schema().field(1).name(), "projected_payload");
+    assert_eq!(
+        audit.column(0).as_ref(),
+        &StringArray::from(vec!["-U", "+U", "-U", "+U", "-U", "+U"])
+    );
+    let payload = audit.column(1).as_struct();
+    assert_eq!(payload.column_names(), ["child"]);
+    assert_eq!(
+        payload.column(0).as_ref(),
+        &Int32Array::from(vec![Some(7), Some(7), None, None, None, Some(8)])
+    );
+    assert!(
+        payload.is_valid(2),
+        "a present row with a null child stays present"
+    );
+    assert!(payload.is_null(3));
+    assert!(payload.is_null(4));
+}
+
+#[tokio::test]
+async fn sparse_diff_flushes_before_retaining_all_input_batches() {
+    let path = "memory:/incremental_diff/sparse";
+    let (file_io, table) = memory_table(path, pk_schema(&[("read.batch-size", "16")]));
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+
+    write_batch(&table, &make_batch((0..1024).collect(), vec![0; 1024])).await;
+    // One changed row per input batch. The output alone would fit in one batch.
+    let changed: Vec<_> = (0..1024).step_by(16).collect();
+    write_batch(&table, &make_batch(changed.clone(), vec![1; changed.len()])).await;
+
+    let batches = diff_batches(&table, &diff_plan(&table, 1, 2).await).await;
+    assert!(batches.len() > 1);
+    assert_eq!(ids_at(&batches, 0), changed);
+}
+
+#[tokio::test]
+async fn diff_preserves_row_order_across_batch_boundaries() {
+    let path = "memory:/incremental_diff/batch_boundaries";
+    let (file_io, table) = memory_table(path, pk_schema(&[]));
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+
+    // Key 0 is unchanged. Key 1 is inserted, so the 8192nd audit event is
+    // the before-image of an update and must stay with its after-image.
+    const LAST_KEY: i32 = 8193;
+    let before = std::iter::once(0).chain(2..=LAST_KEY);
+    write_batch(
+        &table,
+        &make_batch(before.clone().collect(), before.map(|id| -id).collect()),
+    )
+    .await;
+    let ids = 0..=LAST_KEY;
+    write_batch(&table, &make_batch(ids.clone().collect(), ids.collect())).await;
+    let plan = diff_plan(&table, 1, 2).await;
+
+    let batches = diff_batches(&table, &plan).await;
+    assert!(batches.len() > 1);
+    let diff = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let expected = Int32Array::from_iter_values(1..=LAST_KEY);
+    assert_eq!(diff.column(0).as_ref(), &expected);
+    assert_eq!(diff.column(1).as_ref(), &expected);
+
+    let batches: Vec<RecordBatch> = table
+        .new_read_builder()
+        .new_read()
+        .unwrap()
+        .to_audit_log_arrow(&plan)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(batches.len() > 1);
+    for batch in &batches {
+        let kinds = batch.column(0).as_string::<i32>();
+        assert_ne!(kinds.value(kinds.len() - 1), "-U");
+    }
+    let audit = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(
+        audit.column(0).as_ref(),
+        &StringArray::from_iter_values(
+            std::iter::once("+I").chain((2..=LAST_KEY).flat_map(|_| ["-U", "+U"]))
+        )
+    );
+    assert_eq!(
+        audit.column(1).as_ref(),
+        &Int32Array::from_iter_values(
+            std::iter::once(1).chain((2..=LAST_KEY).flat_map(|id| [id, id]))
+        )
+    );
+    assert_eq!(
+        audit.column(2).as_ref(),
+        &Int32Array::from_iter_values(
+            std::iter::once(1).chain((2..=LAST_KEY).flat_map(|id| [-id, id]))
+        )
+    );
 }
 
 /// Install a real bitmap and index manifest for one historical snapshot. The
