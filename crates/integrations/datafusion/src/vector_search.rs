@@ -50,7 +50,7 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, StatisticsArgs,
 };
 use datafusion::prelude::SessionContext;
-use futures::{stream, TryStreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use paimon::catalog::Catalog;
 use paimon::spec::{
     BigIntType, CoreOptions, DataField, DataType, Predicate, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
@@ -68,10 +68,9 @@ use crate::table_loader::load_search_table;
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "vector_search";
-const RANGE_FUNCTION_NAME: &str = "vector_range_search";
 const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
 
-/// Register both `vector_search` and `vector_range_search`.
+/// Register the `vector_search` table function for Top-K and range queries.
 pub fn register_vector_search(
     ctx: &SessionContext,
     catalog: Arc<dyn Catalog>,
@@ -86,15 +85,17 @@ pub(crate) fn register_vector_search_with_dynamic_options(
     default_database: &str,
     dynamic_options: DynamicOptions,
 ) {
-    let function =
-        VectorSearchFunction::new_with_dynamic_options(catalog, default_database, dynamic_options);
-    ctx.register_udtf(FUNCTION_NAME, Arc::new(function.clone()));
-    ctx.register_udtf(RANGE_FUNCTION_NAME, Arc::new(function.into_range_search()));
+    ctx.register_udtf(
+        FUNCTION_NAME,
+        Arc::new(VectorSearchFunction::new_with_dynamic_options(
+            catalog,
+            default_database,
+            dynamic_options,
+        )),
+    );
 }
 
-#[derive(Clone)]
 pub struct VectorSearchFunction {
-    name: &'static str,
     catalog: Arc<dyn Catalog>,
     default_database: String,
     dynamic_options: DynamicOptions,
@@ -103,7 +104,6 @@ pub struct VectorSearchFunction {
 impl Debug for VectorSearchFunction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VectorSearchFunction")
-            .field("name", &self.name)
             .field("default_database", &self.default_database)
             .finish()
     }
@@ -114,21 +114,12 @@ impl VectorSearchFunction {
         Self::new_with_dynamic_options(catalog, default_database, Default::default())
     }
 
-    /// Use this function as `vector_range_search` when registering a custom UDTF.
-    pub fn into_range_search(self) -> Self {
-        Self {
-            name: RANGE_FUNCTION_NAME,
-            ..self
-        }
-    }
-
     pub(crate) fn new_with_dynamic_options(
         catalog: Arc<dyn Catalog>,
         default_database: &str,
         dynamic_options: DynamicOptions,
     ) -> Self {
         Self {
-            name: FUNCTION_NAME,
             catalog,
             default_database: default_database.to_string(),
             dynamic_options,
@@ -247,20 +238,14 @@ fn numeric_vector(values: &ArrayRef) -> DFResult<Vec<f32>> {
 
 impl TableFunctionImpl for VectorSearchFunction {
     fn call(&self, args: &[Expr]) -> DFResult<Arc<dyn TableProvider>> {
-        let name = self.name;
         if !(4..=5).contains(&args.len()) {
-            let fourth = if name == FUNCTION_NAME {
-                "limit"
-            } else {
-                "distance_bounds"
-            };
-            return Err(DataFusionError::Plan(format!(
-                "{name} requires 4 or 5 arguments: (table_name, column_name, query_vector, {fourth}[, options])"
-            )));
+            return Err(DataFusionError::Plan(
+                "vector_search requires 4 or 5 arguments: (table_name, column_name, query_vector, k[, options])".into(),
+            ));
         }
-        let table_name = extract_string_literal(name, &args[0], "table_name")?;
-        let column_name = extract_string_literal(name, &args[1], "column_name")?;
-        let params = VectorSearchParams::parse(name, &args[3], args.get(4))?;
+        let table_name = extract_string_literal(FUNCTION_NAME, &args[0], "table_name")?;
+        let column_name = extract_string_literal(FUNCTION_NAME, &args[1], "column_name")?;
+        let params = VectorSearchParams::parse(&args[3], args.get(4))?;
         let query_vector = if matches!(args[2], Expr::Column(_)) {
             None
         } else {
@@ -271,12 +256,15 @@ impl TableFunctionImpl for VectorSearchFunction {
                 "Distance ranges require a single query vector".into(),
             ));
         }
-        let identifier = parse_table_identifier(name, &table_name, &self.default_database)?;
+        let identifier =
+            parse_table_identifier(FUNCTION_NAME, &table_name, &self.default_database)?;
 
         let catalog = Arc::clone(&self.catalog);
         let dynamic_options = self.dynamic_options.read().unwrap().clone();
         let table = block_on_with_runtime(
-            async move { load_search_table(&catalog, &identifier, name, dynamic_options).await },
+            async move {
+                load_search_table(&catalog, &identifier, FUNCTION_NAME, dynamic_options).await
+            },
             "vector_search: catalog access thread panicked",
         )?;
 
@@ -287,7 +275,7 @@ impl TableFunctionImpl for VectorSearchFunction {
             && schema.column_with_name(SEARCH_SCORE_COLUMN).is_some()
         {
             return Err(DataFusionError::Plan(format!(
-                "{name}: table already contains reserved column {SEARCH_SCORE_COLUMN}"
+                "vector_search: table already contains reserved column {SEARCH_SCORE_COLUMN}"
             )));
         }
         if params.range.is_some() {
@@ -462,10 +450,8 @@ impl TableProvider for VectorSearchTableProvider {
     }
 }
 
-/// Execution-time plan for `vector_search`: runs the ANN search, reads the matching
-/// rows, and gathers them into best-first relevance order when its stream is polled,
-/// so planning (and `EXPLAIN`) stays cheap and the work runs under DataFusion's
-/// `TaskContext`.
+/// Search when the stream is polled so planning and `EXPLAIN` stay cheap.
+/// Top-K restores relevance order. A range without K can emit rows in file order.
 #[derive(Debug, Clone)]
 struct VectorSearchExec {
     table: Table,
@@ -514,7 +500,10 @@ impl VectorSearchExec {
         self
     }
 
-    async fn compute_batch(&self) -> DFResult<RecordBatch> {
+    async fn search(
+        &self,
+        batch_size: usize,
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
         let snapshot = await_with_runtime(self.table.resolve_read_snapshot())
             .await
             .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
@@ -543,8 +532,27 @@ impl VectorSearchExec {
         .await?;
 
         if result.is_empty() {
-            return Ok(RecordBatch::new_empty(self.output_schema.clone()));
+            return Ok(stream::empty().boxed());
         }
+        // A pushed LIMIT can truncate ranked row IDs before planning the read.
+        if self.params.limit.is_none() && self.output_limit.is_none() {
+            return read_range_hits(
+                &search_table,
+                result,
+                self.output_schema.clone(),
+                batch_size,
+            )
+            .await;
+        }
+        let batch = self.read_top_k(&search_table, result).await?;
+        Ok(stream::iter([Ok(batch)]).boxed())
+    }
+
+    async fn read_top_k(
+        &self,
+        search_table: &Table,
+        result: GlobalIndexResult,
+    ) -> DFResult<RecordBatch> {
         if result.positions().is_ok() {
             let batch =
                 await_with_runtime(read_position_hits(&result, &self.output_schema)).await?;
@@ -567,7 +575,7 @@ impl VectorSearchExec {
 
         // Read the projected columns (+ internal `_ROW_ID`); the row-range scan yields
         // file order, realigned to relevance rank below.
-        let read_fields = projected_read_fields(&search_table, self.projection.as_ref())?;
+        let read_fields = projected_read_fields(search_table, self.projection.as_ref())?;
         let row_ranges = search_result.to_row_ranges().map_err(to_datafusion_error)?;
         let batches = await_with_runtime(async {
             let mut read_builder = search_table.new_read_builder();
@@ -652,7 +660,7 @@ impl ExecutionPlan for VectorSearchExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         if partition != 0 {
             return internal_err!(
@@ -660,7 +668,8 @@ impl ExecutionPlan for VectorSearchExec {
             );
         }
         let exec = self.clone();
-        let stream = stream::once(async move { exec.compute_batch().await });
+        let batch_size = context.session_config().batch_size().max(1);
+        let stream = stream::once(async move { exec.search(batch_size).await }).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
             Box::pin(stream),
@@ -710,6 +719,105 @@ fn projected_read_fields(
     Ok(read_fields)
 }
 
+/// Without a ranking requirement, let the core attach scores to each split.
+/// It still retains the matching IDs or positions, but projected rows can flow
+/// to DataFusion without buffering and reordering the entire result.
+pub(crate) async fn read_range_hits(
+    table: &Table,
+    result: GlobalIndexResult,
+    schema: ArrowSchemaRef,
+    batch_size: usize,
+) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
+    let fields: Vec<_> = datafusion_read_fields(table)
+        .into_iter()
+        .filter(|field| schema.column_with_name(field.name()).is_some())
+        .collect();
+    // COUNT(*) and score-only PK queries need no data files.
+    if fields.is_empty() && result.positions().is_ok() {
+        let len = result.positions().map_err(to_datafusion_error)?.len();
+        return Ok(stream::iter((0..len).step_by(batch_size))
+            .map(move |start| {
+                let positions = result.positions().map_err(to_datafusion_error)?;
+                position_scores(
+                    &positions[start..len.min(start.saturating_add(batch_size))],
+                    &schema,
+                )
+            })
+            .boxed());
+    }
+    let scan = table
+        .new_read_builder()
+        .with_read_type(fields.clone())
+        .new_scan()
+        .with_global_index_result(result)
+        .map_err(to_datafusion_error)?;
+    let plan = await_with_runtime(scan.plan())
+        .await
+        .map_err(to_datafusion_error)?;
+    let table = table.clone();
+    let batches = stream::iter(plan.into_splits())
+        .map(move |split| {
+            table
+                .new_read_builder()
+                .with_read_type(fields.clone())
+                .new_read()?
+                .to_arrow_with_index_score(&split, SEARCH_SCORE_COLUMN)
+        })
+        .try_flatten();
+    Ok(stream::try_unfold(batches, move |mut batches| {
+        let schema = schema.clone();
+        async move {
+            let Some(batch) = await_with_runtime(batches.try_next())
+                .await
+                .map_err(to_datafusion_error)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((project_search_batch(batch, &schema)?, batches)))
+        }
+    })
+    .boxed())
+}
+
+pub(crate) fn project_search_batch(
+    batch: RecordBatch,
+    schema: &ArrowSchemaRef,
+) -> DFResult<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let column = batch.column(batch.schema().index_of(field.name())?);
+            cast(column, field.data_type())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
+}
+
+fn position_scores(
+    positions: &[paimon::table::PrimaryKeySearchPosition],
+    schema: &ArrowSchemaRef,
+) -> DFResult<RecordBatch> {
+    let columns: Vec<ArrayRef> = if schema.fields().is_empty() {
+        vec![]
+    } else {
+        vec![Arc::new(Float32Array::from_iter_values(
+            positions.iter().map(|p| p.score),
+        ))]
+    };
+    let options = RecordBatchOptions::new().with_row_count(Some(positions.len()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
+}
+
 /// PK results carry file-local positions. The core reader resolves these on
 /// the search snapshot, restores rank order and appends the score column.
 pub(crate) async fn read_position_hits(
@@ -723,20 +831,7 @@ pub(crate) async fn read_position_hits(
         .filter(|&name| name != SEARCH_SCORE_COLUMN)
         .collect::<Vec<_>>();
     if projection.is_empty() {
-        let positions = result.positions().map_err(to_datafusion_error)?;
-        let columns: Vec<ArrayRef> = if schema.fields().is_empty() {
-            vec![]
-        } else {
-            vec![Arc::new(Float32Array::from_iter_values(
-                positions.iter().map(|p| p.score),
-            ))]
-        };
-        let options = RecordBatchOptions::new().with_row_count(Some(positions.len()));
-        return Ok(RecordBatch::try_new_with_options(
-            schema.clone(),
-            columns,
-            &options,
-        )?);
+        return position_scores(result.positions().map_err(to_datafusion_error)?, schema);
     }
     let mut stream = result
         .new_read_builder()
@@ -746,15 +841,7 @@ pub(crate) async fn read_position_hits(
         .map_err(to_datafusion_error)?;
     let mut batches = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(to_datafusion_error)? {
-        let columns = schema
-            .fields()
-            .iter()
-            .map(|field| {
-                let column = batch.column(batch.schema().index_of(field.name())?);
-                cast(column, field.data_type())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        batches.push(RecordBatch::try_new(schema.clone(), columns)?);
+        batches.push(project_search_batch(batch, schema)?);
     }
     Ok(arrow_select::concat::concat_batches(schema, &batches)?)
 }
@@ -898,8 +985,10 @@ mod tests {
             None,
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
         );
-        let batch = futures::executor::block_on(exec.compute_batch()).unwrap();
-        assert_eq!(batch.num_rows(), 0);
+        let mut batches = futures::executor::block_on(exec.search(1)).unwrap();
+        assert!(futures::executor::block_on(batches.try_next())
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

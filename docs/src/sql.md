@@ -156,7 +156,7 @@ the catalog-independent `path_to_descriptor` and `descriptor_to_string` scalar
 functions pre-registered. Use `register_catalog(...).await` to add one or more
 Paimon catalogs; registering a catalog also registers the built-in scalar
 function `blob_view` (alias `sys.blob_view`) and the built-in table-valued
-functions (`vector_search`, `vector_range_search`, `hybrid_search`, and `full_text_search`) against it.
+functions (`vector_search`, `hybrid_search`, and `full_text_search`) against it.
 It also manages session-scoped dynamic options internally for `SET`/`RESET` support.
 
 ### Reading files with `read_files`
@@ -3065,14 +3065,14 @@ CROSS JOIN LATERAL vector_search(
 Paimon supports approximate nearest neighbor (ANN) vector search through global
 vector indexes. DataFusion can search vindex indexes created by
 `CALL sys.create_global_index`. We recommend vindex DiskANN
-(`index_type => 'diskann'`). The session exposes `vector_search` and
-`vector_range_search` as table-valued functions.
+(`index_type => 'diskann'`). The `vector_search` table-valued function is registered
+as a UDTF on the DataFusion session context.
 
 ### Registration
 
-A `SQLContext` registers both vector functions with each catalog.
+When you use a `SQLContext`, `vector_search` is registered automatically for every catalog you register — no extra setup is needed.
 
-With a raw DataFusion `SessionContext`, register both with the same call:
+With a raw DataFusion `SessionContext`, register it explicitly:
 
 ```rust
 use paimon_datafusion::register_vector_search;
@@ -3083,15 +3083,16 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, k[, options])
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
-| `limit` | INT | Maximum number of results (top-k) |
+| `query_vector` | ARRAY or STRING | Constant numeric array, JSON vector, or a vector column in a lateral join. MaxSim also accepts a rectangular query matrix without distance bounds. |
+| `k` | INT | Constant non-negative integer. A positive value selects up to `k` matches per query. Zero returns all matches within a distance range. |
+| `options` | MAP or STRING | Optional constant DataFusion map or semicolon-separated `key=value` string. Can contain distance bounds, search options, or both. |
 
 The same query can pass its vector as a SQL array or JSON string.
 
@@ -3100,28 +3101,39 @@ SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
-The function performs ANN search across all matching vector index files for the
-target column, merges results, and returns the top-k rows ordered by relevance
-score. If no matching index is found, an empty result is returned.
+Without distance bounds, `vector_search` requires a positive `k`. It searches
+the matching vector indexes and merges the results by relevance. Passing
+search options alone keeps the original four-argument output schema.
+
+```sql
+SELECT * FROM vector_search(
+    'paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10, 'ivf.nprobe=32'
+);
+```
 
 ### Distance range search
 
-On primary-key (PK) and Data Evolution (DE) tables, use `vector_range_search`
-to collect all matches or pass distance bounds as the fifth argument of
-`vector_search` to keep the top K matches **inside** the interval.
-The bounds apply before ranking. Both forms return the projected table
-columns and expose `__paimon_search_score`. The original four-argument
-`vector_search` keeps its existing output schema.
+On primary-key (PK) and Data Evolution (DE) tables, pass `min_distance`,
+`max_distance`, or both in the fifth argument of `vector_search`. Each bound
+must be finite and is inclusive. Range queries accept one vector per query
+row and expose `__paimon_search_score` alongside the table columns.
 
-For a squared L2 index with distances 0, 1, 4 and 9, the first query returns
-distances 1, 4 and 9. The second returns 1 and 4.
+- Set `k = 0` to return every match. This requires at least one distance
+  bound. The result order is unspecified unless you use `ORDER BY`. An outer
+  SQL `LIMIT 0` returns no rows.
+- Set `k > 0` to select the top `k` matches after applying the distance bounds.
+
+For a squared L2 index with distances 0, 1, 4 and 9, the first query matches
+the rows at distances 1, 4 and 9. The second selects the two nearest matches
+at distances 1 and 4.
 
 ```sql
 SELECT id, __paimon_search_score
-FROM vector_range_search(
-    'items', 'embedding', [0, 0],
+FROM vector_search(
+    'items', 'embedding', [0, 0], 0,
     map(['min_distance', 'max_distance'], [1, 9])
-);
+)
+ORDER BY __paimon_search_score DESC, id;
 
 SELECT id, __paimon_search_score
 FROM vector_search(
@@ -3130,35 +3142,36 @@ FROM vector_search(
 );
 ```
 
-Pass a constant DataFusion map or a semicolon-separated `key=value` string.
-Supply at least one finite bound. Both endpoints are inclusive. Distances
-use squared L2, cosine distance (1 minus cosine similarity), or negative
+Distances use squared L2, cosine distance (1 minus cosine similarity), or negative
 inner product, according to the metric. Bounds apply to distances before
-conversion to scores. Range queries accept a single vector per query row.
+conversion to scores.
 
 For all three metrics, range queries compute distances on unindexed rows
 using the same float32 calculations as IVF-Flat. They compare these
-distances with the supplied float64 bounds, even when a limit is set.
-DE selects the highest float32 scores and breaks ties by smaller row ID.
+distances with the supplied float64 bounds for both zero and positive `k`.
+For Top-K, DE selects the highest float32 scores and breaks ties by smaller row ID.
 PK selects the smallest distances, so it can distinguish distances that
 round to the same score.
 
-A fifth argument to `vector_range_search` sets execution options. A lateral
-join searches once per input vector and keeps each query's scores separate.
+A lateral join searches once per input vector and keeps each query's scores
+separate. This example combines a distance bound with a search option.
 
 ```sql
-SELECT q.id, r.id, r.__paimon_search_score
+SELECT q.id AS query_id, r.id AS result_id, r.__paimon_search_score
 FROM queries q
-CROSS JOIN LATERAL vector_range_search(
-    'items', 'embedding', q.embedding,
-    'max_distance=9', 'vector-index.search-mode=detail'
+CROSS JOIN LATERAL vector_search(
+    'items', 'embedding', q.embedding, 0,
+    'max_distance=9;vector-index.search-mode=detail'
 ) AS r;
 ```
 
-An unbounded range search retains all hits in memory. For large result sets,
-use a bounded Top-K. When DataFusion pushes a SQL limit into a PK range scan,
-the search keeps only the best positions needed for that limit and any offset,
-up to the function's own K. An outer sort can require all matches.
+With `k = 0`, DataFusion reads matching rows in batches. The Rust search
+engine first collects matching row IDs or file positions and their scores,
+so memory use can grow with the number of matches. Use a positive `k` to
+bound the result size.
+When DataFusion pushes a SQL `LIMIT` into a PK range scan, the search keeps
+only the positions needed for that limit and any `OFFSET`, capped by `k` if
+positive. An outer sort can require all matches.
 
 Range search uses detail mode by default, including eligible unindexed rows.
 PK searches use compacted files. Explicit search widths can reduce recall,
@@ -3399,7 +3412,7 @@ CROSS JOIN LATERAL vector_search(
 ORDER BY query_id, result_id;
 ```
 
-The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. The lateral form returns the left row joined with the top-k matching rows from the target Paimon table for that row's query vector.
+The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. Each left row joins with up to `k` matches, or all matches in the [distance range](#distance-range-search) when `k = 0`.
 
 Fully translatable target-table predicates are also applied before each lateral
 Top-K:

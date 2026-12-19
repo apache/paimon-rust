@@ -31,7 +31,6 @@ use datafusion::arrow::array::{
     new_empty_array, Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array, ListArray,
     RecordBatch, UInt32Array,
 };
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::catalog::Session;
@@ -58,16 +57,17 @@ use datafusion::physical_plan::{
 };
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion::prelude::SessionConfig;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
 use paimon::spec::{Predicate, ROW_ID_FIELD_NAME};
-use paimon::table::{PreparedVectorSearchFilter, RowRange, Table};
+use paimon::table::{GlobalIndexResult, PreparedVectorSearchFilter, RowRange, Table};
 use paimon::vector_search::ScoredRowIds;
 use tokio::sync::OnceCell;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::analyze_filters;
 use crate::vector_search::{
-    read_position_hits, LateralVectorSearchTableProvider, VectorSearchParams,
+    project_search_batch, read_position_hits, read_range_hits, LateralVectorSearchTableProvider,
+    VectorSearchParams,
 };
 
 #[derive(Debug)]
@@ -751,9 +751,10 @@ impl LateralVectorSearchExec {
         &self,
         batch: RecordBatch,
         target: &OnceCell<PinnedFilter>,
-    ) -> DFResult<RecordBatch> {
+        batch_size: usize,
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
         if batch.num_rows() == 0 {
-            return empty_batch(self.output_schema.clone());
+            return Ok(stream::empty().boxed());
         }
 
         let vector_array = self
@@ -762,7 +763,7 @@ impl LateralVectorSearchExec {
             .into_array(batch.num_rows())?;
         let (query_vectors, left_query_rows) = collect_query_vectors(&vector_array)?;
         if query_vectors.is_empty() {
-            return empty_batch(self.output_schema.clone());
+            return Ok(stream::empty().boxed());
         }
 
         // Search and row retrieval must use the same snapshot, including
@@ -807,10 +808,117 @@ impl LateralVectorSearchExec {
             .await
             .map_err(|error| to_datafusion_table_error(error, target_table.identifier()))?;
 
+        if self.params.limit.is_none() {
+            if results.first().is_some_and(|r| r.row_ids().is_ok()) {
+                return self
+                    .read_de_range(target_table, results, batch, left_query_rows, batch_size)
+                    .await;
+            }
+            // PK positions are local to each query's physical splits.
+            let exec = self.clone();
+            let table = target_table.clone();
+            let hits = results
+                .into_iter()
+                .zip(left_query_rows)
+                .filter(|(result, _)| !result.is_empty());
+            let streams = stream::iter(hits).then(move |(result, left)| {
+                let exec = exec.clone();
+                let table = table.clone();
+                let batch = batch.clone();
+                async move {
+                    let rows =
+                        read_range_hits(&table, result, exec.target_schema.clone(), batch_size)
+                            .await?;
+                    Ok::<_, DataFusionError>(rows.map(move |target| {
+                        let target = target?;
+                        let indices = vec![left as u32; target.num_rows()];
+                        exec.join_rows(&batch, indices, target.columns().to_vec())
+                    }))
+                }
+            });
+            return Ok(streams.try_flatten().boxed());
+        }
+
+        let joined = self
+            .read_top_k(target_table, results, &batch, &left_query_rows)
+            .await?;
+        Ok(stream::iter([Ok(joined)]).boxed())
+    }
+
+    // The generated score is the final column of a range query.
+    fn target_read_schema(&self) -> ArrowSchemaRef {
+        if self.params.range.is_some() {
+            let mut schema = self.target_schema.as_ref().clone();
+            schema.fields = schema.fields[..schema.fields.len() - 1].to_vec().into();
+            Arc::new(schema)
+        } else {
+            self.target_schema.clone()
+        }
+    }
+
+    async fn read_de_range(
+        &self,
+        table: &Table,
+        results: Vec<GlobalIndexResult>,
+        batch: RecordBatch,
+        left_rows: Vec<usize>,
+        batch_size: usize,
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
+        // Read each target row once, even when many queries match it. Each
+        // match keeps its own score and a reference to the query row.
+        let mut matches = HashMap::<u64, Vec<(u32, f32)>>::new();
+        for (result, left) in results.into_iter().zip(left_rows) {
+            let hits = result.into_row_ids().map_err(to_datafusion_error)?;
+            for (id, score) in hits.row_ids.into_iter().zip(hits.scores) {
+                matches.entry(id).or_default().push((left as u32, score));
+            }
+        }
+        let schema = self.target_read_schema();
+        let rows = scan_target_rows(table, &schema, matches.keys().copied().collect()).await?;
+        let exec = self.clone();
+        let joined = rows.map(move |target| {
+            let target = target?;
+            let ids = target_row_ids(&target)?;
+            let mut groups = Vec::new();
+            for (right, id) in ids.iter().enumerate() {
+                if let Some(hits) = id.and_then(|id| matches.remove(&(id as u64))) {
+                    groups.push((right as u32, hits));
+                }
+            }
+            let target = project_search_batch(target, &schema)?;
+            let pairs = groups.into_iter().flat_map(|(right, hits)| {
+                hits.into_iter()
+                    .map(move |(left, score)| (left, right, score))
+            });
+            let exec = exec.clone();
+            let batch = batch.clone();
+            // A small target batch can expand to many query/result pairs.
+            Ok::<_, DataFusionError>(stream::iter(pairs).chunks(batch_size).map(move |pairs| {
+                let mut left = Vec::with_capacity(pairs.len());
+                let mut right = Vec::with_capacity(pairs.len());
+                let mut scores = Vec::with_capacity(pairs.len());
+                for (l, r, score) in pairs {
+                    left.push(l);
+                    right.push(r);
+                    scores.push(score);
+                }
+                exec.join_de_rows(&batch, &target, left, right, Some(scores))
+            }))
+        });
+        Ok(joined.try_flatten().boxed())
+    }
+
+    async fn read_top_k(
+        &self,
+        target_table: &Table,
+        results: Vec<GlobalIndexResult>,
+        batch: &RecordBatch,
+        left_query_rows: &[usize],
+    ) -> DFResult<RecordBatch> {
         if results.first().is_some_and(|r| r.positions().is_ok()) {
             let mut indices = Vec::new();
             let mut targets = Vec::new();
-            for (result, &left) in results.iter().zip(&left_query_rows) {
+            for (result, &left) in results.iter().zip(left_query_rows) {
                 if result.is_empty() {
                     continue;
                 }
@@ -819,7 +927,7 @@ impl LateralVectorSearchExec {
                 targets.push(target);
             }
             let target = arrow_select::concat::concat_batches(&self.target_schema, &targets)?;
-            return self.join_rows(&batch, indices, target.columns().to_vec());
+            return self.join_rows(batch, indices, target.columns().to_vec());
         }
 
         let results = results
@@ -830,13 +938,7 @@ impl LateralVectorSearchExec {
         // Read DE rows once for the entire batch. The same row can have a
         // different score for each query, so attach scores after the gather.
         let mut scores = self.params.range.map(|_| Vec::new());
-        let read_schema = if scores.is_some() {
-            let mut schema = self.target_schema.as_ref().clone();
-            schema.fields = schema.fields[..schema.fields.len() - 1].to_vec().into();
-            Arc::new(schema)
-        } else {
-            self.target_schema.clone()
-        };
+        let read_schema = self.target_read_schema();
         let (target_batch, target_row_id_to_index) =
             read_target_rows(target_table, &read_schema, &results).await?;
 
@@ -855,6 +957,17 @@ impl LateralVectorSearchExec {
             }
         }
 
+        self.join_de_rows(batch, &target_batch, left_indices, right_indices, scores)
+    }
+
+    fn join_de_rows(
+        &self,
+        batch: &RecordBatch,
+        target_batch: &RecordBatch,
+        left_indices: Vec<u32>,
+        right_indices: Vec<u32>,
+        scores: Option<Vec<f32>>,
+    ) -> DFResult<RecordBatch> {
         let right_indices = UInt32Array::from(right_indices);
         let mut columns = target_batch
             .columns()
@@ -864,7 +977,7 @@ impl LateralVectorSearchExec {
         if let Some(scores) = scores {
             columns.push(Arc::new(Float32Array::from(scores)));
         }
-        self.join_rows(&batch, left_indices, columns)
+        self.join_rows(batch, left_indices, columns)
     }
 
     fn join_rows(
@@ -960,11 +1073,19 @@ impl ExecutionPlan for LateralVectorSearchExec {
         );
         let target = Arc::clone(&lease.prepared_filter);
         let exec = self.clone();
-        let stream = input.then(move |batch| {
-            let exec = exec.clone();
-            let target = Arc::clone(&target);
-            async move { exec.process_batch(batch?, &target).await }
-        });
+        let batch_size = context.session_config().batch_size().max(1);
+        let stream = input
+            .then(move |batch| {
+                let exec = exec.clone();
+                let target = Arc::clone(&target);
+                async move {
+                    crate::runtime::await_with_runtime(
+                        exec.process_batch(batch?, &target, batch_size),
+                    )
+                    .await
+                }
+            })
+            .try_flatten();
         let stream = Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
             Box::pin(stream),
@@ -1056,19 +1177,15 @@ fn collect_query_vectors(array: &ArrayRef) -> DFResult<(Vec<Vec<f32>>, Vec<usize
     Ok((vectors, rows))
 }
 
-async fn read_target_rows(
+async fn scan_target_rows(
     table: &Table,
     target_schema: &ArrowSchemaRef,
-    results: &[ScoredRowIds],
-) -> DFResult<(RecordBatch, HashMap<u64, u32>)> {
-    let mut row_ids = results
-        .iter()
-        .flat_map(|result| result.row_ids.iter().copied())
-        .collect::<Vec<_>>();
+    mut row_ids: Vec<u64>,
+) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
     row_ids.sort_unstable();
     row_ids.dedup();
     if row_ids.is_empty() {
-        return Ok((empty_batch(target_schema.clone())?, HashMap::new()));
+        return Ok(stream::empty().boxed());
     }
 
     let row_ranges = row_ranges_from_row_ids(&row_ids)?;
@@ -1093,27 +1210,26 @@ async fn read_target_rows(
         .await
         .map_err(to_datafusion_error)?;
     if plan.splits().is_empty() {
-        return Ok((empty_batch(target_schema.clone())?, HashMap::new()));
+        return Ok(stream::empty().boxed());
     }
 
     let read = read_builder.new_read().map_err(to_datafusion_error)?;
-    let mut stream = read.to_arrow(plan.splits()).map_err(to_datafusion_error)?;
-    let mut batches = Vec::new();
-    while let Some(batch) = stream.try_next().await.map_err(to_datafusion_error)? {
-        batches.push(batch);
-    }
-    if batches.is_empty() {
-        return Ok((empty_batch(target_schema.clone())?, HashMap::new()));
-    }
+    let rows = read.to_arrow(plan.splits()).map_err(to_datafusion_error)?;
+    Ok(stream::try_unfold(rows, |mut rows| async move {
+        let batch = crate::runtime::await_with_runtime(rows.try_next())
+            .await
+            .map_err(to_datafusion_error)?;
+        Ok(batch.map(|batch| (batch, rows)))
+    })
+    .boxed())
+}
 
-    let read_schema = batches[0].schema();
-    let batch = arrow_select::concat::concat_batches(&read_schema, &batches)
-        .map_err(DataFusionError::from)?;
+fn target_row_ids(batch: &RecordBatch) -> DFResult<&Int64Array> {
     let row_id_index = batch
         .schema()
         .index_of(ROW_ID_FIELD_NAME)
         .map_err(DataFusionError::from)?;
-    let row_id_array = batch
+    batch
         .column(row_id_index)
         .as_any()
         .downcast_ref::<Int64Array>()
@@ -1121,8 +1237,30 @@ async fn read_target_rows(
             DataFusionError::Internal(
                 "_ROW_ID must be Int64 in vector search target read".to_string(),
             )
-        })?;
+        })
+}
 
+async fn read_target_rows(
+    table: &Table,
+    target_schema: &ArrowSchemaRef,
+    results: &[ScoredRowIds],
+) -> DFResult<(RecordBatch, HashMap<u64, u32>)> {
+    let row_ids = results
+        .iter()
+        .flat_map(|result| result.row_ids.iter().copied())
+        .collect::<Vec<_>>();
+    let batches = scan_target_rows(table, target_schema, row_ids)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    if batches.is_empty() {
+        return Ok((empty_batch(target_schema.clone())?, HashMap::new()));
+    }
+
+    let read_schema = batches[0].schema();
+    let batch = arrow_select::concat::concat_batches(&read_schema, &batches)
+        .map_err(DataFusionError::from)?;
+    let row_id_array = target_row_ids(&batch)?;
     let mut row_id_to_index = HashMap::new();
     for row in 0..batch.num_rows() {
         if row_id_array.is_null(row) {
@@ -1137,26 +1275,7 @@ async fn read_target_rows(
         row_id_to_index.insert(row_id, row as u32);
     }
 
-    // Paimon reads use storage Arrow types (for example `Utf8`), while the
-    // DataFusion provider schema may expose view types such as `Utf8View`.
-    let target_columns = target_schema
-        .fields()
-        .iter()
-        .map(|field| -> DFResult<ArrayRef> {
-            let index = batch
-                .schema()
-                .index_of(field.name())
-                .map_err(DataFusionError::from)?;
-            let column = batch.column(index);
-            if column.data_type() == field.data_type() {
-                Ok(Arc::clone(column))
-            } else {
-                cast(column.as_ref(), field.data_type()).map_err(DataFusionError::from)
-            }
-        })
-        .collect::<DFResult<Vec<_>>>()?;
-    let target_batch = RecordBatch::try_new(target_schema.clone(), target_columns)
-        .map_err(DataFusionError::from)?;
+    let target_batch = project_search_batch(batch, target_schema)?;
     Ok((target_batch, row_id_to_index))
 }
 

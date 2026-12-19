@@ -2026,19 +2026,38 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
-    async fn test_vector_range_search_de_java_index() {
+    async fn test_vector_search_range_de_java_index() {
         let (ctx, _, _tmp) = create_java_vindex_vector_search_context().await;
         let table = "'test_java_vindex_vector', 'embedding', [1,0,0,0]";
         let rows = range_rows(
             &ctx,
             &format!(
-                "SELECT __paimon_search_score, id, \"_ROW_ID\" FROM vector_range_search(
-             {table}, map(['max_distance'], [1.0]), 'vector-index.search-mode=detail')"
+                "SELECT __paimon_search_score, id, \"_ROW_ID\" FROM vector_search(
+             {table}, 0, map(['max_distance', 'vector-index.search-mode'], ['1.0', 'detail']))
+             ORDER BY id"
             ),
         )
         .await;
         assert_eq!(extract_ids_in_order(&rows), [0, 1]);
         assert_eq!(scores(&rows)[0], 1.0);
+        let score_only = range_rows(&ctx, &format!(
+            "SELECT __paimon_search_score FROM vector_search({table}, 0, 'max_distance=1') ORDER BY 1 DESC"
+        )).await;
+        assert_eq!(scores(&score_only), scores(&rows));
+        let count = range_rows(
+            &ctx,
+            &format!("SELECT COUNT(*) AS n FROM vector_search({table}, 0, 'max_distance=1')"),
+        )
+        .await;
+        assert_eq!(
+            count[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
         let limited = range_rows(
             &ctx,
             &format!(
@@ -2051,7 +2070,7 @@ mod vector_search_tests {
         assert_eq!(scores(&limited), scores(&rows)[1..]);
         let empty = range_rows(
             &ctx,
-            &format!("SELECT * FROM vector_range_search({table}, 'max_distance=-1')"),
+            &format!("SELECT * FROM vector_search({table}, 0, 'max_distance=-1')"),
         )
         .await;
         assert_eq!(empty.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -2066,8 +2085,8 @@ mod vector_search_tests {
         let rows = range_rows(
             &ctx,
             "SELECT q.id AS query_id, r.id AS result_id, r.__paimon_search_score
-             FROM paimon.default.range_queries q CROSS JOIN LATERAL vector_range_search(
-                 'test_java_vindex_vector', 'embedding', q.embedding, 'max_distance=1'
+             FROM paimon.default.range_queries q CROSS JOIN LATERAL vector_search(
+                 'test_java_vindex_vector', 'embedding', q.embedding, 0, 'max_distance=1'
              ) r WHERE r.id = 0 ORDER BY query_id",
         )
         .await;
@@ -2102,7 +2121,7 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
-    async fn test_vector_range_search_preserves_real_map_bounds() {
+    async fn test_vector_search_range_preserves_real_map_bounds() {
         let (ctx, _tmp) = create_pk_vector_search_context().await;
         // The first vector's squared L2 distance is the f32 just above 1.21.
         // An exact REAL endpoint must survive widening to DOUBLE.
@@ -2110,7 +2129,7 @@ mod vector_search_tests {
             let bounds = format!("map(['min_distance','max_distance'], [{bound},{bound}])");
             let table = "'pk_items', 'embedding', [1.1,0.0]";
             for call in [
-                format!("vector_range_search({table}, {bounds})"),
+                format!("vector_search({table}, 0, {bounds})"),
                 format!("vector_search({table}, 1, {bounds})"),
             ] {
                 let rows = range_rows(&ctx, &format!("SELECT id FROM {call}")).await;
@@ -2129,7 +2148,7 @@ mod vector_search_tests {
         .await;
         for call in [
             "vector_search('pk_items','embedding',[0,0],1)",
-            "vector_range_search('pk_items','embedding',[0,0],'max_distance=1')",
+            "vector_search('pk_items','embedding',[0,0],0,'max_distance=1')",
         ] {
             let sql = format!("SELECT __paimon_search_score FROM {call}");
             let err = ctx
@@ -2145,14 +2164,14 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
-    async fn test_vector_range_search_pk_java_index() {
+    async fn test_vector_search_range_pk_java_index() {
         let (ctx, _tmp) = create_pk_vector_search_context().await;
         let table = "'pk_items', 'embedding', [0,0]";
         let range =
-            format!("vector_range_search({table}, map(['min_distance', 'max_distance'], [1,9]))");
+            format!("vector_search({table}, 0, map(['min_distance', 'max_distance'], [1,9]))");
         let rows = range_rows(
             &ctx,
-            &format!("SELECT id, __paimon_search_score FROM {range}"),
+            &format!("SELECT id, __paimon_search_score FROM {range} ORDER BY id"),
         )
         .await;
         assert_eq!(extract_ids_in_order(&rows), [1, 2, 3]);
@@ -2165,7 +2184,7 @@ mod vector_search_tests {
         assert_eq!(extract_ids_in_order(&limited), [1, 2]);
         let filtered = range_rows(
             &ctx,
-            &format!("SELECT id FROM {range} WHERE id > 1 LIMIT 1"),
+            &format!("SELECT id FROM {range} WHERE id > 1 ORDER BY id LIMIT 1"),
         )
         .await;
         assert_eq!(extract_ids(&filtered), [2]);
@@ -2194,9 +2213,9 @@ mod vector_search_tests {
         let rows = range_rows(
             &ctx,
             "SELECT q.id AS query_id, r.id AS result_id, r.__paimon_search_score
-             FROM paimon.default.pk_queries q CROSS JOIN LATERAL vector_range_search(
-                 'pk_items', 'embedding', q.embedding, 'min_distance=1;max_distance=1'
-             ) r",
+             FROM paimon.default.pk_queries q CROSS JOIN LATERAL vector_search(
+                 'pk_items', 'embedding', q.embedding, 0, 'min_distance=1;max_distance=1'
+             ) r ORDER BY query_id, result_id",
         )
         .await;
         assert_eq!(extract_query_result_ids(&rows), [(10, 1), (20, 2), (20, 4)]);
@@ -2208,7 +2227,7 @@ mod vector_search_tests {
         let (ctx, _tmp) = create_pk_vector_search_context().await;
         let table = "'pk_items', 'embedding', [0,0]";
         let bounds = "'min_distance=1;max_distance=16'";
-        let range = format!("vector_range_search({table}, {bounds})");
+        let range = format!("vector_search({table}, 0, {bounds})");
         for (call, suffix, search_limit, expected_id) in [
             (range.clone(), "LIMIT 1", "1", 1),
             (
@@ -2254,20 +2273,47 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
-    async fn test_vector_range_search_rejects_invalid_bounds() {
+    async fn test_vector_search_rejects_invalid_limits_and_bounds() {
         let (ctx, _, _tmp) = create_java_vindex_vector_search_context().await;
-        for bounds in [
-            "'min_distance=NaN'",
-            "'max_distance=inf'",
-            "'max_distance=1;min_distance=2'",
-            "'max_distance=1;max_distance=2'",
-            "'typo=0'",
-            "NULL",
-            "'min_distance=0', 'max_distance=2'",
+        let table = "'test_java_vindex_vector', 'embedding', [1,0,0,0]";
+        for args in [
+            "0",
+            "0, 'vector-index.search-mode=detail'",
+            "0, 'min_distance=NaN'",
+            "0, 'max_distance=inf'",
+            "0, 'max_distance=1;min_distance=2'",
+            "0, 'max_distance=1;max_distance=2'",
+            "0, NULL",
+            "0, 'min_distance=0', 'max_distance=2'",
+            "1, 'max_distance=NaN'",
+            "-1, 'max_distance=1'",
+            "2147483648, 'min_distance=0'",
+            "4294967296, 'max_distance=1'",
+            "NULL, 'max_distance=1'",
+            "0.5, 'max_distance=1'",
         ] {
-            let sql = format!("SELECT * FROM vector_range_search('test_java_vindex_vector', 'embedding', [1,0,0,0], {bounds})");
+            let sql = format!("SELECT * FROM vector_search({table}, {args})");
             assert!(ctx.sql(&sql).await.is_err(), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_vector_search_zero_requires_bounds_and_differs_from_sql_limit_zero() {
+        let (ctx, _tmp) = window_search_context().await;
+        for sql in [
+            "SELECT * FROM vector_search('test_java_vindex_vector', 'embedding', [1,0,0,0], 0)",
+            "SELECT r.id FROM paimon.default.queries q CROSS JOIN LATERAL vector_search(
+                'test_java_vindex_vector', 'embedding', q.embedding, 0, 'vector-index.search-mode=detail'
+            ) r",
+        ] {
+            let error = ctx.sql(sql).await.expect_err("zero without distance bounds");
+            assert!(error.to_string().contains("k = 0 requires"), "{error}");
+        }
+        let sql = "SELECT id FROM vector_search(
+            'test_java_vindex_vector', 'embedding', [1,0,0,0], 0, 'max_distance=1'
+        )";
+        assert_eq!(extract_ids(&range_rows(&ctx, sql).await), [0, 1]);
+        assert!(extract_ids(&range_rows(&ctx, &format!("{sql} LIMIT 0")).await).is_empty());
     }
 
     #[tokio::test]
@@ -3080,6 +3126,7 @@ mod vector_search_tests {
                  'embedding', q.embedding, 1) AS r WHERE r.id = 6",
             &[],
             &[6],
+            extract_ids_in_order,
         )
         .await;
     }
@@ -3093,6 +3140,7 @@ mod vector_search_tests {
                  'embedding', q.embedding, 10, 'vector-index.search-mode=detail') AS r",
             &[0, 1, 2, 3, 4, 5],
             &[0, 6, 1, 2, 3, 4, 5],
+            extract_ids_in_order,
         )
         .await;
     }
@@ -3102,15 +3150,21 @@ mod vector_search_tests {
         check_lateral_snapshot(
             "SELECT r.id \
              FROM paimon.default.refresh_queries q \
-             CROSS JOIN LATERAL vector_range_search('paimon.default.test_java_vindex_vector', \
-                 'embedding', q.embedding, 'max_distance=0') AS r",
+             CROSS JOIN LATERAL vector_search('paimon.default.test_java_vindex_vector', \
+                 'embedding', q.embedding, 0, 'max_distance=0;vector-index.search-mode=detail') AS r",
             &[0],
             &[0, 6],
+            extract_ids,
         )
         .await;
     }
 
-    async fn check_lateral_snapshot(sql: &str, before: &[i32], after: &[i32]) {
+    async fn check_lateral_snapshot(
+        sql: &str,
+        before: &[i32],
+        after: &[i32],
+        ids: fn(&[RecordBatch]) -> Vec<i32>,
+    ) {
         let (ctx, catalog, _tmp) = create_java_vindex_vector_search_context().await;
         ctx.sql(
             "CALL sys.create_global_index( \
@@ -3153,7 +3207,7 @@ mod vector_search_tests {
         )
         .await
         .expect("first partition should finish");
-        assert_eq!(extract_ids_in_order(&first), before);
+        assert_eq!(ids(&first), before);
 
         let identifier = Identifier::new("default", "test_java_vindex_vector");
         let table = catalog
@@ -3211,7 +3265,7 @@ mod vector_search_tests {
         .await
         .expect("second partition should finish");
         assert_eq!(
-            extract_ids_in_order(&second),
+            ids(&second),
             before,
             "sequential partitions in one execution must use the same snapshot"
         );
@@ -3225,7 +3279,7 @@ mod vector_search_tests {
         .await
         .expect("refreshed execution should finish");
         assert_eq!(
-            extract_ids_in_order(&refreshed),
+            ids(&refreshed),
             after,
             "a reused physical plan must refresh the snapshot for a new execution"
         );

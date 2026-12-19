@@ -68,33 +68,25 @@ impl fmt::Display for VectorSearchParams {
 }
 
 impl VectorSearchParams {
-    pub(super) fn parse(name: &str, fourth: &Expr, fifth: Option<&Expr>) -> Result<Self> {
-        let mut options = fifth.map(parse_options).transpose()?.unwrap_or_default();
-        let (limit, range) = if name == FUNCTION_NAME {
-            let limit = extract_int_literal(name, fourth, "limit")?;
-            if limit <= 0 {
-                return Err(DataFusionError::Plan(
-                    "vector_search: limit must be positive".into(),
-                ));
-            }
-            (Some(limit as usize), take_range(&mut options)?)
-        } else {
-            let mut bounds = parse_options(fourth)?;
-            let range = take_range(&mut bounds)?;
-            if range.is_none() || !bounds.is_empty() {
-                return Err(DataFusionError::Plan(
-                    "vector_range_search: expected min_distance, max_distance or both in distance_bounds".into(),
-                ));
-            }
-            if options.contains_key("min_distance") || options.contains_key("max_distance") {
-                return Err(DataFusionError::Plan(
-                    "vector_range_search: specify bounds only in distance_bounds".into(),
-                ));
-            }
-            (None, range)
-        };
+    pub(super) fn parse(k: &Expr, options: Option<&Expr>) -> Result<Self> {
+        let k = extract_int_literal(FUNCTION_NAME, k, "k")?;
+        if !(0..=i64::from(i32::MAX)).contains(&k) {
+            return Err(DataFusionError::Plan(format!(
+                "vector_search: k must be between 0 and {}, got {k}",
+                i32::MAX
+            )));
+        }
+        let mut options = options.map(parse_options).transpose()?.unwrap_or_default();
+        let range = take_range(&mut options)?;
+        if k == 0 && range.is_none() {
+            return Err(DataFusionError::Plan(
+                "vector_search with k = 0 requires min_distance or max_distance".into(),
+            ));
+        }
+        // Spark's k = 0 means all hits in the interval. The core API expresses
+        // this by leaving the limit unset.
         Ok(Self {
-            limit,
+            limit: (k > 0).then_some(k as usize),
             range,
             options,
         })
@@ -146,15 +138,18 @@ fn parse_options(expr: &Expr) -> Result<BTreeMap<String, String>> {
     let Expr::Literal(scalar, _) = expr else {
         return Err(invalid());
     };
+    if scalar.is_null() {
+        return Ok(options);
+    }
     if let Some(text) = scalar.try_as_str().flatten() {
-        for pair in text.split(';') {
+        if text.trim().is_empty() {
+            return Ok(options);
+        }
+        for pair in text.split_terminator(';') {
             let (key, value) = pair.split_once('=').ok_or_else(invalid)?;
             insert(key, value)?;
         }
     } else if let ScalarValue::Map(map) = scalar {
-        if map.is_null(0) {
-            return Err(invalid());
-        }
         let entries = map.value(0);
         let keys = entries.column(0);
         let values = entries.column(1);

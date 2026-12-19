@@ -1021,7 +1021,6 @@ def test_table_functions_registered_with_catalog():
 
         for fn, arity in (
             ("vector_search", "4 or 5"),
-            ("vector_range_search", "4 or 5"),
             ("full_text_search", "4"),
         ):
             with pytest.raises(ValueError, match=rf"{fn} requires {arity} arguments"):
