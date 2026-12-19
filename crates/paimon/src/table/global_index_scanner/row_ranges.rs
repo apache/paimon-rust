@@ -98,6 +98,10 @@ pub(in crate::table) struct IndexRows {
 }
 
 impl IndexRows {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.bitmap.is_empty()
+    }
+
     pub(super) fn add_bitmap(&mut self, bitmap: RoaringTreemap, offset: i64, bounded: bool) {
         if !bounded {
             self.ranges.extend(
