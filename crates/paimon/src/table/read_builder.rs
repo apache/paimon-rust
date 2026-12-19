@@ -47,16 +47,14 @@ struct NormalizedFilter {
 /// partition-owned semantics, without requiring residual filtering above the
 /// scan.
 pub(super) fn is_exact_filter_pushdown_for_schema(
-    fields: &[DataField],
-    partition_keys: &[String],
+    schema: &crate::spec::TableSchema,
     filter: &Predicate,
 ) -> bool {
-    if partition_keys.is_empty() {
+    if schema.partition_keys().is_empty() {
         return false;
     }
 
-    let (_, data_predicates) =
-        split_partition_and_data_predicates(filter.clone(), fields, partition_keys);
+    let (_, data_predicates) = split_partition_and_data_predicates(filter.clone(), schema);
     data_predicates.is_empty()
 }
 
@@ -69,7 +67,7 @@ pub(super) fn split_scan_predicates(
     if partition_keys.is_empty() || table.schema().core_options().query_auth_enabled() {
         (None, filter.split_and())
     } else {
-        split_partition_and_data_predicates(filter, table.schema().fields(), partition_keys)
+        split_partition_and_data_predicates(filter, table.schema())
     }
 }
 
@@ -494,11 +492,7 @@ impl<'a> PaimonReadBuilder<'a> {
     pub fn is_exact_filter_pushdown(&self, filter: &Predicate) -> bool {
         // Masked partition predicates may need a read-side residual.
         !self.table.schema().core_options().query_auth_enabled()
-            && is_exact_filter_pushdown_for_schema(
-                self.table.schema().fields(),
-                self.table.schema().partition_keys(),
-                filter,
-            )
+            && is_exact_filter_pushdown_for_schema(self.table.schema(), filter)
     }
 
     /// Set row ID ranges `[from, to]` (inclusive). An empty vector selects no rows.

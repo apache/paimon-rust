@@ -56,11 +56,7 @@ impl PkVectorSearchParams {
         let core = table.schema().core_options();
         core.ensure_read_authorized()?;
         let has_data_predicate = filter.is_some_and(|f| {
-            let (_, data) = split_partition_and_data_predicates(
-                f.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
-            );
+            let (_, data) = split_partition_and_data_predicates(f.clone(), table.schema());
             !data.is_empty()
         });
         if has_data_predicate

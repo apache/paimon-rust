@@ -70,6 +70,15 @@ impl GlobalIndexScanner {
             let Ok(Some(plan)) = CompositePlan::plan(&fields, predicate) else {
                 continue;
             };
+            // A legacy ORC LTZ bound may have been indexed in a different zone.
+            // Leave it to the residual and keep planning independent indexes.
+            if !self.verified_source
+                && fields.iter().take(plan.bound_columns).any(|field| {
+                    field.data_type().contains_ltz() || self.historical_ltz.contains(&field.id())
+                })
+            {
+                continue;
+            }
             let indexed_coverage = coverage(entries);
             if plan.bound_columns == 1 && self.single_column_covers(ids[0], &indexed_coverage) {
                 continue;

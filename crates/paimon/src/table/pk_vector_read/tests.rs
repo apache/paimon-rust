@@ -1187,15 +1187,13 @@ fn residual_uses_only_data_conjuncts_of_the_filter() {
         .unwrap();
     let ts = TableSchema::new(0, &schema);
     let fields = ts.fields();
-    let partition_keys = ts.partition_keys();
     let pb = PredicateBuilder::new(fields);
 
     // Partition-only `dt = 'a'` -> no residual data predicate (residual skipped;
     // the partition is enforced by planning alone).
     let (_p, data) = split_partition_and_data_predicates(
         pb.equal("dt", Datum::String("a".to_string())).unwrap(),
-        fields,
-        partition_keys,
+        &ts,
     );
     assert!(
         data.is_empty(),
@@ -1203,11 +1201,8 @@ fn residual_uses_only_data_conjuncts_of_the_filter() {
     );
 
     // Data-only `id > 5` -> kept as the residual.
-    let (_p, data) = split_partition_and_data_predicates(
-        pb.greater_than("id", Datum::Int(5)).unwrap(),
-        fields,
-        partition_keys,
-    );
+    let (_p, data) =
+        split_partition_and_data_predicates(pb.greater_than("id", Datum::Int(5)).unwrap(), &ts);
     assert_eq!(data.len(), 1, "data-only filter must remain the residual");
 
     // `dt = 'a' AND id > 5` -> only the data conjunct enters the residual.
@@ -1216,8 +1211,7 @@ fn residual_uses_only_data_conjuncts_of_the_filter() {
             pb.equal("dt", Datum::String("a".to_string())).unwrap(),
             pb.greater_than("id", Datum::Int(5)).unwrap(),
         ]),
-        fields,
-        partition_keys,
+        &ts,
     );
     assert_eq!(
         data.len(),
@@ -1232,7 +1226,7 @@ fn residual_uses_only_data_conjuncts_of_the_filter() {
         pb.equal("dt", Datum::String("a".to_string())).unwrap(),
         pb.greater_than("id", Datum::Int(5)).unwrap(),
     ]);
-    let (_p, data) = split_partition_and_data_predicates(mixed.clone(), fields, partition_keys);
+    let (_p, data) = split_partition_and_data_predicates(mixed.clone(), &ts);
     assert_eq!(
         data,
         vec![mixed],

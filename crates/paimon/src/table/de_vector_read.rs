@@ -28,7 +28,7 @@ use crate::table::global_index_scanner::{
     unindexed_ranges_for_global_index_entries, unindexed_ranges_for_indexed_coverage,
     GlobalIndexScanner, RowRangeIndex,
 };
-use crate::table::global_index_search_filter::matching_row_ids_for_filter;
+use crate::table::global_index_search_filter::{matching_row_ids_for_filter, needs_ltz_refinement};
 use crate::table::global_index_types::normalize_queryable_global_index_type;
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_vector_position_read::SEARCH_SCORE_COLUMN;
@@ -1116,8 +1116,7 @@ async fn evaluate_batch_vector_search_with_executor(
         if let (Some(table), Some(filter)) = (evaluation.table, evaluation.filter) {
             let (partition, _) = crate::table::bucket_filter::split_partition_and_data_predicates(
                 filter.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
+                table.schema(),
             );
             if let Some(partition) = partition {
                 // The split helper projects onto the partition row, while the
@@ -1168,8 +1167,7 @@ async fn evaluate_batch_vector_search_with_executor(
         Some(table) => {
             let data = crate::table::bucket_filter::split_partition_and_data_predicates(
                 filter.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
+                table.schema(),
             )
             .1;
             (!data.is_empty()).then(|| Predicate::and(data))
@@ -1180,8 +1178,17 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .map(|_| effective_core.scalar_prefilter_search_mode())
         .transpose()?;
+    // A bitmap built before or after ALTER may still encode a different
+    // ORC reader zone. Resolve these rows once, before any shard ranks hits.
+    let refine_ltz = match &scalar_filter {
+        Some(filter) => needs_ltz_refinement(evaluation.table, filter).await,
+        None => false,
+    };
     let mut bitmap_filters = HashMap::new();
-    if let (Some(table), Some(filter)) = (evaluation.table, &scalar_filter) {
+    if let (Some(table), Some(filter)) = (
+        evaluation.table,
+        scalar_filter.as_ref().filter(|_| !refine_ltz),
+    ) {
         let mut catalog_schema = None;
         for (&name, group) in &centroid_files {
             if let Some(bound) = super::centroid_bitmap::BitmapPredicate::for_generation(
@@ -1214,7 +1221,7 @@ async fn evaluate_batch_vector_search_with_executor(
     {
         // A Top-K post-filter can miss valid range hits. Resolve the full
         // predicate at the pinned snapshot before searching these shards.
-        let matches = if range_search {
+        let matches = if range_search || refine_ltz {
             let table = evaluation
                 .table
                 .ok_or_else(|| crate::Error::ConfigInvalid {
@@ -1757,7 +1764,10 @@ pub(super) async fn scalar_unindexed_ranges(
     search_mode: GlobalIndexSearchMode,
     data_ranges: &[RowRange],
 ) -> crate::Result<Vec<RowRange>> {
-    if search_mode == GlobalIndexSearchMode::Fast {
+    // LTZ refinement already covers every selected vector range.
+    if search_mode == GlobalIndexSearchMode::Fast
+        || needs_ltz_refinement(evaluation.table, filter).await
+    {
         return Ok(Vec::new());
     }
     let mut leaf_refs = Vec::new();

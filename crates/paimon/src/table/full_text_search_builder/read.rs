@@ -57,8 +57,7 @@ impl FullTextRead {
             if let Some(filter) = &context.filter {
                 let (_, data) = super::super::bucket_filter::split_partition_and_data_predicates(
                     filter.clone(),
-                    table.schema().fields(),
-                    table.schema().partition_keys(),
+                    table.schema(),
                 );
                 if !data.is_empty() {
                     return Err(crate::Error::Unsupported {
@@ -128,8 +127,7 @@ impl FullTextRead {
                 let (partition, _) =
                     super::super::bucket_filter::split_partition_and_data_predicates(
                         filter.clone(),
-                        table.schema().fields(),
-                        table.schema().partition_keys(),
+                        table.schema(),
                     );
                 partition.map(|partition| {
                     super::super::partition_filter::PartitionFilter::from_predicate(

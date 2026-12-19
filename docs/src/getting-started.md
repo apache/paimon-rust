@@ -710,6 +710,43 @@ Quantized indexes and DiskANN with float16 vectors use approximate distances,
 so rows near a boundary can be included or missed. Top-K refinement factors
 do not apply to range queries.
 
+### Legacy ORC timestamps
+
+For legacy ORC `TIMESTAMP_LTZ` values, set `orc.timestamp-ltz.legacy.time-zone`
+to the Java reader's JVM time zone. Rust defaults to UTC. The reader adds the
+offset at the stored instant. For example, with `America/New_York`, a stored
+`2024-11-03T06:00:00Z` reads as `2024-11-03 01:00:00`. Set
+`orc.timestamp-ltz.legacy.type=false` to read the stored instant directly.
+
+Rust uses the time-zone database bundled with Jiff. A JVM with a different
+database release can resolve the same zone and instant to a different offset.
+For example, at `2040-07-01T00:00:00Z` in `Africa/Casablanca`, Jiff with
+2026c returned UTC while Corretto 17.0.13 with 2024a returned UTC+01:00.
+Check offsets for the dates in your data before comparing readers or rewriting
+ORC files. A Parquet rewrite can persist the value computed at rewrite time.
+Use the stored table options for compaction. Compaction checks the original
+ORC file schemas even after a column type change. It rejects rewrites that
+would persist a temporary time-zone override or change a partition or bucket
+key without moving the row. Changing an ORC column from `TIMESTAMP_LTZ` to
+`BIGINT` materializes the visible seconds even when the output is ORC. With
+a legacy offset, a rewrite that must also preserve the same field's raw
+ordering value, or another raw LTZ column in the batch, is rejected.
+
+A legacy offset can make a timestamp in a data file differ from its partition
+or bucket key. In that case, scans evaluate timestamp predicates on the values
+returned by the reader instead of pruning by the stored key.
+
+Row-ID indexes may lack the source file format and build time zone. When these
+are unknown, scans keep candidates for `TIMESTAMP_LTZ` comparisons and check
+the values in the data files. This also applies to scalar filters in full-text
+and vector searches. Vector searches can read additional data to check the
+filter against the selected snapshot before ranking. Other index keys can
+still narrow the scan. After an ALTER, a `BIGINT`, `STRING`, or `TIMESTAMP`
+key may come from a former `TIMESTAMP_LTZ` column. Data Evolution compaction
+can retain the index after replacing the source files. Readers follow the
+field ID through schema history and check uncertain matches against the
+selected snapshot, including when an older schema is unavailable.
+
 ## Building from Source
 
 ```bash

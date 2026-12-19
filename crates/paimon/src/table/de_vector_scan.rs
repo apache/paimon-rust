@@ -313,11 +313,8 @@ impl Scan for DeVectorScan {
             None => Vec::new(),
         };
         if let Some(filter) = &self.filter {
-            let (partition, _) = split_partition_and_data_predicates(
-                filter.clone(),
-                plan.table.schema().fields(),
-                plan.table.schema().partition_keys(),
-            );
+            let (partition, _) =
+                split_partition_and_data_predicates(filter.clone(), plan.table.schema());
             if let Some(partition) = partition {
                 let fields = plan.table.schema().partition_fields();
                 let partition = PartitionFilter::from_predicate(partition, &fields);

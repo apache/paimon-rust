@@ -26,7 +26,7 @@ use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
 use super::global_index_scanner::RowRangeIndex;
 use super::global_index_types::normalize_queryable_global_index_type;
-use super::kv_file_reader::retain_primary_key_conjuncts;
+use super::kv_file_reader::{retain_primary_key_conjuncts, storage_primary_keys};
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
 use super::source::{
@@ -270,6 +270,7 @@ async fn read_all_manifest_entries(
     manifest_parallelism: usize,
     scan_stats: &mut ScanStats,
 ) -> crate::Result<Vec<ManifestEntry>> {
+    let orc_legacy_ltz = CoreOptions::new(table.schema().options()).orc_legacy_ltz();
     let file_io = table.file_io();
     let table_path = table.location();
     let bucket_predicate = bucket_selector.and_then(BucketSelector::manifest_predicate);
@@ -451,6 +452,7 @@ async fn read_all_manifest_entries(
                             current_schema_id,
                             schema_fields,
                             key_fields,
+                            orc_legacy_ltz,
                         )
                     {
                         counters.pruned_by_data_stats += 1;
@@ -664,7 +666,10 @@ fn split_row_ranges_for_files(
     Ok(Some(split_ranges))
 }
 
-fn scan_predicate_field_ids(predicates: &[Predicate], schema_fields: &[DataField]) -> HashSet<i32> {
+pub(super) fn scan_predicate_field_ids(
+    predicates: &[Predicate],
+    schema_fields: &[DataField],
+) -> HashSet<i32> {
     let mut leaf_refs = Vec::new();
     for predicate in predicates {
         crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut leaf_refs);
@@ -1440,8 +1445,7 @@ impl<'a> TableScan<'a> {
                 }
                 if !scan.data_predicates.is_empty()
                     && !super::read_builder::is_exact_filter_pushdown_for_schema(
-                        scan.table.schema().fields(),
-                        scan.table.schema().partition_keys(),
+                        scan.table.schema(),
                         &Predicate::and(scan.data_predicates.clone()),
                     )
                 {
@@ -2267,8 +2271,7 @@ impl<'a> PaimonTableScan<'a> {
         {
             let (partition, data) = super::bucket_filter::split_partition_and_data_predicates(
                 Predicate::and(std::mem::take(&mut scan.data_predicates)),
-                fields,
-                self.table.schema().partition_keys(),
+                self.table.schema(),
             );
             scan.partition_filter = partition.map(|predicate| {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
@@ -2783,6 +2786,9 @@ impl<'a> PaimonTableScan<'a> {
         settings: GlobalIndexScanSettings,
         data_ranges: &[RowRange],
     ) -> crate::Result<Option<Vec<RowRange>>> {
+        if index_entries.is_empty() {
+            return Ok(None);
+        }
         let resolved = super::global_index_scanner::GlobalIndexScanner::read_defaults(
             self.table.schema().options(),
             index_entries,
@@ -2813,6 +2819,11 @@ impl<'a> PaimonTableScan<'a> {
                 data_ranges,
             },
             self.table.schema().options(),
+            super::global_index_search_filter::historical_ltz_fields(
+                &self.table,
+                &self.data_predicates,
+            )
+            .await,
         )
         .await
     }
@@ -2844,20 +2855,12 @@ impl<'a> PaimonTableScan<'a> {
         settings: Option<GlobalIndexScanSettings>,
         manifest_row_ranges: Option<Vec<RowRange>>,
     ) -> crate::Result<Option<Vec<RowRange>>> {
-        if self.row_ranges.is_some()
-            || !matches!(
-                settings,
-                Some(GlobalIndexScanSettings {
-                    search_mode: GlobalIndexSearchMode::Detail,
-                    ..
-                })
-            )
-        {
+        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
+            return Ok(manifest_row_ranges);
+        };
+        if self.row_ranges.is_some() || settings.search_mode != GlobalIndexSearchMode::Detail {
             return Ok(manifest_row_ranges);
         }
-        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
-            return Ok(None);
-        };
         let data_ranges = global_index_detail_data_ranges(entries);
         self.evaluate_global_index_row_ranges(snapshot, index_entries, settings, &data_ranges)
             .await
@@ -2878,10 +2881,12 @@ impl<'a> PaimonTableScan<'a> {
     fn stats_pruning_predicates(&self) -> Vec<Predicate> {
         let has_primary_keys = !self.table.schema().primary_keys().is_empty();
         if has_primary_keys && self.requires_key_merge() {
+            let schema = self.table.schema();
+            let keys = schema.trimmed_primary_keys();
             retain_primary_key_conjuncts(
                 &self.data_predicates,
-                self.table.schema().fields(),
-                &self.table.schema().trimmed_primary_keys(),
+                schema.fields(),
+                &storage_primary_keys(schema.fields(), &keys, schema.core_options()),
             )
         } else {
             self.data_predicates.clone()
@@ -6057,6 +6062,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orc_ltz_writer_zone_bounds_keep_matching_split() {
+        let schema = PaimonSchema::builder()
+            .column(
+                "v",
+                DataType::LocalZonedTimestamp(
+                    crate::spec::LocalZonedTimestampType::new(3).unwrap(),
+                ),
+            )
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("db", "t"),
+            "memory:/orc_stats".into(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        let pred = PredicateBuilder::new(table.schema().fields())
+            .equal(
+                "v",
+                Datum::LocalZonedTimestamp {
+                    millis: 1_705_303_800_000,
+                    nanos: 0,
+                },
+            )
+            .unwrap();
+        setup_scan_stats_dirs(&table).await;
+        let files = [
+            ("part.orc", 1_705_321_800_000),
+            ("matching.orc", 1_705_303_800_000),
+            ("part.parquet", 1_705_321_800_000),
+        ]
+        .into_iter()
+        .map(|(file_name, millis)| {
+            let mut file = make_evo_file(file_name, 10, 2, 1, None);
+            let mut min = BinaryRowBuilder::new(1);
+            let mut max = BinaryRowBuilder::new(1);
+            min.write_timestamp_compact(0, millis);
+            max.write_timestamp_compact(0, millis);
+            file.value_stats = BinaryTableStats::new(
+                min.build_serialized(),
+                max.build_serialized(),
+                vec![Some(0)],
+            );
+            file
+        })
+        .collect::<Vec<_>>();
+        let mut key_file = files[0].clone();
+        key_file.key_stats = key_file.value_stats.clone();
+        for legacy in [false, true] {
+            assert_eq!(
+                data_file_matches_predicates_with_key_stats(
+                    &key_file,
+                    &[],
+                    std::slice::from_ref(&pred),
+                    key_file.schema_id,
+                    table.schema().fields(),
+                    &["v".to_string()],
+                    legacy,
+                ),
+                legacy
+            );
+        }
+        TableCommit::new(table.clone(), "orc-stats".into())
+            .commit(vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                files,
+            )])
+            .await
+            .unwrap();
+        for (legacy, expected, pruned) in [
+            ("true", vec!["matching.orc", "part.orc"], 1),
+            ("false", vec!["matching.orc"], 2),
+        ] {
+            let table = table.copy_with_options(HashMap::from([
+                ("orc.timestamp-ltz.legacy.type".into(), legacy.into()),
+                ("file-index.read.enabled".into(), "false".into()),
+            ]));
+            let mut builder = table.new_read_builder();
+            builder.with_filter(pred.clone());
+            let plan = builder.new_scan().plan().await.unwrap();
+            let mut kept: Vec<_> = plan
+                .splits()
+                .iter()
+                .flat_map(|s| s.data_files())
+                .map(|f| f.file_name.as_str())
+                .collect();
+            kept.sort_unstable();
+            assert_eq!(kept, expected);
+            assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, pruned);
+        }
+    }
+
+    #[tokio::test]
     async fn orc_padded_char_bounds_keep_matching_split() {
         let schema = PaimonSchema::builder()
             .column("v", DataType::Char(crate::spec::CharType::new(4).unwrap()))
@@ -6567,6 +6667,7 @@ mod tests {
             TEST_SCHEMA_ID,
             &fields,
             &key_fields,
+            true,
         ));
 
         let key_b_in_range = pb.equal("key_b", Datum::Int(150)).unwrap();
@@ -6577,6 +6678,7 @@ mod tests {
             TEST_SCHEMA_ID,
             &fields,
             &key_fields,
+            true,
         ));
     }
 
@@ -6675,6 +6777,7 @@ mod tests {
             TEST_SCHEMA_ID,
             &fields,
             &["id".to_string()],
+            true,
         ));
     }
 
