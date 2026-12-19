@@ -338,6 +338,13 @@ class StreamTableScan:
     def notify_checkpoint_complete(self, next_snapshot: Optional[int]) -> None: ...
 
 
+class BlobBatchReader:
+    def __iter__(self) -> "BlobBatchReader": ...
+    def __next__(self) -> Tuple[int, List[bytes]]: ...
+    def close(self) -> None:
+        """Cancel outstanding work and discard any queued batches."""
+        ...
+
 class RecordBatchReader:
     @property
     def schema(self) -> Optional[pyarrow.Schema]:
@@ -521,6 +528,23 @@ class Table:
     def schema_json(self) -> str: ...
     def uuid(self) -> str: ...
     def new_system_read(self, name: str) -> SystemRead: ...
+    def stream_blobs(self, descriptors: Sequence[bytes], *, batch_size: int = 256,
+                     prefetch: int = 8, max_buffered_bytes: int = 536870912) -> BlobBatchReader:
+        """Yield (start, payloads) in completion order, in input order within a batch.
+
+        Non-null descriptors are copied at construction. At most prefetch (1-8)
+        batches run at once. The byte budget covers declared payload lengths
+        until delivery. Oversized or unknown-length payloads run alone.
+        """
+        ...
+    def read_blobs(self, descriptors: Sequence[bytes]) -> List[bytes]:
+        """Fetch non-null serialized BLOB descriptors using this table's FileIO.
+
+        Returns one bytes object per input, preserving order and duplicates.
+        The entire output batch is materialized. Bound the input batch size
+        when reading large payloads.
+        """
+        ...
     def new_read_builder(self, options: Optional[Dict[str, str]] = None) -> ReadBuilder:
         """Create a read builder on a copy of this table with ``options``.
 
