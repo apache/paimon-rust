@@ -2413,6 +2413,58 @@ async fn test_missing_global_index_meta_returns_error() {
 }
 
 #[tokio::test]
+async fn array_row_multivalue_requires_compatible_child_keys_after_widening() {
+    use crate::spec::{
+        ArrayType, BigIntType, DataEvolutionIndexSourceMeta, IntType, RowType, Schema, TableSchema,
+    };
+    use crate::table::global_index_schema::GlobalIndexSchema;
+    let schema = |id, ty| {
+        let row = DataType::Row(RowType::new(vec![DataField::new(1, "id".into(), ty)]));
+        let schema = Schema::builder()
+            .column("items", DataType::Array(ArrayType::new(row)))
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", "true")
+            .build()
+            .unwrap();
+        TableSchema::new(id, &schema)
+    };
+    let table = crate::table::Table::new(
+        crate::io::FileIOBuilder::new("memory").build().unwrap(),
+        crate::catalog::Identifier::new("test", "items"),
+        "memory:/items".into(),
+        schema(1, DataType::BigInt(BigIntType::new())),
+        None,
+    );
+    let original = schema(0, DataType::Int(IntType::new()));
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(0))
+        .unwrap()
+        .write(serde_json::to_vec(&original).unwrap().into())
+        .await
+        .unwrap();
+    let mut file = make_global_index_entry_with_type(
+        MULTIVALUE_GLOBAL_INDEX_TYPE,
+        "items.index",
+        0,
+        0,
+        1,
+        &BTreeIndexMeta::new(None, None, false),
+    )
+    .index_file;
+    let mut check = GlobalIndexSchema::new(&table);
+    assert!(!check.compatible(&file).await);
+    for id in [DataEvolutionIndexSourceMeta::UNKNOWN_SCHEMA_ID, 0, 1] {
+        file.global_index_meta.as_mut().unwrap().source_meta = Some(
+            DataEvolutionIndexSourceMeta::new_with_schema_id(1, id)
+                .unwrap()
+                .serialize(),
+        );
+        assert_eq!(check.compatible(&file).await, id == 1);
+    }
+}
+
+#[tokio::test]
 async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     use crate::spec::{ArrayType, IntType, PredicateBuilder, RowType, VarBinaryType};
     let int = DataType::Int(IntType::new());
@@ -2485,7 +2537,7 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     let probe = Arc::new(QueryIoProbe::default());
     scanner.query_io_probe = Some(probe.clone());
     let all = builder
-        .array_contains_all(&a, vec![Datum::Int(1), Datum::Int(2)])
+        .array_contains_all(&a, vec![Datum::Int(1), Datum::Int(2), Datum::Int(1)])
         .unwrap();
     let result = scanner.evaluate(&all).await.unwrap().unwrap();
     assert_eq!(

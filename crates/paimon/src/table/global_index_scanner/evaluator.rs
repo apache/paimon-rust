@@ -691,7 +691,11 @@ impl GlobalIndexScanner {
         // Only ranges split by key need a union across files before intersecting keys.
         let mut split_matches: Option<GlobalIndexScanResult> = None;
         if !split.is_empty() {
+            let mut seen = HashSet::new();
             for key in &keys {
+                if matches!(key, Datum::Bytes(bytes) if !seen.insert(bytes)) {
+                    continue;
+                }
                 let lookup = (
                     PredicateOperator::ArrayContains,
                     std::slice::from_ref(key),
