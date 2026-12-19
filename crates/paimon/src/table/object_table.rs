@@ -228,7 +228,7 @@ impl ObjectTable {
         // Parsing a key as a URL would escape spaces and truncate it at ? or #.
         #[cfg(windows)]
         let location = location.replace('\\', "/");
-        let prefix = format!("{}/", location.trim_end_matches('/'));
+        let prefix = format!("{}/", listing_path(&location).trim_end_matches('/'));
         Ok(statuses
             .map(move |status| {
                 status.and_then(|status| object_entry_from_status(&location, &prefix, status))
@@ -237,13 +237,21 @@ impl ObjectTable {
     }
 }
 
+// The local backend can list a file:/// root as file:/. Compare the
+// filesystem components without interpreting escapes in the file name.
+fn listing_path(path: &str) -> &str {
+    path.strip_prefix("file://")
+        .filter(|path| path.starts_with('/'))
+        .or_else(|| path.strip_prefix("file:"))
+        .unwrap_or(path)
+}
+
 fn object_entry_from_status(
     location: &str,
     prefix: &str,
     status: crate::io::FileStatus,
 ) -> Result<ObjectEntry> {
-    let relative = status
-        .path
+    let relative = listing_path(&status.path)
         .strip_prefix(prefix)
         .ok_or_else(|| Error::DataInvalid {
             message: format!(
@@ -286,6 +294,13 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn local_listing_paths_use_the_same_root() {
+        let root = listing_path("file:///tmp/objects");
+        let path = listing_path("file:/tmp/objects/图 %2F#one.txt");
+        assert_eq!(path.strip_prefix(root), Some("/图 %2F#one.txt"));
+    }
 
     #[tokio::test]
     async fn object_paths_keep_literal_file_name_characters() {
