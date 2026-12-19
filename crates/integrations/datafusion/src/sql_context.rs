@@ -2253,14 +2253,21 @@ impl SQLContext {
                 "UPDATE on temporary tables or views is not supported".into(),
             ));
         }
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
+        let (catalog, catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
 
         let table = catalog
             .get_table(&identifier)
             .await
             .map_err(to_datafusion_error)?;
 
-        crate::update::execute_update(self, update, table, enable_ident_normalization).await
+        crate::update::execute_update(
+            self,
+            update,
+            table,
+            &catalog_name,
+            enable_ident_normalization,
+        )
+        .await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
