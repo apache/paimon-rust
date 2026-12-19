@@ -1666,7 +1666,10 @@ def test_split_serialize_encodes_deletions_and_external_path():
         ] + [None] * (n - 1)
         payload["data_files"][0]["_EXTERNAL_PATH"] = "s3://ext/data-0.parquet"
 
-        data = cls(json.dumps(payload).encode()).serialize()
+        split = cls(json.dumps(payload).encode())
+        assert split.files()[0].path == "s3://ext/data-0.parquet"
+        assert split.total_size() == sum(file.file_size for file in split.files())
+        data = split.serialize()
         assert b"dv/idx-0" in data                 # deletion file path
         assert b"s3://ext/data-0.parquet" in data  # external path
 
