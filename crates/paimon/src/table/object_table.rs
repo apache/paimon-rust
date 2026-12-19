@@ -224,11 +224,14 @@ impl ObjectTable {
             .list_status_recursive_stream(&self.location, limit)
             .await?;
         let location = self.location.clone();
-        let location_path = normalized_path(&location);
+        // FileIO returns the original location followed by literal object keys.
+        // Parsing a key as a URL would escape spaces and truncate it at ? or #.
+        #[cfg(windows)]
+        let location = location.replace('\\', "/");
+        let prefix = format!("{}/", location.trim_end_matches('/'));
         Ok(statuses
             .map(move |status| {
-                status
-                    .and_then(|status| object_entry_from_status(&location, &location_path, status))
+                status.and_then(|status| object_entry_from_status(&location, &prefix, status))
             })
             .boxed())
     }
@@ -236,12 +239,12 @@ impl ObjectTable {
 
 fn object_entry_from_status(
     location: &str,
-    location_path: &str,
+    prefix: &str,
     status: crate::io::FileStatus,
 ) -> Result<ObjectEntry> {
-    let status_path = normalized_path(&status.path);
-    let relative = status_path
-        .strip_prefix(location_path)
+    let relative = status
+        .path
+        .strip_prefix(prefix)
         .ok_or_else(|| Error::DataInvalid {
             message: format!(
                 "Object path '{}' is outside table location '{}'",
@@ -278,26 +281,40 @@ fn object_entry_from_status(
     })
 }
 
-fn normalized_path(value: &str) -> String {
-    url::Url::parse(value)
-        .map(|url| trim_trailing_slashes(url.path()))
-        .unwrap_or_else(|_| trim_trailing_slashes(value))
-}
-
-fn trim_trailing_slashes(value: &str) -> String {
-    let trimmed = value.trim_end_matches('/');
-    if trimmed.is_empty() && value.starts_with('/') {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    #[tokio::test]
+    async fn object_paths_keep_literal_file_name_characters() {
+        let location = "memory:/objects/";
+        let file_io = FileIO::from_path(location).unwrap().build().unwrap();
+        let name = "视频 %2F#1?.txt";
+        file_io
+            .new_output(&format!("{location}nested/{name}"))
+            .unwrap()
+            .write(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .option("type", "object-table")
+            .option(PATH_OPTION, location)
+            .build()
+            .unwrap();
+        let table = ObjectTable::try_new(
+            file_io,
+            Identifier::new("db", "objects"),
+            &TableSchema::new(0, &schema),
+        )
+        .unwrap();
+
+        let entries = table.list_objects().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), format!("nested/{name}"));
+        assert_eq!(entries[0].name(), name);
+    }
 
     #[tokio::test]
     async fn list_objects_with_limit_returns_at_most_limit_entries() {
