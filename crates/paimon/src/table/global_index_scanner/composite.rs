@@ -20,7 +20,7 @@
 use super::entry::{sorted_entry_meta, GlobalIndexEntry, GlobalIndexFileKind};
 use super::evaluator::{try_fold_bounded, GlobalIndexScanResult};
 use super::reader::OpenedGlobalIndexReader;
-use super::row_ranges::{bitmap_to_ranges, intersect_sorted_ranges};
+use super::row_ranges::{intersect_sorted_ranges, IndexRows};
 use super::GlobalIndexScanner;
 use crate::btree::key_serde::is_key_comparison_failure;
 use crate::btree::CompositePlan;
@@ -154,17 +154,7 @@ impl GlobalIndexScanner {
                     let queried = reader.query_composite(plan).await;
                     self.return_reader(entry.resolved_path(&self.table_path), reader);
                     match queried {
-                        Ok(bitmap) => Ok(Some(
-                            bitmap_to_ranges(&bitmap)
-                                .into_iter()
-                                .map(|range| {
-                                    RowRange::new(
-                                        range.from() + entry.row_range_start,
-                                        range.to() + entry.row_range_start,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
+                        Ok(bitmap) => Ok(Some((bitmap, entry.row_range_start))),
                         Err(error) if is_key_comparison_failure(&error) => Ok(None),
                         Err(error) => Err(Self::query_error(entry, error)),
                     }
@@ -173,10 +163,10 @@ impl GlobalIndexScanner {
             let (ranges, declined) = try_fold_bounded(
                 queries,
                 self.global_index_thread_num,
-                (Vec::new(), false),
+                (IndexRows::default(), false),
                 |(ranges, declined), result| {
-                    if let Some(result) = result {
-                        ranges.extend(result);
+                    if let Some((bitmap, offset)) = result {
+                        ranges.add_bitmap(bitmap, offset, self.defer_bitmap_ranges);
                     } else {
                         *declined = true;
                     }
@@ -196,7 +186,7 @@ impl GlobalIndexScanner {
                     .map(|field| field.id())
                     .collect(),
                 result: GlobalIndexScanResult {
-                    row_ranges: merge_row_ranges(ranges),
+                    rows: ranges.merged(),
                     // Remaining predicates are always retained by the table reader.
                     evaluated_field_ids: plan
                         .fields

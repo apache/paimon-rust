@@ -4378,6 +4378,7 @@ row IDs stay aligned. Queries apply deletion vectors from the selected snapshot.
 | `bitmap-index.fallback-scan-max-size` | `256mb` | Maximum total size of selected bitmap global-index files for fallback scans used by range/between and suffix/contains/complex LIKE predicates; `0` disables bitmap fallback index scans. |
 | `global-index.search-mode` | unset | Legacy fallback for the scalar, vector, and full-text search modes. |
 | `scalar-index.search-mode` | `full` | Coverage mode for ordinary Data Evolution scalar batch scans. An explicit setting also serves as a fallback for scalar prefilters. |
+| `data-evolution.scalar-index.max-selection-ranges` | unset | Maximum number of disjoint candidate row-ID ranges for Data Evolution scalar batch scans. Unset or `0` disables the limit. Negative values are invalid. |
 | `scalar-index.prefilter.search-mode` | `fast` | Coverage mode for scalar prefilters in vector and full-text search. Falls back to explicit `scalar-index.search-mode` and `global-index.search-mode` in that order. |
 | `vector-index.search-mode` | `fast` | Coverage mode for vector search. |
 | `full-text-index.search-mode` | `fast` | Coverage mode for full-text search. |
@@ -4385,6 +4386,12 @@ row IDs stay aligned. Queries apply deletion vectors from the selected snapshot.
 | `global-index.thread-num` | `32` | Maximum number of concurrent global-index search tasks. Also limits concurrent retained vector index checks across all buckets in one automatic primary-key compaction round, including header reads and storage metadata checks. Must be greater than 0 and must not exceed the runtime's task limit. |
 | `global-index.vindex.read-thread-num` | `64` | Maximum number of concurrent Vindex file range reads shared by one search operation; must be greater than 0 and must not exceed the runtime semaphore limit. |
 | `global-index.column-update-action` | `THROW_ERROR` | What a commit does when it updates an indexed column: `THROW_ERROR` rejects the commit, `DROP_PARTITION_INDEX` drops the affected partition index instead. |
+
+The scalar range limit counts merged ranges, including uncovered rows in
+`full` and `detail`. When the count exceeds the limit, the scan reads ordinary
+data splits on the same snapshot and applies the original predicate. In `full`
+and `detail`, it can still skip file groups that contain no candidates. In
+`fast`, the ordinary scan can return matching rows outside index coverage.
 
 `global-index.vindex.read-thread-num` is independent of `global-index.thread-num`.
 When upgrading a table that sets `global-index.thread-num`, set

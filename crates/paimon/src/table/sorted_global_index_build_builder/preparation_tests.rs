@@ -18,8 +18,10 @@
 use super::*;
 use crate::catalog::Identifier;
 use crate::io::FileIOBuilder;
-use crate::spec::{IntType, PredicateBuilder, Schema, TableSchema, VarCharType};
-use crate::table::TableWrite;
+use crate::spec::{
+    IntType, PredicateBuilder, Schema, TableSchema, VarCharType, SCALAR_INDEX_MAX_SELECTION_RANGES,
+};
+use crate::table::{GlobalIndexResult, TableWrite};
 use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use futures::TryStreamExt;
@@ -83,6 +85,10 @@ async fn append(table: &Table, ids: Vec<i32>, names: Vec<Option<&str>>, pts: Vec
 }
 
 async fn read_ids(table: &Table, predicate: Predicate) -> Vec<i32> {
+    plan_and_read_ids(table, predicate).await.1
+}
+
+async fn plan_and_read_ids(table: &Table, predicate: Predicate) -> (crate::table::Plan, Vec<i32>) {
     let mut builder = table.new_read_builder();
     builder
         .with_filter(predicate)
@@ -110,7 +116,347 @@ async fn read_ids(table: &Table, predicate: Predicate) -> Vec<i32> {
         })
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    ids
+    (plan, ids)
+}
+
+fn limited_scan(table: &Table, mode: &str, limit: &str) -> Table {
+    table.copy_with_options(HashMap::from([
+        ("scalar-index.search-mode".into(), mode.into()),
+        (SCALAR_INDEX_MAX_SELECTION_RANGES.into(), limit.into()),
+    ]))
+}
+
+#[tokio::test]
+async fn scalar_range_limit_counts_merged_candidates_with_partial_coverage() {
+    for kind in ["btree", "bitmap"] {
+        let table = table(true, false);
+        append(&table, vec![0], vec![Some("a")], vec![Some(0)]).await;
+        append(
+            &table,
+            (1..=6).collect(),
+            [Some("b"), Some("a")].repeat(3),
+            vec![Some(1); 6],
+        )
+        .await;
+        let pb = PredicateBuilder::new(table.schema().fields());
+        table
+            .new_global_index_build_builder()
+            .with_index_column("name")
+            .with_index_type(kind)
+            .with_partition_filter(pb.equal("pt", Datum::Int(1)).unwrap())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let predicate = pb.equal("name", Datum::String("a".into())).unwrap();
+        let all = &[0, 2, 4, 6][..];
+        for (mode, limit, indexed, expected) in [
+            ("full", "4", true, all),
+            ("full", "3", false, all),
+            ("full", "0", true, all),
+            ("detail", "3", false, all),
+            ("fast", "3", true, &[2, 4, 6]),
+            ("fast", "2", false, all),
+        ] {
+            let scan = limited_scan(&table, mode, limit);
+            let (plan, ids) = plan_and_read_ids(&scan, predicate.clone()).await;
+            assert_eq!(ids, expected, "{kind} {mode} {limit}");
+            assert!(
+                plan.splits()
+                    .iter()
+                    .all(|s| s.row_ranges().is_some() == indexed),
+                "{kind} {mode} {limit}"
+            );
+        }
+
+        // The uncovered prefix and all matching shards form one contiguous selection.
+        let compact = pb
+            .is_in(
+                "name",
+                vec![Datum::String("a".into()), Datum::String("b".into())],
+            )
+            .unwrap();
+        let (plan, ids) = plan_and_read_ids(&limited_scan(&table, "full", "1"), compact).await;
+        assert_eq!(ids, (0..=6).collect::<Vec<_>>());
+        assert!(plan.splits().iter().all(|s| s.row_ranges().is_some()));
+
+        let invalid = limited_scan(&table, "full", "-1");
+        let mut read = invalid.new_read_builder();
+        read.with_filter(predicate);
+        assert!(read.new_scan().plan().await.is_err());
+        let ranges = vec![RowRange::new(0, 0), RowRange::new(2, 2)];
+        let supplied = read
+            .new_scan()
+            .with_global_index_result(GlobalIndexResult::from_row_ranges(ranges.clone()))
+            .unwrap()
+            .plan()
+            .await
+            .unwrap();
+        read.with_row_ranges(ranges.clone());
+        let plan = read.new_scan().plan().await.unwrap();
+        assert_eq!(supplied.splits(), plan.splits());
+        assert_eq!(
+            plan.splits()
+                .iter()
+                .flat_map(|s| s.row_ranges().unwrap())
+                .cloned()
+                .collect::<Vec<_>>(),
+            ranges
+        );
+    }
+}
+
+#[tokio::test]
+async fn scalar_range_limit_applies_after_combining_index_results() {
+    let table = table(false, false);
+    append(
+        &table,
+        (0..6).collect(),
+        [Some("m"), Some("x")].repeat(3),
+        vec![None; 6],
+    )
+    .await;
+    for (column, kind) in [("name", "bitmap"), ("id", "btree")] {
+        table
+            .new_global_index_build_builder()
+            .with_index_column(column)
+            .with_index_type(kind)
+            .execute()
+            .await
+            .unwrap();
+    }
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let even = pb.equal("name", Datum::String("m".into())).unwrap();
+    let odd = pb
+        .is_in("id", vec![Datum::Int(1), Datum::Int(3), Datum::Int(5)])
+        .unwrap();
+    let point = pb.equal("id", Datum::Int(2)).unwrap();
+    let scan = limited_scan(&table, "full", "1");
+    for (predicate, expected) in [
+        (
+            Predicate::or(vec![even.clone(), odd]),
+            (0..6).collect::<Vec<_>>(),
+        ),
+        (Predicate::and(vec![even, point]), vec![2]),
+    ] {
+        let (plan, ids) = plan_and_read_ids(&scan, predicate).await;
+        assert_eq!(ids, expected);
+        assert!(plan.splits().iter().all(|s| s.row_ranges().is_some()));
+    }
+}
+
+#[tokio::test]
+async fn composite_range_limit_includes_uncovered_matches_on_overflow() {
+    let table = table(false, false);
+    append(
+        &table,
+        (0..6).collect(),
+        [Some("m"), Some("x")].repeat(3),
+        vec![None; 6],
+    )
+    .await;
+    table
+        .new_global_index_build_builder()
+        .with_index_columns(&["name", "id"])
+        .execute()
+        .await
+        .unwrap();
+    append(
+        &table,
+        vec![6, 7],
+        vec![Some("m"), Some("x")],
+        vec![None; 2],
+    )
+    .await;
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let predicate = Predicate::and(vec![
+        pb.equal("name", Datum::String("m".into())).unwrap(),
+        pb.greater_than("id", Datum::Int(1)).unwrap(),
+    ]);
+    let all = &[2, 4, 6][..];
+    for (mode, limit, indexed, expected) in [
+        ("full", "3", true, all),
+        ("full", "2", false, all),
+        ("fast", "2", true, &[2, 4]),
+        ("fast", "1", false, all),
+    ] {
+        let (plan, ids) =
+            plan_and_read_ids(&limited_scan(&table, mode, limit), predicate.clone()).await;
+        assert_eq!(ids, expected, "{mode} {limit}");
+        assert!(plan
+            .splits()
+            .iter()
+            .all(|s| s.row_ranges().is_some() == indexed));
+    }
+}
+
+#[tokio::test]
+async fn fast_range_overflow_matches_ordinary_scan_with_partial_indexes() {
+    let table = table(true, false);
+    for pt in 0..4 {
+        append(
+            &table,
+            (pt * 4..pt * 4 + 4).collect(),
+            [Some("m"), Some("x")].repeat(2),
+            vec![Some(pt); 4],
+        )
+        .await;
+    }
+    let pb = PredicateBuilder::new(table.schema().fields());
+    for (column, kind, partitions) in [("name", "bitmap", [0, 1]), ("id", "btree", [1, 2])] {
+        table
+            .new_global_index_build_builder()
+            .with_index_column(column)
+            .with_index_type(kind)
+            .with_partition_filter(pb.is_in("pt", partitions.map(Datum::Int).to_vec()).unwrap())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+    }
+    let left = pb.equal("name", Datum::String("m".into())).unwrap();
+    let right = pb
+        .is_in("id", [0, 4, 6, 9, 12].map(Datum::Int).to_vec())
+        .unwrap();
+    let capped = limited_scan(&table, "fast", "1");
+    let ordinary = capped.copy_with_options(HashMap::from([(
+        "global-index.enabled".into(),
+        "false".into(),
+    )]));
+    for (predicate, indexed) in [
+        (
+            Predicate::and(vec![left.clone(), right.clone()]),
+            vec![4, 6],
+        ),
+        (Predicate::or(vec![left, right]), vec![0, 2, 4, 6, 9]),
+    ] {
+        assert_eq!(
+            read_ids(&limited_scan(&table, "fast", "0"), predicate.clone()).await,
+            indexed
+        );
+        let (expected, all) = plan_and_read_ids(&ordinary, predicate.clone()).await;
+        let (plan, ids) = plan_and_read_ids(&capped, predicate).await;
+        assert!(all.contains(&12));
+        assert_eq!(ids, all);
+        assert_eq!(plan.splits(), expected.splits());
+    }
+}
+
+#[tokio::test]
+async fn scalar_range_overflow_preserves_snapshot_groups_and_residual() {
+    for kind in ["btree", "bitmap"] {
+        let table = table(false, false);
+        append(
+            &table,
+            (0..8).collect(),
+            [Some("m"), Some("x")].repeat(4),
+            vec![None; 8],
+        )
+        .await;
+        // The update file must stay with its base even though row 0 no longer matches.
+        TableCommit::new(table.clone(), "update".into())
+            .commit(update_name(&table, "x").await)
+            .await
+            .unwrap();
+        // Stats admit "m", but this group has no matching index hits.
+        append(
+            &table,
+            vec![8, 9],
+            vec![Some("a"), Some("z")],
+            vec![None; 2],
+        )
+        .await;
+        table
+            .new_global_index_build_builder()
+            .with_index_column("name")
+            .with_index_type(kind)
+            .execute()
+            .await
+            .unwrap();
+        let snapshot = table
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .unwrap();
+        append(
+            &table,
+            vec![10, 11],
+            vec![Some("m"), Some("x")],
+            vec![None; 2],
+        )
+        .await;
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("name", Datum::String("m".into()))
+            .unwrap();
+        let pinned = table.copy_with_options(HashMap::from([(
+            "scan.snapshot-id".into(),
+            snapshot.id().to_string(),
+        )]));
+        for mode in ["full", "detail", "fast"] {
+            let (plan, ids) =
+                plan_and_read_ids(&limited_scan(&pinned, mode, "2"), predicate.clone()).await;
+            assert_eq!(ids, vec![2, 4, 6]);
+            assert!(plan
+                .splits()
+                .iter()
+                .all(|s| s.snapshot_id() == snapshot.id() && s.row_ranges().is_none()));
+        }
+        for mode in ["full", "detail", "fast"] {
+            let (plan, ids) =
+                plan_and_read_ids(&limited_scan(&table, mode, "2"), predicate.clone()).await;
+            assert_eq!(ids, vec![2, 4, 6, 10]);
+            assert!(plan.splits().iter().all(|s| s.row_ranges().is_none()));
+            let mut starts = plan
+                .splits()
+                .iter()
+                .flat_map(|s| s.data_files())
+                .map(|f| f.first_row_id.unwrap())
+                .collect::<Vec<_>>();
+            starts.sort_unstable();
+            assert_eq!(
+                starts,
+                if mode == "fast" {
+                    vec![0, 0, 8, 10]
+                } else {
+                    vec![0, 0, 10]
+                }
+            );
+        }
+
+        let dv = table.copy_with_options(HashMap::from([(
+            "deletion-vectors.enabled".into(),
+            "true".into(),
+        )]));
+        let write = dv.new_write_builder();
+        let deletes = write
+            .new_update()
+            .unwrap()
+            .delete_by_row_id([2, 8])
+            .await
+            .unwrap();
+        write.new_commit().commit(deletes).await.unwrap();
+        for mode in ["full", "detail"] {
+            let (plan, ids) =
+                plan_and_read_ids(&limited_scan(&dv, mode, "1"), predicate.clone()).await;
+            assert_eq!(ids, [4, 6, 10]);
+            assert!(plan.splits().iter().all(|s| s.row_ranges().is_none()));
+            assert_eq!(plan.stats().data_evolution_groups_pruned_by_row_ranges, 1);
+            let updated = plan
+                .splits()
+                .iter()
+                .find(|s| s.data_files().len() == 2)
+                .unwrap();
+            assert!(updated
+                .data_files()
+                .iter()
+                .all(|f| f.first_row_id == Some(0)));
+            assert!(matches!(
+                updated.data_deletion_files(),
+                Some([Some(_), None])
+            ));
+        }
+    }
 }
 
 async fn update_name(table: &Table, value: &str) -> Vec<CommitMessage> {

@@ -24,7 +24,7 @@ use super::bucket_filter::{compute_target_buckets, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
-use super::global_index_scanner::RowRangeIndex;
+use super::global_index_scanner::{IndexRows, RowRangeIndex, ScalarSelection};
 use super::global_index_types::normalize_queryable_global_index_type;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
@@ -607,6 +607,7 @@ fn retain_manifest_entry_row_ranges(
 fn data_evolution_row_range_groups(
     data_files: Vec<DataFileMeta>,
     row_ranges: Option<&[RowRange]>,
+    group_candidates: Option<&IndexRows>,
 ) -> crate::Result<(Vec<Vec<DataFileMeta>>, usize)> {
     if data_files.is_empty() {
         return Ok((Vec::new(), 0));
@@ -617,18 +618,25 @@ fn data_evolution_row_range_groups(
             source: None,
         });
     }
-    let Some(row_ranges) = row_ranges else {
+    if row_ranges.is_none() && group_candidates.is_none() {
         return Ok((group_by_overlapping_row_id(data_files), 0));
-    };
+    }
     let row_id_groups = group_by_overlapping_row_id(data_files);
     let groups_before_pruning = row_id_groups.len();
 
     let retained = row_id_groups
         .into_iter()
         .filter(|group| {
-            group
-                .iter()
-                .any(|file| any_range_overlaps_file(row_ranges, file))
+            row_ranges.is_none_or(|ranges| {
+                group
+                    .iter()
+                    .any(|file| any_range_overlaps_file(ranges, file))
+            }) && group_candidates.is_none_or(|rows| {
+                group.iter().any(|file| {
+                    file.row_id_range()
+                        .is_none_or(|(from, to)| rows.intersects(from, to))
+                })
+            })
         })
         .collect::<Vec<_>>();
     let pruned = groups_before_pruning - retained.len();
@@ -908,6 +916,7 @@ fn group_data_files_by_partition_bucket(entries: Vec<ManifestEntry>) -> Vec<Buck
 struct GlobalIndexScanSettings {
     search_mode: GlobalIndexSearchMode,
     thread_num: usize,
+    max_selection_ranges: usize,
 }
 
 fn global_index_detail_data_ranges(entries: &[ManifestEntry]) -> Vec<RowRange> {
@@ -2716,6 +2725,11 @@ impl<'a> PaimonTableScan<'a> {
             Ok(Some(GlobalIndexScanSettings {
                 search_mode: core_options.scalar_scan_search_mode()?,
                 thread_num: core_options.global_index_thread_num()?,
+                max_selection_ranges: if self.row_ranges.is_some() {
+                    0
+                } else {
+                    core_options.scalar_index_max_selection_ranges()?
+                },
             }))
         } else {
             Ok(None)
@@ -2776,13 +2790,13 @@ impl<'a> PaimonTableScan<'a> {
         Ok(Some(index_schema.filter_entries(entries).await))
     }
 
-    async fn evaluate_global_index_row_ranges(
+    async fn evaluate_global_index(
         &self,
         snapshot: &Snapshot,
         index_entries: &[IndexManifestEntry],
         settings: GlobalIndexScanSettings,
         data_ranges: &[RowRange],
-    ) -> crate::Result<Option<Vec<RowRange>>> {
+    ) -> crate::Result<Option<ScalarSelection>> {
         let resolved = super::global_index_scanner::GlobalIndexScanner::read_defaults(
             self.table.schema().options(),
             index_entries,
@@ -2813,54 +2827,9 @@ impl<'a> PaimonTableScan<'a> {
                 data_ranges,
             },
             self.table.schema().options(),
+            settings.max_selection_ranges,
         )
         .await
-    }
-
-    async fn manifest_row_ranges(
-        &self,
-        snapshot: &Snapshot,
-        index_entries: Option<&[IndexManifestEntry]>,
-        settings: Option<GlobalIndexScanSettings>,
-    ) -> crate::Result<Option<Vec<RowRange>>> {
-        if self.row_ranges.is_some() {
-            return Ok(self.row_ranges.clone());
-        }
-        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
-            return Ok(None);
-        };
-        if settings.search_mode == GlobalIndexSearchMode::Detail {
-            return Ok(None);
-        }
-        self.evaluate_global_index_row_ranges(snapshot, index_entries, settings, &[])
-            .await
-    }
-
-    async fn effective_row_ranges(
-        &self,
-        snapshot: &Snapshot,
-        entries: &[ManifestEntry],
-        index_entries: Option<&[IndexManifestEntry]>,
-        settings: Option<GlobalIndexScanSettings>,
-        manifest_row_ranges: Option<Vec<RowRange>>,
-    ) -> crate::Result<Option<Vec<RowRange>>> {
-        if self.row_ranges.is_some()
-            || !matches!(
-                settings,
-                Some(GlobalIndexScanSettings {
-                    search_mode: GlobalIndexSearchMode::Detail,
-                    ..
-                })
-            )
-        {
-            return Ok(manifest_row_ranges);
-        }
-        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
-            return Ok(None);
-        };
-        let data_ranges = global_index_detail_data_ranges(entries);
-        self.evaluate_global_index_row_ranges(snapshot, index_entries, settings, &data_ranges)
-            .await
     }
 
     /// The predicate set that may prune WHOLE FILES by their stats.
@@ -3177,39 +3146,50 @@ impl<'a> PaimonTableScan<'a> {
                 core_options.deletion_vectors_enabled() && !self.is_streaming(),
             )
             .await?;
-        let manifest_row_ranges = self
-            .manifest_row_ranges(snapshot, index_entries.as_deref(), global_index_settings)
-            .await?;
-        if manifest_row_ranges.as_ref().is_some_and(Vec::is_empty) {
+        // DETAIL needs the active file ranges. FULL and FAST can prune manifests
+        // immediately, but only if the final selection fits the range limit.
+        let index = global_index_settings
+            .zip(index_entries.as_deref())
+            .filter(|_| self.row_ranges.is_none());
+        let mut selection = match index {
+            Some((settings, files)) if settings.search_mode != GlobalIndexSearchMode::Detail => {
+                self.evaluate_global_index(snapshot, files, settings, &[])
+                    .await?
+            }
+            _ => self.row_ranges.clone().map(ScalarSelection::Ranges),
+        };
+        if matches!(&selection, Some(ScalarSelection::Ranges(ranges)) if ranges.is_empty()) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
         // Positional scans count all candidate row IDs. Pruning a preceding
         // manifest or file here would renumber the surviving rows; intersect
         // explicit/global-index ranges after assigning positions instead.
-        let row_range_index = if data_evolution_enabled && self.row_position_selection().is_none() {
-            manifest_row_ranges.clone().map(RowRangeIndex::create)
-        } else {
-            None
+        let row_range_index = match &selection {
+            Some(ScalarSelection::Ranges(ranges))
+                if data_evolution_enabled && self.row_position_selection().is_none() =>
+            {
+                Some(RowRangeIndex::create(ranges.clone()))
+            }
+            _ => None,
         };
         let entries = self
             .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
             .await?;
-        let effective_row_ranges = self
-            .effective_row_ranges(
-                snapshot,
-                &entries,
-                index_entries.as_deref(),
-                global_index_settings,
-                manifest_row_ranges,
-            )
-            .await?;
+        if let Some((settings, files)) = index {
+            if settings.search_mode == GlobalIndexSearchMode::Detail {
+                let data_ranges = global_index_detail_data_ranges(&entries);
+                selection = self
+                    .evaluate_global_index(snapshot, files, settings, &data_ranges)
+                    .await?;
+            }
+        }
         self.plan_snapshot_from_entries(
             snapshot.clone(),
             entries,
             data_evolution_read_field_ids,
             index_entries,
-            effective_row_ranges,
+            selection,
             &pk_sorted_index_definitions,
             scan_stats,
         )
@@ -3223,7 +3203,7 @@ impl<'a> PaimonTableScan<'a> {
         mut entries: Vec<ManifestEntry>,
         data_evolution_read_field_ids: Option<&HashSet<i32>>,
         index_entries: Option<Vec<IndexManifestEntry>>,
-        effective_row_ranges: Option<Vec<RowRange>>,
+        selection: Option<ScalarSelection>,
         pk_sorted_index_definitions: &[super::pk_sorted_index_scan::Definition],
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
@@ -3241,6 +3221,13 @@ impl<'a> PaimonTableScan<'a> {
 
         self.retain_shard_entries(&mut entries)?;
 
+        // On overflow only prune complete overlapping groups. Data splits
+        // retain the original snapshot, deletion vectors and residual filter.
+        let (effective_row_ranges, group_candidates) = match selection {
+            Some(ScalarSelection::Ranges(ranges)) => (Some(ranges), None),
+            Some(ScalarSelection::FileGroups(rows)) => (None, Some(rows)),
+            None => (None, None),
+        };
         let row_position_selection = self.row_position_selection();
         let append_row_position_selection = (!data_evolution_enabled)
             .then_some(row_position_selection)
@@ -3419,8 +3406,11 @@ impl<'a> PaimonTableScan<'a> {
                     raw_convertible: true,
                 }]
             } else if data_evolution_enabled {
-                let (row_id_groups, groups_pruned_by_row_ranges) =
-                    data_evolution_row_range_groups(data_files, effective_row_ranges)?;
+                let (row_id_groups, groups_pruned_by_row_ranges) = data_evolution_row_range_groups(
+                    data_files,
+                    effective_row_ranges,
+                    group_candidates.as_ref(),
+                )?;
                 scan_stats.data_evolution_groups_before_stats += row_id_groups.len();
                 scan_stats.data_evolution_groups_pruned_by_row_ranges +=
                     groups_pruned_by_row_ranges;
@@ -4022,7 +4012,8 @@ mod tests {
         let ranges = [RowRange::new(2, 2)];
 
         for row_ranges in [None, Some(ranges.as_slice())] {
-            let error = data_evolution_row_range_groups(files.clone(), row_ranges).unwrap_err();
+            let error =
+                data_evolution_row_range_groups(files.clone(), row_ranges, None).unwrap_err();
             assert!(matches!(error, Error::DataInvalid { message, .. }
                 if message == "First row id of 'unknown-anchor' should not be null."));
         }
