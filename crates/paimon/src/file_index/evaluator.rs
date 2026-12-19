@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 use crate::file_index::file_index_predicate::FileIndexPredicate;
 use crate::file_index::file_index_result::FileIndexResult;
-use crate::file_index::FileIndexFormatReader;
+use crate::file_index::{FileIndexFormatReader, FileIndexReadMode};
 use crate::io::FileIO;
 use crate::spec::{DataField, DataFileMeta, DataType, Datum, Predicate, DATA_FILE_INDEX_SUFFIX};
 use crate::Error;
@@ -51,7 +51,9 @@ pub(crate) async fn evaluate_file_index(
     let Some(source) = index_source(bucket_path, file)? else {
         return Ok(FileIndexResult::Remain);
     };
-    let file_index = source.read(file_io).await?;
+    let file_index = source
+        .read(file_io, FileIndexReadMode::ForEvaluation)
+        .await?;
 
     let readers = file_index
         .create_index_readers(data_fields, &required_columns)
@@ -72,6 +74,7 @@ impl IndexSource<'_> {
     pub(crate) async fn read(
         &self,
         file_io: &FileIO,
+        mode: FileIndexReadMode,
     ) -> crate::Result<crate::file_index::FileIndex> {
         match self {
             Self::Embedded(bytes) => {
@@ -79,7 +82,7 @@ impl IndexSource<'_> {
                     .await
             }
             Self::File(path) => {
-                FileIndexFormatReader::get_file_index(file_io.new_input(path)?).await
+                FileIndexFormatReader::read_file(file_io.new_input(path)?, mode).await
             }
         }
     }

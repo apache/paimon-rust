@@ -24,6 +24,7 @@ use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::file_index::evaluator::{index_source, IndexSource};
+use crate::file_index::FileIndexReadMode;
 use crate::spec::{DataField, Predicate};
 use crate::table::Table;
 use crate::{Error, Result};
@@ -57,7 +58,7 @@ pub(super) async fn read(
     table: &Table,
     predicate: Option<&Predicate>,
     fields: &[DataField],
-    root: Option<&str>,
+    roots: Option<&files::FilePathRoots>,
 ) -> Result<RecordBatch> {
     // Evaluate whole file-only conjuncts before opening an index. A mixed OR
     // must still see every file. SystemRead applies the complete predicate.
@@ -89,7 +90,7 @@ pub(super) async fn read(
         let files = split.data_files();
         let file_paths: Vec<_> = files
             .iter()
-            .map(|file| files::file_path(table, split, file, root))
+            .map(|file| files::file_path(split, file, roots))
             .collect();
         let mask = if file_filters.is_empty() {
             None
@@ -119,16 +120,17 @@ pub(super) async fn read(
             let index_path = match &source {
                 IndexSource::Embedded(_) => None,
                 IndexSource::File(p) if file.external_path.is_some() => Some(p.clone()),
-                IndexSource::File(p) => Some(files::display_path(table, p, root)),
+                IndexSource::File(p) => Some(files::display_path(p, roots)),
             };
-            let index = source.read(table.file_io()).await.map_err(|error| {
-                Error::FileIndexFormatInvalid {
+            let index = source
+                .read(table.file_io(), FileIndexReadMode::MetadataOnly)
+                .await
+                .map_err(|error| Error::FileIndexFormatInvalid {
                     message: format!(
                         "Failed to read file index metadata from {}: {error}",
                         index_path.as_deref().unwrap_or(&path)
                     ),
-                }
-            })?;
+                })?;
             let container_size = i64::try_from(index.file_size)
                 .map_err(|_| invalid("File index size exceeds BIGINT"))?;
             for (column, kind, length, is_empty) in index.index_metas() {

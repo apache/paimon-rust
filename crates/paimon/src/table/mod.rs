@@ -750,7 +750,7 @@ impl Table {
 
     /// Read a small system table using this table's resolved environment.
     pub fn new_system_read(&self, name: &str) -> Result<SystemRead> {
-        SystemRead::new(self.clone(), name)
+        SystemRead::new(self.clone(), name, None)
     }
 
     /// Create a read builder for scan/read.

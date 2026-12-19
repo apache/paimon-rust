@@ -83,9 +83,9 @@ pub(super) fn files_schema() -> SchemaRef {
 pub(super) async fn read(
     table: &Table,
     key_ranges: bool,
-    root: Option<&str>,
+    roots: Option<&FilePathRoots>,
 ) -> Result<RecordBatch> {
-    let rows = collect_file_rows(table, !key_ranges, root).await?;
+    let rows = collect_file_rows(table, !key_ranges, roots).await?;
 
     let schema = if key_ranges {
         key_ranges_schema()
@@ -138,7 +138,7 @@ pub(super) async fn plan_files(table: &Table) -> Result<crate::table::Plan> {
 async fn collect_file_rows(
     table: &Table,
     include_stats: bool,
-    root: Option<&str>,
+    roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
     let scan = plan_files(table).await?;
     let partition_fields = table.schema().partition_fields();
@@ -154,7 +154,7 @@ async fn collect_file_rows(
                 &partition_fields,
                 &mut schema_cache,
                 include_stats,
-                root,
+                roots,
             )
             .await?,
         );
@@ -168,7 +168,7 @@ async fn data_split_rows(
     partition_fields: &[DataField],
     schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
     include_stats: bool,
-    root: Option<&str>,
+    roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
     let partition = format_partition(split.partition(), partition_fields)?;
     let mut rows = Vec::with_capacity(split.data_files().len());
@@ -186,7 +186,7 @@ async fn data_split_rows(
         rows.push(FileRow {
             partition: partition.clone(),
             bucket: split.bucket(),
-            file_path: file_path(table, split, file, root),
+            file_path: file_path(split, file, roots),
             file_format: data_file_format_identifier(&file.file_name)?,
             schema_id: file.schema_id,
             level: file.level,
@@ -460,24 +460,42 @@ where
     out
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct FilePathRoots {
+    physical: String,
+    catalog: String,
+}
+
+impl FilePathRoots {
+    pub(super) fn new(table: &Table, catalog_location: &str) -> Self {
+        let options = table.schema().core_options();
+        Self {
+            physical: table.data_file_location(),
+            catalog: crate::spec::data_file_path(
+                catalog_location,
+                options.data_file_path_directory(),
+            ),
+        }
+    }
+}
+
 pub(super) fn file_path(
-    table: &Table,
     split: &DataSplit,
     file: &DataFileMeta,
-    root: Option<&str>,
+    roots: Option<&FilePathRoots>,
 ) -> String {
     file.external_path
         .clone()
-        .unwrap_or_else(|| display_path(table, &split.data_file_path(file), root))
+        .unwrap_or_else(|| display_path(&split.data_file_path(file), roots))
 }
 
-pub(super) fn display_path(table: &Table, path: &str, root: Option<&str>) -> String {
-    if let Some(root) = root {
+pub(super) fn display_path(path: &str, roots: Option<&FilePathRoots>) -> String {
+    if let Some(roots) = roots {
         if let Some(suffix) = path
-            .strip_prefix(table.location().trim_end_matches('/'))
+            .strip_prefix(roots.physical.trim_end_matches('/'))
             .filter(|s| s.starts_with('/'))
         {
-            return format!("{}{suffix}", root.trim_end_matches('/'));
+            return format!("{}{suffix}", roots.catalog.trim_end_matches('/'));
         }
     }
     java_file_path(path)

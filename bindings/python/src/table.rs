@@ -340,6 +340,21 @@ impl PyTable {
         })
     }
 
+    fn _new_system_read_with_catalog_location(
+        &self,
+        name: &str,
+        catalog_location: &str,
+    ) -> PyResult<crate::system_table::PySystemRead> {
+        Ok(crate::system_table::PySystemRead {
+            inner: paimon::table::internal::new_system_read_with_catalog_location(
+                &self.inner,
+                name,
+                catalog_location,
+            )
+            .map_err(to_py_err)?,
+        })
+    }
+
     fn new_full_text_search_builder(&self) -> crate::full_text_search::PyFullTextSearchBuilder {
         crate::full_text_search::PyFullTextSearchBuilder::new(Arc::clone(&self.inner))
     }

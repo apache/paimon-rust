@@ -31,6 +31,7 @@ use crate::{
 };
 
 const PREFIX_LENGTH: u64 = 12;
+const V1_PREFIX_LENGTH: u64 = PREFIX_LENGTH + 4;
 const V2_TRAILER_LENGTH: u64 = 12;
 const V2_TAIL_MAGIC: &[u8; 8] = b"PAFIDX02";
 const MIN_HEADER_LENGTH: usize = 24;
@@ -495,25 +496,43 @@ pub struct FileIndexFormatReader {
     file_size: u64,
 }
 
+pub(crate) enum FileIndexReadMode {
+    ForEvaluation,
+    MetadataOnly,
+}
+
 impl FileIndexFormatReader {
     pub async fn get_file_index(input_file: InputFile) -> crate::Result<FileIndex> {
+        Self::read_file(input_file, FileIndexReadMode::ForEvaluation).await
+    }
+
+    pub(super) async fn read_file(
+        input_file: InputFile,
+        mode: FileIndexReadMode,
+    ) -> crate::Result<FileIndex> {
         let reader = input_file.reader().await?;
         let file_size = input_file.metadata().await?.size;
-        Self::get_file_index_from_reader(Box::new(reader), file_size).await
+        Self::get_file_index_from_reader(Box::new(reader), file_size, mode).await
     }
 
     pub(crate) async fn get_file_index_from_bytes(bytes: Bytes) -> crate::Result<FileIndex> {
         let file_size = u64::try_from(bytes.len())
             .map_err(|_| format_invalid("embedded file index is too large"))?;
-        Self::get_file_index_from_reader(Box::new(BytesFileRead(bytes)), file_size).await
+        Self::get_file_index_from_reader(
+            Box::new(BytesFileRead(bytes)),
+            file_size,
+            FileIndexReadMode::MetadataOnly,
+        )
+        .await
     }
 
     async fn get_file_index_from_reader(
         reader: Box<dyn FileRead>,
         file_size: u64,
+        mode: FileIndexReadMode,
     ) -> crate::Result<FileIndex> {
         let file_reader = Self { reader, file_size };
-        let header = file_reader.read_header().await?;
+        let header = file_reader.read_header(mode).await?;
         Ok(FileIndex {
             header,
             reader: file_reader.reader,
@@ -521,11 +540,17 @@ impl FileIndexFormatReader {
         })
     }
 
-    async fn read_header(&self) -> crate::Result<IndexDirectory> {
+    async fn read_header(&self, mode: FileIndexReadMode) -> crate::Result<IndexDirectory> {
         if self.file_size < PREFIX_LENGTH {
             return Err(format_invalid("truncated file index prefix"));
         }
-        let prefix = self.read_exact_range(0, PREFIX_LENGTH, "prefix").await?;
+        // Fetch the V1 header length with the version for evaluation. Those four
+        // bytes may be V2 payload, so metadata-only reads stop at the version.
+        let prefix_end = match mode {
+            FileIndexReadMode::ForEvaluation => self.file_size.min(V1_PREFIX_LENGTH),
+            FileIndexReadMode::MetadataOnly => PREFIX_LENGTH,
+        };
+        let prefix = self.read_exact_range(0, prefix_end, "prefix").await?;
         let mut prefix = prefix.as_ref();
         let magic = read_u64(&mut prefix, "magic")?;
         if magic != MAGIC {
@@ -542,15 +567,18 @@ impl FileIndexFormatReader {
                 if self.file_size < MIN_HEADER_LENGTH as u64 {
                     return Err(format_invalid("truncated V1 file index header"));
                 }
-                let start = PREFIX_LENGTH + 4;
-                let size = self
-                    .read_exact_range(PREFIX_LENGTH, start, "header length")
-                    .await?;
-                let end = read_count(&mut size.as_ref(), "header length")? as u64;
+                let size;
+                if prefix_end < V1_PREFIX_LENGTH {
+                    size = self
+                        .read_exact_range(PREFIX_LENGTH, V1_PREFIX_LENGTH, "header length")
+                        .await?;
+                    prefix = size.as_ref();
+                }
+                let end = read_count(&mut prefix, "header length")? as u64;
                 if !(MIN_HEADER_LENGTH as u64..=self.file_size).contains(&end) {
                     return Err(format_invalid(format!("invalid V1 header length {end}")));
                 }
-                (start..end, end..self.file_size)
+                (V1_PREFIX_LENGTH..end, end..self.file_size)
             }
             V2 => {
                 let end = self
@@ -753,6 +781,25 @@ mod file_index_format_tests {
         }
     }
 
+    #[tokio::test]
+    async fn v1_query_reads_the_header_in_two_ranges() -> crate::Result<()> {
+        let data = Bytes::from(hex::decode(JAVA_V1_SIMPLE).unwrap());
+        let size = data.len() as u64;
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let reader = TrackingFileRead {
+            data,
+            ranges: Arc::clone(&ranges),
+        };
+        FileIndexFormatReader::get_file_index_from_reader(
+            Box::new(reader),
+            size,
+            FileIndexReadMode::ForEvaluation,
+        )
+        .await?;
+        assert_eq!(*ranges.lock().unwrap(), vec![0..16, 16..42]);
+        Ok(())
+    }
+
     // Java FileIndexFormatV2 wrote the same index payloads used by
     // PyPaimon's FileIndexesTable interoperability tests.
     const JAVA_V2: &str = concat!(
@@ -773,8 +820,12 @@ mod file_index_format_tests {
                 data,
                 ranges: ranges.clone(),
             };
-            let index =
-                FileIndexFormatReader::get_file_index_from_reader(Box::new(reader), size).await?;
+            let index = FileIndexFormatReader::get_file_index_from_reader(
+                Box::new(reader),
+                size,
+                FileIndexReadMode::MetadataOnly,
+            )
+            .await?;
             assert!(ranges
                 .lock()
                 .unwrap()

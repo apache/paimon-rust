@@ -70,10 +70,11 @@ def test_file_indexes_system_table(tmp_path, threshold, storage):
     data, = table.new_system_read("files").read().to_pylist()
     row, = table.new_system_read("file_indexes").read().to_pylist()
     assert row["file_path"] == data["file_path"]
-    logical = table.new_system_read("files").with_file_path_root("file:/warehouse%20space/t")
+    root = "file:/warehouse%20space/t"
+    logical = table._new_system_read_with_catalog_location("files", root)
     logical_path = logical.read().column("file_path")[0].as_py()
-    assert logical_path.startswith("file:/warehouse%20space/t/")
-    view = table.new_system_read("file_indexes").with_file_path_root("file:/warehouse%20space/t")
+    assert logical_path.startswith(root + "/")
+    view = table._new_system_read_with_catalog_location("file_indexes", root)
     view.with_filter({"method": "equal", "field": "file_path", "literals": [logical_path]})
     assert view.read().column("file_path").to_pylist() == [logical_path]
     assert row["record_count"] == 2

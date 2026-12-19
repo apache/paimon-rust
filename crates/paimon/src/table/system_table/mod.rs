@@ -63,11 +63,11 @@ pub struct SystemRead {
     projection: Option<Vec<usize>>,
     predicate: Option<Predicate>,
     limit: Option<usize>,
-    file_path_root: Option<String>,
+    file_path_roots: Option<files::FilePathRoots>,
 }
 
 impl SystemRead {
-    pub(crate) fn new(table: Table, name: &str) -> Result<Self> {
+    pub(super) fn new(table: Table, name: &str, catalog_location: Option<&str>) -> Result<Self> {
         let options = CoreOptions::new(table.schema().options());
         if options.table_type()?.requires_table_engine() {
             return Err(invalid("System tables require a Paimon table"));
@@ -99,6 +99,8 @@ impl SystemRead {
                 ))
             })
             .collect::<Result<_>>()?;
+        let file_path_roots =
+            catalog_location.map(|location| files::FilePathRoots::new(&table, location));
         Ok(Self {
             table,
             name,
@@ -106,7 +108,7 @@ impl SystemRead {
             projection: None,
             predicate: None,
             limit: None,
-            file_path_root: None,
+            file_path_roots,
         })
     }
 
@@ -158,13 +160,6 @@ impl SystemRead {
         Ok(self)
     }
 
-    /// Present managed file paths under the catalog URI when the physical
-    /// FileIO root was decoded. This affects predicates and output only.
-    pub fn with_file_path_root(&mut self, root: String) -> &mut Self {
-        self.file_path_root = Some(root);
-        self
-    }
-
     /// Limit returned rows after filtering.
     pub fn with_limit(&mut self, limit: usize) -> &mut Self {
         self.limit = Some(limit);
@@ -205,7 +200,7 @@ impl SystemRead {
                     &self.table,
                     self.predicate.as_ref(),
                     &self.fields,
-                    self.file_path_root.as_deref(),
+                    self.file_path_roots.as_ref(),
                 )
                 .await?
             }
@@ -213,7 +208,7 @@ impl SystemRead {
                 files::read(
                     &self.table,
                     self.name == "file_key_ranges",
-                    self.file_path_root.as_deref(),
+                    self.file_path_roots.as_ref(),
                 )
                 .await?
             }

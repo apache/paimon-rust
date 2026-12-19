@@ -62,11 +62,6 @@ impl PySystemRead {
         Ok(slf)
     }
 
-    fn with_file_path_root(mut slf: PyRefMut<'_, Self>, root: String) -> PyRefMut<'_, Self> {
-        slf.inner.with_file_path_root(root);
-        slf
-    }
-
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.inner.with_limit(limit);
         slf
