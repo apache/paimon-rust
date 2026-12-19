@@ -28,17 +28,17 @@ use async_trait::async_trait;
 use crate::api::rest_api::RESTApi;
 use crate::api::rest_error::RestError;
 use crate::api::{
-    DataPolicy, GetTagResponse, ListPermissionsRequest, ListPoliciesRequest, PagedList,
-    PermissionAssignment, PermissionResource, PolicyType,
+    DataPolicy, GetTableResponse, GetTagResponse, ListPermissionsRequest, ListPoliciesRequest,
+    PagedList, PermissionAssignment, PermissionResource, PolicyType,
 };
 use crate::catalog::{
-    list_partitions_from_file_system, Catalog, Database, Identifier, DB_LOCATION_PROP,
+    list_partitions_from_file_system, Catalog, Database, Identifier, LoadedTable, DB_LOCATION_PROP,
 };
 use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
 use crate::io::cache::{create_local_cache_with_namespace_async, LocalCache};
 use crate::io::FileIOCacheContext;
-use crate::spec::{Partition, PartitionStatistics, Schema, SchemaChange};
+use crate::spec::{CoreOptions, Partition, PartitionStatistics, Schema, SchemaChange, TableType};
 use crate::table::{RESTEnv, Table};
 use crate::Result;
 
@@ -125,15 +125,52 @@ impl RESTCatalog {
         self.data_token_enabled
     }
 
-    /// Reuse a resolved object table response, including the original token refresh policy.
-    pub async fn object_table_from_rest_response(
+    async fn build_loaded_table(
         &self,
         identifier: &Identifier,
-        response: crate::api::GetTableResponse,
+        response: GetTableResponse,
         token: Option<super::RESTToken>,
-    ) -> Result<crate::table::ObjectTable> {
+    ) -> Result<LoadedTable> {
         identifier.validate()?;
-        RESTEnv::build_object_table(
+        if let Some(schema) = response.schema.as_ref() {
+            let options = CoreOptions::new(schema.options());
+            let declared = options.table_type()?;
+            if declared == TableType::ObjectTable {
+                return RESTEnv::build_object_table(
+                    identifier,
+                    response,
+                    self.api.clone(),
+                    self.options.clone(),
+                    self.data_token_enabled,
+                    self.local_cache.clone(),
+                    self.file_io_cache.clone(),
+                    token,
+                    self.fuse_resolver.clone(),
+                )
+                .await
+                .map(LoadedTable::Object);
+            }
+            if declared.requires_table_engine() {
+                return LoadedTable::external_with_fields(
+                    declared,
+                    schema.fields().to_vec(),
+                    &options,
+                    &identifier.full_name(),
+                );
+            }
+        }
+        self.build_paimon_table(identifier, response, token)
+            .await
+            .map(|table| LoadedTable::Paimon(Box::new(table)))
+    }
+
+    async fn build_paimon_table(
+        &self,
+        identifier: &Identifier,
+        response: GetTableResponse,
+        token: Option<super::RESTToken>,
+    ) -> Result<Table> {
+        RESTEnv::build_table_with_token(
             identifier,
             response,
             self.api.clone(),
@@ -356,56 +393,26 @@ impl Catalog for RESTCatalog {
     async fn table_from_rest_response(
         &self,
         identifier: &Identifier,
-        response: crate::api::GetTableResponse,
+        response: GetTableResponse,
         token: Option<super::RESTToken>,
     ) -> Result<Table> {
         identifier.validate()?;
-        RESTEnv::build_table_with_token(
-            identifier,
-            response,
-            self.api.clone(),
-            self.options.clone(),
-            self.data_token_enabled,
-            self.local_cache.clone(),
-            self.file_io_cache.clone(),
-            token,
-            self.fuse_resolver.clone(),
-        )
-        .await
+        self.build_paimon_table(identifier, response, token).await
     }
 
-    async fn load_table(&self, identifier: &Identifier) -> Result<crate::catalog::LoadedTable> {
+    #[cfg(feature = "internal-api")]
+    async fn load_table_from_rest_response(
+        &self,
+        identifier: &Identifier,
+        response: GetTableResponse,
+        token: Option<super::RESTToken>,
+    ) -> Result<LoadedTable> {
+        self.build_loaded_table(identifier, response, token).await
+    }
+
+    async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
         let response = RESTEnv::fetch_table_response(identifier, &self.api).await?;
-        if let Some(schema) = response.schema.as_ref() {
-            let options = crate::spec::CoreOptions::new(schema.options());
-            let declared = options.table_type()?;
-            if declared == crate::spec::TableType::ObjectTable {
-                return self
-                    .object_table_from_rest_response(identifier, response, None)
-                    .await
-                    .map(crate::catalog::LoadedTable::Object);
-            }
-            if declared.requires_table_engine() {
-                return crate::catalog::LoadedTable::external_with_fields(
-                    declared,
-                    schema.fields().to_vec(),
-                    &options,
-                    &identifier.full_name(),
-                );
-            }
-        }
-        RESTEnv::build_table(
-            identifier,
-            response,
-            self.api.clone(),
-            self.options.clone(),
-            self.data_token_enabled,
-            self.local_cache.clone(),
-            self.file_io_cache.clone(),
-            self.fuse_resolver.clone(),
-        )
-        .await
-        .map(|table| crate::catalog::LoadedTable::Paimon(Box::new(table)))
+        self.build_loaded_table(identifier, response, None).await
     }
 
     async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {

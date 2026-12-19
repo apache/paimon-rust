@@ -26,7 +26,7 @@ import zlib
 
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
 
 
 SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManifestList="delta",
@@ -338,20 +338,28 @@ def test_invalid_field_ids_never_publish_a_table(tmp_path):
     assert catalog.list_tables("d") == []
 
 
-def test_catalog_reuses_one_rest_response(transport, tmp_path):
+@pytest.mark.parametrize("options", [
+    {"bucket": "-1"},
+    {"type": "format-table", "file.format": "parquet"},
+], ids=["ordinary", "format"])
+def test_catalog_reuses_one_rest_response(transport, tmp_path, options):
     server, catalog = transport
     server.body = dict(id="uuid", database="db", name="t", schemaId=7, owner="owner",
                        path=str(tmp_path), isExternal=False, schema=dict(
                            fields=[dict(id=0, name="id", type="INT")], partitionKeys=[],
-                           primaryKeys=[], options={"bucket": "-1"}))
+                           primaryKeys=[], options=options))
     response = catalog.get_table_response(("db", "t"))
     assert json.loads(response)["owner"] == "owner"
-    table = catalog.table_from_rest_response(("db", "t"), response)
-    assert table.uuid() == "uuid"
-    assert json.loads(table.schema_json())["id"] == 7
+    for restore in (catalog.table_from_rest_response, catalog.load_table_from_rest_response):
+        table = restore(("db", "t"), response)
+        assert isinstance(table, Table)
+        assert table.uuid() == "uuid"
+        assert json.loads(table.schema_json())["id"] == 7
     assert len(server.requests) == 1
     with pytest.raises(ValueError):
         catalog.table_from_rest_response("db.other", response)
+    with pytest.raises(ValueError):
+        catalog.load_table_from_rest_response("db.other", response)
     assert len(server.requests) == 1
     assert json.loads(catalog.get_table_by_id("u/+~"))["id"] == "uuid"
     assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")

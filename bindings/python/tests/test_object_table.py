@@ -40,8 +40,8 @@ def test_object_table_load_read_and_restore(tmp_path):
     (root / "nested" / "a.txt").write_bytes(b"abc")
     (root / "b").write_bytes(b"data")
 
-    for view in [table, ObjectTable.from_resolved_schema(schema),
-                 catalog.object_table_from_resolved_schema("d.objects", str(root), schema)]:
+    catalog.drop_table("d.objects")
+    for view in [table, ObjectTable.from_resolved_schema(schema)]:
         batch = view.read_arrow()
         assert isinstance(batch, pa.RecordBatch)
         assert batch.schema.names == ["path", "name", "length", "mtime", "atime", "owner"]
@@ -56,20 +56,25 @@ def test_object_table_load_read_and_restore(tmp_path):
         table.read_arrow(projection=["unknown"])
 
 
-def test_restore_object_table_from_rest_response_without_refetch(tmp_path):
+def test_load_table_from_rest_response_restores_object_table_without_refetch(tmp_path):
     catalog = PaimonCatalog({
         "metastore": "rest", "warehouse": "wh", "uri": "http://127.0.0.1:1",
-        "token.provider": "bear", "token": "token",
+        "token.provider": "bear", "token": "token", "data-token.enabled": "true",
     }, config_required=False)
     response = json.dumps({
         "database": "d", "name": "t", "path": str(tmp_path), "schemaId": 3, "isExternal": False,
         "schema": {"fields": [], "options": {"type": "object-table", "path": "unused"},
                    "partitionKeys": [], "primaryKeys": []},
     })
-    table = catalog.object_table_from_rest_response(("d", "t"), response)
+    table = catalog.load_table_from_rest_response(
+        ("d", "t"), response, initial_data_token=({}, 2**63 - 1),
+    )
+    assert isinstance(table, ObjectTable)
     assert json.loads(table.schema_json())["id"] == 3
     (tmp_path / "a").write_bytes(b"abc")
     assert table.read_arrow(projection=["path"]).to_pydict() == {"path": ["a"]}
+    with pytest.raises(NotImplementedError, match="object-table"):
+        catalog.table_from_rest_response(("d", "t"), response)
 
 
 def test_load_table_keeps_regular_table(tmp_path):

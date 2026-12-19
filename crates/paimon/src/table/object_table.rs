@@ -116,9 +116,8 @@ impl ObjectTable {
             });
         }
         options.ensure_engine_can_serve(&identifier.full_name())?;
-        let location = options
-            .path()
-            .filter(|path| !path.trim().is_empty())
+        let configured_path = options.path().filter(|path| !path.trim().is_empty());
+        let location = configured_path
             .or_else(|| default_location.filter(|path| !path.trim().is_empty()))
             .ok_or_else(|| Error::ConfigInvalid {
                 message: format!(
@@ -127,11 +126,17 @@ impl ObjectTable {
                 ),
             })?
             .to_string();
+        let schema = if configured_path.is_some() {
+            schema.clone()
+        } else {
+            // A captured legacy schema needs the effective path on the worker.
+            schema.copy_with_options([(PATH_OPTION.to_string(), location.clone())].into())
+        };
         Ok(Self {
             file_io,
             identifier,
             location,
-            schema: Arc::new(schema.clone()),
+            schema: Arc::new(schema),
         })
     }
 

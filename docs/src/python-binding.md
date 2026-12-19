@@ -80,6 +80,10 @@ if isinstance(objects, ObjectTable):
     batch = objects.read_arrow(projection=["path", "length"], limit=10)
 ```
 
+`load_table_from_rest_response` restores either table type from a captured REST
+response. For a filesystem object table, pass its `schema_json()` and the
+original storage options to `ObjectTable.from_resolved_schema`.
+
 ### Alibaba Cloud OSS
 
 ```python

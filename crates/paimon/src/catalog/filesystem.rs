@@ -346,27 +346,6 @@ impl FileSystemCatalog {
         .with_filesystem_catalog(self))
     }
 
-    /// Open the captured object location with this catalog's storage and cache options.
-    pub fn object_table_from_resolved_schema(
-        &self,
-        identifier: Identifier,
-        location: &str,
-        schema: &TableSchema,
-    ) -> Result<ObjectTable> {
-        identifier.validate()?;
-        let options = schema.core_options();
-        let object_path = options
-            .path()
-            .filter(|path| !path.trim().is_empty())
-            .unwrap_or(location);
-        ObjectTable::try_new_with_default_location(
-            self.build_file_io(object_path)?,
-            identifier,
-            schema,
-            Some(location),
-        )
-    }
-
     /// Restore a resolved view without reloading the latest schema. Keep this
     /// catalog's FileIO and allow BLOB views to look up their upstream tables.
     pub fn table_from_resolved_schema(
@@ -547,9 +526,17 @@ impl Catalog for FileSystemCatalog {
         let options = CoreOptions::new(schema.options());
         let declared = options.table_type()?;
         if declared == crate::spec::TableType::ObjectTable {
-            return self
-                .object_table_from_resolved_schema(identifier.clone(), &table_path, &schema)
-                .map(crate::catalog::LoadedTable::Object);
+            let object_path = options
+                .path()
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(&table_path);
+            return ObjectTable::try_new_with_default_location(
+                self.build_file_io(object_path)?,
+                identifier.clone(),
+                &schema,
+                Some(&table_path),
+            )
+            .map(crate::catalog::LoadedTable::Object);
         }
         if declared.requires_table_engine() {
             return crate::catalog::LoadedTable::external_with_fields(
@@ -2881,6 +2868,10 @@ mod tests {
             panic!("expected a native object table, got {loaded:?}");
         };
         assert_eq!(table.location(), table_path);
+        assert_eq!(
+            table.schema().core_options().path(),
+            Some(table_path.as_str())
+        );
     }
 
     #[tokio::test]

@@ -453,6 +453,20 @@ pub trait Catalog: Send + Sync {
         })
     }
 
+    /// Apply the same table-type dispatch as [`Catalog::load_table`] to a
+    /// captured REST response, reusing this catalog's storage environment.
+    #[cfg(feature = "internal-api")]
+    async fn load_table_from_rest_response(
+        &self,
+        identifier: &Identifier,
+        response: crate::api::GetTableResponse,
+        token: Option<RESTToken>,
+    ) -> Result<LoadedTable> {
+        self.table_from_rest_response(identifier, response, token)
+            .await
+            .map(|table| LoadedTable::Paimon(Box::new(table)))
+    }
+
     /// Load a Paimon or native object table, or classify it as
     /// [`LoadedTable::External`] when this reader cannot construct it. One
     /// metadata round-trip either way, and the outcome depends only on the
