@@ -4023,6 +4023,23 @@ Columns:
 | `total_buckets` | INT | Total bucket count for the partition (0 unless catalog-tracked) |
 | `done` | BOOLEAN | Whether the partition is marked done (false unless catalog-tracked) |
 
+### $file_indexes
+
+Each row describes one column index on a live data file of the selected
+snapshot. The reader inspects the V1 header or V2 footer without loading
+index payloads. Filters on partition, bucket and file path can skip files
+before their indexes are opened.
+
+```sql
+SELECT file_path, column_name, index_type, storage_type, index_file_path,
+       index_size_in_bytes, index_container_size_in_bytes, is_empty
+FROM paimon.default.my_table$file_indexes;
+```
+
+For an embedded index, `storage_type` is `EMBEDDED` and `index_file_path` is
+null. A separate `.index` file uses `FILE`. A zero-length payload is distinct
+from an empty index.
+
 ### $table_indexes
 
 View committed global index files, including BTree indexes, vector indexes, and
