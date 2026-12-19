@@ -65,6 +65,23 @@ print(catalog.list_tables("default"))
 table = catalog.get_table("default.my_table")
 ```
 
+### Object tables
+
+`get_table` returns a read-only `Table` for object tables. Planning captures
+one directory split. Reading lists the files and yields PyArrow batches with
+the requested metadata columns.
+
+```python
+objects = catalog.get_table("default.objects")
+builder = objects.new_read_builder().with_projection(["path", "length"]).with_limit(10)
+splits = builder.new_scan().plan().splits()
+batches = builder.new_read().read(splits)
+```
+
+`table_from_rest_response` restores an object table from its captured REST
+response. `Table.from_resolved_schema` restores a filesystem object table from
+its location, `schema_json()` and storage options.
+
 ### Alibaba Cloud OSS
 
 ```python

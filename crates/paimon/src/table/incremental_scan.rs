@@ -259,15 +259,21 @@ impl IncrementalPlan {
                     });
                 }
             }
-        } else if self
-            .splits
-            .iter()
-            .any(|split| matches!(split, IncrementalSplit::DiffPair { .. }))
-        {
-            return Err(crate::Error::DataInvalid {
-                message: "Non-Diff incremental plan contains a DiffPair".to_string(),
-                source: None,
-            });
+        } else {
+            for split in &self.splits {
+                match split {
+                    IncrementalSplit::Data(data) if data.object_location().is_some() => {
+                        return Err(object_split_error());
+                    }
+                    IncrementalSplit::Data(_) => {}
+                    IncrementalSplit::DiffPair { .. } => {
+                        return Err(crate::Error::DataInvalid {
+                            message: "Non-Diff incremental plan contains a DiffPair".to_string(),
+                            source: None,
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -292,7 +298,21 @@ impl IncrementalPlan {
     }
 }
 
+fn object_split_error() -> crate::Error {
+    crate::Error::DataInvalid {
+        message: "Incremental plans do not support object table splits".into(),
+        source: None,
+    }
+}
+
 pub(crate) fn validate_diff_pair(before: &[DataSplit], after: &[DataSplit]) -> crate::Result<()> {
+    if before
+        .iter()
+        .chain(after)
+        .any(|split| split.object_location().is_some())
+    {
+        return Err(object_split_error());
+    }
     if before
         .iter()
         .chain(after)

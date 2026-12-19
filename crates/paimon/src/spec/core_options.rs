@@ -1162,6 +1162,11 @@ impl<'a> CoreOptions<'a> {
         matches!(self.table_type(), Ok(TableType::FormatTable))
     }
 
+    pub(crate) fn is_object_table(&self) -> bool {
+        self.table_type()
+            .is_ok_and(|kind| kind == TableType::ObjectTable)
+    }
+
     pub fn path(&self) -> Option<&str> {
         self.options.get(PATH_OPTION).map(String::as_str)
     }

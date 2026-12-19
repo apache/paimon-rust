@@ -24,7 +24,9 @@ use arrow_array::{Array, StructArray};
 use futures::StreamExt;
 use paimon::catalog::{Identifier, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
-use paimon::spec::{DataField, DataType, Datum, Predicate, PredicateBuilder, TableSchema};
+use paimon::spec::{
+    DataField, DataType, Datum, Predicate, PredicateBuilder, TableSchema, TableType,
+};
 use paimon::table::{ArrowRecordBatchStream, DataSplit, Table};
 use paimon::Plan;
 
@@ -266,7 +268,16 @@ pub unsafe extern "C" fn paimon_table_from_schema_json(
         }
     }
 
-    let file_io = match FileIO::from_path(&table_path)
+    let core_options = schema.core_options();
+    let io_path = if matches!(core_options.table_type(), Ok(TableType::ObjectTable)) {
+        core_options
+            .path()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(&table_path)
+    } else {
+        &table_path
+    };
+    let file_io = match FileIO::from_path(io_path)
         .and_then(|builder| builder.with_props(options.iter()).build())
     {
         Ok(file_io) => file_io,

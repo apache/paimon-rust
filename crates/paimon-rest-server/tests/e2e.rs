@@ -671,6 +671,49 @@ async fn declared_engine_type_routes_through_the_rest_catalog() {
 }
 
 #[tokio::test]
+async fn object_table_read_uses_its_directory_through_rest() {
+    let ctx = setup().await;
+    ctx.catalog
+        .create_database("db", false, HashMap::new())
+        .await
+        .unwrap();
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().to_str().unwrap();
+    let schema = Schema::builder()
+        .option("type", "object-table")
+        .option("path", path)
+        .build()
+        .unwrap();
+    let identifier = Identifier::new("db", "objects");
+    ctx.catalog
+        .create_table(&identifier, schema, false)
+        .await
+        .unwrap();
+
+    let table = ctx.catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.location(), path);
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["name"]).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    std::fs::write(directory.path().join("object.txt"), b"object").unwrap();
+    let batches: Vec<_> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let names = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(names, &StringArray::from(vec!["object.txt"]));
+}
+
+#[tokio::test]
 async fn creating_a_table_with_an_unknown_type_is_rejected() {
     let ctx = setup().await;
     ctx.catalog

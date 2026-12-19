@@ -51,6 +51,9 @@ impl<'a> AuditLogRead<'a> {
             TableReadKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support audit log batch read".to_string(),
             }),
+            TableReadKind::Object(_) => Err(crate::Error::Unsupported {
+                message: "Object tables do not support audit log batch read".into(),
+            }),
         }
     }
 

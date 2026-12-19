@@ -117,6 +117,7 @@ pub(crate) mod merge_tree_split_generator;
 #[cfg(test)]
 mod mosaic_table_write_tests;
 mod object_table;
+mod object_table_read;
 #[cfg(test)]
 mod orc_write_tests;
 mod partition_filter;
@@ -348,6 +349,7 @@ pub struct Table {
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    object_table: Option<ObjectTable>,
     // Retain the issuing catalog for BLOB view dependencies. A standalone
     // resolved table has no catalog and keeps the serialized view values.
     filesystem_catalog: Option<Arc<FileSystemCatalog>>,
@@ -385,6 +387,7 @@ impl Table {
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
@@ -421,6 +424,20 @@ impl Table {
         identifier.validate()?;
         validate_branch_name(&branch)?;
         schema.validate_resolved_structure()?;
+        if schema.core_options().is_object_table() {
+            if branch != DEFAULT_MAIN_BRANCH {
+                return Err(crate::Error::Unsupported {
+                    message: "Object tables do not support branch reads".into(),
+                });
+            }
+            let object = ObjectTable::try_new_with_default_location(
+                file_io,
+                identifier,
+                &schema,
+                Some(&location),
+            )?;
+            return Ok(Self::from_object_table(object, None));
+        }
         let schema_manager = SchemaManager::new(file_io.clone(), location.clone());
         let schema_manager = if branch == DEFAULT_MAIN_BRANCH {
             schema_manager
@@ -440,12 +457,74 @@ impl Table {
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         })
+    }
+
+    pub(crate) fn from_object_table(object: ObjectTable, rest_uuid: Option<String>) -> Self {
+        let schema = object
+            .schema()
+            .clone()
+            .with_unkeyed_fields(ObjectTable::fields());
+        let mut table = Self::new(
+            object.metadata_file_io(),
+            object.identifier().clone(),
+            object.location().to_string(),
+            schema,
+            None,
+        );
+        table.external_rest_uuid = rest_uuid;
+        table.object_table = Some(object);
+        table
+    }
+
+    pub(crate) fn object_table(&self) -> Option<&ObjectTable> {
+        self.object_table.as_ref()
+    }
+
+    pub(super) fn object_table_for_read(&self) -> Result<&ObjectTable> {
+        let object = self
+            .object_table()
+            .ok_or_else(|| crate::Error::Unsupported {
+                message: "The table has no object directory".into(),
+            })?;
+        let options = self.schema.core_options();
+        options.ensure_engine_can_serve(&self.identifier.full_name())?;
+        if self.is_time_traveled() {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support snapshot views".into(),
+            });
+        }
+        if self
+            .schema
+            .options()
+            .get("branch")
+            .is_some_and(|branch| branch != DEFAULT_MAIN_BRANCH)
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support branch reads".into(),
+            });
+        }
+        if options.path() != Some(object.location()) {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables use the directory captured when the table was opened"
+                    .into(),
+            });
+        }
+        Ok(object)
+    }
+
+    pub(crate) fn into_loaded_table(mut self) -> crate::catalog::LoadedTable {
+        use crate::catalog::LoadedTable;
+        match self.object_table.take() {
+            Some(object) => LoadedTable::Object(object),
+            None => LoadedTable::Paimon(Box::new(self)),
+        }
     }
 
     /// Get the table's identifier.
@@ -840,6 +919,7 @@ impl Table {
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
@@ -863,6 +943,11 @@ impl Table {
     /// Changing a snapshot selector discards its cached resolution. Unchanged
     /// selectors retain a verified historical snapshot and its schema.
     pub fn copy_with_resolved_schema(&self, schema: TableSchema, branch: &str) -> Result<Self> {
+        if self.object_table.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support replacing their resolved schema".into(),
+            });
+        }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
         // An options-only copy still reads the exact schema loaded by the
@@ -918,6 +1003,9 @@ impl Table {
     /// same snapshot. The snapshot's schema is loaded when it differs from the
     /// current table schema.
     pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
+        self.schema
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier.full_name())?;
         let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
         if snapshot.schema_id() != self.schema.id() {
             table.use_snapshot_schema(snapshot.schema_id()).await?;
@@ -1068,6 +1156,11 @@ impl Table {
         extra: HashMap<String, String>,
         strict: bool,
     ) -> Result<Self> {
+        if self.object_table.is_some() {
+            let table = self.copy_with_options(extra);
+            table.object_table_for_read()?;
+            return Ok(table);
+        }
         // Resolution reads Paimon snapshot paths, so refuse before any IO.
         CoreOptions::new(self.schema.options())
             .ensure_type_paimon_served(&self.identifier.full_name())?;
@@ -1233,6 +1326,7 @@ impl Table {
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
@@ -1267,6 +1361,9 @@ impl Table {
     /// Resolve the selected read view, reusing complete cached metadata or an
     /// explicitly empty view. Read latest only when no view has been captured.
     pub async fn resolve_read_snapshot(&self) -> Result<Option<Snapshot>> {
+        self.schema
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier.full_name())?;
         time_travel::resolve_snapshot(self).await
     }
 

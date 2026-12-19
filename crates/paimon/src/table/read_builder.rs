@@ -611,6 +611,16 @@ impl<'a> PaimonReadBuilder<'a> {
 
     /// Create a table read for consuming splits (e.g. from a scan plan).
     pub fn new_read(&self) -> Result<TableRead<'a>> {
+        if self.table.object_table().is_some() {
+            self.table.object_table_for_read()?;
+            let fields = self
+                .resolve_read_type()?
+                .unwrap_or_else(|| self.table.schema().fields().to_vec());
+            return Ok(
+                TableRead::new(self.table, fields, self.filter.data_predicates.clone())
+                    .with_limit(self.limit),
+            );
+        }
         // The declared type needs no grant; only query-auth moved to `to_arrow`.
         let core_options = self.table.schema.core_options();
         core_options.ensure_type_paimon_served(&self.table.identifier().full_name())?;
