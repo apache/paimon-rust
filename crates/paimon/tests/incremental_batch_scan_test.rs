@@ -892,9 +892,8 @@ async fn diff_empty_projection_preserves_changed_row_count() {
         .plan()
         .await
         .unwrap();
-    let batches: Vec<RecordBatch> = builder
-        .new_read()
-        .unwrap()
+    let read = builder.new_read().unwrap();
+    let batches: Vec<RecordBatch> = read
         .to_incremental_arrow(&plan)
         .unwrap()
         .try_collect()
@@ -902,6 +901,19 @@ async fn diff_empty_projection_preserves_changed_row_count() {
         .unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert!(batches.iter().all(|batch| batch.num_columns() == 0));
+
+    let audit: Vec<RecordBatch> = read
+        .to_audit_log_arrow(&plan)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let audit = arrow_select::concat::concat_batches(&audit[0].schema(), &audit).unwrap();
+    assert_eq!(audit.num_columns(), 1);
+    assert_eq!(
+        audit.column(0).as_ref(),
+        &arrow_array::StringArray::from(vec!["-U", "+U"])
+    );
 }
 
 #[tokio::test]
