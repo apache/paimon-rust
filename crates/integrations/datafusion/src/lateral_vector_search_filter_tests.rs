@@ -46,12 +46,17 @@ impl FileBlockCache for ReadTrace {
 }
 
 impl ReadTrace {
-    fn reads_of(&self, names: &[String]) -> usize {
+    fn reads_of(&self, files: &[String]) -> usize {
+        // The cache and the manifest can use different URI prefixes.
+        let names = files
+            .iter()
+            .map(|path| path.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>();
         self.0
             .lock()
             .unwrap()
             .iter()
-            .filter(|path| names.iter().any(|name| path.ends_with(name)))
+            .filter(|path| names.iter().any(|name| path.ends_with(*name)))
             .count()
     }
 }
@@ -183,32 +188,57 @@ async fn filter_fixture(
 }
 
 fn filtered_exec(table: Table, filter: Predicate) -> (LateralVectorSearchExec, RecordBatch) {
-    let query = vectors(0, 1);
+    let params = VectorSearchParams {
+        limit: Some(1),
+        ..Default::default()
+    };
+    query_exec(table, filter, vectors(0, 1), params)
+}
+
+fn query_exec(
+    table: Table,
+    filter: Predicate,
+    query: ListArray,
+    params: VectorSearchParams,
+) -> (LateralVectorSearchExec, RecordBatch) {
     let query_schema = Arc::new(Schema::new(vec![Field::new(
         "query_vector",
         query.data_type().clone(),
         true,
     )]));
     let query_batch = RecordBatch::try_new(query_schema.clone(), vec![Arc::new(query)]).unwrap();
-    let target_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
-    let output_schema = Arc::new(Schema::new(vec![
-        query_schema.field(0).clone(),
-        target_schema.field(0).clone(),
-    ]));
+    let mut fields = vec![Field::new("id", DataType::Int32, true)];
+    if params.range.is_some() {
+        fields.push(Field::new(
+            "__paimon_search_score",
+            DataType::Float32,
+            false,
+        ));
+    }
+    let target_schema = Arc::new(Schema::new(fields.clone()));
+    fields.insert(0, query_schema.field(0).clone());
+    let output_schema = Arc::new(Schema::new(fields));
     let exec = LateralVectorSearchExec::new(
         Arc::new(EmptyExec::new(query_schema)),
         table,
         target_schema,
         "embedding".into(),
         Arc::new(Column::new("query_vector", 0)),
-        1,
+        params,
         output_schema,
     )
     .with_filter(filter);
     (exec, query_batch)
 }
 
-fn result_id(batch: &RecordBatch) -> i32 {
+async fn result_id(
+    exec: &LateralVectorSearchExec,
+    batch: RecordBatch,
+    pinned: &OnceCell<PinnedFilter>,
+) -> i32 {
+    let mut stream = exec.process_batch(batch, pinned, 1).await.unwrap();
+    let batch = stream.try_next().await.unwrap().unwrap();
+    assert!(stream.try_next().await.unwrap().is_none());
     assert_eq!(batch.num_rows(), 1);
     batch
         .column(1)
@@ -216,6 +246,50 @@ fn result_id(batch: &RecordBatch) -> i32 {
         .downcast_ref::<Int32Array>()
         .unwrap()
         .value(0)
+}
+
+#[tokio::test]
+async fn lateral_range_reads_shared_rows_once_and_streams_each_query_score() {
+    let (_temp, table, trace, _, tail_files) = filter_fixture(true).await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(64))
+        .unwrap();
+    let params = VectorSearchParams {
+        range: Some(paimon::table::VectorDistanceRange::at_most(1.0).unwrap()),
+        ..Default::default()
+    };
+    let (exec, queries) = query_exec(table, filter, vectors(64, 2), params);
+    let pinned = OnceCell::new();
+    // Compare actual data-file reads with the same lookup for a single vector.
+    let baseline = exec
+        .process_batch(queries.slice(0, 1), &pinned, 1)
+        .await
+        .unwrap();
+    assert_eq!(baseline.try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    let reads = trace.reads_of(&tail_files);
+    assert!(reads > 0);
+
+    let mut output = exec.process_batch(queries, &pinned, 1).await.unwrap();
+    let mut pairs = Vec::new();
+    while let Some(batch) = output.try_next().await.unwrap() {
+        assert_eq!(batch.num_rows(), 1);
+        let query = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .value(0);
+        let vector = query.as_any().downcast_ref::<Float32Array>().unwrap();
+        let score = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        pairs.push((vector.value(0) as i32, score.value(0)));
+    }
+    pairs.sort_by_key(|pair| pair.0);
+    assert_eq!(pairs, [(64, 1.0), (65, 0.5)]);
+    assert_eq!(trace.reads_of(&tail_files), 2 * reads);
 }
 
 #[tokio::test]
@@ -227,20 +301,14 @@ async fn exact_scalar_index_is_read_once_across_lateral_batches() {
         .unwrap();
     let (exec, batch) = filtered_exec(table, filter);
     let pinned = OnceCell::new();
-    assert_eq!(
-        result_id(&exec.process_batch(batch.clone(), &pinned).await.unwrap()),
-        1
-    );
+    assert_eq!(result_id(&exec, batch.clone(), &pinned).await, 1);
     assert!(pinned.get().unwrap().prepared.is_some());
     let reads = trace.reads_of(&scalar_files);
     assert!(
         reads > 0,
         "the first batch must read the actual BTree payload"
     );
-    assert_eq!(
-        result_id(&exec.process_batch(batch, &pinned).await.unwrap()),
-        1
-    );
+    assert_eq!(result_id(&exec, batch, &pinned).await, 1);
     assert_eq!(
         trace.reads_of(&scalar_files),
         reads,
@@ -262,18 +330,11 @@ async fn unindexed_lateral_filter_keeps_candidate_reads_scoped() {
     let (exec, batch) = filtered_exec(table, filter);
     let pinned = OnceCell::new();
     for _ in 0..2 {
-        assert_eq!(
-            result_id(&exec.process_batch(batch.clone(), &pinned).await.unwrap()),
-            0
-        );
+        assert_eq!(result_id(&exec, batch.clone(), &pinned).await, 0);
     }
     assert!(pinned.get().unwrap().prepared.is_none());
-    let tail_names = tail_files
-        .iter()
-        .map(|path| path.rsplit('/').next().unwrap().to_owned())
-        .collect::<Vec<_>>();
     assert_eq!(
-        trace.reads_of(&tail_names),
+        trace.reads_of(&tail_files),
         0,
         "unindexed filters must not trigger a full data pre-scan"
     );
