@@ -577,6 +577,9 @@ pub struct DataSplit {
     bucket_path: Arc<str>,
     total_buckets: Option<i32>,
     data_files: Arc<[DataFileMeta]>,
+    /// A directory to list when reading an object table split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_location: Option<Arc<str>>,
     /// Deletion file for each data file, same order as `data_files`.
     /// `None` at index `i` means no deletion file for `data_files[i]` (matches Java getDeletionFiles() / List<DeletionFile> with null elements).
     data_deletion_files: Option<Arc<[Option<DeletionFile>]>>,
@@ -611,6 +614,22 @@ pub struct DataSplit {
 }
 
 impl DataSplit {
+    pub(super) fn for_object_location(location: &str) -> crate::Result<Self> {
+        let mut split = Self::builder()
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path(String::new())
+            .with_data_files(Vec::new())
+            .with_raw_convertible(false)
+            .build()?;
+        split.object_location = Some(location.into());
+        Ok(split)
+    }
+
+    pub(super) fn object_location(&self) -> Option<&str> {
+        self.object_location.as_deref()
+    }
+
     /// Whether files contain change events rather than a materialized snapshot.
     pub fn is_streaming(&self) -> bool {
         self.is_streaming
@@ -918,7 +937,7 @@ impl DataSplit {
     /// False for splits planned without a manifest (`type=format-table`), where
     /// the only honest answer about row counts is "unknown".
     pub fn row_counts_known(&self) -> bool {
-        self.data_files.iter().all(DataFileMeta::row_count_known)
+        self.object_location.is_none() && self.data_files.iter().all(DataFileMeta::row_count_known)
     }
 
     /// Returns the merged row count if it can be computed.
@@ -950,6 +969,9 @@ impl DataSplit {
     }
 
     fn merged_row_count_impl(&self, for_limit: bool) -> Option<i64> {
+        if self.object_location.is_some() {
+            return None;
+        }
         if self
             .query_auth_grant
             .as_ref()
@@ -1055,6 +1077,11 @@ impl DataSplit {
     /// A bare DataSplit frame has no authorization marker and must refuse.
     /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     fn ensure_serializable_without_grant(&self) -> crate::Result<()> {
+        if self.object_location.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Object table splits require native serialization".into(),
+            });
+        }
         if self.query_auth_required {
             return Err(crate::table::query_auth::unsupported(
                 "a split of such a table cannot be serialized to the cross-language \
@@ -1863,6 +1890,7 @@ impl DataSplitBuilder {
             bucket_path: bucket_path.into(),
             total_buckets: Some(self.total_buckets),
             data_files: data_files.into(),
+            object_location: None,
             data_deletion_files: self.data_deletion_files.map(Into::into),
             row_ranges: self.row_ranges.map(Into::into),
             column_update_selection: None,

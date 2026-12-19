@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
 use crate::catalog::Identifier;
-use crate::io::FileIO;
+use crate::io::{FileIO, FileIOProvider};
 use crate::spec::{
     BigIntType, CoreOptions, DataField, DataType, Schema, TableSchema, TableType, VarCharType,
     PATH_OPTION,
@@ -68,7 +70,20 @@ pub struct ObjectTable {
     file_io: FileIO,
     identifier: Identifier,
     location: String,
-    comment: Option<String>,
+    schema: Arc<TableSchema>,
+}
+
+/// Keep generic file-store managers away from the object directory.
+#[derive(Debug)]
+struct ObjectTableMetadata;
+
+#[async_trait::async_trait]
+impl FileIOProvider for ObjectTableMetadata {
+    async fn create(&self, _path: &str) -> Result<(opendal::Operator, String)> {
+        Err(Error::Unsupported {
+            message: "Object tables do not have file-store metadata".into(),
+        })
+    }
 }
 
 impl ObjectTable {
@@ -98,12 +113,22 @@ impl ObjectTable {
         Self::try_new_with_default_location(file_io, identifier, schema, None)
     }
 
+    pub(super) fn validate_identifier(identifier: &Identifier) -> Result<()> {
+        if identifier.parsed_object_name()?.branch().is_some() {
+            return Err(Error::Unsupported {
+                message: "Object tables do not support branch reads".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_new_with_default_location(
         file_io: FileIO,
         identifier: Identifier,
         schema: &TableSchema,
         default_location: Option<&str>,
     ) -> Result<Self> {
+        Self::validate_identifier(&identifier)?;
         let options = CoreOptions::new(schema.options());
         if options.table_type()? != TableType::ObjectTable {
             return Err(Error::Unsupported {
@@ -114,9 +139,8 @@ impl ObjectTable {
             });
         }
         options.ensure_engine_can_serve(&identifier.full_name())?;
-        let location = options
-            .path()
-            .filter(|path| !path.trim().is_empty())
+        let configured_path = options.path().filter(|path| !path.trim().is_empty());
+        let location = configured_path
             .or_else(|| default_location.filter(|path| !path.trim().is_empty()))
             .ok_or_else(|| Error::ConfigInvalid {
                 message: format!(
@@ -125,11 +149,17 @@ impl ObjectTable {
                 ),
             })?
             .to_string();
+        let schema = if configured_path.is_some() {
+            schema.clone()
+        } else {
+            // A captured legacy schema needs the effective path on the worker.
+            schema.copy_with_options([(PATH_OPTION.to_string(), location.clone())].into())
+        };
         Ok(Self {
             file_io,
             identifier,
             location,
-            comment: schema.comment().map(str::to_string),
+            schema: Arc::new(schema),
         })
     }
 
@@ -141,12 +171,23 @@ impl ObjectTable {
         &self.file_io
     }
 
+    pub(super) fn metadata_file_io(&self) -> FileIO {
+        self.file_io
+            .clone()
+            .with_internal_provider(Arc::new(ObjectTableMetadata), false)
+    }
+
     pub fn location(&self) -> &str {
         &self.location
     }
 
     pub fn comment(&self) -> Option<&str> {
-        self.comment.as_deref()
+        self.schema.comment()
+    }
+
+    /// Catalog metadata retained for clients that transport a resolved table to workers.
+    pub fn schema(&self) -> &TableSchema {
+        &self.schema
     }
 
     /// Fixed schema matching Java Paimon's `ObjectTable.SCHEMA`.

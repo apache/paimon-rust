@@ -180,6 +180,14 @@ impl TableSchema {
         &self.fields
     }
 
+    pub(crate) fn with_unkeyed_fields(mut self, fields: Vec<DataField>) -> Self {
+        self.highest_field_id = Self::current_highest_field_id(&fields);
+        self.fields = fields;
+        self.partition_keys.clear();
+        self.primary_keys.clear();
+        self
+    }
+
     /// Fields physically present in a file, following Java TableSchema.dataFileSchema.
     /// Explicit write columns retain their order and omit metadata columns.
     pub fn data_file_fields(&self, write_cols: Option<&[String]>) -> Vec<DataField> {

@@ -20,6 +20,7 @@ use super::data_file_reader::{DataFileReadTiming, DataFileReader};
 use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
 use super::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
+use super::object_table_read::ObjectTableRead;
 use super::read_builder::{projected_read_field_ids_from_fields, split_scan_predicates};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
@@ -54,6 +55,16 @@ pub use audit::AuditLogRead;
 pub(super) const MAX_MERGE_INPUT_STREAMS: usize = 256;
 const MAX_TOTAL_BLOB_READS: usize = 64;
 
+fn reject_object_splits(splits: &[DataSplit]) -> crate::Result<()> {
+    if splits.iter().any(|split| split.object_location().is_some()) {
+        return Err(crate::Error::DataInvalid {
+            message: "Object table splits require an object table reader".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
 /// Table read: reads data from splits (e.g. produced by [TableScan::plan]).
 ///
 /// Reference: [pypaimon.read.table_read.TableRead](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/read/table_read.py)
@@ -68,6 +79,7 @@ pub struct TableRead<'a> {
 enum TableReadKind<'a> {
     Paimon(PaimonTableRead<'a>),
     Format(FormatTableRead<'a>),
+    Object(ObjectTableRead<'a>),
 }
 
 pub(super) fn configured_parquet_read_budget(table: &Table) -> crate::Result<Arc<ReadBudget>> {
@@ -103,7 +115,18 @@ impl<'a> TableRead<'a> {
         read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
     ) -> Self {
-        if table.is_format_table() {
+        if table.object_table().is_some() {
+            Self {
+                kind: TableReadKind::Object(ObjectTableRead {
+                    table,
+                    fields: read_type,
+                    predicates: data_predicates,
+                    limit: None,
+                }),
+                parallelism: 1,
+                ordered: false,
+            }
+        } else if table.is_format_table() {
             Self::new_format(table, read_type, data_predicates, None)
         } else {
             Self {
@@ -141,6 +164,7 @@ impl<'a> TableRead<'a> {
         match &self.kind {
             TableReadKind::Paimon(read) => read.read_type(),
             TableReadKind::Format(read) => read.read_type(),
+            TableReadKind::Object(read) => &read.fields,
         }
     }
 
@@ -149,6 +173,7 @@ impl<'a> TableRead<'a> {
         match &self.kind {
             TableReadKind::Paimon(read) => read.data_predicates(),
             TableReadKind::Format(read) => read.data_predicates(),
+            TableReadKind::Object(read) => &read.predicates,
         }
     }
 
@@ -157,6 +182,7 @@ impl<'a> TableRead<'a> {
         match &self.kind {
             TableReadKind::Paimon(read) => read.table(),
             TableReadKind::Format(read) => read.table(),
+            TableReadKind::Object(read) => read.table,
         }
     }
 
@@ -168,6 +194,7 @@ impl<'a> TableRead<'a> {
         match &mut self.kind {
             TableReadKind::Paimon(read) => read.resources = Some(resources),
             TableReadKind::Format(read) => read.with_resources(resources),
+            TableReadKind::Object(_) => {}
         }
         self
     }
@@ -216,6 +243,10 @@ impl<'a> TableRead<'a> {
         self.map_kind(|kind| match kind {
             TableReadKind::Paimon(read) => TableReadKind::Paimon(read.with_filter(filter)),
             TableReadKind::Format(read) => TableReadKind::Format(read.with_filter(filter)),
+            TableReadKind::Object(mut read) => {
+                read.predicates.push(filter);
+                TableReadKind::Object(read)
+            }
         })
     }
 
@@ -246,6 +277,7 @@ impl<'a> TableRead<'a> {
             TableReadKind::Format(read) => {
                 TableReadKind::Format(read.with_blob_parallelism(blob_parallelism))
             }
+            other => other,
         }))
     }
 
@@ -256,6 +288,10 @@ impl<'a> TableRead<'a> {
             TableReadKind::Paimon(mut read) => {
                 read.limit = limit;
                 TableReadKind::Paimon(read)
+            }
+            TableReadKind::Object(mut read) => {
+                read.limit = limit;
+                TableReadKind::Object(read)
             }
             other => other,
         })
@@ -274,6 +310,7 @@ impl<'a> TableRead<'a> {
             TableReadKind::Format(read) => {
                 TableReadKind::Format(read.with_row_filter_factory(factory))
             }
+            other => other,
         })
     }
 
@@ -287,6 +324,7 @@ impl<'a> TableRead<'a> {
             TableReadKind::Format(read) => {
                 TableReadKind::Format(read.with_parquet_read_budget(budget))
             }
+            other => other,
         })
     }
 
@@ -417,11 +455,15 @@ impl<'a> TableRead<'a> {
     /// A `query-auth.enabled` table reads only splits from this handle's plan;
     /// re-plan after a permission change.
     pub fn to_arrow(&self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+        if !matches!(&self.kind, TableReadKind::Object(_)) {
+            reject_object_splits(data_splits)?;
+        }
         match &self.kind {
             TableReadKind::Paimon(read) => read.with_blob_view_names(|read| {
                 read.execute_splits(data_splits, self.parallelism, self.ordered, false)
             }),
             TableReadKind::Format(read) => read.to_arrow(data_splits),
+            TableReadKind::Object(read) => read.to_arrow(data_splits),
         }
     }
 
@@ -435,12 +477,19 @@ impl<'a> TableRead<'a> {
         data_splits: &[DataSplit],
     ) -> crate::Result<ArrowRecordBatchStream> {
         // Decided from the splits by the `to_arrow` each branch ends in.
+        if !matches!(&self.kind, TableReadKind::Object(_)) {
+            reject_object_splits(data_splits)?;
+        }
         match &self.kind {
             TableReadKind::Paimon(read) => read.with_blob_view_names(|read| {
                 read.execute_splits(data_splits, self.parallelism, self.ordered, true)
             }),
             TableReadKind::Format(read) => {
                 let schema = audit_schema_for_read_type(read.read_type(), false)?;
+                prepend_insert_row_kind_stream(read.to_arrow(data_splits)?, schema)
+            }
+            TableReadKind::Object(read) => {
+                let schema = audit_schema_for_read_type(&read.fields, false)?;
                 prepend_insert_row_kind_stream(read.to_arrow(data_splits)?, schema)
             }
         }
@@ -463,6 +512,9 @@ impl<'a> TableRead<'a> {
             TableReadKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental batch read".to_string(),
             }),
+            TableReadKind::Object(_) => Err(crate::Error::Unsupported {
+                message: "Object tables do not support incremental batch read".into(),
+            }),
         }
     }
 
@@ -484,6 +536,9 @@ impl<'a> TableRead<'a> {
             }
             TableReadKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support audit log batch read".to_string(),
+            }),
+            TableReadKind::Object(_) => Err(crate::Error::Unsupported {
+                message: "Object tables do not support audit log batch read".into(),
             }),
         }
     }

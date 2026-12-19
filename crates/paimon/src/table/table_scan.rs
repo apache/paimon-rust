@@ -1145,6 +1145,16 @@ pub struct TableScan<'a>(TableScanKind<'a>);
 enum TableScanKind<'a> {
     Paimon(PaimonTableScan<'a>),
     Format(FormatTableScan<'a>),
+    Object {
+        table: &'a Table,
+        file_store_selectors: bool,
+    },
+}
+
+fn unsupported_object_scan(operation: &str) -> crate::Error {
+    crate::Error::Unsupported {
+        message: format!("Object tables do not support {operation}"),
+    }
 }
 
 /// File set to plan from one selected snapshot. Streaming progress is managed
@@ -1216,7 +1226,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Paimon(scan) => Ok(Self(TableScanKind::Paimon(
                 scan.authorized_scan().await?.into_owned(),
             ))),
-            TableScanKind::Format(_) => Err(crate::Error::Unsupported {
+            _ => Err(crate::Error::Unsupported {
                 message: "Snapshot authorization requires a Paimon table".into(),
             }),
         }
@@ -1316,7 +1326,14 @@ impl<'a> TableScan<'a> {
         limit: Option<usize>,
         row_ranges: Option<Vec<RowRange>>,
     ) -> Self {
-        if table.is_format_table() {
+        if table.object_table().is_some() {
+            Self(TableScanKind::Object {
+                table,
+                file_store_selectors: partition_filter.is_some()
+                    || bucket_predicate.is_some()
+                    || row_ranges.is_some(),
+            })
+        } else if table.is_format_table() {
             Self(TableScanKind::Format(FormatTableScan::new(
                 table,
                 partition_filter,
@@ -1338,7 +1355,7 @@ impl<'a> TableScan<'a> {
     pub fn with_scan_all_files(self) -> Self {
         match self.0 {
             TableScanKind::Paimon(scan) => Self(TableScanKind::Paimon(scan.with_scan_all_files())),
-            TableScanKind::Format(scan) => Self(TableScanKind::Format(scan)),
+            other => Self(other),
         }
     }
 
@@ -1350,6 +1367,10 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(scan) => {
                 Self(TableScanKind::Format(scan.with_row_ranges(ranges)))
             }
+            TableScanKind::Object { table, .. } => Self(TableScanKind::Object {
+                table,
+                file_store_selectors: true,
+            }),
         }
     }
 
@@ -1369,6 +1390,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support global-index results".into(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("global-index results")),
         }
     }
 
@@ -1443,6 +1465,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not support chunk_shuffle".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("chunk_shuffle")),
         }
     }
 
@@ -1463,6 +1486,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not have Paimon buckets".into(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("buckets")),
         }
     }
 
@@ -1515,13 +1539,14 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not support sharding".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("sharding")),
         }
     }
 
     pub(crate) fn has_row_position_selection(&self) -> bool {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.row_position_selection().is_some(),
-            TableScanKind::Format(_) => false,
+            _ => false,
         }
     }
 
@@ -1540,7 +1565,7 @@ impl<'a> TableScan<'a> {
     pub(super) fn attach_global_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.attach_index_scores(plan),
-            TableScanKind::Format(_) => Ok(plan),
+            _ => Ok(plan),
         }
     }
 
@@ -1600,7 +1625,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Paimon(scan) => Self(TableScanKind::Paimon(
                 scan.with_projected_read_field_ids(projected_read_field_ids),
             )),
-            TableScanKind::Format(scan) => Self(TableScanKind::Format(scan)),
+            other => Self(other),
         }
     }
 
@@ -1609,6 +1634,20 @@ impl<'a> TableScan<'a> {
         match &self.0 {
             TableScanKind::Paimon(scan) => Box::pin(scan.plan()).await,
             TableScanKind::Format(scan) => scan.plan().await,
+            TableScanKind::Object {
+                table,
+                file_store_selectors,
+            } => {
+                if *file_store_selectors {
+                    return Err(unsupported_object_scan(
+                        "partition, bucket or row-range selection",
+                    ));
+                }
+                let object = table.object_table_for_read()?;
+                Ok(Plan::new(vec![DataSplit::for_object_location(
+                    object.location(),
+                )?]))
+            }
         }
     }
 
@@ -1636,6 +1675,7 @@ impl<'a> TableScan<'a> {
                 Box::pin(scan.plan_authorized_with_snapshot()).await
             }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("snapshot planning")),
         }
     }
 
@@ -1734,7 +1774,7 @@ impl<'a> TableScan<'a> {
     pub(super) fn limit_hint(&self) -> Option<usize> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.limit,
-            TableScanKind::Format(_) => None,
+            _ => None,
         }
     }
 
@@ -1754,6 +1794,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental batch scans".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental scans")),
         }
     }
 
@@ -1766,6 +1807,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not have Paimon manifest entries".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("manifest scans")),
         }
     }
 
@@ -1780,6 +1822,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental delta scan".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental delta scans")),
         }
     }
 
@@ -1794,6 +1837,9 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental changelog scan".to_string(),
             }),
+            TableScanKind::Object { .. } => {
+                Err(unsupported_object_scan("incremental changelog scans"))
+            }
         }
     }
 
@@ -1808,6 +1854,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental Diff scan".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental diff scans")),
         }
     }
 
@@ -1816,6 +1863,7 @@ impl<'a> TableScan<'a> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.apply_limit_pushdown(splits),
             TableScanKind::Format(scan) => scan.apply_limit_pushdown(splits),
+            TableScanKind::Object { .. } => splits,
         }
     }
 }
