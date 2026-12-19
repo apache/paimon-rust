@@ -134,16 +134,7 @@ impl FormatTableWriter {
                 .map(|&index| Arc::new(Field::clone(full_schema.field(index))))
                 .collect::<Vec<_>>(),
         ));
-        let target_file_rows = schema
-            .options()
-            .get("target-file-row-num")
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(i64::MAX);
-        if target_file_rows <= 0 {
-            return Err(crate::Error::ConfigInvalid {
-                message: "target-file-row-num must be positive".into(),
-            });
-        }
+        let target_file_rows = options.target_file_row_num()?;
         let mut compression = format_table_compression(schema.options(), &format);
         if format == "orc" {
             let options = Some(schema.options());
