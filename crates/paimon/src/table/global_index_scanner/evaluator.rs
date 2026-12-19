@@ -707,6 +707,10 @@ impl GlobalIndexScanner {
                 };
                 if let Some(previous) = split_matches {
                     result.rows = previous.rows.intersect(result.rows);
+                    result.fully_evaluated &= previous.fully_evaluated;
+                    result.candidate_ranges.extend(previous.candidate_ranges);
+                    result.candidate_ranges =
+                        candidates_within(result.candidate_ranges, &result.rows.ranges);
                 }
                 split_matches = Some(result);
             }
@@ -723,6 +727,9 @@ impl GlobalIndexScanner {
         if let Some(split) = split_matches {
             result.rows.extend(split.rows);
             result.rows = result.rows.merged();
+            result.fully_evaluated &= split.fully_evaluated;
+            result.candidate_ranges.extend(split.candidate_ranges);
+            result.candidate_ranges = crate::table::merge_row_ranges(result.candidate_ranges);
             result.indexed_coverage.extend(split.indexed_coverage);
             result.indexed_coverage = crate::table::merge_row_ranges(result.indexed_coverage);
         }

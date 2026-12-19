@@ -2712,6 +2712,10 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     let deferred = scanner.evaluate(&all).await.unwrap().unwrap();
     assert_eq!(deferred.rows.try_ranges(2).unwrap(), result.rows.ranges);
     assert_eq!(deferred.indexed_coverage, result.indexed_coverage);
+    for matches in [&result, &deferred] {
+        assert!(matches.fully_evaluated);
+        assert!(matches.candidate_ranges.is_empty());
+    }
     scanner.defer_bitmap_ranges = false;
 
     let contains = builder.array_contains(&a, Datum::Int(1)).unwrap();
