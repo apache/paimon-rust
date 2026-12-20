@@ -711,7 +711,17 @@ pub(super) async fn filtered_row_ranges(
                     file_fields: table.schema().fields().to_vec(),
                 };
                 let residual_read_type = widen_scan_fields(&[], Some(&file_predicates));
-                let residual_reader = DataFileReader::for_pk_search(table, residual_read_type);
+                let residual_reader = DataFileReader::new(
+                    table.file_io().clone(),
+                    table.schema_manager().clone(),
+                    table.schema().id(),
+                    table.schema().fields().to_vec(),
+                    table.data_fields_extractor(),
+                    residual_read_type,
+                    Vec::new(),
+                )
+                .with_partition_fields(table.schema().partition_fields())
+                .with_table_options(table.schema().options().clone());
                 let mut per_split = Vec::with_capacity(plan.splits.len());
                 for (index, split) in plan.splits.iter().enumerate() {
                     // The plan's selection for this split, so the residual is

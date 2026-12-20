@@ -58,8 +58,7 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
 use paimon::spec::{
-    BinaryRow, CoreOptions, DataField, Datum, MergeEngine, Predicate, PredicateBuilder,
-    PredicateOperator,
+    CoreOptions, DataField, Datum, MergeEngine, Predicate, PredicateBuilder, PredicateOperator,
 };
 use paimon::table::{ArrowRecordBatchStream, ScanStats, Table, TableRead};
 use paimon::DataSplit;
@@ -147,15 +146,6 @@ impl paimon::arrow::RowFilter for DataFusionRowFilter {
 }
 
 impl paimon::arrow::RowFilterFactory for DataFusionRowFilterFactory {
-    fn referenced_columns(&self) -> Option<Vec<String>> {
-        Some(
-            collect_columns(&self.predicate)
-                .into_iter()
-                .map(|column| column.name().to_owned())
-                .collect(),
-        )
-    }
-
     fn supports_row_group_pruning(&self) -> bool {
         datafusion::physical_expr::DynamicFilterTracking::classify(&self.predicate)
             .contains_dynamic_filter()
@@ -1064,9 +1054,9 @@ impl PaimonTableScan {
             return Statistics::unknown_column(&self.schema());
         }
 
-        let has_primary_keys = !self.table.schema().primary_keys().is_empty();
         let exact_null_counts = self.runtime_filters.is_empty()
-            && (!has_primary_keys || merge_engine == MergeEngine::Deduplicate)
+            && (self.table.schema().primary_keys().is_empty()
+                || merge_engine == MergeEngine::Deduplicate)
             && self.pushed_predicate.is_none()
             && self.limit.is_none()
             && partitions
@@ -1079,24 +1069,23 @@ impl PaimonTableScan {
                             .data_deletion_files()
                             .is_none_or(|files| files.iter().all(Option::is_none))
                 });
-        let splits = || partitions.iter().flat_map(|splits| splits.iter());
         let mut accumulators = (0..self.read_type.len())
             .map(|_| ColumnStatsAccumulator::default())
             .collect::<Vec<_>>();
-        for file in splits().flat_map(DataSplit::data_files) {
+
+        for file in partitions
+            .iter()
+            .flat_map(|splits| splits.iter())
+            .flat_map(|split| split.data_files())
+        {
             for (accumulator, field) in accumulators.iter_mut().zip(&self.read_type) {
                 accumulator.add_file(file, field, &self.table);
             }
         }
 
-        let options = self.table.schema().core_options();
-        let split_partition_fields = if options.is_format_table() {
-            Vec::new()
-        } else {
-            self.table.schema().partition_fields()
-        };
         // Manifest statistics describe serialized references. The referenced
         // value can be NULL even when the reference itself is present.
+        let options = self.table.schema().core_options();
         let views = options.blob_view_fields();
         accumulators
             .into_iter()
@@ -1104,45 +1093,10 @@ impl PaimonTableScan {
             .zip(self.schema().fields())
             .map(|((accumulator, source), field)| {
                 if options.blob_view_resolve_enabled() && views.contains(source.name()) {
-                    return ColumnStatistics::new_unknown();
+                    ColumnStatistics::new_unknown()
+                } else {
+                    accumulator.finish(field.data_type(), exact_null_counts)
                 }
-                let mut statistics = accumulator.finish(field.data_type(), exact_null_counts);
-                if let Some(index) = split_partition_fields
-                    .iter()
-                    .position(|partition| partition.id() == source.id())
-                {
-                    // The split can supply values outside the physical file's bounds.
-                    statistics.min_value = Precision::Absent;
-                    statistics.max_value = Precision::Absent;
-                    // A raw-convertible primary-key split can still use the
-                    // merge reader, which can discard retract rows.
-                    statistics.null_count = if exact_null_counts && !has_primary_keys {
-                        splits()
-                            .try_fold(0usize, |count, split| {
-                                let rows = usize::try_from(split.merged_row_count()?).ok()?;
-                                if rows == 0 {
-                                    return Some(count);
-                                }
-                                let partition = split.partition();
-                                let arity = i32::try_from(split_partition_fields.len()).ok()?;
-                                if partition.arity() != arity
-                                    || partition.data().len()
-                                        < BinaryRow::cal_fix_part_size_in_bytes(arity) as usize
-                                {
-                                    return None;
-                                }
-                                count.checked_add(if partition.is_null_at(index) {
-                                    rows
-                                } else {
-                                    0
-                                })
-                            })
-                            .map_or(Precision::Absent, Precision::Exact)
-                    } else {
-                        Precision::Absent
-                    };
-                }
-                statistics
             })
             .collect()
     }

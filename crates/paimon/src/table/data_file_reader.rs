@@ -24,7 +24,7 @@ use crate::arrow::format::{
 };
 use crate::arrow::nested_evolution::projected_source_fields;
 use crate::arrow::schema_evolution::{create_index_mapping, NULL_FIELD_INDEX};
-use crate::arrow::{ReadBudget, RowFilterFactory};
+use crate::arrow::ReadBudget;
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
 use crate::file_index::evaluator::evaluate_file_index;
 use crate::file_index::file_index_result::FileIndexResult;
@@ -138,7 +138,7 @@ pub(crate) struct DataFileReader {
     read_type: Vec<DataField>,
     predicates: Vec<Predicate>,
     file_index_read_enabled: bool,
-    row_filter_factory: Option<Arc<dyn RowFilterFactory>>,
+    row_filter_factory: Option<Arc<dyn crate::arrow::RowFilterFactory>>,
     blob_as_descriptor: bool,
     blob_parallelism: usize,
     batch_size: Option<usize>,
@@ -179,22 +179,6 @@ impl DataFileReader {
             mosaic_prefetch: MosaicPrefetchOptions::default(),
             read_timing: None,
         }
-    }
-
-    /// Predicate-free local position reads for primary-key search.
-    pub(super) fn for_pk_search(table: &super::Table, read_type: Vec<DataField>) -> Self {
-        let schema = table.schema();
-        Self::new(
-            table.file_io().clone(),
-            table.schema_manager().clone(),
-            schema.id(),
-            schema.fields().to_vec(),
-            table.data_fields_extractor(),
-            read_type,
-            Vec::new(),
-        )
-        .with_partition_fields(schema.partition_fields())
-        .with_table_options(schema.options().clone())
     }
 
     pub(crate) fn with_blob_as_descriptor(mut self, blob_as_descriptor: bool) -> Self {
@@ -703,21 +687,17 @@ impl DataFileReader {
         // post-filter until expression adaptation is proven for that path.
         // Positional `_ROW_ID` materialization must see the unfiltered row
         // stream, so the engine hook stays disabled for this projection.
-        let row_filter_factory = (data_fields.is_none() && !projects_row_id && !post_read_filter)
+        let missing_partition_fields = partition_fields.iter().any(|target| {
+            !data_schema_fields
+                .iter()
+                .any(|field| field.id() == target.id())
+        });
+        let row_filter_factory = (data_fields.is_none()
+            && !projects_row_id
+            && !post_read_filter
+            && !missing_partition_fields)
             .then(|| self.row_filter_factory.clone())
-            .flatten()
-            .filter(|factory| {
-                // A decoder can simplify away a partition reference based on
-                // the physical schema. Check dependencies before adaptation.
-                partition_fields.is_empty()
-                    || factory.referenced_columns().is_some_and(|columns| {
-                        !partition_fields.iter().any(|partition| {
-                            columns
-                                .iter()
-                                .any(|column| partition.name().eq_ignore_ascii_case(column))
-                        })
-                    })
-            });
+            .flatten();
         let file_io = self.file_io.clone();
         let split = split.clone();
         let batch_size = self.batch_size;

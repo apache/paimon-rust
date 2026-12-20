@@ -389,7 +389,7 @@ pub(super) async fn check_missing_partition_column(format: &str) {
         build_target_arrow_schema(&[fields[0].clone(), fields[3].clone()]).unwrap(),
         vec![
             Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
-            Arc::new(Int32Array::from(vec![None, Some(7), None, Some(8), None])),
+            Arc::new(Int32Array::from(vec![42; 5])),
         ],
     )
     .unwrap();

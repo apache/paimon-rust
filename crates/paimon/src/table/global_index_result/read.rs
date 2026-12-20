@@ -81,7 +81,17 @@ impl<'a> GlobalIndexResultReadBuilder<'a> {
                         })?;
                 let splits = self.result.indexed_splits()?;
                 let read_type = resolve_materialize_read_type(table, self.projection.as_deref())?;
-                let reader = DataFileReader::for_pk_search(table, read_type);
+                let reader = DataFileReader::new(
+                    table.file_io().clone(),
+                    table.schema_manager().clone(),
+                    table.schema().id(),
+                    table.schema().fields().to_vec(),
+                    table.data_fields_extractor(),
+                    read_type,
+                    Vec::new(),
+                )
+                .with_partition_fields(table.schema().partition_fields())
+                .with_table_options(table.schema().options().clone());
                 materialize_positions(positions, &splits, &reader).await
             }
             GlobalIndexSelection::RowRanges(_) => Err(crate::Error::Unsupported {

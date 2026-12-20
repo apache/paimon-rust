@@ -16,7 +16,6 @@
 // under the License.
 
 use super::*;
-use crate::arrow::{RowFilter, RowFilterContext};
 use crate::catalog::Identifier;
 use crate::io::FileIOBuilder;
 use crate::spec::stats::BinaryTableStats;
@@ -24,8 +23,7 @@ use crate::spec::{
     BigIntType, BinaryRowBuilder, Datum, IntType, PredicateBuilder, Schema, TableSchema,
 };
 use crate::table::{AuditLogRead, CommitMessage, Table, TableCommit};
-use arrow_array::{BooleanArray, Int32Array};
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_array::Int32Array;
 use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -108,7 +106,7 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     let schema = build_target_arrow_schema(fields).unwrap();
     let physical_batch = RecordBatch::try_new(
         schema.clone(),
-        [1, 5, 7]
+        [1, 10, 20]
             .map(|value| Arc::new(Int32Array::from(vec![value])) as Arc<dyn Array>)
             .to_vec(),
     )
@@ -125,30 +123,11 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     let source = &plan.splits()[0];
     assert_eq!(source.data_files()[0].delete_row_count, Some(0));
 
-    let mut partition = BinaryRowBuilder::new(2);
-    partition.write_int(0, 10);
-    partition.write_int(1, 20);
-    let partition = partition.build();
-    let mut imported = source.data_files()[0].clone();
-    imported.external_path = Some(source.data_file_path(&imported));
-    imported.file_name = "reassigned.parquet".into();
-    write_builder
-        .new_commit()
-        .commit(vec![CommitMessage::new(
-            partition.to_serialized_bytes(),
-            source.bucket(),
-            vec![imported],
-        )])
-        .await
-        .unwrap();
     let predicate = PredicateBuilder::new(fields)
         .equal("pt", Datum::Int(20))
         .unwrap();
     let mut builder = table.new_read_builder();
     builder.with_filter(predicate);
-    let imported = builder.new_scan().plan().await.unwrap();
-    assert_eq!(imported.splits().len(), 1);
-    assert_eq!(imported.splits()[0].partition(), &partition);
     let read = builder.new_read().unwrap();
     let audit = AuditLogRead::new(read.clone()).unwrap();
     builder.with_filter(
@@ -164,15 +143,10 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     );
     let excluded_split = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
 
-    for (source, raw) in [
-        (source, true),
-        (source, false),
-        (&imported.splits()[0], true),
-        (&imported.splits()[0], false),
-    ] {
+    for raw in [true, false] {
         let split = DataSplit::builder()
             .with_snapshot(source.snapshot_id())
-            .with_partition(partition.clone())
+            .with_partition(source.partition().clone())
             .with_bucket(source.bucket())
             .with_bucket_path(source.bucket_path().to_owned())
             .with_total_buckets(source.total_buckets())
@@ -212,82 +186,6 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     }
 }
 
-#[derive(Debug)]
-struct IdFilterFactory(Option<Vec<String>>);
-
-impl RowFilterFactory for IdFilterFactory {
-    fn referenced_columns(&self) -> Option<Vec<String>> {
-        self.0.clone()
-    }
-
-    fn create(&self, context: RowFilterContext<'_>) -> crate::Result<Vec<Box<dyn RowFilter>>> {
-        // A required physical pt lets the factory reduce id > 2 OR pt IS NULL
-        // to id > 2. The resulting projection hides its original dependency.
-        assert!(!context
-            .file_schema
-            .field_with_name("pt")
-            .unwrap()
-            .is_nullable());
-        let id_index = context.file_schema.index_of("id").unwrap();
-        let projection = Arc::new(context.file_schema.project(&[id_index]).unwrap());
-        Ok(vec![Box::new(IdFilter(projection))])
-    }
-}
-
-struct IdFilter(SchemaRef);
-
-impl RowFilter for IdFilter {
-    fn projection(&self) -> &SchemaRef {
-        &self.0
-    }
-
-    fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        Ok(ids.iter().map(|id| id.is_some_and(|id| id > 2)).collect())
-    }
-}
-
-#[tokio::test]
-async fn partitioned_decoder_requires_original_column_dependencies() {
-    let (table, file) = partitioned_parquet("decoder_dependencies").await;
-    let mut partition = BinaryRowBuilder::new(1);
-    partition.set_null_at(0);
-    let split = DataSplit::builder()
-        .with_snapshot(1)
-        .with_partition(partition.build())
-        .with_bucket(0)
-        .with_bucket_path(table.location().to_owned())
-        .with_total_buckets(1)
-        .with_data_files(vec![file])
-        .with_raw_convertible(true)
-        .build()
-        .unwrap();
-    for (columns, expected) in [
-        (None, vec![1, 2, 3, 4]),
-        (Some(vec!["id".into(), "pt".into()]), vec![1, 2, 3, 4]),
-        (Some(vec!["id".into()]), vec![3, 4]),
-    ] {
-        let batches = table
-            .new_read_builder()
-            .new_read()
-            .unwrap()
-            .with_row_filter_factory(Arc::new(IdFilterFactory(columns)))
-            .to_arrow(std::slice::from_ref(&split))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let schema = build_target_arrow_schema(table.schema().fields()).unwrap();
-        let batch = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
-        assert_eq!(batch.column(0).as_ref(), &Int32Array::from(expected));
-        assert_eq!(batch.column(1).null_count(), batch.num_rows());
-    }
-}
-
 async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
     let int = DataType::Int(IntType::new());
     let schema = Schema::builder()
@@ -306,18 +204,11 @@ async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
         TableSchema::new(0, &schema),
         None,
     );
-    let fields = table.schema().fields();
-    let schema = build_target_arrow_schema(fields).unwrap();
-    let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
-        schema.field(0).clone(),
-        schema.field(1).clone().with_nullable(false),
-    ]));
+    // Only the data column is stored. The split supplies pt.
+    let arrow_schema = build_target_arrow_schema(&table.schema().fields()[..1]).unwrap();
     let batch = RecordBatch::try_new(
         arrow_schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
-            Arc::new(Int32Array::from(vec![7; 4])),
-        ],
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
     )
     .unwrap();
     let props = WriterProperties::builder()
@@ -357,7 +248,7 @@ async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
         value_stats_cols: None,
         external_path: Some(file_path),
         first_row_id: None,
-        write_cols: None,
+        write_cols: Some(vec!["id".into()]),
         column_max_sequence_numbers: None,
     };
     (table, file)
@@ -365,12 +256,11 @@ async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
 
 fn partition_file_stats(min: i32, max: i32) -> BinaryTableStats {
     let row = |id| {
-        let mut row = BinaryRowBuilder::new(2);
+        let mut row = BinaryRowBuilder::new(1);
         row.write_int(0, id);
-        row.write_int(1, 7);
         row.build_serialized()
     };
-    BinaryTableStats::new(row(min), row(max), vec![Some(0), Some(0)])
+    BinaryTableStats::new(row(min), row(max), vec![Some(0)])
 }
 
 #[tokio::test]
@@ -431,7 +321,7 @@ async fn native_partition_filter_preserves_data_pruning() {
 }
 
 #[tokio::test]
-async fn scored_position_reads_restore_imported_partition_values() {
+async fn scored_position_reads_restore_missing_partition_values() {
     let (table, file) = partitioned_parquet("scored_partition").await;
     let mut partition = BinaryRowBuilder::new(1);
     partition.write_int(0, 42);

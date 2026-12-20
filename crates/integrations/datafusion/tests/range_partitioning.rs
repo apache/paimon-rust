@@ -21,15 +21,11 @@ use std::sync::Arc;
 
 use arrow_array::{Array, Int32Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
-use datafusion::common::stats::Precision;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::{
     collect_partitioned, displayable, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    StatisticsArgs, StatisticsContext,
 };
 use paimon::catalog::{Catalog, Identifier};
-use paimon::spec::{BinaryRow, Datum};
-use paimon::table::CommitMessage;
 use paimon_datafusion::SQLContext;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
@@ -208,46 +204,32 @@ async fn partial_update_of_non_primary_partition_keys_keeps_unknown_distribution
 }
 
 #[tokio::test]
-async fn split_values_override_stored_partition_values_across_schema_changes() {
-    let (tmp, ctx) = common::setup_sql_context().await;
+async fn deduplicate_partition_ranges_survive_schema_evolution() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
     common::exec(&ctx, "SET datafusion.execution.target_partitions = 2").await;
-    common::exec(&ctx, "CREATE TABLE paimon.test_db.historical_ranges (id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'merge-engine' = 'aggregation', 'fields.pt.aggregate-function' = 'sum', 'fields.value.aggregate-function' = 'sum')").await;
-    // Writer-side aggregation persists pt=2 in a file assigned to partition 1.
     common::exec(
         &ctx,
-        "INSERT INTO paimon.test_db.historical_ranges VALUES (1, 1, 10), (1, 1, 20), (2, 2, 30)",
+        "CREATE TABLE paimon.test_db.evolved_ranges (
+        id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)
+    ) PARTITIONED BY (pt) WITH ('bucket' = '-1')",
     )
     .await;
-    let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges GROUP BY pt";
-    assert_eq!(
-        common::collect_id_value(&ctx, query).await,
-        vec![(1, 30), (2, 30)]
-    );
-    // Reproduce a legacy change in merge engine. Current catalogs reject this ALTER.
-    let schemas = tmp.path().join("test_db.db/historical_ranges/schema");
-    let mut schema: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(schemas.join("schema-0")).unwrap()).unwrap();
-    schema["id"] = 1.into();
-    schema["options"]["merge-engine"] = "deduplicate".into();
-    std::fs::write(
-        schemas.join("schema-1"),
-        serde_json::to_vec(&schema).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        common::collect_id_value(&ctx, query).await,
-        vec![(1, 30), (2, 30)]
-    );
-    let filtered = "SELECT id, value FROM paimon.test_db.historical_ranges WHERE pt = 2";
-    assert_eq!(
-        common::collect_id_value(&ctx, filtered).await,
-        vec![(2, 30)]
-    );
-    let physical = plan(
+    common::exec(
         &ctx,
-        "SELECT id, pt, value FROM paimon.test_db.historical_ranges",
+        "INSERT INTO paimon.test_db.evolved_ranges VALUES (1, 1, 10), (2, 2, 30)",
     )
     .await;
+    common::exec(
+        &ctx,
+        "ALTER TABLE paimon.test_db.evolved_ranges ADD COLUMN extra INT",
+    )
+    .await;
+    let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.evolved_ranges GROUP BY pt";
+    assert_eq!(
+        common::collect_id_value(&ctx, query).await,
+        vec![(1, 10), (2, 30)]
+    );
+    let physical = plan(&ctx, query).await;
     assert!(matches!(
         scan(&physical).output_partitioning(),
         Partitioning::Range(_)
@@ -272,103 +254,6 @@ async fn compact_table(table: &paimon::table::Table) {
         .commit_compact(results)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn imported_partition_statistics_follow_split_values() {
-    check_imported_partition_statistics(false).await;
-    check_imported_partition_statistics(true).await;
-}
-
-async fn check_imported_partition_statistics(evolution: bool) {
-    let (_tmp, catalog) = common::create_test_env();
-    let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
-    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
-    common::exec(
-        &ctx,
-        &format!("CREATE TABLE paimon.test_db.imported_ranges (id INT, pt INT) PARTITIONED BY (pt) WITH (
-            'bucket' = '-1', 'write-only' = 'true', 'row-tracking.enabled' = '{evolution}',
-            'data-evolution.enabled' = '{evolution}')"),
-    )
-    .await;
-    common::exec(
-        &ctx,
-        "INSERT INTO paimon.test_db.imported_ranges (id, pt) VALUES (1, 7), (2, 7)",
-    )
-    .await;
-    let table = catalog
-        .get_table(&Identifier::new("test_db", "imported_ranges"))
-        .await
-        .unwrap();
-    let scan_plan = table.new_read_builder().new_scan().plan().await.unwrap();
-    let split = &scan_plan.splits()[0];
-    let source = &split.data_files()[0];
-    assert_eq!(
-        source
-            .value_stats_for_field(
-                table.schema().id(),
-                table.schema().fields(),
-                &table.schema().partition_fields()[0],
-            )
-            .and_then(|stats| stats.null_count),
-        Some(0)
-    );
-
-    // External imports can register a partition independently of file statistics.
-    let partition_fields = table.schema().partition_fields();
-    let imports = [None, Some(Datum::Int(17))]
-        .iter()
-        .enumerate()
-        .map(|(i, value)| {
-            let mut imported = source.clone();
-            imported.file_name = format!("imported-{i}.parquet");
-            imported.external_path = Some(split.data_file_path(source));
-            imported.first_row_id = None;
-            let partition =
-                BinaryRow::from_datums(&[(value.as_ref(), partition_fields[0].data_type())]);
-            CommitMessage::new(
-                partition.to_serialized_bytes(),
-                split.bucket(),
-                vec![imported],
-            )
-        })
-        .collect();
-    table
-        .new_write_builder()
-        .new_commit()
-        .commit(imports)
-        .await
-        .unwrap();
-
-    let projected = scan(&plan(&ctx, "SELECT pt FROM paimon.test_db.imported_ranges").await);
-    let statistics = StatisticsContext::new()
-        .compute(projected.as_ref(), &StatisticsArgs::new())
-        .unwrap();
-    let pt = &statistics.column_statistics[0];
-    assert_eq!(pt.null_count, Precision::Exact(2));
-    assert_eq!(pt.min_value, Precision::Absent);
-    assert_eq!(pt.max_value, Precision::Absent);
-
-    let query = "SELECT CAST(count(pt) AS INT) AS id, CAST(count(*) AS INT) AS value FROM paimon.test_db.imported_ranges";
-    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(4, 6)]);
-
-    common::exec(&ctx, "SET datafusion.execution.target_partitions = 1").await;
-    let query = "SELECT pt, id FROM paimon.test_db.imported_ranges$audit_log WHERE pt > id ORDER BY pt DESC";
-    let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
-    let partition_values = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values()
-                .iter()
-                .copied()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(partition_values, vec![17, 17, 7, 7]);
 }
 
 #[tokio::test]

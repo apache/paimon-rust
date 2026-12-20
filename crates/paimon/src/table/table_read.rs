@@ -301,8 +301,6 @@ impl<'a> TableRead<'a> {
     /// The hook is used only by schema-identical raw reads. Callers must still
     /// enforce the expression after the scan because an individual file may not
     /// be able to build a decoder filter. A `query-auth.enabled` read refuses it.
-    /// A native raw read with split-owned partitions uses the hook only if the
-    /// factory reports dependencies that exclude those partition columns.
     pub fn with_row_filter_factory(self, factory: Arc<dyn crate::arrow::RowFilterFactory>) -> Self {
         self.map_kind(|kind| match kind {
             TableReadKind::Paimon(read) => {
