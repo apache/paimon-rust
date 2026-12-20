@@ -832,7 +832,10 @@ impl<'a> PaimonTableRead<'a> {
 
     /// Clone split metadata only if at least one split is rejected. Authorization
     /// must be checked against the original list before calling this method.
-    fn matching_splits<'s>(&self, splits: &'s [DataSplit]) -> crate::Result<Cow<'s, [DataSplit]>> {
+    pub(super) fn matching_splits<'s>(
+        &self,
+        splits: &'s [DataSplit],
+    ) -> crate::Result<Cow<'s, [DataSplit]>> {
         let Some(predicate) = &self.partition_predicate else {
             return Ok(Cow::Borrowed(splits));
         };
@@ -1218,7 +1221,8 @@ impl<'a> PaimonTableRead<'a> {
                 parquet_read_budget,
                 mosaic_prefetch: configured_mosaic_prefetch(self.table)?,
             },
-        );
+        )
+        .with_partition_fields(self.table.schema().partition_fields());
         reader.read(&splits)
     }
 
@@ -2028,7 +2032,8 @@ impl<'a> PaimonTableRead<'a> {
                 parquet_read_budget: Some(self.parquet_read_budget()?),
                 mosaic_prefetch: configured_mosaic_prefetch(self.table)?,
             },
-        );
+        )
+        .with_partition_fields(self.table.schema().partition_fields());
         reader.read(splits)
     }
 
@@ -2078,9 +2083,9 @@ impl<'a> PaimonTableRead<'a> {
             self.read_type().to_vec(),
             self.data_predicates.clone(),
         )
-        .with_partition_fields(
+        .with_native_partition_fields(
             self.table.schema().partition_fields(),
-            self.table.schema().raw_read_uses_split_partition_values(),
+            self.table.schema().primary_keys(),
         )
         .with_blob_as_descriptor(core_options.blob_as_descriptor())
         .with_file_index_read_enabled(core_options.file_index_read_enabled())

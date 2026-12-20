@@ -218,6 +218,8 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
         "INSERT INTO paimon.test_db.historical_ranges VALUES (1, 1, 10), (1, 1, 20), (2, 2, 30)",
     )
     .await;
+    let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges GROUP BY pt";
+    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 60)]);
     // Reproduce a legacy change in merge engine. Current catalogs reject this ALTER.
     let schemas = tmp.path().join("test_db.db/historical_ranges/schema");
     let mut schema: serde_json::Value =
@@ -229,8 +231,14 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
         serde_json::to_vec(&schema).unwrap(),
     )
     .unwrap();
-    let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges GROUP BY pt";
     assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 60)]);
+    let filtered = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges WHERE pt = 2 GROUP BY pt";
+    assert_eq!(
+        common::collect_id_value(&ctx, filtered).await,
+        vec![(2, 60)]
+    );
+    let filtered = "SELECT pt AS id, value FROM paimon.test_db.historical_ranges WHERE pt = 1";
+    assert!(common::collect_id_value(&ctx, filtered).await.is_empty());
     let physical = plan(
         &ctx,
         "SELECT id, pt, value FROM paimon.test_db.historical_ranges",
@@ -319,7 +327,7 @@ async fn merge_engines_preserve_ranges_for_partition_columns_in_the_primary_key(
         (
             "partial_full_pk",
             "partial-update",
-            ", 'fields.ver.sequence-group' = 'value'",
+            ", 'fields.ver.sequence-group' = 'value', 'fields.pt.aggregate-function' = 'sum'",
         ),
     ] {
         common::exec(&ctx, &format!("CREATE TABLE paimon.test_db.{name} (id INT NOT NULL, pt INT NOT NULL, ver INT, value INT, PRIMARY KEY (pt, id)) PARTITIONED BY (pt) WITH ('bucket' = '1', 'merge-engine' = '{engine}', 'fields.value.aggregate-function' = 'sum'{extra})")).await;
@@ -349,6 +357,9 @@ async fn merge_engines_preserve_ranges_for_partition_columns_in_the_primary_key(
             vec![(1, 30), (2, 30)],
             "{engine}"
         );
+        let audit =
+            format!("SELECT pt AS id, value FROM paimon.test_db.{name}$audit_log WHERE pt = 1");
+        assert_eq!(common::collect_id_value(&ctx, &audit).await, vec![(1, 30)]);
     }
 }
 

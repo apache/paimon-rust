@@ -16,6 +16,7 @@
 // under the License.
 
 use super::bucket_filter::{exclude_partition_conjuncts, references_partition_fields};
+use super::partition_filter::may_change_partition_value;
 #[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
@@ -126,6 +127,21 @@ impl FileRead for TimedFileRead {
 
 type DataFieldsExtractor = dyn Fn(&[DataField]) -> crate::Result<Vec<DataField>> + Send + Sync;
 
+#[derive(Default)]
+struct FileReadSchema<'a> {
+    fields: Option<&'a [DataField]>,
+    historical_options: Option<&'a HashMap<String, String>>,
+}
+
+impl<'a> From<Option<&'a crate::spec::TableSchema>> for FileReadSchema<'a> {
+    fn from(schema: Option<&'a crate::spec::TableSchema>) -> Self {
+        Self {
+            fields: schema.map(crate::spec::TableSchema::fields),
+            historical_options: schema.map(crate::spec::TableSchema::options),
+        }
+    }
+}
+
 /// Reads data files through their format-specific readers.
 #[derive(Clone)]
 pub(crate) struct DataFileReader {
@@ -136,6 +152,7 @@ pub(crate) struct DataFileReader {
     fields_extractor: Arc<DataFieldsExtractor>,
     partition_fields: Vec<DataField>,
     partition_values_from_split: bool,
+    non_key_partition_ids: Vec<i32>,
     read_type: Vec<DataField>,
     predicates: Vec<Predicate>,
     file_index_read_enabled: bool,
@@ -168,6 +185,7 @@ impl DataFileReader {
             fields_extractor: Arc::new(fields_extractor),
             partition_fields: Vec::new(),
             partition_values_from_split: false,
+            non_key_partition_ids: Vec::new(),
             read_type,
             predicates,
             file_index_read_enabled: false,
@@ -198,7 +216,22 @@ impl DataFileReader {
         self
     }
 
-    fn split_owned_partition_fields(&self) -> &[DataField] {
+    pub(super) fn with_native_partition_fields(
+        mut self,
+        fields: Vec<DataField>,
+        primary_keys: &[String],
+    ) -> Self {
+        if !primary_keys.is_empty() {
+            self.non_key_partition_ids = fields
+                .iter()
+                .filter(|field| !primary_keys.iter().any(|key| key == field.name()))
+                .map(DataField::id)
+                .collect();
+        }
+        self.with_partition_fields(fields, true)
+    }
+
+    fn native_partition_fields(&self) -> &[DataField] {
         if self.partition_values_from_split {
             &self.partition_fields
         } else {
@@ -224,16 +257,21 @@ impl DataFileReader {
         &self,
         data_schema_fields: &[DataField],
         read_type: &[DataField],
+        file_options: &HashMap<String, String>,
     ) -> crate::Result<Vec<DataField>> {
         let mut projected =
             read_data_fields(data_schema_fields, read_type, self.nested_field_enabled)?;
-        // Partition cells come from the split. Keep the complete physical
-        // schema separately for formats that decode fields by position.
+        // An older writer may have materialized a changed partition value
+        // under the current schema ID. Use the reducer in the file's schema to
+        // identify the affected non-key fields.
+        // Positional formats still receive the complete physical schema.
         projected.retain(|field| {
             !self
-                .split_owned_partition_fields()
+                .native_partition_fields()
                 .iter()
                 .any(|partition| partition.id() == field.id())
+                || (self.non_key_partition_ids.contains(&field.id())
+                    && may_change_partition_value(file_options, field.name()))
         });
         Ok(projected)
     }
@@ -342,7 +380,7 @@ impl DataFileReader {
         Ok(try_stream! {
             let file_index_predicates = if reader.file_index_read_enabled {
                 exclude_partition_conjuncts(
-                    &reader.predicates, &reader.table_fields, reader.split_owned_partition_fields(),
+                    &reader.predicates, &reader.table_fields, reader.native_partition_fields(),
                 )
             } else {
                 Vec::new()
@@ -363,16 +401,15 @@ impl DataFileReader {
 
                     // Load data file's schema if it differs from the table schema.
                     let schema_start = reader.read_timing.as_ref().map(|_| Instant::now());
-                    let data_fields = reader.derive_data_fields(&file_meta).await?;
+                    let historical_schema = reader.historical_schema(&file_meta).await?;
+                    let file_schema = FileReadSchema::from(historical_schema.as_deref());
                     if let (Some(timing), Some(start)) =
                         (reader.read_timing.as_ref(), schema_start)
                     {
                         timing.add_file_schema_open(start.elapsed());
                     }
 
-                    let file_fields = data_fields
-                        .as_deref()
-                        .unwrap_or(reader.table_fields.as_slice());
+                    let file_fields = file_schema.fields.unwrap_or(reader.table_fields.as_slice());
                     let file_index_result = if !file_index_predicates.is_empty() {
                         evaluate_file_index(
                             &reader.file_io,
@@ -444,7 +481,7 @@ impl DataFileReader {
                     let mut stream = reader.read_single_file_stream_with_selection(
                         &split,
                         file_meta,
-                        data_fields,
+                        file_schema,
                         None,
                         row_selection,
                         sidecar_ranges,
@@ -499,9 +536,21 @@ impl DataFileReader {
         &self,
         file_meta: &DataFileMeta,
     ) -> crate::Result<Option<Vec<DataField>>> {
+        Ok(self
+            .historical_schema(file_meta)
+            .await?
+            .map(|schema| schema.fields().to_vec()))
+    }
+
+    async fn historical_schema(
+        &self,
+        file_meta: &DataFileMeta,
+    ) -> crate::Result<Option<Arc<crate::spec::TableSchema>>> {
         if file_meta.schema_id != self.table_schema_id {
-            let data_schema = self.schema_manager.schema(file_meta.schema_id).await?;
-            Ok(Some(data_schema.fields().to_vec()))
+            self.schema_manager
+                .schema(file_meta.schema_id)
+                .await
+                .map(Some)
         } else {
             Ok(None)
         }
@@ -565,7 +614,10 @@ impl DataFileReader {
         self.read_single_file_stream_with_selection(
             split,
             file_meta,
-            data_fields,
+            FileReadSchema {
+                fields: data_fields.as_deref(),
+                ..Default::default()
+            },
             None,
             row_selection,
             sidecar_ranges,
@@ -579,7 +631,7 @@ impl DataFileReader {
         &self,
         split: &DataSplit,
         file_meta: DataFileMeta,
-        data_fields: Option<Vec<DataField>>,
+        historical_schema: Option<&crate::spec::TableSchema>,
         data_schema_fields: Vec<DataField>,
         dv: Option<Arc<DeletionVector>>,
         local_row_ranges: Option<Vec<RowRange>>,
@@ -592,7 +644,7 @@ impl DataFileReader {
         self.read_single_file_stream_with_selection(
             split,
             file_meta,
-            data_fields,
+            FileReadSchema::from(historical_schema),
             Some(data_schema_fields),
             row_selection,
             local_row_ranges,
@@ -603,7 +655,7 @@ impl DataFileReader {
         &self,
         split: &DataSplit,
         file_meta: DataFileMeta,
-        data_fields: Option<Vec<DataField>>,
+        file_schema: FileReadSchema<'_>,
         data_schema_fields: Option<Vec<DataField>>,
         row_selection: Option<Vec<RowRange>>,
         sidecar_ranges: Option<Vec<RowRange>>,
@@ -618,15 +670,15 @@ impl DataFileReader {
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
         let predicates = self.predicates.clone();
-        let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
+        let file_fields = file_schema.fields.unwrap_or(&table_fields);
         let data_schema_fields =
-            self.physical_data_fields(&file_meta, &file_fields, data_schema_fields.as_deref())?;
+            self.physical_data_fields(&file_meta, file_fields, data_schema_fields.as_deref())?;
         let projects_row_id = read_type
             .iter()
             .any(|field| field.name() == ROW_ID_FIELD_NAME);
         let row_tracking_enabled =
             crate::spec::CoreOptions::new(&self.table_options).row_tracking_enabled();
-        let split_owned_partition_fields = self.split_owned_partition_fields();
+        let native_partition_fields = self.native_partition_fields();
         let mut refs = Vec::new();
         for predicate in &predicates {
             crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut refs);
@@ -636,7 +688,7 @@ impl DataFileReader {
         // timestamp precision semantics, and filtering there loses those rows
         // before schema reconciliation. Evaluate the complete predicate after
         // reconciliation, as Java's schema-evolution reader does.
-        let evolved_predicate = data_fields.as_deref().is_some_and(|fields| {
+        let evolved_predicate = file_schema.fields.is_some_and(|fields| {
             refs.iter().any(|(name, index)| {
                 if crate::spec::is_row_tracking_column(name) {
                     return false;
@@ -658,7 +710,7 @@ impl DataFileReader {
         let partition_predicate =
             references_partition_fields(&refs, &table_fields, &partition_fields);
         let requires_unfiltered_read = evolved_predicate
-            || (partition_predicate && split_owned_partition_fields.is_empty())
+            || (partition_predicate && native_partition_fields.is_empty())
             || (projects_row_id
                 && predicates
                     .iter()
@@ -709,13 +761,13 @@ impl DataFileReader {
         // post-filter until expression adaptation is proven for that path.
         // Positional `_ROW_ID` materialization must see the unfiltered row
         // stream, so the engine hook stays disabled for this projection.
-        let missing_partition_fields = split_owned_partition_fields.is_empty()
+        let missing_partition_fields = native_partition_fields.is_empty()
             && partition_fields.iter().any(|target| {
                 !data_schema_fields
                     .iter()
                     .any(|field| field.id() == target.id())
             });
-        let row_filter_factory = (data_fields.is_none()
+        let row_filter_factory = (file_schema.fields.is_none()
             && !projects_row_id
             && !post_read_filter
             && !missing_partition_fields)
@@ -724,9 +776,9 @@ impl DataFileReader {
             .filter(|factory| {
                 // A decoder can simplify away a partition reference based on
                 // the physical schema. Check dependencies before adaptation.
-                split_owned_partition_fields.is_empty()
+                native_partition_fields.is_empty()
                     || factory.referenced_columns().is_some_and(|columns| {
-                        !split_owned_partition_fields.iter().any(|partition| {
+                        !native_partition_fields.iter().any(|partition| {
                             columns
                                 .iter()
                                 .any(|column| partition.name().eq_ignore_ascii_case(column))
@@ -745,8 +797,11 @@ impl DataFileReader {
 
         let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         // What the reader is asked for.
+        let file_options = file_schema
+            .historical_options
+            .unwrap_or(&self.table_options);
         let mut projected_read_fields =
-            self.projected_data_fields(&data_schema_fields, &read_type)?;
+            self.projected_data_fields(&data_schema_fields, &read_type, file_options)?;
         // A normal file prefix may also contain ".vector.". Only omit
         // the sequence for a physical projection of dedicated vector fields.
         let dedicated_vector = super::source::is_vector_store_file_name(&file_meta.file_name)
@@ -783,11 +838,7 @@ impl DataFileReader {
             None
         } else {
             let pushdown = if partition_predicate {
-                exclude_partition_conjuncts(
-                    &predicates,
-                    &table_fields,
-                    split_owned_partition_fields,
-                )
+                exclude_partition_conjuncts(&predicates, &table_fields, native_partition_fields)
             } else {
                 predicates
             };
@@ -1081,7 +1132,8 @@ impl DataFileReader {
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields = self.physical_data_fields(&file_meta, &file_fields, None)?;
         // What the reader is asked for.
-        let projected_read_fields = self.projected_data_fields(&data_schema_fields, &read_type)?;
+        let projected_read_fields =
+            self.projected_data_fields(&data_schema_fields, &read_type, &table_options)?;
         let path_to_read = split.data_file_path(&file_meta);
         let configured_reader = create_format_reader_with_budget(
             &path_to_read,

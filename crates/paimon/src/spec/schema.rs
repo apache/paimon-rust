@@ -250,18 +250,6 @@ impl TableSchema {
             .collect()
     }
 
-    /// Whether a native raw read can use split metadata for its partition columns.
-    pub fn raw_read_uses_split_partition_values(&self) -> bool {
-        // Non-key partition columns can contain values materialized by an older
-        // merge engine. Data Evolution can also materialize them from column files.
-        !self.core_options().data_evolution_enabled()
-            && (self.primary_keys.is_empty()
-                || self
-                    .partition_keys
-                    .iter()
-                    .all(|key| self.primary_keys.contains(key)))
-    }
-
     pub fn primary_keys(&self) -> &[String] {
         &self.primary_keys
     }

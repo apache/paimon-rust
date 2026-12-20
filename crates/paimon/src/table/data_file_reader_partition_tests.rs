@@ -23,7 +23,7 @@ use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
     BigIntType, BinaryRowBuilder, Datum, IntType, PredicateBuilder, Schema, TableSchema,
 };
-use crate::table::{CommitMessage, Table, TableCommit};
+use crate::table::{AuditLogRead, CommitMessage, Table, TableCommit};
 use arrow_array::{BooleanArray, Int32Array};
 use arrow_schema::{ArrowError, SchemaRef};
 use futures::TryStreamExt;
@@ -82,6 +82,101 @@ fn absent_null_partition_columns_remain_null() {
         .null_count(),
         3
     );
+}
+
+#[tokio::test]
+async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
+    let int = DataType::Int(IntType::new());
+    let schema = Schema::builder()
+        .column("id", int.clone())
+        .column("region", int.clone())
+        .column("pt", int)
+        .primary_key(["id", "region"])
+        .partition_keys(["region", "pt"])
+        .option("bucket", "-1")
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        FileIOBuilder::new("memory").build().unwrap(),
+        Identifier::new("db", "pk_partitions"),
+        "memory:/pk_partitions".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let fields = table.schema().fields();
+    let schema = build_target_arrow_schema(fields).unwrap();
+    let physical_batch = RecordBatch::try_new(
+        schema.clone(),
+        [1, 5, 7]
+            .map(|value| Arc::new(Int32Array::from(vec![value])) as Arc<dyn Array>)
+            .to_vec(),
+    )
+    .unwrap();
+    let write_builder = table.new_write_builder();
+    let mut writer = write_builder.new_write().unwrap();
+    writer.write_arrow_batch(&physical_batch).await.unwrap();
+    write_builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let source = &plan.splits()[0];
+    assert_eq!(source.data_files()[0].delete_row_count, Some(0));
+
+    let mut partition = BinaryRowBuilder::new(2);
+    partition.write_int(0, 10);
+    partition.write_int(1, 20);
+    let partition = partition.build();
+    let predicate = PredicateBuilder::new(fields)
+        .equal("pt", Datum::Int(20))
+        .unwrap();
+    let mut builder = table.new_read_builder();
+    builder.with_filter(predicate);
+    let read = builder.new_read().unwrap();
+    let audit = AuditLogRead::new(read.clone()).unwrap();
+    builder.with_filter(
+        PredicateBuilder::new(fields)
+            .equal("pt", Datum::Int(7))
+            .unwrap(),
+    );
+    let excluded = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
+
+    for raw in [true, false] {
+        let split = DataSplit::builder()
+            .with_snapshot(source.snapshot_id())
+            .with_partition(partition.clone())
+            .with_bucket(source.bucket())
+            .with_bucket_path(source.bucket_path().to_owned())
+            .with_total_buckets(source.total_buckets())
+            .with_data_files(source.data_files().to_vec())
+            .with_raw_convertible(raw)
+            .build()
+            .unwrap();
+        let splits = std::slice::from_ref(&split);
+        for stream in [
+            read.to_arrow(splits).unwrap(),
+            audit.to_arrow(splits).unwrap(),
+        ] {
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let batch = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+            for (column, value) in batch.columns().iter().zip([1, 10, 20]) {
+                assert_eq!(
+                    column.as_ref(),
+                    &Int32Array::from(vec![value]),
+                    "raw = {raw}"
+                );
+            }
+        }
+        assert!(excluded
+            .to_arrow(splits)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
+    }
 }
 
 #[derive(Debug)]

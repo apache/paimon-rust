@@ -73,8 +73,24 @@ impl BucketSelector {
         if keys.is_empty() || bucket_fields.len() != keys.len() {
             return Ok(None);
         }
-        let bucket_mapping = field_idx_to_partition_idx(fields, &keys);
-        let partition_mapping = field_idx_to_partition_idx(fields, table.schema().partition_keys());
+        let mut bucket_mapping = field_idx_to_partition_idx(fields, &keys);
+        let partition_mapping =
+            super::partition_filter::row_partition_mapping(table.schema(), fields);
+        for ((field, partition), bucket) in fields
+            .iter()
+            .zip(&partition_mapping)
+            .zip(&mut bucket_mapping)
+        {
+            if partition.is_none()
+                && table
+                    .schema()
+                    .partition_keys()
+                    .iter()
+                    .any(|key| key == field.name())
+            {
+                *bucket = None;
+            }
+        }
         let mut referenced = HashSet::new();
         predicate.collect_leaf_field_indices(&mut referenced);
         let partition_dependent = partition_mapping
@@ -230,13 +246,20 @@ pub(super) fn split_partition_and_data_predicates(
     partition_keys: &[String],
 ) -> (Option<Predicate>, Vec<Predicate>) {
     let mapping = field_idx_to_partition_idx(fields, partition_keys);
+    split_mapped_partition_predicates(filter, &mapping)
+}
+
+pub(super) fn split_mapped_partition_predicates(
+    filter: Predicate,
+    mapping: &[Option<usize>],
+) -> (Option<Predicate>, Vec<Predicate>) {
     let mut partition_predicates = Vec::new();
     let mut data_predicates = Vec::new();
 
     for conjunct in filter.split_and() {
-        let strict_partition_only = conjunct.references_only_mapped_fields(&mapping);
+        let strict_partition_only = conjunct.references_only_mapped_fields(mapping);
 
-        if let Some(projected) = conjunct.project_field_index_inclusive(&mapping) {
+        if let Some(projected) = conjunct.project_field_index_inclusive(mapping) {
             partition_predicates.push(projected);
         }
 

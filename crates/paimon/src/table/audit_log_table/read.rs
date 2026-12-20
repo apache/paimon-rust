@@ -115,6 +115,7 @@ impl<'a> AuditLogRead<'a> {
         let physical_stream = if has_primary_keys {
             let core_options = read.table.schema().core_options();
             let merge_engine = core_options.merge_engine()?;
+            let data_splits = read.matching_splits(data_splits)?;
             let (raw_splits, merge_splits): (Vec<_>, Vec<_>) = data_splits
                 .iter()
                 .cloned()
@@ -128,6 +129,10 @@ impl<'a> AuditLogRead<'a> {
                 read.table.data_fields_extractor(),
                 read_type.clone(),
                 read.data_predicates.clone(),
+            )
+            .with_native_partition_fields(
+                read.table.schema().partition_fields(),
+                read.table.schema().primary_keys(),
             )
             .with_file_index_read_enabled(core_options.file_index_read_enabled())
             .with_batch_size(Some(core_options.read_batch_size()?))
@@ -160,6 +165,7 @@ impl<'a> AuditLogRead<'a> {
                     mosaic_prefetch: configured_mosaic_prefetch(read.table)?,
                 },
             )
+            .with_partition_fields(read.table.schema().partition_fields())
             .read_with_merge_function(
                 &merge_splits,
                 crate::table::audit_log_table::merge::new_merge_function,

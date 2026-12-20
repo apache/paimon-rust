@@ -1443,8 +1443,7 @@ impl<'a> TableScan<'a> {
                 }
                 if !scan.data_predicates.is_empty()
                     && !super::read_builder::is_exact_filter_pushdown_for_schema(
-                        scan.table.schema().fields(),
-                        scan.table.schema().partition_keys(),
+                        scan.table.schema(),
                         &Predicate::and(scan.data_predicates.clone()),
                     )
                 {
@@ -2268,10 +2267,11 @@ impl<'a> PaimonTableScan<'a> {
             && !scan.data_predicates.is_empty()
             && !self.table.schema().partition_keys().is_empty()
         {
-            let (partition, data) = super::bucket_filter::split_partition_and_data_predicates(
+            let mapping =
+                super::partition_filter::row_partition_mapping(self.table.schema(), fields);
+            let (partition, data) = super::bucket_filter::split_mapped_partition_predicates(
                 Predicate::and(std::mem::take(&mut scan.data_predicates)),
-                fields,
-                self.table.schema().partition_keys(),
+                &mapping,
             );
             scan.partition_filter = partition.map(|predicate| {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
