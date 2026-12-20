@@ -546,6 +546,71 @@ async fn spatial_intersects_handles_collections_with_rtree() {
 }
 
 #[tokio::test]
+async fn spatial_contains_skips_disjoint_unsupported_collection_rows_with_rtree() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    for (name, collection, expected_error) in [
+        (
+            "contains_mixed",
+            "st_geomfromtext('GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(0 0,1 1))')",
+            "mixed-dimension",
+        ),
+        (
+            "contains_multi_polygon",
+            "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 4,0 0)),POLYGON((2 2,6 2,6 6,2 6,2 2)))')",
+            "multiple polygons",
+        ),
+    ] {
+        let table = format!("paimon.test_db.{name}");
+        exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE {table} (id INT, shape GEOMETRY) WITH (
+                    'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                    'global-index.enabled'='true', 'scalar-index.search-mode'='full'
+                )"
+            ),
+        )
+        .await;
+        exec(
+            &ctx,
+            &format!(
+                "INSERT INTO {table} (id, shape) VALUES
+                    (1, {collection}),
+                    (2, st_point(20, 20))"
+            ),
+        )
+        .await;
+        let disjoint_query =
+            format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(20, 20))");
+        assert_sql_error(&ctx, &disjoint_query, expected_error).await;
+
+        exec(
+            &ctx,
+            &format!(
+                "CALL sys.create_global_index(table => 'test_db.{name}', index_column => 'shape', index_type => 'rtree')"
+            ),
+        )
+        .await;
+        assert_ids(&ctx, &table, "st_contains(shape, st_point(20, 20))", &[2]).await;
+        assert_sql_error(
+            &ctx,
+            &format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(0, 0))"),
+            expected_error,
+        )
+        .await;
+
+        exec(
+            &ctx,
+            &format!(
+                "CALL sys.drop_global_index(table => 'test_db.{name}', index_column => 'shape', index_type => 'rtree')"
+            ),
+        )
+        .await;
+        assert_sql_error(&ctx, &disjoint_query, expected_error).await;
+    }
+}
+
+#[tokio::test]
 async fn failed_build_removes_already_written_spatial_files() {
     let (warehouse, ctx) = setup_sql_context().await;
     exec(
