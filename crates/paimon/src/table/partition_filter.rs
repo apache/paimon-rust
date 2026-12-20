@@ -21,56 +21,18 @@
 
 use crate::predicate_stats::data_leaf_may_match;
 use crate::spec::{
-    canonical_aggregator_name, eval_row, extract_datum, field_idx_to_partition_idx,
-    AggregationConfig, BinaryRow, BinaryRowBuilder, CoreOptions, DataField, Datum,
-    ManifestFileMeta, MergeEngine, PartialUpdateConfig, Predicate, PredicateBuilder,
-    PredicateOperator, TableSchema,
+    eval_row, extract_datum, field_idx_to_partition_idx, BinaryRow, BinaryRowBuilder, DataField,
+    Datum, ManifestFileMeta, Predicate, PredicateBuilder, PredicateOperator, TableSchema,
 };
 use crate::table::stats_filter::FileStatsRows;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// Whether a reducer can change a non-key column whose inputs share a partition value.
-pub(super) fn may_change_partition_value(options: &HashMap<String, String>, name: &str) -> bool {
-    match CoreOptions::new(options).merge_engine() {
-        Ok(MergeEngine::Aggregation) => {
-            let aggregation = AggregationConfig::new(options);
-            let function = aggregation
-                .agg_function_for_field(name)
-                .or_else(|| aggregation.default_agg_function())
-                .unwrap_or("last_non_null_value");
-            // The last-value reducers can clear their accumulator on a retract.
-            !matches!(
-                canonical_aggregator_name(function),
-                "primary-key"
-                    | "first_value"
-                    | "first_non_null_value"
-                    | "min"
-                    | "max"
-                    | "bool_and"
-                    | "bool_or"
-            )
-        }
-        Ok(MergeEngine::PartialUpdate) => PartialUpdateConfig::new(options)
-            .sequence_groups()
-            .is_ok_and(|groups| {
-                // A retract can clear a protected field without an aggregate function.
-                groups
-                    .iter()
-                    .any(|group| group.protected_fields.iter().any(|field| field == name))
-            }),
-        _ => false,
-    }
-}
-
-pub(super) fn mutable_partition_field_ids(schema: &TableSchema) -> impl Iterator<Item = i32> + '_ {
-    schema.fields().iter().filter_map(|field| {
-        let name = field.name();
-        (!schema.primary_keys().is_empty()
-            && schema.partition_keys().iter().any(|key| key == name)
-            && !schema.primary_keys().iter().any(|key| key == name)
-            && may_change_partition_value(schema.options(), name))
-        .then_some(field.id())
-    })
+/// A KV writer can aggregate non-key partition columns. A nullable key
+/// can also be a sequence field, whose last_value is cleared on retract.
+/// Session overrides are not persisted in the file schema.
+pub(super) fn may_materialize_partition(field: &DataField, primary_keys: &[String]) -> bool {
+    !primary_keys.is_empty()
+        && (field.data_type().is_nullable() || !primary_keys.iter().any(|key| key == field.name()))
 }
 
 pub(super) fn row_partition_mapping(
@@ -78,16 +40,40 @@ pub(super) fn row_partition_mapping(
     fields: &[DataField],
 ) -> Vec<Option<usize>> {
     let mut mapping = field_idx_to_partition_idx(fields, schema.partition_keys());
-    if !schema.primary_keys().is_empty() {
-        for (field, index) in fields.iter().zip(&mut mapping) {
-            // The scan can resolve the snapshot's history asynchronously.
-            // A reader built here can also consume independently planned splits.
-            if index.is_some() && !schema.primary_keys().iter().any(|key| key == field.name()) {
-                *index = None;
-            }
+    for (field, index) in fields.iter().zip(&mut mapping) {
+        // A reader can consume independently planned splits. Keep the residual.
+        if index.is_some() && may_materialize_partition(field, schema.primary_keys()) {
+            *index = None;
         }
     }
     mapping
+}
+
+/// File bounds can prove that every row agrees with the selected partition
+/// columns. Missing statistics or a different field type prove nothing.
+pub(super) fn file_matches_partition(
+    entry: &crate::spec::ManifestEntry,
+    schema: &TableSchema,
+    fields: &[(usize, &DataField)],
+) -> bool {
+    let Ok(row) = BinaryRow::from_serialized_bytes(entry.partition()) else {
+        return false;
+    };
+    let file = entry.file();
+    fields.iter().all(|(index, field)| {
+        let Some(bounds) = file.value_stats_for_field(schema.id(), schema.fields(), field) else {
+            return false;
+        };
+        match extract_datum(&row, *index, field.data_type()) {
+            Ok(Some(value)) => {
+                bounds.null_count == Some(0)
+                    && bounds.min_value.as_ref() == Some(&value)
+                    && bounds.max_value.as_ref() == Some(&value)
+            }
+            Ok(None) => bounds.null_count == Some(file.row_count),
+            Err(_) => false,
+        }
+    })
 }
 
 /// Explicit partition filters use table-field indices and must not contain data predicates.
@@ -479,19 +465,6 @@ fn collect_eq_candidates<'a>(
 mod tests {
     use super::*;
     use crate::spec::{DataType, IntType, VarCharType};
-
-    #[test]
-    fn legacy_partition_retracts_can_change_the_value() {
-        let aggregation = HashMap::from([("merge-engine".into(), "aggregation".into())]);
-        assert!(may_change_partition_value(&aggregation, "pt"));
-
-        let partial_update = HashMap::from([
-            ("merge-engine".into(), "partial-update".into()),
-            ("fields.ver.sequence-group".into(), "pt".into()),
-        ]);
-        assert!(may_change_partition_value(&partial_update, "pt"));
-        assert!(!may_change_partition_value(&partial_update, "other_pt"));
-    }
 
     fn partition_fields_dt_hr() -> Vec<DataField> {
         vec![

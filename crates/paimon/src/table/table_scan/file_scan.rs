@@ -18,8 +18,8 @@
 //! File metadata planning before row selection and split packing.
 
 use super::{
-    read_all_manifest_entries, BucketSelector, CoreOptions, ManifestEntry, ManifestListSource,
-    PaimonTableScan, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
+    CoreOptions, ManifestEntry, ManifestListSource, PaimonTableScan, ScanSplitSelection, ScanStats,
+    TableScan, TableScanKind,
 };
 use std::collections::HashMap;
 
@@ -109,7 +109,7 @@ impl TableScan<'_> {
             unreachable!("file metadata planning only accepts Paimon tables")
         };
         let plan = scan
-            .plan_file_entries(filters.skip_level0, filters.only_read_real_buckets)
+            .plan_file_entries(filters.only_read_real_buckets)
             .await?;
         scan.check_planned_files().await?;
         Ok(plan)
@@ -117,11 +117,7 @@ impl TableScan<'_> {
 }
 
 impl PaimonTableScan<'_> {
-    async fn plan_file_entries(
-        &self,
-        skip_level0: bool,
-        only_read_real_buckets: bool,
-    ) -> crate::Result<FileScanPlan> {
+    async fn plan_file_entries(&self, only_read_real_buckets: bool) -> crate::Result<FileScanPlan> {
         let options = self.table.schema().core_options();
         if options.has_incremental_scan() {
             let Some(incremental) = self.configured_incremental_scan().await? else {
@@ -140,8 +136,6 @@ impl PaimonTableScan<'_> {
             let files = self
                 .read_file_entries(
                     ManifestListSource::IncrementalLists(lists),
-                    snapshot.schema_id(),
-                    skip_level0,
                     only_read_real_buckets,
                 )
                 .await?;
@@ -160,8 +154,6 @@ impl PaimonTableScan<'_> {
         let files = self
             .read_file_entries(
                 ManifestListSource::Snapshot(&snapshot, since),
-                snapshot.schema_id(),
-                skip_level0,
                 only_read_real_buckets,
             )
             .await?;
@@ -174,50 +166,18 @@ impl PaimonTableScan<'_> {
     async fn read_file_entries(
         &self,
         source: ManifestListSource<'_>,
-        snapshot_schema_id: i64,
-        skip_level0: bool,
         only_read_real_buckets: bool,
     ) -> crate::Result<Vec<ManifestEntry>> {
         let options = CoreOptions::new(self.table.schema().options());
-        let primary_key = !self.table.schema().primary_keys().is_empty();
         let data_predicates = if options.data_evolution_enabled() {
             Vec::new()
         } else {
             self.stats_pruning_predicates()
         };
         let key_predicates = self.key_stats_predicates(&data_predicates);
-        let partition_fields = self.table.schema().partition_fields();
-        let partition_filter = self
-            .partition_pruning_filter(snapshot_schema_id, &partition_fields)
-            .await;
-        let bucket_selector = self
-            .bucket_predicate
-            .as_ref()
-            .map(|predicate| BucketSelector::new(&self.table, predicate))
-            .transpose()?
-            .flatten();
-        let entries = read_all_manifest_entries(
-            &self.table,
-            source,
-            skip_level0,
-            !only_read_real_buckets,
-            primary_key,
-            partition_filter.as_deref(),
-            &partition_fields,
-            &data_predicates,
-            &key_predicates,
-            self.table.schema().id(),
-            self.table.schema().fields(),
-            &self.table.schema().trimmed_primary_keys(),
-            bucket_selector.as_ref(),
-            self.selected_bucket()?,
-            None,
-            None,
-            options.manifest_sidecar_enabled(),
-            options.scan_manifest_parallelism()?,
-            &mut ScanStats::default(),
-        )
-        .await?;
+        let entries = self
+            .read_filtered_manifest_entries(source, None, &mut ScanStats::default())
+            .await?;
         let mut files = Vec::with_capacity(entries.len());
         let mut schema_cache = HashMap::new();
         for entry in entries {

@@ -696,9 +696,7 @@ pub(super) async fn filtered_row_ranges(
             // them as a per-row residual would be redundant, so keep only the data
             // conjuncts here — a partition-only filter then needs no residual at
             // all. Mixed partition/data conjuncts stay whole in `data_predicates`
-            // and evaluate against the materialized partition column (partition
-            // columns are physically present in primary-key data files), so there
-            // is no missing-column case to reject.
+            // and evaluate against the same restored columns as result reads.
             let (_partition_predicate, data_predicates) = split_partition_and_data_predicates(
                 filter.clone(),
                 table.schema().fields(),
@@ -713,16 +711,7 @@ pub(super) async fn filtered_row_ranges(
                     file_fields: table.schema().fields().to_vec(),
                 };
                 let residual_read_type = widen_scan_fields(&[], Some(&file_predicates));
-                let residual_reader = DataFileReader::new(
-                    table.file_io().clone(),
-                    table.schema_manager().clone(),
-                    table.schema().id(),
-                    table.schema().fields().to_vec(),
-                    table.data_fields_extractor(),
-                    residual_read_type,
-                    Vec::new(),
-                )
-                .with_table_options(table.schema().options().clone());
+                let residual_reader = DataFileReader::for_pk_search(table, residual_read_type);
                 let mut per_split = Vec::with_capacity(plan.splits.len());
                 for (index, split) in plan.splits.iter().enumerate() {
                     // The plan's selection for this split, so the residual is

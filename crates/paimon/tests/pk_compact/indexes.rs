@@ -369,6 +369,44 @@ async fn write_vector_range(table: &Table, ids: std::ops::Range<i32>) {
     write_batch(table, &vector_index_batch(ids.collect(), vectors)).await;
 }
 
+#[tokio::test]
+async fn pk_vector_selects_partitions_without_earlier_schemas() {
+    let vector_schema = vector_schema_for_indexes(&[]);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("embedding", vector_schema.fields()[1].data_type().clone())
+        .column("pt", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .options(vector_schema.options().clone())
+        .build()
+        .unwrap();
+    // Only schema 1 is available, as on a branch created after evolution.
+    let table = table_with_schema(TableSchema::new(1, &schema)).await;
+    let vectors = vector_index_batch(vec![1, 2], vec![Some([1., 0.]), Some([0., 1.])]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", vectors.column(0).clone()),
+        ("embedding", vectors.column(1).clone()),
+        ("pt", vectors.column(0).clone()),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .equal("pt", Datum::Int(1))
+        .unwrap();
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_partition_filter(predicate)
+        .unwrap();
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    assert!(matches!(plan.splits(),
+        [paimon::table::SearchScanSplit::PrimaryKey { data_split, .. }]
+            if data_split.partition().get_int(0).unwrap() == 1
+    ));
+}
+
 async fn seed_vector_history(table: &Table) -> paimon::spec::IndexManifestEntry {
     write_vector_range(table, 0..1000).await;
     let results = compact(table).await;

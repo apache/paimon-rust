@@ -195,7 +195,6 @@ impl RestoreSource {
                 let entries = probe
                     .read_filtered_manifest_entries(
                         ManifestListSource::IncrementalList(&name, size),
-                        snapshot.schema_id(),
                         None,
                         &mut ScanStats::default(),
                     )

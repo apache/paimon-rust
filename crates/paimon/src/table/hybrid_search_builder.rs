@@ -829,16 +829,8 @@ impl<'a> HybridSearchBuilder<'a> {
 
         // A predicate-free materialization reader projecting every user column; the
         // indexed-split read appends the score column itself.
-        let materialize_reader = DataFileReader::new(
-            self.table.file_io().clone(),
-            self.table.schema_manager().clone(),
-            self.table.schema().id(),
-            self.table.schema().fields().to_vec(),
-            self.table.data_fields_extractor(),
-            self.table.schema().fields().to_vec(),
-            Vec::new(),
-        )
-        .with_table_options(self.table.schema().options().clone());
+        let materialize_reader =
+            DataFileReader::for_pk_search(self.table, self.table.schema().fields().to_vec());
 
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut ranked: Vec<RankedRow> = Vec::new();

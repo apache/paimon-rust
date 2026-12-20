@@ -129,11 +129,26 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     partition.write_int(0, 10);
     partition.write_int(1, 20);
     let partition = partition.build();
+    let mut imported = source.data_files()[0].clone();
+    imported.external_path = Some(source.data_file_path(&imported));
+    imported.file_name = "reassigned.parquet".into();
+    write_builder
+        .new_commit()
+        .commit(vec![CommitMessage::new(
+            partition.to_serialized_bytes(),
+            source.bucket(),
+            vec![imported],
+        )])
+        .await
+        .unwrap();
     let predicate = PredicateBuilder::new(fields)
         .equal("pt", Datum::Int(20))
         .unwrap();
     let mut builder = table.new_read_builder();
     builder.with_filter(predicate);
+    let imported = builder.new_scan().plan().await.unwrap();
+    assert_eq!(imported.splits().len(), 1);
+    assert_eq!(imported.splits()[0].partition(), &partition);
     let read = builder.new_read().unwrap();
     let audit = AuditLogRead::new(read.clone()).unwrap();
     builder.with_filter(
@@ -149,7 +164,12 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
     );
     let excluded_split = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
 
-    for raw in [true, false] {
+    for (source, raw) in [
+        (source, true),
+        (source, false),
+        (&imported.splits()[0], true),
+        (&imported.splits()[0], false),
+    ] {
         let split = DataSplit::builder()
             .with_snapshot(source.snapshot_id())
             .with_partition(partition.clone())
@@ -408,4 +428,34 @@ async fn native_partition_filter_preserves_data_pruning() {
     assert_eq!(result.column(0).as_ref(), &Int32Array::from(vec![3, 4]));
     assert_eq!(result.column(1).as_ref(), &Int32Array::from(vec![42; 2]));
     assert_eq!(budget.diagnostics().row_group_count, 1);
+}
+
+#[tokio::test]
+async fn scored_position_reads_restore_imported_partition_values() {
+    let (table, file) = partitioned_parquet("scored_partition").await;
+    let mut partition = BinaryRowBuilder::new(1);
+    partition.write_int(0, 42);
+    let split = DataSplit::builder()
+        .with_partition(partition.build())
+        .with_bucket(0)
+        .with_bucket_path(table.location().to_owned())
+        .with_data_files(vec![file])
+        .with_raw_convertible(true)
+        .build()
+        .unwrap()
+        .with_selected_row_ranges(vec![RowRange::new(0, 0)])
+        .with_scores(vec![0.75])
+        .unwrap();
+    let read = table.new_read_builder().new_read().unwrap();
+    let batches = read
+        .to_arrow_with_index_score(&split, "score")
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].column(1).as_ref(), &Int32Array::from(vec![42]));
+    assert_eq!(
+        batches[0].column(2).as_ref(),
+        &arrow_array::Float32Array::from(vec![0.75])
+    );
 }

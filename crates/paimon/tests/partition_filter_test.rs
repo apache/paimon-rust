@@ -203,7 +203,85 @@ async fn deduplicate_prunes_non_primary_partitions_after_schema_evolution() {
     let plan = scan.plan().await.unwrap();
     assert_eq!(plan.splits().len(), 1);
     assert_eq!(scan.plan_files().await.unwrap().files().len(), 1);
+    let audit = builder.new_audit_scan().plan().await.unwrap();
+    assert_eq!(audit.splits().len(), 1);
+    assert_eq!(audit.splits()[0].partition(), plan.splits()[0].partition());
     assert_eq!(ids(&builder, &plan).await, [1]);
+}
+
+#[tokio::test]
+async fn external_partition_reassignment_preserves_null_in_the_default_directory() {
+    use common::incremental_helpers::{make_partitioned_batch, partitioned_pk_schema};
+    use paimon::spec::BinaryRow;
+    use paimon::table::CommitMessage;
+
+    let path = "memory:/reassigned-partition";
+    let (io, table) = memory_table(path, partitioned_pk_schema("1"));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    write_batch(&table, &make_partitioned_batch(vec![""], vec![1], vec![10])).await;
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let source = &plan.splits()[0];
+    let mut file = source.data_files()[0].clone();
+    file.external_path = Some(source.data_file_path(&file));
+    // Empty strings and nulls have different partition rows but share a directory.
+    let partition = BinaryRow::from_datums(&[(None, table.schema().fields()[0].data_type())]);
+    let message = CommitMessage::new(partition.to_serialized_bytes(), source.bucket(), vec![file]);
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(vec![message])
+        .await
+        .unwrap();
+    let mut builder = table.new_read_builder();
+    builder.with_projection(&["id"]).unwrap().with_filter(
+        PredicateBuilder::new(table.schema().fields())
+            .is_null("pt")
+            .unwrap(),
+    );
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(ids(&builder, &plan).await, [1]);
+}
+
+#[tokio::test]
+async fn deduplicate_folds_non_key_partitions_before_bucket_pruning() {
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("p", DataType::VarChar(VarCharType::string_type()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("region", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .partition_keys(["p"])
+        .option("bucket", "4")
+        .build()
+        .unwrap();
+    let path = "memory:/bucket-partitions";
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    let rows = (1..=100)
+        .map(|id| (id, if id % 2 == 1 { "a" } else { "b" }, id, "east"))
+        .collect::<Vec<_>>();
+    write_batch(&table, &batch(&rows)).await;
+    let mut builder = table.new_read_builder();
+    assert_eq!(builder.new_scan().plan().await.unwrap().splits().len(), 8);
+    let id = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(20))
+        .unwrap();
+    builder
+        .with_projection(&["id"])
+        .unwrap()
+        .with_filter(Predicate::or(vec![equal(&table, "p", "a"), id]));
+    let scan = builder.new_scan();
+    let plan = scan.plan().await.unwrap();
+    // All four buckets in a, only the bucket for id=20 in b.
+    assert_eq!(plan.stats().manifest_entries_pruned_by_bucket, 3);
+    assert_eq!(plan.splits().len(), 5);
+    assert_eq!(scan.plan_files().await.unwrap().files().len(), 5);
+    let expected = (1..=100)
+        .filter(|id| id % 2 == 1 || *id == 20)
+        .collect::<Vec<_>>();
+    assert_eq!(ids(&builder, &plan).await, expected);
 }
 
 #[tokio::test]

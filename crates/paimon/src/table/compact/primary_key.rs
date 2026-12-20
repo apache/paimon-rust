@@ -282,7 +282,7 @@ fn new_merge_function(
     }
     let aggregate_functions = match config.merge_engine {
         MergeEngine::PartialUpdate => crate::spec::PartialUpdateConfig::new(&config.table_options)
-            .validated_aggregate_functions(&config.table_fields, &config.primary_keys)?
+            .validated_aggregate_functions(&config.table_fields, &config.table_primary_keys)?
             .into_values()
             .collect::<Vec<_>>(),
         MergeEngine::Aggregation => {
@@ -416,7 +416,8 @@ fn new_reader_with_projection(
             parquet_read_budget: Some(budget),
             mosaic_prefetch: configured_mosaic_prefetch(table)?,
         },
-    ))
+    )
+    .with_partition_fields(schema.partition_fields()))
 }
 
 pub(super) enum RewriteMode {

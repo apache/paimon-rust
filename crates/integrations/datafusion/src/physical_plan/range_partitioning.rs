@@ -54,18 +54,14 @@ pub(super) fn range_partitioned_splits(
         return None;
     }
 
-    // Native PK value aggregation can change non-key partition columns. Those
-    // values can remain in files even after the merge engine is changed, so the
-    // current engine alone cannot prove range membership. Full PK columns are
-    // immutable; format-table readers reconstruct partition columns from splits.
+    // A writer may have aggregated a non-key partition column or cleared
+    // a nullable sequence key on retract, even through session overrides.
     let primary_keys = table.schema().primary_keys();
     if !options.is_format_table()
         && !primary_keys.is_empty()
-        && table
-            .schema()
-            .partition_keys()
-            .iter()
-            .any(|key| !primary_keys.contains(key))
+        && fields.iter().any(|field| {
+            field.data_type().is_nullable() || !primary_keys.iter().any(|key| key == field.name())
+        })
     {
         return None;
     }

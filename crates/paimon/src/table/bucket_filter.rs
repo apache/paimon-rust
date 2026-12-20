@@ -48,14 +48,24 @@ struct BucketSelectorConfig {
     function: BucketFunctionType,
 }
 
-#[derive(Clone)]
-struct PartitionSelector {
-    predicate: Option<Predicate>,
-    buckets: HashMap<i32, Option<HashSet<i32>>>,
-}
+// Cache only target buckets. A folded IN predicate can be large and is
+// identical across many partitions.
+type PartitionSelector = HashMap<i32, Option<HashSet<i32>>>;
 
 impl BucketSelector {
     pub(super) fn new(table: &Table, predicate: &Predicate) -> crate::Result<Option<Self>> {
+        Self::with_partition_mapping(
+            table,
+            predicate,
+            super::partition_filter::row_partition_mapping(table.schema(), table.schema().fields()),
+        )
+    }
+
+    pub(super) fn with_partition_mapping(
+        table: &Table,
+        predicate: &Predicate,
+        partition_mapping: Vec<Option<usize>>,
+    ) -> crate::Result<Option<Self>> {
         let options = CoreOptions::new(table.schema().options());
         // Dynamic and cross-partition bucket assignments are index-driven,
         // rather than a fixed hash modulo the file's bucket count.
@@ -73,24 +83,7 @@ impl BucketSelector {
         if keys.is_empty() || bucket_fields.len() != keys.len() {
             return Ok(None);
         }
-        let mut bucket_mapping = field_idx_to_partition_idx(fields, &keys);
-        let partition_mapping =
-            super::partition_filter::row_partition_mapping(table.schema(), fields);
-        for ((field, partition), bucket) in fields
-            .iter()
-            .zip(&partition_mapping)
-            .zip(&mut bucket_mapping)
-        {
-            if partition.is_none()
-                && table
-                    .schema()
-                    .partition_keys()
-                    .iter()
-                    .any(|key| key == field.name())
-            {
-                *bucket = None;
-            }
-        }
+        let bucket_mapping = field_idx_to_partition_idx(fields, &keys);
         let mut referenced = HashSet::new();
         predicate.collect_leaf_field_indices(&mut referenced);
         let partition_dependent = partition_mapping
@@ -139,36 +132,33 @@ impl BucketSelector {
             &[]
         };
         if !self.partitions.contains_key(partition) {
-            let predicate = if !config.partition_dependent {
-                config.manifest_predicate.clone()
-            } else {
-                BinaryRow::from_serialized_bytes(partition)
-                    .ok()
-                    .filter(|row| row.arity() as usize == config.partition_arity)
-                    .and_then(|row| {
-                        replace_partition_predicates(
-                            &config.predicate,
-                            &config.partition_mapping,
-                            &row,
-                        )
-                        .ok()
-                    })
-                    .map(|predicate| project_bucket_predicate(&predicate, &config.bucket_mapping))
-                    .unwrap_or_else(|| config.manifest_predicate.clone())
-            };
-            self.partitions.insert(
-                partition.to_vec(),
-                PartitionSelector {
-                    predicate,
-                    buckets: HashMap::new(),
-                },
-            );
+            self.partitions.insert(partition.to_vec(), HashMap::new());
         }
         let selector = self.partitions.get_mut(partition).unwrap();
         selector
-            .buckets
             .entry(total_buckets)
-            .or_insert_with(|| config.targets(selector.predicate.as_ref(), total_buckets))
+            .or_insert_with(|| {
+                let predicate = if !config.partition_dependent {
+                    config.manifest_predicate.clone()
+                } else {
+                    BinaryRow::from_serialized_bytes(partition)
+                        .ok()
+                        .filter(|row| row.arity() as usize == config.partition_arity)
+                        .and_then(|row| {
+                            replace_partition_predicates(
+                                &config.predicate,
+                                &config.partition_mapping,
+                                &row,
+                            )
+                            .ok()
+                        })
+                        .map(|predicate| {
+                            project_bucket_predicate(&predicate, &config.bucket_mapping)
+                        })
+                        .unwrap_or_else(|| config.manifest_predicate.clone())
+                };
+                config.targets(predicate.as_ref(), total_buckets)
+            })
             .as_ref()
             .is_none_or(|targets| targets.contains(&bucket))
     }

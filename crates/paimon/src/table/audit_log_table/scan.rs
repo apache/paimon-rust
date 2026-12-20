@@ -39,10 +39,14 @@ impl<'a> AuditLogScan<'a> {
             inner.row_range_optimization_disabled = true;
             inner.row_ranges = None;
             if !inner.table.schema().primary_keys().is_empty() {
+                // Defer non-key partition pruning until the scan can check
+                // the materialized values of every file in the bucket.
+                let mut keys = inner.table.schema().trimmed_primary_keys();
+                keys.extend_from_slice(inner.table.schema().partition_keys());
                 inner.data_predicates = retain_primary_key_conjuncts(
                     &inner.data_predicates,
                     inner.table.schema().fields(),
-                    &inner.table.schema().trimmed_primary_keys(),
+                    &keys,
                 );
             }
         }

@@ -27,7 +27,7 @@ use super::global_index_result::GlobalIndexResult;
 use super::global_index_scanner::{IndexRows, RowRangeIndex, ScalarSelection};
 use super::global_index_types::normalize_queryable_global_index_type;
 use super::kv_file_reader::retain_primary_key_conjuncts;
-use super::partition_filter::{may_change_partition_value, PartitionFilter};
+use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
 use super::source::{
     data_evolution_anchor_index, is_data_evolution_normal_file as is_normal_data_file,
@@ -2635,91 +2635,144 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<Vec<ManifestEntry>> {
         self.read_filtered_manifest_entries(
             ManifestListSource::Snapshot(snapshot, None),
-            snapshot.schema_id(),
             None,
             &mut ScanStats::default(),
         )
         .await
     }
 
-    async fn partition_pruning_filter(
+    /// Only specialize predicates on potentially materialized partition
+    /// values after checking all versions of each key in a bucket.
+    async fn prune_materialized_partitions(
         &self,
-        snapshot_schema_id: i64,
-        partition_fields: &[DataField],
-    ) -> Option<Cow<'_, PartitionFilter>> {
-        let existing = self.partition_filter.as_ref().map(Cow::Borrowed);
+        entries: &mut Vec<ManifestEntry>,
+        stats: &mut ScanStats,
+    ) -> crate::Result<()> {
         let schema = self.table.schema();
-        if !self.deferred_partition_pruning
+        if entries.is_empty()
             || schema.primary_keys().is_empty()
-            || self.data_predicates.is_empty()
-            || matches!(
-                self.partition_filter,
-                Some(PartitionFilter::PartitionSet { .. })
+            || (self.data_predicates.is_empty() && self.bucket_predicate.is_none())
+            || schema.partition_keys().is_empty()
+            || !matches!(
+                schema.core_options().merge_engine(),
+                Ok(crate::spec::MergeEngine::Deduplicate | crate::spec::MergeEngine::FirstRow)
             )
         {
-            return existing;
+            return Ok(());
         }
         let mut referenced = HashSet::new();
-        for predicate in &self.data_predicates {
+        if self.deferred_partition_pruning {
+            for predicate in &self.data_predicates {
+                predicate.collect_leaf_field_indices(&mut referenced);
+            }
+        }
+        if let Some(predicate) = &self.bucket_predicate {
             predicate.collect_leaf_field_indices(&mut referenced);
         }
-        let fields = schema.fields();
-        let mut mapping = field_idx_to_partition_idx(fields, schema.partition_keys());
-        let non_key_partitions = fields
+        let mapping = field_idx_to_partition_idx(schema.fields(), schema.partition_keys());
+        let fields = schema
+            .fields()
             .iter()
             .enumerate()
-            .filter(|(index, field)| {
-                mapping[*index].is_some()
-                    && !schema.primary_keys().iter().any(|key| key == field.name())
+            .filter_map(|(i, field)| {
+                let index = mapping[i]?;
+                (referenced.contains(&i)
+                    && super::partition_filter::may_materialize_partition(
+                        field,
+                        schema.primary_keys(),
+                    ))
+                .then_some((index, field))
             })
             .collect::<Vec<_>>();
-        if !non_key_partitions
-            .iter()
-            .any(|(index, _)| referenced.contains(index))
-        {
-            return existing;
+        if fields.is_empty() {
+            return Ok(());
         }
-        let Ok(history) = self
-            .table
-            .schema_manager()
-            .partition_reducer_history(snapshot_schema_id)
-            .await
-        else {
-            return existing;
-        };
-        if !history.complete {
-            return existing;
+        let partition = self
+            .deferred_partition_pruning
+            .then(|| {
+                Predicate::and(self.data_predicates.clone()).project_field_index_inclusive(&mapping)
+            })
+            .flatten()
+            .map(|predicate| {
+                PartitionFilter::from_predicate(predicate, &schema.partition_fields())
+            });
+        let mut buckets = self
+            .bucket_predicate
+            .as_ref()
+            .map(|predicate| {
+                BucketSelector::with_partition_mapping(&self.table, predicate, mapping)
+            })
+            .transpose()?
+            .flatten();
+        if partition.is_none() && buckets.is_none() {
+            return Ok(());
         }
-        for (index, field) in non_key_partitions {
-            if history.fields.contains(&field.id())
-                || may_change_partition_value(schema.options(), field.name())
+
+        // Dropping only some versions of a key could resurrect an older value.
+        // Missing or inconclusive bounds keep the complete bucket.
+        let mut uncertain = HashMap::<Vec<u8>, HashSet<i32>>::new();
+        let mut schemas = HashMap::new();
+        for entry in entries.iter() {
+            if uncertain
+                .get(entry.partition())
+                .is_some_and(|set| set.contains(&entry.bucket()))
             {
-                mapping[index] = None;
+                continue;
+            }
+            let file = entry.file();
+            let file_schema = if file.schema_id == schema.id() {
+                Some(schema)
+            } else {
+                let cached = match schemas.entry(file.schema_id) {
+                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
+                        self.table
+                            .schema_manager()
+                            .schema(file.schema_id)
+                            .await
+                            .ok(),
+                    ),
+                };
+                cached.as_deref()
+            };
+            let matches = file_schema.is_some_and(|file_schema| {
+                super::partition_filter::file_matches_partition(entry, file_schema, &fields)
+            });
+            if !matches {
+                uncertain
+                    .entry(entry.partition().to_vec())
+                    .or_default()
+                    .insert(entry.bucket());
             }
         }
-        // A synchronous builder keeps the row residual. Once we know which
-        // fields are constant, the same predicate can also prune manifests.
-        let Some(additional) =
-            Predicate::and(self.data_predicates.clone()).project_field_index_inclusive(&mapping)
-        else {
-            return existing;
-        };
-        let predicate = match &self.partition_filter {
-            Some(PartitionFilter::Predicate(predicate)) => {
-                Predicate::and(vec![predicate.clone(), additional])
+        entries.retain(|entry| {
+            if uncertain
+                .get(entry.partition())
+                .is_some_and(|set| set.contains(&entry.bucket()))
+            {
+                return true;
             }
-            _ => additional,
-        };
-        Some(Cow::Owned(PartitionFilter::from_predicate(
-            predicate,
-            partition_fields,
-        )))
+            if buckets.as_mut().is_some_and(|selector| {
+                !selector.test(entry.partition(), entry.bucket(), entry.total_buckets())
+            }) {
+                stats.manifest_entries_pruned_by_bucket += 1;
+                return false;
+            }
+            if partition
+                .as_ref()
+                .is_some_and(|filter| !filter.matches_entry(entry.partition()).unwrap_or(true))
+            {
+                stats.manifest_entries_pruned_by_partition += 1;
+                return false;
+            }
+            true
+        });
+        Ok(())
     }
 
     async fn read_filtered_manifest_entries(
         &self,
         source: ManifestListSource<'_>,
-        snapshot_schema_id: i64,
         row_range_index: Option<&RowRangeIndex>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Vec<ManifestEntry>> {
@@ -2740,9 +2793,6 @@ impl<'a> PaimonTableScan<'a> {
         let skip_level_zero = self.skip_level_zero();
 
         let partition_fields = self.table.schema().partition_fields();
-        let partition_filter = self
-            .partition_pruning_filter(snapshot_schema_id, &partition_fields)
-            .await;
 
         let pushdown_data_predicates = if data_evolution_enabled {
             Vec::new()
@@ -2759,7 +2809,7 @@ impl<'a> PaimonTableScan<'a> {
             .transpose()?
             .flatten();
 
-        let entries = read_all_manifest_entries(
+        let mut entries = read_all_manifest_entries(
             &self.table,
             source,
             skip_level_zero,
@@ -2768,7 +2818,7 @@ impl<'a> PaimonTableScan<'a> {
                     !options.only_read_real_buckets
                 }),
             has_primary_keys,
-            partition_filter.as_deref(),
+            self.partition_filter.as_ref(),
             &partition_fields,
             &pushdown_data_predicates,
             &pushdown_key_predicates,
@@ -2786,6 +2836,8 @@ impl<'a> PaimonTableScan<'a> {
             scan_stats,
         )
         .await?;
+        self.prune_materialized_partitions(&mut entries, scan_stats)
+            .await?;
         Ok(entries)
     }
 
@@ -3124,7 +3176,6 @@ impl<'a> PaimonTableScan<'a> {
         let before_entries = full_state_scan
             .read_filtered_manifest_entries(
                 ManifestListSource::Snapshot(before, None),
-                before.schema_id(),
                 None,
                 &mut before_stats,
             )
@@ -3132,7 +3183,6 @@ impl<'a> PaimonTableScan<'a> {
         let after_entries = full_state_scan
             .read_filtered_manifest_entries(
                 ManifestListSource::Snapshot(after, None),
-                after.schema_id(),
                 None,
                 &mut after_stats,
             )
@@ -3264,12 +3314,7 @@ impl<'a> PaimonTableScan<'a> {
             _ => None,
         };
         let entries = self
-            .read_filtered_manifest_entries(
-                source,
-                snapshot.schema_id(),
-                row_range_index.as_ref(),
-                scan_stats,
-            )
+            .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
             .await?;
         if let Some((settings, files)) = index {
             if settings.search_mode == GlobalIndexSearchMode::Detail {

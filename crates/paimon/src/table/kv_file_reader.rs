@@ -534,6 +534,7 @@ impl KeyValueFileReader {
                 ),
                 config.read_type, vec![],
             )
+            .with_native_partition_fields(self.partition_fields, &config.table_primary_keys)
             .with_batch_size(Some(config.read_batch_size))
             .with_parquet_read_budget(config.parquet_read_budget)
             .with_table_options(config.table_options)
@@ -543,7 +544,7 @@ impl KeyValueFileReader {
             });
             let mut stream = reader.read_single_file_stream_with_schema_and_local_ranges(
                 &split, file, old.as_deref(), data_schema, None, ranges,
-            ).await?;
+            )?;
             let mut rows = 0i64;
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
@@ -1072,7 +1073,7 @@ impl KeyValueFileReader {
                                     data_schema_fields,
                                     deletion_vector,
                                     local_row_ranges,
-                                ).await?;
+                                )?;
                                 while let Some(batch) = file_stream.next().await {
                                     let batch = batch?;
                                     if include_file_levels {
