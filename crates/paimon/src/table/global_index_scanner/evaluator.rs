@@ -375,6 +375,20 @@ impl GlobalIndexScanner {
         }
     }
 
+    fn indexed_leaf(
+        &self,
+        column: &str,
+        op: PredicateOperator,
+        literals: &[Datum],
+    ) -> Option<(i32, &[GlobalIndexEntry])> {
+        if !is_global_index_supported_op(op) {
+            return None;
+        }
+        let id = crate::table::find_field_id_by_name(&self.schema_fields, column)?;
+        let entries = self.entries_for_field(id)?;
+        entries_support_predicate(entries, op, literals).then_some((id, entries))
+    }
+
     /// Evaluate a predicate against the global indexes and return matching row ranges.
     /// Returns `None` if the predicate cannot be evaluated by the global index.
     pub(super) fn evaluate<'a>(&'a self, predicate: &'a Predicate) -> EvaluateFuture<'a> {
@@ -442,21 +456,9 @@ impl GlobalIndexScanner {
                     data_type,
                     ..
                 } => {
-                    if !is_global_index_supported_op(*op) {
+                    let Some((field_id, entries)) = self.indexed_leaf(column, *op, literals) else {
                         return Ok(None);
-                    }
-                    let field_id = self.find_field_id_by_name(column)?;
-                    let field_id = match field_id {
-                        Some(id) => id,
-                        None => return Ok(None),
                     };
-                    let entries = match self.entries_for_field(field_id) {
-                        Some(e) => e,
-                        None => return Ok(None),
-                    };
-                    if !entries_support_predicate(entries, *op, literals) {
-                        return Ok(None);
-                    }
                     let predicates = [(*op, literals.as_slice(), data_type)];
                     let selected_entries = select_entries_for_predicates(entries, &predicates);
                     self.evaluate_field(field_id, &selected_entries, &predicates)
@@ -491,113 +493,117 @@ impl GlobalIndexScanner {
                             break;
                         }
                     }
-                    // Reuse readers for the same field and analyzer. Two term predicates
-                    // can each have index coverage without sharing a compatible shard.
-                    let mut leaf_groups: HashMap<
-                        (i32, Option<&str>),
-                        Vec<(usize, PredicateTuple<'_>)>,
-                    > = HashMap::new();
-                    let mut non_leaf_children = Vec::new();
-
-                    for (position, child) in children.iter().enumerate() {
-                        if let Predicate::Leaf {
+                    let mut leaf_groups = HashMap::new();
+                    let mut non_leaf_positions = Vec::new();
+                    let mut remaining = children.iter_mut().enumerate().peekable();
+                    while let Some((position, child)) = remaining.next() {
+                        let Predicate::Leaf {
                             column,
+                            index,
                             op,
                             literals,
                             data_type,
-                            ..
                         } = child
-                        {
-                            if is_global_index_supported_op(*op) {
-                                if let Some(field_id) = self.find_field_id_by_name(column)? {
-                                    if self.entries_for_field(field_id).is_some_and(|entries| {
-                                        entries_support_predicate(entries, *op, literals)
-                                    }) {
-                                        let analyzer = if op.is_text_match() {
-                                            Some(crate::ftindex::term_match_literals(literals)?.1)
-                                        } else {
-                                            None
-                                        };
-                                        leaf_groups
-                                            .entry((field_id, analyzer))
-                                            .or_default()
-                                            .push((position, (*op, literals.as_slice(), data_type)));
-                                        continue;
-                                    }
+                        else {
+                            non_leaf_positions.push(position);
+                            continue;
+                        };
+                        let Some((field_id, entries)) = self.indexed_leaf(column, *op, literals)
+                        else {
+                            non_leaf_positions.push(position);
+                            continue;
+                        };
+                        // Java treats each adjacent run of bitmap inequalities as one
+                        // NOT IN. Keep separate runs independent even on the same field.
+                        let bitmap_run = *op == PredicateOperator::NotEq
+                            && literals.len() == 1
+                            && entries
+                                .iter()
+                                .all(|e| e.index_type == GlobalIndexFileKind::Bitmap);
+                        if bitmap_run {
+                            while let Some((
+                                _,
+                                Predicate::Leaf {
+                                    column: next_column,
+                                    index: next_index,
+                                    data_type: next_type,
+                                    op: PredicateOperator::NotEq,
+                                    literals: next_literals,
+                                },
+                            )) = remaining.peek_mut()
+                            {
+                                if next_column != column
+                                    || next_index != index
+                                    || next_type != data_type
+                                    || next_literals.len() != 1
+                                {
+                                    break;
                                 }
+                                *op = PredicateOperator::NotIn;
+                                literals.append(next_literals);
+                                remaining.next();
                             }
                         }
-                        non_leaf_children.push((position, child));
+                        // Two text predicates on the same field can use different shards.
+                        let analyzer = if op.is_text_match() {
+                            Some(crate::ftindex::term_match_literals(literals)?.1)
+                        } else {
+                            None
+                        };
+                        let (_, group) = leaf_groups
+                            .entry((field_id, analyzer, bitmap_run.then_some(position)))
+                            .or_insert_with(|| (entries, Vec::new()));
+                        group.push((position, (*op, literals.as_slice(), &*data_type)));
                     }
 
-                    // Evaluate independent index groups concurrently and reuse each shard
-                    // reader when evaluating the predicates it supports.
+                    // Evaluate independent groups concurrently, sharing readers within each group.
                     let only_group = combined.is_none()
                         && leaf_groups.len() == 1
-                        && non_leaf_children.is_empty();
+                        && non_leaf_positions.is_empty();
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
-                    for ((field_id, _), predicates) in &leaf_groups {
-                        if let Some(entries) = self.entries_for_field(*field_id) {
-                            let field_id = *field_id;
-                            let mut position = predicates[0].0;
-                            let mut selected_predicates = predicates
-                                .iter()
-                                .map(|(_, tuple)| *tuple)
-                                .collect::<Vec<_>>();
-                            let mut selected_entries =
+                    for (&(field_id, _, _), (entries, predicates)) in &leaf_groups {
+                        let position = predicates[0].0;
+                        let mut selected_predicates = predicates
+                            .iter()
+                            .map(|(_, tuple)| *tuple)
+                            .collect::<Vec<_>>();
+                        let mut selected_entries =
+                            select_entries_for_predicates(entries, &selected_predicates);
+                        if selected_entries.is_empty() {
+                            // Each leaf already has an index, but their index families may differ.
+                            selected_predicates.truncate(1);
+                            selected_entries =
                                 select_entries_for_predicates(entries, &selected_predicates);
-                            if selected_entries.is_empty() {
-                                for &(candidate_position, predicate) in predicates {
-                                    let candidate_predicates = vec![predicate];
-                                    let candidate_entries = select_entries_for_predicates(
-                                        entries,
-                                        &candidate_predicates,
-                                    );
-                                    if !candidate_entries.is_empty() {
-                                        position = candidate_position;
-                                        selected_predicates = candidate_predicates;
-                                        selected_entries = candidate_entries;
-                                        break;
+                        }
+                        let group_fully_evaluated = selected_predicates.len() == predicates.len();
+                        leaf_futures.push(async move {
+                            let Some(mut result) = self
+                                .evaluate_field(field_id, &selected_entries, &selected_predicates)
+                                .await?
+                            else {
+                                return Ok(AndFieldResult::Declined);
+                            };
+                            if result.rows.is_empty() {
+                                if selected_predicates.len() == 1
+                                    || is_range_pair(&selected_predicates)
+                                {
+                                    return Ok(AndFieldResult::Empty(position, result));
+                                }
+                                // The batch may be empty only because its hits
+                                // do not intersect. Recheck when individual
+                                // lookups could change the AND's coverage.
+                                if !only_group || selected_entries.len() != entries.len() {
+                                    if let Some((position, proof)) = self
+                                        .first_empty_field_conjunct(field_id, entries, predicates)
+                                        .await
+                                    {
+                                        return Ok(AndFieldResult::Empty(position, proof));
                                     }
                                 }
                             }
-                            let group_fully_evaluated =
-                                selected_predicates.len() == predicates.len();
-                            leaf_futures.push(async move {
-                                let Some(mut result) = self
-                                    .evaluate_field(
-                                        field_id,
-                                        &selected_entries,
-                                        &selected_predicates,
-                                    )
-                                    .await?
-                                else {
-                                    return Ok(AndFieldResult::Declined);
-                                };
-                                if result.rows.is_empty() {
-                                    if selected_predicates.len() == 1
-                                        || is_range_pair(&selected_predicates)
-                                    {
-                                        return Ok(AndFieldResult::Empty(position, result));
-                                    }
-                                    // The batch may be empty only because its hits
-                                    // do not intersect. Recheck when individual
-                                    // lookups could change the AND's coverage.
-                                    if !only_group || selected_entries.len() != entries.len() {
-                                        if let Some((position, proof)) = self
-                                            .first_empty_field_conjunct(
-                                                field_id, entries, predicates,
-                                            )
-                                            .await
-                                        {
-                                            return Ok(AndFieldResult::Empty(position, proof));
-                                        }
-                                    }
-                                }
-                                result.fully_evaluated &= group_fully_evaluated;
-                                Ok(AndFieldResult::Evaluated(result))
-                            });
-                        }
+                            result.fully_evaluated &= group_fully_evaluated;
+                            Ok(AndFieldResult::Evaluated(result))
+                        });
                     }
                     let leaf_group_count = leaf_futures.len();
                     let (mut combined, empty_group, mut declined) = try_fold_bounded(
@@ -625,13 +631,10 @@ impl GlobalIndexScanner {
 
                     // Keep the first empty result in plan order even when scalar
                     // groups finish out of order.
-                    let child_count = match &empty_group {
-                        Some((empty_position, _)) => non_leaf_children
-                            .partition_point(|(position, _)| position < empty_position),
-                        None => non_leaf_children.len(),
-                    };
-                    let stream = futures::stream::iter(0..child_count)
-                        .map(|index| self.evaluate(non_leaf_children[index].1))
+                    let end = empty_group.as_ref().map_or(children.len(), |(pos, _)| *pos);
+                    let positions = non_leaf_positions.into_iter().take_while(|&pos| pos < end);
+                    let stream = futures::stream::iter(positions)
+                        .map(|position| self.evaluate(&children[position]))
                         .buffered(self.global_index_thread_num);
                     futures::pin_mut!(stream);
                     while let Some(result) = stream.try_next().await? {
@@ -835,43 +838,17 @@ impl GlobalIndexScanner {
         entries: &[GlobalIndexEntry],
         predicates: &[(usize, PredicateTuple<'_>)],
     ) -> Option<(usize, GlobalIndexScanResult)> {
-        let bitmap_only = entries
-            .iter()
-            .all(|entry| entry.index_type == GlobalIndexFileKind::Bitmap);
         let mut pending: VecDeque<_> = predicates.iter().copied().collect();
         while let Some((position, predicate)) = pending.pop_front() {
             // Java treats a compatible pair of range bounds as one lookup.
-            let pair = pending.iter().enumerate().find_map(|(index, (_, other))| {
-                let pair = [predicate, *other];
-                if !is_range_pair(&pair) {
-                    return None;
-                }
-                let selected = select_entries_for_predicates(entries, &pair);
-                (!selected.is_empty()).then_some((index, pair, selected))
-            });
-            let (query, selected) = if let Some((index, pair, selected)) = pair {
-                pending.remove(index);
-                (Vec::from(pair), selected)
-            } else {
-                let mut query = vec![predicate];
-                // Java combines adjacent bitmap inequalities into one NOT IN lookup.
-                if bitmap_only && predicate.0 == PredicateOperator::NotEq && predicate.1.len() == 1
-                {
-                    while let Some(&(next, (op, literals, data_type))) = pending.front() {
-                        if next != position + query.len()
-                            || op != PredicateOperator::NotEq
-                            || literals.len() != 1
-                            || data_type != predicate.2
-                        {
-                            break;
-                        }
-                        query.push((op, literals, data_type));
-                        pending.pop_front();
-                    }
-                }
-                let selected = select_entries_for_predicates(entries, &query);
-                (query, selected)
-            };
+            let mut query = vec![predicate];
+            if let Some(index) = pending
+                .iter()
+                .position(|(_, other)| is_range_pair(&[predicate, *other]))
+            {
+                query.push(pending.remove(index)?.1);
+            }
+            let selected = select_entries_for_predicates(entries, &query);
             if selected.is_empty() {
                 continue;
             }

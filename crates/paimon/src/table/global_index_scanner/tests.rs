@@ -2987,40 +2987,53 @@ async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
         .unwrap();
     entries.push(entry);
 
-    let scanner = GlobalIndexScanner::create(&io, path, 2, i64::MAX, i64::MAX, &entries, &fields)
-        .unwrap()
-        .unwrap();
+    let mut scanner =
+        GlobalIndexScanner::create(&io, path, 2, i64::MAX, i64::MAX, &entries, &fields)
+            .unwrap()
+            .unwrap();
+    let probe = Arc::new(QueryIoProbe::default());
+    scanner.query_io_probe = Some(probe.clone());
     let builder = PredicateBuilder::new(&fields);
     let child = builder.nested_field("items", &["a"]).unwrap();
     let matching = builder.array_contains(&child, Datum::Int(1)).unwrap();
     let not_one = builder.not_equal("flag", Datum::Int(1)).unwrap();
     let not_two = builder.not_equal("flag", Datum::Int(2)).unwrap();
     let flag_present = builder.is_not_null("flag").unwrap();
-    for (children, coverage) in [
-        (
-            vec![matching.clone(), not_one.clone(), not_two.clone()],
-            RowRange::new(0, 3),
-        ),
-        (
-            vec![
-                matching.clone(),
-                not_one.clone(),
-                flag_present,
-                not_two.clone(),
-            ],
-            RowRange::new(0, 3),
-        ),
-        (vec![not_one, matching, not_two], RowRange::new(0, 1)),
+    for (children, end, queries) in [
+        (vec![&matching, &not_one, &not_two], 3, 2),
+        (vec![&matching, &not_one, &flag_present, &not_two], 3, 2),
+        (vec![&not_one, &not_two, &matching], 3, 1),
+        (vec![&not_one, &matching, &not_two], 1, 3),
     ] {
-        let result = scanner
-            .evaluate(&Predicate::and(children))
-            .await
-            .unwrap()
-            .unwrap();
+        probe.predicate_queries.store(0, TestOrdering::SeqCst);
+        let predicate = Predicate::and(children.into_iter().cloned().collect());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
         assert!(result.rows.is_empty());
         assert!(result.fully_evaluated);
-        assert_eq!(result.indexed_coverage, [coverage]);
+        assert_eq!(
+            result.indexed_coverage,
+            [RowRange::new(0, end)],
+            "{predicate}"
+        );
+        assert_eq!(
+            probe.predicate_queries.load(TestOrdering::SeqCst),
+            queries,
+            "{predicate}"
+        );
     }
+
+    let not_three = builder.not_equal("flag", Datum::Int(3)).unwrap();
+    probe.predicate_queries.store(0, TestOrdering::SeqCst);
+    let result = scanner
+        .evaluate(&Predicate::and(vec![not_two, not_three]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.rows.ranges,
+        [RowRange::new(0, 0), RowRange::new(2, 2)]
+    );
+    assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 1);
 }
 
 #[test]
