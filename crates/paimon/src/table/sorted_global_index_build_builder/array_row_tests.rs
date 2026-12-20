@@ -160,8 +160,11 @@ fn check_file(file: &IndexFileMeta, source_rows: i64, child_ids: &[i32]) {
         .as_ref()
         .unwrap();
     let words = meta
-        .chunks_exact(4)
-        .map(|word| i32::from_be_bytes(word.try_into().unwrap()));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(i32::from_be_bytes);
     let expected = [1, child_ids.len() as i32]
         .into_iter()
         .chain(child_ids.iter().copied());
