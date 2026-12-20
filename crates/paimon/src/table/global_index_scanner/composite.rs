@@ -30,7 +30,7 @@ use crate::{Error, Result};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-fn coverage(entries: &[GlobalIndexEntry]) -> Vec<RowRange> {
+pub(super) fn coverage(entries: &[GlobalIndexEntry]) -> Vec<RowRange> {
     merge_row_ranges(
         entries
             .iter()

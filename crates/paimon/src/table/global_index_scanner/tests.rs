@@ -1824,6 +1824,38 @@ async fn test_scalar_optimization_query_counts() {
 }
 
 #[tokio::test]
+async fn matching_field_coverage_skips_empty_group_rechecks() {
+    let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
+    let fields = two_field_schema_fields();
+    let meta = BTreeIndexMeta::new(Some(le_int_key(0)), Some(le_int_key(198)), false);
+    let pb = crate::spec::PredicateBuilder::new(&fields);
+    let predicate = Predicate::and(vec![
+        pb.not_equal("id", Datum::Int(1)).unwrap(),
+        int_eq("value", 1, 999),
+        int_eq("id", 0, 999),
+    ]);
+    for start in [0, 10] {
+        let entries = [
+            make_global_index_entry(&file, 1, 0, 99, &meta),
+            make_global_index_entry(&file, 2, start, start + 99, &meta),
+        ];
+        let mut scanner =
+            GlobalIndexScanner::create(&io, &path, 2, i64::MAX, i64::MAX, &entries, &fields)
+                .unwrap()
+                .unwrap();
+        let probe = Arc::new(QueryIoProbe::default());
+        scanner.query_io_probe = Some(probe.clone());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        // value = 999 is the first independently empty conjunct.
+        assert_eq!(result.indexed_coverage, [RowRange::new(start, start + 99)]);
+        if start == 0 {
+            assert_eq!(probe.peak(), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_scalar_optimization_empty_range_never_opens_index() {
     let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
     let fields = int_schema_fields();
@@ -4638,6 +4670,20 @@ async fn test_or_batches_btree_equalities_with_unindexed_residuals() {
             .unwrap()
             .1,
         "unindexed conjuncts must stay in the residual filter"
+    );
+
+    // If the batched equalities all miss, each AND is proven empty.
+    let miss = Predicate::or(
+        [11, 21]
+            .map(|key| Predicate::and(vec![int_eq("id", 0, key), int_eq("residual", 1, key)]))
+            .to_vec(),
+    );
+    assert_eq!(
+        scanner
+            .matching_exact_ranges(&miss, &[RowRange::new(0, 99)])
+            .await
+            .unwrap(),
+        Some(Vec::new())
     );
 }
 

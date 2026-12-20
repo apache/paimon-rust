@@ -572,9 +572,26 @@ impl GlobalIndexScanner {
                     }
 
                     // Evaluate independent groups concurrently, sharing readers within each group.
-                    let only_group = combined.is_none()
-                        && leaf_groups.len() == 1
-                        && non_leaf_positions.is_empty();
+                    let scalar_only = combined.is_none() && non_leaf_positions.is_empty();
+                    let only_group = scalar_only && leaf_groups.len() == 1;
+                    // An independent empty proof cannot change a shared domain.
+                    // Compare it once, only after a grouped lookup returns empty.
+                    let shared = std::sync::OnceLock::new();
+                    let same_coverage = |ranges: &[RowRange]| {
+                        use GlobalIndexFileKind::{BTree, Bitmap};
+                        if !scalar_only || only_group {
+                            return only_group;
+                        }
+                        *shared.get_or_init(|| {
+                            leaf_groups.values().all(|(entries, ..)| {
+                                // Mixed index families can select different subsets per operator.
+                                entries
+                                    .iter()
+                                    .all(|e| matches!(e.index_type, BTree | Bitmap))
+                                    && super::composite::coverage(entries) == ranges
+                            })
+                        })
+                    };
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
                     // Keep bounds with exclusions so they prune the same shards.
                     // When only bitmap exclusions remain, evaluate separate runs
@@ -622,7 +639,9 @@ impl GlobalIndexScanner {
                                 // The batch may be empty only because its hits
                                 // do not intersect. Recheck when individual
                                 // lookups could change the AND's coverage.
-                                if !only_group || selected_entries.len() != entries.len() {
+                                if selected_entries.len() != entries.len()
+                                    || !same_coverage(&result.indexed_coverage)
+                                {
                                     if let Some((position, proof)) = self
                                         .first_empty_field_conjunct(field_id, entries, predicates)
                                         .await
@@ -691,7 +710,8 @@ impl GlobalIndexScanner {
                 Predicate::Or(children) => {
                     if let Some(batched) = self.batched_or_btree_eq(children)? {
                         if let Some(mut result) = self.evaluate(&batched).await? {
-                            result.fully_evaluated = false;
+                            // A miss rules out every arm before its unindexed residual.
+                            result.fully_evaluated = result.rows.is_empty();
                             return Ok(Some(result));
                         }
                     }
