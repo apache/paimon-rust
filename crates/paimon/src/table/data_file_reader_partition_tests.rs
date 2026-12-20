@@ -141,7 +141,13 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
             .equal("pt", Datum::Int(7))
             .unwrap(),
     );
-    let excluded = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
+    let excluded_row = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
+    builder.with_filter(
+        PredicateBuilder::new(fields)
+            .equal("region", Datum::Int(5))
+            .unwrap(),
+    );
+    let excluded_split = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
 
     for raw in [true, false] {
         let split = DataSplit::builder()
@@ -169,13 +175,20 @@ async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
                 );
             }
         }
-        assert!(excluded
+        assert!(excluded_split
             .to_arrow(splits)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
             .is_empty());
+        let excluded_batches = excluded_row
+            .to_arrow(splits)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(excluded_batches.iter().all(|batch| batch.num_rows() == 0));
     }
 }
 

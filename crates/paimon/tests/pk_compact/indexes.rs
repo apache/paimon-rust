@@ -76,6 +76,93 @@ async fn pk_full_text_uses_the_original_batch_selection() {
 }
 
 #[tokio::test]
+async fn pk_hybrid_full_text_respects_explicit_partitions_after_schema_change() {
+    use paimon::spec::SchemaChange;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha", "beta"])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![SchemaChange::set_option(
+            "read.batch-size".into(),
+            "128".into(),
+        )])
+        .unwrap();
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+
+    for (partition, expected) in [(1, vec![]), (2, vec![2])] {
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("pt", Datum::Int(partition))
+            .unwrap();
+        let mut search = table.new_hybrid_search_builder();
+        search
+            .add_full_text_route(
+                "text",
+                r#"{"match":{"query":"beta"}}"#,
+                1,
+                1.0,
+                Default::default(),
+            )
+            .unwrap()
+            .with_limit(1)
+            .with_partition_filter(predicate)
+            .unwrap();
+        let batches = search
+            .execute_read()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("pt")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
 async fn unified_index_config_drives_pk_compaction_and_ranked_reads() {
     use paimon::spec::{ArrayType, FloatType};
     use paimon_vindex_core::distance::MetricType;

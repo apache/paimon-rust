@@ -140,6 +140,7 @@ impl PaimonTableScan<'_> {
             let files = self
                 .read_file_entries(
                     ManifestListSource::IncrementalLists(lists),
+                    snapshot.schema_id(),
                     skip_level0,
                     only_read_real_buckets,
                 )
@@ -159,6 +160,7 @@ impl PaimonTableScan<'_> {
         let files = self
             .read_file_entries(
                 ManifestListSource::Snapshot(&snapshot, since),
+                snapshot.schema_id(),
                 skip_level0,
                 only_read_real_buckets,
             )
@@ -172,6 +174,7 @@ impl PaimonTableScan<'_> {
     async fn read_file_entries(
         &self,
         source: ManifestListSource<'_>,
+        snapshot_schema_id: i64,
         skip_level0: bool,
         only_read_real_buckets: bool,
     ) -> crate::Result<Vec<ManifestEntry>> {
@@ -183,6 +186,10 @@ impl PaimonTableScan<'_> {
             self.stats_pruning_predicates()
         };
         let key_predicates = self.key_stats_predicates(&data_predicates);
+        let partition_fields = self.table.schema().partition_fields();
+        let partition_filter = self
+            .partition_pruning_filter(snapshot_schema_id, &partition_fields)
+            .await;
         let bucket_selector = self
             .bucket_predicate
             .as_ref()
@@ -195,8 +202,8 @@ impl PaimonTableScan<'_> {
             skip_level0,
             !only_read_real_buckets,
             primary_key,
-            self.partition_filter.as_ref(),
-            &self.table.schema().partition_fields(),
+            partition_filter.as_deref(),
+            &partition_fields,
             &data_predicates,
             &key_predicates,
             self.table.schema().id(),

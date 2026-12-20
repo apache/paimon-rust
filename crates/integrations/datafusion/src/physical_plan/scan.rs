@@ -1112,6 +1112,9 @@ impl PaimonTableScan {
                     .iter()
                     .position(|partition| partition.id() == source.id())
                 {
+                    // The split can supply values outside the physical file's bounds.
+                    statistics.min_value = Precision::Absent;
+                    statistics.max_value = Precision::Absent;
                     // A raw-convertible primary-key split can still use the
                     // merge reader, which can discard retract rows.
                     statistics.null_count = if exact_null_counts && !has_primary_keys {

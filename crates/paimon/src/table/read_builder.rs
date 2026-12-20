@@ -593,6 +593,7 @@ impl<'a> PaimonReadBuilder<'a> {
             scan_limit,
             self.effective_row_ranges(),
         )
+        .with_deferred_partition_pruning(self.partition_filter.is_none())
         .with_projected_read_field_ids(projected_read_field_ids_with_predicates(
             &read_type,
             &data_predicates,

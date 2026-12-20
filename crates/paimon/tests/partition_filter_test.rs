@@ -21,7 +21,8 @@ use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs, write_batch};
 use futures::TryStreamExt;
 use paimon::spec::{
-    DataType, Datum, IntType, Predicate, PredicateBuilder, Schema, TableSchema, VarCharType,
+    DataType, Datum, IntType, Predicate, PredicateBuilder, Schema, SchemaChange, TableSchema,
+    VarCharType,
 };
 use paimon::table::{IncrementalScanMode, Plan, ReadBuilder, Table};
 use std::sync::Arc;
@@ -154,6 +155,55 @@ async fn partition_selector_is_scan_only_and_independent_of_setter_order() {
             assert_eq!(ids(&reader, &plan).await, [1], "{mode}");
         }
     }
+}
+
+#[tokio::test]
+async fn deduplicate_prunes_non_primary_partitions_after_schema_evolution() {
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("p", DataType::VarChar(VarCharType::string_type()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("region", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id", "region"])
+        .partition_keys(["region", "p"])
+        .option("bucket", "-1")
+        .build()
+        .unwrap();
+    let path = "memory:/evolved-deduplicate-partitions";
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    write_batch(
+        &table,
+        &batch(&[
+            (1, "a", 10, "east"),
+            (2, "b", 20, "east"),
+            (3, "a", 30, "west"),
+        ]),
+    )
+    .await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![SchemaChange::set_option(
+            "read.batch-size".into(),
+            "128".into(),
+        )])
+        .unwrap();
+    persist_table_schema(&io, path, &schema).await;
+    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+    let mut builder = table.new_read_builder();
+    builder
+        .with_projection(&["id"])
+        .unwrap()
+        .with_filter(Predicate::and(vec![
+            equal(&table, "p", "a"),
+            equal(&table, "region", "east"),
+        ]));
+    let scan = builder.new_scan();
+    let plan = scan.plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    assert_eq!(scan.plan_files().await.unwrap().files().len(), 1);
+    assert_eq!(ids(&builder, &plan).await, [1]);
 }
 
 #[tokio::test]

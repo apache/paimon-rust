@@ -62,6 +62,17 @@ pub(super) fn may_change_partition_value(options: &HashMap<String, String>, name
     }
 }
 
+pub(super) fn mutable_partition_field_ids(schema: &TableSchema) -> impl Iterator<Item = i32> + '_ {
+    schema.fields().iter().filter_map(|field| {
+        let name = field.name();
+        (!schema.primary_keys().is_empty()
+            && schema.partition_keys().iter().any(|key| key == name)
+            && !schema.primary_keys().iter().any(|key| key == name)
+            && may_change_partition_value(schema.options(), name))
+        .then_some(field.id())
+    })
+}
+
 pub(super) fn row_partition_mapping(
     schema: &TableSchema,
     fields: &[DataField],
@@ -69,12 +80,9 @@ pub(super) fn row_partition_mapping(
     let mut mapping = field_idx_to_partition_idx(fields, schema.partition_keys());
     if !schema.primary_keys().is_empty() {
         for (field, index) in fields.iter().zip(&mut mapping) {
-            // An evolved schema can still reference files written with a different
-            // reducer. Leave these columns to the row filter until the file is read.
-            if index.is_some()
-                && !schema.primary_keys().iter().any(|key| key == field.name())
-                && (schema.id() > 0 || may_change_partition_value(schema.options(), field.name()))
-            {
+            // The scan can resolve the snapshot's history asynchronously.
+            // A reader built here can also consume independently planned splits.
+            if index.is_some() && !schema.primary_keys().iter().any(|key| key == field.name()) {
                 *index = None;
             }
         }

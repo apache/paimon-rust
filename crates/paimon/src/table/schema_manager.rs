@@ -22,12 +22,23 @@
 use crate::io::FileIO;
 use crate::spec::TableSchema;
 use futures::future::try_join_all;
+use futures::StreamExt;
 use opendal::raw::get_basename;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 const SCHEMA_DIR: &str = "schema";
 const SCHEMA_PREFIX: &str = "schema-";
+
+#[derive(Debug, Default)]
+pub(super) struct PartitionReducerHistory {
+    pub fields: HashSet<i32>,
+    /// A gap prevents the planner from proving a field always used the split value.
+    pub complete: bool,
+}
+
+type PartitionHistoryCache = Arc<Mutex<HashMap<i64, Arc<OnceCell<Arc<PartitionReducerHistory>>>>>>;
 
 /// Manager for versioned table schema files.
 ///
@@ -46,6 +57,7 @@ pub struct SchemaManager {
     table_path: String,
     /// Shared cache of loaded schemas by ID.
     cache: Arc<Mutex<HashMap<i64, Arc<TableSchema>>>>,
+    partition_history: PartitionHistoryCache,
 }
 
 impl SchemaManager {
@@ -54,6 +66,7 @@ impl SchemaManager {
             file_io,
             table_path,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            partition_history: Default::default(),
         }
     }
 
@@ -69,6 +82,49 @@ impl SchemaManager {
 
     pub(super) fn cached_schema(&self, schema_id: i64) -> Option<Arc<TableSchema>> {
         self.cache.lock().unwrap().get(&schema_id).cloned()
+    }
+
+    /// Compaction can carry a changed partition value into a newer schema.
+    /// Share the immutable history through that schema across scans and readers.
+    pub(super) async fn partition_reducer_history(
+        &self,
+        schema_id: i64,
+    ) -> crate::Result<Arc<PartitionReducerHistory>> {
+        let cell = self
+            .partition_history
+            .lock()
+            .unwrap()
+            .entry(schema_id)
+            .or_default()
+            .clone();
+        cell.get_or_try_init(|| async {
+            let mut ids = if schema_id > 0 {
+                self.list_all_ids().await?
+            } else {
+                Vec::new()
+            };
+            ids.retain(|id| (0..schema_id).contains(id));
+            ids.push(schema_id);
+            let mut schemas = futures::stream::iter(ids)
+                .map(|id| self.schema_if_exists(id))
+                .buffered(8);
+            let mut history = PartitionReducerHistory::default();
+            let mut loaded = 0;
+            while let Some(schema) = schemas.next().await {
+                if let Some(schema) = schema? {
+                    loaded += 1;
+                    history
+                        .fields
+                        .extend(super::partition_filter::mutable_partition_field_ids(
+                            &schema,
+                        ));
+                }
+            }
+            history.complete = schema_id.checked_add(1) == Some(loaded);
+            Ok(Arc::new(history))
+        })
+        .await
+        .cloned()
     }
 
     /// Carry immutable, already loaded metadata to a same-table read view.

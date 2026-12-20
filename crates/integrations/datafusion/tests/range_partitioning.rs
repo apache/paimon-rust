@@ -28,7 +28,7 @@ use datafusion::physical_plan::{
     StatisticsArgs, StatisticsContext,
 };
 use paimon::catalog::{Catalog, Identifier};
-use paimon::spec::BinaryRow;
+use paimon::spec::{BinaryRow, Datum};
 use paimon::table::CommitMessage;
 use paimon_datafusion::SQLContext;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -251,7 +251,69 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
 }
 
 #[tokio::test]
-async fn count_partition_column_uses_split_nulls_for_imported_files() {
+async fn rewritten_files_keep_historical_aggregated_partition_values() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    common::exec(&ctx, "CREATE TABLE paimon.test_db.rewritten (id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'write-only' = 'true', 'merge-engine' = 'aggregation', 'fields.pt.aggregate-function' = 'sum', 'fields.value.aggregate-function' = 'sum', 'metadata.stats-mode' = 'none')").await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.rewritten VALUES (1, 1, 10), (1, 1, 20), (2, 2, 30)",
+    )
+    .await;
+    let query = "SELECT id, pt AS value FROM paimon.test_db.rewritten WHERE pt = 2";
+    let expected = vec![(1, 2), (2, 2)];
+    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
+
+    common::exec(&ctx, "SET 'paimon.fields.pt.aggregate-function' = 'max'").await;
+    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
+    common::exec(&ctx, "RESET 'paimon.fields.pt.aggregate-function'").await;
+
+    common::exec(
+        &ctx,
+        "ALTER TABLE paimon.test_db.rewritten SET TBLPROPERTIES ('fields.pt.aggregate-function' = 'max')",
+    )
+    .await;
+    common::exec(&ctx, "SET 'paimon.scan.snapshot-id' = '1'").await;
+    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
+    common::exec(&ctx, "RESET 'paimon.scan.snapshot-id'").await;
+
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.rewritten VALUES (1, 1, 40)",
+    )
+    .await;
+    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
+
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "rewritten"))
+        .await
+        .unwrap();
+    let compact = table.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let executor = compact.new_executor().unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        results.push(executor.execute(task).await.unwrap());
+    }
+    assert!(results
+        .iter()
+        .flat_map(|result| result.files())
+        .any(|file| { file.schema_id == table.schema().id() && file.file_source == Some(1) }));
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+
+    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
+    let audit = "SELECT id, pt AS value FROM paimon.test_db.rewritten$audit_log WHERE pt = 2";
+    assert_eq!(common::collect_id_value(&ctx, audit).await, expected);
+}
+
+#[tokio::test]
+async fn imported_partition_statistics_follow_split_values() {
     let (_tmp, catalog) = common::create_test_env();
     let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
     common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
@@ -283,21 +345,28 @@ async fn count_partition_column_uses_split_nulls_for_imported_files() {
         Some(0)
     );
 
-    // Register the same Parquet data in the NULL partition while keeping its
-    // original physical statistics, as an external import does.
-    let mut imported = source.clone();
-    imported.file_name = "imported.parquet".into();
-    imported.external_path = Some(split.data_file_path(source));
-    let partition =
-        BinaryRow::from_datums(&[(None, table.schema().partition_fields()[0].data_type())]);
+    // External imports can register a partition independently of file statistics.
+    let partition_fields = table.schema().partition_fields();
+    let imports = [None, Some(Datum::Int(17))]
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let mut imported = source.clone();
+            imported.file_name = format!("imported-{i}.parquet");
+            imported.external_path = Some(split.data_file_path(source));
+            let partition =
+                BinaryRow::from_datums(&[(value.as_ref(), partition_fields[0].data_type())]);
+            CommitMessage::new(
+                partition.to_serialized_bytes(),
+                split.bucket(),
+                vec![imported],
+            )
+        })
+        .collect();
     table
         .new_write_builder()
         .new_commit()
-        .commit(vec![CommitMessage::new(
-            partition.to_serialized_bytes(),
-            split.bucket(),
-            vec![imported],
-        )])
+        .commit(imports)
         .await
         .unwrap();
 
@@ -305,13 +374,31 @@ async fn count_partition_column_uses_split_nulls_for_imported_files() {
     let statistics = StatisticsContext::new()
         .compute(projected.as_ref(), &StatisticsArgs::new())
         .unwrap();
-    assert_eq!(
-        statistics.column_statistics[0].null_count,
-        Precision::Exact(2)
-    );
+    let pt = &statistics.column_statistics[0];
+    assert_eq!(pt.null_count, Precision::Exact(2));
+    assert_eq!(pt.min_value, Precision::Absent);
+    assert_eq!(pt.max_value, Precision::Absent);
 
     let query = "SELECT CAST(count(pt) AS INT) AS id, CAST(count(*) AS INT) AS value FROM paimon.test_db.imported_ranges";
-    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 4)]);
+    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(4, 6)]);
+
+    common::exec(&ctx, "SET datafusion.execution.target_partitions = 1").await;
+    let query = "SELECT pt, id FROM paimon.test_db.imported_ranges$audit_log WHERE pt > id ORDER BY pt DESC";
+    let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
+    let partition_values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(partition_values, vec![17, 17, 7, 7]);
 }
 
 #[tokio::test]
