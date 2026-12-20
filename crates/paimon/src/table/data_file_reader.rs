@@ -24,7 +24,7 @@ use crate::arrow::format::{
 };
 use crate::arrow::nested_evolution::projected_source_fields;
 use crate::arrow::schema_evolution::{create_index_mapping, NULL_FIELD_INDEX};
-use crate::arrow::{ReadBudget, RowFilter, RowFilterContext, RowFilterFactory};
+use crate::arrow::{ReadBudget, RowFilterFactory};
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
 use crate::file_index::evaluator::evaluate_file_index;
 use crate::file_index::file_index_result::FileIndexResult;
@@ -126,48 +126,6 @@ impl FileRead for TimedFileRead {
 
 type DataFieldsExtractor = dyn Fn(&[DataField]) -> crate::Result<Vec<DataField>> + Send + Sync;
 
-#[derive(Debug)]
-struct DataColumnRowFilterFactory {
-    inner: Arc<dyn RowFilterFactory>,
-    partition_fields: Vec<DataField>,
-}
-
-impl RowFilterFactory for DataColumnRowFilterFactory {
-    fn create(&self, context: RowFilterContext<'_>) -> crate::Result<Vec<Box<dyn RowFilter>>> {
-        // A factory can fold a missing column to NULL before reporting its projection.
-        if self
-            .partition_fields
-            .iter()
-            .any(|partition| context.file_schema.index_of(partition.name()).is_err())
-        {
-            return Ok(Vec::new());
-        }
-        let mut filters = self.inner.create(context)?;
-        filters.retain(|filter| {
-            filter.projection().fields().iter().all(|field| {
-                !self
-                    .partition_fields
-                    .iter()
-                    .any(|partition| partition.name() == field.name())
-            })
-        });
-        Ok(filters)
-    }
-
-    fn supports_row_group_pruning(&self) -> bool {
-        self.inner.supports_row_group_pruning()
-    }
-
-    fn pruning_predicates(&self, file_fields: &[DataField]) -> crate::Result<Vec<Predicate>> {
-        let predicates = self.inner.pruning_predicates(file_fields)?;
-        Ok(exclude_partition_conjuncts(
-            &predicates,
-            file_fields,
-            &self.partition_fields,
-        ))
-    }
-}
-
 /// Reads data files through their format-specific readers.
 #[derive(Clone)]
 pub(crate) struct DataFileReader {
@@ -177,10 +135,11 @@ pub(crate) struct DataFileReader {
     table_fields: Vec<DataField>,
     fields_extractor: Arc<DataFieldsExtractor>,
     partition_fields: Vec<DataField>,
+    partition_values_from_split: bool,
     read_type: Vec<DataField>,
     predicates: Vec<Predicate>,
     file_index_read_enabled: bool,
-    row_filter_factory: Option<Arc<dyn crate::arrow::RowFilterFactory>>,
+    row_filter_factory: Option<Arc<dyn RowFilterFactory>>,
     blob_as_descriptor: bool,
     blob_parallelism: usize,
     batch_size: Option<usize>,
@@ -208,6 +167,7 @@ impl DataFileReader {
             table_fields,
             fields_extractor: Arc::new(fields_extractor),
             partition_fields: Vec::new(),
+            partition_values_from_split: false,
             read_type,
             predicates,
             file_index_read_enabled: false,
@@ -228,17 +188,21 @@ impl DataFileReader {
         self
     }
 
-    pub(crate) fn with_partition_fields(mut self, fields: Vec<DataField>) -> Self {
+    pub(crate) fn with_partition_fields(
+        mut self,
+        fields: Vec<DataField>,
+        from_split: bool,
+    ) -> Self {
         self.partition_fields = fields;
+        self.partition_values_from_split = from_split;
         self
     }
 
     fn split_owned_partition_fields(&self) -> &[DataField] {
-        // Data Evolution can materialize partition fields from its column providers.
-        if crate::spec::CoreOptions::new(&self.table_options).data_evolution_enabled() {
-            &[]
-        } else {
+        if self.partition_values_from_split {
             &self.partition_fields
+        } else {
+            &[]
         }
     }
 
@@ -745,26 +709,29 @@ impl DataFileReader {
         // post-filter until expression adaptation is proven for that path.
         // Positional `_ROW_ID` materialization must see the unfiltered row
         // stream, so the engine hook stays disabled for this projection.
-        let missing_partition_fields = partition_fields.iter().any(|target| {
-            !data_schema_fields
-                .iter()
-                .any(|field| field.id() == target.id())
-        });
+        let missing_partition_fields = split_owned_partition_fields.is_empty()
+            && partition_fields.iter().any(|target| {
+                !data_schema_fields
+                    .iter()
+                    .any(|field| field.id() == target.id())
+            });
         let row_filter_factory = (data_fields.is_none()
             && !projects_row_id
             && !post_read_filter
             && !missing_partition_fields)
             .then(|| self.row_filter_factory.clone())
             .flatten()
-            .map(|inner| -> Arc<dyn RowFilterFactory> {
-                if split_owned_partition_fields.is_empty() {
-                    inner
-                } else {
-                    Arc::new(DataColumnRowFilterFactory {
-                        inner,
-                        partition_fields: split_owned_partition_fields.to_vec(),
+            .filter(|factory| {
+                // A decoder can simplify away a partition reference based on
+                // the physical schema. Check dependencies before adaptation.
+                split_owned_partition_fields.is_empty()
+                    || factory.referenced_columns().is_some_and(|columns| {
+                        !split_owned_partition_fields.iter().any(|partition| {
+                            columns
+                                .iter()
+                                .any(|column| partition.name().eq_ignore_ascii_case(column))
+                        })
                     })
-                }
             });
         let file_io = self.file_io.clone();
         let split = split.clone();

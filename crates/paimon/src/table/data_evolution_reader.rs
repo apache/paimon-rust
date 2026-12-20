@@ -583,7 +583,7 @@ impl DataEvolutionReader {
                     Vec::new()
                 },
             )
-            .with_partition_fields(self.partition_fields.clone())
+            .with_partition_fields(self.partition_fields.clone(), false)
             .with_batch_size(batch_size)
             .with_blob_parallelism(self.blob_parallelism)
             .with_parquet_read_budget(self.parquet_read_budget.clone())

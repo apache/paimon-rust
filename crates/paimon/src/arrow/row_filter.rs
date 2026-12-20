@@ -51,6 +51,13 @@ pub trait RowFilter: Send + 'static {
 pub trait RowFilterFactory: Debug + Send + Sync {
     fn create(&self, context: RowFilterContext<'_>) -> crate::Result<Vec<Box<dyn RowFilter>>>;
 
+    /// Names of all columns used by the original expression, before per-file
+    /// adaptation or simplification. Include all columns that a runtime pruning
+    /// snapshot may use. Return `None` if the dependency set is unknown.
+    fn referenced_columns(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Whether to refresh pruning predicates before reading each Parquet row group.
     fn supports_row_group_pruning(&self) -> bool {
         false

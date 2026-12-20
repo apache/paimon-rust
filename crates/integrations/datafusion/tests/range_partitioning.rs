@@ -21,10 +21,15 @@ use std::sync::Arc;
 
 use arrow_array::{Array, Int32Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+use datafusion::common::stats::Precision;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::{
     collect_partitioned, displayable, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    StatisticsArgs, StatisticsContext,
 };
+use paimon::catalog::{Catalog, Identifier};
+use paimon::spec::BinaryRow;
+use paimon::table::CommitMessage;
 use paimon_datafusion::SQLContext;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
@@ -235,6 +240,70 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
         scan(&physical).output_partitioning(),
         Partitioning::UnknownPartitioning(_)
     ));
+}
+
+#[tokio::test]
+async fn count_partition_column_uses_split_nulls_for_imported_files() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.imported_ranges (id INT, pt INT) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'write-only' = 'true')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.imported_ranges VALUES (1, 7), (2, 7)",
+    )
+    .await;
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "imported_ranges"))
+        .await
+        .unwrap();
+    let scan_plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let split = &scan_plan.splits()[0];
+    let source = &split.data_files()[0];
+    assert_eq!(
+        source
+            .value_stats_for_field(
+                table.schema().id(),
+                table.schema().fields(),
+                &table.schema().partition_fields()[0],
+            )
+            .and_then(|stats| stats.null_count),
+        Some(0)
+    );
+
+    // Register the same Parquet data in the NULL partition while keeping its
+    // original physical statistics, as an external import does.
+    let mut imported = source.clone();
+    imported.file_name = "imported.parquet".into();
+    imported.external_path = Some(split.data_file_path(source));
+    let partition =
+        BinaryRow::from_datums(&[(None, table.schema().partition_fields()[0].data_type())]);
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(vec![CommitMessage::new(
+            partition.to_serialized_bytes(),
+            split.bucket(),
+            vec![imported],
+        )])
+        .await
+        .unwrap();
+
+    let projected = scan(&plan(&ctx, "SELECT pt FROM paimon.test_db.imported_ranges").await);
+    let statistics = StatisticsContext::new()
+        .compute(projected.as_ref(), &StatisticsArgs::new())
+        .unwrap();
+    assert_eq!(
+        statistics.column_statistics[0].null_count,
+        Precision::Exact(2)
+    );
+
+    let query = "SELECT CAST(count(pt) AS INT) AS id, CAST(count(*) AS INT) AS value FROM paimon.test_db.imported_ranges";
+    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 4)]);
 }
 
 #[tokio::test]

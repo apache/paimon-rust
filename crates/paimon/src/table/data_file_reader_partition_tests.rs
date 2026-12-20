@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::arrow::{RowFilter, RowFilterContext};
 use crate::catalog::Identifier;
 use crate::io::FileIOBuilder;
 use crate::spec::stats::BinaryTableStats;
@@ -23,7 +24,8 @@ use crate::spec::{
     BigIntType, BinaryRowBuilder, Datum, IntType, PredicateBuilder, Schema, TableSchema,
 };
 use crate::table::{CommitMessage, Table, TableCommit};
-use arrow_array::Int32Array;
+use arrow_array::{BooleanArray, Int32Array};
+use arrow_schema::{ArrowError, SchemaRef};
 use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -82,33 +84,83 @@ fn absent_null_partition_columns_remain_null() {
     );
 }
 
-#[test]
-fn absent_split_partition_bypasses_decoder_factory() {
-    #[derive(Debug)]
-    struct UnexpectedFactory;
+#[derive(Debug)]
+struct IdFilterFactory(Option<Vec<String>>);
 
-    impl RowFilterFactory for UnexpectedFactory {
-        fn create(&self, _: RowFilterContext<'_>) -> crate::Result<Vec<Box<dyn RowFilter>>> {
-            panic!("the factory must not bind a missing partition as NULL");
-        }
+impl RowFilterFactory for IdFilterFactory {
+    fn referenced_columns(&self) -> Option<Vec<String>> {
+        self.0.clone()
     }
 
-    let field = DataField::new(1, "pt".into(), DataType::Int(IntType::new()));
-    let factory = DataColumnRowFilterFactory {
-        inner: Arc::new(UnexpectedFactory),
-        partition_fields: vec![field],
-    };
-    let file_schema = Arc::new(arrow_schema::Schema::empty());
-    assert!(factory
-        .create(RowFilterContext {
-            file_schema: &file_schema
-        })
-        .unwrap()
-        .is_empty());
+    fn create(&self, context: RowFilterContext<'_>) -> crate::Result<Vec<Box<dyn RowFilter>>> {
+        // A required physical pt lets the factory reduce id > 2 OR pt IS NULL
+        // to id > 2. The resulting projection hides its original dependency.
+        assert!(!context
+            .file_schema
+            .field_with_name("pt")
+            .unwrap()
+            .is_nullable());
+        let id_index = context.file_schema.index_of("id").unwrap();
+        let projection = Arc::new(context.file_schema.project(&[id_index]).unwrap());
+        Ok(vec![Box::new(IdFilter(projection))])
+    }
+}
+
+struct IdFilter(SchemaRef);
+
+impl RowFilter for IdFilter {
+    fn projection(&self) -> &SchemaRef {
+        &self.0
+    }
+
+    fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        Ok(ids.iter().map(|id| id.is_some_and(|id| id > 2)).collect())
+    }
 }
 
 #[tokio::test]
-async fn native_partition_filter_preserves_data_pruning() {
+async fn partitioned_decoder_requires_original_column_dependencies() {
+    let (table, file) = partitioned_parquet("decoder_dependencies").await;
+    let mut partition = BinaryRowBuilder::new(1);
+    partition.set_null_at(0);
+    let split = DataSplit::builder()
+        .with_snapshot(1)
+        .with_partition(partition.build())
+        .with_bucket(0)
+        .with_bucket_path(table.location().to_owned())
+        .with_total_buckets(1)
+        .with_data_files(vec![file])
+        .with_raw_convertible(true)
+        .build()
+        .unwrap();
+    for (columns, expected) in [
+        (None, vec![1, 2, 3, 4]),
+        (Some(vec!["id".into(), "pt".into()]), vec![1, 2, 3, 4]),
+        (Some(vec!["id".into()]), vec![3, 4]),
+    ] {
+        let batches = table
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .with_row_filter_factory(Arc::new(IdFilterFactory(columns)))
+            .to_arrow(std::slice::from_ref(&split))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let schema = build_target_arrow_schema(table.schema().fields()).unwrap();
+        let batch = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        assert_eq!(batch.column(0).as_ref(), &Int32Array::from(expected));
+        assert_eq!(batch.column(1).null_count(), batch.num_rows());
+    }
+}
+
+async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
     let int = DataType::Int(IntType::new());
     let schema = Schema::builder()
         .column("id", int.clone())
@@ -121,13 +173,17 @@ async fn native_partition_filter_preserves_data_pruning() {
         .unwrap();
     let table = Table::new(
         FileIOBuilder::new("memory").build().unwrap(),
-        Identifier::new("db", "partition_pruning"),
-        "memory:/partition_pruning".into(),
+        Identifier::new("db", name),
+        format!("memory:/{name}"),
         TableSchema::new(0, &schema),
         None,
     );
     let fields = table.schema().fields();
-    let arrow_schema = build_target_arrow_schema(fields).unwrap();
+    let schema = build_target_arrow_schema(fields).unwrap();
+    let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+        schema.field(0).clone(),
+        schema.field(1).clone().with_nullable(false),
+    ]));
     let batch = RecordBatch::try_new(
         arrow_schema.clone(),
         vec![
@@ -144,24 +200,15 @@ async fn native_partition_filter_preserves_data_pruning() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let file_path = "memory:/imported.parquet";
+    let file_path = format!("{}/imported.parquet", table.location());
     let file_size = parquet.len() as i64;
     table
         .file_io()
-        .new_output(file_path)
+        .new_output(&file_path)
         .unwrap()
         .write(parquet.into())
         .await
         .unwrap();
-    let file_stats = |min, max| {
-        let row = |id| {
-            let mut row = BinaryRowBuilder::new(2);
-            row.write_int(0, id);
-            row.write_int(1, 7);
-            row.build_serialized()
-        };
-        BinaryTableStats::new(row(min), row(max), vec![Some(0), Some(0)])
-    };
     let file = DataFileMeta {
         file_name: "imported.parquet".into(),
         file_size,
@@ -169,7 +216,7 @@ async fn native_partition_filter_preserves_data_pruning() {
         min_key: Vec::new(),
         max_key: Vec::new(),
         key_stats: BinaryTableStats::empty(),
-        value_stats: file_stats(1, 4),
+        value_stats: partition_file_stats(1, 4),
         min_sequence_number: 0,
         max_sequence_number: 0,
         schema_id: 0,
@@ -180,14 +227,30 @@ async fn native_partition_filter_preserves_data_pruning() {
         embedded_index: None,
         file_source: None,
         value_stats_cols: None,
-        external_path: Some(file_path.into()),
+        external_path: Some(file_path),
         first_row_id: None,
         write_cols: None,
         column_max_sequence_numbers: None,
     };
+    (table, file)
+}
+
+fn partition_file_stats(min: i32, max: i32) -> BinaryTableStats {
+    let row = |id| {
+        let mut row = BinaryRowBuilder::new(2);
+        row.write_int(0, id);
+        row.write_int(1, 7);
+        row.build_serialized()
+    };
+    BinaryTableStats::new(row(min), row(max), vec![Some(0), Some(0)])
+}
+
+#[tokio::test]
+async fn native_partition_filter_preserves_data_pruning() {
+    let (table, file) = partitioned_parquet("partition_pruning").await;
     let pruned = DataFileMeta {
         file_name: "pruned.parquet".into(),
-        value_stats: file_stats(-2, 0),
+        value_stats: partition_file_stats(-2, 0),
         external_path: None,
         ..file.clone()
     };
@@ -209,6 +272,7 @@ async fn native_partition_filter_preserves_data_pruning() {
         .await
         .unwrap();
 
+    let fields = table.schema().fields();
     let pb = PredicateBuilder::new(fields);
     let mut builder = table.new_read_builder();
     builder.with_filter(Predicate::and(vec![
@@ -231,7 +295,8 @@ async fn native_partition_filter_preserves_data_pruning() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let result = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
+    let schema = build_target_arrow_schema(fields).unwrap();
+    let result = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
     assert_eq!(result.column(0).as_ref(), &Int32Array::from(vec![3, 4]));
     assert_eq!(result.column(1).as_ref(), &Int32Array::from(vec![42; 2]));
     assert_eq!(budget.diagnostics().row_group_count, 1);

@@ -58,7 +58,8 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
 use paimon::spec::{
-    CoreOptions, DataField, Datum, MergeEngine, Predicate, PredicateBuilder, PredicateOperator,
+    BinaryRow, CoreOptions, DataField, DataFileColumnStats, Datum, MergeEngine, Predicate,
+    PredicateBuilder, PredicateOperator,
 };
 use paimon::table::{ArrowRecordBatchStream, ScanStats, Table, TableRead};
 use paimon::DataSplit;
@@ -146,6 +147,15 @@ impl paimon::arrow::RowFilter for DataFusionRowFilter {
 }
 
 impl paimon::arrow::RowFilterFactory for DataFusionRowFilterFactory {
+    fn referenced_columns(&self) -> Option<Vec<String>> {
+        Some(
+            collect_columns(&self.predicate)
+                .into_iter()
+                .map(|column| column.name().to_owned())
+                .collect(),
+        )
+    }
+
     fn supports_row_group_pruning(&self) -> bool {
         datafusion::physical_expr::DynamicFilterTracking::classify(&self.predicate)
             .contains_dynamic_filter()
@@ -656,16 +666,44 @@ impl ColumnStatsAccumulator {
         if file.row_count == 0 {
             return;
         }
-        let Some(stats) =
-            file.value_stats_for_field(table.schema().id(), table.schema().fields(), field)
-        else {
+        self.add_stats(
+            file.value_stats_for_field(table.schema().id(), table.schema().fields(), field),
+            file.row_count,
+        );
+    }
+
+    fn add_split_partition(&mut self, split: &DataSplit, index: usize, field: &DataField) {
+        let row_count = split.merged_row_count();
+        if row_count == Some(0) {
+            return;
+        }
+        let stats = row_count.and_then(|row_count| {
+            let row = split.partition();
+            if index >= usize::try_from(row.arity()).ok()?
+                || row.data().len() < BinaryRow::cal_fix_part_size_in_bytes(row.arity()) as usize
+            {
+                return None;
+            }
+            let value = row.get_datum(index, field.data_type()).ok()?;
+            let null_count = if value.is_none() { row_count } else { 0 };
+            Some(DataFileColumnStats {
+                min_value: value.clone(),
+                max_value: value,
+                null_count: Some(null_count),
+            })
+        });
+        self.add_stats(stats, row_count.unwrap_or_default());
+    }
+
+    fn add_stats(&mut self, stats: Option<DataFileColumnStats>, row_count: i64) {
+        let Some(stats) = stats else {
             self.min_valid = false;
             self.max_valid = false;
             self.null_valid = false;
             return;
         };
 
-        let all_null = stats.null_count == Some(file.row_count);
+        let all_null = stats.null_count == Some(row_count);
         match stats.min_value {
             Some(value) => match &self.min_value {
                 Some(current) => match value.partial_cmp(current) {
@@ -1054,9 +1092,9 @@ impl PaimonTableScan {
             return Statistics::unknown_column(&self.schema());
         }
 
+        let has_primary_keys = !self.table.schema().primary_keys().is_empty();
         let exact_null_counts = self.runtime_filters.is_empty()
-            && (self.table.schema().primary_keys().is_empty()
-                || merge_engine == MergeEngine::Deduplicate)
+            && (!has_primary_keys || merge_engine == MergeEngine::Deduplicate)
             && self.pushed_predicate.is_none()
             && self.limit.is_none()
             && partitions
@@ -1069,34 +1107,48 @@ impl PaimonTableScan {
                             .data_deletion_files()
                             .is_none_or(|files| files.iter().all(Option::is_none))
                 });
-        let mut accumulators = (0..self.read_type.len())
-            .map(|_| ColumnStatsAccumulator::default())
-            .collect::<Vec<_>>();
-
-        for file in partitions
-            .iter()
-            .flat_map(|splits| splits.iter())
-            .flat_map(|split| split.data_files())
+        let options = self.table.schema().core_options();
+        let split_partition_fields = if !options.is_format_table()
+            && self.table.schema().raw_read_uses_split_partition_values()
         {
-            for (accumulator, field) in accumulators.iter_mut().zip(&self.read_type) {
-                accumulator.add_file(file, field, &self.table);
-            }
-        }
-
+            self.table.schema().partition_fields()
+        } else {
+            Vec::new()
+        };
+        let splits = || partitions.iter().flat_map(|splits| splits.iter());
         // Manifest statistics describe serialized references. The referenced
         // value can be NULL even when the reference itself is present.
-        let options = self.table.schema().core_options();
         let views = options.blob_view_fields();
-        accumulators
-            .into_iter()
-            .zip(&self.read_type)
+        self.read_type
+            .iter()
             .zip(self.schema().fields())
-            .map(|((accumulator, source), field)| {
+            .map(|(source, field)| {
                 if options.blob_view_resolve_enabled() && views.contains(source.name()) {
-                    ColumnStatistics::new_unknown()
-                } else {
-                    accumulator.finish(field.data_type(), exact_null_counts)
+                    return ColumnStatistics::new_unknown();
                 }
+                let mut accumulator = ColumnStatsAccumulator::default();
+                if let Some(index) = split_partition_fields
+                    .iter()
+                    .position(|partition| partition.id() == source.id())
+                {
+                    // A raw-convertible primary-key split can still use the
+                    // merge reader, which can discard retract rows.
+                    if has_primary_keys {
+                        return ColumnStatistics::new_unknown();
+                    }
+                    for split in splits() {
+                        accumulator.add_split_partition(
+                            split,
+                            index,
+                            &split_partition_fields[index],
+                        );
+                    }
+                } else {
+                    for file in splits().flat_map(DataSplit::data_files) {
+                        accumulator.add_file(file, source, &self.table);
+                    }
+                }
+                accumulator.finish(field.data_type(), exact_null_counts)
             })
             .collect()
     }
