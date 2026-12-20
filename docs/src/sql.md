@@ -2061,9 +2061,8 @@ CALL sys.create_global_index(
 );
 ```
 
-Index coverage outside the selected partitions is preserved. If the selected
-data is already indexed and unchanged, or no data matches, no snapshot is
-committed.
+Index coverage outside the selected partitions is preserved. A build with no
+new files or index entries to retire does not commit a snapshot.
 
 `index_type` defaults to `btree`. It is case-insensitive and surrounding
 whitespace is ignored. BTree and bitmap global indexes support scalar columns.
@@ -2080,6 +2079,13 @@ are `btree-index.block-size`, `bitmap-index.dictionary-block-size`, or
 options. BTree additionally accepts `btree-index.bloom-filter.enabled` (default
 `false`) to accelerate equality and `IN` lookups. Per-call options override table
 options. Bitmap and multivalue global indexes use Java-compatible bitmap files.
+
+For a Data Evolution column `items ARRAY<ROW<...>>`, set the table option
+`fields.items.index-options` to `{"fields":"id,label"}` to choose direct scalar
+children. Pass `index_column => 'items', index_type => 'multivalue'` to
+`create_global_index`. Each file stores the IDs of the children it covers.
+Incremental builds use the current selection for the ranges they build. Drop and
+rebuild existing ranges to change their child selection.
 
 BTree reads both Java-compatible V1 and V2 index files. Writing defaults to V1
 for compatibility with older readers. Set `btree-index.file-version=2` explicitly
