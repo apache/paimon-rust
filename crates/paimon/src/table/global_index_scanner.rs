@@ -611,13 +611,10 @@ impl GlobalIndexScanner {
         let Some(result) = self.evaluate(predicate).await? else {
             return Ok(None);
         };
-        let exact = result.fully_evaluated
-            && (result.rows.is_empty()
-                || self.is_exact_predicate(predicate, &result.evaluated_field_ids));
         Ok(Some(IndexedPredicateMatches {
             ranges: result.rows.ranges,
             indexed_coverage: result.indexed_coverage,
-            exact,
+            exact: result.fully_evaluated,
             candidate_ranges: result.candidate_ranges,
         }))
     }
@@ -643,8 +640,6 @@ impl GlobalIndexScanner {
             return Ok(None);
         };
         if !result.fully_evaluated
-            || (!result.rows.is_empty()
-                && !self.is_exact_predicate(predicate, &result.evaluated_field_ids))
             || !result.candidate_ranges.is_empty()
             || !super::source::exclude_row_ranges(required_coverage, &result.indexed_coverage)
                 .is_empty()
@@ -652,35 +647,6 @@ impl GlobalIndexScanner {
             return Ok(None);
         }
         Ok(Some(result.rows.ranges))
-    }
-
-    fn is_exact_predicate(
-        &self,
-        predicate: &Predicate,
-        evaluated_fields: &std::collections::HashSet<i32>,
-    ) -> bool {
-        use crate::spec::PredicateOperator;
-        match predicate {
-            Predicate::NestedLeaf { .. } => false,
-            Predicate::Leaf { column, op, .. } => {
-                predicates::is_global_index_supported_op(*op)
-                    && !matches!(
-                        op,
-                        PredicateOperator::Contains
-                            | PredicateOperator::EndsWith
-                            | PredicateOperator::Like
-                    )
-                    && crate::table::find_field_id_by_name(&self.schema_fields, column)
-                        .is_some_and(|id| evaluated_fields.contains(&id))
-            }
-            Predicate::And(children) | Predicate::Or(children) => children
-                .iter()
-                .all(|child| self.is_exact_predicate(child, evaluated_fields)),
-            // The index evaluator declines NOT; its child's contributing
-            // field IDs cannot prove that this conjunct was evaluated.
-            Predicate::Not(_) | Predicate::AlwaysFalse => false,
-            Predicate::AlwaysTrue => true,
-        }
     }
 
     /// Matching positions without data-evolution's unindexed row-id extension.

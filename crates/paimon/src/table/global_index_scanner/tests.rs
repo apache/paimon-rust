@@ -4996,6 +4996,22 @@ async fn test_empty_and_proof_can_supply_an_exact_filter() {
         .await
         .unwrap()
         .is_none());
+
+    // Only field2 contributes to the surviving arm. The empty AND's coverage
+    // still limits which rows can reuse this exact OR answer.
+    let filter = Predicate::or(vec![predicate, int_eq("field2", 1, 50)]);
+    assert_eq!(
+        scanner
+            .matching_exact_ranges(&filter, &[RowRange::new(10, 109)])
+            .await
+            .unwrap(),
+        Some(vec![RowRange::new(35, 35)])
+    );
+    assert!(scanner
+        .matching_exact_ranges(&filter, &[RowRange::new(0, 109)])
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

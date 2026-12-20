@@ -76,10 +76,12 @@ enum AndFieldResult {
 
 pub(super) struct GlobalIndexScanResult {
     pub(super) rows: IndexRows,
+    // Track which indexes contributed for planner assertions only.
+    #[cfg(test)]
     pub(super) evaluated_field_ids: HashSet<i32>,
     pub(super) indexed_coverage: Vec<RowRange>,
-    /// False when an AND conjunct was declined or only some constraints were
-    /// selected for a field. An empty AND result is exact within its coverage.
+    /// False if a surviving predicate was skipped or needs a residual check
+    /// for all hits. An empty AND is exact within its own coverage.
     pub(super) fully_evaluated: bool,
     /// Rows in `rows` that are only candidates: a bitmap answers floating
     /// ranges and negations with every non-null row. Callers check this against
@@ -93,6 +95,7 @@ impl GlobalIndexScanResult {
             conjunct.rows = previous.rows.intersect(conjunct.rows);
             conjunct.indexed_coverage =
                 intersect_sorted_ranges(&previous.indexed_coverage, &conjunct.indexed_coverage);
+            #[cfg(test)]
             conjunct
                 .evaluated_field_ids
                 .extend(previous.evaluated_field_ids);
@@ -671,6 +674,7 @@ impl GlobalIndexScanner {
                     // turn them back into candidates.
                     let mut exact_ranges = Vec::new();
                     let mut fully_evaluated = true;
+                    #[cfg(test)]
                     let mut evaluated_field_ids = HashSet::new();
                     let mut indexed_coverage: Option<Vec<RowRange>> = None;
                     let stream = futures::stream::iter(0..children.len())
@@ -694,6 +698,7 @@ impl GlobalIndexScanner {
                                 }
                                 all_ranges.extend(child_result.rows);
                                 candidate_ranges.extend(child_result.candidate_ranges);
+                                #[cfg(test)]
                                 evaluated_field_ids.extend(child_result.evaluated_field_ids);
                                 indexed_coverage = Some(match indexed_coverage {
                                     None => child_result.indexed_coverage,
@@ -713,6 +718,7 @@ impl GlobalIndexScanner {
                             &exact_ranges,
                         ),
                         rows,
+                        #[cfg(test)]
                         evaluated_field_ids,
                         indexed_coverage: indexed_coverage.unwrap_or_default(),
                         fully_evaluated,
@@ -815,7 +821,7 @@ impl GlobalIndexScanner {
 
     async fn evaluate_field(
         &self,
-        field_id: i32,
+        _field_id: i32,
         entries: &[&GlobalIndexEntry],
         predicates: &[PredicateTuple<'_>],
     ) -> Result<Option<GlobalIndexScanResult>> {
@@ -823,7 +829,8 @@ impl GlobalIndexScanner {
             |(row_ranges, indexed_coverage, fully_evaluated, candidate_ranges)| {
                 GlobalIndexScanResult {
                     rows: row_ranges,
-                    evaluated_field_ids: HashSet::from([field_id]),
+                    #[cfg(test)]
+                    evaluated_field_ids: HashSet::from([_field_id]),
                     indexed_coverage,
                     fully_evaluated,
                     candidate_ranges,
@@ -1284,6 +1291,21 @@ impl GlobalIndexScanner {
 
         if declined {
             return Ok(None);
+        }
+
+        // Decide exactness here, before combining branches. A lossy string
+        // lookup in a proven-empty AND cannot affect a sibling OR's hits.
+        if !all_ranges.is_empty()
+            && predicates.iter().any(|(op, ..)| {
+                matches!(
+                    op,
+                    PredicateOperator::Contains
+                        | PredicateOperator::EndsWith
+                        | PredicateOperator::Like
+                )
+            })
+        {
+            fully_evaluated = false;
         }
 
         Ok(Some((

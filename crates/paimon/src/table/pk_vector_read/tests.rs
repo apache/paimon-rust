@@ -314,19 +314,13 @@ async fn build_committed_pk_vector_table(vectors: &[[f32; 2]]) -> Table {
     build_committed_pk_vector_table_with_index(vectors, "l2", IVF_FLAT_IDENTIFIER).await
 }
 
-async fn build_committed_pk_vector_table_with_index<const DIM: usize>(
-    vectors: &[[f32; DIM]],
+fn pk_vector_schema<const DIM: usize>(
     metric: &str,
     index_type: &str,
-) -> Table {
-    use crate::spec::{GlobalIndexMeta, IndexFileMeta, VectorType};
-    use crate::table::CommitMessage;
-    use bytes::Bytes;
-    use paimon_vindex_core::index::{VectorIndexConfig, VectorIndexTrainer, VectorIndexWriter};
-    use paimon_vindex_core::io::PosWriter;
+) -> crate::spec::SchemaBuilder {
+    use crate::spec::VectorType;
 
-    let table_path = "memory:/pk_vector_route_test";
-    let schema = Schema::builder()
+    Schema::builder()
         .option("write-only", "true")
         .column("id", DataType::Int(IntType::new()))
         .column(
@@ -341,8 +335,21 @@ async fn build_committed_pk_vector_table_with_index<const DIM: usize>(
         .option("pk-vector.index.columns", "embedding")
         .option("fields.embedding.pk-vector.index.type", index_type)
         .option("fields.embedding.pk-vector.distance.metric", metric)
-        .build()
-        .unwrap();
+}
+
+async fn build_committed_pk_vector_table_with_index<const DIM: usize>(
+    vectors: &[[f32; DIM]],
+    metric: &str,
+    index_type: &str,
+) -> Table {
+    use crate::spec::{GlobalIndexMeta, IndexFileMeta};
+    use crate::table::CommitMessage;
+    use bytes::Bytes;
+    use paimon_vindex_core::index::{VectorIndexConfig, VectorIndexTrainer, VectorIndexWriter};
+    use paimon_vindex_core::io::PosWriter;
+
+    let table_path = "memory:/pk_vector_route_test";
+    let schema = pk_vector_schema::<DIM>(metric, index_type).build().unwrap();
     let file_io = FileIOBuilder::new("memory").build().unwrap();
     let table = Table::new(
         file_io.clone(),
@@ -1352,11 +1359,12 @@ async fn distance_range_pk_merges_raw_files_and_ann_per_query() {
 }
 
 async fn append_compacted_pk_vectors<const DIM: usize>(table: &Table, vectors: &[[f32; DIM]]) {
+    append_compacted_pk_batch(table, &pk_vector_batch(3, vectors)).await;
+}
+
+async fn append_compacted_pk_batch(table: &Table, batch: &RecordBatch) {
     let mut writer = TableWrite::new(table, "range-test".into()).unwrap();
-    writer
-        .write_arrow_batch(&pk_vector_batch(3, vectors))
-        .await
-        .unwrap();
+    writer.write_arrow_batch(batch).await.unwrap();
     // Like Top-K, PK fallback reads compacted sources only. Use a second
     // level so the original segment still covers all of level 1.
     let mut messages = writer.prepare_commit().await.unwrap();
@@ -1371,6 +1379,67 @@ async fn append_compacted_pk_vectors<const DIM: usize>(table: &Table, vectors: &
         .commit(messages)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn pk_vector_residual_rebinds_saved_array_filter() -> crate::Result<()> {
+    use crate::spec::{ArrayType, BigIntType, RowType, SchemaChange};
+
+    let schema = pk_vector_schema::<2>("l2", IVF_FLAT_IDENTIFIER)
+        .column(
+            "items",
+            DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+                DataField::new(3, "key".into(), DataType::Int(IntType::new())),
+            ])))),
+        )
+        .option("vector-index.search-mode", "full")
+        .build()?;
+    let old = TableSchema::new(0, &schema);
+    let pb = PredicateBuilder::new(old.fields());
+    let filter = pb.array_contains(pb.nested_field("items", &["key"])?, Datum::Int(7))?;
+    let current = old.apply_changes(vec![SchemaChange::UpdateColumnType {
+        field_names: vec!["items".into(), "element".into(), "key".into()],
+        new_data_type: DataType::BigInt(BigIntType::new()),
+        keep_nullability: true,
+    }])?;
+    let table = Table::new(
+        FileIOBuilder::new("memory").build()?,
+        Identifier::new("default", "pk_array_filter"),
+        "memory:/pk_array_filter".into(),
+        current,
+        None,
+    );
+    let arrow_schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
+    let rows = r#"{"id":0,"embedding":[1,0],"items":[{"key":8}]}
+                  {"id":1,"embedding":[0,1],"items":[{"key":7}]}"#;
+    let batch = arrow_json::ReaderBuilder::new(arrow_schema)
+        .build(Cursor::new(rows))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    append_compacted_pk_batch(&table, &batch).await;
+
+    let single = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.0, 0.0])
+        .with_filter(filter.clone())
+        .with_limit(1)
+        .execute()
+        .await?;
+    let batch = table
+        .new_batch_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vectors(vec![vec![1.0, 0.0]])
+        .with_filter(filter)
+        .with_limit(1)
+        .execute()
+        .await?;
+    for result in [&single, &batch[0]] {
+        assert_eq!(result.positions()?[0].row_position, 1);
+    }
+    Ok(())
 }
 
 #[tokio::test]

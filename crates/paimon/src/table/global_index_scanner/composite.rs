@@ -187,7 +187,7 @@ impl GlobalIndexScanner {
                     .collect(),
                 result: GlobalIndexScanResult {
                     rows: ranges.merged(),
-                    // Remaining predicates are always retained by the table reader.
+                    #[cfg(test)]
                     evaluated_field_ids: plan
                         .fields
                         .iter()
