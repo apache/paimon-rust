@@ -17,13 +17,13 @@
 
 //! Predicate capability checks and fallback-policy decisions.
 
-use super::entry::{GlobalIndexEntry, GlobalIndexFileKind};
+use super::entry::{GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
 use crate::spec::{DataType, Datum, PredicateOperator};
 
 /// Whether the sorted global index can evaluate this operator directly.
 /// Operators that fall outside this set bypass the index and are evaluated
 /// later in the read pipeline (stats prune + parquet row filter).
-pub(super) fn is_sorted_global_index_supported_op(op: PredicateOperator) -> bool {
+pub(super) fn is_global_index_supported_op(op: PredicateOperator) -> bool {
     matches!(
         op,
         PredicateOperator::Eq
@@ -46,6 +46,8 @@ pub(super) fn is_sorted_global_index_supported_op(op: PredicateOperator) -> bool
             | PredicateOperator::ArraysOverlap
             | PredicateOperator::ArrayContainsAll
             | PredicateOperator::BBoxIntersects
+            | PredicateOperator::MatchAny
+            | PredicateOperator::MatchAll
     )
 }
 
@@ -64,6 +66,15 @@ pub(super) fn entry_supports_predicate(
     literals: &[Datum],
 ) -> bool {
     match entry.index_type {
+        GlobalIndexFileKind::FullText => {
+            // An index built with different analysis settings cannot exclude rows.
+            op.is_text_match()
+                && matches!(
+                    (&entry.meta, literals),
+                    (GlobalIndexEntryMeta::FullText(Some(built)), [Datum::String(_), Datum::String(options)])
+                        if built == options
+                )
+        }
         GlobalIndexFileKind::RTree => matches!(
             op,
             PredicateOperator::BBoxIntersects
@@ -80,6 +91,7 @@ pub(super) fn entry_supports_predicate(
         }
         GlobalIndexFileKind::BTree | GlobalIndexFileKind::Bitmap => {
             !is_multivalue_predicate(op)
+                && !op.is_text_match()
                 && !matches!(
                     op,
                     PredicateOperator::BBoxIntersects | PredicateOperator::IsNaN

@@ -144,6 +144,176 @@ fn ids(result: crate::table::GlobalIndexResult) -> Vec<u64> {
     ids
 }
 
+async fn matching_ids(table: &Table, predicate: Predicate) -> Vec<i32> {
+    let mut builder = table.new_read_builder();
+    builder.with_filter(predicate);
+    builder.with_projection(&["id"]).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut matching = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    matching.sort_unstable();
+    matching
+}
+
+#[tokio::test]
+async fn text_match_predicate_reads_index_hits_and_uncovered_rows() {
+    let table = new_table(false);
+    append_labels(&table, 0, &[Some("Paimon LAKE"), Some("lake"), None]).await;
+    index(&table, "full-text", "label").await;
+    append_labels(&table, 3, &[Some("lake paimon"), Some("lakeside")]).await;
+    let fields = table.schema().fields();
+    let predicate = PredicateBuilder::new(fields)
+        .match_all("label", "lake paimon paimon")
+        .unwrap();
+    let json = predicate.to_rest_json().unwrap();
+    assert_eq!(json["function"], "MATCH_ALL");
+    let restored = Predicate::from_rest_json(&json.to_string(), fields).unwrap();
+    assert_eq!(restored, predicate);
+    assert_eq!(matching_ids(&table, restored).await, [0, 3]);
+}
+
+async fn build_mixed_analyzer_label_index(table: &Table) {
+    append_labels(table, 0, &[Some("paimon"), Some("lake"), None]).await;
+    table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("label")
+        .with_options(HashMap::from([(
+            "full-text.tokenizer".into(),
+            "raw".into(),
+        )]))
+        .execute()
+        .await
+        .unwrap();
+    append_labels(table, 3, &[Some("paimon"), Some("lakeside")]).await;
+    index(table, "full-text", "label").await;
+}
+
+#[tokio::test]
+async fn text_match_mixed_analyzers_compose_across_shards() {
+    let table = new_table(false).copy_with_options(HashMap::from([(
+        "deletion-vectors.enabled".into(),
+        "true".into(),
+    )]));
+    build_mixed_analyzer_label_index(&table).await;
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let raw = r#"{"tokenizer":"raw"}"#;
+    let raw_match = pb.text_match("label", "paimon", false, raw).unwrap();
+    let default_match = pb.match_any("label", "paimon").unwrap();
+    let fast = table.copy_with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "fast".into(),
+    )]));
+    assert_eq!(matching_ids(&fast, raw_match.clone()).await, [0]);
+    assert_eq!(matching_ids(&fast, default_match.clone()).await, [3]);
+    for children in [
+        vec![raw_match.clone(), default_match.clone()],
+        vec![default_match.clone(), raw_match.clone()],
+    ] {
+        // Both rows match both analyzers, but neither has a posting in both indexes.
+        assert!(matching_ids(&fast, Predicate::and(children))
+            .await
+            .is_empty());
+    }
+
+    let uncovered_or = Predicate::or(vec![
+        pb.match_any("label", "lake").unwrap(),
+        pb.text_match("label", "lakeside", false, raw).unwrap(),
+    ]);
+    let detail = table.copy_with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "detail".into(),
+    )]));
+    for scan in [&table, &detail] {
+        assert_eq!(matching_ids(scan, uncovered_or.clone()).await, [1, 4]);
+    }
+
+    let writer = table.new_write_builder();
+    let delete = writer.new_update().unwrap();
+    writer
+        .new_commit()
+        .commit(delete.delete_by_row_id(vec![1, 3]).await.unwrap())
+        .await
+        .unwrap();
+    assert!(matching_ids(&fast, default_match).await.is_empty());
+    for scan in [&table, &detail] {
+        assert_eq!(matching_ids(scan, uncovered_or.clone()).await, [4]);
+    }
+}
+
+#[tokio::test]
+async fn ranked_full_text_uses_term_indexes_and_refines_uncovered_shards() {
+    let table = new_table(false);
+    build_mixed_analyzer_label_index(&table).await;
+    index(&table, "full-text", "text").await;
+    let unfiltered_plan = query(&table).new_scan().unwrap().scan().await.unwrap();
+    let unfiltered_plan: FullTextScanPlan =
+        serde_json::from_slice(&serde_json::to_vec(&unfiltered_plan).unwrap()).unwrap();
+
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let other_column = pb.match_all("label", "paimon paimon").unwrap();
+    let ranked_column = pb.match_any("text", "paimon").unwrap();
+    // FAST keeps the compatible shard's proven hits. Java can decline the combined
+    // eligible-row lookup when an older shard has a different analyzer.
+    for (mode, expected) in [
+        ("fast", vec![3]),
+        ("full", vec![0, 3]),
+        ("detail", vec![0, 3]),
+    ] {
+        let table = table.copy_with_options(HashMap::from([
+            ("scalar-index.prefilter.search-mode".into(), mode.into()),
+            (
+                "global-index.filter.refine-from-data".into(),
+                "false".into(),
+            ),
+        ]));
+        let mut builder = query(&table);
+        builder.with_filter(other_column.clone());
+        let plan = builder.new_scan().unwrap().scan().await.unwrap();
+        let plan: FullTextScanPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        let reader = builder.new_read().unwrap();
+        assert_eq!(
+            ids(reader.read(plan).await.unwrap()),
+            expected,
+            "{mode} must apply label match before ranking"
+        );
+        assert_eq!(
+            ids(reader.read(unfiltered_plan.clone()).await.unwrap()),
+            expected,
+            "{mode} must apply a label match supplied only by the reader"
+        );
+        assert_eq!(
+            ids(query(&table)
+                .with_filter(ranked_column.clone())
+                .execute()
+                .await
+                .unwrap()),
+            vec![0, 1, 2, 3, 4],
+            "{mode} can use the same archive for filtering and ranking"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cloned_full_text_builders_share_configuration_and_capture_executions() {
     let table = new_table(false);

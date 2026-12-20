@@ -2107,7 +2107,10 @@ fn parquet_row_filter_literals_supported(
     file_data_type: &DataType,
 ) -> crate::Result<bool> {
     match op {
-        PredicateOperator::IsNaN | PredicateOperator::BBoxIntersects => Ok(false),
+        PredicateOperator::IsNaN
+        | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll => Ok(false),
         PredicateOperator::IsNull | PredicateOperator::IsNotNull => Ok(true),
         PredicateOperator::Eq
         | PredicateOperator::NotEq

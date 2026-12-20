@@ -18,6 +18,7 @@
 //! Native full-text archives over an ordered, possibly sparse row-ID stream.
 use super::copy_local_file_to_output;
 use super::IndexPayload;
+pub(in crate::table) use crate::ftindex::native_full_text_options;
 use crate::io::OutputFile;
 use crate::spec::ROW_ID_FIELD_NAME;
 use crate::table::{ArrowRecordBatchStream, RowRange};
@@ -29,7 +30,6 @@ use futures::TryStreamExt;
 use paimon_ftindex_core::io::PosWriter;
 use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexWriter};
 use std::collections::HashMap;
-const FULL_TEXT_OPTION_PREFIX: &str = "full-text.";
 
 pub(in crate::table) async fn write_payload(
     mut stream: ArrowRecordBatchStream,
@@ -196,18 +196,6 @@ impl<'a> TextColumn<'a> {
             Self::Utf8View(array) => array.is_valid(row).then(|| array.value(row)),
         }
     }
-}
-
-pub(in crate::table) fn native_full_text_options(
-    options: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    options
-        .iter()
-        .filter_map(|(key, value)| {
-            key.strip_prefix(FULL_TEXT_OPTION_PREFIX)
-                .map(|native_key| (native_key.to_string(), value.clone()))
-        })
-        .collect()
 }
 
 pub(in crate::table) fn full_text_config(

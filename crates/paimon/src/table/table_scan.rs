@@ -24,8 +24,10 @@ use super::bucket_filter::{compute_target_buckets, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
-use super::global_index_scanner::{IndexRows, RowRangeIndex, ScalarSelection};
-use super::global_index_types::normalize_queryable_global_index_type;
+use super::global_index_scanner::{
+    normalize_scan_index_type, IndexRows, RowRangeIndex, ScalarSelection,
+};
+use super::global_index_types::FULL_TEXT_GLOBAL_INDEX_TYPE;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
@@ -692,7 +694,7 @@ fn retain_index_manifest_entry(
     entry.kind == FileKind::Add
         && ((deletion_vectors_needed && entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
             || (global_index_needed
-                && normalize_queryable_global_index_type(&entry.index_file.index_type).is_some()))
+                && normalize_scan_index_type(&entry.index_file.index_type).is_some()))
 }
 
 fn retain_index_manifest_entry_for_scan(
@@ -710,7 +712,7 @@ fn retain_index_manifest_entry_for_scan(
             return Ok(false);
         }
     }
-    if normalize_queryable_global_index_type(&entry.index_file.index_type).is_none() {
+    if normalize_scan_index_type(&entry.index_file.index_type).is_none() {
         return Ok(true);
     }
     let Some(global_index) = entry.index_file.global_index_meta.as_ref() else {
@@ -2774,9 +2776,22 @@ impl<'a> PaimonTableScan<'a> {
         } else {
             HashSet::new()
         };
+        let full_text_needed = global_index_needed
+            && self
+                .data_predicates
+                .iter()
+                .any(Predicate::contains_text_match);
         let mut entries = Vec::new();
         let mut index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
         for entry in IndexManifest::read(self.table.file_io(), &path).await? {
+            if !full_text_needed
+                && entry
+                    .index_file
+                    .index_type
+                    .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+            {
+                continue;
+            }
             if retain_index_manifest_entry_for_scan(
                 &entry,
                 global_index_needed,

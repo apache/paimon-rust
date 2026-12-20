@@ -57,6 +57,7 @@ pub(super) enum GlobalIndexEntryMeta {
     Sorted(BTreeIndexMeta),
     ArrayRow(Vec<i32>, BTreeIndexMeta),
     RTree(crate::rtree::RTreeFileMeta, crate::rtree::Metadata),
+    FullText(Option<String>),
     FM {
         bytes: Vec<u8>,
         first_row_id: u64,
@@ -216,6 +217,7 @@ pub(super) enum GlobalIndexFileKind {
     Multivalue,
     FM,
     RTree,
+    FullText,
 }
 
 pub(super) fn is_floating_point(data_type: &DataType) -> bool {
@@ -280,6 +282,7 @@ impl GlobalIndexFileKind {
             Self::Multivalue => "multivalue",
             Self::FM => "FM",
             Self::RTree => "rtree",
+            Self::FullText => "full-text",
         }
     }
 }

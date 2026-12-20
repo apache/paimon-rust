@@ -169,7 +169,7 @@ md-5 = "0.10"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
 paimon-mosaic-core = "0.3.0"
-paimon-ftindex-core = "0.2.0"
+paimon-ftindex-core = { workspace = true }
 tempfile = "3"
 paimon-vindex-core = "0.6.0"
 # Also used by paimon-vindex-core for the single-precision matrix multiply.

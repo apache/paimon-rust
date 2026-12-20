@@ -72,6 +72,11 @@ impl<R: SeekRead + 'static> FullTextArchiveReader<R> {
             .map_err(map_ft_err)
     }
 
+    /// Return all matching archive-local row IDs without collecting scores.
+    pub fn filter(&self, query_json: &str) -> crate::Result<RoaringTreemap> {
+        self.inner.filter(query_json).map_err(map_ft_err)
+    }
+
     /// Like [`search`](Self::search) but restricts results to `include_row_ids`
     /// (the live-row allow-list). The bitmap is only serialized, never retained,
     /// so it is borrowed to spare callers a clone when reusing an allow-list

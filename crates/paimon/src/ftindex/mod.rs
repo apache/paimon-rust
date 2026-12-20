@@ -25,5 +25,48 @@ pub mod reader;
 // consumers can implement `SeekRead` (e.g. a remote range-reader) or name the
 // in-memory reader while depending only on `paimon`, without pulling in
 // `paimon-ftindex-core` directly.
+use crate::spec::Datum;
+use crate::{Error, Result};
+use std::collections::HashMap;
+
 pub use paimon_ftindex_core::io::{ReadRequest, SeekRead, SliceReader};
+pub use paimon_ftindex_core::{FullTextMatcher, TokenizerConfig};
 pub use reader::{BytesReader, FullTextArchiveReader, FullTextHits};
+
+pub(crate) fn native_full_text_options(
+    options: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    options
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("full-text.")
+                .map(|native_key| (native_key.to_string(), value.clone()))
+        })
+        .collect()
+}
+
+/// Resolve the tokenizer from a JSON object of native full-text options.
+pub fn tokenizer_config(options: &str) -> Result<TokenizerConfig> {
+    let options = serde_json::from_str(options).map_err(|error| Error::ConfigInvalid {
+        message: format!("Invalid full-text options: {error}"),
+    })?;
+    TokenizerConfig::from_options(&options).map_err(|error| Error::ConfigInvalid {
+        message: format!("Invalid full-text tokenizer: {error}"),
+    })
+}
+
+pub(crate) fn term_match_literals(literals: &[Datum]) -> Result<(&str, &str)> {
+    match literals {
+        [Datum::String(query), Datum::String(options)] => Ok((query, options)),
+        _ => Err(Error::ConfigInvalid {
+            message: "MATCH predicates require a query and full-text options".into(),
+        }),
+    }
+}
+
+pub(crate) fn predicate_matcher(literals: &[Datum]) -> Result<FullTextMatcher> {
+    let (query, options) = term_match_literals(literals)?;
+    FullTextMatcher::new(&tokenizer_config(options)?, query).map_err(|error| Error::ConfigInvalid {
+        message: format!("Invalid full-text matcher: {error}"),
+    })
+}

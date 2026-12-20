@@ -213,6 +213,7 @@ impl SQLContextBuilder {
         crate::blob_descriptor_functions::register_blob_descriptor_functions(&ctx);
         crate::variant_functions::register_variant_functions(&ctx);
         crate::json_functions::register_json_functions(&ctx);
+        crate::register_full_text_match(&ctx);
         crate::read_files::register(&ctx, blob_reader_registry.clone());
         SQLContext {
             ctx,
