@@ -422,21 +422,12 @@ async fn execute_vector_file_probes(
         .map_or(global_meta.row_range_start, RowRange::from);
     let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
-    let options = if let Some(resolved) = work.resolved {
-        if resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
-            return Err(crate::table::search_task::invalid(
-                "Captured vector configuration does not match payload type",
-            ));
-        }
-        resolved.options
-    } else {
-        super::vector_search_common::vector_read_options(
-            evaluation.table_options,
-            &vector_searches[0].options,
-            &vector_searches[0].field_name,
-            &work.entry.index_file.index_type,
-        )?
-    };
+    if work.resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
+        return Err(crate::table::search_task::invalid(
+            "Captured vector configuration does not match payload type",
+        ));
+    }
+    let options = work.resolved.options;
     let targets: Vec<_> = vector_searches.iter().map(|query| query.limit).collect();
     if work.filter.is_some() {
         if work.top_ks.len() != vector_searches.len() || work.top_ks.contains(&0) {
@@ -1181,11 +1172,11 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .map(|_| effective_core.scalar_prefilter_search_mode())
         .transpose()?;
-    let mut bitmap_filters = HashMap::new();
+    let mut centroid_filters = HashMap::new();
     if let (Some(table), Some(filter)) = (evaluation.table, &scalar_filter) {
         let mut catalog_schema = None;
         for (&name, group) in &centroid_files {
-            if let Some(bound) = super::centroid_bitmap::BitmapPredicate::for_generation(
+            if let Some(bound) = super::centroid_scalar::ScalarPredicate::for_generation(
                 table,
                 group,
                 filter,
@@ -1193,22 +1184,22 @@ async fn evaluate_batch_vector_search_with_executor(
             )
             .await?
             {
-                bitmap_filters.insert(name, bound);
+                centroid_filters.insert(name, bound);
             }
         }
     }
-    let bitmap_ranges = merge_row_ranges(
+    let centroid_filter_ranges = merge_row_ranges(
         vector_search_entries
             .iter()
-            .filter(|entry| bitmap_filters.contains_key(entry.index_file.file_name.as_str()))
+            .filter(|entry| centroid_filters.contains_key(entry.index_file.file_name.as_str()))
             .map(|entry| {
                 let meta = entry.index_file.global_index_meta.as_ref().unwrap();
                 RowRange::new(meta.row_range_start, meta.row_range_end)
             })
             .collect(),
     );
-    let regular_ranges = super::source::exclude_row_ranges(&vector_ranges, &bitmap_ranges);
-    let before_scalar_filter = (!bitmap_filters.is_empty()).then(|| indexed_searches.clone());
+    let regular_ranges = super::source::exclude_row_ranges(&vector_ranges, &centroid_filter_ranges);
+    let before_scalar_filter = (!centroid_filters.is_empty()).then(|| indexed_searches.clone());
     if let Some(filter) = scalar_filter
         .as_ref()
         .filter(|_| !regular_ranges.is_empty())
@@ -1278,13 +1269,13 @@ async fn evaluate_batch_vector_search_with_executor(
     let index_search_limit = indexed_search_limit(max_limit, refine_factor)?;
 
     let vector_entry_count = vector_search_entries.len();
-    let (bitmap_entries, regular_entries): (Vec<_>, Vec<_>) = vector_search_entries
+    let (prefiltered_entries, regular_entries): (Vec<_>, Vec<_>) = vector_search_entries
         .into_iter()
-        .partition(|entry| bitmap_filters.contains_key(entry.index_file.file_name.as_str()));
+        .partition(|entry| centroid_filters.contains_key(entry.index_file.file_name.as_str()));
     let mut vector_search_plans = localize_vector_plans(&regular_entries, &indexed_searches)?;
     if let Some(before_scalar_filter) = &before_scalar_filter {
         vector_search_plans.extend(localize_vector_plans(
-            &bitmap_entries,
+            &prefiltered_entries,
             before_scalar_filter,
         )?);
     }
@@ -1338,18 +1329,22 @@ async fn evaluate_batch_vector_search_with_executor(
                 let prefilter_deleted =
                     range_search || !centroid_files.is_empty() || list_scoring.is_some();
                 let deleted = deleted_row_index.as_ref();
-                let bitmap = bitmap_filters
-                    .remove(name)
-                    .map(|predicate| centroid::BitmapWork {
-                        predicate,
-                        deleted: deleted
-                            .map(|index| {
-                                index.intersected_ranges(meta.row_range_start, meta.row_range_end)
-                            })
-                            .unwrap_or_default(),
-                    });
+                let centroid_filter =
+                    centroid_filters
+                        .remove(name)
+                        .map(|predicate| centroid::ScalarWork {
+                            predicate,
+                            deleted: deleted
+                                .map(|index| {
+                                    index.intersected_ranges(
+                                        meta.row_range_start,
+                                        meta.row_range_end,
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        });
                 // Reserve centroid and MultiVector candidate budgets for live rows.
-                let live_rows = if prefilter_deleted && bitmap.is_none() {
+                let live_rows = if prefilter_deleted && centroid_filter.is_none() {
                     deleted
                         .and_then(|deleted| {
                             local_live_row_ids(deleted, meta.row_range_start, meta.row_range_end)
@@ -1358,7 +1353,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 } else {
                     None
                 };
-                let (searches, filter, index_limit) = if bitmap.is_some() {
+                let (searches, filter, index_limit) = if centroid_filter.is_some() {
                     (
                         before_scalar_filter.as_ref().unwrap().as_ref(),
                         None,
@@ -1436,9 +1431,9 @@ async fn evaluate_batch_vector_search_with_executor(
                 Ok::<_, crate::Error>(VectorIndexWork {
                     entry: entry.clone(),
                     centroid_files,
-                    bitmap,
+                    centroid_filter,
                     queries: searches,
-                    resolved: Some(configuration.resolved.clone()),
+                    resolved: configuration.resolved.clone(),
                     top_ks: if filter.is_some() {
                         vector_searches.iter().map(|query| query.limit).collect()
                     } else {
@@ -1462,7 +1457,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     let work = VectorIndexTask {
                         entry: work.entry,
                         centroid_files: work.centroid_files,
-                        bitmap: work.bitmap,
+                        centroid_filter: work.centroid_filter,
                         queries: TaskVectorQueries::capture(&work.queries)?,
                         resolved: work.resolved,
                         filter: work.filter,
@@ -1470,13 +1465,12 @@ async fn evaluate_batch_vector_search_with_executor(
                     };
                     tasks.push(SearchTask::new(
                         table,
-                        // A legacy worker would silently ignore unknown query fields.
-                        if range_search && work.bitmap.is_some() {
-                            "vector-range-index-centroid-bitmap"
+                        if range_search && work.centroid_filter.is_some() {
+                            "vector-range-index-centroid-scalar"
                         } else if range_search {
                             "vector-range-index"
-                        } else if work.bitmap.is_some() {
-                            "vector-index-centroid-bitmap"
+                        } else if work.centroid_filter.is_some() {
+                            "vector-index-centroid-scalar"
                         } else if !work.centroid_files.is_empty() {
                             "vector-index-centroid"
                         } else if list_scoring.is_some() {
@@ -1633,7 +1627,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 }
                 ranges.extend(super::source::exclude_row_ranges(
                     &scalar_ranges,
-                    &bitmap_ranges,
+                    &centroid_filter_ranges,
                 ));
             }
             ranges
@@ -1645,8 +1639,8 @@ async fn evaluate_batch_vector_search_with_executor(
                 .collect();
         }
         raw_ranges = merge_row_ranges(raw_ranges);
-        if !scalar_prefilter_ranges.is_empty() && !bitmap_ranges.is_empty() {
-            let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &bitmap_ranges);
+        if !scalar_prefilter_ranges.is_empty() && !centroid_filter_ranges.is_empty() {
+            let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &centroid_filter_ranges);
             raw_ranges = super::source::exclude_row_ranges(&raw_ranges, &covered);
         }
         if !raw_ranges.is_empty() {
@@ -1810,6 +1804,9 @@ pub(super) fn scalar_coverage_gaps(
     search_mode: GlobalIndexSearchMode,
     data_ranges: &[RowRange],
 ) -> Vec<RowRange> {
+    let text_match = evaluation
+        .filter
+        .is_some_and(Predicate::contains_text_match);
     unindexed_ranges_for_global_index_entries(
         entries,
         field_ids,
@@ -1817,7 +1814,8 @@ pub(super) fn scalar_coverage_gaps(
         evaluation.next_row_id,
         data_ranges,
         |file| {
-            normalize_queryable_global_index_type(&file.index_type).is_some()
+            (normalize_queryable_global_index_type(&file.index_type).is_some()
+                || (text_match && file.index_type.eq_ignore_ascii_case("full-text")))
                 && !is_array_row_multivalue(file, evaluation.schema_fields)
                 && file
                     .global_index_meta
@@ -2409,7 +2407,8 @@ async fn resolve_raw_vector_metric_resolved(
             return Ok(metric);
         }
         // Filtered ANN work can skip shards whose metric must still agree.
-        index_entries
+        // Only populated centroid ranges contribute a metric, just as in search.
+        let candidates = index_entries
             .iter()
             .filter(|entry| {
                 entry.kind == FileKind::Add
@@ -2419,9 +2418,15 @@ async fn resolve_raw_vector_metric_resolved(
                         .global_index_meta
                         .as_ref()
                         .is_some_and(|meta| meta.index_field_id == field_id)
-                    && !state
-                        .validated_files
-                        .contains(VectorMetricCheck::file_key(&entry.index_file))
+            })
+            .collect::<Vec<_>>();
+        centroid::plan(&candidates)?
+            .0
+            .into_iter()
+            .filter(|entry| {
+                !state
+                    .validated_files
+                    .contains(VectorMetricCheck::file_key(&entry.index_file))
             })
             .collect::<Vec<_>>()
     };
@@ -3896,12 +3901,11 @@ struct VectorIndexTask {
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bitmap: Option<centroid::BitmapWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    centroid_filter: Option<centroid::ScalarWork>,
     queries: TaskVectorQueries,
-    #[serde(default)]
-    resolved: Option<crate::spec::VectorIndexOptions>,
-    #[serde(default)]
+    resolved: crate::spec::VectorIndexOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     filter: Option<Predicate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     top_ks: Vec<usize>,
@@ -3909,9 +3913,9 @@ struct VectorIndexTask {
 struct VectorIndexWork {
     entry: IndexManifestEntry,
     centroid_files: Vec<IndexManifestEntry>,
-    bitmap: Option<centroid::BitmapWork>,
+    centroid_filter: Option<centroid::ScalarWork>,
     queries: Vec<VectorSearch>,
-    resolved: Option<crate::spec::VectorIndexOptions>,
+    resolved: crate::spec::VectorIndexOptions,
     filter: Option<Predicate>,
     top_ks: Vec<usize>,
 }
@@ -3997,17 +4001,17 @@ pub(super) async fn execute_search_task(
     let scores = match kind {
         "vector-index"
         | "vector-range-index"
-        | "vector-range-index-centroid-bitmap"
+        | "vector-range-index-centroid-scalar"
         | "vector-index-filtered"
         | "vector-index-centroid"
-        | "vector-index-centroid-bitmap"
+        | "vector-index-centroid-scalar"
         | "vector-index-multivector" => {
             let work: VectorIndexTask = serde_json::from_value(payload.clone())
                 .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
             let range_search = kind.starts_with("vector-range-");
-            if kind.ends_with("-centroid-bitmap") != work.bitmap.is_some() {
+            if kind.ends_with("-centroid-scalar") != work.centroid_filter.is_some() {
                 return Err(crate::table::search_task::invalid(
-                    "Invalid centroid Bitmap work",
+                    "Invalid centroid scalar work",
                 ));
             }
             if kind == "vector-index-filtered" && work.filter.is_none() {
@@ -4042,7 +4046,7 @@ pub(super) async fn execute_search_task(
                 VectorIndexWork {
                     entry: work.entry,
                     centroid_files: work.centroid_files,
-                    bitmap: work.bitmap,
+                    centroid_filter: work.centroid_filter,
                     queries: work.queries.restore(range_search)?,
                     resolved: work.resolved,
                     filter: work.filter,

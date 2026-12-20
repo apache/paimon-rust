@@ -120,16 +120,7 @@ impl GlobalIndexScanner {
                 .iter()
                 .map(|&index| {
                     let (op, literals, _) = effective_predicates[index];
-                    let (query, _) = crate::ftindex::term_match_literals(literals)?;
-                    let operator = if op == PredicateOperator::MatchAll {
-                        "And"
-                    } else {
-                        "Or"
-                    };
-                    Ok(
-                        serde_json::json!({"match": {"query": query, "operator": operator}})
-                            .to_string(),
-                    )
+                    crate::ftindex::term_match_query(op, literals)
                 })
                 .collect::<Result<Vec<_>>>()?;
             let input = self

@@ -28,34 +28,62 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const FULL_TEXT_RANGE_READ_CONCURRENCY: usize = 8;
 
+/// A single native archive can serve multiple leaves in a scalar predicate.
+pub(super) struct FullTextFilter {
+    reader: Arc<FullTextArchiveReader<AsyncFileSeekRead>>,
+    file_name: String,
+}
+
+impl FullTextFilter {
+    pub(super) async fn open(reader: Box<dyn FileRead>, file_name: String) -> crate::Result<Self> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|error| native_error(&file_name, error))?;
+        // The positional reader waits for async range I/O. Local reads use
+        // Tokio's blocking pool, so run native work on the index executor.
+        crate::vindex::executor::execute_global_index("full-text open task failed", move || {
+            let reader =
+                FullTextArchiveReader::from_seek_read(AsyncFileSeekRead::new(reader, handle))
+                    .map_err(|error| native_error(&file_name, error))?;
+            Ok(Self {
+                reader: Arc::new(reader),
+                file_name,
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn filter(&self, queries: Vec<String>) -> crate::Result<RoaringTreemap> {
+        let reader = Arc::clone(&self.reader);
+        let file_name = self.file_name.clone();
+        crate::vindex::executor::execute_global_index("full-text filter task failed", move || {
+            let mut rows: Option<RoaringTreemap> = None;
+            for query in queries {
+                let matching = reader
+                    .filter(&query)
+                    .map_err(|error| native_error(&file_name, error))?;
+                rows = Some(match rows {
+                    Some(previous) => previous & matching,
+                    None => matching,
+                });
+                if rows.as_ref().is_some_and(RoaringTreemap::is_empty) {
+                    break;
+                }
+            }
+            Ok(rows.unwrap_or_default())
+        })
+        .await
+    }
+}
+
 pub(super) async fn filter_full_text_index(
     reader: Box<dyn FileRead>,
     file_name: String,
     queries: Vec<String>,
 ) -> crate::Result<RoaringTreemap> {
-    let handle =
-        tokio::runtime::Handle::try_current().map_err(|error| native_error(&file_name, error))?;
-    // The positional reader waits for async range I/O. Local file reads use
-    // Tokio's blocking pool, so run the native filter on the index executor.
-    crate::vindex::executor::execute_global_index("full-text filter task failed", move || {
-        let reader = FullTextArchiveReader::from_seek_read(AsyncFileSeekRead::new(reader, handle))
-            .map_err(|error| native_error(&file_name, error))?;
-        let mut rows: Option<RoaringTreemap> = None;
-        for query in queries {
-            let matching = reader
-                .filter(&query)
-                .map_err(|error| native_error(&file_name, error))?;
-            rows = Some(match rows {
-                Some(previous) => previous & matching,
-                None => matching,
-            });
-            if rows.as_ref().is_some_and(RoaringTreemap::is_empty) {
-                break;
-            }
-        }
-        Ok(rows.unwrap_or_default())
-    })
-    .await
+    FullTextFilter::open(reader, file_name)
+        .await?
+        .filter(queries)
+        .await
 }
 
 #[cfg(test)]

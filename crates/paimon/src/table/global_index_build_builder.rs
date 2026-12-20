@@ -223,11 +223,9 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(count)
     }
 
-    /// Build shards for uncovered rows in partitions with a centroid index.
-    ///
-    /// Adjacent rows extend the preceding range and reuse its files. Gaps start
-    /// a new index range. The return value counts newly written index files.
-    pub async fn append_shards(&self) -> Result<usize> {
+    fn centroid_builder(
+        &self,
+    ) -> Result<(VindexIndexBuildBuilder<'a>, &'a crate::spec::DataField)> {
         CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
         self.table.ensure_not_branch_reference_for_write()?;
         super::write_builder::ensure_table_write_authorized(self.table)?;
@@ -241,20 +239,56 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             source: None,
         })?;
         let fields = resolve_index_fields(self.table, columns, index_type)?;
-        let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
         let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder.with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
-        let (messages, count) = builder.prepare_centroid_append(fields[0], snapshot).await?;
+        Ok((builder, fields[0]))
+    }
+
+    /// Build shards for uncovered rows in partitions with a centroid index.
+    ///
+    /// Adjacent rows extend the preceding range and reuse its files. Gaps start
+    /// a new index range. The return value counts newly written index files.
+    pub async fn append_shards(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder()?;
+        let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
+        let (messages, count) = builder.prepare_centroid_append(field, snapshot).await?;
+        self.commit_centroid_change("add-shards", messages).await?;
+        Ok(count)
+    }
+
+    /// Add the Bitmap or Full Text columns in `extra_fields` to existing
+    /// centroid scalar indexes. Returns the number of new scalar files.
+    pub async fn add_fields(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder()?;
+        let (messages, count) = builder.prepare_centroid_fields(field, true).await?;
+        self.commit_centroid_change("add-fields", messages).await?;
+        Ok(count)
+    }
+
+    /// Remove the columns in `extra_fields`, retaining at least one scalar
+    /// column per affected range. Returns the number of retired scalar files.
+    pub async fn drop_fields(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder()?;
+        let (messages, count) = builder.prepare_centroid_fields(field, false).await?;
+        self.commit_centroid_change("drop-fields", messages).await?;
+        Ok(count)
+    }
+
+    async fn commit_centroid_change(
+        &self,
+        action: &str,
+        messages: Vec<CommitMessage>,
+    ) -> Result<()> {
         if !messages.is_empty() {
             TableCommit::new(
                 self.table.clone(),
-                format!("global-index-add-shards-{}", uuid::Uuid::new_v4()),
+                format!("global-index-{action}-{}", uuid::Uuid::new_v4()),
             )
             .commit(messages)
             .await?;
         }
-        Ok(count)
+        Ok(())
     }
 
     async fn prepare(&self) -> Result<PreparedBuild> {

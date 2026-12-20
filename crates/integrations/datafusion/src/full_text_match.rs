@@ -39,6 +39,7 @@ use paimon::table::Table;
 
 use crate::cow_target::CowTargetTable;
 use crate::full_text_search::FullTextSearchTableProvider;
+use crate::vector_search::{LateralVectorSearchTableProvider, VectorSearchTableProvider};
 use crate::{to_datafusion_error, PaimonTableProvider};
 
 const MATCHER_CACHE_SIZE: usize = 4;
@@ -382,6 +383,16 @@ fn source_table(provider: &dyn TableProvider) -> Option<&Table> {
             provider
                 .downcast_ref::<FullTextSearchTableProvider>()
                 .map(FullTextSearchTableProvider::table)
+        })
+        .or_else(|| {
+            provider
+                .downcast_ref::<VectorSearchTableProvider>()
+                .map(VectorSearchTableProvider::table)
+        })
+        .or_else(|| {
+            provider
+                .downcast_ref::<LateralVectorSearchTableProvider>()
+                .map(|provider| provider.inner().table())
         })
 }
 

@@ -350,6 +350,23 @@ async fn reads_and_extends_java_appended_centroid_shards_and_batch_bitmaps() {
         predicates.equal("tier", Datum::Int(9)).unwrap(),
     ]);
     assert_eq!(search(&table, "v", Some(rust), 1).await, [8]);
+
+    // Reuse the Java-written tier Bitmaps to populate Full Text across
+    // disjoint ranges, including the batch whose vector was deleted.
+    let fields = |json: &str| HashMap::from([("extra_fields".into(), json.into())]);
+    build.with_options(fields(r#"{"tag":"bitmap"}"#));
+    assert_eq!(build.drop_fields().await.unwrap(), 4);
+    build.with_options(fields(r#"{"tag":"full-text"}"#));
+    assert_eq!(build.add_fields().await.unwrap(), 4);
+    for (term, expected) in [
+        ("new", vec![]),
+        ("old", vec![2]),
+        ("separate", vec![7]),
+        ("rust", vec![8]),
+    ] {
+        let filter = predicates.match_any("tag", term).unwrap();
+        assert_eq!(search(&table, "v", Some(filter), 1).await, expected);
+    }
 }
 
 fn vectors(rows: impl IntoIterator<Item = Option<[f32; 2]>>) -> ArrayRef {
@@ -397,17 +414,26 @@ async fn build(
             .iter()
             .map(|(key, value)| ((*key).into(), (*value).into())),
     );
-    assert!(
-        table
-            .new_global_index_build_builder()
+    let mut build = table.new_global_index_build_builder();
+    build.with_index_column(column).with_index_type(kind);
+    if column == "v" {
+        // The all-null partition can only carry a vector router.
+        let p = PredicateBuilder::new(table.schema().fields());
+        let mut empty = table.new_global_index_build_builder();
+        let mut vector_only = options.clone();
+        vector_only.remove("extra_fields");
+        empty
             .with_index_column(column)
             .with_index_type(kind)
-            .with_options(options)
-            .execute()
-            .await
-            .unwrap()
-            > 0
-    );
+            .with_options(vector_only)
+            .with_partition_filter(p.equal("p", Datum::Int(1)).unwrap())
+            .unwrap();
+        assert_eq!(empty.execute().await.unwrap(), 1);
+        build
+            .with_partition_filter(p.equal("p", Datum::Int(0)).unwrap())
+            .unwrap();
+    }
+    assert!(build.with_options(options).execute().await.unwrap() > 0);
 }
 
 #[tokio::test]

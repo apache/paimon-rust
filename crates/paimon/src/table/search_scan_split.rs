@@ -119,8 +119,7 @@ pub(super) async fn global_search_splits(
                 normalize_queryable_global_index_type(&file.index_type).is_some()
                     // A later reader may supply a term filter on another column. The
                     // search column's own index is already attached as a ranking source.
-                    || (full_text
-                        && file.index_type.eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                    || (file.index_type.eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
                         && meta.index_field_id != field_id)
             })
         })
@@ -156,10 +155,7 @@ pub(super) async fn global_search_splits(
             let row_range = RowRange::new(from, to);
             SearchScanSplit::Index {
                 column: column.into(),
-                scalar_index_files: intersecting_scalar(
-                    std::slice::from_ref(&row_range),
-                    full_text,
-                ),
+                scalar_index_files: intersecting_scalar(std::slice::from_ref(&row_range), true),
                 row_range,
                 index_files: files.clone(),
             }
@@ -217,7 +213,11 @@ pub(super) async fn global_search_splits(
                 );
                 scalar_ranges = intersect_sorted_ranges(&scalar_ranges, &indexed);
             }
-            if grouped.values().flatten().any(Descriptor::has_bitmaps) {
+            if grouped
+                .values()
+                .flatten()
+                .any(Descriptor::has_scalar_fields)
+            {
                 scalar_prefilter_ranges = super::source::exclude_row_ranges(
                     &merge_row_ranges(scalar_ranges.clone()),
                     &merge_row_ranges(raw_ranges.clone()),
@@ -230,7 +230,7 @@ pub(super) async fn global_search_splits(
     if !raw_ranges.is_empty() {
         let mut populated_type = None;
         for file in grouped.values().flatten() {
-            if full_text || !super::centroid_index::Descriptor::is_empty_router(file)? {
+            if full_text || !Descriptor::is_router(file) {
                 populated_type = Some(file.index_type.clone());
                 break;
             }
@@ -271,7 +271,7 @@ fn invalid_source(message: impl Into<String>) -> crate::Error {
 /// and vector readers use the persisted global metadata instead.
 pub(super) fn global_entries_from_splits(
     splits: &[SearchScanSplit],
-    allow_full_text_prefilters: bool,
+    full_text_ranking: bool,
 ) -> crate::Result<Vec<IndexManifestEntry>> {
     let mut entries = Vec::new();
     let mut scalar_files = Vec::<IndexFileMeta>::new();
@@ -331,8 +331,7 @@ pub(super) fn global_entries_from_splits(
         };
         for file in scalar {
             let scalar_index = normalize_queryable_global_index_type(&file.index_type).is_some();
-            let text_index = allow_full_text_prefilters
-                && ranking.is_some_and(|(_, files)| !files.is_empty())
+            let text_index = ranking.is_some_and(|(_, files)| !files.is_empty())
                 && file
                     .index_type
                     .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE);
@@ -357,13 +356,16 @@ pub(super) fn global_entries_from_splits(
                 && ranking.is_some_and(|(range, files)| {
                     !range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
                         || files.iter().any(|ranked| {
-                            ranked.index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
-                                || ranked
-                                    .global_index_meta
-                                    .as_ref()
-                                    .is_some_and(|ranked_meta| {
-                                        ranked_meta.index_field_id == meta.index_field_id
-                                    })
+                            (if full_text_ranking {
+                                ranked.index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
+                            } else {
+                                !is_vindex_index_type(&ranked.index_type)
+                            }) || ranked
+                                .global_index_meta
+                                .as_ref()
+                                .is_some_and(|ranked_meta| {
+                                    ranked_meta.index_field_id == meta.index_field_id
+                                })
                         })
                 })
             {
@@ -560,6 +562,9 @@ mod tests {
         };
         let valid = split(vec![ranked.clone()], other_field.clone());
         assert!(VectorScanPlan::new(Some(snapshot()), vec![valid.clone()]).is_err());
+        let vector = split(vec![index_file("ivf-flat", 1, 1, 1)], other_field.clone());
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![vector.clone()]).is_ok());
+        assert!(FullTextScanPlan::new(Some(snapshot()), vec![vector]).is_err());
         let plan = FullTextScanPlan::new(Some(snapshot()), vec![valid]).unwrap();
         assert!(
             serde_json::from_value::<FullTextScanPlan>(serde_json::to_value(plan).unwrap()).is_ok()

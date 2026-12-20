@@ -37,7 +37,22 @@ const META_VERSION: u8 = 1;
 pub(super) enum Role {
     Router(usize),
     Shard(usize),
-    Bitmap(usize),
+    Scalar(i32, ScalarKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarKind {
+    Bitmap,
+    FullText,
+}
+
+impl ScalarKind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Bitmap => "bitmap",
+            Self::FullText => "full-text",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,11 +94,6 @@ fn manifest_range_size(meta: &GlobalIndexMeta) -> Result<i64> {
 }
 
 impl<'a> Descriptor<'a> {
-    pub(super) fn is_empty_router(file: &'a IndexFileMeta) -> Result<bool> {
-        Ok(Self::is_router(file)
-            && Self::parse(file)?.is_some_and(|descriptor| descriptor.role == Role::Router(0)))
-    }
-
     pub(super) fn is_wrapped(file: &IndexFileMeta) -> bool {
         Self::bytes(file).is_some()
     }
@@ -99,7 +109,7 @@ impl<'a> Descriptor<'a> {
         Self::bytes(file).is_some_and(|bytes| bytes.get(9) == Some(&b'R'))
     }
 
-    pub(super) fn has_bitmaps(file: &IndexFileMeta) -> bool {
+    pub(super) fn has_scalar_fields(file: &IndexFileMeta) -> bool {
         Self::is_wrapped(file)
             && file
                 .global_index_meta
@@ -138,7 +148,8 @@ impl<'a> Descriptor<'a> {
         let role = match bytes[9] {
             b'R' => Role::Router(count as usize),
             b'S' => Role::Shard(count as usize),
-            b'B' => Role::Bitmap(count as usize),
+            b'B' => Role::Scalar(count as i32, ScalarKind::Bitmap),
+            b'T' if !legacy => Role::Scalar(count as i32, ScalarKind::FullText),
             _ => return Err(invalid()),
         };
         let batch = if legacy {
@@ -169,13 +180,14 @@ impl<'a> Descriptor<'a> {
         let (role, count) = match self.role {
             Role::Router(count) => (b'R', count),
             Role::Shard(id) => (b'S', id),
-            Role::Bitmap(id) => (b'B', id),
+            Role::Scalar(id, ScalarKind::Bitmap) => (b'B', id as usize),
+            Role::Scalar(id, ScalarKind::FullText) => (b'T', id as usize),
         };
         let count =
             i32::try_from(count).map_err(|_| invalid("Centroid descriptor value is too large"))?;
         let (offset, size) = match (self.role, self.batch) {
             (Role::Router(_), None) => (0, 0),
-            (Role::Shard(_) | Role::Bitmap(_), Some(batch)) => (batch.offset, batch.size),
+            (Role::Shard(_) | Role::Scalar(..), Some(batch)) => (batch.offset, batch.size),
             _ => return Err(invalid("Invalid centroid descriptor batch")),
         };
         let payload = self.payload.unwrap_or_default();
@@ -219,6 +231,7 @@ pub(super) struct Generation<'a> {
     pub(super) router: &'a IndexManifestEntry,
     pub(super) descriptor: Descriptor<'a>,
     pub(super) batches: BTreeMap<BatchRange, Batch<'a>>,
+    pub(super) scalar_fields: BTreeMap<i32, ScalarKind>,
     pub(super) vector_count: u64,
     pub(super) files: Vec<&'a IndexManifestEntry>,
     legacy: bool,
@@ -228,8 +241,8 @@ pub(super) struct Generation<'a> {
 pub(super) struct Batch<'a> {
     pub(super) shards: BTreeMap<usize, &'a IndexManifestEntry>,
     pub(super) local_nlists: BTreeMap<usize, usize>,
-    pub(super) bitmaps: BTreeMap<i32, &'a IndexManifestEntry>,
-    pub(super) bitmap_schema_id: Option<i64>,
+    pub(super) scalars: BTreeMap<i32, &'a IndexManifestEntry>,
+    pub(super) scalar_schema_id: Option<i64>,
     pub(super) vector_count: u64,
 }
 
@@ -253,7 +266,7 @@ fn generation_key(entry: &IndexManifestEntry) -> GenerationKey<'_> {
     let file = &entry.index_file;
     let meta = file.global_index_meta.as_ref().unwrap();
     (
-        &entry.partition,
+        super::source::partition_key(&entry.partition),
         entry.bucket,
         &file.index_type,
         meta.index_field_id,
@@ -273,6 +286,44 @@ pub(super) fn check_complete_retirement(
                 "Cannot partially retire a complete centroid generation for '{}'",
                 generation.router.index_file.file_name
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Disjoint ranges can be committed concurrently. An append must agree with
+/// the current definition even if it does not overlap any retained range.
+pub(super) fn check_scalar_fields(
+    added: &[IndexManifestEntry],
+    retained: &[IndexManifestEntry],
+) -> Result<()> {
+    fn key(entry: &IndexManifestEntry) -> (&[u8], i32, &str, i32) {
+        let (partition, bucket, kind, field, ..) = generation_key(entry);
+        (partition, bucket, kind, field)
+    }
+    let mut definitions = BTreeMap::new();
+    for group in group(added)? {
+        if definitions
+            .get(&key(group.router))
+            .is_some_and(|fields| fields != &group.scalar_fields)
+        {
+            return Err(invalid(
+                "Conflicting centroid scalar fields in added ranges",
+            ));
+        }
+        definitions.insert(key(group.router), group.scalar_fields);
+    }
+    if definitions.is_empty() {
+        return Ok(());
+    }
+    for group in group(retained.iter().filter(|entry| {
+        Descriptor::is_wrapped(&entry.index_file) && definitions.contains_key(&key(entry))
+    }))? {
+        if definitions[&key(group.router)] != group.scalar_fields {
+            return Err(Error::CommitConflict {
+                message: "Conflicting centroid scalar fields. Retry against the latest snapshot."
+                    .into(),
+            });
         }
     }
     Ok(())
@@ -320,6 +371,7 @@ pub(super) fn group<'a>(
             let router_source = source_meta(meta)?;
             let has_local_nlist = stores_local_nlist(&router.index_file.index_type, metric);
             let extra = meta.extra_field_ids.as_deref().unwrap_or_default();
+            let mut scalar_fields = BTreeMap::new();
             if extra.contains(&meta.index_field_id)
                 || extra
                     .iter()
@@ -367,24 +419,29 @@ pub(super) fn group<'a>(
                             .checked_add(file.row_count as u64)
                             .ok_or_else(invalid)?;
                     }
-                    Role::Bitmap(id) => {
-                        let field = id as i32;
+                    Role::Scalar(field, kind) => {
                         let batch = batches.entry(desc.batch.unwrap()).or_default();
                         let schema_id = source.source_schema_id();
                         if !extra.contains(&field)
                             || file.file_size == 0
                             || schema_id < 0
-                            || batch.bitmap_schema_id.is_some_and(|id| id != schema_id)
-                            || batch.bitmaps.insert(field, *entry).is_some()
+                            || batch.scalar_schema_id.is_some_and(|id| id != schema_id)
+                            || batch.scalars.insert(field, *entry).is_some()
+                            || *scalar_fields.entry(field).or_insert(kind) != kind
                         {
                             return Err(invalid());
                         }
-                        batch.bitmap_schema_id = Some(schema_id);
+                        batch.scalar_schema_id = Some(schema_id);
                     }
                 }
             }
-            if router_count != 1 || (nlist == 0) != batches.is_empty() {
+            if router_count != 1 || (nlist == 0 && !batches.is_empty()) {
                 return Err(invalid());
+            }
+            // Older writers allowed all-null ranges to declare implicit Bitmaps.
+            // A vector-only range can also retain a trained router with no shards.
+            for &field in extra {
+                scalar_fields.entry(field).or_insert(ScalarKind::Bitmap);
             }
             let mut previous_end = 0;
             for (range, batch) in &batches {
@@ -393,9 +450,9 @@ pub(super) fn group<'a>(
                     || end > range_len
                     || batch.vector_count == 0
                     || batch.vector_count > range.size as u64
-                    || batch.bitmaps.len() != extra.len()
+                    || batch.scalars.len() != extra.len()
                     || batch
-                        .bitmaps
+                        .scalars
                         .values()
                         .any(|entry| entry.index_file.row_count as u64 != batch.vector_count)
                 {
@@ -408,6 +465,7 @@ pub(super) fn group<'a>(
                 descriptor,
                 vector_count: batches.values().map(|batch| batch.vector_count).sum(),
                 batches,
+                scalar_fields,
                 files: files.into_iter().map(|(entry, _)| entry).collect(),
                 legacy,
             })
@@ -461,10 +519,10 @@ impl Router {
     }
 }
 
-/// A colocated Bitmap is part of its primary vector index's identity.
+/// Colocated scalar files belong to their primary vector index.
 pub(super) fn index_identity_extra_fields(file: &IndexFileMeta) -> Option<&[i32]> {
     let meta = file.global_index_meta.as_ref()?;
-    if Descriptor::has_bitmaps(file) {
+    if Descriptor::has_scalar_fields(file) {
         None
     } else {
         meta.extra_field_ids.as_deref()
@@ -508,6 +566,13 @@ fn read_u32(bytes: &[u8], offset: usize, big_endian: bool) -> u32 {
     } else {
         u32::from_le_bytes(bytes)
     }
+}
+
+pub(super) fn no_vectors(meta: &GlobalIndexMeta) -> Error {
+    invalid(format!(
+        "Centroid scalar fields require at least one non-null vector in row-ID range [{}, {}]",
+        meta.row_range_start, meta.row_range_end
+    ))
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {

@@ -41,7 +41,7 @@ pub(super) async fn stale_centroid_groups(
     entries: &[IndexManifestEntry],
     field: &DataField,
 ) -> crate::Result<Vec<IndexManifestEntry>> {
-    // A vector-only range build counts Bitmap groups as indexed coverage.
+    // A vector-only range build counts scalar groups as indexed coverage.
     // Refresh requires the same set of indexed fields as the existing group.
     let groups = centroid_index::group(entries)?;
     let partitioned = !table.schema().partition_keys().is_empty();
@@ -221,7 +221,7 @@ fn centroid_source_ranges(group: &Generation<'_>) -> crate::Result<Vec<(RowRange
     let mut sources = Vec::with_capacity(group.batches.len());
     for (range, batch) in &group.batches {
         let range = range.row_range(meta)?;
-        let sources_in_batch = batch.shards.values().chain(batch.bitmaps.values());
+        let sources_in_batch = batch.shards.values().chain(batch.scalars.values());
         let mut earliest = i64::MAX;
         for entry in sources_in_batch {
             let source =
