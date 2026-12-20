@@ -114,6 +114,11 @@ impl<'a> TableRead<'a> {
         read_type: Vec<DataField>,
         data_predicates: Vec<Predicate>,
     ) -> Self {
+        let fields = table.schema().fields();
+        let data_predicates = data_predicates
+            .into_iter()
+            .map(|predicate| predicate.rebind_array_membership(fields))
+            .collect();
         if table.object_table().is_some() {
             Self {
                 kind: TableReadKind::Object(ObjectTableRead {

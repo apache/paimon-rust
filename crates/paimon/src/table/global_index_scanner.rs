@@ -612,7 +612,8 @@ impl GlobalIndexScanner {
             return Ok(None);
         };
         let exact = result.fully_evaluated
-            && self.is_exact_predicate(predicate, &result.evaluated_field_ids);
+            && (result.rows.is_empty()
+                || self.is_exact_predicate(predicate, &result.evaluated_field_ids));
         Ok(Some(IndexedPredicateMatches {
             ranges: result.rows.ranges,
             indexed_coverage: result.indexed_coverage,
@@ -642,7 +643,8 @@ impl GlobalIndexScanner {
             return Ok(None);
         };
         if !result.fully_evaluated
-            || !self.is_exact_predicate(predicate, &result.evaluated_field_ids)
+            || (!result.rows.is_empty()
+                && !self.is_exact_predicate(predicate, &result.evaluated_field_ids))
             || !result.candidate_ranges.is_empty()
             || !super::source::exclude_row_ranges(required_coverage, &result.indexed_coverage)
                 .is_empty()
