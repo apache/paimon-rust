@@ -56,6 +56,55 @@ pub use audit::AuditLogRead;
 pub(super) const MAX_MERGE_INPUT_STREAMS: usize = 256;
 const MAX_TOTAL_BLOB_READS: usize = 64;
 
+// DE aligns columns in small batches. Amortize downstream descriptor planning
+// across split boundaries without buffering resolved BLOB payloads.
+fn coalesce_descriptors(
+    mut input: ArrowRecordBatchStream,
+    target: usize,
+    max_bytes: usize,
+) -> ArrowRecordBatchStream {
+    fn flush(pending: &mut Vec<RecordBatch>) -> crate::Result<RecordBatch> {
+        if pending.len() == 1 {
+            return Ok(pending.pop().unwrap());
+        }
+        let schema = pending[0].schema();
+        arrow_select::concat::concat_batches(&schema, &std::mem::take(pending)).map_err(|err| {
+            crate::Error::DataInvalid {
+                message: format!("Failed to combine descriptor batches: {err}"),
+                source: None,
+            }
+        })
+    }
+
+    Box::pin(async_stream::try_stream! {
+        let mut pending = Vec::new();
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        while let Some(batch) = input.try_next().await? {
+            let size = batch.get_array_memory_size();
+            if !pending.is_empty() && (size > max_bytes - bytes || batch.num_rows() > target - rows) {
+                yield flush(&mut pending)?;
+                rows = 0;
+                bytes = 0;
+            }
+            if size >= max_bytes {
+                yield batch;
+                continue;
+            }
+            rows += batch.num_rows();
+            bytes += size;
+            pending.push(batch);
+            if rows >= target || bytes == max_bytes {
+                yield flush(&mut pending)?;
+                rows = 0;
+                bytes = 0;
+            }
+        }
+        if !pending.is_empty() {
+            yield flush(&mut pending)?;
+        }
+    })
+}
+
 fn reject_object_splits(splits: &[DataSplit]) -> crate::Result<()> {
     if splits.iter().any(|split| split.object_location().is_some()) {
         return Err(crate::Error::DataInvalid {
@@ -219,6 +268,11 @@ impl<'a> TableRead<'a> {
     /// The default is one worker. All workers share the same Parquet resource
     /// budget. Reads that resolve BLOB values before a finite limit remain
     /// sequential so unused payloads are never fetched speculatively.
+    ///
+    /// For filtered Data Evolution batch scans projecting BLOB descriptors,
+    /// `read.batch-size` above 1024 allows parallel workers' outputs to be
+    /// combined before delivery. This can delay the first batch. Scans with a
+    /// limit or shared resource context keep their original batch boundaries.
     pub fn with_parallelism(mut self, parallelism: usize) -> crate::Result<Self> {
         if parallelism == 0 {
             return Err(crate::Error::DataInvalid {
@@ -878,8 +932,28 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             budget
         };
+        // An explicit output size above the DE merge cap can be satisfied
+        // after filtering. Leave default reads and shared resource budgets alone.
+        let descriptor_target = if workers > 1
+            && !budget.has_resources()
+            && options.data_evolution_enabled()
+            && options.blob_as_descriptor()
+            && self
+                .read_type
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Blob(_)))
+            && !self.data_predicates.is_empty()
+            && !include_row_kind
+            && !self.update_read
+            && self.limit.is_none()
+            && !splits.iter().any(DataSplit::is_streaming)
+        {
+            options.read_batch_size()?
+        } else {
+            0
+        };
         let factory = self.execution_factory(include_row_kind, budget, workers);
-        Ok(match file_groups {
+        let stream = match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
                 groups,
                 ordered,
@@ -895,7 +969,14 @@ impl<'a> PaimonTableRead<'a> {
                 factory,
                 blob_output_budget,
             ),
-        })
+        };
+        Ok(
+            if descriptor_target > super::data_evolution_reader::MAX_MERGE_BATCH_ROWS {
+                coalesce_descriptors(stream, descriptor_target, 32 * 1024 * 1024)
+            } else {
+                stream
+            },
+        )
     }
 
     fn execution_factory(
@@ -3113,6 +3194,85 @@ fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    fn descriptors(values: &[Option<&str>]) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "desc",
+            Arc::new(StringArray::from(values.to_vec())) as ArrayRef,
+        )])
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn descriptor_coalescing_preserves_order_nulls_and_tail() {
+        let batches = [
+            descriptors(&[Some("a"), None]),
+            descriptors(&[Some("b"), Some("c")]),
+            descriptors(&[None]),
+        ];
+        let stream = stream::iter(batches.into_iter().map(Ok)).boxed();
+        let actual: Vec<_> = coalesce_descriptors(stream, 4, usize::MAX)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            [
+                descriptors(&[Some("a"), None, Some("b"), Some("c")]),
+                descriptors(&[None])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn descriptor_coalescing_keeps_whole_batches_under_the_row_cap() {
+        let batch = descriptors(&[Some("a"), Some("b")]);
+        let batches = [batch.clone(), batch];
+        let stream = stream::iter(batches.clone().into_iter().map(Ok)).boxed();
+        let actual: Vec<_> = coalesce_descriptors(stream, 3, usize::MAX)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(actual, batches);
+    }
+
+    #[tokio::test]
+    async fn descriptor_coalescing_flushes_before_byte_limit_and_passes_large_batches() {
+        let small = descriptors(&[Some("a")]);
+        let large = descriptors(&[Some(&"x".repeat(4096))]);
+        let budget = small.get_array_memory_size() * 2 - 1;
+        assert!(large.get_array_memory_size() > budget);
+        let batches = [small.clone(), small.clone(), large, small];
+        let stream = stream::iter(batches.clone().into_iter().map(Ok)).boxed();
+        let actual: Vec<_> = coalesce_descriptors(stream, 10, budget)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(actual, batches);
+    }
+
+    #[tokio::test]
+    async fn descriptor_coalescing_stops_at_target_and_propagates_errors() {
+        let input = stream::iter([
+            Ok(descriptors(&[Some("a")])),
+            Err(crate::Error::DataInvalid {
+                message: "read failed".into(),
+                source: None,
+            }),
+        ])
+        .boxed();
+        let mut output = coalesce_descriptors(input, 1, usize::MAX);
+        assert_eq!(
+            output.try_next().await.unwrap().unwrap(),
+            descriptors(&[Some("a")])
+        );
+        assert!(output
+            .try_next()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("read failed"));
+    }
 
     #[test]
     fn explicit_blob_limit_is_divided_even_when_it_matches_the_default() {

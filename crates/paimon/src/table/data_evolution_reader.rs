@@ -88,6 +88,8 @@ pub(super) fn is_raw_convertible(files: &[DataFileMeta]) -> bool {
     true
 }
 
+pub(super) const MAX_MERGE_BATCH_ROWS: usize = 1024;
+
 /// Split a reader input into independently readable row-id groups.
 ///
 /// Native chunk shuffle can deliberately combine several disjoint groups in
@@ -1353,7 +1355,9 @@ impl DataEvolutionReader {
         let anchor_deletion_vector = anchor_deletion_vector.clone();
         // Match the input cap so a LIMIT cannot resolve payloads for rows that
         // are only going to be discarded from the merge output.
-        let merge_batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
+        let merge_batch_size = batch_size
+            .unwrap_or(MAX_MERGE_BATCH_ROWS)
+            .clamp(1, MAX_MERGE_BATCH_ROWS);
         let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
 
         Ok(try_stream! {
@@ -2297,7 +2301,9 @@ fn open_source_stream(
         } => {
             let schema = crate::arrow::build_target_arrow_schema(read_fields)?;
             let mut values = update_sequences(updates.clone(), range.clone(), row_ranges);
-            let batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
+            let batch_size = batch_size
+                .unwrap_or(MAX_MERGE_BATCH_ROWS)
+                .clamp(1, MAX_MERGE_BATCH_ROWS);
             Ok(try_stream! {
                 loop {
                     let batch = values.by_ref().take(batch_size).collect::<crate::Result<Vec<_>>>()?;
