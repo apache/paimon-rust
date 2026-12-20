@@ -830,7 +830,10 @@ impl<'a> PaimonTableRead<'a> {
 
     /// Clone split metadata only if at least one split is rejected. Authorization
     /// must be checked against the original list before calling this method.
-    fn matching_splits<'s>(&self, splits: &'s [DataSplit]) -> crate::Result<Cow<'s, [DataSplit]>> {
+    pub(super) fn matching_splits<'s>(
+        &self,
+        splits: &'s [DataSplit],
+    ) -> crate::Result<Cow<'s, [DataSplit]>> {
         let Some(predicate) = &self.partition_predicate else {
             return Ok(Cow::Borrowed(splits));
         };
@@ -1200,6 +1203,7 @@ impl<'a> PaimonTableRead<'a> {
                 read_type: self.read_type.clone(),
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
+                partition_fields: self.table.schema.partition_fields(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
                 delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,
@@ -2010,6 +2014,7 @@ impl<'a> PaimonTableRead<'a> {
                 read_type: self.read_type().to_vec(),
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
+                partition_fields: self.table.schema.partition_fields(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
                 delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,

@@ -115,6 +115,7 @@ impl<'a> AuditLogRead<'a> {
         let physical_stream = if has_primary_keys {
             let core_options = read.table.schema().core_options();
             let merge_engine = core_options.merge_engine()?;
+            let data_splits = read.matching_splits(data_splits)?;
             let (raw_splits, merge_splits): (Vec<_>, Vec<_>) = data_splits
                 .iter()
                 .cloned()
@@ -129,6 +130,7 @@ impl<'a> AuditLogRead<'a> {
                 read_type.clone(),
                 read.data_predicates.clone(),
             )
+            .with_partition_fields(read.table.schema().partition_fields())
             .with_file_index_read_enabled(core_options.file_index_read_enabled())
             .with_batch_size(Some(core_options.read_batch_size()?))
             .with_parquet_read_budget(Some(Arc::clone(&parquet_read_budget)))
@@ -145,6 +147,7 @@ impl<'a> AuditLogRead<'a> {
                     read_type,
                     predicates: read.data_predicates.clone(),
                     primary_keys: read.table.schema.trimmed_primary_keys(),
+                    partition_fields: read.table.schema.partition_fields(),
                     table_primary_keys: read.table.schema.primary_keys().to_vec(),
                     delete_not_null_fields: read.table.delete_not_null_fields()?,
                     merge_engine,
