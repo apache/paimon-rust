@@ -786,20 +786,7 @@ impl GlobalIndexScanner {
         let Some(entries) = self.entries_for_field(field_id) else {
             return Ok(None);
         };
-        let DataType::Array(projected) = child.data_type() else {
-            return Ok(None);
-        };
-        let current = self
-            .schema_fields
-            .iter()
-            .find(|field| field.id() == field_id)
-            .and_then(|root| crate::spec::array_child(root, child.id()));
-        if !current.is_some_and(|field| {
-            field
-                .data_type()
-                .equals_ignore_nullable(projected.element_type())
-        }) || (op == PredicateOperator::ArrayContainsAll && literals.is_empty())
-        {
+        if op == PredicateOperator::ArrayContainsAll && literals.is_empty() {
             return Ok(None);
         }
         let Some((binary, keys)) = array_child_keys(child, op, literals) else {

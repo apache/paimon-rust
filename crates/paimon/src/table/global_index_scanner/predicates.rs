@@ -82,8 +82,7 @@ fn null_check_field(
                 && matches!(root.data_type(), DataType::Array(_))
                 && (*op == PredicateOperator::IsNotNull || is_multivalue_predicate(*op)) =>
         {
-            // A projected array has its parent's nullability. Its saved name
-            // may have been reused by a different column after a rename.
+            // A projected array has its parent's nullability.
             Some((root.id(), *op))
         }
         _ => None,

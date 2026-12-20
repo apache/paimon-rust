@@ -17,8 +17,8 @@
 
 //! Read builder for Java-compatible `type=format-table` metadata.
 
-use super::bucket_filter::extract_predicate_for_keys;
 use super::partition_filter::PartitionFilter;
+use super::read_builder::split_scan_predicates;
 use super::read_builder::{resolve_projected_fields, validate_projection_possible};
 use super::table_read::configured_parquet_read_budget;
 use super::{Table, TableRead, TableScan};
@@ -89,7 +89,7 @@ impl<'a> FormatReadBuilder<'a> {
     }
 
     pub(crate) fn with_filter(&mut self, filter: Predicate) -> &mut Self {
-        self.filter = Some(filter.rebind_array_membership(self.table.schema().fields()));
+        self.filter = Some(filter);
         self
     }
 
@@ -118,15 +118,13 @@ impl<'a> FormatReadBuilder<'a> {
     }
 
     pub(crate) fn new_scan(&self) -> TableScan<'a> {
-        let schema = self.table.schema();
         let partition_filter = self
             .filter
             .as_ref()
-            .filter(|_| !schema.core_options().query_auth_enabled())
-            .and_then(|filter| {
-                extract_predicate_for_keys(filter, schema.fields(), schema.partition_keys())
-            })
-            .map(|pred| PartitionFilter::from_predicate(pred, &schema.partition_fields()));
+            .and_then(|filter| split_scan_predicates(self.table, filter.clone()).0)
+            .map(|pred| {
+                PartitionFilter::from_predicate(pred, &self.table.schema().partition_fields())
+            });
         TableScan::new(
             self.table,
             partition_filter,

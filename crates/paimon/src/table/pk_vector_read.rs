@@ -699,10 +699,9 @@ pub(super) async fn filtered_row_ranges(
             // and evaluate against the materialized partition column (partition
             // columns are physically present in primary-key data files), so there
             // is no missing-column case to reject.
-            let fields = table.schema().fields();
-            let (_, data_predicates) = split_partition_and_data_predicates(
-                filter.clone().rebind_array_membership(fields),
-                fields,
+            let (_partition_predicate, data_predicates) = split_partition_and_data_predicates(
+                filter.clone(),
+                table.schema().fields(),
                 table.schema().partition_keys(),
             );
             if data_predicates.is_empty() {

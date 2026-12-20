@@ -77,9 +77,7 @@ impl<'a> FormatTableRead<'a> {
     }
 
     pub(crate) fn with_filter(mut self, filter: Predicate) -> Self {
-        self.predicates = filter
-            .rebind_array_membership(self.table.schema().fields())
-            .split_and();
+        self.predicates = filter.split_and();
         self
     }
 

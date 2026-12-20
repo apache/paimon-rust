@@ -95,8 +95,10 @@ pub(super) fn array_child_keys(
         ) {
             return None;
         }
-        if crate::spec::impossible_array_literal(&value, ty)
-            || !normalize_key_literal(&mut value, ty)
+        // Check precision after rescaling the literal to the column's scale.
+        if !normalize_key_literal(&mut value, ty)
+            || matches!(value, Datum::Decimal { unscaled, precision, .. }
+                if unscaled.unsigned_abs() >= 10u128.pow(precision))
         {
             impossible = true;
             continue;

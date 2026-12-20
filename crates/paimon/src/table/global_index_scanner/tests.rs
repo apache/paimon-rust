@@ -2587,68 +2587,80 @@ async fn array_row_entries<T: Copy, const N: usize>(
 }
 
 #[tokio::test]
-async fn array_row_saved_predicates_use_rebuilt_widened_keys() -> Result<()> {
+async fn array_row_current_predicates_filter_old_and_new_files_after_widening() -> Result<()> {
     use crate::spec::{
-        ArrayType, BigIntType, BinaryRow, DataEvolutionIndexSourceMeta, IntType, PredicateBuilder,
-        RowType, Schema, TableSchema,
+        BigIntType, BinaryRow, DataEvolutionIndexSourceMeta, IntType, PredicateBuilder, Schema,
+        SchemaChange, TableSchema,
     };
-    use crate::table::{CommitMessage, Table, TableCommit, TableRead, TableWrite};
+    use crate::table::{CommitMessage, Table, TableCommit, TableWrite};
+    use arrow_array::{cast::AsArray, types::Int32Type};
     use futures::TryStreamExt;
 
-    let schema = |key_type| {
-        Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .column(
-                "items",
-                DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
-                    DataField::new(2, "key".into(), key_type),
-                ])))),
-            )
-            .option("bucket", "-1")
-            .option("row-tracking.enabled", "true")
-            .option("data-evolution.enabled", "true")
-            .option("global-index.enabled", "true")
-            .build()
+    async fn append(table: &Table, user: &str, rows: &str) -> Result<()> {
+        let schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
+        let batch = arrow_json::ReaderBuilder::new(schema)
+            .build(std::io::Cursor::new(rows))
             .unwrap()
-    };
-    let old_schema = schema(DataType::Int(IntType::new()));
-    let b = PredicateBuilder::new(old_schema.fields());
-    let key = b.nested_field("items", &["key"])?;
-    let filters = [
-        b.array_contains(&key, Datum::Int(1))?,
-        b.arrays_overlap(&key, vec![Datum::Int(1), Datum::Int(2)])?,
-        b.array_contains_all(&key, vec![Datum::Int(1)])?,
-    ];
-    let table = Table::new(
-        crate::io::FileIOBuilder::new("memory").build().unwrap(),
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut write = TableWrite::new(table, user.into())?;
+        write.write_arrow_batch(&batch).await?;
+        TableCommit::new(table.clone(), user.into())
+            .commit(write.prepare_commit().await?)
+            .await?;
+        Ok(())
+    }
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("items", array_row_type())
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .build()?;
+    let old = Table::new(
+        crate::io::FileIOBuilder::new("memory").build()?,
         crate::catalog::Identifier::new("default", "items"),
         "memory:/array-row-widened-index".into(),
-        TableSchema::new(1, &schema(DataType::BigInt(BigIntType::new()))),
+        TableSchema::new(0, &schema),
         None,
     );
-    let json = r#"
-        {"id":0,"items":[{"key":1}]}
-        {"id":1,"items":[]}
-        {"id":2,"items":[{"key":1}]}
-        {"id":3,"items":[{"key":2147483648}]}
-    "#;
-    let arrow_schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
-    let batch = arrow_json::ReaderBuilder::new(arrow_schema)
-        .build(std::io::Cursor::new(json))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    let mut write = TableWrite::new(&table, "data".into())?;
-    write.write_arrow_batch(&batch).await?;
-    TableCommit::new(table.clone(), "data".into())
-        .commit(write.prepare_commit().await?)
+    old.file_io()
+        .new_output(&old.schema_manager().schema_path(0))?
+        .write(serde_json::to_vec(old.schema()).unwrap().into())
         .await?;
+    append(
+        &old,
+        "old",
+        r#"{"id":0,"items":[{"a":2,"b":1}]}
+           {"id":1,"items":[{"a":1,"b":null}]}"#,
+    )
+    .await?;
 
+    // The surviving child changes name, position and type but retains field ID 3.
+    let path = |name: &str| vec!["items".into(), "element".into(), name.into()];
+    let schema = old.schema().apply_changes(vec![
+        SchemaChange::DropColumn {
+            field_names: path("a"),
+        },
+        SchemaChange::RenameColumn {
+            field_names: path("b"),
+            new_name: "key".into(),
+        },
+        SchemaChange::UpdateColumnType {
+            field_names: path("key"),
+            new_data_type: DataType::BigInt(BigIntType::new()),
+            keep_nullability: true,
+        },
+    ])?;
+    let table = old.copy_with_resolved_schema(schema, "main")?;
+
+    // Only the old file is covered by the rebuilt BIGINT index.
     let entries = array_row_entries(
         table.file_io(),
         table.location(),
-        &[(2, 0, &[1])],
+        &[(3, 0, &[1])],
         i64::to_le_bytes,
     )
     .await;
@@ -2656,13 +2668,30 @@ async fn array_row_saved_predicates_use_rebuilt_widened_keys() -> Result<()> {
     for entry in entries {
         let mut file = entry.index_file;
         file.row_count = 2;
-        file.global_index_meta.as_mut().unwrap().source_meta =
-            Some(DataEvolutionIndexSourceMeta::new_with_schema_id(1, 1)?.serialize());
+        file.global_index_meta.as_mut().unwrap().source_meta = Some(
+            DataEvolutionIndexSourceMeta::new_with_schema_id(1, table.schema().id())?.serialize(),
+        );
         message.new_index_files.push(file);
     }
     TableCommit::new(table.clone(), "index".into())
         .commit(vec![message])
         .await?;
+    append(
+        &table,
+        "new",
+        r#"{"id":2,"items":[{"key":1}]}
+           {"id":3,"items":[{"key":2147483648}]}"#,
+    )
+    .await?;
+
+    let b = PredicateBuilder::new(table.schema().fields());
+    assert!(b.nested_field("items", &["a"]).is_err());
+    let key = b.nested_field("items", &["key"])?;
+    let filters = [
+        b.array_contains(&key, Datum::Long(1))?,
+        b.arrays_overlap(&key, vec![Datum::Long(1), Datum::Long(3)])?,
+        b.array_contains_all(&key, vec![Datum::Long(1)])?,
+    ];
     for mode in ["fast", "full", "detail"] {
         let table = table.copy_with_options(HashMap::from([(
             "scalar-index.search-mode".into(),
@@ -2670,53 +2699,22 @@ async fn array_row_saved_predicates_use_rebuilt_widened_keys() -> Result<()> {
         )]));
         for filter in &filters {
             let mut read = table.new_read_builder();
-            let saved = serde_json::to_string(filter).unwrap();
-            let restored: Predicate = serde_json::from_str(&saved).unwrap();
-            read.with_filter(restored.clone());
+            read.with_projection(&["id"])?.with_filter(filter.clone());
             let plan = read.new_scan().plan().await?;
-            let direct = TableRead::new(&table, table.schema().fields().to_vec(), vec![restored]);
+            let mut batches = read.new_read()?.to_arrow(plan.splits())?;
+            let mut ids = Vec::new();
+            while let Some(batch) = batches.try_next().await? {
+                ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            ids.sort_unstable();
             let expected = if mode == "fast" {
                 &[0][..]
             } else {
                 &[0, 2][..]
             };
-            for (entry, reader) in [("builder", read.new_read()?), ("constructor", direct)] {
-                let batches = reader
-                    .to_arrow(plan.splits())?
-                    .try_collect::<Vec<_>>()
-                    .await?;
-                let ids: Vec<_> = batches
-                    .iter()
-                    .flat_map(|batch| {
-                        batch
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<arrow_array::Int32Array>()
-                            .unwrap()
-                            .values()
-                            .iter()
-                            .copied()
-                    })
-                    .collect();
-                assert_eq!(ids, expected, "{entry}, {mode}: {filter:?}");
-            }
+            assert_eq!(ids, expected, "{mode}: {filter:?}");
         }
     }
-    let double_schema = schema(DataType::Double(crate::spec::DoubleType::new()));
-    let b = PredicateBuilder::new(double_schema.fields());
-    let filter = b.array_contains(b.nested_field("items", &["key"])?, Datum::Double(1.0))?;
-    let mut read = table.new_read_builder();
-    read.with_filter(filter);
-    let plan = read.new_scan().plan().await?;
-    let error = read
-        .new_read()?
-        .to_arrow(plan.splits())?
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("Cannot safely remap array field literals"));
     Ok(())
 }
 
@@ -2744,23 +2742,32 @@ async fn array_row_decimal_overlap_keeps_covered_matches() {
     let b = PredicateBuilder::new(&fields);
     let child = b.nested_field("items", &["amount"]).unwrap();
     let one = Datum::Decimal {
-        unscaled: 100,
+        unscaled: 10,
         precision: 8,
-        scale: 2,
+        scale: 1,
     };
     let impossible = Datum::Decimal {
         unscaled: 1001,
         precision: 8,
         scale: 3,
     };
+    let overflow = Datum::Decimal {
+        unscaled: 1_000_000,
+        precision: 7,
+        scale: 0,
+    };
     let overlap = b
-        .arrays_overlap(&child, vec![one.clone(), impossible.clone()])
+        .arrays_overlap(
+            &child,
+            vec![one.clone(), impossible.clone(), overflow.clone()],
+        )
         .unwrap();
     let result = scanner.evaluate(&overlap).await.unwrap().unwrap();
     assert_eq!(result.rows.ranges, [RowRange::new(0, 0)]);
     assert_eq!(result.indexed_coverage, [RowRange::new(0, 1)]);
     for impossible_filter in [
         b.array_contains(&child, impossible.clone()).unwrap(),
+        b.array_contains(&child, overflow).unwrap(),
         b.array_contains_all(&child, vec![one, impossible]).unwrap(),
     ] {
         let result = scanner.evaluate(&impossible_filter).await.unwrap().unwrap();
@@ -3150,34 +3157,15 @@ fn redundant_not_null_checks_follow_nested_and_or_requirements() {
     ];
     prune_redundant_not_null(&mut children, &fields);
     assert_eq!(children, [membership]);
-}
 
-#[tokio::test]
-async fn saved_array_null_check_survives_reuse_of_its_column_name() {
-    use crate::spec::{IntType, PredicateBuilder};
-
-    let old = [DataField::new(1, "items".into(), array_row_type())];
-    let pb = PredicateBuilder::new(&old);
-    let saved = pb
-        .is_not_null(pb.nested_field("items", &["a"]).unwrap())
-        .unwrap();
-    let fields = [
-        old[0].clone().with_name("archive".into()),
-        DataField::new(4, "items".into(), DataType::Int(IntType::new())),
+    // A different column can reuse the name of a projected array after a rename.
+    let renamed = [
+        fields[0].clone().with_name("archive".into()),
+        fields[1].clone().with_name("items".into()),
     ];
-    let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
-    let meta = BTreeIndexMeta::new(Some(le_int_key(0)), Some(le_int_key(198)), false);
-    let entries = [make_global_index_entry(&file, 4, 0, 99, &meta)];
-    let scanner = GlobalIndexScanner::create(&io, &path, 1, i64::MAX, i64::MAX, &entries, &fields)
-        .unwrap()
-        .unwrap();
-    let filter = Predicate::and(vec![saved, int_eq("items", 1, 50)]);
-    // The BTree knows nothing about the nullability of the original array.
-    assert!(scanner
-        .matching_exact_ranges(&filter, &[RowRange::new(0, 99)])
-        .await
-        .unwrap()
-        .is_none());
+    let mut children = vec![builder.is_not_null(&a).unwrap(), int_eq("items", 1, 50)];
+    prune_redundant_not_null(&mut children, &renamed);
+    assert_eq!(children.len(), 2);
 }
 
 #[tokio::test]

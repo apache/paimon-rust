@@ -32,8 +32,6 @@ use std::cmp::Ordering;
 
 mod field_ref;
 pub use field_ref::{FieldRef, PredicateField};
-mod array_membership;
-pub(crate) use array_membership::{array_child, impossible_array_literal};
 
 #[cfg(test)]
 #[path = "predicate/field_ref_tests.rs"]

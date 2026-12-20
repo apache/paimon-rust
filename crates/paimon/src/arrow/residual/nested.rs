@@ -49,27 +49,6 @@ pub(super) fn evaluate(
         .iter()
         .chain(file_fields)
         .find(|f| f.id() == root.id());
-    if let (Some(source), DataType::Array(projected)) = (source, leaf.data_type()) {
-        if !literals.is_empty()
-            && matches!(
-                op,
-                PredicateOperator::ArrayContains
-                    | PredicateOperator::ArraysOverlap
-                    | PredicateOperator::ArrayContainsAll
-            )
-            && crate::spec::array_child(source, leaf.id()).is_some_and(|child| {
-                !child
-                    .data_type()
-                    .equals_ignore_nullable(projected.element_type())
-            })
-        {
-            return Err(invalid(format!(
-                "Cannot safely remap array field literals for '{}.{}'",
-                source.name(),
-                leaf.name()
-            )));
-        }
-    }
     let position = batch
         .schema()
         .fields()

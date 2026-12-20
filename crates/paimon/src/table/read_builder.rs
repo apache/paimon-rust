@@ -64,7 +64,6 @@ pub(super) fn split_scan_predicates(
     table: &Table,
     filter: Predicate,
 ) -> (Option<Predicate>, Vec<Predicate>) {
-    let filter = filter.rebind_array_membership(table.schema().fields());
     let partition_keys = table.schema().partition_keys();
     // Auth rules may mask partition keys; retain the full read predicate.
     if partition_keys.is_empty() || table.schema().core_options().query_auth_enabled() {
