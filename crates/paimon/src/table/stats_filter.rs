@@ -28,7 +28,7 @@ use crate::spec::{
     extract_datum, is_row_tracking_column, BinaryRow, DataField, DataFileMeta, DataType, Datum,
     Predicate,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -314,40 +314,6 @@ async fn resolve_stats_schema(
     resolved
 }
 
-/// Partition values absent from every physical provider come from the split,
-/// not from NULL-filled data columns. File statistics cannot evaluate them;
-/// retain these candidates for the reader's exact filter after restoration.
-fn predicates_reference_unwritten_partitions<'a>(
-    predicates: &[Predicate],
-    table_fields: &[DataField],
-    partition_fields: &[DataField],
-    files: impl IntoIterator<Item = (&'a DataFileMeta, &'a [DataField])>,
-) -> bool {
-    let mut referenced = HashSet::new();
-    for predicate in predicates {
-        predicate.collect_leaf_field_indices(&mut referenced);
-    }
-    let mut missing: HashSet<_> = referenced
-        .into_iter()
-        .filter_map(|index| {
-            let field = table_fields.get(index)?;
-            partition_fields
-                .iter()
-                .any(|partition| partition.id() == field.id())
-                .then_some(field.id())
-        })
-        .collect();
-    for (file, fields) in files {
-        let columns = file_data_columns(file, fields);
-        missing.retain(|id| {
-            !fields
-                .iter()
-                .any(|field| field.id() == *id && columns.contains(&field.name()))
-        });
-    }
-    !missing.is_empty()
-}
-
 /// Check file statistics using data-column conjuncts supplied by the caller.
 pub(super) async fn data_file_matches_predicates_for_table(
     table: &Table,
@@ -431,17 +397,6 @@ pub(super) async fn data_evolution_group_matches_predicates_for_table(
             return true;
         };
         schemas.push(schema);
-    }
-    if predicates_reference_unwritten_partitions(
-        predicates,
-        table.schema().fields(),
-        &table.schema().partition_fields(),
-        group
-            .iter()
-            .zip(&schemas)
-            .map(|(file, schema)| (file, schema.file_fields.as_slice())),
-    ) {
-        return true;
     }
     data_evolution_group_matches_resolved_predicates(
         group,

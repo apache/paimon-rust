@@ -22,59 +22,10 @@
 use crate::predicate_stats::data_leaf_may_match;
 use crate::spec::{
     eval_row, extract_datum, field_idx_to_partition_idx, BinaryRow, BinaryRowBuilder, DataField,
-    Datum, ManifestFileMeta, Predicate, PredicateBuilder, PredicateOperator, TableSchema,
+    Datum, ManifestFileMeta, Predicate, PredicateBuilder, PredicateOperator,
 };
 use crate::table::stats_filter::FileStatsRows;
 use std::collections::HashSet;
-
-/// A KV writer can aggregate non-key partition columns. A nullable key
-/// can also be a sequence field, whose last_value is cleared on retract.
-/// Session overrides are not persisted in the file schema.
-pub(super) fn may_materialize_partition(field: &DataField, primary_keys: &[String]) -> bool {
-    !primary_keys.is_empty()
-        && (field.data_type().is_nullable() || !primary_keys.iter().any(|key| key == field.name()))
-}
-
-pub(super) fn row_partition_mapping(
-    schema: &TableSchema,
-    fields: &[DataField],
-) -> Vec<Option<usize>> {
-    let mut mapping = field_idx_to_partition_idx(fields, schema.partition_keys());
-    for (field, index) in fields.iter().zip(&mut mapping) {
-        // A reader can consume independently planned splits. Keep the residual.
-        if index.is_some() && may_materialize_partition(field, schema.primary_keys()) {
-            *index = None;
-        }
-    }
-    mapping
-}
-
-/// File bounds can prove that every row agrees with the selected partition
-/// columns. Missing statistics or a different field type prove nothing.
-pub(super) fn file_matches_partition(
-    entry: &crate::spec::ManifestEntry,
-    schema: &TableSchema,
-    fields: &[(usize, &DataField)],
-) -> bool {
-    let Ok(row) = BinaryRow::from_serialized_bytes(entry.partition()) else {
-        return false;
-    };
-    let file = entry.file();
-    fields.iter().all(|(index, field)| {
-        let Some(bounds) = file.value_stats_for_field(schema.id(), schema.fields(), field) else {
-            return false;
-        };
-        match extract_datum(&row, *index, field.data_type()) {
-            Ok(Some(value)) => {
-                bounds.null_count == Some(0)
-                    && bounds.min_value.as_ref() == Some(&value)
-                    && bounds.max_value.as_ref() == Some(&value)
-            }
-            Ok(None) => bounds.null_count == Some(file.row_count),
-            Err(_) => false,
-        }
-    })
-}
 
 /// Explicit partition filters use table-field indices and must not contain data predicates.
 pub(super) fn validate_partition_filter(

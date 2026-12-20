@@ -453,33 +453,7 @@ impl Scan for PkVectorScan {
         // surviving candidate downstream.
         let mut read_builder = self.table.new_read_builder();
         if let Some(filter) = &self.filter {
-            let schema = self.table.schema();
-            if schema.partition_keys().is_empty() {
-                read_builder.with_filter(filter.clone());
-            } else {
-                // Search selects physical partitions before ANN. Both builder
-                // methods accept table indices, including reordered keys.
-                let mapping = schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        schema
-                            .partition_keys()
-                            .iter()
-                            .any(|key| key == field.name())
-                            .then_some(index)
-                    })
-                    .collect::<Vec<_>>();
-                let (partition, data) = super::bucket_filter::split_mapped_partition_predicates(
-                    filter.clone(),
-                    &mapping,
-                );
-                read_builder.with_partition_filter(partition)?;
-                if !data.is_empty() {
-                    read_builder.with_filter(Predicate::and(data));
-                }
-            }
+            read_builder.with_filter(filter.clone());
         }
         let Some((snapshot, data_splits)) =
             read_builder.new_scan().plan_for_pk_search("vector").await?

@@ -23,7 +23,7 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{ScalarValue, SplitPoint};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning};
-use paimon::spec::{BinaryRow, DataField};
+use paimon::spec::{BinaryRow, DataField, MergeEngine};
 use paimon::table::Table;
 use paimon::DataSplit;
 
@@ -54,11 +54,15 @@ pub(super) fn range_partitioned_splits(
         return None;
     }
 
-    // A writer may have aggregated a non-key partition column or cleared
-    // a nullable sequence key on retract, even through session overrides.
+    // File readers restore split values before merging. A read-time merge
+    // can still aggregate a non-key column or clear a nullable sequence key.
     let primary_keys = table.schema().primary_keys();
     if !options.is_format_table()
         && !primary_keys.is_empty()
+        && matches!(
+            options.merge_engine().ok()?,
+            MergeEngine::Aggregation | MergeEngine::PartialUpdate
+        )
         && fields.iter().any(|field| {
             field.data_type().is_nullable() || !primary_keys.iter().any(|key| key == field.name())
         })

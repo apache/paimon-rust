@@ -563,9 +563,15 @@ impl DataEvolutionReader {
                 && filter_before_blob_resolution;
             // A bitmap selection preserves physical positions, including when
             // `_ROW_ID` needs attaching before the residual predicate runs.
-            let read_file_index = !self.predicates.is_empty()
-                && filter_before_blob_resolution
-                && CoreOptions::new(&self.table_options).file_index_read_enabled();
+            let file_index_predicates = if filter_before_blob_resolution
+                && CoreOptions::new(&self.table_options).file_index_read_enabled()
+            {
+                super::bucket_filter::exclude_partition_conjuncts(
+                    &self.predicates, &self.table_fields, &self.partition_fields,
+                )
+            } else {
+                Vec::new()
+            };
             // A managed BLOB file fetches payloads as its batch is decoded.
             // Keep batches small and restrict predicate-free file selections
             // to the remaining output quota below.
@@ -583,7 +589,7 @@ impl DataEvolutionReader {
                     Vec::new()
                 },
             )
-            .with_partition_fields(self.partition_fields.clone(), false)
+            .with_partition_fields(self.partition_fields.clone())
             .with_batch_size(batch_size)
             .with_blob_parallelism(self.blob_parallelism)
             .with_parquet_read_budget(self.parquet_read_budget.clone())
@@ -637,14 +643,14 @@ impl DataEvolutionReader {
                             let requested_row_ranges = if has_row_id { row_ranges.clone() } else { None };
                             let mut effective_row_ranges = requested_row_ranges.clone();
                             let mut has_bitmap_selection = false;
-                            if read_file_index {
+                            if !file_index_predicates.is_empty() {
                                 match evaluate_file_index(
                                     &self.file_io,
                                     split.bucket_path(),
                                     &file_meta,
                                     &self.table_fields,
                                     data_fields.as_deref().unwrap_or(&self.table_fields),
-                                    &self.predicates,
+                                    &file_index_predicates,
                                 ).await? {
                                     FileIndexResult::Skip => continue,
                                     FileIndexResult::Selection(selection) => {
@@ -767,7 +773,7 @@ impl DataEvolutionReader {
                         let prepared_group = PreparedMergeGroup::new(files)?;
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
-                        if read_file_index {
+                        if !file_index_predicates.is_empty() {
                             match self.evaluate_group_file_indexes(&split, &prepared_group).await? {
                                 FileIndexResult::Skip => continue,
                                 FileIndexResult::Selection(selection) => {
@@ -1229,6 +1235,7 @@ impl DataEvolutionReader {
             &self.wide_file_read_type,
             &inline,
             SourcePlanReadContext {
+                partition_fields: &self.partition_fields,
                 table_fields: &self.table_fields,
                 read_row_id: self.row_id_index.is_some(),
                 row_ranges,
@@ -2764,9 +2771,9 @@ struct SourcePlan {
 }
 
 /// Logical inputs needed while selecting physical column providers.
-/// Partition columns may have no provider: the merge restores them from the
-/// split, including when the declared partition type is NOT NULL.
+/// The split provides partition columns, even when a file also contains them.
 struct SourcePlanReadContext<'a> {
+    partition_fields: &'a [DataField],
     table_fields: &'a [DataField],
     read_row_id: bool,
     row_ranges: Option<&'a [RowRange]>,
@@ -2786,6 +2793,7 @@ fn build_source_plan(
         read_type,
         blob_descriptor_fields,
         SourcePlanReadContext {
+            partition_fields: &[],
             table_fields: read_type,
             read_row_id: false,
             row_ranges: None,
@@ -2802,6 +2810,7 @@ fn build_source_plan_with_row_id_pushdown(
     context: SourcePlanReadContext<'_>,
 ) -> crate::Result<SourcePlan> {
     let SourcePlanReadContext {
+        partition_fields,
         table_fields,
         read_row_id,
         row_ranges,
@@ -3063,6 +3072,15 @@ fn build_source_plan_with_row_id_pushdown(
     let mut column_plan = Vec::with_capacity(read_type.len());
     let mut nested_plan = Vec::with_capacity(read_type.len());
     for field in read_type {
+        // Leave a slot for the split value instead of selecting a file provider.
+        if partition_fields
+            .iter()
+            .any(|partition| partition.id() == field.id())
+        {
+            column_plan.push(None);
+            nested_plan.push(None);
+            continue;
+        }
         if nested_enabled && matches!(field.data_type(), DataType::Row(_)) {
             let physical_sources = normal_sources
                 .iter()
@@ -5032,6 +5050,7 @@ mod tests {
             &read_type,
             &HashSet::new(),
             SourcePlanReadContext {
+                partition_fields: &[],
                 table_fields: &read_type,
                 read_row_id: false,
                 row_ranges: Some(&[RowRange::new(0, 0)]),
@@ -5167,6 +5186,7 @@ mod tests {
             &[selected],
             &HashSet::new(),
             SourcePlanReadContext {
+                partition_fields: &[],
                 table_fields: std::slice::from_ref(&map),
                 read_row_id: false,
                 row_ranges: None,

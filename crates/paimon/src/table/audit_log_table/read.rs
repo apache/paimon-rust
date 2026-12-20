@@ -130,10 +130,7 @@ impl<'a> AuditLogRead<'a> {
                 read_type.clone(),
                 read.data_predicates.clone(),
             )
-            .with_native_partition_fields(
-                read.table.schema().partition_fields(),
-                read.table.schema().primary_keys(),
-            )
+            .with_partition_fields(read.table.schema().partition_fields())
             .with_file_index_read_enabled(core_options.file_index_read_enabled())
             .with_batch_size(Some(core_options.read_batch_size()?))
             .with_parquet_read_budget(Some(Arc::clone(&parquet_read_budget)))
@@ -150,6 +147,7 @@ impl<'a> AuditLogRead<'a> {
                     read_type,
                     predicates: read.data_predicates.clone(),
                     primary_keys: read.table.schema.trimmed_primary_keys(),
+                    partition_fields: read.table.schema.partition_fields(),
                     table_primary_keys: read.table.schema.primary_keys().to_vec(),
                     delete_not_null_fields: read.table.delete_not_null_fields()?,
                     merge_engine,
@@ -165,7 +163,6 @@ impl<'a> AuditLogRead<'a> {
                     mosaic_prefetch: configured_mosaic_prefetch(read.table)?,
                 },
             )
-            .with_partition_fields(read.table.schema().partition_fields())
             .read_with_merge_function(
                 &merge_splits,
                 crate::table::audit_log_table::merge::new_merge_function,

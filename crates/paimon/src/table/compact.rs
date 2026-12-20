@@ -334,7 +334,7 @@ impl CompactPlanner {
         ensure_supported(&self.table)?;
         let mut reader = self.table.new_read_builder();
         if let Some(filter) = &self.partition_filter {
-            reader.with_partition_filter(Some(filter.clone()))?;
+            reader.with_filter(filter.clone());
         }
         let scan = if let Some(buckets) = &self.buckets {
             let fields = self.table.schema().partition_fields();

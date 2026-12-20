@@ -20,15 +20,15 @@
 //! Reference: [Java ReadBuilder.withProjection](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/table/source/ReadBuilder.java)
 //! and [TypeUtils.project](https://github.com/apache/paimon/blob/master/paimon-common/src/main/java/org/apache/paimon/utils/TypeUtils.java).
 
-use super::bucket_filter::{extract_predicate_for_keys, split_mapped_partition_predicates};
+use super::bucket_filter::{extract_predicate_for_keys, split_partition_and_data_predicates};
 use super::format_read_builder::FormatReadBuilder;
 use super::incremental_scan::{IncrementalScan, IncrementalScanMode};
-use super::partition_filter::{row_partition_mapping, PartitionFilter};
+use super::partition_filter::PartitionFilter;
 use super::table_read::{configured_parquet_read_budget, TableRead};
 use super::{Table, TableScan};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::resource::ResourceContext;
-use crate::spec::{CoreOptions, DataField, Predicate, TableSchema};
+use crate::spec::{CoreOptions, DataField, Predicate};
 use crate::table::source::RowRange;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -41,18 +41,23 @@ struct NormalizedFilter {
     bucket_predicate: Option<Predicate>,
 }
 
-/// Whether a predicate is enforced by partition planning alone.
+/// Whether a translated predicate is exact at the table-provider boundary.
+///
+/// Exact filters are fully enforced by paimon-core scan planning using only
+/// partition-owned semantics, without requiring residual filtering above the
+/// scan.
 pub(super) fn is_exact_filter_pushdown_for_schema(
-    schema: &TableSchema,
+    fields: &[DataField],
+    partition_keys: &[String],
     filter: &Predicate,
 ) -> bool {
-    !schema.partition_keys().is_empty()
-        && split_mapped_partition_predicates(
-            filter.clone(),
-            &row_partition_mapping(schema, schema.fields()),
-        )
-        .1
-        .is_empty()
+    if partition_keys.is_empty() {
+        return false;
+    }
+
+    let (_, data_predicates) =
+        split_partition_and_data_predicates(filter.clone(), fields, partition_keys);
+    data_predicates.is_empty()
 }
 
 pub(super) fn split_scan_predicates(
@@ -64,8 +69,7 @@ pub(super) fn split_scan_predicates(
     if partition_keys.is_empty() || table.schema().core_options().query_auth_enabled() {
         (None, filter.split_and())
     } else {
-        let mapping = row_partition_mapping(table.schema(), table.schema().fields());
-        split_mapped_partition_predicates(filter, &mapping)
+        split_partition_and_data_predicates(filter, table.schema().fields(), partition_keys)
     }
 }
 
@@ -488,8 +492,13 @@ impl<'a> PaimonReadBuilder<'a> {
     /// Exact filters are fully enforced by paimon-core scan planning, without
     /// requiring residual filtering above the scan.
     pub fn is_exact_filter_pushdown(&self, filter: &Predicate) -> bool {
+        // Masked partition predicates may need a read-side residual.
         !self.table.schema().core_options().query_auth_enabled()
-            && is_exact_filter_pushdown_for_schema(self.table.schema(), filter)
+            && is_exact_filter_pushdown_for_schema(
+                self.table.schema().fields(),
+                self.table.schema().partition_keys(),
+                filter,
+            )
     }
 
     /// Set row ID ranges `[from, to]` (inclusive). An empty vector selects no rows.
@@ -593,7 +602,6 @@ impl<'a> PaimonReadBuilder<'a> {
             scan_limit,
             self.effective_row_ranges(),
         )
-        .with_deferred_partition_pruning(self.partition_filter.is_none())
         .with_projected_read_field_ids(projected_read_field_ids_with_predicates(
             &read_type,
             &data_predicates,

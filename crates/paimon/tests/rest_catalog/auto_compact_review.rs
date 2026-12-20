@@ -156,7 +156,7 @@ async fn read_rows(table: &Table) -> Vec<(i32, i32, Option<i32>)> {
 }
 
 #[tokio::test]
-async fn catalog_only_compaction_keeps_aggregated_partition_values() {
+async fn catalog_only_compaction_restores_split_partition_values() {
     let ctx = setup_catalog(vec!["default"]).await;
     let temp = tempfile::tempdir().unwrap();
     let name = "catalog_only_pt";
@@ -220,7 +220,7 @@ async fn catalog_only_compaction_keeps_aggregated_partition_values() {
     assert_eq!(batches.len(), 1);
     assert_eq!(
         column::<Int32Array>(&batches[0], "pt"),
-        &Int32Array::from(vec![2])
+        &Int32Array::from(vec![1])
     );
 }
 

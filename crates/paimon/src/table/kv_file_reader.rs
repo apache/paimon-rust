@@ -60,7 +60,6 @@ use std::sync::Arc;
 pub(crate) struct KeyValueFileReader {
     file_io: FileIO,
     config: KeyValueReadConfig,
-    partition_fields: Vec<DataField>,
     /// PK-only conjuncts pushed down to the per-file readers before merge.
     /// Non-PK conjuncts must not run pre-merge (they can change which version
     /// of a key survives); they are enforced by the post-merge residual
@@ -80,6 +79,7 @@ pub(crate) struct KeyValueReadConfig {
     pub schema_manager: SchemaManager,
     pub table_schema_id: i64,
     pub table_fields: Vec<DataField>,
+    pub partition_fields: Vec<DataField>,
     pub read_type: Vec<DataField>,
     pub predicates: Vec<Predicate>,
     /// Physical key fields exclude partition columns for sort-merge.
@@ -468,18 +468,12 @@ impl KeyValueFileReader {
         Self {
             file_io,
             config,
-            partition_fields: Vec::new(),
             include_file_levels,
             lookup: None,
             pushdown_predicates,
             #[cfg(test)]
             input_batch_sizes: None,
         }
-    }
-
-    pub(super) fn with_partition_fields(mut self, fields: Vec<DataField>) -> Self {
-        self.partition_fields = fields;
-        self
     }
 
     pub(super) fn with_lookup(
@@ -534,7 +528,7 @@ impl KeyValueFileReader {
                 ),
                 config.read_type, vec![],
             )
-            .with_native_partition_fields(self.partition_fields, &config.table_primary_keys)
+            .with_partition_fields(config.partition_fields)
             .with_batch_size(Some(config.read_batch_size))
             .with_parquet_read_budget(config.parquet_read_budget)
             .with_table_options(config.table_options)
@@ -543,7 +537,7 @@ impl KeyValueFileReader {
                 ranges.iter().map(super::RowRange::count).sum()
             });
             let mut stream = reader.read_single_file_stream_with_schema_and_local_ranges(
-                &split, file, old.as_deref(), data_schema, None, ranges,
+                &split, file, old.map(|s| s.fields().to_vec()), data_schema, None, ranges,
             )?;
             let mut rows = 0i64;
             while let Some(batch) = stream.next().await {
@@ -908,7 +902,6 @@ impl KeyValueFileReader {
         let include_file_levels = self.include_file_levels;
         let lookup = self.lookup;
         let config = self.config;
-        let partition_fields = self.partition_fields;
         let table_schema_id = config.table_schema_id;
         let pushdown_predicates = self.pushdown_predicates;
         let file_index_read_enabled =
@@ -1001,7 +994,7 @@ impl KeyValueFileReader {
                             internal_read_type.clone(),
                             pushdown_predicates.clone(),
                         )
-                        .with_native_partition_fields(partition_fields.clone(), &config.table_primary_keys)
+                        .with_partition_fields(config.partition_fields.clone())
                         .with_batch_size(Some(config.read_batch_size))
                         .with_parquet_read_budget(group_parquet_read_budget.clone())
                         .with_table_options(config.table_options.clone())
@@ -1020,6 +1013,7 @@ impl KeyValueFileReader {
                                     } else {
                                         None
                                     };
+                                let data_fields = data_schema.as_ref().map(|schema| schema.fields().to_vec());
                                 let file_fields = data_schema
                                     .as_ref()
                                     .map_or(run_table_fields.as_slice(), |schema| schema.fields());
@@ -1069,7 +1063,7 @@ impl KeyValueFileReader {
                                 let mut file_stream = reader.read_single_file_stream_with_schema_and_local_ranges(
                                     split.as_ref(),
                                     file_meta,
-                                    data_schema.as_deref(),
+                                    data_fields,
                                     data_schema_fields,
                                     deletion_vector,
                                     local_row_ranges,
@@ -2487,6 +2481,7 @@ mod tests {
                 read_type: table.schema().fields().to_vec(),
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
+                partition_fields: table.schema().partition_fields(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
                 delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
@@ -2609,6 +2604,7 @@ mod tests {
                 read_type: table.schema().fields().to_vec(),
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
+                partition_fields: table.schema().partition_fields(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
                 delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
@@ -2815,6 +2811,7 @@ mod tests {
                 read_type: table.schema().fields().to_vec(),
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
+                partition_fields: table.schema().partition_fields(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
                 delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
@@ -2909,6 +2906,7 @@ mod tests {
                     read_type: table.schema().fields().to_vec(),
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
+                    partition_fields: table.schema().partition_fields(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
                     delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
@@ -3182,6 +3180,7 @@ mod tests {
                     read_type: table.schema().fields().to_vec(),
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
+                    partition_fields: table.schema().partition_fields(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
                     delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
@@ -3288,6 +3287,7 @@ mod tests {
                 read_type: table.schema().fields().to_vec(),
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
+                partition_fields: table.schema().partition_fields(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
                 delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),
@@ -3689,6 +3689,7 @@ mod tests {
                     read_type: table.schema().fields().to_vec(),
                     predicates: Vec::new(),
                     primary_keys: table.schema().trimmed_primary_keys(),
+                    partition_fields: table.schema().partition_fields(),
                     table_primary_keys: table.schema().primary_keys().to_vec(),
                     delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                     merge_engine: core_options.merge_engine().unwrap(),
@@ -3759,6 +3760,7 @@ mod tests {
                 read_type: table.schema().fields().to_vec(),
                 predicates: Vec::new(),
                 primary_keys: table.schema().trimmed_primary_keys(),
+                partition_fields: table.schema().partition_fields(),
                 table_primary_keys: table.schema().primary_keys().to_vec(),
                 delete_not_null_fields: table.delete_not_null_fields().unwrap(),
                 merge_engine: core_options.merge_engine().unwrap(),

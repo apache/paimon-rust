@@ -402,6 +402,7 @@ fn new_reader_with_projection(
             read_type,
             predicates: vec![],
             primary_keys: schema.trimmed_primary_keys(),
+            partition_fields: schema.partition_fields(),
             table_primary_keys: schema.primary_keys().to_vec(),
             delete_not_null_fields,
             merge_engine,
@@ -416,8 +417,7 @@ fn new_reader_with_projection(
             parquet_read_budget: Some(budget),
             mosaic_prefetch: configured_mosaic_prefetch(table)?,
         },
-    )
-    .with_partition_fields(schema.partition_fields()))
+    ))
 }
 
 pub(super) enum RewriteMode {

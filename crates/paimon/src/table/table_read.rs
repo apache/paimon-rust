@@ -1205,6 +1205,7 @@ impl<'a> PaimonTableRead<'a> {
                 read_type: self.read_type.clone(),
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
+                partition_fields: self.table.schema.partition_fields(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
                 delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,
@@ -1221,8 +1222,7 @@ impl<'a> PaimonTableRead<'a> {
                 parquet_read_budget,
                 mosaic_prefetch: configured_mosaic_prefetch(self.table)?,
             },
-        )
-        .with_partition_fields(self.table.schema().partition_fields());
+        );
         reader.read(&splits)
     }
 
@@ -2016,6 +2016,7 @@ impl<'a> PaimonTableRead<'a> {
                 read_type: self.read_type().to_vec(),
                 predicates: self.data_predicates.clone(),
                 primary_keys: self.table.schema.trimmed_primary_keys(),
+                partition_fields: self.table.schema.partition_fields(),
                 table_primary_keys: self.table.schema.primary_keys().to_vec(),
                 delete_not_null_fields: self.table.delete_not_null_fields()?,
                 merge_engine: core_options.merge_engine()?,
@@ -2032,8 +2033,7 @@ impl<'a> PaimonTableRead<'a> {
                 parquet_read_budget: Some(self.parquet_read_budget()?),
                 mosaic_prefetch: configured_mosaic_prefetch(self.table)?,
             },
-        )
-        .with_partition_fields(self.table.schema().partition_fields());
+        );
         reader.read(splits)
     }
 
@@ -2083,10 +2083,7 @@ impl<'a> PaimonTableRead<'a> {
             self.read_type().to_vec(),
             self.data_predicates.clone(),
         )
-        .with_native_partition_fields(
-            self.table.schema().partition_fields(),
-            self.table.schema().primary_keys(),
-        )
+        .with_partition_fields(self.table.schema().partition_fields())
         .with_blob_as_descriptor(core_options.blob_as_descriptor())
         .with_file_index_read_enabled(core_options.file_index_read_enabled())
         .with_batch_size(Some(core_options.read_batch_size()?))

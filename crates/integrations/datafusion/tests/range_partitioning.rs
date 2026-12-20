@@ -208,7 +208,7 @@ async fn partial_update_of_non_primary_partition_keys_keeps_unknown_distribution
 }
 
 #[tokio::test]
-async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distribution() {
+async fn split_values_override_stored_partition_values_across_schema_changes() {
     let (tmp, ctx) = common::setup_sql_context().await;
     common::exec(&ctx, "SET datafusion.execution.target_partitions = 2").await;
     common::exec(&ctx, "CREATE TABLE paimon.test_db.historical_ranges (id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'merge-engine' = 'aggregation', 'fields.pt.aggregate-function' = 'sum', 'fields.value.aggregate-function' = 'sum')").await;
@@ -219,7 +219,10 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
     )
     .await;
     let query = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges GROUP BY pt";
-    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 60)]);
+    assert_eq!(
+        common::collect_id_value(&ctx, query).await,
+        vec![(1, 30), (2, 30)]
+    );
     // Reproduce a legacy change in merge engine. Current catalogs reject this ALTER.
     let schemas = tmp.path().join("test_db.db/historical_ranges/schema");
     let mut schema: serde_json::Value =
@@ -231,14 +234,15 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
         serde_json::to_vec(&schema).unwrap(),
     )
     .unwrap();
-    assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 60)]);
-    let filtered = "SELECT pt AS id, CAST(sum(value) AS INT) AS value FROM paimon.test_db.historical_ranges WHERE pt = 2 GROUP BY pt";
+    assert_eq!(
+        common::collect_id_value(&ctx, query).await,
+        vec![(1, 30), (2, 30)]
+    );
+    let filtered = "SELECT id, value FROM paimon.test_db.historical_ranges WHERE pt = 2";
     assert_eq!(
         common::collect_id_value(&ctx, filtered).await,
-        vec![(2, 60)]
+        vec![(2, 30)]
     );
-    let filtered = "SELECT pt AS id, value FROM paimon.test_db.historical_ranges WHERE pt = 1";
-    assert!(common::collect_id_value(&ctx, filtered).await.is_empty());
     let physical = plan(
         &ctx,
         "SELECT id, pt, value FROM paimon.test_db.historical_ranges",
@@ -246,166 +250,8 @@ async fn historically_aggregated_non_primary_partition_keys_keep_unknown_distrib
     .await;
     assert!(matches!(
         scan(&physical).output_partitioning(),
-        Partitioning::UnknownPartitioning(_)
+        Partitioning::Range(_)
     ));
-}
-
-#[tokio::test]
-async fn partition_values_survive_session_aggregation_overrides() {
-    for (engine, options, extra) in [
-        (
-            "aggregation",
-            ", 'fields.pt.aggregate-function' = 'max', 'metadata.stats-mode' = 'none'",
-            None,
-        ),
-        (
-            "partial-update",
-            "",
-            Some(("fields.ver.sequence-group", "pt")),
-        ),
-        ("deduplicate", "", Some(("merge-engine", "aggregation"))),
-    ] {
-        let (_tmp, ctx) = common::setup_sql_context().await;
-        common::exec(
-            &ctx,
-            &format!(
-                "CREATE TABLE paimon.test_db.overridden (
-            id INT NOT NULL, pt INT, ver INT, PRIMARY KEY (id)
-        ) PARTITIONED BY (pt) WITH (
-            'bucket' = '1', 'write-only' = 'true', 'merge-engine' = '{engine}'{options}
-        )"
-            ),
-        )
-        .await;
-        if let Some((key, setting)) = extra {
-            common::exec(&ctx, &format!("SET 'paimon.{key}' = '{setting}'")).await;
-        }
-        common::exec(&ctx, "SET 'paimon.fields.pt.aggregate-function' = 'sum'").await;
-        common::exec(
-            &ctx,
-            "INSERT INTO paimon.test_db.overridden VALUES (1, 1, 1), (1, 1, 2), (2, 2, 1)",
-        )
-        .await;
-        common::exec(&ctx, "RESET 'paimon.fields.pt.aggregate-function'").await;
-        if let Some((key, _)) = extra {
-            common::exec(&ctx, &format!("RESET 'paimon.{key}'")).await;
-        }
-        // No stored schema records that this file contains pt=2 in partition 1.
-        for suffix in ["", "$audit_log"] {
-            let query = format!("SELECT id, pt AS value FROM paimon.test_db.overridden{suffix}");
-            for predicate in ["", " WHERE pt = 2"] {
-                assert_eq!(
-                    common::collect_id_value(&ctx, &format!("{query}{predicate}")).await,
-                    vec![(1, 2), (2, 2)],
-                    "{engine}"
-                );
-            }
-        }
-        if engine == "deduplicate" {
-            // Pruning just the newer file would resurrect the older value.
-            common::exec(
-                &ctx,
-                "INSERT INTO paimon.test_db.overridden VALUES (1, 1, 3)",
-            )
-            .await;
-            let query = "SELECT id, pt AS value FROM paimon.test_db.overridden WHERE pt = 2";
-            assert_eq!(common::collect_id_value(&ctx, query).await, vec![(2, 2)]);
-        }
-    }
-}
-
-#[tokio::test]
-async fn retracts_can_clear_a_partition_value_before_or_during_merge() {
-    for (keys, extra) in [
-        (
-            "id",
-            "'fields.pt.aggregate-function' = 'max', 'fields.pt.ignore-retract' = 'true'",
-        ),
-        (
-            "pt, id",
-            "'primary-key.nullable' = 'true', 'sequence.field' = 'pt'",
-        ),
-    ] {
-        for separate_writes in [false, true] {
-            let (_tmp, ctx) = common::setup_sql_context().await;
-            common::exec(
-                &ctx,
-                &format!(
-                    "CREATE TABLE paimon.test_db.retracted (
-                id INT, pt INT, op STRING, PRIMARY KEY ({keys})
-            ) PARTITIONED BY (pt) WITH (
-                'bucket' = '1', 'write-only' = 'true', 'merge-engine' = 'aggregation',
-                'rowkind.field' = 'op', {extra}
-            )"
-                ),
-            )
-            .await;
-            let insert = "INSERT INTO paimon.test_db.retracted VALUES (1, 7, '-D')";
-            if separate_writes {
-                common::exec(&ctx, insert).await;
-                common::exec(&ctx, insert).await;
-            } else {
-                common::exec(&ctx, &format!("{insert}, (1, 7, '-D')")).await;
-            }
-            let query =
-                "SELECT id, CAST(COALESCE(pt, -1) AS INT) AS value FROM paimon.test_db.retracted";
-            for predicate in ["", " WHERE pt IS NULL"] {
-                assert_eq!(
-                    common::collect_id_value(&ctx, &format!("{query}{predicate}")).await,
-                    vec![(1, -1)]
-                );
-            }
-            assert_eq!(
-                common::row_count(&ctx, &format!("{query} WHERE pt = 7")).await,
-                0
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn rewritten_files_keep_historical_aggregated_partition_values() {
-    let (_tmp, catalog) = common::create_test_env();
-    let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
-    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
-    common::exec(&ctx, "CREATE TABLE paimon.test_db.rewritten (id INT NOT NULL, pt INT, value INT, PRIMARY KEY (id)) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'write-only' = 'true', 'merge-engine' = 'aggregation', 'fields.pt.aggregate-function' = 'sum', 'fields.value.aggregate-function' = 'sum', 'metadata.stats-mode' = 'none')").await;
-    common::exec(
-        &ctx,
-        "INSERT INTO paimon.test_db.rewritten VALUES (1, 1, 10), (1, 1, 20), (2, 2, 30)",
-    )
-    .await;
-    let query = "SELECT id, pt AS value FROM paimon.test_db.rewritten WHERE pt = 2";
-    let expected = vec![(1, 2), (2, 2)];
-    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
-
-    common::exec(&ctx, "SET 'paimon.fields.pt.aggregate-function' = 'max'").await;
-    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
-    common::exec(&ctx, "RESET 'paimon.fields.pt.aggregate-function'").await;
-
-    common::exec(
-        &ctx,
-        "ALTER TABLE paimon.test_db.rewritten SET TBLPROPERTIES ('fields.pt.aggregate-function' = 'max')",
-    )
-    .await;
-    common::exec(&ctx, "SET 'paimon.scan.snapshot-id' = '1'").await;
-    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
-    common::exec(&ctx, "RESET 'paimon.scan.snapshot-id'").await;
-
-    common::exec(
-        &ctx,
-        "INSERT INTO paimon.test_db.rewritten VALUES (1, 1, 40)",
-    )
-    .await;
-    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
-
-    let table = catalog
-        .get_table(&Identifier::new("test_db", "rewritten"))
-        .await
-        .unwrap();
-    compact_table(&table).await;
-    assert_eq!(common::collect_id_value(&ctx, query).await, expected);
-    let audit = "SELECT id, pt AS value FROM paimon.test_db.rewritten$audit_log WHERE pt = 2";
-    assert_eq!(common::collect_id_value(&ctx, audit).await, expected);
 }
 
 async fn compact_table(table: &paimon::table::Table) {
@@ -430,17 +276,24 @@ async fn compact_table(table: &paimon::table::Table) {
 
 #[tokio::test]
 async fn imported_partition_statistics_follow_split_values() {
+    check_imported_partition_statistics(false).await;
+    check_imported_partition_statistics(true).await;
+}
+
+async fn check_imported_partition_statistics(evolution: bool) {
     let (_tmp, catalog) = common::create_test_env();
     let ctx = common::create_sql_context(Arc::clone(&catalog)).await;
     common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
     common::exec(
         &ctx,
-        "CREATE TABLE paimon.test_db.imported_ranges (id INT, pt INT) PARTITIONED BY (pt) WITH ('bucket' = '-1', 'write-only' = 'true')",
+        &format!("CREATE TABLE paimon.test_db.imported_ranges (id INT, pt INT) PARTITIONED BY (pt) WITH (
+            'bucket' = '-1', 'write-only' = 'true', 'row-tracking.enabled' = '{evolution}',
+            'data-evolution.enabled' = '{evolution}')"),
     )
     .await;
     common::exec(
         &ctx,
-        "INSERT INTO paimon.test_db.imported_ranges VALUES (1, 7), (2, 7)",
+        "INSERT INTO paimon.test_db.imported_ranges (id, pt) VALUES (1, 7), (2, 7)",
     )
     .await;
     let table = catalog
@@ -470,6 +323,7 @@ async fn imported_partition_statistics_follow_split_values() {
             let mut imported = source.clone();
             imported.file_name = format!("imported-{i}.parquet");
             imported.external_path = Some(split.data_file_path(source));
+            imported.first_row_id = None;
             let partition =
                 BinaryRow::from_datums(&[(value.as_ref(), partition_fields[0].data_type())]);
             CommitMessage::new(

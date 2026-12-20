@@ -1090,12 +1090,11 @@ impl PaimonTableScan {
         }
 
         let options = self.table.schema().core_options();
-        let split_partition_fields =
-            if options.is_format_table() || options.data_evolution_enabled() {
-                Vec::new()
-            } else {
-                self.table.schema().partition_fields()
-            };
+        let split_partition_fields = if options.is_format_table() {
+            Vec::new()
+        } else {
+            self.table.schema().partition_fields()
+        };
         // Manifest statistics describe serialized references. The referenced
         // value can be NULL even when the reference itself is present.
         let views = options.blob_view_fields();

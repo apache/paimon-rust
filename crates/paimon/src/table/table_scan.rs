@@ -40,12 +40,11 @@ use super::stats_filter::{
 use super::{find_field_id_by_name, Table};
 use crate::io::FileIO;
 use crate::spec::{
-    avro::SharedSchemaCache, bucket_path, field_idx_to_partition_idx, BinaryRow,
-    BucketFunctionType, CommitKind, CoreOptions, DataField, DataFileMeta, FileKind,
-    GlobalIndexSearchMode, IndexManifest, IndexManifestEntry, Manifest, ManifestEntry,
-    ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot, ROW_ID_FIELD_ID,
-    ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID,
-    VALUE_KIND_FIELD_NAME,
+    avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
+    DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
+    Manifest, ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate,
+    Snapshot, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID,
+    SEQUENCE_NUMBER_FIELD_NAME, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bin_pack::{pack_for_ordered, split_for_batch};
 use crate::table::index_file_path::IndexFileLocation;
@@ -1202,7 +1201,6 @@ impl<'a> TableScan<'a> {
         Ok(TableScan(TableScanKind::Paimon(PaimonTableScan {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
             partition_filter: scan.partition_filter,
-            deferred_partition_pruning: scan.deferred_partition_pruning,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
             limit: scan.limit,
@@ -1364,13 +1362,6 @@ impl<'a> TableScan<'a> {
         }
     }
 
-    pub(super) fn with_deferred_partition_pruning(mut self, enabled: bool) -> Self {
-        if let TableScanKind::Paimon(scan) = &mut self.0 {
-            scan.deferred_partition_pruning = enabled;
-        }
-        self
-    }
-
     pub fn with_row_ranges(self, ranges: Vec<RowRange>) -> Self {
         match self.0 {
             TableScanKind::Paimon(scan) => {
@@ -1452,7 +1443,8 @@ impl<'a> TableScan<'a> {
                 }
                 if !scan.data_predicates.is_empty()
                     && !super::read_builder::is_exact_filter_pushdown_for_schema(
-                        scan.table.schema(),
+                        scan.table.schema().fields(),
+                        scan.table.schema().partition_keys(),
                         &Predicate::and(scan.data_predicates.clone()),
                     )
                 {
@@ -1924,7 +1916,6 @@ impl std::ops::Deref for ScanTable<'_> {
 struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
     partition_filter: Option<PartitionFilter>,
-    deferred_partition_pruning: bool,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
     /// Optional limit on the number of rows to return.
@@ -2086,7 +2077,6 @@ impl<'a> PaimonTableScan<'a> {
         Self {
             table: ScanTable::Borrowed(table),
             partition_filter,
-            deferred_partition_pruning: false,
             data_predicates,
             bucket_predicate,
             limit,
@@ -2278,11 +2268,10 @@ impl<'a> PaimonTableScan<'a> {
             && !scan.data_predicates.is_empty()
             && !self.table.schema().partition_keys().is_empty()
         {
-            let mapping =
-                super::partition_filter::row_partition_mapping(self.table.schema(), fields);
-            let (partition, data) = super::bucket_filter::split_mapped_partition_predicates(
+            let (partition, data) = super::bucket_filter::split_partition_and_data_predicates(
                 Predicate::and(std::mem::take(&mut scan.data_predicates)),
-                &mapping,
+                fields,
+                self.table.schema().partition_keys(),
             );
             scan.partition_filter = partition.map(|predicate| {
                 PartitionFilter::from_predicate(predicate, &self.table.schema().partition_fields())
@@ -2641,135 +2630,6 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
-    /// Only specialize predicates on potentially materialized partition
-    /// values after checking all versions of each key in a bucket.
-    async fn prune_materialized_partitions(
-        &self,
-        entries: &mut Vec<ManifestEntry>,
-        stats: &mut ScanStats,
-    ) -> crate::Result<()> {
-        let schema = self.table.schema();
-        if entries.is_empty()
-            || schema.primary_keys().is_empty()
-            || (self.data_predicates.is_empty() && self.bucket_predicate.is_none())
-            || schema.partition_keys().is_empty()
-            || !matches!(
-                schema.core_options().merge_engine(),
-                Ok(crate::spec::MergeEngine::Deduplicate | crate::spec::MergeEngine::FirstRow)
-            )
-        {
-            return Ok(());
-        }
-        let mut referenced = HashSet::new();
-        if self.deferred_partition_pruning {
-            for predicate in &self.data_predicates {
-                predicate.collect_leaf_field_indices(&mut referenced);
-            }
-        }
-        if let Some(predicate) = &self.bucket_predicate {
-            predicate.collect_leaf_field_indices(&mut referenced);
-        }
-        let mapping = field_idx_to_partition_idx(schema.fields(), schema.partition_keys());
-        let fields = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, field)| {
-                let index = mapping[i]?;
-                (referenced.contains(&i)
-                    && super::partition_filter::may_materialize_partition(
-                        field,
-                        schema.primary_keys(),
-                    ))
-                .then_some((index, field))
-            })
-            .collect::<Vec<_>>();
-        if fields.is_empty() {
-            return Ok(());
-        }
-        let partition = self
-            .deferred_partition_pruning
-            .then(|| {
-                Predicate::and(self.data_predicates.clone()).project_field_index_inclusive(&mapping)
-            })
-            .flatten()
-            .map(|predicate| {
-                PartitionFilter::from_predicate(predicate, &schema.partition_fields())
-            });
-        let mut buckets = self
-            .bucket_predicate
-            .as_ref()
-            .map(|predicate| {
-                BucketSelector::with_partition_mapping(&self.table, predicate, mapping)
-            })
-            .transpose()?
-            .flatten();
-        if partition.is_none() && buckets.is_none() {
-            return Ok(());
-        }
-
-        // Dropping only some versions of a key could resurrect an older value.
-        // Missing or inconclusive bounds keep the complete bucket.
-        let mut uncertain = HashMap::<Vec<u8>, HashSet<i32>>::new();
-        let mut schemas = HashMap::new();
-        for entry in entries.iter() {
-            if uncertain
-                .get(entry.partition())
-                .is_some_and(|set| set.contains(&entry.bucket()))
-            {
-                continue;
-            }
-            let file = entry.file();
-            let file_schema = if file.schema_id == schema.id() {
-                Some(schema)
-            } else {
-                let cached = match schemas.entry(file.schema_id) {
-                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
-                        self.table
-                            .schema_manager()
-                            .schema(file.schema_id)
-                            .await
-                            .ok(),
-                    ),
-                };
-                cached.as_deref()
-            };
-            let matches = file_schema.is_some_and(|file_schema| {
-                super::partition_filter::file_matches_partition(entry, file_schema, &fields)
-            });
-            if !matches {
-                uncertain
-                    .entry(entry.partition().to_vec())
-                    .or_default()
-                    .insert(entry.bucket());
-            }
-        }
-        entries.retain(|entry| {
-            if uncertain
-                .get(entry.partition())
-                .is_some_and(|set| set.contains(&entry.bucket()))
-            {
-                return true;
-            }
-            if buckets.as_mut().is_some_and(|selector| {
-                !selector.test(entry.partition(), entry.bucket(), entry.total_buckets())
-            }) {
-                stats.manifest_entries_pruned_by_bucket += 1;
-                return false;
-            }
-            if partition
-                .as_ref()
-                .is_some_and(|filter| !filter.matches_entry(entry.partition()).unwrap_or(true))
-            {
-                stats.manifest_entries_pruned_by_partition += 1;
-                return false;
-            }
-            true
-        });
-        Ok(())
-    }
-
     async fn read_filtered_manifest_entries(
         &self,
         source: ManifestListSource<'_>,
@@ -2809,7 +2669,7 @@ impl<'a> PaimonTableScan<'a> {
             .transpose()?
             .flatten();
 
-        let mut entries = read_all_manifest_entries(
+        let entries = read_all_manifest_entries(
             &self.table,
             source,
             skip_level_zero,
@@ -2836,8 +2696,6 @@ impl<'a> PaimonTableScan<'a> {
             scan_stats,
         )
         .await?;
-        self.prune_materialized_partitions(&mut entries, scan_stats)
-            .await?;
         Ok(entries)
     }
 
@@ -3556,7 +3414,7 @@ impl<'a> PaimonTableScan<'a> {
                     groups_pruned_by_row_ranges;
 
                 // Filter groups by merged stats before splitting.
-                let row_id_groups: Vec<Vec<DataFileMeta>> = if self.data_predicates.is_empty() {
+                let row_id_groups: Vec<Vec<DataFileMeta>> = if stats_pruning_predicates.is_empty() {
                     row_id_groups
                 } else {
                     let before = row_id_groups.len();
@@ -3565,7 +3423,7 @@ impl<'a> PaimonTableScan<'a> {
                         if data_evolution_group_matches_predicates_for_table(
                             &self.table,
                             &group,
-                            &self.data_predicates,
+                            &stats_pruning_predicates,
                             &mut stats_schema_cache,
                         )
                         .await

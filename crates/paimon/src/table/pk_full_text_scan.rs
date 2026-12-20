@@ -281,15 +281,13 @@ impl<'a> PrimaryKeyFullTextScan<'a> {
 
         // Data splits first, via the table's own scan resolution (time travel /
         // scan.snapshot-id aware), then derive the snapshot from the scan output so
-        // the index manifest and the data splits stay on one snapshot, as in Java.
-        // Select partitions before searching the indexes.
+        // the index manifest and the data splits stay on ONE snapshot (mirror Java
+        // `PrimaryKeyFullTextScan`, which resolves a single snapshot up front). The
+        // residual filter is pushed into the read builder so scan planning drops
+        // files whose stats cannot match the predicate.
         let mut read_builder = self.table.new_read_builder();
         if let Some(filter) = &self.filter {
-            if self.table.schema().partition_keys().is_empty() {
-                read_builder.with_filter(filter.clone());
-            } else {
-                read_builder.with_partition_filter(Some(filter.clone()))?;
-            }
+            read_builder.with_filter(filter.clone());
         }
         let Some((snapshot, data_splits)) = read_builder
             .new_scan()
