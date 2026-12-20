@@ -17,7 +17,8 @@
 
 pub(super) mod centroid;
 mod centroid_append;
-mod centroid_bitmap;
+mod centroid_fields;
+mod centroid_scalar;
 mod extraction;
 mod pipeline;
 mod planning;
@@ -155,15 +156,14 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         effective.extend(defaults);
         effective.extend(user);
         if !append_centroid {
-            if let Some(bitmap) =
-                centroid_bitmap::BitmapBuild::resolve(self.table, column, &effective)?
-            {
+            let fields = centroid_scalar::parse_fields(self.table, column, &effective)?;
+            if let Some(scalars) = centroid_scalar::ScalarBuild::from_fields(fields, &effective)? {
                 let centroid = centroid.as_mut().ok_or_else(|| {
                     crate::table::centroid_index::invalid(
-                        "Vector Bitmap extra fields require centroid sharding",
+                        "Vector scalar extra fields require centroid sharding",
                     )
                 })?;
-                centroid.bitmap = Some(bitmap);
+                centroid.scalars = Some(scalars);
             }
         }
         Ok((effective, native, centroid))
@@ -322,9 +322,9 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         if let Some(layout) = centroid {
             layout.validate_table(self.table)?;
             let extra_fields = layout
-                .bitmap
+                .scalars
                 .as_ref()
-                .map(|bitmap| bitmap.fields().map(|field| field.id()).collect::<Vec<_>>());
+                .map(|scalars| scalars.fields().map(|field| field.id()).collect::<Vec<_>>());
             let build = centroid::CentroidBuild {
                 options,
                 layout,
@@ -370,7 +370,8 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             self.table,
             plan.shards(),
             parallelism,
-            |shard| async move { shard.build(self.table).await },
+            // Keep the native index build future off the SQL caller's stack.
+            |shard| Box::pin(async move { shard.build(self.table).await }),
         )
         .await?;
         let mut messages = Vec::with_capacity(prepared.len());

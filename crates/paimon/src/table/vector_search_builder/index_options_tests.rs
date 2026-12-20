@@ -145,11 +145,10 @@ impl SearchTaskExecutor for Worker {
             let wire: serde_json::Value = serde_json::from_slice(&task.serialize()?).unwrap();
             for query in wire["payload"]["queries"]["queries"].as_array().unwrap() {
                 if query.get("distance_range").is_some() {
-                    // Old workers reject these kinds before decoding queries.
                     let expected = if wire["payload"].get("splits").is_some() {
                         "vector-range-rows"
-                    } else if wire["payload"].get("bitmap").is_some() {
-                        "vector-range-index-centroid-bitmap"
+                    } else if wire["payload"].get("centroid_filter").is_some() {
+                        "vector-range-index-centroid-scalar"
                     } else {
                         "vector-range-index"
                     };

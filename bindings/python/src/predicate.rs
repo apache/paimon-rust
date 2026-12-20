@@ -625,6 +625,22 @@ fn leaf_to_predicate(
     };
 
     let result = match method {
+        "matchAny" | "matchAll" => {
+            if node.contains("nested_path")? {
+                return Err(PyValueError::new_err("MATCH requires a direct text column"));
+            }
+            let items = to_datums(literals_obj)?;
+            let (query, options) = match items.as_slice() {
+                [Datum::String(query)] => (query, "{}"),
+                [Datum::String(query), Datum::String(options)] => (query, options.as_str()),
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "MATCH requires a query and optional JSON options",
+                    ))
+                }
+            };
+            pb.text_match(&field_name, query, method == "matchAll", options)
+        }
         // Match the null and empty set semantics of the REST predicate reader.
         "arrayContains" => {
             let items = to_nullable_datums(literals_obj)?;

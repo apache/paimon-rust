@@ -2520,19 +2520,19 @@ impl TableCommit {
                     && domain.index_type(entry) == domain.index_type(deleted)
             })
         };
-        let retained_bitmaps = if ignore {
+        let retained_scalars = if ignore {
             previous_entries
                 .iter()
                 .filter(|entry| {
                     entry.kind == FileKind::Add
-                        && super::centroid_index::Descriptor::has_bitmaps(&entry.index_file)
+                        && super::centroid_index::Descriptor::has_scalar_fields(&entry.index_file)
                         && !explicitly_deleted(entry)
                 })
                 .collect::<Vec<_>>()
         } else {
             vec![]
         };
-        if ignore && retained_bitmaps.is_empty() {
+        if ignore && retained_scalars.is_empty() {
             return Ok(vec![]);
         }
         let mut updated_cols = HashSet::new();
@@ -2540,13 +2540,13 @@ impl TableCommit {
         let mut written_partitions: Vec<Vec<u8>> = Vec::new();
         for entry in updates {
             let file = entry.file();
-            let overlapping_bitmaps = if ignore {
+            let overlapping_scalars = if ignore {
                 // Unlike the partition-wide drop policy, IGNORE protects only
-                // retained Bitmap generations covering the updated row IDs.
+                // retained centroid generations covering the updated row IDs.
                 let Some((start, end)) = file.row_id_range() else {
                     continue;
                 };
-                let overlapping = retained_bitmaps
+                let overlapping = retained_scalars
                     .iter()
                     .filter_map(|index| {
                         let meta = index.index_file.global_index_meta.as_ref()?;
@@ -2588,13 +2588,13 @@ impl TableCommit {
                 None => schema.data_file_fields(None),
             };
             if ignore {
-                if overlapping_bitmaps.iter().any(|meta| {
+                if overlapping_scalars.iter().any(|meta| {
                     std::iter::once(&meta.index_field_id)
                         .chain(meta.extra_field_ids.iter().flatten())
                         .any(|id| fields.iter().any(|field| field.id() == *id))
                 }) {
                     return Err(crate::Error::DataInvalid {
-                        message: "Update affects an active centroid index with Bitmap fields. Drop the index or use DROP_PARTITION_INDEX before updating.".into(),
+                        message: "Update affects an active centroid index with scalar fields. Drop the index or use DROP_PARTITION_INDEX before updating.".into(),
                         source: None,
                     });
                 }

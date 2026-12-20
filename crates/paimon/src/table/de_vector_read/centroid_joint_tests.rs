@@ -165,9 +165,9 @@ async fn run_queries(
         VectorIndexWork {
             entry: entries[0].clone(),
             centroid_files: entries.to_vec(),
-            bitmap: None,
+            centroid_filter: None,
             queries,
-            resolved: Some(options),
+            resolved: options,
             filter: None,
             top_ks: vec![],
         },

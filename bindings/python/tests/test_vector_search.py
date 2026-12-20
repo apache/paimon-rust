@@ -285,6 +285,32 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(explicit)) == 1
 
 
+def test_centroid_full_text_precedes_top_k(tmp_path):
+    import pickle
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.docs (id INT, embedding FLOAT[], content STRING) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true', "
+            "'global-index.enabled'='true', 'vector-index.post-filter.candidates-factor'='1')")
+    ctx.sql("INSERT INTO paimon.db.docs (id, embedding, content) VALUES (0, [1.0, 0.0], NULL), "
+            "(1, [0.0, 1.0], 'lake storage'), (2, [0.0, 0.0], 'cloud')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.docs")
+    build = table.new_global_index_build_builder().with_index_column('embedding').with_index_type('ivf-flat')
+    build.with_options({'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.metric': 'l2',
+                        'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist': '1',
+                        'extra_fields': '{"id":"bitmap"}'}).execute()
+    assert build.with_options({'extra_fields': '{"content":"full-text"}'}).add_fields() == 1
+    search = _single(table).with_limit(1).with_filter({'method': 'or', 'children': [
+        {'method': 'matchAll', 'field': 'content', 'literals': ['lake storage', '{}']},
+        {'method': 'matchAny', 'field': 'content', 'literals': ['absent']}]})
+    plan = pickle.loads(pickle.dumps(search.new_vector_search_scan().scan()))
+    result = search.new_vector_search_read().read_plan(plan)
+    assert list(result.row_ids()) == [1]
+    assert build.drop_fields() == 1
+
+
 def test_batch_order_empty_results_and_scan_reuse(table):
     queries = [[1, 0], [0, 1], [1, 0]]
     builder = (table.new_batch_vector_search_builder().with_vector_column('embedding')

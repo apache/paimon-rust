@@ -664,6 +664,12 @@ class GlobalIndexBuildBuilder:
     def append_shards(self) -> int:
         """Index uncovered rows in partitions that already have a centroid index."""
         ...
+    def add_fields(self) -> int:
+        """Add centroid scalar indexes from extra_fields and return the new file count."""
+        ...
+    def drop_fields(self) -> int:
+        """Drop centroid scalar indexes from extra_fields and return the retired file count."""
+        ...
 
 class GlobalIndexDropBuilder:
     @staticmethod
