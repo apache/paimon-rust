@@ -18,7 +18,76 @@
 //! Predicate capability checks and fallback-policy decisions.
 
 use super::entry::{GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
-use crate::spec::{DataType, Datum, PredicateOperator};
+use crate::spec::{DataField, DataType, Datum, Predicate, PredicateOperator};
+use std::collections::HashSet;
+
+/// Drop null checks already implied by another conjunct before choosing index lookups.
+pub(super) fn prune_redundant_not_null(conjuncts: &mut Vec<Predicate>, fields: &[DataField]) {
+    if !conjuncts.iter().any(|predicate| {
+        matches!(
+            predicate,
+            Predicate::Leaf { op, .. } | Predicate::NestedLeaf { op, .. }
+                if *op == PredicateOperator::IsNotNull
+        )
+    }) {
+        return;
+    }
+    let required: HashSet<i32> = conjuncts
+        .iter()
+        .flat_map(|child| required_non_null_fields(child, fields))
+        .collect();
+    conjuncts.retain(|predicate| match null_check_field(predicate, fields) {
+        Some((field, PredicateOperator::IsNotNull)) => !required.contains(&field),
+        _ => true,
+    });
+}
+
+fn required_non_null_fields(predicate: &Predicate, fields: &[DataField]) -> HashSet<i32> {
+    let required = |child: &Predicate| required_non_null_fields(child, fields);
+    match predicate {
+        Predicate::And(children) => children.iter().flat_map(required).collect(),
+        Predicate::Or(children) => {
+            // A matching disjunction guarantees only fields required by every arm.
+            let mut arms = children.iter().map(required);
+            let mut required = arms.next().unwrap_or_default();
+            for arm in arms {
+                required.retain(|field| arm.contains(field));
+                if required.is_empty() {
+                    break;
+                }
+            }
+            required
+        }
+        _ => match null_check_field(predicate, fields) {
+            Some((field, op))
+                if !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull) =>
+            {
+                HashSet::from([field])
+            }
+            _ => HashSet::new(),
+        },
+    }
+}
+
+fn null_check_field(
+    predicate: &Predicate,
+    fields: &[DataField],
+) -> Option<(i32, PredicateOperator)> {
+    match predicate {
+        Predicate::Leaf { column, op, .. } => {
+            Some((crate::table::find_field_id_by_name(fields, column)?, *op))
+        }
+        Predicate::NestedLeaf { root, path, op, .. }
+            if path.len() == 1
+                && matches!(root.data_type(), DataType::Array(_))
+                && (*op == PredicateOperator::IsNotNull || is_multivalue_predicate(*op)) =>
+        {
+            // A projected array has its parent's nullability.
+            Some((root.id(), *op))
+        }
+        _ => None,
+    }
+}
 
 /// Whether the sorted global index can evaluate this operator directly.
 /// Operators that fall outside this set bypass the index and are evaluated

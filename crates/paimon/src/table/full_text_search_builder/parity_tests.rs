@@ -441,6 +441,36 @@ async fn full_text_result_reads_projection_and_scores_from_the_captured_snapshot
 }
 
 #[tokio::test]
+async fn empty_and_keeps_exact_or_hits_without_refinement() {
+    let table = new_table(false);
+    append(&table, 0, 8).await;
+    index(&table, "full-text", "text").await;
+    index(&table, "btree", "label").await;
+    index(&table, "btree", "id").await;
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let keep = pb.equal("label", Datum::String("keep".into())).unwrap();
+    // The first conjunct proves this arm empty without needing the id index.
+    let empty = Predicate::and(vec![
+        pb.equal("label", Datum::String("never".into())).unwrap(),
+        pb.equal("id", Datum::Int(2)).unwrap(),
+    ]);
+    for mode in ["fast", "full", "detail"] {
+        let table = table.copy_with_options(HashMap::from([
+            (
+                "global-index.filter.refine-from-data".into(),
+                "false".into(),
+            ),
+            ("scalar-index.prefilter.search-mode".into(), mode.into()),
+        ]));
+        for arms in [[&empty, &keep], [&keep, &empty]] {
+            let filter = Predicate::or(arms.into_iter().cloned().collect());
+            let result = query(&table).with_filter(filter).execute().await.unwrap();
+            assert_eq!(ids(result), [1, 5, 7], "{mode}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn scalar_modes_and_refinement_follow_java_before_top_k() {
     let table = new_table(false);
     append(&table, 0, 8).await;

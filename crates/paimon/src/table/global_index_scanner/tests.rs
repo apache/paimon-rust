@@ -1497,6 +1497,17 @@ async fn test_btree_equality_skips_redundant_not_null() {
             1,
         ),
         (
+            "missing_key_with_other_field",
+            vec![
+                not_null.clone(),
+                int_eq("id", 0, 43),
+                int_eq("value", 1, 42),
+            ],
+            false,
+            vec![],
+            2,
+        ),
+        (
             "outside_metadata",
             vec![int_eq("id", 0, 999), not_null.clone()],
             false,
@@ -1551,7 +1562,7 @@ async fn test_btree_equality_skips_redundant_not_null() {
             ],
             false,
             bitmap_to_ranges(&(&non_nulls - &hits)),
-            2,
+            1,
         ),
     ] {
         for reverse in [false, true] {
@@ -1661,7 +1672,7 @@ async fn test_btree_equality_skips_redundant_not_null() {
 }
 
 #[tokio::test]
-async fn test_bitmap_equality_keeps_not_null_query() {
+async fn test_bitmap_equality_skips_redundant_not_null() {
     let (io, path, file, meta, _tmp) = setup_java_bitmap_testdata_table();
     let fields = string_schema_fields();
     let entry =
@@ -1706,14 +1717,14 @@ async fn test_bitmap_equality_keeps_not_null_query() {
             .unwrap();
         assert_eq!(result.rows.ranges, vec![RowRange::new(105, 106)]);
         assert_eq!(result.indexed_coverage, vec![RowRange::new(100, 109)]);
-        assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 2);
+        assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 1);
     }
 }
 
 #[tokio::test]
 async fn test_scalar_optimization_query_counts() {
     let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
-    let fields = int_schema_fields();
+    let fields = two_field_schema_fields();
     let mut entry = make_global_index_entry(
         &file,
         1,
@@ -1764,6 +1775,15 @@ async fn test_scalar_optimization_query_counts() {
             vec![],
             (0, 0),
         ),
+        (
+            vec![
+                leaf(PredicateOperator::NotEq, 1),
+                int_eq("value", 1, 7),
+                leaf(PredicateOperator::Eq, 999),
+            ],
+            vec![],
+            (0, 0),
+        ),
     ] {
         for reverse in [false, true] {
             let mut conditions = conditions.clone();
@@ -1799,6 +1819,38 @@ async fn test_scalar_optimization_query_counts() {
             if query_counts == (0, 0) {
                 assert_eq!(probe.peak(), 0);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn matching_field_coverage_skips_empty_group_rechecks() {
+    let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
+    let fields = two_field_schema_fields();
+    let meta = BTreeIndexMeta::new(Some(le_int_key(0)), Some(le_int_key(198)), false);
+    let pb = crate::spec::PredicateBuilder::new(&fields);
+    let predicate = Predicate::and(vec![
+        pb.not_equal("id", Datum::Int(1)).unwrap(),
+        int_eq("value", 1, 999),
+        int_eq("id", 0, 999),
+    ]);
+    for start in [0, 10] {
+        let entries = [
+            make_global_index_entry(&file, 1, 0, 99, &meta),
+            make_global_index_entry(&file, 2, start, start + 99, &meta),
+        ];
+        let mut scanner =
+            GlobalIndexScanner::create(&io, &path, 2, i64::MAX, i64::MAX, &entries, &fields)
+                .unwrap()
+                .unwrap();
+        let probe = Arc::new(QueryIoProbe::default());
+        scanner.query_io_probe = Some(probe.clone());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        // value = 999 is the first independently empty conjunct.
+        assert_eq!(result.indexed_coverage, [RowRange::new(start, start + 99)]);
+        if start == 0 {
+            assert_eq!(probe.peak(), 0);
         }
     }
 }
@@ -2485,10 +2537,11 @@ fn array_row_meta_rejects_invalid_headers_and_missing_bounds() {
     }
 }
 
-async fn array_row_entries(
+async fn array_row_entries<T: Copy, const N: usize>(
     io: &FileIO,
     path: &str,
-    keys: &[(i32, i64, &[i32])],
+    keys: &[(i32, i64, &[T])],
+    encode: fn(T) -> [u8; N],
 ) -> Vec<IndexManifestEntry> {
     use crate::spec::VarBinaryType;
     let mut entries = Vec::new();
@@ -2501,8 +2554,8 @@ async fn array_row_entries(
             BlockCompressionType::None,
             make_bitmap_key_comparator(&DataType::VarBinary(VarBinaryType::default())),
         );
-        for value in values {
-            let key = [id.to_be_bytes(), value.to_le_bytes()].concat();
+        for &value in values {
+            let key = [id.to_be_bytes().as_slice(), &encode(value)].concat();
             writer.write(Some(&key), 0).unwrap();
         }
         let result = writer.finish().await.unwrap();
@@ -2531,6 +2584,196 @@ async fn array_row_entries(
         entries.push(entry);
     }
     entries
+}
+
+#[tokio::test]
+async fn array_row_current_predicates_filter_old_and_new_files_after_widening() -> Result<()> {
+    use crate::spec::{
+        BigIntType, BinaryRow, DataEvolutionIndexSourceMeta, IntType, PredicateBuilder, Schema,
+        SchemaChange, TableSchema,
+    };
+    use crate::table::{CommitMessage, Table, TableCommit, TableWrite};
+    use arrow_array::{cast::AsArray, types::Int32Type};
+    use futures::TryStreamExt;
+
+    async fn append(table: &Table, user: &str, rows: &str) -> Result<()> {
+        let schema = crate::arrow::build_target_arrow_schema(table.schema().fields())?;
+        let batch = arrow_json::ReaderBuilder::new(schema)
+            .build(std::io::Cursor::new(rows))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut write = TableWrite::new(table, user.into())?;
+        write.write_arrow_batch(&batch).await?;
+        TableCommit::new(table.clone(), user.into())
+            .commit(write.prepare_commit().await?)
+            .await?;
+        Ok(())
+    }
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("items", array_row_type())
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .build()?;
+    let old = Table::new(
+        crate::io::FileIOBuilder::new("memory").build()?,
+        crate::catalog::Identifier::new("default", "items"),
+        "memory:/array-row-widened-index".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    old.file_io()
+        .new_output(&old.schema_manager().schema_path(0))?
+        .write(serde_json::to_vec(old.schema()).unwrap().into())
+        .await?;
+    append(
+        &old,
+        "old",
+        r#"{"id":0,"items":[{"a":2,"b":1}]}
+           {"id":1,"items":[{"a":1,"b":null}]}"#,
+    )
+    .await?;
+
+    // The surviving child changes name, position and type but retains field ID 3.
+    let path = |name: &str| vec!["items".into(), "element".into(), name.into()];
+    let schema = old.schema().apply_changes(vec![
+        SchemaChange::DropColumn {
+            field_names: path("a"),
+        },
+        SchemaChange::RenameColumn {
+            field_names: path("b"),
+            new_name: "key".into(),
+        },
+        SchemaChange::UpdateColumnType {
+            field_names: path("key"),
+            new_data_type: DataType::BigInt(BigIntType::new()),
+            keep_nullability: true,
+        },
+    ])?;
+    let table = old.copy_with_resolved_schema(schema, "main")?;
+
+    // Only the old file is covered by the rebuilt BIGINT index.
+    let entries = array_row_entries(
+        table.file_io(),
+        table.location(),
+        &[(3, 0, &[1])],
+        i64::to_le_bytes,
+    )
+    .await;
+    let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);
+    for entry in entries {
+        let mut file = entry.index_file;
+        file.row_count = 2;
+        file.global_index_meta.as_mut().unwrap().source_meta = Some(
+            DataEvolutionIndexSourceMeta::new_with_schema_id(1, table.schema().id())?.serialize(),
+        );
+        message.new_index_files.push(file);
+    }
+    TableCommit::new(table.clone(), "index".into())
+        .commit(vec![message])
+        .await?;
+    append(
+        &table,
+        "new",
+        r#"{"id":2,"items":[{"key":1}]}
+           {"id":3,"items":[{"key":2147483648}]}"#,
+    )
+    .await?;
+
+    let b = PredicateBuilder::new(table.schema().fields());
+    assert!(b.nested_field("items", &["a"]).is_err());
+    let key = b.nested_field("items", &["key"])?;
+    let filters = [
+        b.array_contains(&key, Datum::Long(1))?,
+        b.arrays_overlap(&key, vec![Datum::Long(1), Datum::Long(3)])?,
+        b.array_contains_all(&key, vec![Datum::Long(1)])?,
+    ];
+    for mode in ["fast", "full", "detail"] {
+        let table = table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            mode.into(),
+        )]));
+        for filter in &filters {
+            let mut read = table.new_read_builder();
+            read.with_projection(&["id"])?.with_filter(filter.clone());
+            let plan = read.new_scan().plan().await?;
+            let mut batches = read.new_read()?.to_arrow(plan.splits())?;
+            let mut ids = Vec::new();
+            while let Some(batch) = batches.try_next().await? {
+                ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            ids.sort_unstable();
+            let expected = if mode == "fast" {
+                &[0][..]
+            } else {
+                &[0, 2][..]
+            };
+            assert_eq!(ids, expected, "{mode}: {filter:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn array_row_decimal_overlap_keeps_covered_matches() {
+    use crate::spec::{ArrayType, DecimalType, PredicateBuilder, RowType};
+
+    let fields = [DataField::new(
+        1,
+        "items".into(),
+        DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![
+            DataField::new(
+                2,
+                "amount".into(),
+                DataType::Decimal(DecimalType::new(8, 2).unwrap()),
+            ),
+        ])))),
+    )];
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/array-row-decimal-overlap";
+    let entries = array_row_entries(&io, path, &[(2, 0, &[100])], i64::to_le_bytes).await;
+    let scanner = GlobalIndexScanner::create(&io, path, 2, 0, 0, &entries, &fields)
+        .unwrap()
+        .unwrap();
+    let b = PredicateBuilder::new(&fields);
+    let child = b.nested_field("items", &["amount"]).unwrap();
+    let one = Datum::Decimal {
+        unscaled: 10,
+        precision: 8,
+        scale: 1,
+    };
+    let impossible = Datum::Decimal {
+        unscaled: 1001,
+        precision: 8,
+        scale: 3,
+    };
+    let overflow = Datum::Decimal {
+        unscaled: 1_000_000,
+        precision: 7,
+        scale: 0,
+    };
+    let overlap = b
+        .arrays_overlap(
+            &child,
+            vec![one.clone(), impossible.clone(), overflow.clone()],
+        )
+        .unwrap();
+    let result = scanner.evaluate(&overlap).await.unwrap().unwrap();
+    assert_eq!(result.rows.ranges, [RowRange::new(0, 0)]);
+    assert_eq!(result.indexed_coverage, [RowRange::new(0, 1)]);
+    for impossible_filter in [
+        b.array_contains(&child, impossible.clone()).unwrap(),
+        b.array_contains(&child, overflow).unwrap(),
+        b.array_contains_all(&child, vec![one, impossible]).unwrap(),
+    ] {
+        let result = scanner.evaluate(&impossible_filter).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.indexed_coverage, [RowRange::new(0, 1)]);
+    }
 }
 
 fn array_row_type() -> DataType {
@@ -2596,6 +2839,7 @@ async fn array_row_full_scan_preserves_matches_outside_child_coverage() -> Resul
         table.file_io(),
         table.location(),
         &[(2, 0, &[1]), (3, 2, &[1])],
+        i32::to_le_bytes,
     )
     .await;
     let mut message = CommitMessage::new(BinaryRow::new(0).to_serialized_bytes(), 0, vec![]);
@@ -2676,6 +2920,7 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
         &io,
         path,
         &[(2, 0, &[1]), (2, 0, &[2]), (3, 2, &[1]), (2, 6, &[1, 2])],
+        i32::to_le_bytes,
     )
     .await;
     // Files with conflicting child coverage cannot establish coverage for either child.
@@ -2729,8 +2974,198 @@ async fn array_row_multivalue_uses_child_coverage_and_combines_key_files() {
     let result = scanner.evaluate(&overlap).await.unwrap().unwrap();
     assert_eq!(result.rows.ranges, [RowRange::new(2, 2)]);
     assert_eq!(result.indexed_coverage, [RowRange::new(2, 3)]);
+    let false_conjunct = builder.array_contains(&a, Datum::Int(99)).unwrap();
+    let false_disjunction = Predicate::or(vec![
+        false_conjunct.clone(),
+        builder.array_contains(&a, Datum::Int(100)).unwrap(),
+    ]);
+    for bounded in [false, true] {
+        scanner.defer_bitmap_ranges = bounded;
+        for conjunct in [&false_conjunct, &false_disjunction] {
+            let predicate = Predicate::and(vec![overlap.clone(), conjunct.clone()]);
+            let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+            assert!(result.rows.is_empty());
+            assert!(result.fully_evaluated);
+            assert_eq!(
+                result.indexed_coverage,
+                [RowRange::new(0, 1), RowRange::new(6, 7)],
+                "{predicate:?}, bounded={bounded}"
+            );
+        }
+    }
     let empty = builder.array_contains_all(a, vec![]).unwrap();
     assert!(scanner.evaluate(&empty).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
+    use crate::spec::{IntType, PredicateBuilder};
+
+    let flag_type = DataType::Int(IntType::new());
+    let fields = [
+        DataField::new(1, "items".into(), array_row_type()),
+        DataField::new(4, "flag".into(), flag_type.clone()),
+    ];
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/array-row-with-bitmap-not-in";
+    let mut entries = array_row_entries(&io, path, &[(2, 0, &[1])], i32::to_le_bytes).await;
+    let output = VecFileWrite::new();
+    let mut writer = BitmapGlobalIndexWriter::new(
+        Box::new(output.clone()),
+        1,
+        BlockCompressionType::None,
+        make_bitmap_key_comparator(&flag_type),
+    );
+    for (row, value) in [1i32, 2, 1, 2].into_iter().enumerate() {
+        writer
+            .write(Some(&value.to_le_bytes()), row as i64)
+            .unwrap();
+    }
+    let result = writer.finish().await.unwrap();
+    let bytes = output.to_vec();
+    let name = "flag.index";
+    let mut entry =
+        make_global_index_entry_with_type(BITMAP_GLOBAL_INDEX_TYPE, name, 4, 0, 3, &result.meta);
+    entry.index_file.file_size = bytes.len() as i64;
+    entry.index_file.row_count = 4;
+    io.new_output(&format!("{path}/index/{name}"))
+        .unwrap()
+        .write(bytes.into())
+        .await
+        .unwrap();
+    entries.push(entry);
+
+    let mut scanner =
+        GlobalIndexScanner::create(&io, path, 2, i64::MAX, i64::MAX, &entries, &fields)
+            .unwrap()
+            .unwrap();
+    let probe = Arc::new(QueryIoProbe::default());
+    scanner.query_io_probe = Some(probe.clone());
+    let builder = PredicateBuilder::new(&fields);
+    let child = builder.nested_field("items", &["a"]).unwrap();
+    let matching = builder.array_contains(&child, Datum::Int(1)).unwrap();
+    let not_one = builder.not_equal("flag", Datum::Int(1)).unwrap();
+    let not_two = builder.not_equal("flag", Datum::Int(2)).unwrap();
+    let not_in = builder
+        .is_not_in("flag", vec![Datum::Int(2), Datum::Int(3)])
+        .unwrap();
+    let flag_present = builder.is_not_null("flag").unwrap();
+    for (children, end, queries) in [
+        (vec![&matching, &not_one, &not_two], 3, 2),
+        (vec![&matching, &not_one, &flag_present, &not_two], 3, 2),
+        (vec![&not_one, &not_two, &matching], 3, 1),
+        (vec![&not_one, &matching, &not_two], 1, 3),
+        (vec![&not_one, &matching, &not_in], 1, 3),
+    ] {
+        probe.predicate_queries.store(0, TestOrdering::SeqCst);
+        let predicate = Predicate::and(children.into_iter().cloned().collect());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        assert!(result.fully_evaluated);
+        assert_eq!(
+            result.indexed_coverage,
+            [RowRange::new(0, end)],
+            "{predicate}"
+        );
+        assert_eq!(
+            probe.predicate_queries.load(TestOrdering::SeqCst),
+            queries,
+            "{predicate}"
+        );
+    }
+
+    let not_three = builder.not_equal("flag", Datum::Int(3)).unwrap();
+    // A bound on the same bitmap field rules out the entire shard. Neither
+    // a single <> nor a coalesced NOT IN should open it independently.
+    let outside = builder.greater_than("flag", Datum::Int(10)).unwrap();
+    for children in [
+        vec![&outside, &not_one],
+        vec![&not_one, &not_two, &outside],
+        vec![&not_one, &outside, &matching],
+        vec![&not_one, &not_two, &outside, &matching],
+    ] {
+        probe.predicate_queries.store(0, TestOrdering::SeqCst);
+        let predicate = Predicate::and(children.into_iter().cloned().collect());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.indexed_coverage, [RowRange::new(0, 3)]);
+        assert_eq!(
+            probe.predicate_queries.load(TestOrdering::SeqCst),
+            0,
+            "{predicate}"
+        );
+    }
+
+    probe.predicate_queries.store(0, TestOrdering::SeqCst);
+    let result = scanner
+        .evaluate(&Predicate::and(vec![not_two, not_three]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.rows.ranges,
+        [RowRange::new(0, 0), RowRange::new(2, 2)]
+    );
+    assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 1);
+}
+
+#[test]
+fn redundant_not_null_checks_follow_nested_and_or_requirements() {
+    use crate::spec::{IntType, PredicateBuilder};
+
+    let fields = [
+        DataField::new(1, "items".into(), array_row_type()),
+        DataField::new(4, "id".into(), DataType::Int(IntType::new())),
+        DataField::new(5, "value".into(), DataType::Int(IntType::new())),
+    ];
+    let builder = PredicateBuilder::new(&fields);
+    let id_present = builder.is_not_null("id").unwrap();
+    let id_matches = builder.equal("id", Datum::Int(1)).unwrap();
+    let value_matches = builder.equal("value", Datum::Int(1)).unwrap();
+    let id_null = builder.is_null("id").unwrap();
+    for (conjunct, redundant) in [
+        (
+            Predicate::or(vec![
+                id_matches.clone(),
+                Predicate::and(vec![id_matches.clone(), value_matches.clone()]),
+            ]),
+            true,
+        ),
+        (Predicate::or(vec![id_matches, value_matches]), false),
+        (id_null, false),
+    ] {
+        let mut children = vec![id_present.clone(), conjunct.clone()];
+        prune_redundant_not_null(&mut children, &fields);
+        let expected = if redundant {
+            vec![conjunct]
+        } else {
+            vec![id_present.clone(), conjunct]
+        };
+        assert_eq!(children, expected);
+    }
+
+    let a = builder.nested_field("items", &["a"]).unwrap();
+    let b = builder.nested_field("items", &["b"]).unwrap();
+    let membership = Predicate::or(vec![
+        builder.array_contains(&a, Datum::Int(1)).unwrap(),
+        builder.array_contains(&b, Datum::Int(1)).unwrap(),
+    ]);
+    let mut children = vec![
+        builder.is_not_null("items").unwrap(),
+        builder.is_not_null(&a).unwrap(),
+        membership.clone(),
+    ];
+    prune_redundant_not_null(&mut children, &fields);
+    assert_eq!(children, [membership]);
+
+    // A different column can reuse the name of a projected array after a rename.
+    let renamed = [
+        fields[0].clone().with_name("archive".into()),
+        fields[1].clone().with_name("items".into()),
+    ];
+    let mut children = vec![builder.is_not_null(&a).unwrap(), int_eq("items", 1, 50)];
+    prune_redundant_not_null(&mut children, &renamed);
+    assert_eq!(children.len(), 2);
 }
 
 #[tokio::test]
@@ -4224,6 +4659,20 @@ async fn test_or_batches_btree_equalities_with_unindexed_residuals() {
             .1,
         "unindexed conjuncts must stay in the residual filter"
     );
+
+    // If the batched equalities all miss, each AND is proven empty.
+    let miss = Predicate::or(
+        [11, 21]
+            .map(|key| Predicate::and(vec![int_eq("id", 0, key), int_eq("residual", 1, key)]))
+            .to_vec(),
+    );
+    assert_eq!(
+        scanner
+            .matching_exact_ranges(&miss, &[RowRange::new(0, 99)])
+            .await
+            .unwrap(),
+        Some(Vec::new())
+    );
 }
 
 #[tokio::test]
@@ -4500,7 +4949,7 @@ async fn test_compound_and_finishes_leaf_groups_before_starting_branches() {
 }
 
 #[tokio::test]
-async fn test_compound_and_ignores_unsupported_children_and_keeps_empty_results() {
+async fn test_compound_and_ignores_unsupported_children() {
     let (scanner, _probe, _tmp) = setup_compound_and_scanner(4);
     let predicate = Predicate::and(vec![
         Predicate::or(vec![int_eq("field1", 0, 50), int_eq("missing", 4, 50)]),
@@ -4522,17 +4971,143 @@ async fn test_compound_and_ignores_unsupported_children_and_keeps_empty_results(
         .await
         .unwrap()
         .is_none());
+}
 
-    let (scanner, probe, _tmp) = setup_compound_and_scanner(4);
+#[tokio::test]
+async fn test_compound_and_keeps_coverage_of_first_empty_child() {
+    let (mut scanner, _probe, _tmp) = setup_compound_and_scanner(4);
+    let no_match_disjunction =
+        Predicate::or(vec![int_eq("field1", 0, 51), int_eq("field2", 1, 51)]);
+    let no_match_leaf = int_eq("field3", 2, 51);
+    let matching_disjunction = compound_and_children().remove(1);
+    let cases = [
+        (
+            vec![matching_disjunction.clone(), no_match_disjunction.clone()],
+            RowRange::new(10, 99),
+            HashSet::from([1, 2]),
+        ),
+        (
+            vec![matching_disjunction, no_match_leaf.clone()],
+            RowRange::new(20, 119),
+            HashSet::from([3]),
+        ),
+        (
+            vec![no_match_disjunction.clone(), no_match_leaf.clone()],
+            RowRange::new(10, 99),
+            HashSet::from([1, 2]),
+        ),
+        (
+            vec![no_match_leaf.clone(), no_match_disjunction.clone()],
+            RowRange::new(20, 119),
+            HashSet::from([3]),
+        ),
+        (
+            vec![int_eq("field3", 2, 50), no_match_disjunction, no_match_leaf],
+            RowRange::new(10, 99),
+            HashSet::from([1, 2]),
+        ),
+        (
+            vec![
+                int_eq("field3", 2, 50),
+                int_eq("field3", 2, 52),
+                compound_and_children().remove(0),
+            ],
+            RowRange::new(20, 99),
+            HashSet::from([1, 2, 3]),
+        ),
+    ];
+    for bounded in [false, true] {
+        scanner.defer_bitmap_ranges = bounded;
+        for (children, coverage, fields) in &cases {
+            let predicate = Predicate::and(children.clone());
+            let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+            assert!(result.rows.is_empty(), "{predicate:?}, bounded={bounded}");
+            assert!(result.fully_evaluated);
+            assert!(result.candidate_ranges.is_empty());
+            assert_eq!(
+                result.indexed_coverage,
+                std::slice::from_ref(coverage),
+                "{predicate:?}"
+            );
+            assert_eq!(&result.evaluated_field_ids, fields);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_compound_and_empty_intersection_is_exact_on_shared_coverage() {
+    let (mut scanner, _probe, _tmp) = setup_compound_and_scanner(4);
+    let predicate = Predicate::and(vec![
+        int_eq("field1", 0, 50),
+        int_eq("field2", 1, 50),
+        int_eq("missing", 4, 50),
+    ]);
+    for bounded in [false, true] {
+        scanner.defer_bitmap_ranges = bounded;
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        assert!(result.fully_evaluated);
+        assert!(result.candidate_ranges.is_empty());
+        assert_eq!(result.indexed_coverage, [RowRange::new(10, 99)]);
+        assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2]));
+    }
+}
+
+#[tokio::test]
+async fn test_empty_and_keeps_coverage_if_a_group_recheck_fails() {
+    let (scanner, _probe, tmp) = setup_compound_and_scanner(4);
+    std::fs::remove_file(tmp.path().join("index/field3.bin")).unwrap();
     let predicate = Predicate::and(vec![
         Predicate::or(vec![int_eq("field1", 0, 51), int_eq("field2", 1, 51)]),
-        compound_and_children().remove(1),
+        int_eq("field3", 2, 50),
+        int_eq("field3", 2, 999),
     ]);
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
-    assert!(result.rows.ranges.is_empty());
-    assert_eq!(result.indexed_coverage, vec![RowRange::new(30, 99)]);
-    assert_eq!(result.evaluated_field_ids, HashSet::from([1, 2, 3, 4]));
-    assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 4);
+    assert!(result.rows.is_empty());
+    assert!(result.fully_evaluated);
+    assert_eq!(result.indexed_coverage, [RowRange::new(10, 99)]);
+}
+
+#[tokio::test]
+async fn test_empty_and_proof_can_supply_an_exact_filter() {
+    let (scanner, _probe, _tmp) = setup_compound_and_scanner(4);
+    let predicate = Predicate::and(vec![int_eq("field1", 0, 50), int_eq("field2", 1, 51)]);
+    let (rows, exact, candidates) = scanner
+        .matching_ranges_with_exactness(&predicate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rows.is_empty());
+    assert!(exact);
+    assert!(candidates.is_empty());
+    assert_eq!(
+        scanner
+            .matching_exact_ranges(&predicate, &[RowRange::new(10, 99)])
+            .await
+            .unwrap(),
+        Some(Vec::new())
+    );
+    assert!(scanner
+        .matching_exact_ranges(&predicate, &[RowRange::new(0, 99)])
+        .await
+        .unwrap()
+        .is_none());
+
+    // Only field2 contributes to the surviving arm. The empty AND's coverage
+    // still limits which rows can reuse this exact OR answer.
+    let filter = Predicate::or(vec![predicate, int_eq("field2", 1, 50)]);
+    assert_eq!(
+        scanner
+            .matching_exact_ranges(&filter, &[RowRange::new(10, 109)])
+            .await
+            .unwrap(),
+        Some(vec![RowRange::new(35, 35)])
+    );
+    assert!(scanner
+        .matching_exact_ranges(&filter, &[RowRange::new(0, 109)])
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
