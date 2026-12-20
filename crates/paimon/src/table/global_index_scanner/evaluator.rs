@@ -24,7 +24,7 @@ use super::entry::{
 };
 use super::predicates::{
     entries_support_predicate, is_global_index_supported_op, is_multivalue_predicate,
-    select_entries_for_predicates,
+    prune_redundant_not_null, select_entries_for_predicates,
 };
 use super::query_plan::{
     fallback_plan_evaluates_entry, requires_fallback_scan, EntryQueryPlan, FallbackScanPlan,
@@ -48,7 +48,7 @@ use crate::table::RowRange;
 use crate::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 
 type EvaluateFuture<'a> = std::pin::Pin<
@@ -57,17 +57,64 @@ type EvaluateFuture<'a> = std::pin::Pin<
 
 type PredicateTuple<'a> = (PredicateOperator, &'a [Datum], &'a DataType);
 
+fn is_range_pair(predicates: &[PredicateTuple<'_>]) -> bool {
+    use PredicateOperator::{Gt, GtEq, Lt, LtEq};
+    let [first, second] = predicates else {
+        return false;
+    };
+    matches!(
+        (first.0, second.0),
+        (Gt | GtEq, Lt | LtEq) | (Lt | LtEq, Gt | GtEq)
+    ) && extract_between(predicates).0.is_some()
+}
+
+enum AndFieldResult {
+    Declined,
+    Evaluated(GlobalIndexScanResult),
+    Empty(usize, GlobalIndexScanResult),
+}
+
 pub(super) struct GlobalIndexScanResult {
     pub(super) rows: IndexRows,
+    // Track which indexes contributed for planner assertions only.
+    #[cfg(test)]
     pub(super) evaluated_field_ids: HashSet<i32>,
     pub(super) indexed_coverage: Vec<RowRange>,
-    /// False when an AND conjunct was declined or only some constraints were
-    /// selected for a field. Contributing field IDs alone cannot prove exactness.
+    /// False if a surviving predicate was skipped or needs a residual check
+    /// for all hits. An empty AND is exact within its own coverage.
     pub(super) fully_evaluated: bool,
     /// Rows in `rows` that are only candidates: a bitmap answers floating
     /// ranges and negations with every non-null row. Callers check this against
     /// the rows they actually use.
     pub(super) candidate_ranges: Vec<RowRange>,
+}
+
+impl GlobalIndexScanResult {
+    fn intersect_conjunct(combined: &mut Option<Self>, mut conjunct: Self) {
+        if let Some(previous) = combined.take() {
+            conjunct.rows = previous.rows.intersect(conjunct.rows);
+            conjunct.indexed_coverage =
+                intersect_sorted_ranges(&previous.indexed_coverage, &conjunct.indexed_coverage);
+            #[cfg(test)]
+            conjunct
+                .evaluated_field_ids
+                .extend(previous.evaluated_field_ids);
+            conjunct.fully_evaluated &= previous.fully_evaluated;
+            conjunct.candidate_ranges.extend(previous.candidate_ranges);
+        }
+        *combined = Some(conjunct);
+    }
+
+    fn finish_and(mut self) -> Self {
+        if self.rows.is_empty() {
+            // An empty candidate set proves the AND false within its coverage.
+            self.fully_evaluated = true;
+            self.candidate_ranges.clear();
+        } else {
+            self.candidate_ranges = candidates_within(self.candidate_ranges, &self.rows.ranges);
+        }
+        self
+    }
 }
 
 /// Row ranges, indexed coverage, whether every predicate was evaluated, and
@@ -331,6 +378,20 @@ impl GlobalIndexScanner {
         }
     }
 
+    fn indexed_leaf(
+        &self,
+        column: &str,
+        op: PredicateOperator,
+        literals: &[Datum],
+    ) -> Option<(i32, &[GlobalIndexEntry])> {
+        if !is_global_index_supported_op(op) {
+            return None;
+        }
+        let id = crate::table::find_field_id_by_name(&self.schema_fields, column)?;
+        let entries = self.entries_for_field(id)?;
+        entries_support_predicate(entries, op, literals).then_some((id, entries))
+    }
+
     /// Evaluate a predicate against the global indexes and return matching row ranges.
     /// Returns `None` if the predicate cannot be evaluated by the global index.
     pub(super) fn evaluate<'a>(&'a self, predicate: &'a Predicate) -> EvaluateFuture<'a> {
@@ -398,33 +459,18 @@ impl GlobalIndexScanner {
                     data_type,
                     ..
                 } => {
-                    if !is_global_index_supported_op(*op) {
+                    let Some((field_id, entries)) = self.indexed_leaf(column, *op, literals) else {
                         return Ok(None);
-                    }
-                    let field_id = self.find_field_id_by_name(column)?;
-                    let field_id = match field_id {
-                        Some(id) => id,
-                        None => return Ok(None),
                     };
-                    let entries = match self.entries_for_field(field_id) {
-                        Some(e) => e,
-                        None => return Ok(None),
-                    };
-                    if !entries_support_predicate(entries, *op, literals) {
-                        return Ok(None);
-                    }
                     let predicates = [(*op, literals.as_slice(), data_type)];
                     let selected_entries = select_entries_for_predicates(entries, &predicates);
-                    self.evaluate_single(field_id, &selected_entries, &predicates[0])
+                    self.evaluate_field(field_id, &selected_entries, &predicates)
                         .await
                 }
                 Predicate::And(_) => {
                     let mut children = predicate.clone().split_and();
-                    let mut row_ranges: Option<IndexRows> = None;
-                    let mut indexed_coverage: Option<Vec<RowRange>> = None;
-                    let mut evaluated_field_ids = HashSet::new();
-                    let mut fully_evaluated = true;
-                    let mut candidate_ranges = Vec::new();
+                    prune_redundant_not_null(&mut children, &self.schema_fields);
+                    let mut combined = None;
                     loop {
                         let remaining_predicate = Predicate::And(children.clone());
                         let Some(composite) = self.evaluate_composite(&remaining_predicate).await?
@@ -432,19 +478,10 @@ impl GlobalIndexScanner {
                             break;
                         };
                         let result = composite.result;
-                        fully_evaluated &= result.fully_evaluated;
-                        candidate_ranges.extend(result.candidate_ranges);
-                        row_ranges = Some(match row_ranges {
-                            None => result.rows,
-                            Some(existing) => existing.intersect(result.rows),
-                        });
-                        indexed_coverage = Some(match indexed_coverage {
-                            None => result.indexed_coverage,
-                            Some(existing) => {
-                                intersect_sorted_ranges(&existing, &result.indexed_coverage)
-                            }
-                        });
-                        evaluated_field_ids.extend(result.evaluated_field_ids);
+                        if result.rows.is_empty() {
+                            return Ok(Some(result.finish_and()));
+                        }
+                        GlobalIndexScanResult::intersect_conjunct(&mut combined, result);
                         // Java keeps suffix constraints on this tuple as data
                         // filters, then continues planning independent indexes.
                         let previous_len = children.len();
@@ -459,160 +496,222 @@ impl GlobalIndexScanner {
                             break;
                         }
                     }
-                    // Reuse readers for the same field and analyzer. Two term predicates
-                    // can each have index coverage without sharing a compatible shard.
-                    let mut leaf_groups: std::collections::HashMap<
-                        (i32, Option<&str>),
-                        Vec<PredicateTuple<'_>>,
-                    > = std::collections::HashMap::new();
-                    let mut non_leaf_children = Vec::new();
-
-                    for child in &children {
-                        if let Predicate::Leaf {
+                    let mut leaf_groups = HashMap::new();
+                    let mut non_leaf_positions = Vec::new();
+                    let mut declined = false;
+                    let mut remaining = children.iter_mut().enumerate().peekable();
+                    while let Some((mut position, child)) = remaining.next() {
+                        let Predicate::Leaf {
                             column,
+                            index,
                             op,
                             literals,
                             data_type,
-                            ..
                         } = child
+                        else {
+                            non_leaf_positions.push(position);
+                            continue;
+                        };
+                        let Some((field_id, entries)) = self.indexed_leaf(column, *op, literals)
+                        else {
+                            // An unindexed leaf cannot change coverage or justify
+                            // rechecking other fields for an empty conjunct.
+                            if self.composite_entries.is_empty() {
+                                declined = true;
+                            } else {
+                                non_leaf_positions.push(position);
+                            }
+                            continue;
+                        };
+                        // Java treats each adjacent run of bitmap inequalities as one NOT IN.
+                        let bitmap_exclusion =
+                            matches!(*op, PredicateOperator::NotEq | PredicateOperator::NotIn)
+                                && entries
+                                    .iter()
+                                    .all(|e| e.index_type == GlobalIndexFileKind::Bitmap);
+                        if bitmap_exclusion
+                            && *op == PredicateOperator::NotEq
+                            && literals.len() == 1
                         {
-                            if is_global_index_supported_op(*op) {
-                                if let Some(field_id) = self.find_field_id_by_name(column)? {
-                                    if self.entries_for_field(field_id).is_some_and(|entries| {
-                                        entries_support_predicate(entries, *op, literals)
-                                    }) {
-                                        let analyzer = if op.is_text_match() {
-                                            Some(crate::ftindex::term_match_literals(literals)?.1)
-                                        } else {
-                                            None
-                                        };
-                                        leaf_groups
-                                            .entry((field_id, analyzer))
-                                            .or_default()
-                                            .push((*op, literals.as_slice(), data_type));
-                                        continue;
-                                    }
+                            while let Some((
+                                next_position,
+                                Predicate::Leaf {
+                                    column: next_column,
+                                    index: next_index,
+                                    data_type: next_type,
+                                    op: PredicateOperator::NotEq,
+                                    literals: next_literals,
+                                },
+                            )) = remaining.peek_mut()
+                            {
+                                if next_column != column
+                                    || next_index != index
+                                    || next_type != data_type
+                                    || next_literals.len() != 1
+                                {
+                                    break;
                                 }
+                                *op = PredicateOperator::NotIn;
+                                literals.append(next_literals);
+                                // The next bound is adjacent to the end of this run.
+                                position = *next_position;
+                                remaining.next();
                             }
                         }
-                        non_leaf_children.push(child);
+                        // Two text predicates on the same field can use different shards.
+                        let analyzer = if op.is_text_match() {
+                            Some(crate::ftindex::term_match_literals(literals)?.1)
+                        } else {
+                            None
+                        };
+                        let (_, group, only_exclusions) = leaf_groups
+                            .entry((field_id, analyzer))
+                            .or_insert_with(|| (entries, Vec::new(), true));
+                        *only_exclusions &= bitmap_exclusion;
+                        group.push((position, (*op, literals.as_slice(), &*data_type)));
                     }
 
-                    // Evaluate independent index groups concurrently and reuse each shard
-                    // reader when evaluating the predicates it supports.
+                    // Evaluate independent groups concurrently, sharing readers within each group.
+                    let scalar_only = combined.is_none() && non_leaf_positions.is_empty();
+                    let only_group = scalar_only && leaf_groups.len() == 1;
+                    // An independent empty proof cannot change a shared domain.
+                    // Compare it once, only after a grouped lookup returns empty.
+                    let shared = std::sync::OnceLock::new();
+                    let same_coverage = |ranges: &[RowRange]| {
+                        use GlobalIndexFileKind::{BTree, Bitmap};
+                        if !scalar_only || only_group {
+                            return only_group;
+                        }
+                        *shared.get_or_init(|| {
+                            leaf_groups.values().all(|(entries, ..)| {
+                                // Mixed index families can select different subsets per operator.
+                                entries
+                                    .iter()
+                                    .all(|e| matches!(e.index_type, BTree | Bitmap))
+                                    && super::composite::coverage(entries) == ranges
+                            })
+                        })
+                    };
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
-                    for ((field_id, _), predicates) in &leaf_groups {
-                        if let Some(entries) = self.entries_for_field(*field_id) {
-                            let field_id = *field_id;
-                            let mut selected_predicates = predicates.clone();
-                            let mut selected_entries =
+                    // Keep bounds with exclusions so they prune the same shards.
+                    // When only bitmap exclusions remain, evaluate separate runs
+                    // just once each to preserve their individual empty proofs.
+                    let groups = leaf_groups.iter().flat_map(
+                        |(&(id, _), (entries, predicates, only_exclusions))| {
+                            let size = if *only_exclusions && !only_group {
+                                1
+                            } else {
+                                predicates.len()
+                            };
+                            predicates
+                                .chunks(size)
+                                .map(move |group| (id, *entries, group))
+                        },
+                    );
+                    for (field_id, entries, predicates) in groups {
+                        let position = predicates[0].0;
+                        let mut selected_predicates = predicates
+                            .iter()
+                            .map(|(_, tuple)| *tuple)
+                            .collect::<Vec<_>>();
+                        let mut selected_entries =
+                            select_entries_for_predicates(entries, &selected_predicates);
+                        if selected_entries.is_empty() {
+                            // Each leaf already has an index, but their index families may differ.
+                            selected_predicates.truncate(1);
+                            selected_entries =
                                 select_entries_for_predicates(entries, &selected_predicates);
-                            if selected_entries.is_empty() {
-                                for predicate in predicates {
-                                    let candidate_predicates = vec![*predicate];
-                                    let candidate_entries = select_entries_for_predicates(
-                                        entries,
-                                        &candidate_predicates,
-                                    );
-                                    if !candidate_entries.is_empty() {
-                                        selected_predicates = candidate_predicates;
-                                        selected_entries = candidate_entries;
-                                        break;
+                        }
+                        let group_fully_evaluated = selected_predicates.len() == predicates.len();
+                        leaf_futures.push(async move {
+                            let Some(mut result) = self
+                                .evaluate_field(field_id, &selected_entries, &selected_predicates)
+                                .await?
+                            else {
+                                return Ok(AndFieldResult::Declined);
+                            };
+                            if result.rows.is_empty() {
+                                if selected_predicates.len() == 1
+                                    || is_range_pair(&selected_predicates)
+                                {
+                                    return Ok(AndFieldResult::Empty(position, result));
+                                }
+                                // The batch may be empty only because its hits
+                                // do not intersect. Recheck when individual
+                                // lookups could change the AND's coverage.
+                                if selected_entries.len() != entries.len()
+                                    || !same_coverage(&result.indexed_coverage)
+                                {
+                                    if let Some((position, proof)) = self
+                                        .first_empty_field_conjunct(field_id, entries, predicates)
+                                        .await
+                                    {
+                                        return Ok(AndFieldResult::Empty(position, proof));
                                     }
                                 }
                             }
-                            let fully_evaluated = selected_predicates.len() == predicates.len();
-                            leaf_futures.push(async move {
-                                let result = self
-                                    .evaluate_leaf(&selected_entries, &selected_predicates)
-                                    .await?;
-                                Ok((field_id, result, fully_evaluated))
-                            });
-                        }
+                            result.fully_evaluated &= group_fully_evaluated;
+                            Ok(AndFieldResult::Evaluated(result))
+                        });
                     }
                     let leaf_group_count = leaf_futures.len();
-                    let (
-                        mut row_ranges,
-                        mut indexed_coverage,
-                        mut evaluated_field_ids,
-                        mut fully_evaluated,
-                        mut candidate_ranges,
-                    ) = try_fold_bounded(
+                    let (mut combined, empty_group, mut declined) = try_fold_bounded(
                         leaf_futures,
                         leaf_group_count.max(1),
-                        (
-                            row_ranges,
-                            indexed_coverage,
-                            evaluated_field_ids,
-                            fully_evaluated,
-                            candidate_ranges,
-                        ),
-                        |(
-                            row_ranges,
-                            indexed_coverage,
-                            evaluated_field_ids,
-                            fully_evaluated,
-                            candidate_ranges,
-                        ),
-                         (field_id, result, group_fully_evaluated)| {
-                            *fully_evaluated &= group_fully_evaluated && result.is_some();
-                            if let Some((ranges, coverage, leaf_fully_evaluated, candidates)) =
-                                result
-                            {
-                                *fully_evaluated &= leaf_fully_evaluated;
-                                candidate_ranges.extend(candidates);
-                                *row_ranges = Some(match row_ranges.take() {
-                                    None => ranges,
-                                    Some(existing) => existing.intersect(ranges),
-                                });
-                                *indexed_coverage = Some(match indexed_coverage.take() {
-                                    None => coverage,
-                                    Some(existing) => intersect_sorted_ranges(&existing, &coverage),
-                                });
-                                evaluated_field_ids.insert(field_id);
+                        (combined, None::<(usize, GlobalIndexScanResult)>, declined),
+                        |(combined, empty_group, declined), result| match result {
+                            AndFieldResult::Empty(position, result) => {
+                                if empty_group
+                                    .as_ref()
+                                    .is_none_or(|(first, _)| position < *first)
+                                {
+                                    *empty_group = Some((position, result));
+                                    *combined = None;
+                                }
                             }
+                            AndFieldResult::Evaluated(result) if empty_group.is_none() => {
+                                GlobalIndexScanResult::intersect_conjunct(combined, result);
+                            }
+                            AndFieldResult::Evaluated(_) => {}
+                            AndFieldResult::Declined => *declined = true,
                         },
                     )
                     .await?;
 
-                    // Evaluate non-leaf children concurrently in predicate order.
-                    let stream = futures::stream::iter(0..non_leaf_children.len())
-                        .map(|index| self.evaluate(non_leaf_children[index]))
+                    // Keep the first empty result in plan order even when scalar
+                    // groups finish out of order.
+                    let end = empty_group.as_ref().map_or(children.len(), |(pos, _)| *pos);
+                    let positions = non_leaf_positions.into_iter().take_while(|&pos| pos < end);
+                    let stream = futures::stream::iter(positions)
+                        .map(|position| self.evaluate(&children[position]))
                         .buffered(self.global_index_thread_num);
                     futures::pin_mut!(stream);
                     while let Some(result) = stream.try_next().await? {
-                        if let Some(child_result) = result {
-                            fully_evaluated &= child_result.fully_evaluated;
-                            candidate_ranges.extend(child_result.candidate_ranges);
-                            row_ranges = Some(match row_ranges {
-                                None => child_result.rows,
-                                Some(existing) => existing.intersect(child_result.rows),
-                            });
-                            evaluated_field_ids.extend(child_result.evaluated_field_ids);
-                            indexed_coverage = Some(match indexed_coverage {
-                                None => child_result.indexed_coverage,
-                                Some(existing) => intersect_sorted_ranges(
-                                    &existing,
-                                    &child_result.indexed_coverage,
-                                ),
-                            });
-                        } else {
-                            fully_evaluated = false;
+                        match result {
+                            Some(result) if result.rows.is_empty() => {
+                                return Ok(Some(result.finish_and()));
+                            }
+                            Some(result) if empty_group.is_none() => {
+                                GlobalIndexScanResult::intersect_conjunct(&mut combined, result);
+                            }
+                            Some(_) => {}
+                            None => declined = true,
                         }
                     }
 
-                    Ok(row_ranges.map(|row_ranges| GlobalIndexScanResult {
-                        candidate_ranges: candidates_within(candidate_ranges, &row_ranges.ranges),
-                        rows: row_ranges,
-                        evaluated_field_ids,
-                        indexed_coverage: indexed_coverage.unwrap_or_default(),
-                        fully_evaluated,
+                    if let Some((_, result)) = empty_group {
+                        return Ok(Some(result.finish_and()));
+                    }
+                    Ok(combined.map(|mut result| {
+                        result.fully_evaluated &= !declined;
+                        result.finish_and()
                     }))
                 }
                 Predicate::Or(children) => {
                     if let Some(batched) = self.batched_or_btree_eq(children)? {
                         if let Some(mut result) = self.evaluate(&batched).await? {
-                            result.fully_evaluated = false;
+                            // A miss rules out every arm before its unindexed residual.
+                            result.fully_evaluated = result.rows.is_empty();
                             return Ok(Some(result));
                         }
                     }
@@ -622,6 +721,7 @@ impl GlobalIndexScanner {
                     // turn them back into candidates.
                     let mut exact_ranges = Vec::new();
                     let mut fully_evaluated = true;
+                    #[cfg(test)]
                     let mut evaluated_field_ids = HashSet::new();
                     let mut indexed_coverage: Option<Vec<RowRange>> = None;
                     let stream = futures::stream::iter(0..children.len())
@@ -645,6 +745,7 @@ impl GlobalIndexScanner {
                                 }
                                 all_ranges.extend(child_result.rows);
                                 candidate_ranges.extend(child_result.candidate_ranges);
+                                #[cfg(test)]
                                 evaluated_field_ids.extend(child_result.evaluated_field_ids);
                                 indexed_coverage = Some(match indexed_coverage {
                                     None => child_result.indexed_coverage,
@@ -664,6 +765,7 @@ impl GlobalIndexScanner {
                             &exact_ranges,
                         ),
                         rows,
+                        #[cfg(test)]
                         evaluated_field_ids,
                         indexed_coverage: indexed_coverage.unwrap_or_default(),
                         fully_evaluated,
@@ -684,18 +786,26 @@ impl GlobalIndexScanner {
         let Some(entries) = self.entries_for_field(field_id) else {
             return Ok(None);
         };
-        let all = op == PredicateOperator::ArrayContainsAll;
-        if all && literals.is_empty() {
+        if op == PredicateOperator::ArrayContainsAll && literals.is_empty() {
             return Ok(None);
         }
-        let (whole, split) =
-            super::entry::array_child_entries(entries, child.id(), all && literals.len() > 1);
+        let Some((binary, keys)) = array_child_keys(child, op, literals) else {
+            return Ok(None);
+        };
+        // Empty overlap has an exact empty answer in the covered shards.
+        let op = if keys.is_empty() {
+            PredicateOperator::ArraysOverlap
+        } else {
+            op
+        };
+        let (whole, split) = super::entry::array_child_entries(
+            entries,
+            child.id(),
+            op == PredicateOperator::ArrayContainsAll && keys.len() > 1,
+        );
         if whole.is_empty() && split.is_empty() {
             return Ok(None);
         }
-        let Some((binary, keys)) = array_child_keys(child, literals) else {
-            return Ok(None);
-        };
         // Only ranges split by key need a union across files before intersecting keys.
         let mut split_matches: Option<GlobalIndexScanResult> = None;
         if !split.is_empty() {
@@ -704,13 +814,12 @@ impl GlobalIndexScanner {
                 if matches!(key, Datum::Bytes(bytes) if !seen.insert(bytes)) {
                     continue;
                 }
-                let lookup = (
+                let lookup = [(
                     PredicateOperator::ArrayContains,
                     std::slice::from_ref(key),
                     &binary,
-                );
-                let Some(mut result) = self.evaluate_single(field_id, &split, &lookup).await?
-                else {
+                )];
+                let Some(mut result) = self.evaluate_field(field_id, &split, &lookup).await? else {
                     return Ok(None);
                 };
                 if let Some(previous) = split_matches {
@@ -727,7 +836,7 @@ impl GlobalIndexScanner {
             return Ok(split_matches);
         }
         let Some(mut result) = self
-            .evaluate_single(field_id, &whole, &(op, &keys, &binary))
+            .evaluate_field(field_id, &whole, &[(op, &keys, &binary)])
             .await?
         else {
             return Ok(None);
@@ -744,26 +853,72 @@ impl GlobalIndexScanner {
         Ok(Some(result))
     }
 
-    async fn evaluate_single(
+    async fn evaluate_field(
+        &self,
+        _field_id: i32,
+        entries: &[&GlobalIndexEntry],
+        predicates: &[PredicateTuple<'_>],
+    ) -> Result<Option<GlobalIndexScanResult>> {
+        Ok(self.evaluate_leaf(entries, predicates).await?.map(
+            |(row_ranges, indexed_coverage, fully_evaluated, candidate_ranges)| {
+                GlobalIndexScanResult {
+                    rows: row_ranges,
+                    #[cfg(test)]
+                    evaluated_field_ids: HashSet::from([_field_id]),
+                    indexed_coverage,
+                    fully_evaluated,
+                    candidate_ranges,
+                }
+            },
+        ))
+    }
+
+    async fn first_empty_field_conjunct(
         &self,
         field_id: i32,
-        entries: &[&GlobalIndexEntry],
-        predicate: &PredicateTuple<'_>,
-    ) -> Result<Option<GlobalIndexScanResult>> {
-        Ok(self
-            .evaluate_leaf(entries, std::slice::from_ref(predicate))
-            .await?
-            .map(
-                |(row_ranges, indexed_coverage, fully_evaluated, candidate_ranges)| {
-                    GlobalIndexScanResult {
-                        rows: row_ranges,
-                        evaluated_field_ids: HashSet::from([field_id]),
-                        indexed_coverage,
-                        fully_evaluated,
-                        candidate_ranges,
-                    }
-                },
-            ))
+        entries: &[GlobalIndexEntry],
+        predicates: &[(usize, PredicateTuple<'_>)],
+    ) -> Option<(usize, GlobalIndexScanResult)> {
+        use GlobalIndexFileKind::{BTree, Bitmap};
+        use PredicateOperator::{NotEq, NotIn};
+
+        let mut pending: VecDeque<_> = predicates.iter().copied().collect();
+        // Adjacent conditions on the same sorted field have identical coverage.
+        // Try prunable bounds before a negation that would read every shard.
+        if entries
+            .iter()
+            .all(|e| matches!(e.index_type, Bitmap | BTree))
+        {
+            for run in pending
+                .make_contiguous()
+                .chunk_by_mut(|a, b| a.0 + 1 == b.0)
+            {
+                run.sort_by_key(|(_, (op, ..))| matches!(op, NotEq | NotIn));
+            }
+        }
+        while let Some((position, predicate)) = pending.pop_front() {
+            // Java treats a compatible pair of range bounds as one lookup.
+            let mut query = vec![predicate];
+            if let Some(index) = pending
+                .iter()
+                .position(|(_, other)| is_range_pair(&[predicate, *other]))
+            {
+                query.push(pending.remove(index)?.1);
+            }
+            let selected = select_entries_for_predicates(entries, &query);
+            if selected.is_empty() {
+                continue;
+            }
+            // A failed recheck leaves the original grouped proof usable.
+            let lookup = self
+                .evaluate_field(field_id, &selected, &query)
+                .await
+                .ok()?;
+            if let Some(proof) = lookup.filter(|result| result.rows.is_empty()) {
+                return Some((position, proof));
+            }
+        }
+        None
     }
 
     /// Evaluate multiple predicates against the same set of index entries.
@@ -1186,6 +1341,21 @@ impl GlobalIndexScanner {
 
         if declined {
             return Ok(None);
+        }
+
+        // Decide exactness here, before combining branches. A lossy string
+        // lookup in a proven-empty AND cannot affect a sibling OR's hits.
+        if !all_ranges.is_empty()
+            && predicates.iter().any(|(op, ..)| {
+                matches!(
+                    op,
+                    PredicateOperator::Contains
+                        | PredicateOperator::EndsWith
+                        | PredicateOperator::Like
+                )
+            })
+        {
+            fully_evaluated = false;
         }
 
         Ok(Some((
