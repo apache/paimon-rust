@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::centroid_bitmap::{BitmapBuild, BitmapSpill, BitmapSpillReader};
+use super::centroid_scalar::{ScalarBuild, ScalarSpill, ScalarSpillReader, ScalarWriter};
 use super::extraction::data_split_for_shard;
 use super::validation::checked_training_vector_count;
 use super::VindexIndexBuildBuilder;
@@ -43,7 +43,7 @@ use std::collections::HashMap;
 pub(in crate::table) struct CentroidBuildOptions {
     nlist: String,
     max_points_per_centroid: Option<String>,
-    pub(super) bitmap: Option<BitmapBuild>,
+    pub(super) scalars: Option<ScalarBuild>,
 }
 
 pub(super) struct CentroidBuild {
@@ -88,7 +88,7 @@ impl CentroidBuildOptions {
                 Ok(Some(Self {
                     nlist: nlist.into(),
                     max_points_per_centroid,
-                    bitmap: None,
+                    scalars: None,
                 }))
             }
             Some(value) => Err(centroid_index::invalid(format!(
@@ -103,7 +103,7 @@ impl CentroidBuildOptions {
                 "Centroid sharding requires a Data Evolution table",
             ));
         }
-        if self.bitmap.is_some()
+        if self.scalars.is_some()
             && table
                 .schema()
                 .core_options()
@@ -111,7 +111,7 @@ impl CentroidBuildOptions {
                 == crate::spec::GlobalIndexColumnUpdateAction::Ignore
         {
             return Err(centroid_index::invalid(
-                "Centroid Bitmap fields require THROW_ERROR or DROP_PARTITION_INDEX",
+                "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX",
             ));
         }
         Ok(())
@@ -202,8 +202,8 @@ impl VindexIndexBuildBuilder<'_> {
     ) -> Result<CommitMessage> {
         let mut read_builder = self.table.new_read_builder();
         let mut projection = vec![column, ROW_ID_FIELD_NAME];
-        if let Some(bitmap) = &build.layout.bitmap {
-            projection.extend(bitmap.fields().map(|field| field.name()));
+        if let Some(scalars) = &build.layout.scalars {
+            projection.extend(scalars.fields().map(|field| field.name()));
         }
         read_builder.with_projection(&projection)?;
         let read = read_builder.new_read()?;
@@ -212,19 +212,20 @@ impl VindexIndexBuildBuilder<'_> {
             RowRange::new(shard.row_range_start, shard.row_range_end),
             build.options.dimension(),
         )?;
-        let mut bitmap_spill = build
+        let mut scalar_spill = build
             .layout
-            .bitmap
+            .scalars
             .as_ref()
-            .map(|_| BitmapSpill::new())
+            .map(|_| ScalarSpill::new())
             .transpose()?;
         while let Some(batch) = batches.try_next().await? {
             spill.push_batch(&batch, column, false).await?;
-            if let (Some(bitmap), Some(bitmap_spill)) = (&build.layout.bitmap, &mut bitmap_spill) {
-                bitmap_spill.record(bitmap, &batch, column).await?;
+            if let (Some(scalars), Some(scalar_spill)) = (&build.layout.scalars, &mut scalar_spill)
+            {
+                scalar_spill.record(scalars, &batch, Some(column)).await?;
             }
         }
-        let bitmap_spill = match bitmap_spill {
+        let scalar_spill = match scalar_spill {
             Some(spill) => Some(spill.finish().await?),
             None => None,
         };
@@ -239,7 +240,7 @@ impl VindexIndexBuildBuilder<'_> {
                 build,
                 batch,
                 spill,
-                bitmap_spill,
+                scalar_spill,
                 &mut message.new_index_files,
             )
             .await;
@@ -259,7 +260,7 @@ impl VindexIndexBuildBuilder<'_> {
         build: CentroidBuild,
         batch: BatchRange,
         spill: VectorSpill,
-        bitmap_spill: Option<BitmapSpillReader>,
+        scalar_spill: Option<ScalarSpillReader>,
         files: &mut Vec<IndexFileMeta>,
     ) -> Result<()> {
         let CentroidBuild {
@@ -286,7 +287,7 @@ impl VindexIndexBuildBuilder<'_> {
             let stores_local_nlist =
                 centroid_index::stores_local_nlist(&self.index_type, routing_metric);
             let ratio = options.train_sample_ratio;
-            let (router, mut routed) = tokio::task::spawn_blocking(move || {
+            let (router, mut routed, mut scalar_rows) = tokio::task::spawn_blocking(move || {
                 let router = match router {
                     Some(router) => router.model,
                     None => {
@@ -299,30 +300,30 @@ impl VindexIndexBuildBuilder<'_> {
                         .assign_centroid(vector)
                         .map_err(centroid_index::router_error)
                 })?;
-                Ok::<_, Error>((router, routed))
+                let scalar_rows =
+                    scalar_spill.zip(layout.scalars.map(ScalarBuild::writers).transpose()?);
+                Ok::<_, Error>((router, routed, scalar_rows))
             })
             .await
             .map_err(task_error)??;
-            let mut bitmap_rows =
-                bitmap_spill.zip(layout.bitmap.as_ref().map(BitmapBuild::sorters));
             for id in 0..router.nlist() {
-                let (next_routed, next_bitmap_rows, rows) =
+                let (next_routed, next_scalar_rows, rows) =
                     tokio::task::spawn_blocking(move || {
                         let mut rows = routed.partition(id)?;
-                        if let (Some(rows), Some((spill, sorters))) =
-                            (rows.as_mut(), bitmap_rows.as_mut())
+                        if let (Some(rows), Some((spill, writers))) =
+                            (rows.as_mut(), scalar_rows.as_mut())
                         {
                             let base = (id as i64).checked_mul(batch.size).ok_or_else(|| {
-                                centroid_index::invalid("Centroid Bitmap position overflow")
+                                centroid_index::invalid("Centroid scalar position overflow")
                             })?;
-                            spill.add_rows(sorters, rows.local_row_ids()?, base)?;
+                            spill.add_rows(writers, rows.local_row_ids()?, base)?;
                         }
-                        Ok::<_, Error>((routed, bitmap_rows, rows))
+                        Ok::<_, Error>((routed, scalar_rows, rows))
                     })
                     .await
                     .map_err(task_error)??;
                 routed = next_routed;
-                bitmap_rows = next_bitmap_rows;
+                scalar_rows = next_scalar_rows;
                 let Some(rows) = rows else {
                     continue;
                 };
@@ -370,24 +371,9 @@ impl VindexIndexBuildBuilder<'_> {
                     .await?,
                 );
             }
-            if let (Some(bitmap), Some((_, sorters))) = (&layout.bitmap, bitmap_rows) {
-                for (field, sorter) in bitmap.fields().zip(sorters) {
-                    let sorted = tokio::task::spawn_blocking(move || sorter.finish())
-                        .await
-                        .map_err(task_error)??;
-                    let file = self
-                        .centroid_file_writer(meta.clone(), new_global_index_file_name("bitmap"))
-                        .await?
-                        .write(self.table, |output| async move {
-                            bitmap
-                                .write(output, sorted, vector_count as i64, field.id(), batch)
-                                .await
-                                .map(Some)
-                        })
-                        .await?
-                        .expect("centroid bitmap always writes a payload");
-                    files.push(file);
-                }
+            if let Some((_, writers)) = scalar_rows {
+                self.write_scalar_files(&meta, batch, vector_count as i64, writers, files)
+                    .await?;
             }
             if reuse_router {
                 return Ok(());
@@ -397,7 +383,13 @@ impl VindexIndexBuildBuilder<'_> {
             if extending {
                 return Ok(());
             }
-            (0, Bytes::new())
+            if layout.scalars.is_some() {
+                return Err(centroid_index::no_vectors(&meta));
+            }
+            match router {
+                Some(router) => (router.model.nlist(), Bytes::from(router.model.serialize())),
+                None => (0, Bytes::new()),
+            }
         };
         if extending {
             meta.source_meta = previous_router_source;
@@ -416,6 +408,29 @@ impl VindexIndexBuildBuilder<'_> {
             )
             .await?,
         );
+        Ok(())
+    }
+
+    pub(super) async fn write_scalar_files(
+        &self,
+        meta: &GlobalIndexMeta,
+        batch: BatchRange,
+        row_count: i64,
+        writers: Vec<ScalarWriter>,
+        files: &mut Vec<IndexFileMeta>,
+    ) -> Result<()> {
+        for writer in writers {
+            let name = new_global_index_file_name(writer.kind().name());
+            let file = self
+                .centroid_file_writer(meta.clone(), name)
+                .await?
+                .write(self.table, |output| async move {
+                    writer.write(output, row_count, batch).await.map(Some)
+                })
+                .await?
+                .expect("centroid scalar index always writes a payload");
+            files.push(file);
+        }
         Ok(())
     }
 
@@ -493,7 +508,7 @@ impl VindexIndexBuildBuilder<'_> {
     }
 }
 
-fn task_error(error: tokio::task::JoinError) -> Error {
+pub(super) fn task_error(error: tokio::task::JoinError) -> Error {
     Error::UnexpectedError {
         message: format!("Centroid index build task failed: {error}"),
         source: Some(Box::new(error)),

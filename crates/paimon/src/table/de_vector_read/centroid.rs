@@ -21,8 +21,8 @@ use super::{
     VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
 };
 use crate::spec::{IndexManifestEntry, VectorIndexOptions};
-use crate::table::centroid_bitmap::{relative_rows, rows_for_centroid, BitmapPredicate};
 use crate::table::centroid_index::{self, Descriptor, Generation, Role, Router};
+use crate::table::centroid_scalar::{relative_rows, rows_for_centroid, ScalarPredicate};
 use crate::table::RowRange;
 use crate::vector_search::{ScoredRowIds, VectorSearch};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
@@ -135,12 +135,12 @@ pub(super) fn search_file<S: SeekRead + 'static>(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct BitmapWork {
-    pub(super) predicate: BitmapPredicate,
+pub(super) struct ScalarWork {
+    pub(super) predicate: ScalarPredicate,
     pub(super) deleted: Vec<RowRange>,
 }
 
-impl BitmapWork {
+impl ScalarWork {
     fn shard_rows(
         &self,
         rows: &RoaringTreemap,
@@ -176,9 +176,9 @@ pub(super) async fn execute_work(
     batch_parallelism: usize,
 ) -> Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
     let allow_buffered_read =
-        work.queries.len() > 1 || work.filter.is_some() || work.bitmap.is_some();
+        work.queries.len() > 1 || work.filter.is_some() || work.centroid_filter.is_some();
     if work.centroid_files.is_empty() {
-        if Descriptor::is_wrapped(&work.entry.index_file) || work.bitmap.is_some() {
+        if Descriptor::is_wrapped(&work.entry.index_file) || work.centroid_filter.is_some() {
             return Err(centroid_index::invalid(
                 "Expected a complete centroid generation",
             ));
@@ -213,15 +213,19 @@ pub(super) async fn execute_work(
         ));
     }
     let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
-    if work.bitmap.as_ref().is_some_and(|bitmap| {
-        bitmap.deleted.iter().any(|range| {
-            range.from() < meta.row_range_start
-                || range.to() > meta.row_range_end
-                || range.from() > range.to()
+    if work
+        .centroid_filter
+        .as_ref()
+        .is_some_and(|centroid_filter| {
+            centroid_filter.deleted.iter().any(|range| {
+                range.from() < meta.row_range_start
+                    || range.to() > meta.row_range_end
+                    || range.from() > range.to()
+            })
         })
-    }) {
+    {
         return Err(centroid_index::invalid(
-            "Invalid deletion range for centroid Bitmap task",
+            "Invalid deletion range for centroid scalar task",
         ));
     }
     let Role::Router(nlist) = group.descriptor.role else {
@@ -287,7 +291,7 @@ pub(super) async fn execute_work(
         && nlist == ROUTER_LISTS
         && router.metric == MetricType::L2
         && work.filter.is_none()
-        && work.bitmap.is_none()
+        && work.centroid_filter.is_none()
         && matches!(
             work.entry.index_file.index_type.as_str(),
             "ivf-flat" | "ivf-pq"
@@ -310,7 +314,7 @@ pub(super) async fn execute_work(
         batch_parallelism,
         allow_buffered_read,
         joint_enabled,
-        bitmap: work.bitmap.as_ref(),
+        centroid_filter: work.centroid_filter.as_ref(),
     };
     let Some(predicate) = work.filter else {
         let mut timing = IndexSearchTiming::default();
@@ -376,7 +380,7 @@ struct RoutedSearch<'a> {
     batch_parallelism: usize,
     allow_buffered_read: bool,
     joint_enabled: bool,
-    bitmap: Option<&'a BitmapWork>,
+    centroid_filter: Option<&'a ScalarWork>,
 }
 
 impl RoutedSearch<'_> {
@@ -443,8 +447,8 @@ impl RoutedSearch<'_> {
                     .push((range, batch, shard));
             }
         }
-        let mut bitmap_matches = HashMap::new();
-        let mut shard_bitmap_matches = HashMap::new();
+        let mut scalar_matches = HashMap::new();
+        let mut shard_scalar_matches = HashMap::new();
         let include_ordinals = include_filter_ordinals(queries);
         let mut localized_includes = HashMap::new();
         loop {
@@ -497,24 +501,24 @@ impl RoutedSearch<'_> {
                     }) {
                         continue;
                     }
-                    if let Some(bitmap) = self.bitmap {
+                    if let Some(centroid_filter) = self.centroid_filter {
                         let table = self.evaluation.table.ok_or_else(|| {
-                            centroid_index::invalid("Centroid Bitmap search requires table context")
+                            centroid_index::invalid("Centroid scalar search requires table context")
                         })?;
-                        let rows = match bitmap_matches.entry(range) {
+                        let rows = match scalar_matches.entry(range) {
                             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                                bitmap
+                                centroid_filter
                                     .predicate
                                     .matching(table, batch, range.size as u64)
                                     .await?,
                             ),
                         };
                         let shard_range = range.row_range(meta)?;
-                        let filter = shard_bitmap_matches
+                        let filter = shard_scalar_matches
                             .entry((range, centroid))
                             .or_insert_with(|| {
-                                Arc::new(bitmap.shard_rows(rows, &shard_range, centroid))
+                                Arc::new(centroid_filter.shard_rows(rows, &shard_range, centroid))
                             });
                         if filter.is_empty() {
                             continue;
@@ -537,7 +541,7 @@ impl RoutedSearch<'_> {
                     let shard = VectorIndexWork {
                         entry: entry.clone(),
                         centroid_files: vec![],
-                        bitmap: None,
+                        centroid_filter: None,
                         queries: shard_queries,
                         resolved: Some(self.configuration.clone()),
                         filter: None,

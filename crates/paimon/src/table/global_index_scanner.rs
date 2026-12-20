@@ -321,14 +321,7 @@ impl GlobalIndexScanner {
             };
             let parsed_meta = match (kind, global_meta.index_meta.as_deref()) {
                 (GlobalIndexFileKind::FullText, bytes) => {
-                    let options = bytes
-                        .and_then(|bytes| {
-                            serde_json::from_slice::<std::collections::BTreeMap<String, String>>(
-                                bytes,
-                            )
-                            .ok()
-                        })
-                        .map(|options| serde_json::json!(options).to_string());
+                    let options = bytes.and_then(crate::ftindex::build_options_json);
                     GlobalIndexEntryMeta::FullText(options)
                 }
                 (_, None) => {

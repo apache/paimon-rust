@@ -53,7 +53,7 @@ use paimon::spec::{
 use paimon::table::Table;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
-use crate::filter_pushdown::analyze_filters;
+use crate::filter_pushdown::ranked_full_text_predicate;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{datafusion_read_fields, PaimonTableProvider};
 use crate::table_function_args::{
@@ -333,11 +333,27 @@ impl TableProvider for LateralVectorSearchTableProvider {
 }
 
 #[derive(Debug)]
-struct VectorSearchTableProvider {
+pub(crate) struct VectorSearchTableProvider {
     inner: PaimonTableProvider,
     column_name: String,
     query_vector: VectorQuery,
     limit: usize,
+}
+
+impl VectorSearchTableProvider {
+    pub(crate) fn table(&self) -> &Table {
+        self.inner.table()
+    }
+
+    fn prefilter(&self, expr: &Expr) -> Option<Predicate> {
+        let schema = self.table().schema();
+        let (predicate, has_match) = ranked_full_text_predicate(expr, schema.fields())?;
+        let options = schema.core_options();
+        if has_match && (!options.data_evolution_enabled() || options.query_auth_enabled()) {
+            return None;
+        }
+        Some(predicate)
+    }
 }
 
 #[async_trait]
@@ -358,13 +374,16 @@ impl TableProvider for VectorSearchTableProvider {
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let projected_schema = project_schema(&self.schema(), projection)?;
-        let filter_analysis = analyze_filters(filters, self.inner.table().schema().fields(), true);
-        if filter_analysis.requires_residual {
-            return Err(DataFusionError::Plan(
-                "vector_search cannot apply a partially translated scalar pre-filter".to_string(),
-            ));
-        }
-        let pushed_predicate = filter_analysis.pushed_predicate;
+        let predicates = filters
+            .iter()
+            .map(|filter| self.prefilter(filter))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "vector_search cannot apply a partially translated scalar pre-filter"
+                        .to_string(),
+                )
+            })?;
 
         // An outer `LIMIT 0` needs no rows.
         if limit == Some(0) {
@@ -386,8 +405,8 @@ impl TableProvider for VectorSearchTableProvider {
             projection.cloned(),
             projected_schema,
         );
-        if let Some(filter) = pushed_predicate {
-            exec = exec.with_filter(filter);
+        if !predicates.is_empty() {
+            exec = exec.with_filter(Predicate::and(predicates));
         }
         Ok(Arc::new(exec))
     }
@@ -396,12 +415,10 @@ impl TableProvider for VectorSearchTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        let fields = self.inner.table().schema().fields();
         Ok(filters
             .iter()
             .map(|filter| {
-                let analysis = analyze_filters(std::slice::from_ref(*filter), fields, true);
-                if analysis.pushed_predicate.is_some() && !analysis.requires_residual {
+                if self.prefilter(filter).is_some() {
                     // Keep DataFusion's residual filter as a correctness backstop
                     // while using the same predicate before vector Top-K.
                     TableProviderFilterPushDown::Inexact

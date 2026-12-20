@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::spec::{Datum, PredicateBuilder};
+use crate::spec::{Datum, Predicate, PredicateBuilder};
 use crate::table::centroid_index::{self, Descriptor, Role};
 use crate::table::vindex_index_build_builder::VindexIndexBuildBuilder;
 use crate::table::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -59,6 +59,527 @@ fn centroid_options() -> HashMap<String, String> {
         ("ivf-flat.nlist".into(), "1".into()),
         ("ivf-flat.metric".into(), "l2".into()),
     ])
+}
+
+async fn text_table(path: &str) -> Table {
+    let schema = vindex_schema_builder(vindex_e2e_options("8"))
+        .column(
+            "content",
+            DataType::VarChar(crate::spec::VarCharType::string_type()),
+        )
+        .column(
+            "note",
+            DataType::VarChar(crate::spec::VarCharType::string_type()),
+        )
+        .option("vector-index.post-filter.candidates-factor", "1")
+        .option("fields.note.index-options", r#"{"tokenizer":"raw"}"#)
+        .build()
+        .unwrap();
+    let table = test_table_with_io(FileIOBuilder::new("memory").build().unwrap(), path, schema);
+    setup_dirs(table.file_io(), path).await;
+    table
+}
+
+type TextRow<'a> = (i32, Option<f32>, Option<&'a str>, Option<&'a str>);
+
+async fn write_text_rows(table: &Table, rows: &[TextRow<'_>]) {
+    let mut vectors = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(
+        ArrowField::new("element", ArrowDataType::Float32, true),
+    ));
+    for (_, value, ..) in rows {
+        if let Some(value) = value {
+            vectors.values().append_slice(&[*value, 0.]);
+        }
+        vectors.append(value.is_some());
+    }
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|row| row.0))) as ArrayRef,
+        ),
+        ("embedding", Arc::new(vectors.finish()) as ArrayRef),
+        (
+            "content",
+            Arc::new(arrow_array::StringArray::from_iter(
+                rows.iter().map(|row| row.2),
+            )) as ArrayRef,
+        ),
+        (
+            "note",
+            Arc::new(arrow_array::StringArray::from_iter(
+                rows.iter().map(|row| row.3),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut writer = TableWrite::new(table, "text".into()).unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    TableCommit::new(table.clone(), "text".into())
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn centroid_full_text_prefilters_mixed_predicates_across_batches() {
+    let table = text_table("memory:/centroid_match").await;
+    write_text_rows(
+        &table,
+        &[
+            (0, Some(0.), Some("apple"), None),
+            (1, None, Some("apple orchard"), None),
+            (2, Some(100.), Some("apple orchard"), None),
+            (3, Some(101.), None, None),
+        ],
+    )
+    .await;
+    let mut options = centroid_options();
+    options.insert(
+        "extra_fields".into(),
+        r#"{"id":"bitmap","content":"full-text"}"#.into(),
+    );
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    assert_eq!(build.with_options(options).execute().await.unwrap(), 5);
+    let entries = active_entries(&table).await;
+    let groups = centroid_index::group(entries.iter().rev()).unwrap();
+    let group = &groups[0];
+    assert_eq!(
+        group
+            .router
+            .index_file
+            .global_index_meta
+            .as_ref()
+            .unwrap()
+            .extra_field_ids
+            .as_deref(),
+        Some([0, 2].as_slice())
+    );
+    assert_eq!(group.descriptor.payload, Some(b"l2".as_slice()));
+    let file = &group.batches.first_key_value().unwrap().1.scalars[&2].index_file;
+    assert_eq!(file.row_count, 3);
+    let bytes = file
+        .global_index_meta
+        .as_ref()
+        .unwrap()
+        .index_meta
+        .as_deref()
+        .unwrap();
+    assert_eq!(&bytes[..14], b"PAIMCENT\x01T\0\0\0\x02");
+    assert_eq!(&bytes[30..], b"{}");
+    write_text_rows(
+        &table,
+        &[
+            (4, Some(1.), Some("pear"), None),
+            (5, Some(2.), Some("orchard apple"), None),
+        ],
+    )
+    .await;
+    build
+        .with_options(HashMap::new())
+        .append_shards()
+        .await
+        .unwrap();
+    let mut corrupt = active_entries(&table).await;
+    let text = corrupt
+        .iter_mut()
+        .find_map(|entry| {
+            let bytes = entry
+                .index_file
+                .global_index_meta
+                .as_mut()?
+                .index_meta
+                .as_mut()?;
+            (bytes[9] == b'T').then_some(bytes)
+        })
+        .unwrap();
+    text[9] = b'B';
+    assert!(centroid_index::group(&corrupt).is_err());
+
+    let p = PredicateBuilder::new(table.schema().fields());
+    let filter = Predicate::or(vec![
+        Predicate::and(vec![
+            p.match_all("content", "apple orchard").unwrap(),
+            p.not_equal("id", Datum::Int(5)).unwrap(),
+        ]),
+        p.match_any("content", "lime plum").unwrap(),
+    ]);
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(1)
+        .with_filter(filter)
+        .with_options(HashMap::from([("centroid.nprobe".into(), "2".into())]));
+    assert_eq!(
+        search.execute().await.unwrap().row_ids().unwrap().row_ids,
+        [2]
+    );
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let result = search
+        .new_read()
+        .unwrap()
+        .read_with_executor(plan, &Worker(&table))
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [2]);
+    let mut batch = table.new_batch_vector_search_builder();
+    batch
+        .with_vector_column("embedding")
+        .with_query_vectors(vec![vec![0., 0.], vec![99., 0.]])
+        .with_limit(1)
+        .with_filter(p.match_any("content", "pear orchard").unwrap());
+    let results = batch.execute().await.unwrap();
+    assert_eq!(results[0].row_ids().unwrap().row_ids, [4]);
+    assert_eq!(results[1].row_ids().unwrap().row_ids, [2]);
+}
+
+#[tokio::test]
+async fn centroid_text_filter_uses_standalone_index_for_unbound_field() {
+    let table = text_table("memory:/centroid_standalone").await;
+    write_text_rows(
+        &table,
+        &[
+            (0, Some(0.), Some("closer"), None),
+            (1, Some(1.), Some("lake storage"), None),
+        ],
+    )
+    .await;
+    let mut options = centroid_options();
+    options.insert("ivf-flat.centroid.nlist".into(), "1".into());
+    options.insert("extra_fields".into(), r#"{"content":"bitmap"}"#.into());
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options)
+        .execute()
+        .await
+        .unwrap();
+    table
+        .new_global_index_build_builder()
+        .with_index_column("content")
+        .with_index_type("full-text")
+        .execute()
+        .await
+        .unwrap();
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(1)
+        .with_filter(
+            PredicateBuilder::new(table.schema().fields())
+                .match_any("content", "lake")
+                .unwrap(),
+        );
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let result = search
+        .new_read()
+        .unwrap()
+        .read_with_executor(plan, &Worker(&table))
+        .await
+        .unwrap();
+    assert_eq!(result.row_ids().unwrap().row_ids, [1]);
+}
+
+#[tokio::test]
+async fn centroid_rejects_invalid_scalar_definitions() {
+    let table = text_table("memory:/centroid_invalid_fields").await;
+    write_text_rows(&table, &[(0, Some(0.), Some("lake"), None)]).await;
+    for (fields, message) in [
+        (r#"{"id":"full-text"}"#, "character string"),
+        (r#"{"content":"full-text","content":"bitmap"}"#, "duplicate"),
+        (r#"{"content":"FULL-TEXT"}"#, "Unsupported centroid"),
+        (r#"{"content":"other"}"#, "Unsupported centroid"),
+    ] {
+        let mut options = centroid_options();
+        options.insert("extra_fields".into(), fields.into());
+        let err = table
+            .new_global_index_build_builder()
+            .with_index_column("embedding")
+            .with_index_type("ivf-flat")
+            .with_options(options)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn centroid_field_changes_reuse_files_and_preserve_null_text_positions() {
+    let table = text_table("memory:/centroid_fields").await;
+    write_text_rows(
+        &table,
+        &[
+            (0, Some(0.), Some("fruit"), Some("lake storage")),
+            (1, Some(100.), None, Some("lake")),
+            (2, None, Some("fruit"), Some("lake")),
+        ],
+    )
+    .await;
+    let fields = |json: &str| HashMap::from([("extra_fields".to_owned(), json.to_owned())]);
+    let mut options = centroid_options();
+    options.extend(fields(r#"{"content":"full-text"}"#));
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options);
+    build.execute().await.unwrap();
+    write_text_rows(
+        &table,
+        &[
+            (3, Some(1.), Some("fruit"), Some("other")),
+            (4, Some(2.), None, Some("lake")),
+        ],
+    )
+    .await;
+    build.append_shards().await.unwrap();
+    let original = active_entries(&table).await;
+    build.with_options(fields(r#"{"id":"bitmap","content":"full-text"}"#));
+    assert_eq!(build.add_fields().await.unwrap(), 2);
+    assert_eq!(build.add_fields().await.unwrap(), 0);
+    let p = PredicateBuilder::new(table.schema().fields());
+    let hits = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(2)
+        .with_filter(
+            p.is_in("id", vec![Datum::Int(1), Datum::Int(2), Datum::Int(4)])
+                .unwrap(),
+        )
+        .execute()
+        .await
+        .unwrap()
+        .into_row_ids()
+        .unwrap();
+    assert_eq!(hits.row_ids, [4, 1]);
+    // With an existing Bitmap even an inaccessible router must not be read.
+    let groups = centroid_index::group(&original).unwrap();
+    let router = &groups[0].router.index_file;
+    let path = format!("{}/index/{}", table.location(), router.file_name);
+    let bytes = table
+        .file_io()
+        .new_input(&path)
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    table.file_io().delete_file(&path).await.unwrap();
+    build.with_options(fields(r#"{"note":"full-text"}"#));
+    assert_eq!(build.add_fields().await.unwrap(), 2);
+    table
+        .file_io()
+        .new_output(&path)
+        .unwrap()
+        .write(bytes)
+        .await
+        .unwrap();
+    let updated = active_entries(&table).await;
+    assert_eq!(updated.len(), original.len() + 4);
+    for old in &original {
+        let retained = updated
+            .iter()
+            .find(|e| e.index_file.file_name == old.index_file.file_name)
+            .unwrap();
+        assert_eq!(
+            retained
+                .index_file
+                .global_index_meta
+                .as_ref()
+                .unwrap()
+                .index_meta,
+            old.index_file
+                .global_index_meta
+                .as_ref()
+                .unwrap()
+                .index_meta
+        );
+    }
+    let groups = centroid_index::group(&updated).unwrap();
+    for batch in groups[0].batches.values() {
+        let desc = Descriptor::parse(&batch.scalars[&3].index_file)
+            .unwrap()
+            .unwrap();
+        assert_eq!(desc.payload.unwrap(), br#"{"tokenizer":"raw"}"#);
+    }
+    let analyzer = table
+        .schema()
+        .core_options()
+        .full_text_match_options("note")
+        .unwrap();
+    for (predicate, expected) in [
+        (
+            p.text_match("note", "lake", false, &analyzer).unwrap(),
+            vec![4, 1],
+        ),
+        (p.match_any("note", "lake").unwrap(), vec![0, 4, 1]),
+    ] {
+        let hits = table
+            .new_vector_search_builder()
+            .with_vector_column("embedding")
+            .with_query_vector(vec![0., 0.])
+            .with_distance_range(
+                crate::vector_search::VectorDistanceRange::at_most(10000.).unwrap(),
+            )
+            .with_filter(predicate)
+            .execute()
+            .await
+            .unwrap()
+            .into_row_ids()
+            .unwrap();
+        assert_eq!(hits.row_ids, expected);
+    }
+    build.with_options(fields(r#"{"note":"bitmap"}"#));
+    assert!(build
+        .add_fields()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Rebuild"));
+    assert!(build
+        .drop_fields()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Rebuild"));
+    build.with_options(fields(r#"{"note":"full-text","id":"bitmap"}"#));
+    assert_eq!(build.drop_fields().await.unwrap(), 4);
+    assert_eq!(build.drop_fields().await.unwrap(), 0);
+    assert_eq!(active_entries(&table).await.len(), original.len());
+    let error = build
+        .with_options(fields(r#"{"content":"full-text"}"#))
+        .drop_fields()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("At least one scalar field"));
+}
+
+#[tokio::test]
+async fn dropping_centroid_fields_advances_snapshot_but_preserves_build_schema() {
+    let table = text_table("memory:/centroid_drop_expired").await;
+    write_text_rows(&table, &[(0, Some(0.), Some("lake"), None)]).await;
+    let mut options = centroid_options();
+    options.insert("ivf-flat.centroid.nlist".into(), "1".into());
+    options.insert(
+        "extra_fields".into(),
+        r#"{"content":"full-text","id":"bitmap"}"#.into(),
+    );
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options);
+    build.execute().await.unwrap();
+    let files = active_entries(&table).await;
+    write_text_rows(&table, &[(1, Some(1.), None, None)]).await;
+    let manager = table.snapshot_manager();
+    for id in 1..=2 {
+        manager.delete_snapshot(id).await.unwrap();
+    }
+    manager.write_earliest_hint(3).await.unwrap();
+
+    let schema = table
+        .schema()
+        .apply_changes(vec![crate::spec::SchemaChange::rename_column(
+            "id".into(),
+            "key".into(),
+        )])
+        .unwrap();
+    let table = table
+        .copy_with_resolved_schema(schema, table.branch())
+        .unwrap();
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    build.with_options(HashMap::from([(
+        "extra_fields".into(),
+        r#"{"content":"full-text"}"#.into(),
+    )]));
+    assert_eq!(build.drop_fields().await.unwrap(), 1);
+    for entry in active_entries(&table).await {
+        let file = &entry.index_file;
+        let old = &files
+            .iter()
+            .find(|e| e.index_file.file_name == file.file_name)
+            .unwrap()
+            .index_file;
+        let meta = file.global_index_meta.as_ref().unwrap();
+        let original =
+            centroid_index::source_meta(old.global_index_meta.as_ref().unwrap()).unwrap();
+        let source = centroid_index::source_meta(meta).unwrap();
+        assert_ne!(original.source_schema_id(), table.schema().id());
+        assert_eq!(source.scan_snapshot_id(), 3);
+        assert_eq!(source.source_schema_id(), original.source_schema_id());
+        assert_eq!(meta.extra_field_ids.as_deref(), Some([0].as_slice()));
+    }
+}
+
+#[tokio::test]
+async fn centroid_scalar_fields_require_vectors_but_accept_null_text() {
+    let table = text_table("memory:/centroid_null_text").await;
+    write_text_rows(&table, &[(0, None, Some("apple"), None)]).await;
+    let mut build = table.new_global_index_build_builder();
+    build
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat");
+    let mut options = centroid_options();
+    options.insert("ivf-flat.centroid.nlist".into(), "1".into());
+    for kind in ["bitmap", "full-text"] {
+        options.insert("extra_fields".into(), format!(r#"{{"content":"{kind}"}}"#));
+        let err = build
+            .with_options(options.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("at least one non-null vector"),
+            "{err}"
+        );
+    }
+    write_text_rows(&table, &[(1, Some(1.), None, None)]).await;
+    assert_eq!(build.execute().await.unwrap(), 3);
+    write_text_rows(&table, &[(2, None, Some("apple"), None)]).await;
+    assert_eq!(build.append_shards().await.unwrap(), 0);
+    let entries = active_entries(&table).await;
+    assert!(entries.iter().all(|e| e
+        .index_file
+        .global_index_meta
+        .as_ref()
+        .unwrap()
+        .row_range_end
+        == 2));
+    let groups = centroid_index::group(&entries).unwrap();
+    let shard = groups[0].batches.first_key_value().unwrap().1.shards[&0];
+    // An empty text match must skip the ANN file.
+    table
+        .file_io()
+        .delete_file(&format!(
+            "{}/index/{}",
+            table.location(),
+            shard.index_file.file_name
+        ))
+        .await
+        .unwrap();
+    let p = PredicateBuilder::new(table.schema().fields());
+    let result = table
+        .new_vector_search_builder()
+        .with_vector_column("embedding")
+        .with_query_vector(vec![0., 0.])
+        .with_limit(1)
+        .with_filter(p.match_any("content", "apple").unwrap())
+        .execute()
+        .await
+        .unwrap();
+    assert!(result.row_ids().unwrap().row_ids.is_empty());
 }
 
 #[tokio::test]
@@ -1455,9 +1976,9 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
     let groups = centroid_index::group(&entries).unwrap();
     let group = &groups[0];
     let (range, batch) = group.batches.first_key_value().unwrap();
-    assert_eq!(batch.bitmaps.keys().copied().collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(batch.scalars.keys().copied().collect::<Vec<_>>(), [0, 2]);
     assert!(batch
-        .bitmaps
+        .scalars
         .values()
         .all(|entry| entry.index_file.row_count == 5));
     let router_id = group
@@ -1468,7 +1989,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         .and_then(|name| name.strip_suffix(".index"))
         .unwrap();
     assert!(uuid::Uuid::parse_str(router_id).is_ok());
-    for entry in batch.bitmaps.values() {
+    for entry in batch.scalars.values() {
         let id = entry
             .index_file
             .file_name
@@ -1485,7 +2006,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         .iter()
         .find(|field| field.name() == "id")
         .unwrap();
-    let all_ids = crate::table::centroid_bitmap::BitmapPredicate::Leaf(
+    let all_ids = crate::table::centroid_scalar::ScalarPredicate::Leaf(
         field.id(),
         field.data_type().clone(),
         crate::spec::PredicateOperator::IsNotNull,
@@ -1498,7 +2019,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
     let mut skipped = false;
     for &centroid in batch.shards.keys() {
         let matched =
-            crate::table::centroid_bitmap::rows_for_centroid(&matches, range.size as u64, centroid);
+            crate::table::centroid_scalar::rows_for_centroid(&matches, range.size as u64, centroid);
         if matched.contains(3) {
             table
                 .file_io()
@@ -1585,7 +2106,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
             .first_key_value()
             .unwrap()
             .1
-            .bitmaps
+            .scalars
             .len(),
         1
     );
@@ -1845,7 +2366,7 @@ async fn centroid_bitmaps_check_referenced_fields_after_schema_changes() {
     let entries = active_entries(&table).await;
     let groups = centroid_index::group(&entries).unwrap();
     let batch = groups[0].batches.first_key_value().unwrap().1;
-    assert_eq!(batch.bitmap_schema_id, Some(table.schema().id()));
+    assert_eq!(batch.scalar_schema_id, Some(table.schema().id()));
     table
         .file_io()
         .new_output(&table.schema_manager().schema_path(table.schema().id()))
@@ -1889,7 +2410,7 @@ async fn centroid_bitmaps_check_referenced_fields_after_schema_changes() {
         .copy_with_resolved_schema(changed_schema, table.branch())
         .unwrap();
     // The type change uses row filtering without opening the old Bitmap files.
-    for entry in batch.bitmaps.values() {
+    for entry in batch.scalars.values() {
         table
             .file_io()
             .delete_file(&format!("{path}/index/{}", entry.index_file.file_name))
@@ -1931,7 +2452,7 @@ async fn centroid_bitmap_update_under_ignore_requires_dropping_the_generation() 
         .execute()
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("Centroid Bitmap fields require"));
+    assert!(error.to_string().contains("Centroid scalar fields require"));
 
     table
         .new_global_index_build_builder()
@@ -1968,7 +2489,7 @@ async fn centroid_bitmap_update_under_ignore_requires_dropping_the_generation() 
     let error = commit.commit(messages.clone()).await.unwrap_err();
     assert!(error
         .to_string()
-        .contains("active centroid index with Bitmap"));
+        .contains("active centroid index with scalar"));
     assert_eq!(active_entries(&table).await, before);
 
     let router = centroid_index::group(&before).unwrap()[0]
@@ -1980,7 +2501,7 @@ async fn centroid_bitmap_update_under_ignore_requires_dropping_the_generation() 
     let error = commit.commit(partial_drop).await.unwrap_err();
     assert!(error
         .to_string()
-        .contains("active centroid index with Bitmap"));
+        .contains("active centroid index with scalar"));
     assert_eq!(active_entries(&table).await, before);
 
     let mut drop_index = ignoring.new_global_index_drop_builder();
@@ -2051,7 +2572,7 @@ async fn centroid_bitmap_spill_preserves_sparse_source_labels() {
     let entries = active_entries(&table).await;
     let groups = centroid_index::group(&entries).unwrap();
     assert_eq!(groups.len(), 1);
-    let bitmap = &groups[0].batches.first_key_value().unwrap().1.bitmaps[&0].index_file;
+    let bitmap = &groups[0].batches.first_key_value().unwrap().1.scalars[&0].index_file;
     assert_eq!(bitmap.row_count, 3);
     let input = table
         .file_io()

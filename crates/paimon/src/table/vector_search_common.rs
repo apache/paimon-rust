@@ -413,7 +413,9 @@ pub(super) fn validate_global_vector_index_types(
         {
             continue;
         }
-        if super::centroid_index::Descriptor::is_empty_router(file)? {
+        // A router can cover an all-null range even when a model was reused.
+        // Populated ranges also have shard entries carrying the same type.
+        if super::centroid_index::Descriptor::is_router(file) {
             continue;
         }
         if let Some(previous) = index_type {

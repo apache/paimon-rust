@@ -16,7 +16,7 @@
 // under the License.
 
 use super::centroid::{CentroidBuild, CentroidBuildOptions};
-use super::centroid_bitmap::BitmapBuild;
+use super::centroid_scalar::ScalarBuild;
 use super::planning::plan_vindex_shards;
 use super::validation::validate_vector_field;
 use super::VindexIndexBuildBuilder;
@@ -108,14 +108,14 @@ impl VindexIndexBuildBuilder<'_> {
                 .next_back()
                 .or_else(|| groups.first_key_value())
                 .unwrap();
-            self.build_appended_batch(
+            Box::pin(self.build_appended_batch(
                 shard,
                 field,
                 template,
                 &options,
                 layout.clone(),
                 native.clone(),
-            )
+            ))
         })
         .await?;
 
@@ -154,12 +154,13 @@ impl VindexIndexBuildBuilder<'_> {
                     .iter()
                     .find(|field| field.id() == *id)
                     .cloned()
+                    .map(|field| (field, template.scalar_fields[id]))
                     .ok_or_else(|| {
-                        centroid_index::invalid(format!("Missing centroid Bitmap field {id}"))
+                        centroid_index::invalid(format!("Missing centroid scalar field {id}"))
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        layout.bitmap = BitmapBuild::from_fields(fields, options)?;
+        layout.scalars = ScalarBuild::from_fields(fields, options)?;
         layout.validate_table(self.table)?;
 
         let router = if template.descriptor.role == Role::Router(0) {

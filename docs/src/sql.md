@@ -2398,15 +2398,53 @@ CALL sys.add_global_index_shards(
 ```
 
 An adjacent batch extends the previous range in one commit and reuses its
-routing model and index files. A row-ID gap starts a separate range. An all-null
-batch extends coverage. The first batch with vectors trains a router for a
-previously all-null range.
+routing model and index files, even if every new vector is null. A row-ID gap
+starts a separate range. When the index has scalar fields, each independent
+range must contain at least one non-null vector. A vector-only range can reuse
+a trained router or start with an empty one until the first populated batch.
 For an array column with an empty router, supply the dimension if it is absent
 from the table options. The call returns `true` on success and skips the commit
 when every row is covered.
 
 Rust and Python callers can use `append_shards()` on a global index build
 builder. It returns the number of newly written files.
+
+### add_global_index_fields and drop_global_index_fields
+
+Change the scalar fields of an existing centroid index. Use `extra_fields` to
+name just the fields to add or remove. An optional `partitions` argument
+selects partitions as in `add_global_index_shards`.
+
+```sql
+CALL sys.add_global_index_fields(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  extra_fields => '{"content":"full-text"}'
+);
+
+CALL sys.drop_global_index_fields(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  extra_fields => '{"status":"bitmap"}'
+);
+```
+
+Adding a field writes only its scalar files. Paimon recovers vector positions
+from an existing Bitmap when available. For ranges with only Full Text fields,
+it reads the vectors and applies the stored routing model. This includes rows
+with null text. Both operations reuse the router and vector shards.
+
+Each affected range must have at least one scalar field before and after the
+change. To add the first field, remove the last one, or change a field's index
+type, rebuild the index with `create_global_index`. All ranges in a partition
+must agree on field IDs and index types. If a concurrent append conflicts
+with a field change, retry against the latest snapshot.
+
+In Rust and Python, set `extra_fields` with the global index build builder's
+`with_options` method. Call `add_fields()` or `drop_fields()` to get the number
+of scalar files added or removed.
 
 ### drop_global_index
 
@@ -3162,10 +3200,11 @@ Automatic inner-product routing searches all centroids. The layout is stored
 in the index manifest and is available when searching Java-built indexes.
 The current native DiskANN reader supports up to 1,024 dimensions.
 
-### Bitmap Filters for Centroid Indexes
+### Scalar Filters for Centroid Indexes
 
 Supply a JSON object named `extra_fields` when building a centroid index.
-Each batch with indexed vectors gets one Bitmap file per scalar column.
+Each batch with indexed vectors gets one file per scalar column. Use `bitmap`
+for value comparisons and `full-text` for term matching on string columns.
 
 ```sql
 CALL sys.create_global_index(
@@ -3173,21 +3212,38 @@ CALL sys.create_global_index(
     index_column => 'embedding',
     index_type => 'ivf-flat',
     options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=4',
-    extra_fields => '{"tenant_id":"bitmap","status":"bitmap"}'
+    extra_fields => '{"tenant_id":"bitmap","content":"full-text"}'
 );
+
+SELECT id FROM vector_search('paimon.my_db.items', 'embedding', '[1,0,0,0]', 10)
+WHERE tenant_id = 42 AND MATCH_ALL(content, 'lake storage');
 ```
 
-In Rust, pass the same JSON as the `extra_fields` build option.
-A search can prefilter exactly with equality, `IN`, `IS NULL`, `IS NOT NULL`,
-and `AND` or `OR` over those predicates, including across columns. An eligible
-shard with no visible matches can skip its ANN file. After a schema change,
-the Bitmap remains usable when each field referenced by the predicate has the
-same ID and type in the build schema, ignoring nullability. Unsupported
-predicates and incompatible field changes use ordinary scalar filtering.
-Rebuilding replaces the selected partitions' groups. Dropping the index on
-the vector column also drops its Bitmap files.
-Use `THROW_ERROR` or `DROP_PARTITION_INDEX` for
-`global-index.column-update-action` when building centroid Bitmap indexes.
+Bitmap fields support equality, `IN`, `IS NULL`, `IS NOT NULL`, and negated
+equality and membership on supported types. Use `MATCH_ANY` or `MATCH_ALL`
+with a direct text column and a literal query. Combine predicates with
+`AND` or `OR`. Paimon applies eligible filters before ranking and skips the
+ANN file for a shard with no visible matches.
+
+In Rust, pass the same JSON as the `extra_fields` build option. Build the
+filter with `PredicateBuilder::match_any` or `match_all` and pass it to
+`with_filter`. For a custom analyzer, use `PredicateBuilder::text_match` with
+the JSON returned by `CoreOptions::full_text_match_options` for that column.
+In Python, `with_filter` accepts a predicate such as
+`{"method":"matchAll","field":"content","literals":["lake storage"]}`.
+An optional second literal supplies the analysis options as a JSON string.
+
+Each referenced field must retain its ID and type, ignoring nullability.
+The text analysis options must match the options stored in every batch.
+If a branch cannot use the centroid files, Paimon tries standalone scalar
+indexes and may filter candidates after ranking, returning fewer than Top-K
+rows.
+
+Each independent row-ID range must contain at least one non-null vector.
+Scalar values can all be null. Full Text indexes only non-null strings on
+rows with indexed vectors. Set `global-index.column-update-action` to
+`THROW_ERROR` or `DROP_PARTITION_INDEX`. Dropping the index on the vector
+column also drops its scalar files.
 
 ### MultiVector MaxSim
 
@@ -3571,9 +3627,9 @@ STRING or VARCHAR column and a literal query. An index shard is eligible when
 its recorded analysis options match the predicate. In ordinary scans the
 default `scalar-index.search-mode=full` also evaluates rows outside eligible
 index coverage. In `fast` mode a scan that uses the index can omit those rows.
-The `full_text_search` table function on Data Evolution tables applies eligible
-MATCH filters before ranking, using `scalar-index.prefilter.search-mode` for
-coverage.
+On Data Evolution tables, `full_text_search` and `vector_search` apply eligible
+MATCH filters before ranking. The `scalar-index.prefilter.search-mode` option
+controls coverage for standalone scalar indexes.
 
 `SQLContext` registers the predicates automatically. For a raw DataFusion
 `SessionContext`, call `paimon_datafusion::register_full_text_match(&ctx)`.

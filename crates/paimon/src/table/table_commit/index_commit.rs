@@ -376,6 +376,7 @@ impl TableCommit {
         });
         if domain != IndexDomain::PrimaryKeyLevel {
             domain.validate_global_index_overlap(&all, &additions)?;
+            centroid_index::check_scalar_fields(&additions, &all)?;
         }
         let mut dv_files = HashSet::new();
         let mut dv_names = HashSet::new();

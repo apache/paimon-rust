@@ -599,13 +599,45 @@ impl SQLContext {
             };
             binary_changed || regex_changed || lateral_changed || compat_changed || max_pt_changed
         };
+        // Native index builds can run deep read pipelines. Dispatch CALL before
+        // entering the large DDL and query executor's stack frame.
+        if let Statement::Call(func) = &statements[0] {
+            return Box::pin(crate::procedures::execute_call(
+                self,
+                &self.catalogs,
+                &self.current_catalog_name(),
+                func,
+            ))
+            .await;
+        }
         let sql = if changed || vector_changed {
             rewritten = statements[0].to_string();
             rewritten.as_str()
         } else {
             sql
         };
-        match &statements[0] {
+        Box::pin(self.execute_statement(
+            &statements[0],
+            sql,
+            &rewritten_sql,
+            options,
+            partition_keys,
+            from_alter_comment,
+        ))
+        .await
+    }
+
+    async fn execute_statement(
+        &self,
+        statement: &Statement,
+        sql: &str,
+        parsed_sql: &str,
+        options: SQLOptions,
+        partition_keys: Vec<String>,
+        from_alter_comment: bool,
+    ) -> DFResult<DataFrame> {
+        let enable_ident_normalization = self.ctx.enable_ident_normalization();
+        match statement {
             Statement::ExplainTable {
                 hive_format: Some(_),
                 table_name,
@@ -874,7 +906,7 @@ impl SQLContext {
                 // sqlparser consumes TEMPORARY without retaining it in the function AST.
                 let temporary = {
                     let mut parser = Parser::new(&GenericDialect {})
-                        .try_with_sql(&rewritten_sql)
+                        .try_with_sql(parsed_sql)
                         .map_err(|error| {
                             DataFusionError::Plan(format!("SQL parse error: {error}"))
                         })?;
@@ -989,18 +1021,8 @@ impl SQLContext {
                         .await
                 }
             }
-            Statement::Call(func) => {
-                // Keep procedure futures out of the shared SQL executor's stack frame.
-                Box::pin(crate::procedures::execute_call(
-                    self,
-                    &self.catalogs,
-                    &self.current_catalog_name(),
-                    func,
-                ))
-                .await
-            }
             Statement::Query(_) | Statement::Explain { .. } => {
-                let mut statement = statements[0].clone();
+                let mut statement = statement.clone();
                 if let Statement::Explain {
                     statement: inner, ..
                 } = &mut statement

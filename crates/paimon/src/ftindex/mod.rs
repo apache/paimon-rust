@@ -64,6 +64,25 @@ pub(crate) fn term_match_literals(literals: &[Datum]) -> Result<(&str, &str)> {
     }
 }
 
+pub(crate) fn term_match_query(
+    op: crate::spec::PredicateOperator,
+    literals: &[Datum],
+) -> Result<String> {
+    let (query, _) = term_match_literals(literals)?;
+    let operator = if op == crate::spec::PredicateOperator::MatchAll {
+        "And"
+    } else {
+        "Or"
+    };
+    Ok(serde_json::json!({"match": {"query": query, "operator": operator}}).to_string())
+}
+
+pub(crate) fn build_options_json(bytes: &[u8]) -> Option<String> {
+    let options =
+        serde_json::from_slice::<std::collections::BTreeMap<String, String>>(bytes).ok()?;
+    Some(serde_json::json!(options).to_string())
+}
+
 pub(crate) fn predicate_matcher(literals: &[Datum]) -> Result<FullTextMatcher> {
     let (query, options) = term_match_literals(literals)?;
     FullTextMatcher::new(&tokenizer_config(options)?, query).map_err(|error| Error::ConfigInvalid {

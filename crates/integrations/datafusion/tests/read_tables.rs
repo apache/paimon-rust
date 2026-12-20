@@ -2139,6 +2139,46 @@ mod vector_search_tests {
     }
 
     #[tokio::test]
+    async fn test_centroid_full_text_filters_sql_top_k_and_changes_fields() {
+        let (ctx, _catalog, _tmp) = create_empty_vector_search_context().await;
+        for sql in [
+            r#"CREATE TABLE paimon.default.centroid_text (
+                id INT, embedding FLOAT[], content STRING, tag STRING)
+                WITH ('bucket'='-1', 'row-tracking.enabled'='true',
+                'data-evolution.enabled'='true', 'global-index.enabled'='true',
+                'vector-index.post-filter.candidates-factor'='1',
+                'fields.tag.index-options'='{"tokenizer":"raw"}')"#,
+            "INSERT INTO paimon.default.centroid_text (id, embedding, content, tag) VALUES
+                (0, [0.0, 0.0], 'lake', 'lake house'),
+                (1, [1.0, 0.0], NULL, 'lake'),
+                (2, [2.0, 0.0], 'lake storage', 'other')",
+            r#"CALL sys.create_global_index(table => 'default.centroid_text',
+                index_column => 'embedding', index_type => 'ivf-flat',
+                options => 'ivf-flat.sharding=centroid,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1,ivf-flat.dimension=2,ivf-flat.metric=l2',
+                extra_fields => '{"content":"full-text"}')"#,
+            r#"CALL sys.add_global_index_fields('default.centroid_text', 'embedding',
+                'ivf-flat', '{"tag":"full-text","id":"bitmap"}')"#,
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        for (filter, expected) in [
+            ("MATCH_ALL(content, 'storage lake') AND id = 2", 2),
+            ("MATCH_ANY(tag, 'lake') OR id = 2", 1),
+            ("MATCH_ANY(content, 'missing storage')", 2),
+        ] {
+            let sql = format!(
+                "SELECT id FROM vector_search('paimon.default.centroid_text',
+                'embedding', '[0.0, 0.0]', 1) WHERE {filter}"
+            );
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(extract_ids_in_order(&batches), [expected], "{sql}");
+        }
+        ctx.sql(r#"CALL sys.drop_global_index_fields(table => 'default.centroid_text',
+            index_column => 'embedding', index_type => 'ivf-flat', extra_fields => '{"tag":"full-text"}')"#)
+            .await.unwrap().collect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_add_global_index_shards_uses_selected_partitions_and_respects_gaps() {
         let (ctx, catalog, _tmp) = create_empty_vector_search_context().await;
         let table_name = "centroid_append_sql";
@@ -2227,6 +2267,19 @@ mod vector_search_tests {
             manager.get_latest_snapshot_id().await.unwrap(),
             Some(snapshot.id())
         );
+
+        // A gap starts a new independent range. A null vector alone cannot
+        // carry the index type of the existing scalar field.
+        for row in ["(5, [5.0, 0.0], 2)", "(6, NULL, 1)"] {
+            let sql = format!(
+                "INSERT INTO paimon.default.centroid_append_sql (id, embedding, p) VALUES {row}"
+            );
+            ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        }
+        let before = manager.get_latest_snapshot_id().await.unwrap();
+        let error = ctx.sql(append).await.unwrap_err();
+        assert!(error.to_string().contains("at least one non-null vector"));
+        assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), before);
     }
 
     /// `vector_search` must return rows in relevance order, not file order. Querying

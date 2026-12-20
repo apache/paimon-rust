@@ -252,7 +252,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
 }
 
 /// Java `NativeFullTextGlobalIndexWriter` accepts only character strings.
-fn validate_text_field(field: &DataField) -> Result<()> {
+pub(super) fn validate_text_field(field: &DataField) -> Result<()> {
     if !matches!(field.data_type(), DataType::Char(_) | DataType::VarChar(_)) {
         return Err(Error::Unsupported {
             message: format!(
