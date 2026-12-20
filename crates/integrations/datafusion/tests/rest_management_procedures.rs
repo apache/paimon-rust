@@ -65,6 +65,31 @@ async fn connect(server: &RESTServer) -> (Arc<RESTCatalog>, SQLContext) {
     (catalog, context)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_update_preserves_quoted_table_name_after_rest_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_server(tmp.path()).await;
+    register_rest_table(&tmp, &server, &[]);
+    server.add_table_lookup_alias(DATABASE, TABLE, "Orders");
+    let (_, context) = connect(&server).await;
+    common::exec(&context, "INSERT INTO paimon.sales.orders VALUES (1)").await;
+
+    common::exec(
+        &context,
+        r#"UPDATE paimon.sales."Orders" SET "Orders".id = 19 WHERE id = 1"#,
+    )
+    .await;
+    let select = "SELECT CAST(id AS VARCHAR) FROM paimon.sales.orders";
+    assert_eq!(rows(&call(&context, select).await), id_rows(&["19"]));
+    common::assert_sql_error(
+        &context,
+        r#"UPDATE paimon.sales."Orders" SET orders.id = 20"#,
+        "must reference a top-level column",
+    )
+    .await;
+    assert_eq!(rows(&call(&context, select).await), id_rows(&["19"]));
+}
+
 async fn check_update_after_lost_response(data_evolution: bool, message: &str) {
     let dir = tempfile::tempdir().unwrap();
     let server = start_server(dir.path()).await;

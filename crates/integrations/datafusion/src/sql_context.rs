@@ -2260,14 +2260,11 @@ impl SQLContext {
             .await
             .map_err(to_datafusion_error)?;
 
-        crate::update::execute_update(
-            self,
-            update,
-            table,
-            &catalog_name,
-            enable_ident_normalization,
-        )
-        .await
+        // A REST catalog may return a different canonical case. SET qualifiers
+        // must match the spelling used for the lookup.
+        let target = TableReference::full(catalog_name, identifier.database(), identifier.object());
+        crate::update::execute_update(self, update, table, &target, enable_ident_normalization)
+            .await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
