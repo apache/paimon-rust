@@ -114,6 +114,58 @@ impl GlobalIndexScanner {
         plan: &EntryQueryPlan,
         effective_predicates: &[(PredicateOperator, &[Datum], &DataType)],
     ) -> Result<EntryQueryResult> {
+        if entry.index_type == GlobalIndexFileKind::FullText {
+            let queries = plan
+                .matching_predicates
+                .iter()
+                .map(|&index| {
+                    let (op, literals, _) = effective_predicates[index];
+                    let (query, _) = crate::ftindex::term_match_literals(literals)?;
+                    let operator = if op == PredicateOperator::MatchAll {
+                        "And"
+                    } else {
+                        "Or"
+                    };
+                    Ok(
+                        serde_json::json!({"match": {"query": query, "operator": operator}})
+                            .to_string(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let input = self
+                .file_io
+                .new_input(&entry.resolved_path(&self.table_path))?;
+            let file_size = u64::try_from(entry.file_size).map_err(|error| Error::DataInvalid {
+                message: format!("Invalid size for full-text index '{}'", entry.file_name),
+                source: Some(Box::new(error)),
+            })?;
+            let reader = input.reader_with_size(file_size).await?;
+            let bitmap = crate::table::full_text_index_adapter::filter_full_text_index(
+                Box::new(reader),
+                entry.file_name.clone(),
+                queries,
+            )
+            .await?;
+            let max_offset = entry.row_range_end.checked_sub(entry.row_range_start);
+            if bitmap.max().is_some_and(|id| {
+                i64::try_from(id)
+                    .ok()
+                    .zip(max_offset)
+                    .is_none_or(|(id, max)| id > max)
+            }) {
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "Full-text index '{}' returned a row outside its shard",
+                        entry.file_name
+                    ),
+                    source: None,
+                });
+            }
+            return Ok(EntryQueryResult {
+                bitmap: Some(bitmap),
+                declined: false,
+            });
+        }
         let mut reader = if (plan.between_matches && plan.between_evaluated)
             || !plan.matching_predicates.is_empty()
         {
@@ -136,7 +188,9 @@ impl GlobalIndexScanner {
                 GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => {
                     serialize_bitmap_datum
                 }
-                GlobalIndexFileKind::FM | GlobalIndexFileKind::RTree => {
+                GlobalIndexFileKind::FM
+                | GlobalIndexFileKind::RTree
+                | GlobalIndexFileKind::FullText => {
                     unreachable!("unsupported ordered range query")
                 }
             };
@@ -345,6 +399,9 @@ impl GlobalIndexScanner {
                     message: format!("Failed to open FM global index file: {}", entry.file_name),
                     source: Some(Box::new(e)),
                 }),
+            GlobalIndexFileKind::FullText => {
+                unreachable!("full-text indexes use the native term filter")
+            }
         }
     }
 
@@ -445,7 +502,9 @@ impl GlobalIndexScanner {
                     plan.selected_bitmap += 1;
                     bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
                 }
-                GlobalIndexFileKind::FM | GlobalIndexFileKind::RTree => {}
+                GlobalIndexFileKind::FM
+                | GlobalIndexFileKind::RTree
+                | GlobalIndexFileKind::FullText => {}
             }
         }
 

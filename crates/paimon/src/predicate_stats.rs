@@ -83,9 +83,12 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
             return all_null != Some(true);
         }
         PredicateOperator::EndsWith | PredicateOperator::Contains => {
-            // String min/max ordering carries no information about suffix /
-            // substring matches, so fail open.
+            // String bounds cannot exclude suffixes or substrings.
             return true;
+        }
+        PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+            // String bounds cannot exclude terms. Known all-null files cannot match.
+            return all_null != Some(true);
         }
         PredicateOperator::Between | PredicateOperator::NotBetween => {
             return between_may_match(
@@ -243,6 +246,8 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => true,
     }
 }
@@ -383,6 +388,8 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => false,
     }
 }
@@ -715,6 +722,24 @@ mod tests {
         let stats = string_stats("aaa", "zzz");
         assert!(run(PredicateOperator::EndsWith, "foo", &stats));
         assert!(run(PredicateOperator::Contains, "foo", &stats));
+    }
+
+    #[test]
+    fn text_match_prunes_only_known_all_null_files() {
+        let data_type = varchar();
+        let literals = [Datum::String("zulu".into()), Datum::String("{}".into())];
+        for op in [PredicateOperator::MatchAny, PredicateOperator::MatchAll] {
+            for (null_count, may_match) in [(Some(10), false), (Some(9), true), (None, true)] {
+                let stats = MockStats {
+                    null_count,
+                    ..string_stats("alpha zulu", "beta zulu")
+                };
+                assert_eq!(
+                    data_leaf_may_match(0, &data_type, &data_type, op, &literals, &stats),
+                    may_match
+                );
+            }
+        }
     }
 
     #[test]

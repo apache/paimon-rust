@@ -176,6 +176,14 @@ impl CoreOptions<'_> {
         self.resolve_vector_parameters(kind, column, default_metric)
     }
 
+    /// Resolve the table and column options used by a full-text term predicate.
+    /// The JSON has the same native option keys as full-text index metadata.
+    pub fn full_text_match_options(&self, column: &str) -> Result<String> {
+        let options = self.global_index_options("full-text", column)?;
+        let native = crate::ftindex::native_full_text_options(&options);
+        Ok(serde_json::json!(native).to_string())
+    }
+
     /// Resolve implementation defaults and one field's JSON without mutating
     /// table options. Metric aliases are resolved separately as one parameter.
     pub fn global_index_options(

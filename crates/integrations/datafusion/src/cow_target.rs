@@ -66,6 +66,10 @@ impl CowTargetTable {
         })
     }
 
+    pub(crate) fn table(&self) -> &Table {
+        &self.table
+    }
+
     fn pruning_fields(&self) -> &[DataField] {
         // Read-time grants may change the values visible to SQL.
         if self.table.schema().core_options().query_auth_enabled() {

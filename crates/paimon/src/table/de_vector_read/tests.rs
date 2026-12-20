@@ -2590,7 +2590,8 @@ async fn scheduled_vector_selects_global_candidates_before_rerank() {
     for _ in 0..SEARCH_TASK_WINDOW + 1 {
         sources.push(duplicate.clone());
     }
-    let entries = crate::table::search_scan_split::global_entries_from_splits(&sources).unwrap();
+    let entries =
+        crate::table::search_scan_split::global_entries_from_splits(&sources, false).unwrap();
     let plan = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), sources).unwrap();
     let metric = resolve_raw_vector_metric(
         table.file_io(),
