@@ -49,6 +49,7 @@ use crate::spec::{
     is_row_tracking_column, DataField, DataType, Datum, Predicate, PredicateOperator,
 };
 use crate::Error;
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Datum as ArrowDatum, Decimal128Array,
     FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
@@ -552,6 +553,30 @@ pub(crate) fn evaluate_exact_leaf_predicate(
                 result.append_value(hit.is_some_and(|bounds| bounds.intersects(&query)));
             }
             Ok(result.finish())
+        }
+        PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+            let mut matcher = crate::ftindex::predicate_matcher(literals)
+                .map_err(|error| ArrowError::InvalidArgumentError(error.to_string()))?;
+            let all = op == PredicateOperator::MatchAll;
+            let mut matches =
+                |value: Option<&str>| value.is_some_and(|text| matcher.matches(text, all));
+            if let Some(values) = array.as_string_opt::<i32>() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else if let Some(values) = array.as_string_opt::<i64>() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else if let Some(values) = array.as_string_view_opt() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else {
+                Err(ArrowError::InvalidArgumentError(format!(
+                    "{op} requires a string column"
+                )))
+            }
         }
         PredicateOperator::IsNull => Ok(boolean_mask_from_predicate(array.len(), |row_index| {
             array.is_null(row_index)
@@ -1309,6 +1334,8 @@ fn evaluate_column_predicate(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => Ok(BooleanArray::new_null(column.len())),
     }
 }

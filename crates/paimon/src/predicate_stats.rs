@@ -82,9 +82,11 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         PredicateOperator::ArrayContainsAll => {
             return all_null != Some(true);
         }
-        PredicateOperator::EndsWith | PredicateOperator::Contains => {
-            // String min/max ordering carries no information about suffix /
-            // substring matches, so fail open.
+        PredicateOperator::EndsWith
+        | PredicateOperator::Contains
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll => {
+            // String bounds cannot exclude suffixes, substrings or terms.
             return true;
         }
         PredicateOperator::Between | PredicateOperator::NotBetween => {
@@ -243,6 +245,8 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => true,
     }
 }
@@ -383,6 +387,8 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => false,
     }
 }

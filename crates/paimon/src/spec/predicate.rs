@@ -292,9 +292,15 @@ pub enum PredicateOperator {
     NotBetween,
     BBoxIntersects,
     IsNaN,
+    MatchAny,
+    MatchAll,
 }
 
 impl PredicateOperator {
+    pub(crate) fn is_text_match(self) -> bool {
+        matches!(self, Self::MatchAny | Self::MatchAll)
+    }
+
     /// The operator selecting the complement of the non-NULL rows, matching
     /// Java `LeafFunction.negate`. `None` when there is no such operator.
     fn negate(self) -> Option<Self> {
@@ -319,6 +325,8 @@ impl PredicateOperator {
             | Self::ArrayContainsAll
             | Self::BBoxIntersects
             | Self::IsNaN
+            | Self::MatchAny
+            | Self::MatchAll
             | Self::Like => return None,
         })
     }
@@ -353,6 +361,8 @@ impl fmt::Display for PredicateOperator {
             Self::StartsWith => write!(f, "STARTS_WITH"),
             Self::EndsWith => write!(f, "ENDS_WITH"),
             Self::Contains => write!(f, "CONTAINS"),
+            Self::MatchAny => write!(f, "MATCH_ANY"),
+            Self::MatchAll => write!(f, "MATCH_ALL"),
             Self::ArrayContains => write!(f, "ARRAY_CONTAINS"),
             Self::ArraysOverlap => write!(f, "ARRAYS_OVERLAP"),
             Self::ArrayContainsAll => write!(f, "ARRAY_CONTAINS_ALL"),
@@ -418,6 +428,17 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    pub(crate) fn contains_text_match(&self) -> bool {
+        match self {
+            Self::Leaf { op, .. } | Self::NestedLeaf { op, .. } => op.is_text_match(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::contains_text_match)
+            }
+            Self::Not(inner) => inner.contains_text_match(),
+            Self::AlwaysTrue | Self::AlwaysFalse => false,
+        }
+    }
+
     /// Validate a nested reference against its original schema. Keeping the root,
     /// every field id and each type together prevents a remap from substituting
     /// a same-named but unrelated field.
@@ -981,6 +1002,8 @@ fn rest_leaf_function(op: PredicateOperator) -> &'static str {
         PredicateOperator::StartsWith => "STARTS_WITH",
         PredicateOperator::EndsWith => "ENDS_WITH",
         PredicateOperator::Contains => "CONTAINS",
+        PredicateOperator::MatchAny => "MATCH_ANY",
+        PredicateOperator::MatchAll => "MATCH_ALL",
         PredicateOperator::ArrayContains => "ARRAY_CONTAINS",
         PredicateOperator::ArraysOverlap => "ARRAYS_OVERLAP",
         PredicateOperator::BBoxIntersects => "BBOX_INTERSECTS",
@@ -1091,6 +1114,22 @@ fn parse_rest_leaf(
         .ok_or_else(|| rest_json_err(format!("unknown field `{field}`")))?;
 
     let function = str_prop(value, "function")?;
+    if matches!(function, "MATCH_ANY" | "MATCH_ALL") {
+        let Some(literals) = value.get("literals").and_then(serde_json::Value::as_array) else {
+            return Err(rest_json_err(format!("{function} without literals")));
+        };
+        let [query, options] = literals.as_slice() else {
+            return Err(rest_json_err(format!("{function} needs two literals")));
+        };
+        return match (query.as_str(), options.as_str()) {
+            (Some(query), Some(options)) => {
+                builder.text_match(field, query, function == "MATCH_ALL", options)
+            }
+            _ => Err(rest_json_err(format!(
+                "{function} requires string literals"
+            ))),
+        };
+    }
     let double = DataType::Double(Default::default());
     let literal_data_type = match function {
         "BBOX_INTERSECTS" => &double,
@@ -2010,6 +2049,45 @@ impl PredicateBuilder {
         self.leaf(field, PredicateOperator::GtEq, vec![literal])
     }
 
+    /// Match at least one query term using the default full-text analyzer.
+    pub fn match_any(&self, field: &str, query: &str) -> Result<Predicate> {
+        self.text_match(field, query, false, "{}")
+    }
+
+    /// Match every distinct query term using the default full-text analyzer.
+    pub fn match_all(&self, field: &str, query: &str) -> Result<Predicate> {
+        self.text_match(field, query, true, "{}")
+    }
+
+    /// Match analyzed terms in a CHAR or VARCHAR column. Use
+    /// [`CoreOptions::full_text_match_options`](crate::spec::CoreOptions::full_text_match_options)
+    /// to bind the table's analyzer settings to the predicate.
+    pub fn text_match(
+        &self,
+        field: &str,
+        query: &str,
+        all: bool,
+        options: &str,
+    ) -> Result<Predicate> {
+        let options: std::collections::BTreeMap<String, String> = serde_json::from_str(options)
+            .map_err(|error| Error::ConfigInvalid {
+                message: format!("Invalid full-text options: {error}"),
+            })?;
+        let op = if all {
+            PredicateOperator::MatchAll
+        } else {
+            PredicateOperator::MatchAny
+        };
+        self.leaf(
+            field,
+            op,
+            vec![
+                Datum::String(query.to_string()),
+                Datum::String(serde_json::json!(options).to_string()),
+            ],
+        )
+    }
+
     /// Closed XY envelope intersection on a planar GEOMETRY field.
     pub fn bbox_intersects<'a>(
         &self,
@@ -2397,7 +2475,10 @@ impl PredicateBuilder {
                 return Ok(());
             }
             PredicateOperator::ArraysOverlap | PredicateOperator::ArrayContainsAll => return Ok(()),
-            PredicateOperator::Between | PredicateOperator::NotBetween => (2, literals.len()),
+            PredicateOperator::Between
+            | PredicateOperator::NotBetween
+            | PredicateOperator::MatchAny
+            | PredicateOperator::MatchAll => (2, literals.len()),
             _ => (1, literals.len()),
         };
         if actual != expected {
@@ -2685,6 +2766,16 @@ fn java_eq(lhs: &Datum, rhs: &Datum) -> bool {
 }
 
 fn eval_row_leaf(op: PredicateOperator, datum: Option<&Datum>, literals: &[Datum]) -> Result<bool> {
+    if op.is_text_match() {
+        return match datum {
+            None => Ok(false),
+            Some(Datum::String(text)) => Ok(crate::ftindex::predicate_matcher(literals)?
+                .matches(text, op == PredicateOperator::MatchAll)),
+            _ => Err(Error::ConfigInvalid {
+                message: format!("{op} requires a string field"),
+            }),
+        };
+    }
     if op == PredicateOperator::BBoxIntersects {
         let invalid = |error| Error::DataInvalid {
             message: "Invalid bounding-box predicate or WKB geometry".into(),
@@ -2772,6 +2863,9 @@ fn eval_leaf(op: PredicateOperator, datum: Option<&Datum>, literals: &[Datum]) -
                     ),
                 },
                 PredicateOperator::BBoxIntersects => unreachable!("evaluated on WKB in eval_row_leaf"),
+                PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+                    unreachable!("term predicates use the full-text analyzer in eval_row_leaf")
+                }
                 PredicateOperator::Between => eval_between(val, literals),
                 PredicateOperator::NotBetween => !eval_between(val, literals),
                 PredicateOperator::ArrayContains

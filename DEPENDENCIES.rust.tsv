@@ -432,7 +432,7 @@ ownedbytes@0.9.0												X
 paimon@0.7.0		X																	
 paimon-c@0.7.0		X																	
 paimon-datafusion@0.7.0		X																	
-paimon-ftindex-core@0.2.0		X																	
+paimon-ftindex-core@0.3.0		X																	
 paimon-integration-tests@0.7.0		X																	
 paimon-mosaic-core@0.3.0		X																	
 paimon-rest-server@0.7.0		X																	

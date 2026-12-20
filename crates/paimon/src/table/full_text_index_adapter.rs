@@ -28,6 +28,36 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const FULL_TEXT_RANGE_READ_CONCURRENCY: usize = 8;
 
+pub(super) async fn filter_full_text_index(
+    reader: Box<dyn FileRead>,
+    file_name: String,
+    queries: Vec<String>,
+) -> crate::Result<RoaringTreemap> {
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|error| native_error(&file_name, error))?;
+    let task_file_name = file_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let reader = FullTextArchiveReader::from_seek_read(AsyncFileSeekRead::new(reader, handle))
+            .map_err(|error| native_error(&task_file_name, error))?;
+        let mut rows: Option<RoaringTreemap> = None;
+        for query in queries {
+            let matching = reader
+                .filter(&query)
+                .map_err(|error| native_error(&task_file_name, error))?;
+            rows = Some(match rows {
+                Some(previous) => previous & matching,
+                None => matching,
+            });
+            if rows.as_ref().is_some_and(RoaringTreemap::is_empty) {
+                break;
+            }
+        }
+        Ok(rows.unwrap_or_default())
+    })
+    .await
+    .map_err(|error| native_error(&file_name, error))?
+}
+
 #[cfg(test)]
 pub(crate) async fn search_full_text_index(
     reader: Box<dyn FileRead>,

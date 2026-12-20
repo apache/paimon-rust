@@ -40,7 +40,7 @@ pub(crate) use row_ranges::{
 
 use super::global_index_types::{
     normalize_queryable_global_index_type, BITMAP_GLOBAL_INDEX_TYPE, BTREE_GLOBAL_INDEX_TYPE,
-    FM_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
+    FM_GLOBAL_INDEX_TYPE, FULL_TEXT_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
 };
 use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
 use crate::fm_index::{manifest_row_range, FMReadOptions};
@@ -65,6 +65,14 @@ use std::sync::atomic::{
 type BoxedCmp = Box<dyn Fn(&[u8], &[u8]) -> Result<Ordering> + Send + Sync>;
 
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
+
+pub(super) fn normalize_scan_index_type(index_type: &str) -> Option<&'static str> {
+    normalize_queryable_global_index_type(index_type).or_else(|| {
+        index_type
+            .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+            .then_some(FULL_TEXT_GLOBAL_INDEX_TYPE)
+    })
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -279,9 +287,7 @@ impl GlobalIndexScanner {
             if entry.kind != FileKind::Add {
                 continue;
             }
-            let Some(index_type) =
-                normalize_queryable_global_index_type(&entry.index_file.index_type)
-            else {
+            let Some(index_type) = normalize_scan_index_type(&entry.index_file.index_type) else {
                 continue;
             };
             let global_meta =
@@ -297,65 +303,81 @@ impl GlobalIndexScanner {
                         source: None,
                     })?;
 
-            let index_meta = global_meta
-                .index_meta
-                .as_ref()
-                .ok_or_else(|| Error::DataInvalid {
-                    message: format!(
-                        "Missing queryable global index metadata for file '{}'",
-                        entry.index_file.file_name
-                    ),
-                    source: None,
-                })?;
             let kind = match index_type {
                 BTREE_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::BTree,
                 BITMAP_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::Bitmap,
                 MULTIVALUE_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::Multivalue,
                 "rtree" => GlobalIndexFileKind::RTree,
                 FM_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::FM,
+                FULL_TEXT_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::FullText,
                 _ => unreachable!("normalized queryable global index type"),
             };
-            let parsed_meta = if kind == GlobalIndexFileKind::RTree {
-                let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
-                GlobalIndexEntryMeta::RTree(meta, footer)
-            } else if kind == GlobalIndexFileKind::FM {
-                let (first_row_id, row_count) =
-                    manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {
+            let parsed_meta = match (kind, global_meta.index_meta.as_deref()) {
+                (GlobalIndexFileKind::FullText, bytes) => {
+                    let options = bytes
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<std::collections::BTreeMap<String, String>>(
+                                bytes,
+                            )
+                            .ok()
+                        })
+                        .map(|options| serde_json::json!(options).to_string());
+                    GlobalIndexEntryMeta::FullText(options)
+                }
+                (_, None) => {
+                    return Err(Error::DataInvalid {
                         message: format!(
-                            "Invalid FM global index metadata for file '{}'",
-                            entry.index_file.file_name
-                        ),
-                        source: Some(Box::new(error)),
-                    })?;
-                let manifest_row_count =
-                    i64::try_from(row_count).map_err(|_| Error::DataInvalid {
-                        message: format!(
-                            "FM global index row count does not fit i64 for file '{}'",
+                            "Missing queryable global index metadata for file '{}'",
                             entry.index_file.file_name
                         ),
                         source: None,
-                    })?;
-                if entry.index_file.row_count != manifest_row_count {
-                    return Err(Error::DataInvalid {
+                    });
+                }
+                (GlobalIndexFileKind::RTree, Some(_)) => {
+                    let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
+                    GlobalIndexEntryMeta::RTree(meta, footer)
+                }
+                (GlobalIndexFileKind::FM, Some(index_meta)) => {
+                    let (first_row_id, row_count) =
+                        manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {
+                            message: format!(
+                                "Invalid FM global index metadata for file '{}'",
+                                entry.index_file.file_name
+                            ),
+                            source: Some(Box::new(error)),
+                        })?;
+                    let manifest_row_count =
+                        i64::try_from(row_count).map_err(|_| Error::DataInvalid {
+                            message: format!(
+                                "FM global index row count does not fit i64 for file '{}'",
+                                entry.index_file.file_name
+                            ),
+                            source: None,
+                        })?;
+                    if entry.index_file.row_count != manifest_row_count {
+                        return Err(Error::DataInvalid {
                         message: format!(
                             "FM global index row count mismatch for file '{}': manifest={}, file={}",
                             entry.index_file.file_name, row_count, entry.index_file.row_count
                         ),
                         source: None,
                     });
+                    }
+                    GlobalIndexEntryMeta::FM {
+                        bytes: index_meta.to_vec(),
+                        first_row_id,
+                        row_count,
+                    }
                 }
-                GlobalIndexEntryMeta::FM {
-                    bytes: index_meta.clone(),
-                    first_row_id,
-                    row_count,
+                (_, Some(index_meta))
+                    if is_array_row_multivalue(&entry.index_file, schema_fields) =>
+                {
+                    entry::array_row_meta(&entry.index_file.file_name, index_meta)?
                 }
-            } else if is_array_row_multivalue(&entry.index_file, schema_fields) {
-                entry::array_row_meta(&entry.index_file.file_name, index_meta)?
-            } else {
-                GlobalIndexEntryMeta::Sorted(sorted_file_meta(
+                (_, Some(index_meta)) => GlobalIndexEntryMeta::Sorted(sorted_file_meta(
                     &entry.index_file.file_name,
                     index_meta,
-                )?)
+                )?),
             };
 
             let resolved = GlobalIndexEntry {
@@ -617,7 +639,7 @@ impl GlobalIndexScanner {
         match predicate {
             Predicate::NestedLeaf { .. } => false,
             Predicate::Leaf { column, op, .. } => {
-                predicates::is_sorted_global_index_supported_op(*op)
+                predicates::is_global_index_supported_op(*op)
                     && !matches!(
                         op,
                         PredicateOperator::Contains

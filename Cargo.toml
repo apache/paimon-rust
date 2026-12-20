@@ -51,6 +51,9 @@ datafusion = "55.2.0"
 datafusion-ffi = "55.2.0"
 datafusion-spark = { version = "55.2.0", features = ["core"] }
 paimon = { version = "0.7.0", path = "crates/paimon" }
+# MATCH predicates need the native term filter and row matcher introduced in 0.3.0.
+# Use its release candidate until 0.3.0 is published to crates.io.
+paimon-ftindex-core = { version = "0.3.0", git = "https://github.com/apache/paimon-full-text", rev = "ad299fd8751b723c6ad78b5bfe039bc35d3d964d" }
 parquet = "59.3.3"
 constant_time_eq = ">=0.4.0, <0.5.0"
 tokio = "1.39.2"

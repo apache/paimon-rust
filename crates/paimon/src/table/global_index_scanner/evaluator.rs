@@ -23,7 +23,7 @@ use super::entry::{
     multivalue_meta_may_match, sorted_entry_meta, GlobalIndexEntry, GlobalIndexFileKind,
 };
 use super::predicates::{
-    entries_support_predicate, is_multivalue_predicate, is_sorted_global_index_supported_op,
+    entries_support_predicate, is_global_index_supported_op, is_multivalue_predicate,
     select_entries_for_predicates,
 };
 use super::query_plan::{
@@ -311,9 +311,10 @@ impl GlobalIndexScanner {
     ) -> Result<bool> {
         match predicate {
             Predicate::NestedLeaf { .. } => Ok(false),
-            Predicate::Leaf { column, .. } => Ok(self
-                .find_field_id_by_name(column)?
-                .is_some_and(|id| fields.contains(&id))),
+            Predicate::Leaf { column, op, .. } => Ok(!op.is_text_match()
+                && self
+                    .find_field_id_by_name(column)?
+                    .is_some_and(|id| fields.contains(&id))),
             Predicate::And(children) | Predicate::Or(children) => {
                 if children.is_empty() {
                     return Ok(false);
@@ -397,7 +398,7 @@ impl GlobalIndexScanner {
                     data_type,
                     ..
                 } => {
-                    if !is_sorted_global_index_supported_op(*op) {
+                    if !is_global_index_supported_op(*op) {
                         return Ok(None);
                     }
                     let field_id = self.find_field_id_by_name(column)?;
@@ -459,8 +460,10 @@ impl GlobalIndexScanner {
                         }
                     }
                     // Group leaf predicates by field_id to reuse readers
-                    let mut leaf_groups: std::collections::HashMap<i32, Vec<PredicateTuple<'_>>> =
-                        std::collections::HashMap::new();
+                    let mut leaf_groups: std::collections::HashMap<
+                        (i32, bool),
+                        Vec<PredicateTuple<'_>>,
+                    > = std::collections::HashMap::new();
                     let mut non_leaf_children = Vec::new();
 
                     for child in &children {
@@ -472,16 +475,15 @@ impl GlobalIndexScanner {
                             ..
                         } = child
                         {
-                            if is_sorted_global_index_supported_op(*op) {
+                            if is_global_index_supported_op(*op) {
                                 if let Some(field_id) = self.find_field_id_by_name(column)? {
                                     if self.entries_for_field(field_id).is_some_and(|entries| {
                                         entries_support_predicate(entries, *op, literals)
                                     }) {
-                                        leaf_groups.entry(field_id).or_default().push((
-                                            *op,
-                                            literals.as_slice(),
-                                            data_type,
-                                        ));
+                                        leaf_groups
+                                            .entry((field_id, op.is_text_match()))
+                                            .or_default()
+                                            .push((*op, literals.as_slice(), data_type));
                                         continue;
                                     }
                                 }
@@ -493,7 +495,7 @@ impl GlobalIndexScanner {
                     // Evaluate independent fields concurrently while keeping predicates for the
                     // same field together so each index file is opened only once.
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
-                    for (field_id, predicates) in &leaf_groups {
+                    for ((field_id, _), predicates) in &leaf_groups {
                         if let Some(entries) = self.entries_for_field(*field_id) {
                             let field_id = *field_id;
                             let mut selected_predicates = predicates.clone();
@@ -940,7 +942,7 @@ impl GlobalIndexScanner {
                                     _ => false,
                                 }
                             }
-                            GlobalIndexFileKind::FM => true,
+                            GlobalIndexFileKind::FM | GlobalIndexFileKind::FullText => true,
                         })
                         .collect()
                 },
@@ -985,6 +987,7 @@ impl GlobalIndexScanner {
                                 bitmap_cmp.as_ref(),
                             ),
                             GlobalIndexFileKind::Multivalue
+                            | GlobalIndexFileKind::FullText
                             | GlobalIndexFileKind::FM
                             | GlobalIndexFileKind::RTree => false,
                         })

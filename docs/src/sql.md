@@ -3538,6 +3538,38 @@ The metadata column is part of the DataFusion table function schema, so `SELECT 
 
 ## Full-Text Search
 
+### Boolean term filters
+
+`MATCH_ANY(text, query)` returns true when at least one analyzed query term
+occurs in the text. `MATCH_ALL(text, query)` requires every distinct term in any
+order. Both arguments are strings. A null argument returns null, and a query
+that produces no terms returns false. These predicates return every matching
+row without ranking or a top-k limit.
+
+```sql
+SELECT id FROM paimon.my_db.docs
+WHERE MATCH_ANY(content, 'timeout retry');
+
+SELECT id FROM paimon.my_db.docs
+WHERE category = 'network' AND MATCH_ALL(content, 'timeout retry');
+```
+
+Direct Paimon columns use the table's `full-text.*` options with any
+`fields.<column>.index-options` overrides. Derived text expressions use the
+default analyzer. The functions work in projections and accept query strings
+from other columns.
+
+Data Evolution batch scans can use full-text indexes for filters with a direct
+column and a literal query. An index shard is eligible when its recorded
+analysis options match the predicate. The default `scalar-index.search-mode=full`
+also evaluates rows outside eligible index coverage. In `fast` mode a scan
+that uses the index can omit those rows.
+
+`SQLContext` registers the predicates automatically. For a raw DataFusion
+`SessionContext`, call `paimon_datafusion::register_full_text_match(&ctx)`.
+
+### Ranked search
+
 Paimon supports full-text search via the Tantivy search engine. The `full_text_search` table-valued function is registered as a UDTF on the DataFusion session context.
 
 Full-text search is built into both `paimon` and `paimon-datafusion`; no Cargo feature flag is required.

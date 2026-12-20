@@ -145,6 +145,50 @@ fn ids(result: crate::table::GlobalIndexResult) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn text_match_predicate_reads_index_hits_and_uncovered_rows() {
+    let table = new_table(false);
+    append_labels(&table, 0, &[Some("Paimon LAKE"), Some("lake"), None]).await;
+    index(&table, "full-text", "label").await;
+    append_labels(&table, 3, &[Some("lake paimon"), Some("lakeside")]).await;
+    let fields = table.schema().fields();
+    let predicate = PredicateBuilder::new(fields)
+        .match_all("label", "lake paimon paimon")
+        .unwrap();
+    let json = predicate.to_rest_json().unwrap();
+    assert_eq!(json["function"], "MATCH_ALL");
+    let restored = Predicate::from_rest_json(&json.to_string(), fields).unwrap();
+    assert_eq!(restored, predicate);
+
+    let mut builder = table.new_read_builder();
+    builder.with_filter(restored);
+    builder.with_projection(&["id"]).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut matching = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    matching.sort_unstable();
+    assert_eq!(matching, [0, 3]);
+}
+
+#[tokio::test]
 async fn cloned_full_text_builders_share_configuration_and_capture_executions() {
     let table = new_table(false);
     append(&table, 0, 8).await;

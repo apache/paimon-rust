@@ -24,6 +24,7 @@ use datafusion::logical_expr::{
 };
 use paimon::spec::{DataField, DataType, Datum, Predicate, PredicateBuilder};
 
+use crate::full_text_match::{strip_string_casts, TextMatch};
 use crate::geospatial::functions::spatial_envelope;
 
 #[derive(Debug)]
@@ -65,8 +66,8 @@ pub(crate) fn analyze_filters_with_spatial_envelope(
             continue;
         };
         requires_residual |= translated.requires_residual;
-        // Drop the entire conjunct if it depends on a synthesized envelope,
-        // including any OR branch that cannot be evaluated independently.
+        // DataFusion evaluates scan-only conjuncts on the candidates, including
+        // OR expressions that contain a scan-only branch.
         if !translated.scan_only {
             pushed_predicates.push(translated.predicate.clone());
         }
@@ -197,7 +198,9 @@ impl<'a> FilterTranslator<'a> {
                 })
             }
             Expr::IsTrue(inner) => match inner.as_ref() {
-                Expr::ScalarFunction(func) => self.translate_spatial_envelope(func),
+                Expr::ScalarFunction(func) => self
+                    .translate_text_match(func)
+                    .or_else(|| self.translate_spatial_envelope(func)),
                 _ => None,
             },
             Expr::IsNull(inner) => {
@@ -348,6 +351,9 @@ impl<'a> FilterTranslator<'a> {
     }
 
     fn translate_scalar_function(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        if let Some(text_match) = self.translate_text_match(func) {
+            return Some(text_match);
+        }
         if let Some(spatial) = self.translate_spatial_envelope(func) {
             return Some(spatial);
         }
@@ -405,6 +411,29 @@ impl<'a> FilterTranslator<'a> {
             _ => return None,
         };
         self.exact(predicate)
+    }
+
+    fn translate_text_match(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        let matcher = func.func.inner().downcast_ref::<TextMatch>()?;
+        let [column, query] = func.args.as_slice() else {
+            return None;
+        };
+        let field = self.resolve_field(strip_string_casts(column))?;
+        let query = extract_scalar_literal(query)?.try_as_str()??;
+        let predicate = self
+            .predicate_builder
+            .text_match(
+                field.name(),
+                query,
+                matcher.all,
+                matcher.options.as_deref().unwrap_or("{}"),
+            )
+            .ok()?;
+        Some(TranslatedPredicate {
+            predicate,
+            requires_residual: true,
+            scan_only: true,
+        })
     }
 
     fn translate_spatial_envelope(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
