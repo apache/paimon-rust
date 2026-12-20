@@ -422,20 +422,24 @@ async fn centroid_field_changes_reuse_files_and_preserve_null_text_positions() {
         ),
         (p.match_any("note", "lake").unwrap(), vec![0, 4, 1]),
     ] {
-        let hits = table
-            .new_vector_search_builder()
+        let mut search = table.new_vector_search_builder();
+        search
             .with_vector_column("embedding")
             .with_query_vector(vec![0., 0.])
             .with_distance_range(
                 crate::vector_search::VectorDistanceRange::at_most(10000.).unwrap(),
             )
-            .with_filter(predicate)
-            .execute()
-            .await
-            .unwrap()
-            .into_row_ids()
-            .unwrap();
-        assert_eq!(hits.row_ids, expected);
+            .with_filter(predicate);
+        let plan = search.new_scan().unwrap().plan().await.unwrap();
+        let read = search.new_read().unwrap();
+        for hits in [
+            read.read(plan.clone()).await.unwrap(),
+            read.read_with_executor(plan, &Worker(&table))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(hits.row_ids().unwrap().row_ids, expected);
+        }
     }
     build.with_options(fields(r#"{"note":"bitmap"}"#));
     assert!(build

@@ -237,10 +237,7 @@ pub(super) async fn execute_work(
             IndexSearchTiming::default(),
         ));
     }
-    let configuration = work
-        .resolved
-        .as_ref()
-        .ok_or_else(|| centroid_index::invalid("Missing configuration for centroid search"))?;
+    let configuration = &work.resolved;
     let explicit_width = configuration
         .options
         .get("centroid.nprobe")
@@ -543,7 +540,7 @@ impl RoutedSearch<'_> {
                         centroid_files: vec![],
                         centroid_filter: None,
                         queries: shard_queries,
-                        resolved: Some(self.configuration.clone()),
+                        resolved: self.configuration.clone(),
                         filter: None,
                         top_ks: vec![],
                     };

@@ -422,21 +422,12 @@ async fn execute_vector_file_probes(
         .map_or(global_meta.row_range_start, RowRange::from);
     let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
-    let options = if let Some(resolved) = work.resolved {
-        if resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
-            return Err(crate::table::search_task::invalid(
-                "Captured vector configuration does not match payload type",
-            ));
-        }
-        resolved.options
-    } else {
-        super::vector_search_common::vector_read_options(
-            evaluation.table_options,
-            &vector_searches[0].options,
-            &vector_searches[0].field_name,
-            &work.entry.index_file.index_type,
-        )?
-    };
+    if work.resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
+        return Err(crate::table::search_task::invalid(
+            "Captured vector configuration does not match payload type",
+        ));
+    }
+    let options = work.resolved.options;
     let targets: Vec<_> = vector_searches.iter().map(|query| query.limit).collect();
     if work.filter.is_some() {
         if work.top_ks.len() != vector_searches.len() || work.top_ks.contains(&0) {
@@ -1442,7 +1433,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     centroid_files,
                     centroid_filter,
                     queries: searches,
-                    resolved: Some(configuration.resolved.clone()),
+                    resolved: configuration.resolved.clone(),
                     top_ks: if filter.is_some() {
                         vector_searches.iter().map(|query| query.limit).collect()
                     } else {
@@ -1474,13 +1465,12 @@ async fn evaluate_batch_vector_search_with_executor(
                     };
                     tasks.push(SearchTask::new(
                         table,
-                        // A legacy worker would silently ignore unknown query fields.
                         if range_search && work.centroid_filter.is_some() {
-                            "vector-range-index-centroid-bitmap"
+                            "vector-range-index-centroid-scalar"
                         } else if range_search {
                             "vector-range-index"
                         } else if work.centroid_filter.is_some() {
-                            "vector-index-centroid-bitmap"
+                            "vector-index-centroid-scalar"
                         } else if !work.centroid_files.is_empty() {
                             "vector-index-centroid"
                         } else if list_scoring.is_some() {
@@ -3911,13 +3901,11 @@ struct VectorIndexTask {
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
-    // Retain the original field name and task tags for Bitmap-only workers.
-    #[serde(default, rename = "bitmap", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     centroid_filter: Option<centroid::ScalarWork>,
     queries: TaskVectorQueries,
-    #[serde(default)]
-    resolved: Option<crate::spec::VectorIndexOptions>,
-    #[serde(default)]
+    resolved: crate::spec::VectorIndexOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     filter: Option<Predicate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     top_ks: Vec<usize>,
@@ -3927,7 +3915,7 @@ struct VectorIndexWork {
     centroid_files: Vec<IndexManifestEntry>,
     centroid_filter: Option<centroid::ScalarWork>,
     queries: Vec<VectorSearch>,
-    resolved: Option<crate::spec::VectorIndexOptions>,
+    resolved: crate::spec::VectorIndexOptions,
     filter: Option<Predicate>,
     top_ks: Vec<usize>,
 }
@@ -4013,15 +4001,15 @@ pub(super) async fn execute_search_task(
     let scores = match kind {
         "vector-index"
         | "vector-range-index"
-        | "vector-range-index-centroid-bitmap"
+        | "vector-range-index-centroid-scalar"
         | "vector-index-filtered"
         | "vector-index-centroid"
-        | "vector-index-centroid-bitmap"
+        | "vector-index-centroid-scalar"
         | "vector-index-multivector" => {
             let work: VectorIndexTask = serde_json::from_value(payload.clone())
                 .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
             let range_search = kind.starts_with("vector-range-");
-            if kind.ends_with("-centroid-bitmap") != work.centroid_filter.is_some() {
+            if kind.ends_with("-centroid-scalar") != work.centroid_filter.is_some() {
                 return Err(crate::table::search_task::invalid(
                     "Invalid centroid scalar work",
                 ));

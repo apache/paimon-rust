@@ -167,7 +167,7 @@ async fn run_queries(
             centroid_files: entries.to_vec(),
             centroid_filter: None,
             queries,
-            resolved: Some(options),
+            resolved: options,
             filter: None,
             top_ks: vec![],
         },

@@ -860,21 +860,6 @@ pub(super) fn resolved_refine_factor(
     Ok(0)
 }
 
-/// Resolve each source before merging so a broad query option outranks every
-/// table field alias. Native readers consume their established query keys.
-pub(super) fn vector_read_options(
-    table: &HashMap<String, String>,
-    query: &HashMap<String, String>,
-    column: &str,
-    kind: &str,
-) -> crate::Result<HashMap<String, String>> {
-    Ok(
-        resolve_vector_search_options(table, query, column, Some(kind), false)?
-            .resolved
-            .options,
-    )
-}
-
 pub(super) fn merge_vector_read_options(
     table: &HashMap<String, String>,
     query: &HashMap<String, String>,
@@ -992,19 +977,18 @@ mod tests {
             ("fields.embedding.nprobe".into(), "4".into()),
             ("ivf.nprobe".into(), "2".into()),
         ]);
-        assert_eq!(
-            vector_read_options(&table, &HashMap::new(), "embedding", "ivf-flat").unwrap()
-                ["ivf.nprobe"],
-            "8"
-        );
+        let read_options = |query: &HashMap<String, String>| {
+            resolve_vector_search_options(&table, query, "embedding", Some("ivf-flat"), false)
+                .unwrap()
+                .resolved
+                .options
+        };
+        assert_eq!(read_options(&HashMap::new())["ivf.nprobe"], "8");
         let query = HashMap::from([
             ("ivf.nprobe".into(), "1".into()),
             ("refine-factor".into(), "2".into()),
         ]);
-        assert_eq!(
-            vector_read_options(&table, &query, "embedding", "ivf-flat").unwrap()["ivf.nprobe"],
-            "1"
-        );
+        assert_eq!(read_options(&query)["ivf.nprobe"], "1");
         assert_eq!(
             configured_refine_factor(&HashMap::new(), &table, "embedding", "ivf-flat").unwrap(),
             3
@@ -1017,11 +1001,7 @@ mod tests {
             "fields.embedding.index-options".into(),
             r#"{"nprobe":1,"refine-factor":2}"#.into(),
         )]);
-        assert_eq!(
-            vector_read_options(&table, &query_json, "embedding", "ivf-flat").unwrap()
-                ["ivf.nprobe"],
-            "1"
-        );
+        assert_eq!(read_options(&query_json)["ivf.nprobe"], "1");
         for defaults in [&table, &HashMap::new()] {
             assert_eq!(
                 configured_refine_factor(&query_json, defaults, "embedding", "ivf-flat").unwrap(),
