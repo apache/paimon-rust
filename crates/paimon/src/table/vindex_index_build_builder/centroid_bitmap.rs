@@ -125,7 +125,7 @@ impl BitmapBuild {
         batch: BatchRange,
     ) -> Result<IndexPayload> {
         let mut writer = output.writer().await?;
-        let result = write_sorted_bitmap_file(writer.as_mut(), rows, &self.options).await?;
+        let result = write_sorted_bitmap_file(writer.as_mut(), rows, &self.options, None).await?;
         if result.row_count != row_count as u64 {
             return Err(centroid_index::invalid(
                 "Centroid Bitmap row count mismatch",

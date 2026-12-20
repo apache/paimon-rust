@@ -30,7 +30,7 @@ use crate::spec::{
 use crate::table::bitmap_global_index_format::{
     make_bitmap_key_comparator, serialize_bitmap_datum,
 };
-use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
+use crate::table::bitmap_global_index_writer::{write_sorted_bitmap_file, BitmapGlobalIndexWriter};
 use crate::table::sorted_global_index_options::SortedIndexWriteOptions;
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::{Error, Result};
@@ -134,8 +134,7 @@ pub(in crate::table) async fn write_payload(
                 cmp,
             )
             .await?;
-            let cmp = make_index_key_codec(codec, key_type).0;
-            let output = output.writer().await?;
+            let mut output = output.writer().await?;
             if kind == "btree" {
                 let mut writer = BTreeIndexWriter::with_comparator_and_options(
                     output,
@@ -143,7 +142,7 @@ pub(in crate::table) async fn write_payload(
                     write.compression_type,
                     write.compression_level,
                     write.bloom_filter_enabled,
-                    cmp,
+                    make_key_comparator(key_type),
                 )
                 .with_file_version(write.btree_file_version)
                 .map_err(error)?;
@@ -152,13 +151,19 @@ pub(in crate::table) async fn write_payload(
                 }
                 let result = writer.finish().await.map_err(error)?;
                 (result.row_count, result.meta.serialize())
+            } else if let Some(keys) = &options.array_row_keys {
+                let result =
+                    write_sorted_bitmap_file(output.as_mut(), rows, write, Some(count as u64))
+                        .await?;
+                output.close().await?;
+                (result.row_count, keys.metadata(result.meta.serialize()))
             } else {
                 let mut writer = BitmapGlobalIndexWriter::with_compression_level(
                     output,
                     write.block_size,
                     write.compression_type,
                     write.compression_level,
-                    cmp,
+                    make_bitmap_key_comparator(key_type),
                 );
                 while let Some((key, id)) = rows.next().await? {
                     if kind == "multivalue" {
@@ -175,12 +180,7 @@ pub(in crate::table) async fn write_payload(
                     writer.finish().await
                 }
                 .map_err(error)?;
-                let bounds = result.meta.serialize();
-                let metadata = match &options.array_row_keys {
-                    Some(keys) => keys.metadata(bounds),
-                    None => bounds,
-                };
-                (result.row_count, metadata)
+                (result.row_count, result.meta.serialize())
             }
         }
     };
