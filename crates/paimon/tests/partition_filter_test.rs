@@ -210,7 +210,7 @@ async fn deduplicate_prunes_non_primary_partitions_after_schema_evolution() {
 }
 
 #[tokio::test]
-async fn external_partition_reassignment_preserves_null_in_the_default_directory() {
+async fn external_reassignment_distinguishes_values_in_the_default_directory() {
     use common::incremental_helpers::{make_partitioned_batch, partitioned_pk_schema};
     use paimon::spec::BinaryRow;
     use paimon::table::CommitMessage;
@@ -224,23 +224,36 @@ async fn external_partition_reassignment_preserves_null_in_the_default_directory
     let source = &plan.splits()[0];
     let mut file = source.data_files()[0].clone();
     file.external_path = Some(source.data_file_path(&file));
-    // Empty strings and nulls have different partition rows but share a directory.
-    let partition = BinaryRow::from_datums(&[(None, table.schema().fields()[0].data_type())]);
-    let message = CommitMessage::new(partition.to_serialized_bytes(), source.bucket(), vec![file]);
-    table
-        .new_write_builder()
-        .new_commit()
-        .commit(vec![message])
-        .await
+    // These values have distinct partition rows but share the empty string's directory.
+    let fields = table.schema().fields();
+    let pb = PredicateBuilder::new(fields);
+    for value in [None, Some(" "), Some("__DEFAULT_PARTITION__")] {
+        let value = value.map(|v| Datum::String(v.into()));
+        let partition = BinaryRow::from_datums(&[(value.as_ref(), fields[0].data_type())]);
+        let message = CommitMessage::new(
+            partition.to_serialized_bytes(),
+            source.bucket(),
+            vec![file.clone()],
+        );
+        table
+            .new_write_builder()
+            .new_commit()
+            .commit(vec![message])
+            .await
+            .unwrap();
+        let predicate = match value {
+            None => pb.is_null("pt"),
+            Some(value) => pb.equal("pt", value),
+        }
         .unwrap();
-    let mut builder = table.new_read_builder();
-    builder.with_projection(&["id"]).unwrap().with_filter(
-        PredicateBuilder::new(table.schema().fields())
-            .is_null("pt")
-            .unwrap(),
-    );
-    let plan = builder.new_scan().plan().await.unwrap();
-    assert_eq!(ids(&builder, &plan).await, [1]);
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["id"])
+            .unwrap()
+            .with_filter(predicate);
+        let plan = builder.new_scan().plan().await.unwrap();
+        assert_eq!(ids(&builder, &plan).await, [1]);
+    }
 }
 
 #[tokio::test]

@@ -294,7 +294,8 @@ impl DataFileReader {
             return Ok(false);
         }
         // External writers can insert entropy directories below the bucket.
-        let directory = file.external_path_dir().unwrap_or(split.bucket_path());
+        let external_dir = file.external_path_dir();
+        let directory = external_dir.unwrap_or(split.bucket_path());
         let bucket = crate::spec::bucket_dir_name(split.bucket());
         let mut parts = directory.trim_end_matches('/').rsplit('/');
         if !parts.any(|part| part == bucket) {
@@ -324,6 +325,13 @@ impl DataFileReader {
         } else {
             &value
         };
+        // An explicit reference back to the same bucket can reuse the
+        // original filename for a different value in the default directory.
+        if expected == options.partition_default_name()
+            && external_dir == Some(split.bucket_path().trim_end_matches('/'))
+        {
+            return Ok(false);
+        }
         Ok(stored == crate::spec::escape_path_name(expected)
             || (value.is_empty()
                 && stored
