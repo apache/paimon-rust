@@ -97,6 +97,7 @@ mod global_index_types;
 mod hybrid_search_builder;
 mod incremental_scan;
 mod index_build;
+pub(crate) use index_build::array_row::validate_array_row_index_options;
 pub(crate) mod index_file_path;
 mod inline_blob;
 mod instant;

@@ -1948,6 +1948,7 @@ impl Schema {
         let primary_keys = Self::normalize_primary_keys(&self.primary_keys, &mut options)?;
         Self::validate_column_names_and_keys(self.fields(), &partition_keys, &primary_keys)?;
         validate_field_names(self.fields(), &[])?;
+        crate::table::validate_array_row_index_options(self.fields(), &primary_keys, &options)?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1989,6 +1990,7 @@ impl Schema {
         Self::validate_blob_fields(fields, partition_keys, primary_keys, options)?;
         Self::validate_primary_key_blob_configuration(fields, primary_keys, options)?;
         Self::validate_vector_store_fields(fields, partition_keys, options)?;
+        crate::table::validate_array_row_index_options(fields, primary_keys, options)?;
         let partial_update = PartialUpdateConfig::new(options);
         partial_update.validate_create_mode(!primary_keys.is_empty())?;
         partial_update.validate_create_fields(fields, primary_keys)?;
