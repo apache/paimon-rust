@@ -24,7 +24,7 @@ use super::entry::{
 };
 use super::predicates::{
     entries_support_predicate, is_global_index_supported_op, is_multivalue_predicate,
-    select_entries_for_predicates,
+    prune_redundant_not_null, select_entries_for_predicates,
 };
 use super::query_plan::{
     fallback_plan_evaluates_entry, requires_fallback_scan, EntryQueryPlan, FallbackScanPlan,
@@ -464,6 +464,7 @@ impl GlobalIndexScanner {
                 }
                 Predicate::And(_) => {
                     let mut children = predicate.clone().split_and();
+                    prune_redundant_not_null(&mut children);
                     let mut combined = None;
                     loop {
                         let remaining_predicate = Predicate::And(children.clone());

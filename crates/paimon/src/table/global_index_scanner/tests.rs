@@ -1497,6 +1497,17 @@ async fn test_btree_equality_skips_redundant_not_null() {
             1,
         ),
         (
+            "missing_key_with_other_field",
+            vec![
+                not_null.clone(),
+                int_eq("id", 0, 43),
+                int_eq("value", 1, 42),
+            ],
+            false,
+            vec![],
+            2,
+        ),
+        (
             "outside_metadata",
             vec![int_eq("id", 0, 999), not_null.clone()],
             false,
@@ -1551,7 +1562,7 @@ async fn test_btree_equality_skips_redundant_not_null() {
             ],
             false,
             bitmap_to_ranges(&(&non_nulls - &hits)),
-            2,
+            1,
         ),
     ] {
         for reverse in [false, true] {
@@ -1661,7 +1672,7 @@ async fn test_btree_equality_skips_redundant_not_null() {
 }
 
 #[tokio::test]
-async fn test_bitmap_equality_keeps_not_null_query() {
+async fn test_bitmap_equality_skips_redundant_not_null() {
     let (io, path, file, meta, _tmp) = setup_java_bitmap_testdata_table();
     let fields = string_schema_fields();
     let entry =
@@ -1706,7 +1717,7 @@ async fn test_bitmap_equality_keeps_not_null_query() {
             .unwrap();
         assert_eq!(result.rows.ranges, vec![RowRange::new(105, 106)]);
         assert_eq!(result.indexed_coverage, vec![RowRange::new(100, 109)]);
-        assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 2);
+        assert_eq!(probe.predicate_queries.load(TestOrdering::SeqCst), 1);
     }
 }
 
@@ -2984,9 +2995,19 @@ async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
     let matching = builder.array_contains(&child, Datum::Int(1)).unwrap();
     let not_one = builder.not_equal("flag", Datum::Int(1)).unwrap();
     let not_two = builder.not_equal("flag", Datum::Int(2)).unwrap();
+    let flag_present = builder.is_not_null("flag").unwrap();
     for (children, coverage) in [
         (
             vec![matching.clone(), not_one.clone(), not_two.clone()],
+            RowRange::new(0, 3),
+        ),
+        (
+            vec![
+                matching.clone(),
+                not_one.clone(),
+                flag_present,
+                not_two.clone(),
+            ],
             RowRange::new(0, 3),
         ),
         (vec![not_one, matching, not_two], RowRange::new(0, 1)),
@@ -3000,6 +3021,56 @@ async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
         assert!(result.fully_evaluated);
         assert_eq!(result.indexed_coverage, [coverage]);
     }
+}
+
+#[test]
+fn redundant_not_null_checks_follow_nested_and_or_requirements() {
+    use crate::spec::{IntType, PredicateBuilder};
+
+    let fields = [
+        DataField::new(1, "items".into(), array_row_type()),
+        DataField::new(4, "id".into(), DataType::Int(IntType::new())),
+        DataField::new(5, "value".into(), DataType::Int(IntType::new())),
+    ];
+    let builder = PredicateBuilder::new(&fields);
+    let id_present = builder.is_not_null("id").unwrap();
+    let id_matches = builder.equal("id", Datum::Int(1)).unwrap();
+    let value_matches = builder.equal("value", Datum::Int(1)).unwrap();
+    let id_null = builder.is_null("id").unwrap();
+    for (conjunct, redundant) in [
+        (
+            Predicate::or(vec![
+                id_matches.clone(),
+                Predicate::and(vec![id_matches.clone(), value_matches.clone()]),
+            ]),
+            true,
+        ),
+        (Predicate::or(vec![id_matches, value_matches]), false),
+        (id_null, false),
+    ] {
+        let mut children = vec![id_present.clone(), conjunct.clone()];
+        prune_redundant_not_null(&mut children);
+        let expected = if redundant {
+            vec![conjunct]
+        } else {
+            vec![id_present.clone(), conjunct]
+        };
+        assert_eq!(children, expected);
+    }
+
+    let a = builder.nested_field("items", &["a"]).unwrap();
+    let b = builder.nested_field("items", &["b"]).unwrap();
+    let membership = Predicate::or(vec![
+        builder.array_contains(&a, Datum::Int(1)).unwrap(),
+        builder.array_contains(&b, Datum::Int(1)).unwrap(),
+    ]);
+    let mut children = vec![
+        builder.is_not_null("items").unwrap(),
+        builder.is_not_null(&a).unwrap(),
+        membership.clone(),
+    ];
+    prune_redundant_not_null(&mut children);
+    assert_eq!(children, [membership]);
 }
 
 #[tokio::test]

@@ -18,7 +18,70 @@
 //! Predicate capability checks and fallback-policy decisions.
 
 use super::entry::{GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
-use crate::spec::{DataType, Datum, PredicateOperator};
+use crate::spec::{DataType, Datum, Predicate, PredicateOperator};
+use std::collections::HashSet;
+
+/// Drop null checks already implied by another conjunct before choosing index lookups.
+pub(super) fn prune_redundant_not_null(conjuncts: &mut Vec<Predicate>) {
+    if !conjuncts.iter().any(|predicate| {
+        matches!(
+            null_check_field(predicate),
+            Some((_, PredicateOperator::IsNotNull))
+        )
+    }) {
+        return;
+    }
+    let required: HashSet<String> = conjuncts
+        .iter()
+        .flat_map(required_non_null_fields)
+        .map(str::to_owned)
+        .collect();
+    conjuncts.retain(|predicate| match null_check_field(predicate) {
+        Some((field, PredicateOperator::IsNotNull)) => !required.contains(field),
+        _ => true,
+    });
+}
+
+fn required_non_null_fields(predicate: &Predicate) -> HashSet<&str> {
+    match predicate {
+        Predicate::And(children) => children.iter().flat_map(required_non_null_fields).collect(),
+        Predicate::Or(children) => {
+            // A matching disjunction guarantees only fields required by every arm.
+            let mut arms = children.iter().map(required_non_null_fields);
+            let mut required = arms.next().unwrap_or_default();
+            for arm in arms {
+                required.retain(|field| arm.contains(field));
+                if required.is_empty() {
+                    break;
+                }
+            }
+            required
+        }
+        _ => match null_check_field(predicate) {
+            Some((field, op))
+                if !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull) =>
+            {
+                HashSet::from([field])
+            }
+            _ => HashSet::new(),
+        },
+    }
+}
+
+fn null_check_field(predicate: &Predicate) -> Option<(&str, PredicateOperator)> {
+    match predicate {
+        Predicate::Leaf { column, op, .. } => Some((column, *op)),
+        Predicate::NestedLeaf { root, path, op, .. }
+            if path.len() == 1
+                && matches!(root.data_type(), DataType::Array(_))
+                && (*op == PredicateOperator::IsNotNull || is_multivalue_predicate(*op)) =>
+        {
+            // An array child projection has the parent array's nullability.
+            Some((root.name(), *op))
+        }
+        _ => None,
+    }
+}
 
 /// Whether the sorted global index can evaluate this operator directly.
 /// Operators that fall outside this set bypass the index and are evaluated

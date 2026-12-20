@@ -89,7 +89,7 @@ impl<'a> FormatReadBuilder<'a> {
     }
 
     pub(crate) fn with_filter(&mut self, filter: Predicate) -> &mut Self {
-        self.filter = Some(filter);
+        self.filter = Some(filter.rebind_array_membership(self.table.schema().fields()));
         self
     }
 
