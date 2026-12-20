@@ -35,15 +35,16 @@ pub(super) async fn filter_full_text_index(
 ) -> crate::Result<RoaringTreemap> {
     let handle =
         tokio::runtime::Handle::try_current().map_err(|error| native_error(&file_name, error))?;
-    let task_file_name = file_name.clone();
-    tokio::task::spawn_blocking(move || {
+    // The positional reader waits for async range I/O. Local file reads use
+    // Tokio's blocking pool, so run the native filter on the index executor.
+    crate::vindex::executor::execute_global_index("full-text filter task failed", move || {
         let reader = FullTextArchiveReader::from_seek_read(AsyncFileSeekRead::new(reader, handle))
-            .map_err(|error| native_error(&task_file_name, error))?;
+            .map_err(|error| native_error(&file_name, error))?;
         let mut rows: Option<RoaringTreemap> = None;
         for query in queries {
             let matching = reader
                 .filter(&query)
-                .map_err(|error| native_error(&task_file_name, error))?;
+                .map_err(|error| native_error(&file_name, error))?;
             rows = Some(match rows {
                 Some(previous) => previous & matching,
                 None => matching,
@@ -55,7 +56,6 @@ pub(super) async fn filter_full_text_index(
         Ok(rows.unwrap_or_default())
     })
     .await
-    .map_err(|error| native_error(&file_name, error))?
 }
 
 #[cfg(test)]
@@ -334,6 +334,41 @@ mod tests {
         let mut bytes = Vec::new();
         writer.write(&mut PosWriter::new(&mut bytes)).unwrap();
         bytes
+    }
+
+    #[cfg(feature = "storage-fs")]
+    #[test]
+    fn filter_local_index_with_one_host_blocking_thread() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let index_path = directory.path().join("test.index");
+        std::fs::write(&index_path, test_index_bytes()).unwrap();
+        let index_path = index_path.to_string_lossy();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let matching = runtime.block_on(async {
+            let file_io = crate::io::FileIO::from_path(index_path.as_ref())
+                .unwrap()
+                .build()
+                .unwrap();
+            let input = file_io.new_input(index_path.as_ref()).unwrap();
+            let reader = input.reader().await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                filter_full_text_index(
+                    Box::new(reader),
+                    "test.index".to_string(),
+                    vec![r#"{"match":{"query":"paimon"}}"#.to_string()],
+                ),
+            )
+            .await
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_eq!(matching.unwrap().unwrap().iter().collect::<Vec<_>>(), [7]);
     }
 
     #[test]

@@ -1114,25 +1114,18 @@ fn parse_rest_leaf(
         .ok_or_else(|| rest_json_err(format!("unknown field `{field}`")))?;
 
     let function = str_prop(value, "function")?;
-    if matches!(function, "MATCH_ANY" | "MATCH_ALL") {
-        let Some(literals) = value.get("literals").and_then(serde_json::Value::as_array) else {
-            return Err(rest_json_err(format!("{function} without literals")));
-        };
-        let [query, options] = literals.as_slice() else {
-            return Err(rest_json_err(format!("{function} needs two literals")));
-        };
-        return match (query.as_str(), options.as_str()) {
-            (Some(query), Some(options)) => {
-                builder.text_match(field, query, function == "MATCH_ALL", options)
-            }
-            _ => Err(rest_json_err(format!(
-                "{function} requires string literals"
-            ))),
-        };
-    }
     let double = DataType::Double(Default::default());
+    let string = DataType::VarChar(crate::spec::VarCharType::string_type());
     let literal_data_type = match function {
         "BBOX_INTERSECTS" => &double,
+        "MATCH_ANY" | "MATCH_ALL" => {
+            if !matches!(data_type, DataType::Char(_) | DataType::VarChar(_)) {
+                return Err(rest_json_err(format!(
+                    "{function} requires a character string field, got {data_type:?}"
+                )));
+            }
+            &string
+        }
         "ARRAY_CONTAINS" | "ARRAYS_OVERLAP" | "ARRAY_CONTAINS_ALL" => match data_type {
             DataType::Array(array) => array.element_type(),
             other => {
@@ -1192,6 +1185,13 @@ fn parse_rest_leaf(
         "STARTS_WITH" => binary(one_literal()?, &|l| builder.starts_with(field, l)),
         "ENDS_WITH" => binary(one_literal()?, &|l| builder.ends_with(field, l)),
         "CONTAINS" => binary(one_literal()?, &|l| builder.contains(field, l)),
+        "MATCH_ANY" | "MATCH_ALL" => match literals.as_slice() {
+            [Some(Datum::String(query)), Some(Datum::String(options))] => {
+                builder.text_match(field, query, function == "MATCH_ALL", options)
+            }
+            [None, _] | [_, None] => Ok(Predicate::AlwaysFalse),
+            _ => Err(rest_json_err(format!("{function} needs two literals"))),
+        },
         "BBOX_INTERSECTS" => {
             let [Some(Datum::Double(a)), Some(Datum::Double(b)), Some(Datum::Double(c)), Some(Datum::Double(d))] =
                 literals.as_slice()
@@ -4991,6 +4991,27 @@ mod tests {
                 Predicate::from_rest_json(&json, &fields).is_err(),
                 "DATE literal must be rejected: {json}"
             );
+        }
+    }
+
+    #[test]
+    fn test_from_rest_json_text_match_null_literals() {
+        let fields = test_fields();
+        for function in ["MATCH_ANY", "MATCH_ALL"] {
+            for literals in [r#"[null,"{}"]"#, r#"["service",null]"#, "[null,null]"] {
+                let json = rest_leaf_json_typed(function, "name", "STRING", literals);
+                assert_eq!(
+                    Predicate::from_rest_json(&json, &fields).unwrap(),
+                    Predicate::AlwaysFalse,
+                    "{json}"
+                );
+            }
+            for literals in [r#"[null,"{}",null]"#, "[null,1]"] {
+                let json = rest_leaf_json_typed(function, "name", "STRING", literals);
+                assert!(Predicate::from_rest_json(&json, &fields).is_err(), "{json}");
+            }
+            let json = rest_leaf_json(function, "id", "[null,null]");
+            assert!(Predicate::from_rest_json(&json, &fields).is_err(), "{json}");
         }
     }
 

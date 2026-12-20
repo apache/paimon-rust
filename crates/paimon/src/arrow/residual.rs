@@ -555,6 +555,9 @@ pub(crate) fn evaluate_exact_leaf_predicate(
             Ok(result.finish())
         }
         PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+            if array.null_count() == array.len() {
+                return Ok(boolean_mask_from_predicate(array.len(), |_| false));
+            }
             let mut matcher = crate::ftindex::predicate_matcher(literals)
                 .map_err(|error| ArrowError::InvalidArgumentError(error.to_string()))?;
             let all = op == PredicateOperator::MatchAll;
@@ -1635,6 +1638,23 @@ mod tests {
             name.to_string(),
             DataType::VarChar(VarCharType::string_type()),
         )
+    }
+
+    #[test]
+    fn text_match_does_not_initialize_analyzer_for_null_array() {
+        let array: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>, None]));
+        let literals = [
+            Datum::String("lake".into()),
+            Datum::String(r#"{"tokenizer":"unknown"}"#.into()),
+        ];
+        let mask = evaluate_exact_leaf_predicate(
+            &array,
+            &DataType::VarChar(VarCharType::string_type()),
+            PredicateOperator::MatchAny,
+            &literals,
+        )
+        .unwrap();
+        assert_eq!(mask, BooleanArray::from(vec![false, false]));
     }
 
     fn leaf(

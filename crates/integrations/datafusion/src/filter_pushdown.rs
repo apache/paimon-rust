@@ -37,7 +37,9 @@ pub(crate) struct FilterPushdownAnalysis {
 #[derive(Debug)]
 struct TranslatedPredicate {
     predicate: Predicate,
+    // Whether evaluating this predicate can differ from evaluating the SQL expression.
     requires_residual: bool,
+    // Use the predicate for planning, with SQL retaining its row filter.
     scan_only: bool,
 }
 
@@ -65,7 +67,7 @@ pub(crate) fn analyze_filters_with_spatial_envelope(
             requires_residual = true;
             continue;
         };
-        requires_residual |= translated.requires_residual;
+        requires_residual |= translated.requires_residual || translated.scan_only;
         // DataFusion evaluates scan-only conjuncts on the candidates, including
         // OR expressions that contain a scan-only branch.
         if !translated.scan_only {
@@ -85,6 +87,17 @@ pub(crate) fn analyze_filters_with_spatial_envelope(
 #[cfg(test)]
 pub(crate) fn build_pushed_predicate(filters: &[Expr], fields: &[DataField]) -> Option<Predicate> {
     analyze_filters(filters, fields, true).pushed_predicate
+}
+
+pub(crate) fn ranked_full_text_predicate(
+    filter: &Expr,
+    fields: &[DataField],
+) -> Option<(Predicate, bool)> {
+    let translator = FilterTranslator::new(fields, true, false);
+    let translated = translator.translate(filter)?;
+    // With spatial translation disabled, a scan-only expression contains MATCH.
+    // Ranking needs the complete predicate and an exact row evaluator.
+    (!translated.requires_residual).then_some((translated.predicate, translated.scan_only))
 }
 
 pub(crate) fn classify_filter_pushdown<F>(
@@ -127,7 +140,7 @@ where
     // downgrade its classification.
     let translator = FilterTranslator::new(fields, case_sensitive, allow_spatial_envelope);
     if let Some(translated) = translator.translate(filter) {
-        if translated.requires_residual {
+        if translated.requires_residual || translated.scan_only {
             TableProviderFilterPushDown::Inexact
         } else if is_exact_filter_pushdown(&translated.predicate) {
             TableProviderFilterPushDown::Exact
@@ -188,7 +201,7 @@ impl<'a> FilterTranslator<'a> {
                 // conservative superset. Negating it would turn that into a
                 // subset and could remove rows before DataFusion's residual
                 // runs (notably for floating-array NaN payload semantics).
-                if inner.requires_residual {
+                if inner.requires_residual || inner.scan_only {
                     return None;
                 }
                 Some(TranslatedPredicate {
@@ -419,6 +432,9 @@ impl<'a> FilterTranslator<'a> {
             return None;
         };
         let field = self.resolve_field(strip_string_casts(column))?;
+        if !matches!(field.data_type(), DataType::VarChar(_)) {
+            return None;
+        }
         let query = extract_scalar_literal(query)?.try_as_str()??;
         let predicate = self
             .predicate_builder
@@ -426,12 +442,12 @@ impl<'a> FilterTranslator<'a> {
                 field.name(),
                 query,
                 matcher.all,
-                matcher.options.as_deref().unwrap_or("{}"),
+                matcher.pushdown_options()?,
             )
             .ok()?;
         Some(TranslatedPredicate {
             predicate,
-            requires_residual: true,
+            requires_residual: false,
             scan_only: true,
         })
     }

@@ -233,11 +233,10 @@ impl FullTextRead {
                 result.splits,
             );
         }
+        let field_id = find_field_id_by_name(table.schema().fields(), &self.context.column);
         for split in plan.splits() {
             match split {
                 crate::table::SearchScanSplit::Index { index_files, .. } => {
-                    let field_id =
-                        find_field_id_by_name(table.schema().fields(), &self.context.column);
                     if index_files.iter().any(|file| {
                         file.index_type != FULL_TEXT_INDEX_TYPE
                             || file
@@ -260,10 +259,11 @@ impl FullTextRead {
                         source: None,
                     });
                 }
-                _ => {}
+                crate::table::SearchScanSplit::Raw { .. } => {}
             }
         }
-        let entries = super::super::search_scan_split::global_entries_from_splits(plan.splits())?;
+        let entries =
+            super::super::search_scan_split::global_entries_from_splits(plan.splits(), true)?;
         let (partition_filter, row_filter) =
             super::scan::bind_filters(&table, self.context.filter.as_ref())?;
         let mut search = self.search.clone();

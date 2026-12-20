@@ -459,9 +459,10 @@ impl GlobalIndexScanner {
                             break;
                         }
                     }
-                    // Group leaf predicates by field_id to reuse readers
+                    // Reuse readers for the same field and analyzer. Two term predicates
+                    // can each have index coverage without sharing a compatible shard.
                     let mut leaf_groups: std::collections::HashMap<
-                        (i32, bool),
+                        (i32, Option<&str>),
                         Vec<PredicateTuple<'_>>,
                     > = std::collections::HashMap::new();
                     let mut non_leaf_children = Vec::new();
@@ -480,8 +481,13 @@ impl GlobalIndexScanner {
                                     if self.entries_for_field(field_id).is_some_and(|entries| {
                                         entries_support_predicate(entries, *op, literals)
                                     }) {
+                                        let analyzer = if op.is_text_match() {
+                                            Some(crate::ftindex::term_match_literals(literals)?.1)
+                                        } else {
+                                            None
+                                        };
                                         leaf_groups
-                                            .entry((field_id, op.is_text_match()))
+                                            .entry((field_id, analyzer))
                                             .or_default()
                                             .push((*op, literals.as_slice(), data_type));
                                         continue;
@@ -492,8 +498,8 @@ impl GlobalIndexScanner {
                         non_leaf_children.push(child);
                     }
 
-                    // Evaluate independent fields concurrently while keeping predicates for the
-                    // same field together so each index file is opened only once.
+                    // Evaluate independent index groups concurrently and reuse each shard
+                    // reader when evaluating the predicates it supports.
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
                     for ((field_id, _), predicates) in &leaf_groups {
                         if let Some(entries) = self.entries_for_field(*field_id) {

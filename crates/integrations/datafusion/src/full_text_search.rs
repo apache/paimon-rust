@@ -39,8 +39,11 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use paimon::catalog::Catalog;
+use paimon::spec::Predicate;
+use paimon::table::Table;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
+use crate::filter_pushdown::ranked_full_text_predicate;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{PaimonScanBuilder, PaimonTableProvider};
 use crate::table_function_args::{
@@ -161,11 +164,41 @@ impl TableFunctionImpl for FullTextSearchFunction {
 /// A wrapper around [`PaimonTableProvider`] that injects full-text search
 /// row filtering into the scan path.
 #[derive(Debug)]
-struct FullTextSearchTableProvider {
+pub(crate) struct FullTextSearchTableProvider {
     inner: PaimonTableProvider,
     column_name: String,
     query_text: String,
     limit: usize,
+}
+
+impl FullTextSearchTableProvider {
+    pub(crate) fn table(&self) -> &Table {
+        self.inner.table()
+    }
+
+    fn prefilters<'a>(
+        &self,
+        filters: impl ExactSizeIterator<Item = &'a Expr>,
+    ) -> Vec<Option<Predicate>> {
+        let schema = self.table().schema();
+        let options = schema.core_options();
+        if !options.data_evolution_enabled() || options.query_auth_enabled() {
+            return vec![None; filters.len()];
+        }
+        let translated: Vec<_> = filters
+            .map(|filter| ranked_full_text_predicate(filter, schema.fields()))
+            .collect();
+        // Include eligible sibling conjuncts so they cannot consume a ranked slot.
+        // Scalar-only TVF filters still run after ranking.
+        if translated.iter().flatten().any(|(_, has_match)| *has_match) {
+            translated
+                .into_iter()
+                .map(|filter| filter.map(|(predicate, _)| predicate))
+                .collect()
+        } else {
+            vec![None; translated.len()]
+        }
+    }
 }
 
 #[async_trait]
@@ -182,16 +215,24 @@ impl TableProvider for FullTextSearchTableProvider {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let table = self.inner.table();
+        let table = self.table();
+        let predicates: Vec<_> = self
+            .prefilters(filters.iter())
+            .into_iter()
+            .flatten()
+            .collect();
         let result = await_with_runtime(async {
             let mut builder = table.new_full_text_search_builder();
             builder
                 .with_text_column(&self.column_name)
                 .with_query_text(&self.query_text)
                 .with_limit(self.limit);
+            if !predicates.is_empty() {
+                builder.with_filter(Predicate::and(predicates));
+            }
             builder.execute().await
         })
         .await
@@ -238,9 +279,16 @@ impl TableProvider for FullTextSearchTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![
-            TableProviderFilterPushDown::Unsupported;
-            filters.len()
-        ])
+        Ok(self
+            .prefilters(filters.iter().copied())
+            .into_iter()
+            .map(|filter| {
+                if filter.is_some() {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
     }
 }

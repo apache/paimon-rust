@@ -64,6 +64,13 @@ use std::sync::atomic::{
 
 type BoxedCmp = Box<dyn Fn(&[u8], &[u8]) -> Result<Ordering> + Send + Sync>;
 
+pub(super) struct IndexedPredicateMatches {
+    pub(super) ranges: Vec<RowRange>,
+    pub(super) indexed_coverage: Vec<RowRange>,
+    pub(super) exact: bool,
+    pub(super) candidate_ranges: Vec<RowRange>,
+}
+
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
 
 pub(super) fn normalize_scan_index_type(index_type: &str) -> Option<&'static str> {
@@ -591,12 +598,27 @@ impl GlobalIndexScanner {
         &self,
         predicate: &Predicate,
     ) -> Result<Option<(Vec<RowRange>, bool, Vec<RowRange>)>> {
+        Ok(self
+            .indexed_predicate_matches(predicate)
+            .await?
+            .map(|matches| (matches.ranges, matches.exact, matches.candidate_ranges)))
+    }
+
+    pub(super) async fn indexed_predicate_matches(
+        &self,
+        predicate: &Predicate,
+    ) -> Result<Option<IndexedPredicateMatches>> {
         let Some(result) = self.evaluate(predicate).await? else {
             return Ok(None);
         };
         let exact = result.fully_evaluated
             && self.is_exact_predicate(predicate, &result.evaluated_field_ids);
-        Ok(Some((result.rows.ranges, exact, result.candidate_ranges)))
+        Ok(Some(IndexedPredicateMatches {
+            ranges: result.rows.ranges,
+            indexed_coverage: result.indexed_coverage,
+            exact,
+            candidate_ranges: result.candidate_ranges,
+        }))
     }
 
     /// Coverage of indexes which actually contributed to this evaluation.

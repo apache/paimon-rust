@@ -3557,13 +3557,17 @@ WHERE category = 'network' AND MATCH_ALL(content, 'timeout retry');
 Direct Paimon columns use the table's `full-text.*` options with any
 `fields.<column>.index-options` overrides. Derived text expressions use the
 default analyzer. The functions work in projections and accept query strings
-from other columns.
+from other columns. A directly sourced `CHAR` argument is padded to its
+declared character width before analysis.
 
 Data Evolution batch scans can use full-text indexes for filters with a direct
-column and a literal query. An index shard is eligible when its recorded
-analysis options match the predicate. The default `scalar-index.search-mode=full`
-also evaluates rows outside eligible index coverage. In `fast` mode a scan
-that uses the index can omit those rows.
+STRING or VARCHAR column and a literal query. An index shard is eligible when
+its recorded analysis options match the predicate. In ordinary scans the
+default `scalar-index.search-mode=full` also evaluates rows outside eligible
+index coverage. In `fast` mode a scan that uses the index can omit those rows.
+The `full_text_search` table function on Data Evolution tables applies eligible
+MATCH filters before ranking, using `scalar-index.prefilter.search-mode` for
+coverage.
 
 `SQLContext` registers the predicates automatically. For a raw DataFusion
 `SessionContext`, call `paimon_datafusion::register_full_text_match(&ctx)`.
@@ -3633,13 +3637,16 @@ let result = builder.new_read()?.read(plan).await?;
 ```
 
 `FullTextScanPlan` owns a pinned snapshot and can outlive its scan. Readers
-for the same table, branch, column and filter can reuse the plan with different
-queries or limits. Pinning preserves the query's bound schema, including
-schema-only column renames. `execute()` performs both stages directly and returns
-`GlobalIndexResult`, including scores and the captured read context.
+for the same table, branch and column can reuse the plan with new queries,
+limits or row filters within the planned ranges. Pinning preserves the query's
+bound schema, including schema-only column renames. `execute()` performs both
+stages directly and returns `GlobalIndexResult`, including scores and the
+captured read context.
 
 For Data Evolution, full-text and scalar `fast`, `full`, and `detail` modes
-follow Java's coverage rules. Inexact scalar candidates are read back only
+control coverage. In `fast` mode, term prefilters keep hits proved by compatible
+shards when the index contains shards built with different analyzer options.
+Inexact scalar candidates are read back only
 when `global-index.filter.refine-from-data=true`. Composite scalar indexes
 are excluded from search pre-filters, as in Java. Filtering preserves the
 unfiltered corpus for BM25 scores; Boolean and boosted queries collect leaf
@@ -3655,10 +3662,9 @@ snapshot's live rows and deletion vectors before selecting the top K hits
 and preserves the original index corpus for BM25 scoring.
 
 The existing `with_text_column()` / `with_query_text()` API continues to
-accept plain text for the SQL table function. These pre-filters are configured
-through the Rust core builder's `with_filter()`; the SQL table function does not
-push an outer `WHERE` into full-text search. Primary-key materialized reads use
-`execute_read()`.
+accept plain text for the SQL table function. Set prefilters through the Rust
+core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
+Primary-key materialized reads use `execute_read()`.
 
 
 ## Time Travel

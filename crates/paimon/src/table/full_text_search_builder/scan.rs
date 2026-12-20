@@ -154,7 +154,7 @@ impl FullTextScanPlan {
             });
         }
         if !primary_key {
-            super::super::search_scan_split::global_entries_from_splits(&splits)?;
+            super::super::search_scan_split::global_entries_from_splits(&splits, true)?;
         }
         if let Some(snapshot) = &snapshot {
             for split in &splits {

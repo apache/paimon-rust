@@ -17,7 +17,7 @@
 
 mod common;
 
-use common::{exec, setup_sql_context};
+use common::{dml_count, exec, setup_sql_context};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::datatypes::Int32Type;
 use paimon_datafusion::SQLContext;
@@ -122,7 +122,7 @@ async fn sql_match_binds_analyzers_through_aliases_and_ignores_incompatible_shar
     ctx.set_current_database("test_db").await.unwrap();
     exec(
         &ctx,
-        "CREATE TABLE docs (id INT, content CHAR(8)) WITH (
+        "CREATE TABLE docs (id INT, content STRING) WITH (
         'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
         'global-index.enabled'='true', 'full-text.tokenizer'='raw'
     )",
@@ -182,8 +182,44 @@ async fn sql_match_binds_analyzers_through_aliases_and_ignores_incompatible_shar
     .await;
     assert_ids(
         &ctx,
+        "SELECT d.id FROM docs d CROSS JOIN LATERAL (
+         SELECT q.id FROM docs q WHERE q.id = d.id AND MATCH_ANY(d.content, '超时')
+         ) v",
+        &[1],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT d.id FROM docs d CROSS JOIN LATERAL (
+         SELECT q.content FROM docs q WHERE q.id = d.id
+         ) v WHERE MATCH_ANY(v.content, '超时')",
+        &[1],
+    )
+    .await;
+    assert_ids(
+        &ctx,
         "SELECT id FROM docs WHERE MATCH_ANY(upper(content), '超时')",
         &[],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM docs WHERE MATCH_ANY(TRY_CAST(content AS STRING), '超时 重试')",
+        &[1, 3],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM (SELECT min(id) AS id, content FROM docs
+         GROUP BY GROUPING SETS ((content), ())) v WHERE MATCH_ANY(content, '超时 重试')",
+        &[1, 3],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM (SELECT id, content, unnest(ARRAY[1,2]) AS n FROM docs) v
+         WHERE MATCH_ANY(content, '超时 重试')",
+        &[1, 1, 3, 3],
     )
     .await;
     assert_ids(
@@ -197,6 +233,179 @@ async fn sql_match_binds_analyzers_through_aliases_and_ignores_incompatible_shar
 }
 
 #[tokio::test]
+async fn sql_match_pads_char_values_before_raw_tokenization() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        "CREATE TABLE docs (id INT, content CHAR(3), probe CHAR(3), body STRING) WITH (
+         'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+         'global-index.enabled'='true', 'full-text.tokenizer'='raw'
+        )",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs (id, content, probe, body) VALUES
+        (1, '湖', '湖', '湖  '), (2, '湖  ', '湖', '湖'), (3, '海', '湖', '湖  ')",
+    )
+    .await;
+    let padded = "SELECT id FROM docs WHERE MATCH_ANY(content, '湖  ')";
+    assert_ids(&ctx, padded, &[1, 2]).await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM docs WHERE MATCH_ANY(content, '湖')",
+        &[],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM (SELECT id, content AS text, probe AS q FROM docs) v
+         WHERE MATCH_ALL(text, q)",
+        &[1, 2],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM docs WHERE MATCH_ALL(body, probe)",
+        &[1, 3],
+    )
+    .await;
+
+    exec(&ctx, BUILD_INDEX).await;
+    exec(&ctx, "SET 'paimon.scalar-index.search-mode' = 'fast'").await;
+    assert_ids(&ctx, padded, &[1, 2]).await;
+}
+
+#[tokio::test]
+async fn sql_full_text_search_applies_match_before_ranking() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        r#"CREATE TABLE docs (id INT, content STRING, label STRING) WITH (
+         'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+         'global-index.enabled'='true', 'fields.label.index-options'='{"tokenizer":"raw"}'
+        )"#,
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs (id, content, label) VALUES
+        (1, 'paimon paimon paimon', 'is active'),
+        (2, 'paimon handles critical errors', 'active'),
+        (3, 'paimon paimon', 'active')",
+    )
+    .await;
+    exec(&ctx, BUILD_INDEX).await;
+    exec(
+        &ctx,
+        "CALL sys.create_global_index(
+        table => 'test_db.docs', index_column => 'label', index_type => 'full-text'
+    )",
+    )
+    .await;
+    let top_hit = "SELECT id FROM full_text_search('test_db.docs', 'content', 'paimon', 1)";
+    assert_ids(&ctx, top_hit, &[1]).await;
+    assert_ids(
+        &ctx,
+        &format!("{top_hit} WHERE MATCH_ANY(content, 'critical')"),
+        &[2],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        &format!("{top_hit} WHERE MATCH_ALL(label, 'active')"),
+        &[3],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        &format!("{top_hit} WHERE MATCH_ALL(label, 'active') AND id = 2"),
+        &[2],
+    )
+    .await;
+    assert_ids(&ctx, &format!("{top_hit} WHERE id = 2"), &[]).await;
+}
+
+#[tokio::test]
+async fn sql_match_uses_target_analyzer_in_row_mutations() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        "CREATE TABLE docs (id INT, content STRING, category STRING)
+         WITH ('full-text.tokenizer'='raw')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs VALUES (1, 'hello world', 'no'), (2, 'world', 'no')",
+    )
+    .await;
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE docs SET category = 'update'
+        WHERE MATCH_ANY(content, 'world')"
+        )
+        .await,
+        1
+    );
+    assert_ids(&ctx, "SELECT id FROM docs WHERE category = 'update'", &[2]).await;
+    exec(
+        &ctx,
+        "MERGE INTO docs AS t USING (VALUES (1), (2)) AS s(id) ON t.id = s.id
+         WHEN MATCHED AND MATCH_ANY(t.content, 'world') THEN UPDATE SET category = 'merge'",
+    )
+    .await;
+    assert_ids(&ctx, "SELECT id FROM docs WHERE category = 'merge'", &[2]).await;
+    assert_eq!(
+        dml_count(&ctx, "DELETE FROM docs WHERE MATCH_ANY(content, 'world')").await,
+        1
+    );
+    assert_ids(&ctx, "SELECT id FROM docs", &[1]).await;
+}
+
+#[tokio::test]
+async fn sql_merge_match_binds_target_and_source_analyzers() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        "CREATE TABLE docs (id INT, content STRING, category STRING) WITH (
+         'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+         'deletion-vectors.enabled'='true', 'full-text.tokenizer'='raw'
+        )",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs (id, content, category) VALUES
+         (1, 'hello world', 'no'), (2, 'world', 'no'), (3, 'world', 'no')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "CREATE TABLE probes (id INT, content STRING) WITH ('full-text.tokenizer'='raw')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO probes VALUES (1, 'hello'), (2, 'world hello'), (3, 'hello')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "MERGE INTO docs AS t USING probes AS s ON t.id = s.id
+         WHEN MATCHED AND MATCH_ANY(t.content, 'world') AND MATCH_ALL(s.content, 'hello')
+         THEN UPDATE SET category = 'merge'",
+    )
+    .await;
+    assert_ids(&ctx, "SELECT id FROM docs WHERE category = 'merge'", &[3]).await;
+}
+
+#[tokio::test]
 async fn sql_match_values_preserve_nulls_and_accept_dynamic_queries() {
     let ctx = SQLContext::new();
     let batches = ctx
@@ -204,7 +413,8 @@ async fn sql_match_values_preserve_nulls_and_accept_dynamic_queries() {
             "SELECT MATCH_ANY(body, query) AS any_match,
         MATCH_ALL(body, query) AS all_match
         FROM (VALUES (1, 'Paimon', 'paimon lake'), (2, 'lake', 'lake lake'),
-                     (3, NULL, 'lake'), (4, 'lake', NULL), (5, 'lake', ''))
+                     (3, NULL, 'lake'), (4, 'lake', NULL), (5, 'lake', ''),
+                     (6, 'other', 'lake lake'), (7, 'lake paimon', 'paimon lake'))
         AS t(id, body, query) ORDER BY id",
         )
         .await
@@ -229,7 +439,33 @@ async fn sql_match_values_preserve_nulls_and_accept_dynamic_queries() {
             (Some(true), Some(true)),
             (None, None),
             (None, None),
-            (Some(false), Some(false))
+            (Some(false), Some(false)),
+            (Some(false), Some(false)),
+            (Some(true), Some(true)),
         ]
     );
+}
+
+#[tokio::test]
+async fn sql_match_does_not_initialize_analyzer_for_null_inputs() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        "CREATE TABLE docs (id INT, content STRING, query STRING)
+         WITH ('full-text.tokenizer'='unknown')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs VALUES (1, NULL, 'hello'), (2, NULL, NULL)",
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        "SELECT id FROM docs WHERE MATCH_ANY(content, 'hello') IS NULL
+         AND MATCH_ALL(content, query) IS NULL",
+        &[1, 2],
+    )
+    .await;
 }

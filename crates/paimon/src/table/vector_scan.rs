@@ -95,7 +95,7 @@ impl VectorScanPlan {
             });
         }
         if !primary_key {
-            super::search_scan_split::global_entries_from_splits(&splits)?;
+            super::search_scan_split::global_entries_from_splits(&splits, false)?;
         }
         if let Some(snapshot) = &snapshot {
             for split in &splits {
