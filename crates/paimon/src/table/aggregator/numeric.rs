@@ -442,6 +442,11 @@ impl FieldAggregator for SumAgg {
         true
     }
 
+    fn replays_retraction(&self) -> bool {
+        // Retracting the negated sum subtracts the same total.
+        true
+    }
+
     fn retraction_result(&self) -> crate::Result<ArrayRef> {
         if let Some(sum) = &self.exact {
             return self.exact_result(sum, true);

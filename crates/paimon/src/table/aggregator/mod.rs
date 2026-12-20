@@ -129,6 +129,13 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
     fn retraction_result(&self) -> crate::Result<ArrayRef> {
         self.result()
     }
+
+    /// Whether retracting `retraction_result` later has the same effect as
+    /// the retractions it was built from. Only then may a merge of
+    /// retractions be kept as one row.
+    fn replays_retraction(&self) -> bool {
+        false
+    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -271,6 +278,9 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn start_empty(&mut self, nullable: bool) -> bool {
         self.0.start_empty(nullable)
+    }
+    fn replays_retraction(&self) -> bool {
+        self.0.replays_retraction()
     }
 }
 

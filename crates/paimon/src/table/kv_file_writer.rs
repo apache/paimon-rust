@@ -330,13 +330,19 @@ impl KeyValueFileWriter {
         //   PartialUpdate → per column, keep the latest non-null value
         //   SparseUpdate  → per column, keep the latest supplied value
         //   Aggregation   → apply per-field aggregators in sequence order
+        // Rows that removed a key before the same flush added it again.
+        let mut reset_indices = Vec::new();
         let (data_batch, data_seq, data_indices): (_, Arc<dyn Array>, _) = match self
             .config
             .merge_engine
         {
             MergeEngine::PartialUpdate => {
-                let (merged, merged_seq) =
-                    self.merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
+                let (merged, merged_seq, resets) = self.merge_partial_update_rows_with_resets(
+                    &combined,
+                    seq_array.as_ref(),
+                    &sorted_indices,
+                )?;
+                reset_indices = resets;
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
@@ -364,6 +370,20 @@ impl KeyValueFileWriter {
                 )
             }
         };
+
+        // A file holds one row per key, so the removing rows go to their own
+        // file. Their lower sequence numbers order them before the merged rows.
+        if !reset_indices.is_empty() {
+            let files = self
+                .write_indexed_files(
+                    &combined,
+                    seq_array.as_ref(),
+                    &UInt32Array::from(reset_indices),
+                    false,
+                )
+                .await?;
+            self.written_files.extend(files);
+        }
 
         // Each flush owns independent format factories; rolled files share
         // format history only within that flush.
@@ -704,15 +724,30 @@ impl KeyValueFileWriter {
         Ok((merged, merged_seq))
     }
 
-    /// Merge each key group with the same function used by scans and compaction.
-    /// The buffer is already sorted by PK, user sequence, and auto sequence, so
-    /// equal-sequence MergeRows retain that established order.
+    #[cfg(test)]
     fn merge_partial_update_rows(
         &self,
         batch: &RecordBatch,
         seq_array: &dyn Array,
         sorted_indices: &UInt32Array,
     ) -> Result<(RecordBatch, Arc<dyn Array>)> {
+        let (merged, merged_seq, resets) =
+            self.merge_partial_update_rows_with_resets(batch, seq_array, sorted_indices)?;
+        assert!(resets.is_empty(), "unexpected reset rows {resets:?}");
+        Ok((merged, merged_seq))
+    }
+
+    /// Merge each key group with the same function used by scans and compaction.
+    /// The buffer is already sorted by PK, user sequence, and auto sequence, so
+    /// equal-sequence MergeRows retain that established order. Also returns
+    /// the rows that removed a key the group then added again, see
+    /// `PartialUpdateMergeFunction::merge_flush_group`.
+    fn merge_partial_update_rows_with_resets(
+        &self,
+        batch: &RecordBatch,
+        seq_array: &dyn Array,
+        sorted_indices: &UInt32Array,
+    ) -> Result<(RecordBatch, Arc<dyn Array>, Vec<u32>)> {
         let schema = batch.schema();
         let value_kind_idx = schema
             .fields()
@@ -767,6 +802,7 @@ impl KeyValueFileWriter {
         let mut merged = MergedRows::default();
         let mut merged_kinds = Vec::new();
         let mut last_indices = Vec::new();
+        let mut reset_indices = Vec::new();
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
@@ -782,7 +818,16 @@ impl KeyValueFileWriter {
                 start = end;
                 continue;
             }
-            match merge.merge(&rows[start..end], &buffers, &output_indices, &output_schema)? {
+            let (result, reset) = merge.merge_flush_group(
+                &rows[start..end],
+                &buffers,
+                &output_indices,
+                &output_schema,
+            )?;
+            if let Some(reset) = reset {
+                reset_indices.push(sorted_indices.value(start + reset));
+            }
+            match result {
                 MergeResult::MaterializedRow(row) => {
                     merged.push(row);
                     merged_kinds.push(RowKind::Insert as i8);
@@ -820,7 +865,7 @@ impl KeyValueFileWriter {
         let merged_seq =
             arrow_select::take::take(seq_array, &UInt32Array::from(last_indices), None)
                 .map_err(arrow_error)?;
-        Ok((merged, merged_seq))
+        Ok((merged, merged_seq, reset_indices))
     }
 
     /// Convert the primary-key columns into arrow-row `Rows` so same-key rows

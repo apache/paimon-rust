@@ -32,7 +32,7 @@ use paimon::spec::{
     BigIntType, DataType, DecimalType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME,
 };
 use paimon::table::{CompactResult, Table};
-use RowKind::{Insert, UpdateAfter, UpdateBefore};
+use RowKind::{Delete, Insert, UpdateAfter, UpdateBefore};
 
 async fn table(required: bool) -> Table {
     table_with(required, &[("bucket", "1")]).await
@@ -500,6 +500,122 @@ async fn decimal_sum_leaves_i128_within_a_commit() {
             assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
             compact(&table).await;
             assert_eq!(decimal_amounts(&table).await, expected, "split={split}");
+        }
+    }
+}
+
+type Row = (RowKind, i64, Option<i32>);
+
+async fn try_compact(table: &Table) -> paimon::Result<()> {
+    let builder = table.new_compact_builder();
+    let plan = builder.new_planner()?.plan().await?;
+    let executor = builder.new_executor()?;
+    let mut results: Vec<CompactResult> = Vec::new();
+    for task in plan.tasks() {
+        results.push(executor.execute(task).await?);
+    }
+    builder.new_commit()?.commit_compact(results).await?;
+    Ok(())
+}
+
+/// Retractions of an aggregate whose retract state cannot be replayed from
+/// one row stay in their files, so compaction does not change what a later
+/// insert reads.
+#[tokio::test]
+async fn retractions_without_replayable_state_are_not_compacted() {
+    let cases = [
+        ("product", None, (Insert, 12, Some(4))),
+        (
+            "last_non_null_value",
+            Some(("sequence.field", "seq")),
+            (Insert, 99, Some(1)),
+        ),
+    ];
+    for (function, extra, late) in cases {
+        let mut expected = None;
+        for compacted in [false, true] {
+            let mut options = vec![
+                ("bucket", "1"),
+                ("write-only", "true"),
+                ("fields.amount.aggregate-function", function),
+            ];
+            options.extend(extra);
+            let table = table_with(false, &options).await;
+            write(&table, &[(UpdateBefore, 2, Some(2))], false).await;
+            write(&table, &[(UpdateBefore, 3, Some(3))], false).await;
+            if compacted {
+                // Refusing the rewrite keeps the inputs, like main does.
+                let _ = try_compact(&table).await;
+            }
+            write(&table, &[late], false).await;
+            let read = amounts(&table).await;
+            match &expected {
+                None => expected = Some(read),
+                Some(expected) => assert_eq!(&read, expected, "{function}"),
+            }
+        }
+    }
+}
+
+/// A removing DELETE followed by an insert in one commit resets the row, as
+/// it does when the two are committed separately, even when an earlier file
+/// retracted the sum.
+#[tokio::test]
+async fn removing_delete_and_insert_in_one_commit() {
+    let cases: [(&[Row], i64); 5] = [
+        (&[(Delete, 0, Some(2)), (Insert, 20, Some(3))], 20),
+        (&[(Delete, 5, Some(2)), (Insert, 20, Some(3))], 25),
+        (
+            &[
+                (Insert, 7, Some(2)),
+                (Delete, 0, Some(3)),
+                (Insert, 20, Some(4)),
+            ],
+            20,
+        ),
+        (
+            &[
+                (Delete, 0, Some(2)),
+                (UpdateBefore, 4, Some(3)),
+                (Insert, 20, Some(4)),
+            ],
+            16,
+        ),
+        (
+            &[
+                (Delete, 0, Some(2)),
+                (Insert, 3, Some(3)),
+                (Delete, 5, Some(4)),
+                (Insert, 20, Some(5)),
+            ],
+            25,
+        ),
+    ];
+    for (rows, amount) in cases {
+        for together in [true, false] {
+            let table = table_with(
+                false,
+                &[
+                    ("bucket", "1"),
+                    ("write-only", "true"),
+                    ("partial-update.remove-record-on-sequence-group", "seq"),
+                ],
+            )
+            .await;
+            write(&table, &[(UpdateBefore, 10, Some(1))], false).await;
+            if together {
+                write(&table, rows, false).await;
+            } else {
+                for row in rows {
+                    write(&table, &[*row], false).await;
+                }
+            }
+            let case = format!("{rows:?}, together={together}");
+            assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
+            write(&table, &[(UpdateAfter, 1, Some(9))], false).await;
+            assert_eq!(amounts(&table).await, vec![Some(amount + 1)], "{case}");
         }
     }
 }
