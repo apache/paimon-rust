@@ -1724,7 +1724,7 @@ async fn test_bitmap_equality_skips_redundant_not_null() {
 #[tokio::test]
 async fn test_scalar_optimization_query_counts() {
     let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
-    let fields = int_schema_fields();
+    let fields = two_field_schema_fields();
     let mut entry = make_global_index_entry(
         &file,
         1,
@@ -1771,6 +1771,15 @@ async fn test_scalar_optimization_query_counts() {
             vec![
                 leaf(PredicateOperator::Gt, 30),
                 leaf(PredicateOperator::LtEq, 30),
+            ],
+            vec![],
+            (0, 0),
+        ),
+        (
+            vec![
+                leaf(PredicateOperator::NotEq, 1),
+                int_eq("value", 1, 7),
+                leaf(PredicateOperator::Eq, 999),
             ],
             vec![],
             (0, 0),
@@ -2998,12 +3007,16 @@ async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
     let matching = builder.array_contains(&child, Datum::Int(1)).unwrap();
     let not_one = builder.not_equal("flag", Datum::Int(1)).unwrap();
     let not_two = builder.not_equal("flag", Datum::Int(2)).unwrap();
+    let not_in = builder
+        .is_not_in("flag", vec![Datum::Int(2), Datum::Int(3)])
+        .unwrap();
     let flag_present = builder.is_not_null("flag").unwrap();
     for (children, end, queries) in [
         (vec![&matching, &not_one, &not_two], 3, 2),
         (vec![&matching, &not_one, &flag_present, &not_two], 3, 2),
         (vec![&not_one, &not_two, &matching], 3, 1),
         (vec![&not_one, &matching, &not_two], 1, 3),
+        (vec![&not_one, &matching, &not_in], 1, 3),
     ] {
         probe.predicate_queries.store(0, TestOrdering::SeqCst);
         let predicate = Predicate::and(children.into_iter().cloned().collect());
@@ -3023,6 +3036,27 @@ async fn array_row_and_keeps_coverage_of_an_empty_bitmap_not_in() {
     }
 
     let not_three = builder.not_equal("flag", Datum::Int(3)).unwrap();
+    // A bound on the same bitmap field rules out the entire shard. Neither
+    // a single <> nor a coalesced NOT IN should open it independently.
+    let outside = builder.greater_than("flag", Datum::Int(10)).unwrap();
+    for children in [
+        vec![&outside, &not_one],
+        vec![&not_one, &not_two, &outside],
+        vec![&not_one, &outside, &matching],
+        vec![&not_one, &not_two, &outside, &matching],
+    ] {
+        probe.predicate_queries.store(0, TestOrdering::SeqCst);
+        let predicate = Predicate::and(children.into_iter().cloned().collect());
+        let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.indexed_coverage, [RowRange::new(0, 3)]);
+        assert_eq!(
+            probe.predicate_queries.load(TestOrdering::SeqCst),
+            0,
+            "{predicate}"
+        );
+    }
+
     probe.predicate_queries.store(0, TestOrdering::SeqCst);
     let result = scanner
         .evaluate(&Predicate::and(vec![not_two, not_three]))
@@ -3062,7 +3096,7 @@ fn redundant_not_null_checks_follow_nested_and_or_requirements() {
         (id_null, false),
     ] {
         let mut children = vec![id_present.clone(), conjunct.clone()];
-        prune_redundant_not_null(&mut children);
+        prune_redundant_not_null(&mut children, &fields);
         let expected = if redundant {
             vec![conjunct]
         } else {
@@ -3082,8 +3116,36 @@ fn redundant_not_null_checks_follow_nested_and_or_requirements() {
         builder.is_not_null(&a).unwrap(),
         membership.clone(),
     ];
-    prune_redundant_not_null(&mut children);
+    prune_redundant_not_null(&mut children, &fields);
     assert_eq!(children, [membership]);
+}
+
+#[tokio::test]
+async fn saved_array_null_check_survives_reuse_of_its_column_name() {
+    use crate::spec::{IntType, PredicateBuilder};
+
+    let old = [DataField::new(1, "items".into(), array_row_type())];
+    let pb = PredicateBuilder::new(&old);
+    let saved = pb
+        .is_not_null(pb.nested_field("items", &["a"]).unwrap())
+        .unwrap();
+    let fields = [
+        old[0].clone().with_name("archive".into()),
+        DataField::new(4, "items".into(), DataType::Int(IntType::new())),
+    ];
+    let (io, path, file, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
+    let meta = BTreeIndexMeta::new(Some(le_int_key(0)), Some(le_int_key(198)), false);
+    let entries = [make_global_index_entry(&file, 4, 0, 99, &meta)];
+    let scanner = GlobalIndexScanner::create(&io, &path, 1, i64::MAX, i64::MAX, &entries, &fields)
+        .unwrap()
+        .unwrap();
+    let filter = Predicate::and(vec![saved, int_eq("items", 1, 50)]);
+    // The BTree knows nothing about the nullability of the original array.
+    assert!(scanner
+        .matching_exact_ranges(&filter, &[RowRange::new(0, 99)])
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

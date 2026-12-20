@@ -1382,6 +1382,18 @@ async fn append_compacted_pk_batch(table: &Table, batch: &RecordBatch) {
 }
 
 #[tokio::test]
+async fn pk_vector_true_filter_skips_residual_selection() {
+    let table = build_committed_pk_vector_table(&[[1.0, 0.0], [0.0, 1.0]]).await;
+    let filter = Predicate::and(vec![]);
+    let scan = crate::table::pk_vector_scan::PkVectorScan::new(&table, 1, Some(filter.clone()));
+    let plan = scan.plan().await.unwrap();
+    assert!(filtered_row_ranges(&table, Some(&filter), &plan)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn pk_vector_residual_rebinds_saved_array_filter() -> crate::Result<()> {
     use crate::spec::{ArrayType, BigIntType, RowType, SchemaChange};
 

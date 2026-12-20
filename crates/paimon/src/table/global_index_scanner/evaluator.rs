@@ -469,7 +469,7 @@ impl GlobalIndexScanner {
                 }
                 Predicate::And(_) => {
                     let mut children = predicate.clone().split_and();
-                    prune_redundant_not_null(&mut children);
+                    prune_redundant_not_null(&mut children, &self.schema_fields);
                     let mut combined = None;
                     loop {
                         let remaining_predicate = Predicate::And(children.clone());
@@ -498,8 +498,9 @@ impl GlobalIndexScanner {
                     }
                     let mut leaf_groups = HashMap::new();
                     let mut non_leaf_positions = Vec::new();
+                    let mut declined = false;
                     let mut remaining = children.iter_mut().enumerate().peekable();
-                    while let Some((position, child)) = remaining.next() {
+                    while let Some((mut position, child)) = remaining.next() {
                         let Predicate::Leaf {
                             column,
                             index,
@@ -513,19 +514,27 @@ impl GlobalIndexScanner {
                         };
                         let Some((field_id, entries)) = self.indexed_leaf(column, *op, literals)
                         else {
-                            non_leaf_positions.push(position);
+                            // An unindexed leaf cannot change coverage or justify
+                            // rechecking other fields for an empty conjunct.
+                            if self.composite_entries.is_empty() {
+                                declined = true;
+                            } else {
+                                non_leaf_positions.push(position);
+                            }
                             continue;
                         };
-                        // Java treats each adjacent run of bitmap inequalities as one
-                        // NOT IN. Keep separate runs independent even on the same field.
-                        let bitmap_run = *op == PredicateOperator::NotEq
+                        // Java treats each adjacent run of bitmap inequalities as one NOT IN.
+                        let bitmap_exclusion =
+                            matches!(*op, PredicateOperator::NotEq | PredicateOperator::NotIn)
+                                && entries
+                                    .iter()
+                                    .all(|e| e.index_type == GlobalIndexFileKind::Bitmap);
+                        if bitmap_exclusion
+                            && *op == PredicateOperator::NotEq
                             && literals.len() == 1
-                            && entries
-                                .iter()
-                                .all(|e| e.index_type == GlobalIndexFileKind::Bitmap);
-                        if bitmap_run {
+                        {
                             while let Some((
-                                _,
+                                next_position,
                                 Predicate::Leaf {
                                     column: next_column,
                                     index: next_index,
@@ -544,6 +553,8 @@ impl GlobalIndexScanner {
                                 }
                                 *op = PredicateOperator::NotIn;
                                 literals.append(next_literals);
+                                // The next bound is adjacent to the end of this run.
+                                position = *next_position;
                                 remaining.next();
                             }
                         }
@@ -553,9 +564,10 @@ impl GlobalIndexScanner {
                         } else {
                             None
                         };
-                        let (_, group) = leaf_groups
-                            .entry((field_id, analyzer, bitmap_run.then_some(position)))
-                            .or_insert_with(|| (entries, Vec::new()));
+                        let (_, group, only_exclusions) = leaf_groups
+                            .entry((field_id, analyzer))
+                            .or_insert_with(|| (entries, Vec::new(), true));
+                        *only_exclusions &= bitmap_exclusion;
                         group.push((position, (*op, literals.as_slice(), &*data_type)));
                     }
 
@@ -564,7 +576,22 @@ impl GlobalIndexScanner {
                         && leaf_groups.len() == 1
                         && non_leaf_positions.is_empty();
                     let mut leaf_futures = Vec::with_capacity(leaf_groups.len());
-                    for (&(field_id, _, _), (entries, predicates)) in &leaf_groups {
+                    // Keep bounds with exclusions so they prune the same shards.
+                    // When only bitmap exclusions remain, evaluate separate runs
+                    // just once each to preserve their individual empty proofs.
+                    let groups = leaf_groups.iter().flat_map(
+                        |(&(id, _), (entries, predicates, only_exclusions))| {
+                            let size = if *only_exclusions && !only_group {
+                                1
+                            } else {
+                                predicates.len()
+                            };
+                            predicates
+                                .chunks(size)
+                                .map(move |group| (id, *entries, group))
+                        },
+                    );
+                    for (field_id, entries, predicates) in groups {
                         let position = predicates[0].0;
                         let mut selected_predicates = predicates
                             .iter()
@@ -612,7 +639,7 @@ impl GlobalIndexScanner {
                     let (mut combined, empty_group, mut declined) = try_fold_bounded(
                         leaf_futures,
                         leaf_group_count.max(1),
-                        (combined, None::<(usize, GlobalIndexScanResult)>, false),
+                        (combined, None::<(usize, GlobalIndexScanResult)>, declined),
                         |(combined, empty_group, declined), result| match result {
                             AndFieldResult::Empty(position, result) => {
                                 if empty_group
@@ -845,7 +872,23 @@ impl GlobalIndexScanner {
         entries: &[GlobalIndexEntry],
         predicates: &[(usize, PredicateTuple<'_>)],
     ) -> Option<(usize, GlobalIndexScanResult)> {
+        use GlobalIndexFileKind::{BTree, Bitmap};
+        use PredicateOperator::{NotEq, NotIn};
+
         let mut pending: VecDeque<_> = predicates.iter().copied().collect();
+        // Adjacent conditions on the same sorted field have identical coverage.
+        // Try prunable bounds before a negation that would read every shard.
+        if entries
+            .iter()
+            .all(|e| matches!(e.index_type, Bitmap | BTree))
+        {
+            for run in pending
+                .make_contiguous()
+                .chunk_by_mut(|a, b| a.0 + 1 == b.0)
+            {
+                run.sort_by_key(|(_, (op, ..))| matches!(op, NotEq | NotIn));
+            }
+        }
         while let Some((position, predicate)) = pending.pop_front() {
             // Java treats a compatible pair of range bounds as one lookup.
             let mut query = vec![predicate];

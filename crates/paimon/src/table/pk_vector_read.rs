@@ -20,6 +20,7 @@
 use crate::arrow::format::FilePredicates;
 use crate::arrow::residual::{evaluate_predicates_mask, widen_scan_fields};
 use crate::spec::{CoreOptions, DataField, Predicate};
+use crate::table::bucket_filter::split_partition_and_data_predicates;
 use crate::table::data_file_reader::DataFileReader;
 use crate::table::pk_vector_data_file_reader::{
     append_batch_vectors, DataFilePkVectorReaderFactory,
@@ -32,7 +33,6 @@ use crate::table::pk_vector_orchestrator::{
 use crate::table::pk_vector_position_read::{PkVectorPositionRead, PKEY_VECTOR_POSITION_COLUMN};
 use crate::table::pk_vector_scan::PkVectorScanPlan;
 use crate::table::pk_vector_search_params::PkVectorSearchParams;
-use crate::table::read_builder::split_scan_predicates;
 use crate::table::row_id_predicate::intersect_sorted_ranges;
 use crate::table::source::DataSplit;
 use crate::table::vector_read::Read;
@@ -699,7 +699,12 @@ pub(super) async fn filtered_row_ranges(
             // and evaluate against the materialized partition column (partition
             // columns are physically present in primary-key data files), so there
             // is no missing-column case to reject.
-            let (_, data_predicates) = split_scan_predicates(table, filter.clone());
+            let fields = table.schema().fields();
+            let (_, data_predicates) = split_partition_and_data_predicates(
+                filter.clone().rebind_array_membership(fields),
+                fields,
+                table.schema().partition_keys(),
+            );
             if data_predicates.is_empty() {
                 None
             } else {
