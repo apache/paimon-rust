@@ -473,7 +473,8 @@ async fn spatial_intersects_handles_collections_with_rtree() {
                 (1, {overlapping}),
                 (2, st_point(4, 2)),
                 (3, st_point(3, 3)),
-                (4, st_point(20, 20))"
+                (4, st_point(20, 20)),
+                (6, st_point(1, 5))"
         ),
     )
     .await;
@@ -482,6 +483,25 @@ async fn spatial_intersects_handles_collections_with_rtree() {
         "CALL sys.create_global_index(table => 'test_db.spatial_collections', index_column => 'shape', index_type => 'rtree')",
     )
     .await;
+    // No indexed envelope hits these constants. Pruning would hide the errors.
+    let distant = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((100 100,104 100,100 104,100 100)),POLYGON((110 110,114 110,110 114,110 110)))')";
+    let mixed = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((100 100,104 100,100 104,100 100)),LINESTRING(99 102,105 102))')";
+    for (query, expected) in [(distant, "multiple polygons"), (mixed, "mixed-dimension")] {
+        assert_sql_error(
+            &ctx,
+            &format!("SELECT id FROM {table} WHERE st_contains(shape, {query})"),
+            expected,
+        )
+        .await;
+        assert_ids(&ctx, table, &format!("st_intersects(shape, {query})"), &[]).await;
+    }
+    assert_sql_error(
+        &ctx,
+        &format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(4, 2))"),
+        "multiple polygons",
+    )
+    .await;
+
     // Unindexed match used to verify that collection constants actually trigger R-tree pruning.
     exec(
         &ctx,

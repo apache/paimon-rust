@@ -462,7 +462,10 @@ Equality compares WKB bytes, even across different CRSs.
 default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)` tests
 geometry containment and `ST_Intersects(a, b)` tests whether the geometries
 share any point. Boundary touches satisfy `ST_Intersects` and are insufficient
-for `ST_Contains` on their own. Both predicates require a shared planar CRS
+for `ST_Contains` on their own. `ST_Contains` rejects geometry collections whose
+non-empty members have different dimensions or include multiple non-empty
+polygons. Use `MULTIPOLYGON` for disjoint polygons. `ST_Intersects` accepts both
+kinds of collections. Both predicates require a shared planar CRS
 and reject WKB with embedded SRIDs. Supply untagged WKB in the same CRS as the
 other geometry.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
