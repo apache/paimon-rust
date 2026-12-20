@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use paimon::spec::{IndexManifest, IndexManifestEntry, Snapshot};
+use paimon::spec::{BinaryRow, IndexManifest, IndexManifestEntry, Snapshot};
 use std::collections::BTreeMap;
 
 async fn latest(table: &Table) -> Snapshot {
@@ -304,6 +304,46 @@ async fn dynamic_partition_compaction_keeps_unselected_partitions_and_indexes() 
         partition_rows(&table).await,
         vec![("a".into(), 1, 12), ("b".into(), 2, 22)]
     );
+}
+
+#[tokio::test]
+async fn aggregation_compaction_respects_explicit_partitions() {
+    let table = partitioned(
+        true,
+        &[
+            ("merge-engine", "aggregation"),
+            ("fields.value.aggregate-function", "sum"),
+        ],
+    )
+    .await;
+    for values in [vec![10, 20], vec![11, 21]] {
+        write_batch(
+            &table,
+            &make_partitioned_batch(vec!["a", "b"], vec![1, 2], values),
+        )
+        .await;
+    }
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    for (partition, expected) in [("a", 1), ("missing", 0)] {
+        let plan = table
+            .new_compact_builder()
+            .with_partition_filter(
+                predicates
+                    .equal("pt", Datum::String(partition.into()))
+                    .unwrap(),
+            )
+            .unwrap()
+            .new_planner()
+            .unwrap()
+            .plan()
+            .await
+            .unwrap();
+        assert_eq!(plan.tasks().len(), expected);
+        for task in plan.tasks() {
+            let row = BinaryRow::from_serialized_bytes(task.partition()).unwrap();
+            assert_eq!(row.get_string(0).unwrap(), partition);
+        }
+    }
 }
 
 #[tokio::test]

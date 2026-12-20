@@ -76,6 +76,93 @@ async fn pk_full_text_uses_the_original_batch_selection() {
 }
 
 #[tokio::test]
+async fn pk_hybrid_full_text_respects_explicit_partitions_after_schema_change() {
+    use paimon::spec::SchemaChange;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha", "beta"])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![SchemaChange::set_option(
+            "read.batch-size".into(),
+            "128".into(),
+        )])
+        .unwrap();
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+
+    for (partition, expected) in [(1, vec![]), (2, vec![2])] {
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("pt", Datum::Int(partition))
+            .unwrap();
+        let mut search = table.new_hybrid_search_builder();
+        search
+            .add_full_text_route(
+                "text",
+                r#"{"match":{"query":"beta"}}"#,
+                1,
+                1.0,
+                Default::default(),
+            )
+            .unwrap()
+            .with_limit(1)
+            .with_partition_filter(predicate)
+            .unwrap();
+        let batches = search
+            .execute_read()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("pt")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
 async fn unified_index_config_drives_pk_compaction_and_ranked_reads() {
     use paimon::spec::{ArrayType, FloatType};
     use paimon_vindex_core::distance::MetricType;
@@ -280,6 +367,44 @@ fn vector_index_batch(ids: Vec<i32>, values: Vec<Option<[f32; 2]>>) -> RecordBat
 async fn write_vector_range(table: &Table, ids: std::ops::Range<i32>) {
     let vectors = ids.clone().map(|id| Some([id as f32, 0.])).collect();
     write_batch(table, &vector_index_batch(ids.collect(), vectors)).await;
+}
+
+#[tokio::test]
+async fn pk_vector_selects_partitions_without_earlier_schemas() {
+    let vector_schema = vector_schema_for_indexes(&[]);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("embedding", vector_schema.fields()[1].data_type().clone())
+        .column("pt", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .options(vector_schema.options().clone())
+        .build()
+        .unwrap();
+    // Only schema 1 is available, as on a branch created after evolution.
+    let table = table_with_schema(TableSchema::new(1, &schema)).await;
+    let vectors = vector_index_batch(vec![1, 2], vec![Some([1., 0.]), Some([0., 1.])]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", vectors.column(0).clone()),
+        ("embedding", vectors.column(1).clone()),
+        ("pt", vectors.column(0).clone()),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .equal("pt", Datum::Int(1))
+        .unwrap();
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_partition_filter(predicate)
+        .unwrap();
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    assert!(matches!(plan.splits(),
+        [paimon::table::SearchScanSplit::PrimaryKey { data_split, .. }]
+            if data_split.partition().get_int(0).unwrap() == 1
+    ));
 }
 
 async fn seed_vector_history(table: &Table) -> paimon::spec::IndexManifestEntry {

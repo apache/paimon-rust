@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::bucket_filter::{exclude_partition_conjuncts, references_partition_fields};
 #[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
@@ -204,6 +205,19 @@ impl DataFileReader {
         )
     }
 
+    // Like Java's PartitionUtils.trimPartitionFields, leave partition fields
+    // out of the file projection so they are always restored from the split.
+    fn projected_data_fields(
+        &self,
+        data_schema_fields: &[DataField],
+        read_type: &[DataField],
+    ) -> crate::Result<Vec<DataField>> {
+        let mut projected =
+            read_data_fields(data_schema_fields, read_type, self.nested_field_enabled)?;
+        projected.retain(|field| !self.partition_fields.iter().any(|p| p.id() == field.id()));
+        Ok(projected)
+    }
+
     pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
         debug_assert!(blob_parallelism > 0);
         self.blob_parallelism = blob_parallelism;
@@ -306,6 +320,13 @@ impl DataFileReader {
         let splits: Vec<DataSplit> = data_splits.to_vec();
         let reader = self;
         Ok(try_stream! {
+            let file_index_predicates = if reader.file_index_read_enabled {
+                exclude_partition_conjuncts(
+                    &reader.predicates, &reader.table_fields, &reader.partition_fields,
+                )
+            } else {
+                Vec::new()
+            };
             for split in splits {
                 // Create DV factory for this split only.
                 let dv_factory = reader.build_split_dv_factory(&split).await?;
@@ -332,14 +353,14 @@ impl DataFileReader {
                     let file_fields = data_fields
                         .as_deref()
                         .unwrap_or(reader.table_fields.as_slice());
-                    let file_index_result = if reader.file_index_read_enabled {
+                    let file_index_result = if !file_index_predicates.is_empty() {
                         evaluate_file_index(
                             &reader.file_io,
                             split.bucket_path(),
                             &file_meta,
                             &reader.table_fields,
                             file_fields,
-                            &reader.predicates,
+                            &file_index_predicates,
                         )
                         .await?
                     } else {
@@ -611,21 +632,11 @@ impl DataFileReader {
                 })
             })
         });
-        // A file with `write_cols = None` can still physically omit a partition
-        // column that `missing_file_column` restores from `split.partition()`.
-        // Evaluate partition predicates after reconciliation so format readers
-        // never treat an absent partition column as NULL. Physically present
-        // columns keep their file values, including explicit NULLs.
-        let partition_predicate = refs.iter().any(|(name, index)| {
-            !crate::spec::is_row_tracking_column(name)
-                && table_fields.get(*index).is_some_and(|target| {
-                    partition_fields
-                        .iter()
-                        .any(|field| field.id() == target.id())
-                })
-        });
-        let post_read_filter = evolved_predicate
-            || partition_predicate
+        // Evaluate partition predicates after restoring the split values. The
+        // decoder can still filter independent data conjuncts in this case.
+        let partition_predicate =
+            references_partition_fields(&refs, &table_fields, &partition_fields);
+        let requires_unfiltered_read = evolved_predicate
             || (projects_row_id
                 && predicates
                     .iter()
@@ -634,9 +645,10 @@ impl DataFileReader {
                 && refs
                     .iter()
                     .any(|(name, _)| crate::spec::is_row_tracking_column(name)));
+        let post_read_filter = requires_unfiltered_read || partition_predicate;
         if post_read_filter {
-            // Read predicate-only columns without decoder filtering. Reconcile
-            // old-file types and attach original row IDs before exact filtering.
+            // Include predicate-only columns in the reconciled batch used for
+            // exact filtering.
             for (name, index) in refs {
                 if name == crate::spec::SEQUENCE_NUMBER_FIELD_NAME {
                     crate::arrow::residual::push_unique_scan_field(
@@ -699,7 +711,7 @@ impl DataFileReader {
         let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         // What the reader is asked for.
         let mut projected_read_fields =
-            read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
+            self.projected_data_fields(&data_schema_fields, &read_type)?;
         // A normal file prefix may also contain ".vector.". Only omit
         // the sequence for a physical projection of dedicated vector fields.
         let dedicated_vector = super::source::is_vector_store_file_name(&file_meta.file_name)
@@ -732,19 +744,23 @@ impl DataFileReader {
             mosaic_prefetch,
         )?;
         // Remap predicates from table-level to file-level indices.
-        let file_predicates = if post_read_filter {
+        let file_predicates = if requires_unfiltered_read {
             None
         } else {
-            let remapped = crate::arrow::filtering::remap_predicates_to_file(
-                &predicates,
-                &table_fields,
-                &data_schema_fields,
-            );
-            if remapped.is_empty() && row_filter_factory.is_none() {
+            let pushdown = if partition_predicate {
+                exclude_partition_conjuncts(&predicates, &table_fields, &partition_fields)
+            } else {
+                predicates
+            };
+            if pushdown.is_empty() && row_filter_factory.is_none() {
                 None
             } else {
                 Some(crate::arrow::format::FilePredicates {
-                    predicates: remapped,
+                    predicates: crate::arrow::filtering::remap_predicates_to_file(
+                        &pushdown,
+                        &table_fields,
+                        &data_schema_fields,
+                    ),
                     row_filter_factory,
                     file_fields: data_schema_fields.clone(),
                 })
@@ -1026,8 +1042,7 @@ impl DataFileReader {
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields = self.physical_data_fields(&file_meta, &file_fields, None)?;
         // What the reader is asked for.
-        let projected_read_fields =
-            read_data_fields(&data_schema_fields, &read_type, self.nested_field_enabled)?;
+        let projected_read_fields = self.projected_data_fields(&data_schema_fields, &read_type)?;
         let path_to_read = split.data_file_path(&file_meta);
         let configured_reader = create_format_reader_with_budget(
             &path_to_read,
@@ -1184,8 +1199,7 @@ fn reconcile_column(
     })
 }
 
-/// Restore only absent physical partition columns. Present columns, including
-/// explicit NULLs, retain the file's value and ordinary schema reconciliation.
+/// Materialize a column supplied by the split or fill an absent data column with NULLs.
 pub(super) fn missing_file_column(
     target: &DataField,
     arrow_type: &arrow_schema::DataType,

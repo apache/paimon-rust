@@ -90,6 +90,7 @@ impl<'a> GlobalIndexResultReadBuilder<'a> {
                     read_type,
                     Vec::new(),
                 )
+                .with_partition_fields(table.schema().partition_fields())
                 .with_table_options(table.schema().options().clone());
                 materialize_positions(positions, &splits, &reader).await
             }

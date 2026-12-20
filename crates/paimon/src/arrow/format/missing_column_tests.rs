@@ -383,13 +383,13 @@ pub(super) async fn check_missing_partition_column(format: &str) {
     )
     .await;
 
-    // An explicit NULL in the file must win over the split's partition value.
+    // A native split supplies the partition even when the file contains it.
     let fields = table.schema().fields();
     let batch = RecordBatch::try_new(
         build_target_arrow_schema(&[fields[0].clone(), fields[3].clone()]).unwrap(),
         vec![
             Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
-            Arc::new(Int32Array::from(vec![None, Some(7), None, Some(8), None])),
+            Arc::new(Int32Array::from(vec![42; 5])),
         ],
     )
     .unwrap();
@@ -398,10 +398,18 @@ pub(super) async fn check_missing_partition_column(format: &str) {
     meta.file_size = write_batch(&table, &path, &batch).await as i64;
     check_partition_filter(
         &table,
-        &make_split(meta),
+        &make_split(meta.clone()),
         null_partition,
-        &[1, 3, 4, 5],
-        &Int32Array::from(vec![None, None, Some(8), None]),
+        &[4, 5],
+        &Int32Array::from(vec![42; 2]),
+    )
+    .await;
+    check_partition_filter(
+        &table,
+        &make_split(meta),
+        p.equal("pt", Datum::Int(42)).unwrap(),
+        &[1, 2, 3, 4, 5],
+        &Int32Array::from(vec![42; 5]),
     )
     .await;
 }

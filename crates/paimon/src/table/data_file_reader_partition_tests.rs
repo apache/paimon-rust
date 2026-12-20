@@ -16,8 +16,17 @@
 // under the License.
 
 use super::*;
-use crate::spec::{BigIntType, BinaryRowBuilder, IntType};
+use crate::catalog::Identifier;
+use crate::io::FileIOBuilder;
+use crate::spec::stats::BinaryTableStats;
+use crate::spec::{
+    BigIntType, BinaryRowBuilder, Datum, IntType, PredicateBuilder, Schema, TableSchema,
+};
+use crate::table::{AuditLogRead, CommitMessage, Table, TableCommit};
 use arrow_array::Int32Array;
+use futures::TryStreamExt;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 
 #[test]
 fn absent_partition_columns_follow_field_identity_and_reconcile_types() {
@@ -73,23 +82,270 @@ fn absent_null_partition_columns_remain_null() {
     );
 }
 
-#[test]
-fn present_physical_partition_nulls_are_not_replaced_by_split_values() {
-    let field = DataField::new(7, "pt".into(), DataType::Int(IntType::new()));
-    let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(&field)).unwrap();
-    let batch =
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![None]))]).unwrap();
-    let mut partition = BinaryRowBuilder::new(1);
-    partition.write_int(0, 42);
-    let result = project_file_batch(
-        &batch,
-        &schema,
-        std::slice::from_ref(&field),
-        std::slice::from_ref(&field),
+#[tokio::test]
+async fn primary_key_partition_values_match_across_raw_merge_and_audit_reads() {
+    let int = DataType::Int(IntType::new());
+    let schema = Schema::builder()
+        .column("id", int.clone())
+        .column("region", int.clone())
+        .column("pt", int)
+        .primary_key(["id", "region"])
+        .partition_keys(["region", "pt"])
+        .option("bucket", "-1")
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        FileIOBuilder::new("memory").build().unwrap(),
+        Identifier::new("db", "pk_partitions"),
+        "memory:/pk_partitions".into(),
+        TableSchema::new(0, &schema),
         None,
-        None,
-        (&partition.build(), std::slice::from_ref(&field)),
+    );
+    let fields = table.schema().fields();
+    let schema = build_target_arrow_schema(fields).unwrap();
+    let physical_batch = RecordBatch::try_new(
+        schema.clone(),
+        [1, 10, 20]
+            .map(|value| Arc::new(Int32Array::from(vec![value])) as Arc<dyn Array>)
+            .to_vec(),
     )
     .unwrap();
-    assert_eq!(result.column(0).null_count(), 1);
+    let write_builder = table.new_write_builder();
+    let mut writer = write_builder.new_write().unwrap();
+    writer.write_arrow_batch(&physical_batch).await.unwrap();
+    write_builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let source = &plan.splits()[0];
+    assert_eq!(source.data_files()[0].delete_row_count, Some(0));
+
+    let predicate = PredicateBuilder::new(fields)
+        .equal("pt", Datum::Int(20))
+        .unwrap();
+    let mut builder = table.new_read_builder();
+    builder.with_filter(predicate);
+    let read = builder.new_read().unwrap();
+    let audit = AuditLogRead::new(read.clone()).unwrap();
+    builder.with_filter(
+        PredicateBuilder::new(fields)
+            .equal("pt", Datum::Int(7))
+            .unwrap(),
+    );
+    let excluded_row = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
+    builder.with_filter(
+        PredicateBuilder::new(fields)
+            .equal("region", Datum::Int(5))
+            .unwrap(),
+    );
+    let excluded_split = AuditLogRead::new(builder.new_read().unwrap()).unwrap();
+
+    for raw in [true, false] {
+        let split = DataSplit::builder()
+            .with_snapshot(source.snapshot_id())
+            .with_partition(source.partition().clone())
+            .with_bucket(source.bucket())
+            .with_bucket_path(source.bucket_path().to_owned())
+            .with_total_buckets(source.total_buckets())
+            .with_data_files(source.data_files().to_vec())
+            .with_raw_convertible(raw)
+            .build()
+            .unwrap();
+        let splits = std::slice::from_ref(&split);
+        for stream in [
+            read.to_arrow(splits).unwrap(),
+            audit.to_arrow(splits).unwrap(),
+        ] {
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let batch = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+            for (column, value) in batch.columns().iter().zip([1, 10, 20]) {
+                assert_eq!(
+                    column.as_ref(),
+                    &Int32Array::from(vec![value]),
+                    "raw = {raw}"
+                );
+            }
+        }
+        assert!(excluded_split
+            .to_arrow(splits)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
+        let excluded_batches = excluded_row
+            .to_arrow(splits)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(excluded_batches.iter().all(|batch| batch.num_rows() == 0));
+    }
+}
+
+async fn partitioned_parquet(name: &str) -> (Table, DataFileMeta) {
+    let int = DataType::Int(IntType::new());
+    let schema = Schema::builder()
+        .column("id", int.clone())
+        .column("pt", int)
+        .partition_keys(["pt"])
+        .option("file.format", "parquet")
+        .option("bucket", "-1")
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        FileIOBuilder::new("memory").build().unwrap(),
+        Identifier::new("db", name),
+        format!("memory:/{name}"),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    // Only the data column is stored. The split supplies pt.
+    let arrow_schema = build_target_arrow_schema(&table.schema().fields()[..1]).unwrap();
+    let batch = RecordBatch::try_new(
+        arrow_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .build();
+    let mut parquet = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut parquet, arrow_schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let file_path = format!("{}/imported.parquet", table.location());
+    let file_size = parquet.len() as i64;
+    table
+        .file_io()
+        .new_output(&file_path)
+        .unwrap()
+        .write(parquet.into())
+        .await
+        .unwrap();
+    let file = DataFileMeta {
+        file_name: "imported.parquet".into(),
+        file_size,
+        row_count: 4,
+        min_key: Vec::new(),
+        max_key: Vec::new(),
+        key_stats: BinaryTableStats::empty(),
+        value_stats: partition_file_stats(1, 4),
+        min_sequence_number: 0,
+        max_sequence_number: 0,
+        schema_id: 0,
+        level: 0,
+        extra_files: Vec::new(),
+        creation_time: None,
+        delete_row_count: None,
+        embedded_index: None,
+        file_source: None,
+        value_stats_cols: None,
+        external_path: Some(file_path),
+        first_row_id: None,
+        write_cols: Some(vec!["id".into()]),
+        column_max_sequence_numbers: None,
+    };
+    (table, file)
+}
+
+fn partition_file_stats(min: i32, max: i32) -> BinaryTableStats {
+    let row = |id| {
+        let mut row = BinaryRowBuilder::new(1);
+        row.write_int(0, id);
+        row.build_serialized()
+    };
+    BinaryTableStats::new(row(min), row(max), vec![Some(0)])
+}
+
+#[tokio::test]
+async fn native_partition_filter_preserves_data_pruning() {
+    let (table, file) = partitioned_parquet("partition_pruning").await;
+    let pruned = DataFileMeta {
+        file_name: "pruned.parquet".into(),
+        value_stats: partition_file_stats(-2, 0),
+        external_path: None,
+        ..file.clone()
+    };
+    let mut partition = BinaryRowBuilder::new(1);
+    partition.write_int(0, 42);
+    for dir in ["snapshot", "manifest"] {
+        table
+            .file_io()
+            .mkdirs(&format!("{}/{dir}/", table.location()))
+            .await
+            .unwrap();
+    }
+    TableCommit::new(table.clone(), "imported-partition".into())
+        .commit(vec![CommitMessage::new(
+            partition.build_serialized(),
+            0,
+            vec![file, pruned],
+        )])
+        .await
+        .unwrap();
+
+    let fields = table.schema().fields();
+    let pb = PredicateBuilder::new(fields);
+    let mut builder = table.new_read_builder();
+    builder.with_filter(Predicate::and(vec![
+        pb.greater_than("id", Datum::Int(2)).unwrap(),
+        Predicate::or(vec![
+            pb.equal("pt", Datum::Int(42)).unwrap(),
+            pb.greater_than("id", Datum::Int(99)).unwrap(),
+        ]),
+    ]));
+    let budget = Arc::new(ReadBudget::new(1, 1 << 20).unwrap());
+    budget.enable_diagnostics();
+    builder.with_parquet_read_budget(Arc::clone(&budget));
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    assert_eq!(plan.splits()[0].data_files().len(), 1);
+    let read = builder.new_read().unwrap();
+    let batches = read
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let schema = build_target_arrow_schema(fields).unwrap();
+    let result = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+    assert_eq!(result.column(0).as_ref(), &Int32Array::from(vec![3, 4]));
+    assert_eq!(result.column(1).as_ref(), &Int32Array::from(vec![42; 2]));
+    assert_eq!(budget.diagnostics().row_group_count, 1);
+}
+
+#[tokio::test]
+async fn scored_position_reads_restore_missing_partition_values() {
+    let (table, file) = partitioned_parquet("scored_partition").await;
+    let mut partition = BinaryRowBuilder::new(1);
+    partition.write_int(0, 42);
+    let split = DataSplit::builder()
+        .with_partition(partition.build())
+        .with_bucket(0)
+        .with_bucket_path(table.location().to_owned())
+        .with_data_files(vec![file])
+        .with_raw_convertible(true)
+        .build()
+        .unwrap()
+        .with_selected_row_ranges(vec![RowRange::new(0, 0)])
+        .with_scores(vec![0.75])
+        .unwrap();
+    let read = table.new_read_builder().new_read().unwrap();
+    let batches = read
+        .to_arrow_with_index_score(&split, "score")
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].column(1).as_ref(), &Int32Array::from(vec![42]));
+    assert_eq!(
+        batches[0].column(2).as_ref(),
+        &arrow_array::Float32Array::from(vec![0.75])
+    );
 }
