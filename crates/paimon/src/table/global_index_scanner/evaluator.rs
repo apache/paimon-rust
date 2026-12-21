@@ -378,7 +378,7 @@ impl GlobalIndexScanner {
         }
     }
 
-    fn indexed_leaf(
+    pub(super) fn indexed_leaf(
         &self,
         column: &str,
         op: PredicateOperator,

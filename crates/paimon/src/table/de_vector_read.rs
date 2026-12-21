@@ -867,20 +867,41 @@ pub(super) fn scalar_filter_scanner(
     evaluation: VectorSearchEvaluation<'_>,
     entries: &[IndexManifestEntry],
 ) -> crate::Result<Option<GlobalIndexScanner>> {
+    // Restrict scanner validation to metadata and options for referenced fields.
+    let field_ids = evaluation.filter.map(|filter| {
+        let mut leaf_refs = Vec::new();
+        crate::arrow::residual::collect_predicate_leaf_refs(filter, &mut leaf_refs);
+        leaf_refs
+            .into_iter()
+            .filter_map(|(column, _)| find_field_id_by_name(evaluation.schema_fields, column))
+            .collect::<HashSet<_>>()
+    });
+    if field_ids.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(None);
+    }
     // Java search pre-filters use per-column coverage and exclude multi-field
     // definitions, even though ordinary table scans can use composite indexes.
     let scalar_entries: Vec<_> = entries
         .iter()
+        .filter(|entry| entry.kind == FileKind::Add)
         .filter(|entry| !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields))
         .filter(|entry| {
             entry
                 .index_file
                 .global_index_meta
                 .as_ref()
-                .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
+                .is_some_and(|meta| {
+                    meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty)
+                        && field_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&meta.index_field_id))
+                })
         })
         .cloned()
         .collect();
+    if scalar_entries.is_empty() {
+        return Ok(None);
+    }
     let resolved = GlobalIndexScanner::read_defaults(
         evaluation.table_options,
         &scalar_entries,
@@ -916,6 +937,10 @@ async fn scalar_matched_row_ids(
     vector_ranges: &[RowRange],
     filter: &Predicate,
 ) -> crate::Result<Option<RoaringTreemap>> {
+    let evaluation = VectorSearchEvaluation {
+        filter: Some(filter),
+        ..evaluation
+    };
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(None);
     };
@@ -1755,12 +1780,10 @@ pub(super) async fn scalar_unindexed_ranges(
     if search_mode == GlobalIndexSearchMode::Fast {
         return Ok(Vec::new());
     }
-    let mut leaf_refs = Vec::new();
-    crate::arrow::residual::collect_predicate_leaf_refs(filter, &mut leaf_refs);
-    let field_ids: HashSet<_> = leaf_refs
-        .into_iter()
-        .filter_map(|(column, _)| find_field_id_by_name(evaluation.schema_fields, column))
-        .collect();
+    let evaluation = VectorSearchEvaluation {
+        filter: Some(filter),
+        ..evaluation
+    };
     let data_ranges = scalar_coverage_gaps(
         evaluation,
         entries,
@@ -1768,24 +1791,16 @@ pub(super) async fn scalar_unindexed_ranges(
         search_mode,
         data_ranges,
     );
-    // Most queries have either full coverage or no scalar indexes. Avoid
-    // opening index readers in planning unless a field has partial coverage.
-    let has_partial_coverage = field_ids.into_iter().any(|field_id| {
-        let gaps = scalar_coverage_gaps(
-            evaluation,
-            entries,
-            &HashSet::from([field_id]),
-            search_mode,
-            &data_ranges,
-        );
-        !gaps.is_empty() && gaps != data_ranges
-    });
-    if !has_partial_coverage {
+    if data_ranges.is_empty() {
         return Ok(Vec::new());
     }
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(Vec::new());
     };
+    if !scanner.has_partial_leaf_coverage(filter, search_mode, evaluation.next_row_id, &data_ranges)
+    {
+        return Ok(Vec::new());
+    }
     let Some(coverage) = scanner.matching_indexed_coverage(filter).await? else {
         return Ok(Vec::new());
     };
