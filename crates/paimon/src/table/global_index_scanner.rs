@@ -612,6 +612,52 @@ impl GlobalIndexScanner {
         }))
     }
 
+    /// Whether any leaf has partial predicate-compatible coverage, without opening index files.
+    pub(super) fn has_partial_leaf_coverage(
+        &self,
+        predicate: &Predicate,
+        search_mode: GlobalIndexSearchMode,
+        next_row_id: Option<i64>,
+        data_ranges: &[RowRange],
+    ) -> bool {
+        row_ranges::data_ranges_for_search_mode(search_mode, next_row_id, data_ranges)
+            .map(crate::table::merge_row_ranges)
+            .is_some_and(|ranges| self.has_partial_leaf_in_ranges(predicate, &ranges))
+    }
+
+    fn has_partial_leaf_in_ranges(&self, predicate: &Predicate, data_ranges: &[RowRange]) -> bool {
+        match predicate {
+            Predicate::And(children) | Predicate::Or(children) => children
+                .iter()
+                .any(|child| self.has_partial_leaf_in_ranges(child, data_ranges)),
+            Predicate::Not(inner) => self.has_partial_leaf_in_ranges(inner, data_ranges),
+            Predicate::Leaf {
+                column,
+                op,
+                literals,
+                data_type,
+                ..
+            } => {
+                let Some((_, entries)) = self.indexed_leaf(column, *op, literals) else {
+                    return false;
+                };
+                let selected = predicates::select_entries_for_predicates(
+                    entries,
+                    &[(*op, literals.as_slice(), data_type)],
+                );
+                let covered = crate::table::merge_row_ranges(
+                    selected
+                        .into_iter()
+                        .map(|entry| RowRange::new(entry.row_range_start, entry.row_range_end))
+                        .collect(),
+                );
+                let gaps = super::source::exclude_row_ranges(data_ranges, &covered);
+                !gaps.is_empty() && gaps != data_ranges
+            }
+            Predicate::NestedLeaf { .. } | Predicate::AlwaysTrue | Predicate::AlwaysFalse => false,
+        }
+    }
+
     /// Coverage of indexes which actually contributed to this evaluation.
     pub(super) async fn matching_indexed_coverage(
         &self,

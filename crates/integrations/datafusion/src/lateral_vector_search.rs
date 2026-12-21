@@ -64,10 +64,9 @@ use paimon::vector_search::ScoredRowIds;
 use tokio::sync::OnceCell;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
-use crate::filter_pushdown::analyze_filters;
 use crate::vector_search::{
-    project_search_batch, read_position_hits, read_range_hits, LateralVectorSearchTableProvider,
-    VectorSearchParams,
+    project_search_batch, read_position_hits, read_range_hits, vector_search_prefilter,
+    LateralVectorSearchTableProvider, VectorSearchParams,
 };
 
 #[derive(Debug)]
@@ -164,7 +163,8 @@ impl OptimizerRule for RewriteLateralVectorSearch {
             };
             let mut target_predicates = Vec::new();
             let mut residual_predicates = Vec::new();
-            for conjunct in split_conjunction(&filter.predicate) {
+            let conjuncts = split_conjunction(&filter.predicate);
+            for &conjunct in &conjuncts {
                 if conjunct
                     .column_refs()
                     .iter()
@@ -173,30 +173,41 @@ impl OptimizerRule for RewriteLateralVectorSearch {
                     residual_predicates.push(conjunct.clone());
                     continue;
                 }
-                let analysis = analyze_filters(
-                    std::slice::from_ref(conjunct),
-                    node.target_table.schema().fields(),
-                    true,
-                );
-                match analysis.pushed_predicate {
-                    Some(predicate) if !analysis.requires_residual => {
-                        target_predicates.push(predicate);
-                    }
-                    _ => {
-                        residual_predicates.push(conjunct.clone());
-                    }
+                let Some((predicate, has_match)) =
+                    vector_search_prefilter(&node.target_table, conjunct)
+                else {
+                    residual_predicates.push(conjunct.clone());
+                    continue;
+                };
+                // Keep MATCH for exact evaluation, but only push it once across optimizer passes.
+                if has_match {
+                    residual_predicates.push(conjunct.clone());
+                }
+                if !node
+                    .filter
+                    .iter()
+                    .chain(&target_predicates)
+                    .any(|existing| contains_conjunct(existing, &predicate))
+                {
+                    target_predicates.push(predicate);
                 }
             }
-            if target_predicates.is_empty() {
+            if target_predicates.is_empty() && residual_predicates.len() == conjuncts.len() {
                 return Ok(Transformed::no(LogicalPlan::Filter(filter)));
             }
-            let predicate = Predicate::and(target_predicates);
-            let predicate = match &node.filter {
-                Some(existing) => Predicate::and(vec![existing.clone(), predicate]),
-                None => predicate,
+            let node = if target_predicates.is_empty() {
+                node.clone()
+            } else {
+                let predicates = node
+                    .filter
+                    .iter()
+                    .cloned()
+                    .chain(target_predicates)
+                    .collect();
+                node.with_filter(Predicate::and(predicates))
             };
             let extension = LogicalPlan::Extension(Extension {
-                node: Arc::new(node.with_filter(predicate)),
+                node: Arc::new(node),
             });
             let rewritten = match projection {
                 Some(projection) => LogicalPlan::Projection(Projection::try_new_with_schema(
@@ -239,6 +250,23 @@ impl OptimizerRule for RewriteLateralVectorSearch {
         Ok(Transformed::yes(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         })))
+    }
+}
+
+fn contains_conjunct(existing: &Predicate, target: &Predicate) -> bool {
+    match target {
+        Predicate::And(children) => {
+            !children.is_empty()
+                && children
+                    .iter()
+                    .all(|child| contains_conjunct(existing, child))
+        }
+        _ => match existing {
+            Predicate::And(children) => children
+                .iter()
+                .any(|child| contains_conjunct(child, target)),
+            _ => existing == target,
+        },
     }
 }
 
@@ -1313,6 +1341,28 @@ mod filter_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contains_conjunct_handles_nested_and_flattened_targets() {
+        use paimon::spec::{DataField, DataType, Datum, IntType, PredicateBuilder};
+
+        let fields = [DataField::new(
+            0,
+            "id".into(),
+            DataType::Int(IntType::new()),
+        )];
+        let builder = PredicateBuilder::new(&fields);
+        let lower = builder.greater_or_equal("id", Datum::Int(1)).unwrap();
+        let upper = builder.less_or_equal("id", Datum::Int(3)).unwrap();
+        let range = Predicate::and(vec![lower.clone(), upper]);
+        let nested = Predicate::And(vec![range.clone(), builder.is_not_null("id").unwrap()]);
+        let flat = Predicate::and(vec![nested.clone()]);
+        assert!(contains_conjunct(&range, &range));
+        assert!(contains_conjunct(&flat, &nested));
+        assert!(contains_conjunct(&nested, &flat));
+        assert!(!contains_conjunct(&lower, &range));
+        assert!(!contains_conjunct(&range, &Predicate::And(vec![])));
+    }
 
     struct ContextHoldingStream {
         schema: ArrowSchemaRef,
