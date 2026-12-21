@@ -17,6 +17,7 @@
 
 //! Java `FieldMergeMapAgg`: merge maps by key, with later values winning.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use arrow_array::{
     new_empty_array, new_null_array, Array, ArrayRef, MapArray, StringArray, StructArray,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::{DataType as ArrowDataType, FieldRef, Fields};
 use arrow_select::concat::concat;
 
@@ -31,6 +33,10 @@ use super::{unsupported_type_error, FieldAggregator};
 use crate::arrow::paimon_type_to_arrow;
 use crate::spec::DataType;
 use crate::Error;
+
+/// Below this many entries in a merge, comparing keys costs less than
+/// encoding them.
+const MIN_INDEXED_ENTRIES: usize = 4;
 
 #[derive(Debug)]
 pub(crate) struct MergeMapAgg {
@@ -42,6 +48,13 @@ pub(crate) struct MergeMapAgg {
     seen_input: bool,
     normalized: bool,
     entries: Vec<(ArrayRef, ArrayRef)>,
+    /// Row encoder for non-nested keys of `merge_map`. Encoded keys are equal
+    /// exactly when the one-row key arrays are, so they can be hashed instead
+    /// of comparing a key with every entry.
+    key_encoder: Option<RowConverter>,
+    /// Position in `entries` of each encoded key, while `entries` is
+    /// normalized and has not had entries removed since.
+    key_positions: Option<HashMap<Box<[u8]>, usize>>,
 }
 
 impl MergeMapAgg {
@@ -55,6 +68,12 @@ impl MergeMapAgg {
         let ArrowDataType::Struct(entry_fields) = entries_field.data_type() else {
             unreachable!("Arrow Map entries must be Struct")
         };
+        let key_type = entry_fields[0].data_type();
+        let key_encoder = if key_type.is_nested() {
+            None
+        } else {
+            RowConverter::new(vec![SortField::new(key_type.clone())]).ok()
+        };
         Ok(Self {
             field_name: field_name.to_string(),
             entries_field: entries_field.clone(),
@@ -64,6 +83,8 @@ impl MergeMapAgg {
             seen_input: false,
             normalized: false,
             entries: Vec::new(),
+            key_encoder,
+            key_positions: None,
         })
     }
 
@@ -107,6 +128,8 @@ impl MergeMapAgg {
         };
         let mut result = Self::new(field_name, data_type)?;
         result.timestamp_index = Some(timestamp_index);
+        // Keytime merges remove entries for NULL values and keep comparing keys.
+        result.key_encoder = None;
         Ok(result)
     }
 
@@ -114,6 +137,54 @@ impl MergeMapAgg {
         self.entries
             .iter()
             .position(|(existing, _)| existing.as_ref() == key)
+    }
+
+    /// `None` when there is no encoder or the keys cannot be encoded, in which
+    /// case keys are compared as arrays.
+    fn encode_keys(&self, keys: &ArrayRef) -> Option<Rows> {
+        self.key_encoder
+            .as_ref()?
+            .convert_columns(&[Arc::clone(keys)])
+            .ok()
+    }
+
+    /// [`Self::normalize`], and index the keys when they can be encoded and
+    /// the merge with `incoming` more entries is large enough.
+    fn normalize_and_index(&mut self, incoming: usize) {
+        if self.key_encoder.is_none()
+            || (self.key_positions.is_none() && self.entries.len() + incoming < MIN_INDEXED_ENTRIES)
+        {
+            self.normalize();
+            return;
+        }
+        if self.normalized && self.key_positions.is_some() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.normalized = true;
+            self.key_positions = Some(HashMap::new());
+            return;
+        }
+        let keys: Vec<&dyn Array> = self.entries.iter().map(|(key, _)| key.as_ref()).collect();
+        let Some(rows) = concat(&keys).ok().and_then(|keys| self.encode_keys(&keys)) else {
+            // Keys of this column cannot be encoded; compare them as arrays.
+            self.key_encoder = None;
+            self.normalize();
+            return;
+        };
+        let old = std::mem::take(&mut self.entries);
+        let mut positions: HashMap<Box<[u8]>, usize> = HashMap::with_capacity(old.len());
+        for (row, (key, value)) in old.into_iter().enumerate() {
+            match positions.entry(Box::<[u8]>::from(rows.row(row).as_ref())) {
+                Entry::Occupied(position) => self.entries[*position.get()].1 = value,
+                Entry::Vacant(position) => {
+                    position.insert(self.entries.len());
+                    self.entries.push((key, value));
+                }
+            }
+        }
+        self.key_positions = Some(positions);
+        self.normalized = true;
     }
 
     fn normalize(&mut self) {
@@ -230,7 +301,7 @@ impl MergeMapAgg {
             self.seen_input = true;
             return Ok(());
         }
-        self.normalize();
+        self.normalize_and_index(end - start);
         if self.timestamp_index.is_some() {
             if newer {
                 for (key, value) in incoming {
@@ -247,7 +318,29 @@ impl MergeMapAgg {
                     self.apply_keytime_entry(key, value)?;
                 }
             }
+        } else if let Some(rows) = self
+            .key_positions
+            .is_some()
+            .then(|| self.encode_keys(&keys.slice(start, end - start)))
+            .flatten()
+        {
+            let positions = self.key_positions.as_mut().expect("checked above");
+            for (row, (key, value)) in incoming.into_iter().enumerate() {
+                match positions.entry(Box::<[u8]>::from(rows.row(row).as_ref())) {
+                    Entry::Occupied(position) => {
+                        if newer {
+                            self.entries[*position.get()].1 = value;
+                        }
+                    }
+                    Entry::Vacant(position) => {
+                        position.insert(self.entries.len());
+                        self.entries.push((key, value));
+                    }
+                }
+            }
         } else {
+            // Entries added here are not indexed.
+            self.key_positions = None;
             for (key, value) in incoming {
                 if let Some(existing) = self.matching_key(key.as_ref()) {
                     if newer {
@@ -300,6 +393,7 @@ impl FieldAggregator for MergeMapAgg {
         self.seen_input = false;
         self.normalized = false;
         self.entries.clear();
+        self.key_positions = None;
     }
 
     fn agg(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
@@ -345,10 +439,11 @@ impl FieldAggregator for MergeMapAgg {
                 source: None,
             });
         }
-        self.normalize();
+        self.normalize_and_index(0);
         for index in start..end {
             if let Some(position) = self.matching_key(keys.slice(index, 1).as_ref()) {
                 self.entries.remove(position);
+                self.key_positions = None;
             }
         }
         Ok(())
@@ -401,6 +496,7 @@ mod tests {
     use super::*;
     use crate::spec::{DataField, IntType, MapType, RowType, VarCharType};
     use arrow_array::{Int32Array, StringArray};
+    use arrow_buffer::NullBuffer;
 
     fn map_type() -> DataType {
         DataType::Map(MapType::new(
@@ -471,6 +567,114 @@ mod tests {
         assert_eq!(
             pairs(agg.result().unwrap().as_ref()),
             vec![("b".into(), 3), ("c".into(), 4), ("a".into(), 1)]
+        );
+    }
+
+    /// Maps of `(key, value)` pairs, `None` for a NULL map.
+    fn maps(rows: &[Option<Vec<(String, i32)>>]) -> MapArray {
+        let ArrowDataType::Map(entries_field, ordered) = paimon_type_to_arrow(&map_type()).unwrap()
+        else {
+            unreachable!()
+        };
+        let ArrowDataType::Struct(fields) = entries_field.data_type() else {
+            unreachable!()
+        };
+        let pairs: Vec<&(String, i32)> = rows.iter().flatten().flatten().collect();
+        let mut offsets = vec![0i32];
+        for row in rows {
+            offsets.push(offsets.last().unwrap() + row.as_ref().map_or(0, |r| r.len() as i32));
+        }
+        let entries = StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(pairs.iter().map(|p| &p.0))),
+                Arc::new(Int32Array::from_iter_values(pairs.iter().map(|p| p.1))),
+            ],
+            None,
+        )
+        .unwrap();
+        MapArray::try_new(
+            entries_field,
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            entries,
+            Some(NullBuffer::from(
+                rows.iter().map(Option::is_some).collect::<Vec<_>>(),
+            )),
+            ordered,
+        )
+        .unwrap()
+    }
+
+    /// Indexed keys give the same maps as comparing every key.
+    #[test]
+    fn indexed_keys_match_key_comparison() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut indexed = MergeMapAgg::new("m", &map_type()).unwrap();
+        assert!(indexed.key_encoder.is_some());
+        let mut compared = MergeMapAgg::new("m", &map_type()).unwrap();
+        compared.key_encoder = None;
+        for _ in 0..2000 {
+            let rows: Vec<Option<Vec<(String, i32)>>> = (0..4)
+                .map(|_| {
+                    (next() % 6 != 0).then(|| {
+                        (0..next() % 8)
+                            .map(|_| (format!("k{}", next() % 10), (next() % 100) as i32))
+                            .collect()
+                    })
+                })
+                .collect();
+            let input = maps(&rows);
+            for row in 0..rows.len() {
+                match next() % 10 {
+                    0 => {
+                        indexed.reset();
+                        compared.reset();
+                    }
+                    1 => {
+                        indexed.retract(&input, row).unwrap();
+                        compared.retract(&input, row).unwrap();
+                    }
+                    2 => {
+                        indexed.replace_with_delete(&input, row).unwrap();
+                        compared.replace_with_delete(&input, row).unwrap();
+                    }
+                    3 | 4 => {
+                        indexed.agg_reversed(&input, row).unwrap();
+                        compared.agg_reversed(&input, row).unwrap();
+                    }
+                    _ => {
+                        indexed.agg(&input, row).unwrap();
+                        compared.agg(&input, row).unwrap();
+                    }
+                }
+                let (a, b) = (indexed.result().unwrap(), compared.result().unwrap());
+                assert_eq!(a.is_null(0), b.is_null(0), "inputs {rows:?}");
+                if !a.is_null(0) {
+                    assert_eq!(pairs(a.as_ref()), pairs(b.as_ref()), "inputs {rows:?}");
+                }
+            }
+        }
+        // Two one-entry maps keep comparing keys; larger merges are indexed.
+        let input = maps(&[
+            Some(vec![("a".into(), 1)]),
+            Some(vec![("a".into(), 2)]),
+            Some(vec![("b".into(), 3), ("c".into(), 4), ("a".into(), 5)]),
+        ]);
+        indexed.reset();
+        indexed.agg(&input, 0).unwrap();
+        indexed.agg(&input, 1).unwrap();
+        assert!(indexed.key_positions.is_none());
+        indexed.agg(&input, 2).unwrap();
+        assert!(indexed.key_positions.is_some());
+        assert_eq!(
+            pairs(indexed.result().unwrap().as_ref()),
+            vec![("a".into(), 5), ("b".into(), 3), ("c".into(), 4)]
         );
     }
 
