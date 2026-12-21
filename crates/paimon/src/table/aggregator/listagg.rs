@@ -22,7 +22,7 @@
 //! Reference: Java `FieldListaggAgg` under
 //! `org.apache.paimon.mergetree.compact.aggregate`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, StringArray};
@@ -65,7 +65,12 @@ pub(crate) struct ListaggAgg {
     field_name: String,
     delimiter: String,
     distinct: bool,
+    /// The delimiter when distinct uses a one-char delimiter, which lets
+    /// `tokens` be kept between inputs instead of re-split from `acc`.
+    token_separator: Option<char>,
     acc: Option<String>,
+    /// Tokens of `acc`, built on the first distinct merge into it.
+    tokens: Option<HashSet<String>>,
 }
 
 fn merge_listagg(accumulator: &str, incoming: &str, delimiter: &str, distinct: bool) -> String {
@@ -76,7 +81,7 @@ fn merge_listagg(accumulator: &str, incoming: &str, delimiter: &str, distinct: b
         return format!("{accumulator}{delimiter}{incoming}");
     }
     let separator = if delimiter.is_empty() { " " } else { delimiter };
-    let mut existing: std::collections::HashSet<&str> = accumulator.split(separator).collect();
+    let mut existing: HashSet<&str> = accumulator.split(separator).collect();
     let mut result = accumulator.to_string();
     for token in incoming.split(separator) {
         if java_is_blank(token) || !existing.insert(token) {
@@ -108,13 +113,22 @@ impl ListaggAgg {
                 })
             }
         }
+        let delimiter = list_agg_delimiter(field_name, table_options).to_string();
+        let distinct = table_options
+            .get(&format!("fields.{field_name}.distinct"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let mut chars = delimiter.chars();
+        let token_separator = match (distinct, chars.next(), chars.next()) {
+            (true, Some(separator), None) => Some(separator),
+            _ => None,
+        };
         Ok(Self {
             field_name: field_name.to_string(),
-            delimiter: list_agg_delimiter(field_name, table_options).to_string(),
-            distinct: table_options
-                .get(&format!("fields.{field_name}.distinct"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            delimiter,
+            distinct,
+            token_separator,
             acc: None,
+            tokens: None,
         })
     }
 
@@ -148,8 +162,11 @@ impl FieldAggregator for ListaggAgg {
 
     fn reset(&mut self) {
         self.acc = None;
+        self.tokens = None;
     }
 
+    /// `merge_listagg(acc, v)`, appending to `acc` in place so a key with many
+    /// inputs does not copy the whole accumulator for each one.
     fn agg(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
         let Some(v) = self.input_value(array, row_idx)? else {
             return Ok(());
@@ -157,20 +174,47 @@ impl FieldAggregator for ListaggAgg {
         if java_is_blank(v) {
             return Ok(());
         }
-        self.acc = Some(match self.acc.take() {
-            None => v.to_string(),
-            Some(previous) => merge_listagg(&previous, v, &self.delimiter, self.distinct),
-        });
+        let Some(acc) = self.acc.as_mut() else {
+            self.acc = Some(v.to_string());
+            return Ok(());
+        };
+        if java_is_blank(acc) {
+            acc.clear();
+            acc.push_str(v);
+            self.tokens = None;
+        } else if !self.distinct {
+            acc.push_str(&self.delimiter);
+            acc.push_str(v);
+        } else if let Some(separator) = self.token_separator {
+            // A one-char separator cannot match across the joint, so the
+            // tokens of `acc + separator + token` are those of `acc` plus
+            // `token`.
+            let tokens = self
+                .tokens
+                .get_or_insert_with(|| acc.split(separator).map(str::to_string).collect());
+            for token in v.split(separator) {
+                if java_is_blank(token) || tokens.contains(token) {
+                    continue;
+                }
+                tokens.insert(token.to_string());
+                acc.push(separator);
+                acc.push_str(token);
+            }
+        } else {
+            *acc = merge_listagg(acc, v, &self.delimiter, true);
+        }
         Ok(())
     }
 
     fn replace_with_delete(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
         // AggregateMergeFunction.initRow copies the DELETE field verbatim.
         self.acc = self.input_value(array, row_idx)?.map(str::to_string);
+        self.tokens = None;
         Ok(())
     }
 
     fn agg_reversed(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
+        self.tokens = None;
         let older = self.input_value(array, row_idx)?.map(str::to_string);
         self.acc = match (older, self.acc.take()) {
             (older, None) => older,
@@ -343,6 +387,84 @@ mod tests {
         // Java's default aggReversed calls agg(older, accumulator), so the
         // older input establishes the token order for distinct listagg.
         assert_eq!(collect(agg.result().unwrap()), Some("a|d|b|c".into()));
+    }
+
+    #[test]
+    fn distinct_tokens_follow_reversed_and_delete_inputs() {
+        let opts = HashMap::from([("fields.v.distinct".to_string(), "true".to_string())]);
+        let mut agg = ListaggAgg::new("v", &varchar_type(), &opts).unwrap();
+        let values = StringArray::from(vec!["a", "b", "c", "x"]);
+        agg.agg(&values, 0).unwrap();
+        agg.agg(&values, 1).unwrap();
+        agg.agg_reversed(&values, 2).unwrap();
+        agg.agg(&values, 2).unwrap();
+        assert_eq!(collect(agg.result().unwrap()), Some("c,a,b".into()));
+
+        agg.replace_with_delete(&values, 3).unwrap();
+        agg.agg(&values, 0).unwrap();
+        assert_eq!(collect(agg.result().unwrap()), Some("x,a".into()));
+    }
+
+    /// In-place `agg` gives what folding `merge_listagg` over the inputs gives,
+    /// including delimiters that can match across a joint.
+    #[test]
+    fn agg_matches_merge_listagg_fold() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let pieces = ["a", "b", "ab", "ba", " ", "", ",", "|", "aa"];
+        for delimiter in [",", "|", "", "ab", "aa", "é"] {
+            for distinct in [false, true] {
+                let opts = HashMap::from([
+                    (
+                        "fields.v.list-agg-delimiter".to_string(),
+                        delimiter.to_string(),
+                    ),
+                    ("fields.v.distinct".to_string(), distinct.to_string()),
+                ]);
+                let mut agg = ListaggAgg::new("v", &varchar_type(), &opts).unwrap();
+                for _ in 0..200 {
+                    let values: Vec<Option<String>> = (0..(next() % 12))
+                        .map(|_| {
+                            if next() % 8 == 0 {
+                                return None;
+                            }
+                            let parts = 1 + next() % 4;
+                            let mut value = String::new();
+                            for _ in 0..parts {
+                                value.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+                                if next() % 2 == 0 {
+                                    value.push_str(delimiter);
+                                }
+                            }
+                            Some(value)
+                        })
+                        .collect();
+                    let array = StringArray::from(values.clone());
+                    let mut expected: Option<String> = None;
+                    agg.reset();
+                    for (i, value) in values.iter().enumerate() {
+                        agg.agg(&array, i).unwrap();
+                        let Some(value) = value.as_deref().filter(|v| !java_is_blank(v)) else {
+                            continue;
+                        };
+                        expected = Some(match expected {
+                            None => value.to_string(),
+                            Some(acc) => merge_listagg(&acc, value, delimiter, distinct),
+                        });
+                    }
+                    assert_eq!(
+                        collect(agg.result().unwrap()),
+                        expected,
+                        "delimiter {delimiter:?}, distinct {distinct}, inputs {values:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
