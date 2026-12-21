@@ -462,14 +462,18 @@ Equality compares WKB bytes, even across different CRSs.
 default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)` tests
 geometry containment and `ST_Intersects(a, b)` tests whether the geometries
 share any point. Boundary touches satisfy `ST_Intersects` and are insufficient
-for `ST_Contains` on their own. `ST_Contains` rejects geometry collections whose
-non-empty members have different dimensions or include multiple non-empty
-polygons when evaluated. Use `MULTIPOLYGON` for disjoint polygons. Unsupported
-constant arguments always fail, while an R-tree global index may skip stored
-rows with disjoint envelopes before evaluating `ST_Contains`. `ST_Intersects`
-accepts both kinds of collections. Both predicates require a shared planar CRS
-and reject WKB with embedded SRIDs. Supply untagged WKB in the same CRS as the
-other geometry.
+for `ST_Contains` on their own.
+
+`ST_Contains` returns `NULL` if either argument is `NULL`. When both arguments
+are non-null, it rejects geometry collections whose non-empty members have
+different dimensions or include multiple non-empty polygons. Use `MULTIPOLYGON`
+for disjoint polygons. An unsupported collection passed as a constant disables
+R-tree pruning for this predicate. For collections stored in a column, an R-tree
+global index may skip rows with disjoint envelopes before `ST_Contains` evaluates
+them. `ST_Intersects` accepts both kinds of collections.
+
+Both predicates require a shared planar CRS and reject WKB with embedded SRIDs.
+Supply untagged WKB in the same CRS as the other geometry.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
