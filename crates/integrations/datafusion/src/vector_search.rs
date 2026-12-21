@@ -372,14 +372,18 @@ impl VectorSearchTableProvider {
     }
 
     fn prefilter(&self, expr: &Expr) -> Option<Predicate> {
-        let schema = self.table().schema();
-        let (predicate, has_match) = ranked_full_text_predicate(expr, schema.fields())?;
-        let options = schema.core_options();
-        if has_match && (!options.data_evolution_enabled() || options.query_auth_enabled()) {
-            return None;
-        }
-        Some(predicate)
+        vector_search_prefilter(self.table(), expr).map(|(predicate, _)| predicate)
     }
+}
+
+pub(crate) fn vector_search_prefilter(table: &Table, expr: &Expr) -> Option<(Predicate, bool)> {
+    let schema = table.schema();
+    let (predicate, has_match) = ranked_full_text_predicate(expr, schema.fields())?;
+    let options = schema.core_options();
+    if has_match && (!options.data_evolution_enabled() || options.query_auth_enabled()) {
+        return None;
+    }
+    Some((predicate, has_match))
 }
 
 #[async_trait]

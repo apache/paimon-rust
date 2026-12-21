@@ -2248,6 +2248,143 @@ fn scalar_coverage_gaps_use_single_field_definitions() {
     }
 }
 
+#[tokio::test]
+async fn scalar_unindexed_ranges_validate_only_referenced_indexes_with_data() {
+    use crate::btree::BTreeIndexMeta;
+    use crate::spec::{Datum, GlobalIndexSearchMode::*, PredicateBuilder};
+
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let fields = [make_field(1, "id"), make_field(2, "other")];
+    let builder = PredicateBuilder::new(&fields);
+    let id = builder.equal("id", Datum::Int(1)).unwrap();
+    let other = builder.equal("other", Datum::Int(1)).unwrap();
+    let invalid = HashMap::from([(
+        "fields.other.global-index.btree.index-options".into(),
+        r#"{"btree-index.fallback-scan-max-size":"invalid"}"#.into(),
+    )]);
+    let mut valid = make_vector_entry("id.btree", "btree", FileKind::Add, 1);
+    let meta = BTreeIndexMeta::new(None, None, true).serialize();
+    valid
+        .index_file
+        .global_index_meta
+        .as_mut()
+        .unwrap()
+        .index_meta = Some(meta.clone());
+    for (options, index_meta, expected) in [
+        (
+            HashMap::new(),
+            None,
+            "Missing queryable global index metadata",
+        ),
+        (invalid, Some(meta), "btree-index.fallback-scan-max-size"),
+    ] {
+        let mut broken = make_vector_entry("other.btree", "btree", FileKind::Add, 2);
+        broken
+            .index_file
+            .global_index_meta
+            .as_mut()
+            .unwrap()
+            .index_meta = index_meta;
+        let entries = [valid.clone(), broken];
+        for (filter, mode, next_row_id) in [
+            (&id, Full, Some(10)),
+            (&other, Full, None),
+            (&other, Full, Some(0)),
+            (&other, Detail, Some(10)),
+        ] {
+            let evaluation = eval_context(&io, &options, &fields, next_row_id);
+            assert!(
+                scalar_unindexed_ranges(evaluation, &entries, filter, mode, &[])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let evaluation = eval_context(&io, &options, &fields, Some(10));
+        let error = scalar_unindexed_ranges(evaluation, &entries, &other, Full, &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn scalar_unindexed_ranges_use_predicate_compatible_shards() {
+    use crate::btree::BTreeIndexMeta;
+    use crate::spec::{Datum, GlobalIndexSearchMode::*, PredicateBuilder, VarCharType};
+    use paimon_ftindex_core::io::PosWriter;
+    use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexWriter};
+
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let options = HashMap::new();
+    let fields = [DataField::new(
+        1,
+        "content".into(),
+        DataType::VarChar(VarCharType::string_type()),
+    )];
+    let evaluation = eval_context(&io, &options, &fields, Some(20));
+    let builder = PredicateBuilder::new(&fields);
+    let jieba = r#"{"tokenizer":"jieba"}"#;
+    let text = builder.text_match("content", "lake", false, jieba).unwrap();
+    let eq = builder
+        .equal("content", Datum::String("lake".into()))
+        .unwrap();
+
+    // Only the second shard needs a payload. The first is either incompatible,
+    // fully covered without a lookup, or pruned by its BTree bounds.
+    let config = FullTextIndexConfig::from_options(&serde_json::from_str(jieba).unwrap()).unwrap();
+    let mut writer = FullTextIndexWriter::new(config).unwrap();
+    writer.add_document(0, "lake storage").unwrap();
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes)).unwrap();
+    let mut second = make_vector_entry("second.index", "full-text", FileKind::Add, 1);
+    second.index_file.file_size = bytes.len() as i64;
+    let meta = second.index_file.global_index_meta.as_mut().unwrap();
+    meta.row_range_start = 10;
+    meta.row_range_end = 19;
+    meta.index_meta = Some(jieba.as_bytes().to_vec());
+    io.new_output("memory:///test_table/index/second.index")
+        .unwrap()
+        .write(bytes.into())
+        .await
+        .unwrap();
+
+    let first = |kind, meta| {
+        let mut entry = make_vector_entry("first.index", kind, FileKind::Add, 1);
+        entry
+            .index_file
+            .global_index_meta
+            .as_mut()
+            .unwrap()
+            .index_meta = Some(meta);
+        entry
+    };
+    let raw = first("full-text", br#"{"tokenizer":"raw"}"#.to_vec());
+    let compatible = first("full-text", jieba.as_bytes().to_vec());
+    let bounds = BTreeIndexMeta::new(Some(b"other".to_vec()), Some(b"other".to_vec()), false);
+    let btree = first("btree", bounds.serialize());
+    for (first, filter, mode, expected) in [
+        (&raw, &text, Full, vec![RowRange::new(0, 9)]),
+        (&raw, &text, Detail, vec![RowRange::new(2, 9)]),
+        (&raw, &text, Fast, vec![]),
+        (&compatible, &text, Full, vec![]),
+        (&compatible, &text, Detail, vec![]),
+        (&btree, &text, Full, vec![RowRange::new(0, 9)]),
+        (&btree, &eq, Full, vec![RowRange::new(10, 19)]),
+    ] {
+        let entries = [first.clone(), second.clone()];
+        let evaluation = VectorSearchEvaluation {
+            filter: Some(filter),
+            ..evaluation
+        };
+        let gaps =
+            scalar_unindexed_ranges(evaluation, &entries, filter, mode, &[RowRange::new(2, 19)])
+                .await
+                .unwrap();
+        assert_eq!(gaps, expected, "{mode:?}: {filter:?}");
+    }
+}
+
 struct WireSearchExecutor {
     table: Table,
     kinds: std::sync::Mutex<Vec<String>>,
