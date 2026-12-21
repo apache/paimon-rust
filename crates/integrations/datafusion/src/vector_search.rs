@@ -15,17 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod params;
+
+pub(crate) use params::VectorSearchParams;
+
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray, Float32Array, Int64Array, RecordBatch, RecordBatchOptions,
+    UInt32Array,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, Float32Type, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, Float32Type, Schema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::catalog::Session;
 use datafusion::catalog::TableFunctionImpl;
@@ -45,25 +50,27 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, StatisticsArgs,
 };
 use datafusion::prelude::SessionContext;
-use futures::{stream, TryStreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use paimon::catalog::Catalog;
 use paimon::spec::{
     BigIntType, CoreOptions, DataField, DataType, Predicate, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
 };
-use paimon::table::Table;
+use paimon::table::{GlobalIndexResult, Table};
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::ranked_full_text_predicate;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{datafusion_read_fields, PaimonTableProvider};
 use crate::table_function_args::{
-    extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
+    extract_string_literal, list_scalar_values, parse_table_identifier,
 };
 use crate::table_loader::load_search_table;
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "vector_search";
+const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
 
+/// Register the `vector_search` table function for Top-K and range queries.
 pub fn register_vector_search(
     ctx: &SessionContext,
     catalog: Arc<dyn Catalog>,
@@ -79,7 +86,7 @@ pub(crate) fn register_vector_search_with_dynamic_options(
     dynamic_options: DynamicOptions,
 ) {
     ctx.register_udtf(
-        "vector_search",
+        FUNCTION_NAME,
         Arc::new(VectorSearchFunction::new_with_dynamic_options(
             catalog,
             default_database,
@@ -231,27 +238,24 @@ fn numeric_vector(values: &ArrayRef) -> DFResult<Vec<f32>> {
 
 impl TableFunctionImpl for VectorSearchFunction {
     fn call(&self, args: &[Expr]) -> DFResult<Arc<dyn TableProvider>> {
-        if args.len() != 4 {
-            return Err(datafusion::error::DataFusionError::Plan(
-                "vector_search requires 4 arguments: (table_name, column_name, query_vector, limit)".to_string(),
+        if !(4..=5).contains(&args.len()) {
+            return Err(DataFusionError::Plan(
+                "vector_search requires 4 or 5 arguments: (table_name, column_name, query_vector, k[, options])".into(),
             ));
         }
-
         let table_name = extract_string_literal(FUNCTION_NAME, &args[0], "table_name")?;
         let column_name = extract_string_literal(FUNCTION_NAME, &args[1], "column_name")?;
-        let limit = extract_int_literal(FUNCTION_NAME, &args[3], "limit")?;
-
-        if limit <= 0 {
-            return Err(DataFusionError::Plan(
-                "vector_search: limit must be positive".to_string(),
-            ));
-        }
-
+        let params = VectorSearchParams::parse(&args[3], args.get(4))?;
         let query_vector = if matches!(args[2], Expr::Column(_)) {
             None
         } else {
             Some(VectorQuery::from_literal(&args[2])?)
         };
+        if params.range.is_some() && matches!(query_vector, Some(VectorQuery::Matrix(_))) {
+            return Err(DataFusionError::Plan(
+                "Distance ranges require a single query vector".into(),
+            ));
+        }
         let identifier =
             parse_table_identifier(FUNCTION_NAME, &table_name, &self.default_database)?;
 
@@ -265,12 +269,31 @@ impl TableFunctionImpl for VectorSearchFunction {
         )?;
 
         let inner = PaimonTableProvider::try_new(table)?;
+        let mut schema = inner.schema();
+        // PK position reads also append the generated score for ordinary Top-K.
+        if (params.range.is_some() || !inner.table().schema().primary_keys().is_empty())
+            && schema.column_with_name(SEARCH_SCORE_COLUMN).is_some()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "vector_search: table already contains reserved column {SEARCH_SCORE_COLUMN}"
+            )));
+        }
+        if params.range.is_some() {
+            let mut fields = schema.fields().to_vec();
+            fields.push(Arc::new(Field::new(
+                SEARCH_SCORE_COLUMN,
+                ArrowDataType::Float32,
+                false,
+            )));
+            schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        }
         let Some(query_vector) = query_vector else {
             return Ok(Arc::new(LateralVectorSearchTableProvider {
                 inner,
                 column_name,
                 query_vector_expr: args[2].clone(),
-                limit: limit as usize,
+                params,
+                schema,
             }));
         };
 
@@ -278,7 +301,8 @@ impl TableFunctionImpl for VectorSearchFunction {
             inner,
             column_name,
             query_vector,
-            limit: limit as usize,
+            params,
+            schema,
         }))
     }
 }
@@ -288,7 +312,8 @@ pub(crate) struct LateralVectorSearchTableProvider {
     inner: PaimonTableProvider,
     column_name: String,
     query_vector_expr: Expr,
-    limit: usize,
+    params: VectorSearchParams,
+    schema: ArrowSchemaRef,
 }
 
 impl LateralVectorSearchTableProvider {
@@ -304,15 +329,15 @@ impl LateralVectorSearchTableProvider {
         &self.query_vector_expr
     }
 
-    pub(crate) fn limit(&self) -> usize {
-        self.limit
+    pub(crate) fn params(&self) -> &VectorSearchParams {
+        &self.params
     }
 }
 
 #[async_trait]
 impl TableProvider for LateralVectorSearchTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
-        self.inner.schema()
+        self.schema.clone()
     }
 
     fn table_type(&self) -> TableType {
@@ -337,7 +362,8 @@ pub(crate) struct VectorSearchTableProvider {
     inner: PaimonTableProvider,
     column_name: String,
     query_vector: VectorQuery,
-    limit: usize,
+    params: VectorSearchParams,
+    schema: ArrowSchemaRef,
 }
 
 impl VectorSearchTableProvider {
@@ -359,7 +385,7 @@ impl VectorSearchTableProvider {
 #[async_trait]
 impl TableProvider for VectorSearchTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
-        self.inner.schema()
+        self.schema.clone()
     }
 
     fn table_type(&self) -> TableType {
@@ -390,19 +416,30 @@ impl TableProvider for VectorSearchTableProvider {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
 
-        // The search runs with the table function's own top-k (`self.limit`) so the ANN
-        // recall/search width is unchanged; the outer DataFusion `limit` only truncates
-        // the already-ranked result before any rows are read (so a large top-k with a
-        // small outer LIMIT doesn't read/materialize everything). All of this — search,
-        // read and rank-order gather — runs at execution time in the exec's stream, so
-        // planning / EXPLAIN stays cheap and the work is driven by the TaskContext.
+        // PK range searches use K only to retain the best matching positions.
+        // Cap them before reading data files. Ordinary ANN search also uses K
+        // to select candidates, so it must keep the function's original limit.
+        let mut params = self.params.clone();
+        if params.range.is_some() && !self.inner.table().schema().primary_keys().is_empty() {
+            if let Some(fetch) = limit {
+                params.limit = Some(params.limit.map_or(fetch, |k| k.min(fetch)));
+            }
+        }
+
+        // The score is attached after ranking and is never read from storage.
+        let projection = projection.cloned().map(|mut columns| {
+            if params.range.is_some() {
+                columns.retain(|&i| i < self.inner.schema().fields().len());
+            }
+            columns
+        });
         let mut exec = VectorSearchExec::new(
             self.inner.table().clone(),
             self.column_name.clone(),
             self.query_vector.clone(),
-            self.limit,
+            params,
             limit,
-            projection.cloned(),
+            projection,
             projected_schema,
         );
         if !predicates.is_empty() {
@@ -430,17 +467,14 @@ impl TableProvider for VectorSearchTableProvider {
     }
 }
 
-/// Execution-time plan for `vector_search`: runs the ANN search, reads the matching
-/// rows, and gathers them into best-first relevance order when its stream is polled,
-/// so planning (and `EXPLAIN`) stays cheap and the work runs under DataFusion's
-/// `TaskContext`.
+/// Search when the stream is polled so planning and `EXPLAIN` stay cheap.
+/// Top-K restores relevance order. A range without K can emit rows in file order.
 #[derive(Debug, Clone)]
 struct VectorSearchExec {
     table: Table,
     column_name: String,
     query_vector: VectorQuery,
-    /// The table function's own top-k — drives the ANN search width; never reduced.
-    search_limit: usize,
+    params: VectorSearchParams,
     /// The outer DataFusion `LIMIT`, applied by truncating the ranked result.
     output_limit: Option<usize>,
     projection: Option<Vec<usize>>,
@@ -454,7 +488,7 @@ impl VectorSearchExec {
         table: Table,
         column_name: String,
         query_vector: VectorQuery,
-        search_limit: usize,
+        params: VectorSearchParams,
         output_limit: Option<usize>,
         projection: Option<Vec<usize>>,
         output_schema: ArrowSchemaRef,
@@ -469,7 +503,7 @@ impl VectorSearchExec {
             table,
             column_name,
             query_vector,
-            search_limit,
+            params,
             output_limit,
             projection,
             output_schema,
@@ -483,20 +517,26 @@ impl VectorSearchExec {
         self
     }
 
-    async fn compute_batch(&self) -> DFResult<RecordBatch> {
+    async fn search(
+        &self,
+        batch_size: usize,
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
         let snapshot = await_with_runtime(self.table.resolve_read_snapshot())
             .await
             .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
         let search_table = self.table.copy_with_pinned_snapshot(snapshot.as_ref());
 
-        // Best-first row-ids from the index, searched at the full top-k so the ANN
-        // recall is unchanged (data-evolution / global-index path; PK-vector tables are
-        // unsupported here, as before).
-        let mut search_result = await_with_runtime(async {
+        let result = await_with_runtime(async {
             let mut builder = search_table.new_vector_search_builder();
             builder
                 .with_vector_column(&self.column_name)
-                .with_limit(self.search_limit);
+                .with_options(self.params.options.clone().into_iter().collect());
+            if let Some(limit) = self.params.limit {
+                builder.with_limit(limit);
+            }
+            if let Some(range) = self.params.range {
+                builder.with_distance_range(range);
+            }
             match &self.query_vector {
                 VectorQuery::Single(vector) => builder.with_query_vector(vector.clone()),
                 VectorQuery::Matrix(vectors) => builder.with_multi_vector(vectors.clone()),
@@ -504,18 +544,41 @@ impl VectorSearchExec {
             if let Some(filter) = &self.filter {
                 builder.with_filter(filter.clone());
             }
-            builder
-                .execute()
-                .await
-                .map_err(to_datafusion_error)?
-                .into_row_ids()
-                .map_err(to_datafusion_error)
+            builder.execute().await.map_err(to_datafusion_error)
         })
         .await?;
 
-        if search_result.is_empty() {
-            return Ok(RecordBatch::new_empty(self.output_schema.clone()));
+        if result.is_empty() {
+            return Ok(stream::empty().boxed());
         }
+        // A pushed LIMIT can truncate ranked row IDs before planning the read.
+        if self.params.limit.is_none() && self.output_limit.is_none() {
+            return read_range_hits(
+                &search_table,
+                result,
+                self.output_schema.clone(),
+                batch_size,
+            )
+            .await;
+        }
+        let batch = self.read_top_k(&search_table, result).await?;
+        Ok(stream::iter([Ok(batch)]).boxed())
+    }
+
+    async fn read_top_k(
+        &self,
+        search_table: &Table,
+        result: GlobalIndexResult,
+    ) -> DFResult<RecordBatch> {
+        if result.positions().is_ok() {
+            let batch =
+                await_with_runtime(read_position_hits(&result, &self.output_schema)).await?;
+            return Ok(match self.output_limit {
+                Some(limit) if limit < batch.num_rows() => batch.slice(0, limit),
+                _ => batch,
+            });
+        }
+        let mut search_result = result.into_row_ids().map_err(to_datafusion_error)?;
 
         // Apply the outer LIMIT by truncating the ranked result *before* reading, so a
         // large top-k with a small outer LIMIT only reads/materializes the rows it can
@@ -529,7 +592,7 @@ impl VectorSearchExec {
 
         // Read the projected columns (+ internal `_ROW_ID`); the row-range scan yields
         // file order, realigned to relevance rank below.
-        let read_fields = projected_read_fields(&search_table, self.projection.as_ref())?;
+        let read_fields = projected_read_fields(search_table, self.projection.as_ref())?;
         let row_ranges = search_result.to_row_ranges().map_err(to_datafusion_error)?;
         let batches = await_with_runtime(async {
             let mut read_builder = search_table.new_read_builder();
@@ -551,7 +614,12 @@ impl VectorSearchExec {
         .await?;
 
         // Realign file-order rows to best-first rank and drop `_ROW_ID`.
-        gather_rows_by_rank(&batches, &search_result.row_ids, &self.output_schema)
+        gather_rows_by_rank(
+            &batches,
+            &search_result.row_ids,
+            self.params.range.map(|_| search_result.scores.as_slice()),
+            &self.output_schema,
+        )
     }
 }
 
@@ -560,7 +628,7 @@ impl DisplayAs for VectorSearchExec {
         write!(
             f,
             "VectorSearchExec: column={}, search_limit={}, output_limit={:?}, filter={:?}",
-            self.column_name, self.search_limit, self.output_limit, self.filter
+            self.column_name, self.params, self.output_limit, self.filter
         )
     }
 }
@@ -609,7 +677,7 @@ impl ExecutionPlan for VectorSearchExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         if partition != 0 {
             return internal_err!(
@@ -617,7 +685,8 @@ impl ExecutionPlan for VectorSearchExec {
             );
         }
         let exec = self.clone();
-        let stream = stream::once(async move { exec.compute_batch().await });
+        let batch_size = context.session_config().batch_size().max(1);
+        let stream = stream::once(async move { exec.search(batch_size).await }).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
             Box::pin(stream),
@@ -667,12 +736,140 @@ fn projected_read_fields(
     Ok(read_fields)
 }
 
+/// Without a ranking requirement, let the core attach scores to each split.
+/// It still retains the matching IDs or positions, but projected rows can flow
+/// to DataFusion without buffering and reordering the entire result.
+pub(crate) async fn read_range_hits(
+    table: &Table,
+    result: GlobalIndexResult,
+    schema: ArrowSchemaRef,
+    batch_size: usize,
+) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
+    let fields: Vec<_> = datafusion_read_fields(table)
+        .into_iter()
+        .filter(|field| schema.column_with_name(field.name()).is_some())
+        .collect();
+    // COUNT(*) and score-only PK queries need no data files.
+    if fields.is_empty() && result.positions().is_ok() {
+        let len = result.positions().map_err(to_datafusion_error)?.len();
+        return Ok(stream::iter((0..len).step_by(batch_size))
+            .map(move |start| {
+                let positions = result.positions().map_err(to_datafusion_error)?;
+                position_scores(
+                    &positions[start..len.min(start.saturating_add(batch_size))],
+                    &schema,
+                )
+            })
+            .boxed());
+    }
+    let scan = table
+        .new_read_builder()
+        .with_read_type(fields.clone())
+        .new_scan()
+        .with_global_index_result(result)
+        .map_err(to_datafusion_error)?;
+    let plan = await_with_runtime(scan.plan())
+        .await
+        .map_err(to_datafusion_error)?;
+    let table = table.clone();
+    let batches = stream::iter(plan.into_splits())
+        .map(move |split| {
+            table
+                .new_read_builder()
+                .with_read_type(fields.clone())
+                .new_read()?
+                .to_arrow_with_index_score(&split, SEARCH_SCORE_COLUMN)
+        })
+        .try_flatten();
+    Ok(stream::try_unfold(batches, move |mut batches| {
+        let schema = schema.clone();
+        async move {
+            let Some(batch) = await_with_runtime(batches.try_next())
+                .await
+                .map_err(to_datafusion_error)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((project_search_batch(batch, &schema)?, batches)))
+        }
+    })
+    .boxed())
+}
+
+pub(crate) fn project_search_batch(
+    batch: RecordBatch,
+    schema: &ArrowSchemaRef,
+) -> DFResult<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let column = batch.column(batch.schema().index_of(field.name())?);
+            cast(column, field.data_type())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
+}
+
+fn position_scores(
+    positions: &[paimon::table::PrimaryKeySearchPosition],
+    schema: &ArrowSchemaRef,
+) -> DFResult<RecordBatch> {
+    let columns: Vec<ArrayRef> = if schema.fields().is_empty() {
+        vec![]
+    } else {
+        vec![Arc::new(Float32Array::from_iter_values(
+            positions.iter().map(|p| p.score),
+        ))]
+    };
+    let options = RecordBatchOptions::new().with_row_count(Some(positions.len()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
+}
+
+/// PK results carry file-local positions. The core reader resolves these on
+/// the search snapshot, restores rank order and appends the score column.
+pub(crate) async fn read_position_hits(
+    result: &GlobalIndexResult,
+    schema: &ArrowSchemaRef,
+) -> DFResult<RecordBatch> {
+    let projection = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .filter(|&name| name != SEARCH_SCORE_COLUMN)
+        .collect::<Vec<_>>();
+    if projection.is_empty() {
+        return position_scores(result.positions().map_err(to_datafusion_error)?, schema);
+    }
+    let mut stream = result
+        .new_read_builder()
+        .with_projection(&projection)
+        .read()
+        .await
+        .map_err(to_datafusion_error)?;
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.try_next().await.map_err(to_datafusion_error)? {
+        batches.push(project_search_batch(batch, schema)?);
+    }
+    Ok(arrow_select::concat::concat_batches(schema, &batches)?)
+}
+
 /// Gather the file-order `batches` into `ranked_row_ids` order (rank == slice index),
 /// producing `output_schema` (which excludes `_ROW_ID`). A permutation driven by the
 /// index's existing ranking, not a re-sort.
 fn gather_rows_by_rank(
     batches: &[RecordBatch],
     ranked_row_ids: &[u64],
+    scores: Option<&[f32]>,
     output_schema: &ArrowSchemaRef,
 ) -> DFResult<RecordBatch> {
     let input_schema = batches.first().map(|batch| batch.schema()).ok_or_else(|| {
@@ -721,6 +918,11 @@ fn gather_rows_by_rank(
         .fields()
         .iter()
         .map(|field| -> DFResult<ArrayRef> {
+            if let Some(scores) = scores.filter(|_| field.name() == SEARCH_SCORE_COLUMN) {
+                return Ok(Arc::new(Float32Array::from_iter_values(
+                    scores.iter().copied(),
+                )));
+            }
             let index = combined.schema().index_of(field.name()).map_err(|_| {
                 DataFusionError::Internal(format!(
                     "vector_search: materialized rows are missing expected column '{}'",
@@ -792,13 +994,18 @@ mod tests {
             table,
             "embedding".into(),
             VectorQuery::Single(vec![1.0]),
-            1,
+            VectorSearchParams {
+                limit: Some(1),
+                ..Default::default()
+            },
             None,
             None,
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
         );
-        let batch = futures::executor::block_on(exec.compute_batch()).unwrap();
-        assert_eq!(batch.num_rows(), 0);
+        let mut batches = futures::executor::block_on(exec.search(1)).unwrap();
+        assert!(futures::executor::block_on(batches.try_next())
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

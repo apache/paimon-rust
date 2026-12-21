@@ -3135,15 +3135,16 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, k[, options])
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
-| `limit` | INT | Maximum number of results (top-k) |
+| `query_vector` | ARRAY or STRING | Constant numeric array, JSON vector, or a vector column in a lateral join. MaxSim also accepts a rectangular query matrix without distance bounds. |
+| `k` | INT | Constant non-negative integer. A positive value selects up to `k` matches per query. Zero returns all matches within a distance range. |
+| `options` | MAP or STRING | Optional constant DataFusion map or semicolon-separated `key=value` string. Can contain distance bounds, search options, or both. |
 
 The same query can pass its vector as a SQL array or JSON string.
 
@@ -3152,9 +3153,81 @@ SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
-The function performs ANN search across all matching vector index files for the
-target column, merges results, and returns the top-k rows ordered by relevance
-score. If no matching index is found, an empty result is returned.
+Without distance bounds, `vector_search` requires a positive `k`. It searches
+the matching vector indexes and merges the results by relevance. Passing
+search options alone keeps the original four-argument output schema.
+
+```sql
+SELECT * FROM vector_search(
+    'paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10, 'ivf.nprobe=32'
+);
+```
+
+### Distance range search
+
+On primary-key (PK) and Data Evolution (DE) tables, pass `min_distance`,
+`max_distance`, or both in the fifth argument of `vector_search`. Each bound
+must be finite and is inclusive. Range queries accept one vector per query
+row and expose `__paimon_search_score` alongside the table columns.
+
+- Set `k = 0` to return every match. This requires at least one distance
+  bound. The result order is unspecified unless you use `ORDER BY`. An outer
+  SQL `LIMIT 0` returns no rows.
+- Set `k > 0` to select the top `k` matches after applying the distance bounds.
+
+For a squared L2 index with distances 0, 1, 4 and 9, the first query matches
+the rows at distances 1, 4 and 9. The second selects the two nearest matches
+at distances 1 and 4.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', [0, 0], 0,
+    map(['min_distance', 'max_distance'], [1, 9])
+)
+ORDER BY __paimon_search_score DESC, id;
+
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', [0, 0], 2,
+    'min_distance=1;max_distance=9'
+);
+```
+
+Distances use squared L2, cosine distance (1 minus cosine similarity), or negative
+inner product, according to the metric. Bounds apply to distances before
+conversion to scores.
+
+For all three metrics, range queries compute distances on unindexed rows
+using the same float32 calculations as IVF-Flat. They compare these
+distances with the supplied float64 bounds for both zero and positive `k`.
+For Top-K, DE selects the highest float32 scores and breaks ties by smaller row ID.
+PK selects the smallest distances, so it can distinguish distances that
+round to the same score.
+
+A lateral join searches once per input vector and keeps each query's scores
+separate. This example combines a distance bound with a search option.
+
+```sql
+SELECT q.id AS query_id, r.id AS result_id, r.__paimon_search_score
+FROM queries q
+CROSS JOIN LATERAL vector_search(
+    'items', 'embedding', q.embedding, 0,
+    'max_distance=9;vector-index.search-mode=detail'
+) AS r;
+```
+
+With `k = 0`, DataFusion reads matching rows in batches. The Rust search
+engine first collects matching row IDs or file positions and their scores,
+so memory use can grow with the number of matches. Use a positive `k` to
+bound the result size.
+When DataFusion pushes a SQL `LIMIT` into a PK range scan, the search keeps
+only the positions needed for that limit and any `OFFSET`, capped by `k` if
+positive. An outer sort can require all matches.
+
+Range search uses detail mode by default, including eligible unindexed rows.
+PK searches use compacted files. Explicit search widths can reduce recall,
+and quantized indexes use estimated distances.
 
 ### Centroid Sharding
 
@@ -3378,6 +3451,9 @@ smallest factor that provides the desired recall.
 
 ### Exact Cosine Scoring in Rust and Java
 
+This comparison covers Top-K queries without distance bounds. For queries
+with bounds, see [Distance range search](#distance-range-search).
+
 For the cosine metric on Data Evolution tables, exact raw scans and reranking
 rank by similarity. Rust accumulates the dot product in wider precision. Java
 can accumulate it in `float`, where cancellation can change scores and the
@@ -3406,7 +3482,7 @@ CROSS JOIN LATERAL vector_search(
 ORDER BY query_id, result_id;
 ```
 
-The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. The lateral form returns the left row joined with the top-k matching rows from the target Paimon table for that row's query vector.
+The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. Each left row joins with up to `k` matches, or all matches in the [distance range](#distance-range-search) when `k = 0`.
 
 Fully translatable target-table predicates are also applied before each lateral
 Top-K:
