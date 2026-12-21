@@ -1796,8 +1796,11 @@ mod vector_search_tests {
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
     use datafusion::physical_plan::ExecutionPlanProperties;
+    use datafusion::prelude::DataFrame;
     use paimon::catalog::Identifier;
-    use paimon::spec::{ArrayType, DataType, FloatType, IntType, Schema, VarCharType};
+    use paimon::spec::{
+        ArrayType, DataType, FloatType, IntType, PredicateBuilder, Schema, VarCharType,
+    };
     use paimon::table::BranchManager;
     use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
     use paimon_datafusion::{register_vector_search, SQLContext};
@@ -2450,44 +2453,287 @@ mod vector_search_tests {
         assert_eq!(extract_ids_in_order(&batches), [1]);
     }
 
+    fn lateral_node_with_residual_match(df: &DataFrame) -> String {
+        let plan = df
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        let (above, lateral) = plan.split_once("LateralVectorSearch:").unwrap();
+        assert!(
+            above
+                .lines()
+                .any(|line| line.trim_start().starts_with("Filter:") && line.contains("match_")),
+            "{plan}"
+        );
+        lateral.lines().next().unwrap().to_owned()
+    }
+
+    fn assert_lateral_match_plan(df: &DataFrame, pushed: bool) {
+        let node = lateral_node_with_residual_match(df);
+        if pushed {
+            assert_eq!(node.matches("op: Match").count(), 1, "{node}");
+        } else {
+            assert!(node.contains("filter=None"), "{node}");
+        }
+    }
+
     #[tokio::test]
     async fn test_centroid_full_text_filters_sql_top_k_and_changes_fields() {
         let (ctx, _catalog, _tmp) = create_empty_vector_search_context().await;
         for sql in [
             r#"CREATE TABLE paimon.default.centroid_text (
-                id INT, embedding FLOAT[], content STRING, tag STRING)
+                id INT, embedding FLOAT[], content STRING, tag STRING, other INT)
                 WITH ('bucket'='-1', 'row-tracking.enabled'='true',
                 'data-evolution.enabled'='true', 'global-index.enabled'='true',
+                'scalar-index.prefilter.search-mode'='full',
                 'vector-index.post-filter.candidates-factor'='1',
                 'fields.tag.index-options'='{"tokenizer":"raw"}')"#,
-            "INSERT INTO paimon.default.centroid_text (id, embedding, content, tag) VALUES
-                (0, [0.0, 0.0], 'lake', 'lake house'),
-                (1, [1.0, 0.0], NULL, 'lake'),
-                (2, [2.0, 0.0], 'lake storage', 'other')",
+            "INSERT INTO paimon.default.centroid_text (id, embedding, content, tag, other) VALUES
+                (0, [0.0, 0.0], 'lake', 'lake house', 10),
+                (1, [1.0, 0.0], NULL, 'lake', 20),
+                (2, [2.0, 0.0], 'lake storage', 'other', 30)",
             r#"CALL sys.create_global_index(table => 'default.centroid_text',
                 index_column => 'embedding', index_type => 'ivf-flat',
                 options => 'ivf-flat.sharding=centroid,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1,ivf-flat.dimension=2,ivf-flat.metric=l2',
                 extra_fields => '{"content":"full-text"}')"#,
             r#"CALL sys.add_global_index_fields('default.centroid_text', 'embedding',
                 'ivf-flat', '{"tag":"full-text","id":"bitmap"}')"#,
+            "CALL sys.create_global_index(table => 'default.centroid_text',
+             index_column => 'other', index_type => 'btree')",
+            r#"ALTER TABLE paimon.default.centroid_text SET TBLPROPERTIES (
+                'fields.other.global-index.btree.index-options'='{"btree-index.fallback-scan-max-size":"invalid"}')"#,
         ] {
             ctx.sql(sql).await.unwrap().collect().await.unwrap();
         }
+        let queries = build_vector_batch(vec![10], vec![vec![0.0, 0.0]]);
+        let table = MemTable::try_new(queries.schema(), vec![vec![queries]]).unwrap();
+        ctx.register_temp_table("paimon.default.queries", Arc::new(table))
+            .unwrap();
         for (filter, expected) in [
-            ("MATCH_ALL(content, 'storage lake') AND id = 2", 2),
-            ("MATCH_ANY(tag, 'lake') OR id = 2", 1),
-            ("MATCH_ANY(content, 'missing storage')", 2),
+            ("MATCH_ALL(r.content, 'storage lake')", 2),
+            ("MATCH_ALL(r.content, 'storage lake') AND r.id = 2", 2),
+            ("MATCH_ANY(r.tag, 'lake') OR r.id = 2", 1),
+            ("MATCH_ANY(r.content, 'missing storage')", 2),
+            (
+                "MATCH_ANY(r.content, 'storage') AND MATCH_ANY(r.content, 'storage')",
+                2,
+            ),
         ] {
             let sql = format!(
-                "SELECT id FROM vector_search('paimon.default.centroid_text',
-                'embedding', '[0.0, 0.0]', 1) WHERE {filter}"
+                "SELECT r.id FROM vector_search('paimon.default.centroid_text',
+                'embedding', '[0.0, 0.0]', 1) AS r WHERE {filter}"
             );
             let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(extract_ids_in_order(&batches), [expected], "{sql}");
+
+            let sql = format!(
+                "SELECT r.id FROM paimon.default.queries q
+                 CROSS JOIN LATERAL vector_search('paimon.default.centroid_text',
+                 'embedding', q.embedding, 1) AS r WHERE {filter}"
+            );
+            let df = ctx.sql(&sql).await.unwrap();
+            assert_lateral_match_plan(&df, true);
+            let batches = df.collect().await.unwrap();
             assert_eq!(extract_ids_in_order(&batches), [expected], "{sql}");
         }
         ctx.sql(r#"CALL sys.drop_global_index_fields(table => 'default.centroid_text',
             index_column => 'embedding', index_type => 'ivf-flat', extra_fields => '{"tag":"full-text"}')"#)
             .await.unwrap().collect().await.unwrap();
+    }
+
+    async fn lateral_text_context() -> (SQLContext, Arc<FileSystemCatalog>, tempfile::TempDir) {
+        let (ctx, catalog, tmp) = create_empty_vector_search_context().await;
+        for sql in [
+            r#"CREATE TABLE paimon.default.docs (
+                id INT, embedding FLOAT[], content STRING, tag CHAR(3), term STRING)
+                WITH ('bucket'='-1', 'row-tracking.enabled'='true',
+                'data-evolution.enabled'='true', 'global-index.enabled'='true',
+                'vector-index.post-filter.candidates-factor'='1',
+                'fields.tag.index-options'='{"tokenizer":"raw"}')"#,
+            "INSERT INTO paimon.default.docs (id, embedding, content, tag, term) VALUES
+             (0, [0.0, 0.0], 'lake', 'a', 'storage'),
+             (1, [1.0, 0.0], 'lake storage', 'b', 'storage'),
+             (2, [2.0, 0.0], 'storage', 'c', 'lake')",
+            "CALL sys.create_global_index(table => 'default.docs',
+             index_column => 'embedding', index_type => 'ivf-flat',
+             options => 'ivf-flat.nlist=1,ivf-flat.dimension=2,ivf-flat.metric=l2')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        (ctx, catalog, tmp)
+    }
+
+    #[tokio::test]
+    async fn test_lateral_vector_search_full_text_index_across_batches() {
+        let (ctx, catalog, _tmp) = lateral_text_context().await;
+        let first = build_vector_batch(vec![10, 20], vec![vec![0.0, 0.0], vec![2.0, 0.0]]);
+        let second = build_vector_batch(vec![30], vec![vec![0.0, 0.0]]);
+        let table = MemTable::try_new(first.schema(), vec![vec![first, second]]).unwrap();
+        ctx.register_temp_table("paimon.default.queries", Arc::new(table))
+            .unwrap();
+        let sql = "SELECT q.id AS query_id, r.id AS result_id FROM paimon.default.queries q
+                   CROSS JOIN LATERAL vector_search('docs', 'embedding', q.embedding, 1) AS r
+                   WHERE MATCH_ANY(r.content, 'storage')";
+        // With one candidate per query, post-filtering cannot reach the second nearest row.
+        let df = ctx.sql(sql).await.unwrap();
+        assert_lateral_match_plan(&df, true);
+        assert_eq!(
+            extract_query_result_ids(&df.collect().await.unwrap()),
+            [(20, 2)]
+        );
+
+        let expected = [(10, 1), (20, 2), (30, 1)];
+        ctx.sql(
+            "ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+             'vector-index.post-filter.candidates-factor'='3')",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(extract_query_result_ids(&batches), expected);
+
+        for statement in [
+            "ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+             'vector-index.post-filter.candidates-factor'='1')",
+            "CALL sys.create_global_index(table => 'default.docs',
+             index_column => 'content', index_type => 'full-text')",
+            "CALL sys.create_global_index(table => 'default.docs',
+             index_column => 'term', index_type => 'btree')",
+            r#"ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+                'fields.term.global-index.btree.index-options'='{"btree-index.fallback-scan-max-size":"invalid"}')"#,
+        ] {
+            ctx.sql(statement).await.unwrap().collect().await.unwrap();
+        }
+        let docs = catalog
+            .get_table(&Identifier::new("default", "docs"))
+            .await
+            .unwrap();
+        let filter = PredicateBuilder::new(docs.schema().fields())
+            .match_any("content", "storage")
+            .unwrap();
+        assert!(docs
+            .try_prepare_indexed_vector_search_filter(filter)
+            .await
+            .unwrap()
+            .is_some());
+        let regular = "SELECT r.id FROM vector_search('docs', 'embedding', '[0.0, 0.0]', 1) AS r
+                       WHERE MATCH_ANY(r.content, 'storage')";
+        for mode in ["full", "detail", "fast"] {
+            let alter = format!(
+                "ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+                 'scalar-index.prefilter.search-mode'='{mode}')"
+            );
+            ctx.sql(&alter).await.unwrap().collect().await.unwrap();
+            assert_eq!(search_ids(&ctx, regular).await.unwrap(), [1], "{mode}");
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(extract_query_result_ids(&batches), expected, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vector_search_mixed_full_text_tokenizers() {
+        let (ctx, _catalog, _tmp) = create_empty_vector_search_context().await;
+        let build_text = "CALL sys.create_global_index(table => 'default.docs',
+                          index_column => 'content', index_type => 'full-text')";
+        for sql in [
+            r#"CREATE TABLE paimon.default.docs (id INT, embedding FLOAT[], content STRING)
+               WITH ('bucket'='-1', 'row-tracking.enabled'='true',
+               'data-evolution.enabled'='true', 'global-index.enabled'='true',
+               'vector-index.post-filter.candidates-factor'='1',
+               'fields.content.index-options'='{"tokenizer":"raw"}')"#,
+            "INSERT INTO paimon.default.docs (id, embedding, content) VALUES
+             (0, [1.0, 0.0], 'lake storage'), (1, [0.0, 0.0], 'other')",
+            build_text,
+            r#"ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+               'fields.content.index-options'='{"tokenizer":"jieba"}')"#,
+            "INSERT INTO paimon.default.docs (id, embedding, content) VALUES
+             (2, [2.0, 0.0], 'storage lake'), (3, [3.0, 0.0], 'other')",
+            build_text,
+            "CALL sys.create_global_index(table => 'default.docs',
+             index_column => 'embedding', index_type => 'ivf-flat',
+             options => 'ivf-flat.nlist=1,ivf-flat.dimension=2,ivf-flat.metric=l2')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let queries = build_vector_batch(vec![10], vec![vec![0.0, 0.0]]);
+        let table = MemTable::try_new(queries.schema(), vec![vec![queries]]).unwrap();
+        ctx.register_temp_table("paimon.default.queries", Arc::new(table))
+            .unwrap();
+        for (mode, expected) in [("full", 0), ("detail", 0), ("fast", 2)] {
+            let alter = format!(
+                "ALTER TABLE paimon.default.docs SET TBLPROPERTIES (
+                 'scalar-index.prefilter.search-mode'='{mode}')"
+            );
+            ctx.sql(&alter).await.unwrap().collect().await.unwrap();
+            for filter in [
+                "MATCH_ANY(r.content, 'missing storage')",
+                "MATCH_ALL(r.content, 'storage lake')",
+            ] {
+                for source in [
+                    "vector_search('docs', 'embedding', '[0.0, 0.0]', 1)",
+                    "paimon.default.queries q CROSS JOIN LATERAL
+                     vector_search('docs', 'embedding', q.embedding, 1)",
+                ] {
+                    let sql = format!("SELECT r.id FROM {source} AS r WHERE {filter}");
+                    let ids = search_ids(&ctx, &sql).await.unwrap();
+                    assert_eq!(ids, [expected], "{mode}: {sql}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lateral_vector_search_residual_text_matches() {
+        let (ctx, _catalog, _tmp) = lateral_text_context().await;
+        for (filter, expected) in [
+            ("MATCH_ANY(r.content, q.term)", vec![1]),
+            ("MATCH_ANY(r.tag, 'a  ')", vec![0]),
+            ("MATCH_ALL(r.tag, 'a')", vec![]),
+        ] {
+            let sql = format!(
+                "SELECT r.id FROM paimon.default.docs q
+                 CROSS JOIN LATERAL vector_search('docs', 'embedding', q.embedding, 1) AS r
+                 WHERE {filter}"
+            );
+            let df = ctx.sql(&sql).await.unwrap();
+            assert_lateral_match_plan(&df, false);
+            assert_eq!(extract_ids(&df.collect().await.unwrap()), expected, "{sql}");
+        }
+
+        for sql in [
+            "CREATE TABLE paimon.default.plain (id INT, embedding FLOAT[], content STRING)",
+            "CREATE TABLE paimon.default.protected (id INT, embedding FLOAT[], content STRING)
+             WITH ('row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                   'query-auth.enabled'='true')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        for (table, filter) in [
+            ("protected", "MATCH_ALL(r.content, 'lake')"),
+            ("plain", "MATCH_ALL(r.content, 'lake')"),
+            ("plain", "MATCH_ANY(r.content, 'lake') OR r.id = 2"),
+        ] {
+            let sql = format!(
+                "SELECT r.id FROM paimon.default.docs q
+                 CROSS JOIN LATERAL vector_search('{table}', 'embedding', q.embedding, 1) AS r
+                 WHERE {filter}"
+            );
+            assert_lateral_match_plan(&ctx.sql(&sql).await.unwrap(), false);
+        }
+
+        let sql = "SELECT r.id FROM paimon.default.docs q
+                   CROSS JOIN LATERAL vector_search('plain', 'embedding', q.embedding, 1) AS r
+                   WHERE r.id = 2 AND MATCH_ANY(r.content, 'lake')";
+        let node = lateral_node_with_residual_match(&ctx.sql(sql).await.unwrap());
+        assert!(
+            node.contains("op: Eq") && !node.contains("op: Match"),
+            "{node}"
+        );
     }
 
     #[tokio::test]
