@@ -100,6 +100,7 @@ pub use manifest_sidecar::{
 };
 mod manifest_common;
 pub use manifest_common::FileKind;
+pub(crate) use manifest_common::FileSource;
 mod manifest_entry;
 pub use manifest_entry::Identifier;
 pub use manifest_entry::ManifestEntry;

@@ -2019,6 +2019,7 @@ impl Schema {
         Self::validate_deletion_vectors(options)?;
         Self::validate_bucket_keys(options, fields, partition_keys, primary_keys)?;
         Self::validate_sequence_field(options, fields, partition_keys, primary_keys)?;
+        Self::validate_snapshot_sequence_ordering(options, primary_keys)?;
         Self::validate_pk_clustering_override(options, fields, primary_keys)?;
         Self::validate_read_batch_size(options)?;
         CoreOptions::new(options).validate_data_file_path_directory()?;
@@ -3019,6 +3020,44 @@ impl Schema {
             });
         }
 
+        Ok(())
+    }
+
+    /// Mirror Java `SchemaValidation#validateSnapshotSequenceOrdering`.
+    ///
+    /// Snapshot ordering stamps primary-key APPEND files at commit. A
+    /// user-defined `sequence.field` already overrides `_SEQUENCE_NUMBER` and
+    /// must not be mixed with it; the stamped values only remain well-defined
+    /// when automatic compaction/global-index work is skipped via
+    /// `write-only=true`. Dynamic option copies (`Table::copy_with_options`)
+    /// bypass schema validation, so compaction can still override `write-only`
+    /// at runtime.
+    fn validate_snapshot_sequence_ordering(
+        options: &HashMap<String, String>,
+        primary_keys: &[String],
+    ) -> crate::Result<()> {
+        let core = CoreOptions::new(options);
+        if !core.snapshot_sequence_ordering()? {
+            return Ok(());
+        }
+        if primary_keys.is_empty() {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Option 'sequence.snapshot-ordering' requires a table with primary keys."
+                    .to_string(),
+            });
+        }
+        if !core.sequence_fields().is_empty() {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Option 'sequence.snapshot-ordering' cannot be used together with 'sequence.field'."
+                    .to_string(),
+            });
+        }
+        if !core.write_only()? {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Option 'sequence.snapshot-ordering' requires 'write-only' = true."
+                    .to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -8926,6 +8965,111 @@ mod tests {
             matches!(err, crate::Error::ConfigInvalid { ref message }
                 if message.contains("FIRST_ROW")),
             "sequence.field with merge-engine=first-row should be rejected, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_create_schema_rejects_snapshot_ordering_without_primary_keys() {
+        assert_config_invalid(
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option("sequence.snapshot-ordering", "true")
+                .option("write-only", "true")
+                .build(),
+            "primary keys",
+        );
+    }
+
+    #[test]
+    fn test_create_schema_rejects_snapshot_ordering_with_sequence_field() {
+        assert_config_invalid(
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("sequence.snapshot-ordering", "true")
+                .option("write-only", "true")
+                .option("sequence.field", "ts")
+                .build(),
+            "sequence.field",
+        );
+    }
+
+    #[test]
+    fn test_create_schema_rejects_snapshot_ordering_without_write_only() {
+        for write_only in [None, Some("false")] {
+            let mut builder = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("sequence.snapshot-ordering", "true");
+            if let Some(write_only) = write_only {
+                builder = builder.option("write-only", write_only);
+            }
+            assert_config_invalid(builder.build(), "write-only");
+        }
+    }
+
+    #[test]
+    fn test_create_schema_rejects_invalid_snapshot_ordering_boolean() {
+        assert_config_invalid(
+            Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("sequence.snapshot-ordering", "yes")
+                .option("write-only", "true")
+                .build(),
+            "must be true or false",
+        );
+    }
+
+    #[test]
+    fn test_snapshot_ordering_accepts_pk_with_write_only_and_dynamic_override() {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("sequence.snapshot-ordering", "true")
+            .option("write-only", "true")
+            .build()
+            .unwrap();
+        // Dynamic copies bypass schema validation, so compaction can still
+        // override `write-only` at runtime.
+        let copied = TableSchema::new(0, &schema).copy_with_options(HashMap::from([(
+            "write-only".to_string(),
+            "false".to_string(),
+        )]));
+        assert_eq!(
+            copied.options().get("write-only").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            copied
+                .options()
+                .get("sequence.snapshot-ordering")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn test_alter_rejects_enabling_snapshot_ordering_without_primary_keys() {
+        let table_schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option("write-only", "true")
+                .build()
+                .unwrap(),
+        );
+        let error = table_schema
+            .apply_changes(vec![crate::spec::SchemaChange::set_option(
+                "sequence.snapshot-ordering".to_string(),
+                "true".to_string(),
+            )])
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::Error::ConfigInvalid { ref message }
+                if message.contains("primary keys")),
+            "altering a non-PK table to snapshot ordering should be rejected, got {error:?}"
         );
     }
 
