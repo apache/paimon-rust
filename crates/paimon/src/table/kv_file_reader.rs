@@ -1984,6 +1984,253 @@ mod tests {
     /// makes this also catch planners that incorrectly separate overlapping
     /// files into independent raw splits.
     #[tokio::test]
+    async fn snapshot_ordering_uses_append_stamp_and_preserves_compacted_sequences() {
+        let io = test_file_io();
+        let path = "memory:/snapshot_ordering";
+        setup_dirs(&io, path).await;
+        let table = pk_table(&io, path, &[]);
+        let mut files = Vec::new();
+        // Two independent writers. The first writer's last row has physical
+        // sequence 2, while the later writer's only row has sequence 0.
+        for (stamp, batch) in [
+            (
+                1,
+                int_batch(vec![7, 8, 1], vec![Some(7), Some(8), Some(10)]),
+            ),
+            (2, int_batch(vec![1], vec![Some(20)])),
+        ] {
+            let mut writer = TableWrite::new(&table, "writer".to_string()).unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            let mut messages = writer.prepare_commit().await.unwrap();
+            let mut file = messages.remove(0).new_files.remove(0);
+            // Java stamps both bounds at commit, leaving the rows untouched.
+            file.min_sequence_number = stamp;
+            file.max_sequence_number = stamp;
+            files.push(file);
+        }
+        let ordered = table.copy_with_options(HashMap::from([(
+            "sequence.snapshot-ordering".to_string(),
+            "true".to_string(),
+        )]));
+        async fn read(table: &Table, files: Vec<DataFileMeta>) -> crate::Result<Vec<i32>> {
+            let split = DataSplitBuilder::new()
+                .with_snapshot(2)
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path("memory:/snapshot_ordering/bucket-0".to_string())
+                .with_raw_convertible(false)
+                .with_total_buckets(1)
+                .with_data_files(files)
+                .build()?;
+            let batches = table
+                .new_read_builder()
+                .new_read()?
+                .to_arrow(&[split])?
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok(int_column(&batches, "value"))
+        }
+        assert_eq!(read(&table, files.clone()).await.unwrap(), vec![10, 7, 8]);
+        assert_eq!(read(&ordered, files.clone()).await.unwrap(), vec![20, 7, 8]);
+        files[1].file_source = Some(1); // COMPACT retains physical sequence 0.
+        assert_eq!(read(&ordered, files.clone()).await.unwrap(), vec![10, 7, 8]);
+        files[1].file_source = None;
+        assert!(read(&ordered, files)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("file_source"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_ordering_raw_convertible_split_overrides_sequence_consistently() {
+        let io = test_file_io();
+        let path = "memory:/snapshot_ordering_raw";
+        setup_dirs(&io, path).await;
+        let ordered = pk_table(&io, path, &[("sequence.snapshot-ordering", "true")]);
+        let plain = pk_table(&io, path, &[]);
+
+        let mut writer = TableWrite::new(&ordered, "writer".to_string()).unwrap();
+        writer
+            .write_arrow_batch(&int_batch(vec![7, 8], vec![Some(10), Some(20)]))
+            .await
+            .unwrap();
+        let mut messages = writer.prepare_commit().await.unwrap();
+        let mut file = messages.remove(0).new_files.remove(0);
+        assert_eq!(file.row_count, 2);
+        // Rows keep physical sequences [0, 1] while the commit stamps the
+        // logical snapshot id 1.
+        file.min_sequence_number = 1;
+        file.max_sequence_number = 1;
+
+        let split_for = |file: DataFileMeta| {
+            DataSplitBuilder::new()
+                .with_snapshot(2)
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path(format!("{path}/bucket-0"))
+                .with_raw_convertible(true)
+                .with_total_buckets(1)
+                .with_data_files(vec![file])
+                .build()
+                .unwrap()
+        };
+        let split = split_for(file.clone());
+
+        let predicate_fields = {
+            let mut fields = ordered.schema().fields().to_vec();
+            fields.push(DataField::new(
+                SEQUENCE_NUMBER_FIELD_ID,
+                SEQUENCE_NUMBER_FIELD_NAME.to_string(),
+                DataType::BigInt(BigIntType::new()),
+            ));
+            fields
+        };
+        let pb = PredicateBuilder::new(&predicate_fields);
+        let seq_eq = |value: i64| {
+            pb.equal(SEQUENCE_NUMBER_FIELD_NAME, Datum::Long(value))
+                .unwrap()
+        };
+
+        async fn read_split(
+            table: &Table,
+            split: &DataSplit,
+            projection: Option<&[&str]>,
+            filter: Option<Predicate>,
+        ) -> Vec<RecordBatch> {
+            let mut builder = table.new_read_builder();
+            if let Some(columns) = projection {
+                builder.with_projection(columns).unwrap();
+            }
+            if let Some(filter) = filter {
+                builder.with_filter(filter);
+            }
+            builder
+                .new_read()
+                .unwrap()
+                .to_arrow(std::slice::from_ref(split))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        }
+        fn i64_column(batches: &[RecordBatch], name: &str) -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let index = batch.schema().index_of(name).unwrap();
+                    let array = batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    (0..array.len()).map(|i| array.value(i)).collect::<Vec<_>>()
+                })
+                .collect()
+        }
+        fn row_count(batches: &[RecordBatch]) -> usize {
+            batches.iter().map(RecordBatch::num_rows).sum()
+        }
+
+        // Sanity check: without snapshot ordering the raw file exposes the
+        // stale physical sequences [0, 1].
+        let physical = read_split(&plain, &split, Some(&["_SEQUENCE_NUMBER"]), None).await;
+        assert_eq!(
+            i64_column(&physical, SEQUENCE_NUMBER_FIELD_NAME),
+            vec![0, 1]
+        );
+
+        // Projection of the overridden sequence returns the stamp for both rows.
+        let projected = read_split(&ordered, &split, Some(&["id", "_SEQUENCE_NUMBER"]), None).await;
+        assert_eq!(
+            i64_column(&projected, SEQUENCE_NUMBER_FIELD_NAME),
+            vec![1, 1]
+        );
+
+        for (filter, expected_ids) in [
+            (seq_eq(1), vec![7, 8]),
+            (seq_eq(0), vec![]),
+            (
+                Predicate::and(vec![pb.equal("id", Datum::Int(7)).unwrap(), seq_eq(1)]),
+                vec![7],
+            ),
+            (
+                Predicate::and(vec![pb.equal("id", Datum::Int(7)).unwrap(), seq_eq(0)]),
+                vec![],
+            ),
+            (
+                Predicate::or(vec![pb.equal("id", Datum::Int(7)).unwrap(), seq_eq(1)]),
+                vec![7, 8],
+            ),
+            (
+                Predicate::or(vec![pb.equal("id", Datum::Int(7)).unwrap(), seq_eq(0)]),
+                vec![7],
+            ),
+            (Predicate::Not(Box::new(seq_eq(0))), vec![7, 8]),
+            (Predicate::Not(Box::new(seq_eq(1))), vec![]),
+            (
+                pb.is_in(
+                    SEQUENCE_NUMBER_FIELD_NAME,
+                    vec![Datum::Long(1), Datum::Long(2)],
+                )
+                .unwrap(),
+                vec![7, 8],
+            ),
+            (
+                pb.between(SEQUENCE_NUMBER_FIELD_NAME, Datum::Long(1), Datum::Long(2))
+                    .unwrap(),
+                vec![7, 8],
+            ),
+            (
+                pb.is_not_null(SEQUENCE_NUMBER_FIELD_NAME).unwrap(),
+                vec![7, 8],
+            ),
+            (pb.is_null(SEQUENCE_NUMBER_FIELD_NAME).unwrap(), vec![]),
+        ] {
+            let batches = read_split(&ordered, &split, Some(&["id"]), Some(filter.clone())).await;
+            assert_eq!(
+                int_column(&batches, "id"),
+                expected_ids,
+                "filter {filter:?}"
+            );
+        }
+
+        // Filtering on a sequence that is not projected out.
+        let filtered = read_split(&ordered, &split, Some(&["value"]), Some(seq_eq(1))).await;
+        assert_eq!(int_column(&filtered, "value"), vec![10, 20]);
+        let filtered = read_split(&ordered, &split, Some(&["value"]), Some(seq_eq(0))).await;
+        assert_eq!(row_count(&filtered), 0);
+
+        // Projecting only `_SEQUENCE_NUMBER` reads no physical data column but
+        // still preserves the row count for synthesis.
+        let only_sequence = read_split(&ordered, &split, Some(&["_SEQUENCE_NUMBER"]), None).await;
+        assert_eq!(
+            i64_column(&only_sequence, SEQUENCE_NUMBER_FIELD_NAME),
+            vec![1, 1]
+        );
+        let only_sequence_filtered = read_split(
+            &ordered,
+            &split,
+            Some(&["_SEQUENCE_NUMBER"]),
+            Some(seq_eq(1)),
+        )
+        .await;
+        assert_eq!(
+            i64_column(&only_sequence_filtered, SEQUENCE_NUMBER_FIELD_NAME),
+            vec![1, 1]
+        );
+
+        // A COMPACT file retains its per-row physical sequences.
+        let mut compact = file;
+        compact.file_source = Some(crate::spec::FileSource::Compact as i32);
+        let compact_split = split_for(compact);
+        let seq0 = read_split(&ordered, &compact_split, Some(&["id"]), Some(seq_eq(0))).await;
+        assert_eq!(int_column(&seq0, "id"), vec![7]);
+        let seq1 = read_split(&ordered, &compact_split, Some(&["id"]), Some(seq_eq(1))).await;
+        assert_eq!(int_column(&seq1, "id"), vec![8]);
+    }
+
+    #[tokio::test]
     async fn dv_merge_on_read_exposes_and_merges_level_zero_files() {
         let file_io = test_file_io();
         let table_path = "memory:/dv_merge_on_read_level_zero";
