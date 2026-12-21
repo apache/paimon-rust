@@ -582,7 +582,8 @@ async fn bitmap_candidates_keep_exact_btree_hits_in_full_text_filters() {
     append(0, vec![0.0, 1.0]).await;
     index(&table, "bitmap", "f").await;
     append(2, vec![2.0, 3.0]).await;
-    index(&table, "btree", "f").await;
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    index(&legacy, "btree", "f").await;
     index(&table, "full-text", "text").await;
 
     let filter = PredicateBuilder::new(table.schema().fields())
@@ -683,7 +684,8 @@ async fn overlapping_bitmap_keeps_btree_hits_in_full_text_filters() {
     };
     append(0, vec![1.0, 2.0]).await;
     index(&table, "bitmap", "f").await;
-    index(&table, "btree", "f").await;
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    index(&legacy, "btree", "f").await;
     index(&table, "full-text", "text").await;
 
     let filter = PredicateBuilder::new(table.schema().fields())

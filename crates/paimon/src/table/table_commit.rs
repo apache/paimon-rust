@@ -5764,6 +5764,38 @@ mod tests {
     }
 
     #[test]
+    fn data_evolution_index_choices_span_partitions_and_preserve_legacy_types() {
+        use super::super::global_index_types::validate_index_change;
+
+        let entry = |kind: &str, field, extra: Vec<i32>, part: u8| {
+            let mut file = test_global_index_file_with_extra_fields(kind, field, extra, 0, 9);
+            file.index_type = kind.to_string();
+            let mut entry = add_index_entry(file);
+            entry.partition = vec![part];
+            entry
+        };
+        let tree = entry("BTREE", 0, vec![], 1);
+        let bitmap = entry("bitmap", 0, vec![], 2);
+        let flat = entry("ivf-flat", 1, vec![0], 1);
+        let disk = entry("diskann", 1, vec![], 2);
+        let compatible = [
+            bitmap.clone(),
+            entry("btree", 0, vec![1], 1),
+            entry("fm", 0, vec![], 1),
+            entry("full-text", 0, vec![], 2),
+            flat.clone(),
+        ];
+        validate_index_change(&[], &compatible).unwrap();
+        assert!(validate_index_change(&[], &[tree.clone(), bitmap.clone()]).is_err());
+        validate_index_change(&[tree], &[bitmap]).unwrap();
+        let legacy = [flat.clone(), disk];
+        assert!(validate_index_change(std::slice::from_ref(&flat), &legacy).is_err());
+        validate_index_change(&legacy, &legacy).unwrap();
+        validate_index_change(&legacy, std::slice::from_ref(&flat)).unwrap();
+        assert!(validate_index_change(&legacy, &[flat, entry("ivf-sq", 1, vec![], 2)]).is_err());
+    }
+
+    #[test]
     fn test_global_index_overlap_allows_different_index_type() {
         // Same field id (0) and overlapping row ranges, but the retained entry is
         // a `diskann` index and the added one is `btree`: distinct identities that

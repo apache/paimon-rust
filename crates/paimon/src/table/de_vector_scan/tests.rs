@@ -1580,7 +1580,8 @@ async fn top1_after_bitmap_then_btree(
         vec![vec![1.0, 0.0], vec![0.0, 1.0]],
     )
     .await;
-    let mut builder = table.new_global_index_build_builder();
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    let mut builder = legacy.new_global_index_build_builder();
     builder.with_index_type("btree").with_index_column("f");
     builder.execute().await.unwrap();
     let mut builder = table.new_global_index_build_builder();
@@ -1697,7 +1698,8 @@ async fn top1_with_overlapping_bitmap_and_btree(mode: &str) -> Vec<i32> {
     let mut builder = table.new_global_index_build_builder();
     builder.with_index_type("bitmap").with_index_column("f");
     builder.execute().await.unwrap();
-    let mut builder = table.new_global_index_build_builder();
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    let mut builder = legacy.new_global_index_build_builder();
     builder.with_index_type("btree").with_index_column("f");
     builder.execute().await.unwrap();
     let mut builder = table.new_global_index_build_builder();
@@ -1887,7 +1889,8 @@ async fn bitmap_outside_vector_index_keeps_btree_answer_exact() {
     builder.execute().await.unwrap();
     write(1, 0.0).await;
     let pb = crate::spec::PredicateBuilder::new(table.schema().fields());
-    let mut builder = table.new_global_index_build_builder();
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    let mut builder = legacy.new_global_index_build_builder();
     builder
         .with_index_type("bitmap")
         .with_index_column("f")

@@ -195,6 +195,14 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         let Some(snapshot) = view.snapshot() else {
             return Ok((None, vec![]));
         };
+        if extra_field_ids.is_none() && self.table.schema().core_options().data_evolution_enabled()
+        {
+            super::global_index_types::validate_index_build(
+                view.index_entries(),
+                index_field.id(),
+                index_type,
+            )?;
+        }
 
         let manifest_entries = view
             .manifest_entries(self.table, self.partition_filter.as_ref())

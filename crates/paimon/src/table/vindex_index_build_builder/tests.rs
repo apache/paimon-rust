@@ -1459,14 +1459,8 @@ async fn vindex_build_cleans_written_shards_when_later_shard_fails() {
         .is_empty());
 }
 
-/// A field that already carries a DIFFERENT index type (`diskann`) over an
-/// overlapping row range must not block a vindex (`ivf-flat`) build on the
-/// same field: the two indexes have distinct identities and coexist. Before
-/// the full-identity fix, the overlap guard keyed only on field id + range
-/// and spuriously rejected this build with the "overlaps requested row
-/// range" error.
 #[tokio::test]
-async fn vindex_build_coexists_with_different_index_type_on_same_field() {
+async fn vindex_build_rejects_different_vector_index_type_on_same_field() {
     let table_path = "memory:/test_vindex_coexist_diff_type";
     let table = vindex_e2e_table(table_path, "10");
     setup_dirs(table.file_io(), table_path).await;
@@ -1506,25 +1500,17 @@ async fn vindex_build_coexists_with_different_index_type_on_same_field() {
         .await
         .unwrap();
 
-    // Building `ivf-flat` on the same field must NOT trip the overlap guard.
-    // A native-build failure over the tiny synthetic dataset is tolerated;
-    // only the overlap error is forbidden.
-    let result = table
+    let error = table
         .new_global_index_build_builder()
         .with_index_type(IVF_FLAT_IDENTIFIER)
         .with_index_column("embedding")
         .execute()
-        .await;
-    match result {
-        Ok(_) => {}
-        Err(Error::DataInvalid { message, .. }) => {
-            assert!(
-                    !message.contains("overlaps requested row range"),
-                    "vindex build must coexist with a different-type index on the same field; got: {message}"
-                );
-        }
-        Err(other) => panic!("unexpected error from vindex build: {other:?}"),
-    }
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Conflicting Data Evolution global indexes"));
+    assert!(error.to_string().contains("diskann"));
 }
 
 /// Regression: a first build (no existing index) must equal the pre-change

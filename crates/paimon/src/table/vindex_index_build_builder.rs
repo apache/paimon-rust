@@ -221,6 +221,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             ));
         };
 
+        if self.table.schema().core_options().data_evolution_enabled() {
+            super::global_index_types::validate_index_build(
+                view.index_entries(),
+                index_field.id(),
+                &self.index_type,
+            )?;
+        }
         let manifest_entries = view
             .manifest_entries(self.table, self.partition_filter.as_ref())
             .await?;

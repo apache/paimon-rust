@@ -2446,13 +2446,8 @@ async fn bitmap_second_build_without_new_data_is_noop() {
     assert_eq!(names_first, names_second, "re-run must not change entries");
 }
 
-/// A btree index over the SAME field must NOT count as bitmap coverage: a
-/// bitmap build after a btree build over identical rows must still produce a
-/// bitmap index (regression guard for the index_type-keyed gap computation —
-/// the merge-residual bug hard-coded btree here, which would have skipped
-/// these rows for a bitmap build).
 #[tokio::test]
-async fn bitmap_build_after_btree_on_same_field_still_indexes() {
+async fn conflicting_scalar_builds_from_the_same_snapshot() {
     let table_path = "memory:/test_bitmap_after_btree_same_field";
     let table = test_table_with_path(table_path, table_options("10"));
     setup_dirs(&table).await;
@@ -2468,6 +2463,11 @@ async fn bitmap_build_after_btree_on_same_field_still_indexes() {
         .await
         .unwrap();
 
+    let mut bitmap = table.new_global_index_build_builder();
+    bitmap
+        .with_index_column("name")
+        .with_index_type(BITMAP_GLOBAL_INDEX_TYPE);
+    let staged = bitmap.build().await.unwrap();
     let btree_built = table
         .new_global_index_build_builder()
         .with_index_column("name")
@@ -2476,7 +2476,26 @@ async fn bitmap_build_after_btree_on_same_field_still_indexes() {
         .unwrap();
     assert!(btree_built > 0);
 
-    let bitmap_built = table
+    let error = bitmap.build().await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Conflicting Data Evolution global indexes"));
+    let error = TableCommit::new(table.clone(), "other-writer".into())
+        .commit(staged)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicting Data Evolution global indexes"),
+        "{error}"
+    );
+    assert!(latest_bitmap_index_files(&table).await.is_empty());
+
+    // Ordinary row-tracking append tables can still create both. Once present on a
+    // legacy DE table, each type retains its own coverage.
+    let legacy = crate::table::global_index_types::legacy_index_writer(&table);
+    let bitmap_built = legacy
         .new_global_index_build_builder()
         .with_index_column("name")
         .with_index_type(BITMAP_GLOBAL_INDEX_TYPE)
@@ -2488,6 +2507,7 @@ async fn bitmap_build_after_btree_on_same_field_still_indexes() {
         "bitmap build must index rows even when a btree index already covers the same field"
     );
 
+    assert_eq!(bitmap.execute().await.unwrap(), 0);
     let bitmap_files = latest_bitmap_index_files(&table).await;
     assert!(
         !bitmap_files.is_empty(),

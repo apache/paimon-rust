@@ -323,9 +323,8 @@ pub(crate) fn indexed_row_ranges<'a>(
 /// Guard against building a global index over a row range that an existing index
 /// file of the SAME identity already covers. Identity is the full
 /// `(index_type, index_field_id, extra_field_ids)` tuple -- matching
-/// `indexed_row_ranges` and Java `GlobalIndexIdentifier` -- so a different index
-/// type (or different `extra_field_ids`) on the same field coexists. Two files
-/// of the same identity with overlapping ranges are still rejected.
+/// `indexed_row_ranges` and Java `GlobalIndexIdentifier`. Data Evolution checks
+/// for mutually exclusive column index types separately, across all ranges.
 pub(crate) fn validate_existing_index_overlap<'a>(
     entries: impl IntoIterator<Item = &'a IndexManifestEntry>,
     index_type: &str,

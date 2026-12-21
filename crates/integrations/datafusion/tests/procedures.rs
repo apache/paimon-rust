@@ -1297,6 +1297,13 @@ async fn assert_btree_sql_version(version: u32) {
     .await;
     assert_eq!(index_count, 1);
 
+    assert_sql_error(
+        &sql_context,
+        "CALL sys.create_global_index(table => 'test_db.btree_build', index_column => 'id', index_type => 'bitmap')",
+        "Conflicting Data Evolution global indexes",
+    )
+    .await;
+
     let rows = collect_id_name(
         &sql_context,
         "SELECT id, name FROM paimon.test_db.btree_build WHERE id = 2",
@@ -1780,7 +1787,7 @@ async fn setup_partitioned_global_index_table(
             ("id", "btree"),
             ("name", "btree"),
             ("id,name", "btree"),
-            ("id", "bitmap"),
+            ("hr", "bitmap"),
         ] {
             exec(
                 &sql_context,
@@ -2307,7 +2314,9 @@ async fn test_drop_global_index_native_timestamp_partition_identity() {
                 ),
             )
             .await;
-            for (column, index_type) in [("id", "btree"), ("other", "btree"), ("id", "bitmap")] {
+            for (column, index_type) in
+                [("id", "btree"), ("other,id", "btree"), ("other", "bitmap")]
+            {
                 exec(
                     &sql_context,
                     &format!(
@@ -2564,7 +2573,7 @@ async fn assert_timestamp_partition_drop(
         ),
     )
     .await;
-    for (column, index_type) in [("id", "btree"), ("name", "btree"), ("id", "bitmap")] {
+    for (column, index_type) in [("id", "btree"), ("name,id", "btree"), ("name", "bitmap")] {
         exec(
             &sql_context,
             &format!(

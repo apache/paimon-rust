@@ -1999,6 +1999,12 @@ offset and must not be passed directly as an epoch timestamp.
 
 Build and commit a global index for a table column.
 
+On Data Evolution tables, choose one vector index type per column and either
+BTree or Bitmap for a single-column sorted index. This applies across partitions.
+Composite BTree indexes and centroid filter fields are independent. Existing
+combinations can still be maintained or dropped. To switch types, drop the old
+type in all partitions before building its replacement.
+
 As in Paimon's Flink SQL and Spark SQL integrations, global indexes are created
 through `CALL sys.create_global_index`. `CREATE INDEX ... ON ...` DDL is not
 supported.

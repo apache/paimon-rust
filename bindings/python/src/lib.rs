@@ -60,6 +60,8 @@ mod temporal;
 
 #[pymodule]
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // PyPaimon must use a committer that checks conflicts on every snapshot retry.
+    m.add("DE_INDEX_CONFLICT_CHECK_SUPPORTED", true)?;
     error::register_module(py, m)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;

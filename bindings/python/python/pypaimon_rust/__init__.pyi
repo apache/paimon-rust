@@ -26,6 +26,8 @@ import pyarrow
 from . import data as data, datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
+DE_INDEX_CONFLICT_CHECK_SUPPORTED: bool
+
 class ForkSafetyError(RuntimeError): ...
 
 class RowIdExistenceConflict(RuntimeError):

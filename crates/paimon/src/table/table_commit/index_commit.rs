@@ -216,6 +216,14 @@ impl TableCommit {
         let domain = self.direct_index_domain();
         let sorted_runs = domain.validate_added_global_index_overlap(&updates)?;
         let mut merged = Self::merge_index_entries(retained, &updates, domain)?;
+        if self.data_evolution_enabled
+            && updates
+                .iter()
+                .any(|e| e.kind == FileKind::Add && e.index_file.global_index_meta.is_some())
+        {
+            // Recheck the complete live manifest on every retry, including other partitions.
+            crate::table::global_index_types::validate_index_change(&previous, &merged)?;
+        }
         if domain == IndexDomain::GlobalRowIds {
             self.check_sorted_index_coverage(
                 sorted_runs,

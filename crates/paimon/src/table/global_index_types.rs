@@ -30,6 +30,106 @@ pub(crate) const FM_GLOBAL_INDEX_TYPE: &str = "fm";
 /// Java `NativeFullTextGlobalIndexerFactory.IDENTIFIER`.
 pub(crate) const FULL_TEXT_GLOBAL_INDEX_TYPE: &str = "full-text";
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ExclusiveFamily {
+    Sorted,
+    Vector,
+}
+
+fn exclusive_family(kind: &str, composite: bool) -> Option<ExclusiveFamily> {
+    if sorted_run_type(kind).is_some() {
+        return (!composite).then_some(ExclusiveFamily::Sorted);
+    }
+    // Mirror Java CoreOptions.isVectorIndexType, including external vector implementations.
+    if normalize_queryable_global_index_type(kind).is_some()
+        || kind.eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+    {
+        return None;
+    }
+    Some(ExclusiveFamily::Vector)
+}
+
+// A vector index owns its primary field only. Extra centroid filter fields are independent.
+fn choices(entries: &[IndexManifestEntry]) -> impl Iterator<Item = ((i32, ExclusiveFamily), &str)> {
+    entries
+        .iter()
+        .filter(|entry| entry.kind == FileKind::Add)
+        .filter_map(|entry| {
+            let file = &entry.index_file;
+            let meta = file.global_index_meta.as_ref()?;
+            let composite = meta
+                .extra_field_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
+            let family = exclusive_family(&file.index_type, composite)?;
+            Some(((meta.index_field_id, family), file.index_type.as_str()))
+        })
+}
+
+fn conflict(field: i32, requested: &str, other: &str) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: format!(
+            "Conflicting Data Evolution global indexes '{requested}' and '{other}' on field {field}. Drop the existing index before changing its type."
+        ),
+        source: None,
+    }
+}
+
+pub(super) fn validate_index_build(
+    entries: &[IndexManifestEntry],
+    field: i32,
+    kind: &str,
+) -> crate::Result<()> {
+    let Some(family) = exclusive_family(kind, false) else {
+        return Ok(());
+    };
+    let mut other = None;
+    for (key, current) in choices(entries) {
+        if key == (field, family) {
+            if current.eq_ignore_ascii_case(kind) {
+                return Ok(());
+            }
+            other = Some(current);
+        }
+    }
+    if let Some(other) = other {
+        return Err(conflict(field, kind, other));
+    }
+    Ok(())
+}
+
+/// Existing conflicts can be maintained or removed. Never introduce a new conflicting type.
+pub(super) fn validate_index_change(
+    previous: &[IndexManifestEntry],
+    merged: &[IndexManifestEntry],
+) -> crate::Result<()> {
+    let mut after = HashMap::new();
+    for (key, kind) in choices(merged) {
+        after
+            .entry(key)
+            .or_insert_with(HashSet::new)
+            .insert(kind.to_ascii_lowercase());
+    }
+    after.retain(|_, types| types.len() > 1);
+    if after.is_empty() {
+        return Ok(());
+    }
+    let before: HashSet<_> = choices(previous)
+        .filter(|(key, _)| after.contains_key(key))
+        .map(|(key, kind)| (key, kind.to_ascii_lowercase()))
+        .collect();
+    for (key, current) in after {
+        for kind in &current {
+            if !before.contains(&(key, kind.clone())) {
+                if let Some(other) = current.iter().find(|other| *other != kind) {
+                    return Err(conflict(key.0, kind, other));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sorted indexes in which each source row has exactly one key (possibly null).
 pub(super) fn sorted_run_type(index_type: &str) -> Option<&'static str> {
     if index_type.eq_ignore_ascii_case(BTREE_GLOBAL_INDEX_TYPE) {
@@ -150,6 +250,15 @@ fn canonical_vindex_identifier(lowered: &str) -> Option<&'static str> {
         DISKANN_IDENTIFIER => Some(DISKANN_IDENTIFIER),
         _ => None,
     }
+}
+
+/// Seed legacy combinations through the unrestricted row-tracking append writer.
+#[cfg(test)]
+pub(super) fn legacy_index_writer(table: &super::Table) -> super::Table {
+    table.copy_with_options(HashMap::from([(
+        "data-evolution.enabled".into(),
+        "false".into(),
+    )]))
 }
 
 #[cfg(test)]
