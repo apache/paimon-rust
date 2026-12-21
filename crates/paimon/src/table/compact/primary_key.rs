@@ -271,7 +271,7 @@ fn new_merge_function(
     let check_first_values = config.merge_engine == MergeEngine::PartialUpdate
         && config.sequence_fields.is_empty()
         && crate::spec::PartialUpdateConfig::new(&config.table_options)
-            .has_first_value_resets(&config.table_fields, &config.primary_keys)?;
+            .has_first_value_resets(&config.table_fields, &config.table_primary_keys)?;
     let inner =
         KeyValueFileReader::new_unwrapped_merge_function(config, fields, check_first_values)?;
     if config.merge_engine == MergeEngine::SparseUpdate

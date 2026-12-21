@@ -192,6 +192,56 @@ async fn first_value_compacts_delete_and_reinsert_in_one_flush() {
 }
 
 #[tokio::test]
+async fn partitioned_first_value_compacts_delete_and_reinsert_in_one_flush() {
+    // The default function must not reach the partition key column.
+    let schema = Schema::builder()
+        .column("pt", DataType::VarChar(VarCharType::string_type()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("version", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("other", DataType::Int(IntType::new()))
+        .primary_key(["pt", "id"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("merge-engine", "partial-update")
+        .option("fields.version.sequence-group", "value,other")
+        .option("partial-update.remove-record-on-sequence-group", "version")
+        .option("fields.default-aggregate-function", "first_value")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let in_partition = |batch: RecordBatch| {
+        let mut fields = vec![Arc::new(arrow_schema::Field::new(
+            "pt",
+            arrow_schema::DataType::Utf8,
+            false,
+        ))];
+        fields.extend(batch.schema().fields().iter().cloned());
+        let mut columns: Vec<Arc<dyn Array>> =
+            vec![Arc::new(StringArray::from(vec!["a"; batch.num_rows()]))];
+        columns.extend(batch.columns().iter().cloned());
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap()
+    };
+    let rows = [
+        update(Some(10), Some(70), Some(7), 0),
+        update(Some(11), None, None, 3),
+        update(Some(12), Some(80), Some(8), 0),
+    ];
+    let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+    write_batch(&table, &in_partition(batch)).await;
+    let expected = vec![(Some(12), Some(80), Some(8))];
+    assert_eq!(state(&table).await, expected);
+    assert_eq!(compact(&table).await.rows_written, 1);
+    assert_eq!(state(&table).await, expected);
+    write_batch(
+        &table,
+        &in_partition(update(Some(13), Some(90), Some(9), 0)),
+    )
+    .await;
+    assert_eq!(state(&table).await, vec![(Some(13), Some(80), Some(8))]);
+}
+
+#[tokio::test]
 async fn first_non_null_delete_payload_is_not_an_initialized_first_value() {
     let table = first_value_table("first_non_null_value").await;
     write_batch(&table, &update(Some(10), Some(70), None, 3)).await;
