@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{cast::AsArray, Array, ArrayRef, Decimal128Array, Float32Array, Float64Array};
+use arrow_array::{cast::AsArray, Array, ArrayRef, Float32Array, Float64Array};
 use arrow_buffer::i256;
 use arrow_schema::DataType;
 
@@ -36,7 +36,9 @@ fn invalid(message: impl Into<String>) -> crate::Error {
 pub(super) fn normalize(array: &ArrayRef, target: &DataType) -> crate::Result<ArrayRef> {
     let source = array.data_type();
     if source.is_floating() {
-        if let DataType::Decimal128(precision, scale) = target {
+        if let DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) =
+            target
+        {
             let values = arrow_cast::cast(array, &DataType::Float64)
                 .map_err(|error| invalid(error.to_string()))?;
             let values = values
@@ -46,9 +48,10 @@ pub(super) fn normalize(array: &ArrayRef, target: &DataType) -> crate::Result<Ar
                     value
                         .map(|value| {
                             let coefficient = float_coefficient(value, *scale)
-                                .and_then(i256::to_i128)
                                 .filter(|value| {
-                                    value.unsigned_abs() < 10_u128.pow(u32::from(*precision))
+                                    arrow_data::decimal::is_validate_decimal256_precision(
+                                        *value, *precision,
+                                    )
                                 })
                                 .ok_or_else(|| {
                                     invalid("Floating match key is not an exact DECIMAL value")
@@ -58,10 +61,7 @@ pub(super) fn normalize(array: &ArrayRef, target: &DataType) -> crate::Result<Ar
                         .transpose()
                 })
                 .collect::<crate::Result<Vec<_>>>()?;
-            return Decimal128Array::from(values)
-                .with_precision_and_scale(*precision, *scale)
-                .map(|array| Arc::new(array) as ArrayRef)
-                .map_err(|error| invalid(error.to_string()));
+            return crate::arrow::build_decimal_array(values, target);
         }
     }
     if source.is_decimal() {
@@ -202,7 +202,8 @@ fn float_coefficient(value: f64, scale: i8) -> Option<i256> {
 mod tests {
     use super::*;
     use arrow_array::{
-        Decimal256Array, Decimal32Array, Decimal64Array, Int32Array, Int64Array, UInt64Array,
+        Decimal128Array, Decimal256Array, Decimal32Array, Decimal64Array, Int32Array, Int64Array,
+        UInt64Array,
     };
 
     #[test]

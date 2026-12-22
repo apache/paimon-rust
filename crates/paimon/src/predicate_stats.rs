@@ -624,7 +624,9 @@ fn coerce_stats_datum_for_predicate(datum: Datum, predicate_data_type: &DataType
         | (datum @ Datum::Time(_), DataType::Time(_))
         | (datum @ Datum::Timestamp { .. }, DataType::Timestamp(_))
         | (datum @ Datum::LocalZonedTimestamp { .. }, DataType::LocalZonedTimestamp(_))
-        | (datum @ Datum::Decimal { .. }, DataType::Decimal(_)) => Some(datum),
+        | (datum @ (Datum::Decimal { .. } | Datum::Decimal256 { .. }), DataType::Decimal(_)) => {
+            Some(datum)
+        }
         (Datum::TinyInt(value), DataType::SmallInt(_)) => Some(Datum::SmallInt(value as i16)),
         (Datum::TinyInt(value), DataType::Int(_)) => Some(Datum::Int(value as i32)),
         (Datum::TinyInt(value), DataType::BigInt(_)) => Some(Datum::Long(value as i64)),

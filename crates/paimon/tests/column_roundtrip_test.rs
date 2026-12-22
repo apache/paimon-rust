@@ -158,6 +158,182 @@ async fn timestamps(table: &Table) -> Result<Vec<i64>> {
 }
 
 #[tokio::test]
+async fn decimal256_roundtrip_and_filter_across_formats() -> Result<()> {
+    use arrow_array::{types::Decimal256Type, Decimal256Array};
+    use arrow_buffer::i256;
+    use paimon::spec::{Datum, PredicateBuilder};
+
+    let max = "9".repeat(76).parse::<i256>().unwrap();
+    let values = [
+        Some(max),
+        Some(-max),
+        None,
+        Some(i256::from(-129)),
+        Some(i256::ZERO),
+    ];
+    for format in ["parquet", "avro", "row"] {
+        let ty = DataType::Decimal(DecimalType::new(76, 38)?);
+        let fixture = Fixture::new(columns(ty).option("file.format", format)).await?;
+        let table = fixture.table().await?;
+        let input = Decimal256Array::from(values.to_vec())
+            .with_precision_and_scale(76, 38)
+            .unwrap();
+        write(&table, &batch(1, Arc::new(input))).await?;
+        let table = fixture.table().await?;
+        let mut actual = Vec::new();
+        for batch in read(&table).await? {
+            let column = batch.column(1).as_primitive::<Decimal256Type>();
+            assert_eq!((column.precision(), column.scale()), (76, 38));
+            actual.extend(column.iter());
+        }
+        assert_eq!(actual, values, "{format}");
+        let pb = PredicateBuilder::new(table.schema().fields());
+        let mut builder = table.new_read_builder();
+        builder.with_filter(pb.equal(
+            "v",
+            Datum::Decimal256 {
+                unscaled: -max,
+                precision: 76,
+                scale: 38,
+            },
+        )?);
+        let filtered = collect(&builder).await?;
+        assert_eq!(
+            filtered.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1,
+            "{format}"
+        );
+        assert_eq!(
+            filtered[0].column(0).as_primitive::<Int32Type>().value(0),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn decimal256_partition_and_bucket_keys_preserve_identity() -> Result<()> {
+    use arrow_array::{types::Decimal256Type, Decimal256Array};
+    use arrow_buffer::i256;
+    use paimon::spec::{Datum, PredicateBuilder};
+    let big = i256::from(10).wrapping_pow(40);
+    let ty = DataType::Decimal(DecimalType::new(76, 40)?);
+    for schema in [
+        columns(ty.clone()).primary_key(["v"]).option("bucket", "4"),
+        columns(ty.clone()).partition_keys(["v"]),
+        columns(ty)
+            .partition_keys(["v"])
+            .option("type", "format-table"),
+    ] {
+        let fixture = Fixture::new(schema).await?;
+        let table = fixture.table().await?;
+        let input = Decimal256Array::from(vec![big, big + i256::ONE, -big])
+            .with_precision_and_scale(76, 40)
+            .unwrap();
+        write(&table, &batch(1, Arc::new(input))).await?;
+        let mut builder = table.new_read_builder();
+        let predicate = PredicateBuilder::new(table.schema().fields()).equal(
+            "v",
+            Datum::Decimal256 {
+                unscaled: big,
+                precision: 76,
+                scale: 40,
+            },
+        )?;
+        builder.with_filter(predicate);
+        let output = collect(&builder).await?;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            output[0]
+                .column(1)
+                .as_primitive::<Decimal256Type>()
+                .value(0),
+            big
+        );
+    }
+    Ok(())
+}
+
+fn decimal_batch(precision: u8, values: &[i32]) -> RecordBatch {
+    let values: ArrayRef = if precision <= arrow_schema::DECIMAL128_MAX_PRECISION {
+        Arc::new(
+            Decimal128Array::from_iter_values(values.iter().copied().map(i128::from))
+                .with_precision_and_scale(precision, 2)
+                .unwrap(),
+        )
+    } else {
+        Arc::new(
+            arrow_array::Decimal256Array::from_iter_values(
+                values.iter().copied().map(arrow_buffer::i256::from),
+            )
+            .with_precision_and_scale(precision, 2)
+            .unwrap(),
+        )
+    };
+    batch(1, values)
+}
+
+#[tokio::test]
+async fn decimal_upsert_keys_reject_implicit_text_rounding() -> Result<()> {
+    use arrow_array::StringArray;
+
+    for precision in [38, 39] {
+        let ty = DataType::Decimal(DecimalType::new(precision.into(), 2)?);
+        let fixture = Fixture::new(evolution(ty)).await?;
+        let table = fixture.table().await?;
+        write(&table, &decimal_batch(precision, &[123])).await?;
+        let text = batch(2, Arc::new(StringArray::from(vec!["1.234"])));
+        let mut update = table.new_write_builder().new_update()?;
+        update.with_update_type(vec!["id".into()])?;
+        assert!(update
+            .upsert_by_arrow_with_key(vec![text.clone()], vec!["v".into()])
+            .await
+            .is_err());
+        assert!(write(&table, &text).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn decimal256_evolves_from_decimal128() -> Result<()> {
+    use arrow_array::{types::Decimal256Type, Decimal256Array};
+    use arrow_buffer::i256;
+    let fixture = Fixture::new(columns(DataType::Decimal(DecimalType::new(38, 2)?))).await?;
+    let old = fixture.table().await?;
+    write(&old, &decimal_batch(38, &[123])).await?;
+    let table = fixture
+        .alter(SchemaChange::update_column_type(
+            "v".into(),
+            DataType::Decimal(DecimalType::new(76, 40)?),
+        ))
+        .await?;
+    let input = Decimal256Array::from(vec![-i256::ONE])
+        .with_precision_and_scale(76, 40)
+        .unwrap();
+    write(&table, &batch(2, Arc::new(input))).await?;
+    let mut values = Vec::new();
+    for batch in read(&table).await? {
+        values.extend(
+            batch
+                .column(1)
+                .as_primitive::<Decimal256Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+    }
+    values.sort();
+    assert_eq!(
+        values,
+        [
+            -i256::ONE,
+            i256::from(123) * i256::from(10).wrapping_pow(38)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn decimal_overflow_respects_declared_nullability() -> Result<()> {
     for (nullable, primary_key) in [(true, false), (false, false), (false, true)] {
         let source = DataType::Decimal(DecimalType::with_nullable(nullable, 6, 3)?);

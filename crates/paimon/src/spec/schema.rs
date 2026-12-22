@@ -2836,7 +2836,24 @@ impl Schema {
         partition_keys: &[String],
         primary_keys: &[String],
     ) -> crate::Result<()> {
-        let Some(bucket_keys) = CoreOptions::new(options).bucket_key() else {
+        let core = CoreOptions::new(options);
+        let bucket_keys = core.bucket_key();
+        if matches!(
+            core.bucket_function_type(),
+            Ok(super::BucketFunctionType::Hive)
+        ) {
+            let keys = bucket_keys.as_deref().unwrap_or(primary_keys);
+            if fields.iter().any(|field| {
+                matches!(field.data_type(), DataType::Decimal(d) if d.is_wide())
+                    && (keys.is_empty() || keys.iter().any(|key| key == field.name()))
+                    && !partition_keys.iter().any(|key| key == field.name())
+            }) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "Hive bucket keys cannot use DECIMAL precision above 38".into(),
+                });
+            }
+        }
+        let Some(bucket_keys) = bucket_keys else {
             return Ok(());
         };
 
@@ -8711,6 +8728,20 @@ mod tests {
                 if message.contains("physical column positions")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn hive_bucket_keys_reject_decimal256() {
+        for bucket in ["4", "-2"] {
+            let ty = DataType::Decimal(crate::spec::DecimalType::new(39, 2).unwrap());
+            assert!(Schema::builder()
+                .column("k", ty)
+                .primary_key(["k"])
+                .option("bucket", bucket)
+                .option("bucket-function.type", "hive")
+                .build()
+                .is_err());
+        }
     }
 
     #[test]

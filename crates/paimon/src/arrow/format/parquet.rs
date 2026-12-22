@@ -2965,20 +2965,12 @@ fn parquet_stats_to_datum(
         (ParquetStatistics::Int32(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Timestamp(ts)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
@@ -3018,21 +3010,13 @@ fn parquet_stats_to_datum(
         }
         (ParquetStatistics::ByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         (ParquetStatistics::FixedLenByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         _ => None,
     }
@@ -3056,16 +3040,6 @@ fn timestamp_datum_from_parquet_i64(
     } else {
         Some(Datum::Timestamp { millis, nanos })
     }
-}
-
-fn signed_be_bytes_to_i128(bytes: &[u8]) -> Option<i128> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
-    }
-    let sign_extend = if bytes[0] & 0x80 == 0 { 0 } else { 0xff };
-    let mut padded = [sign_extend; 16];
-    padded[16 - bytes.len()..].copy_from_slice(bytes);
-    Some(i128::from_be_bytes(padded))
 }
 
 fn exact_parquet_value<'a, T>(

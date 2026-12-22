@@ -457,6 +457,14 @@ fn validate_field(
         validate_field(child, ty, options, bounds)
     };
     let supported = match field.data_type() {
+        ArrowDataType::Decimal256(_, _) => {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC decimal precision cannot exceed 38 for column '{}'",
+                    field.name()
+                ),
+            });
+        }
         ArrowDataType::List(child) | ArrowDataType::LargeList(child) => return visit((0, child)),
         ArrowDataType::Map(entries, _) => {
             if let ArrowDataType::Struct(fields) = entries.data_type() {

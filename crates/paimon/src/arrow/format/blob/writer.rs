@@ -751,6 +751,14 @@ fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Opti
                 .ok_or_else(|| invalid("MAP binary key requires BinaryArray"))?
                 .value(row)
                 .to_vec(),
+            DataType::Decimal(decimal) if decimal.is_wide() => {
+                let value = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::Decimal256Array>()
+                    .ok_or_else(|| invalid("MAP DECIMAL key requires Decimal256Array"))?
+                    .value(row);
+                crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
+            }
             DataType::Decimal(decimal) => {
                 let value = array
                     .as_any()
@@ -763,16 +771,7 @@ fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Opti
                         .to_le_bytes()
                         .to_vec()
                 } else {
-                    // BigInteger.toByteArray(): minimal signed two's-complement, big endian.
-                    let bytes = value.to_be_bytes();
-                    let mut start = 0;
-                    while start < 15
-                        && ((bytes[start] == 0 && bytes[start + 1] < 0x80)
-                            || (bytes[start] == 0xff && bytes[start + 1] >= 0x80))
-                    {
-                        start += 1;
-                    }
-                    bytes[start..].to_vec()
+                    crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
                 }
             }
             other => {

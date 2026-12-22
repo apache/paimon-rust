@@ -1677,35 +1677,9 @@ fn parse_partition_value(
                 .then_some(Datum::Float(float))
         }
         DataType::Double(_) => value.parse().ok().map(Datum::Double),
-        DataType::Decimal(typ) => {
-            // Java Decimal.fromBigDecimal rounds HALF_UP; Arrow's string cast truncates.
-            if value.contains('_') {
-                return None;
-            }
-            let decimal = value
-                .parse::<bigdecimal::BigDecimal>()
-                .ok()?
-                .with_scale_round(i64::from(typ.scale()), bigdecimal::RoundingMode::HalfUp);
-            let unscaled = decimal
-                .as_bigint_and_exponent()
-                .0
-                .to_string()
-                .parse::<i128>()
-                .ok()?;
-            if unscaled
-                .unsigned_abs()
-                .checked_ilog10()
-                .map_or(1, |log| log + 1)
-                > typ.precision()
-            {
-                return None;
-            }
-            Some(Datum::Decimal {
-                unscaled,
-                precision: typ.precision(),
-                scale: typ.scale(),
-            })
-        }
+        DataType::Decimal(_) => paimon::table::parse_partition_spec_value(value, data_type)
+            .ok()
+            .flatten(),
         DataType::Time(_) => {
             paimon::table::parse_format_partition_value(value, data_type).or_else(|| {
                 let arrow_type = paimon::arrow::paimon_type_to_arrow(data_type).ok()?;

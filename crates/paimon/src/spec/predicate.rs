@@ -25,8 +25,9 @@
 
 use crate::error::*;
 use crate::spec::binary_row::BinaryRow;
-use crate::spec::types::DataType;
+use crate::spec::types::{DataType, DecimalType};
 use crate::spec::{is_row_tracking_column, DataField};
+use arrow_buffer::i256;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -88,6 +89,45 @@ pub enum Datum {
         value: Vec<u8>,
         metadata: Vec<u8>,
     },
+    /// Unscaled coefficient for DECIMAL with precision 39 through 76.
+    Decimal256 {
+        #[serde(with = "serde_with::As::<serde_with::DisplayFromStr>")]
+        unscaled: i256,
+        precision: u32,
+        scale: u32,
+    },
+}
+
+impl Datum {
+    pub(crate) fn decimal_parts(&self) -> Option<(i256, u32)> {
+        match self {
+            Self::Decimal {
+                unscaled, scale, ..
+            } => Some((i256::from(*unscaled), *scale)),
+            Self::Decimal256 {
+                unscaled, scale, ..
+            } => Some((*unscaled, *scale)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn decimal(unscaled: i256, ty: &DecimalType) -> Option<Self> {
+        let precision = ty.precision();
+        let scale = ty.scale();
+        Some(if ty.is_wide() {
+            Self::Decimal256 {
+                unscaled,
+                precision,
+                scale,
+            }
+        } else {
+            Self::Decimal {
+                unscaled: unscaled.to_i128()?,
+                precision,
+                scale,
+            }
+        })
+    }
 }
 
 impl fmt::Display for Datum {
@@ -106,6 +146,9 @@ impl fmt::Display for Datum {
             Self::Timestamp { millis, nanos } => write!(f, "TS({millis},{nanos})"),
             Self::LocalZonedTimestamp { millis, nanos } => write!(f, "LZTS({millis},{nanos})"),
             Self::Decimal {
+                unscaled, scale, ..
+            } => write!(f, "DEC({unscaled},s{scale})"),
+            Self::Decimal256 {
                 unscaled, scale, ..
             } => write!(f, "DEC({unscaled},s{scale})"),
             Self::Bytes(v) => write!(f, "BYTES(len={})", v.len()),
@@ -169,18 +212,11 @@ pub(crate) fn datum_cmp(lhs: &Datum, rhs: &Datum) -> Option<Ordering> {
                 nanos: nb,
             },
         ) => (ma, na).partial_cmp(&(mb, nb)),
-        (
-            Datum::Decimal {
-                unscaled: ua,
-                scale: sa,
-                ..
-            },
-            Datum::Decimal {
-                unscaled: ub,
-                scale: sb,
-                ..
-            },
-        ) => decimal_cmp(*ua, *sa, *ub, *sb),
+        (Datum::Decimal { .. } | Datum::Decimal256 { .. }, _) => {
+            let (a, sa) = lhs.decimal_parts()?;
+            let (b, sb) = rhs.decimal_parts()?;
+            Some(decimal_cmp(a, sa, b, sb))
+        }
         (Datum::Bytes(a), Datum::Bytes(b)) => Some(java_bytes_cmp(a, b)),
         (
             Datum::Variant {
@@ -202,61 +238,19 @@ pub(crate) fn datum_cmp(lhs: &Datum, rhs: &Datum) -> Option<Ordering> {
     }
 }
 
-/// Compare two decimals by mathematical value.
-///
-/// Compares the sign, decimal exponent, then significant digits. Padding the
-/// shorter significand with trailing zeroes is equivalent to normalizing both
-/// values to the larger scale, without overflowing `i128`.
-fn decimal_cmp(ua: i128, sa: u32, ub: i128, sb: u32) -> Option<Ordering> {
-    if sa == sb {
-        return Some(ua.cmp(&ub));
+/// Align scales exactly. If the scaled magnitude overflows it is larger than
+/// any representable coefficient of the same sign on the other side.
+fn decimal_cmp(a: i256, sa: u32, b: i256, sb: u32) -> Ordering {
+    if sa == sb || a == i256::ZERO || b == i256::ZERO {
+        return a.cmp(&b);
     }
-    let normalized = if sa < sb {
-        10_i128
-            .checked_pow(sb - sa)
-            .and_then(|factor| ua.checked_mul(factor))
-            .map(|scaled| scaled.cmp(&ub))
-    } else {
-        10_i128
-            .checked_pow(sa - sb)
-            .and_then(|factor| ub.checked_mul(factor))
-            .map(|scaled| ua.cmp(&scaled))
-    };
-    if normalized.is_some() {
-        return normalized;
+    if sa > sb {
+        return decimal_cmp(b, sb, a, sa).reverse();
     }
-
-    let sign_a = ua.signum();
-    let sign_b = ub.signum();
-    if sign_a != sign_b {
-        return Some(sign_a.cmp(&sign_b));
-    }
-    if sign_a == 0 {
-        return Some(Ordering::Equal);
-    }
-
-    let digits_a = ua.unsigned_abs().to_string();
-    let digits_b = ub.unsigned_abs().to_string();
-    let exponent_a = digits_a.len() as i64 - i64::from(sa);
-    let exponent_b = digits_b.len() as i64 - i64::from(sb);
-    let mut magnitude = exponent_a.cmp(&exponent_b);
-    if magnitude == Ordering::Equal {
-        let a = digits_a.as_bytes();
-        let b = digits_b.as_bytes();
-        for index in 0..a.len().max(b.len()) {
-            let digit_a = a.get(index).copied().unwrap_or(b'0');
-            let digit_b = b.get(index).copied().unwrap_or(b'0');
-            magnitude = digit_a.cmp(&digit_b);
-            if magnitude != Ordering::Equal {
-                break;
-            }
-        }
-    }
-    Some(if sign_a < 0 {
-        magnitude.reverse()
-    } else {
-        magnitude
-    })
+    i256::from(10)
+        .checked_pow(sb - sa)
+        .and_then(|factor| a.checked_mul(factor))
+        .map_or_else(|| a.cmp(&i256::ZERO), |scaled| scaled.cmp(&b))
 }
 
 /// Match Java `CompareUtils.compare(byte[], byte[])`, which compares bytes as
@@ -1335,7 +1329,7 @@ fn json_to_datum(value: &serde_json::Value, data_type: &DataType) -> Result<Datu
             .ok_or_else(type_err),
         DataType::Decimal(decimal) => value
             .as_str()
-            .and_then(|s| decimal_literal(s, decimal.precision(), decimal.scale()))
+            .and_then(|s| decimal_literal(s, decimal))
             .ok_or_else(type_err),
         other => Err(rest_json_err(format!(
             "literal conversion for type {other:?} is not supported"
@@ -1384,47 +1378,9 @@ fn millis_and_nanos(instant: chrono::DateTime<chrono::Utc>) -> (i64, i32) {
 
 /// `None` when the rounded value no longer fits `precision`, where Java gives a
 /// null literal.
-fn decimal_literal(text: &str, precision: u32, scale: u32) -> Option<Datum> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .chars()
-            .chain(fraction.chars())
-            .all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut unscaled: i128 = 0;
-    for c in whole.chars().chain(fraction.chars()) {
-        unscaled = unscaled
-            .checked_mul(10)?
-            .checked_add(i128::from(c as u8 - b'0'))?;
-    }
-    let literal_scale = fraction.len() as u32;
-    if literal_scale > scale {
-        let divisor = 10i128.checked_pow(literal_scale - scale)?;
-        let (quotient, remainder) = (unscaled / divisor, unscaled % divisor);
-        // HALF_UP on the magnitude, before the sign is applied; `remainder * 2`
-        // can overflow at 38 digits.
-        unscaled = quotient + i128::from(remainder >= divisor - remainder);
-    } else {
-        unscaled = unscaled.checked_mul(10i128.checked_pow(scale - literal_scale)?)?;
-    }
-    let digit_count = unscaled.checked_ilog10().map_or(1, |log| log + 1);
-    // Java counts the digits of the rounded value, dropping leading zeros, so
-    // `0.05` at scale 2 has precision 1.
-    if digit_count > precision {
-        return None;
-    }
-    Some(Datum::Decimal {
-        unscaled: if negative { -unscaled } else { unscaled },
-        precision,
-        scale,
-    })
+fn decimal_literal(text: &str, ty: &DecimalType) -> Option<Datum> {
+    let value = crate::common::decimal::decimal_text(text, ty.precision(), ty.scale()).ok()??;
+    Datum::decimal(value, ty)
 }
 
 fn int_datum(value: &serde_json::Value, build: impl Fn(i64) -> Option<Datum>) -> Result<Datum> {
@@ -2517,7 +2473,10 @@ pub(crate) fn validate_datum_matches_type(datum: &Datum, data_type: &DataType) -
                 Datum::LocalZonedTimestamp { .. },
                 DataType::LocalZonedTimestamp(_)
             )
-            | (Datum::Decimal { .. }, DataType::Decimal(_))
+            | (
+                Datum::Decimal { .. } | Datum::Decimal256 { .. },
+                DataType::Decimal(_)
+            )
             | (Datum::Bytes(_), DataType::Binary(_))
             | (Datum::Bytes(_), DataType::VarBinary(_))
             | (Datum::Bytes(_), DataType::Blob(_))
@@ -2608,16 +2567,7 @@ pub(crate) fn extract_datum(
             let (millis, nanos) = row.get_timestamp_raw(pos, ts.precision())?;
             Datum::LocalZonedTimestamp { millis, nanos }
         }
-        DataType::Decimal(dec) => {
-            let precision = dec.precision();
-            let scale = dec.scale();
-            let unscaled = row.get_decimal_unscaled(pos, precision)?;
-            Datum::Decimal {
-                unscaled,
-                precision,
-                scale,
-            }
-        }
+        DataType::Decimal(dec) => row.get_decimal(pos, dec)?,
         DataType::Binary(_) | DataType::VarBinary(_) | DataType::Geometry(_) => {
             Datum::Bytes(row.get_binary(pos)?.to_vec())
         }
@@ -3751,6 +3701,35 @@ mod tests {
     }
 
     // ======================== Decimal equivalence ========================
+
+    #[test]
+    fn decimal256_compare_across_widths_and_scales() {
+        let one = Datum::Decimal {
+            unscaled: 1,
+            precision: 1,
+            scale: 0,
+        };
+        let two = Datum::Decimal {
+            unscaled: 2,
+            precision: 1,
+            scale: 0,
+        };
+        let almost_one = Datum::Decimal256 {
+            unscaled: "9".repeat(76).parse().unwrap(),
+            precision: 76,
+            scale: 76,
+        };
+        assert!(almost_one < one);
+        assert!(almost_one < two);
+        let wide = Datum::Decimal256 {
+            unscaled: i256::from(10).wrapping_pow(75),
+            precision: 76,
+            scale: 75,
+        };
+        assert_eq!(one, wide);
+        let json = serde_json::to_string(&wide).unwrap();
+        assert_eq!(serde_json::from_str::<Datum>(&json).unwrap(), wide);
+    }
 
     #[test]
     fn test_decimal_eq_same_scale() {

@@ -95,11 +95,7 @@ pub(super) fn array_child_keys(
         ) {
             return None;
         }
-        // Check precision after rescaling the literal to the column's scale.
-        if !normalize_key_literal(&mut value, ty)
-            || matches!(value, Datum::Decimal { unscaled, precision, .. }
-                if unscaled.unsigned_abs() >= 10u128.pow(precision))
-        {
+        if !normalize_key_literal(&mut value, ty) {
             impossible = true;
             continue;
         }

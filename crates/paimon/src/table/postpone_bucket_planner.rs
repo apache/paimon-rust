@@ -493,8 +493,10 @@ fn array_size(values: &ArrayRef, data_type: &DataType) -> Result<usize> {
     let values_size = checked_size(count.checked_mul(array_width(data_type)))?;
     let fixed = checked_size(checked_size(4usize.checked_add(nulls))?.checked_add(values_size))?;
     let mut size = round_word(fixed)?;
+    // BinaryArrayWriter keeps the legacy null encoding through precision 38.
+    let reserve_null = matches!(data_type, DataType::Decimal(d) if d.is_wide());
     for row in 0..count {
-        if !values.is_null(row) {
+        if reserve_null || !values.is_null(row) {
             size = checked_size(size.checked_add(variable_size(values, row, data_type)?))?;
         }
     }
@@ -502,19 +504,9 @@ fn array_size(values: &ArrayRef, data_type: &DataType) -> Result<usize> {
 }
 
 fn variable_size(array: &ArrayRef, row: usize, data_type: &DataType) -> Result<usize> {
-    // Decimal and non-compact timestamp writers reserve their variable slot
-    // even for NULL, as Java BinaryRowWriter does.
-    if let DataType::Decimal(decimal) = data_type {
-        return Ok(if decimal.precision() > 18 { 16 } else { 0 });
-    }
-    if let DataType::Timestamp(timestamp) = data_type {
-        return Ok(if timestamp.precision() > 3 { 8 } else { 0 });
-    }
-    if let DataType::LocalZonedTimestamp(timestamp) = data_type {
-        return Ok(if timestamp.precision() > 3 { 8 } else { 0 });
-    }
-    if array.is_null(row) {
-        return Ok(0);
+    let reserved = BinaryRow::reserved_bytes(data_type);
+    if reserved != 0 || array.is_null(row) {
+        return Ok(reserved);
     }
     match data_type {
         DataType::Blob(_)
@@ -1239,6 +1231,41 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(array_size(&values, &decimal).unwrap(), 32);
+    }
+
+    #[test]
+    fn decimal256_size_drives_postpone_bucket_count() {
+        let ty = DataType::Decimal(DecimalType::new(39, 2).unwrap());
+        let schema = crate::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("amount", ty.clone())
+            .primary_key(["id"])
+            .option("bucket", "-2")
+            .option("postpone.target-size-per-bucket", "48 b")
+            .build()
+            .unwrap();
+        let mut planner =
+            PostponeBucketPlanner::new(&TableSchema::new(0, &schema), Default::default()).unwrap();
+        let values = arrow_array::new_null_array(&ArrowType::Decimal256(39, 2), 1);
+        // Java BinaryArrayWriter reserves the wide slot even for a null element.
+        assert_eq!(array_size(&values, &ty).unwrap(), 16 + 32);
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter([("id", ids), ("amount", values)]).unwrap();
+        let stats = planner.input_statistics(&batch).unwrap();
+        assert_eq!(
+            stats
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            24 + 32
+        );
+        let plan = planner.plan(&stats).unwrap();
+        assert_eq!(
+            plan.total_buckets(&crate::spec::EMPTY_SERIALIZED_ROW),
+            Some(2)
+        );
     }
 
     #[test]
