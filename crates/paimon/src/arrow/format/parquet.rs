@@ -1259,7 +1259,10 @@ impl FormatFileReader for ParquetFormatReader {
             .unwrap_or(1);
         let selected_row_groups = (runtime_pruning
             || self.read_budget.as_ref().is_some_and(|budget| {
-                row_group_parallelism > 1 || budget.diagnostics_enabled() || budget.has_resources()
+                row_group_parallelism > 1
+                    || budget.diagnostics_enabled()
+                    || budget.has_resources()
+                    || (combined_selection.is_some() && budget.has_split_output_budget())
             }))
         .then(|| {
             let budget = self.read_budget.as_ref();
@@ -1297,6 +1300,21 @@ impl FormatFileReader for ParquetFormatReader {
             }
             selected_row_groups
         });
+        if let Some(budget) = &self.read_budget {
+            let metadata = batch_stream_builder.metadata();
+            // A partially selected group can still decode its entire string column.
+            budget
+                .reserve_split_output(|| match &selected_row_groups {
+                    Some(groups) => projected_byte_array_bytes(
+                        groups
+                            .iter()
+                            .map(|(index, _, _)| metadata.row_group(*index)),
+                        &memory_mask,
+                    ),
+                    None => projected_byte_array_bytes(metadata.row_groups(), &memory_mask),
+                })
+                .await?;
+        }
         if row_group_parallelism > 1 {
             let selected_row_groups =
                 selected_row_groups.expect("parallel row-group reads need a selection plan");
@@ -1729,6 +1747,41 @@ fn read_type_projection_mask(
     let leaves = (0..parquet_schema.num_columns())
         .filter(|&leaf| selected.contains(parquet_schema.column(leaf).path().parts()));
     ProjectionMask::leaves(parquet_schema, leaves)
+}
+
+// A batch can span row groups. Summing all selected groups can give a large
+// split exclusive access even when the decoder reads one group at a time.
+// Dictionary pages may store a repeated string just once. Count the
+// expanded values and offsets, treating missing size statistics as exclusive.
+fn projected_byte_array_bytes<'a>(
+    groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
+    projection: &ProjectionMask,
+) -> u64 {
+    let mut bytes = 0u64;
+    for group in groups {
+        for (index, column) in group.columns().iter().enumerate() {
+            if !projection.leaf_included(index)
+                || column.column_type() != parquet::basic::Type::BYTE_ARRAY
+            {
+                continue;
+            }
+            let Ok(values) = u64::try_from(column.num_values()) else {
+                return u64::MAX;
+            };
+            if values == 0 {
+                continue;
+            }
+            let Some(raw) = column
+                .unencoded_byte_array_data_bytes()
+                .and_then(|n| u64::try_from(n).ok())
+            else {
+                return u64::MAX;
+            };
+            let offsets = values.saturating_add(1).saturating_mul(4);
+            bytes = bytes.saturating_add(raw).saturating_add(offsets);
+        }
+    }
+    bytes
 }
 
 fn projected_row_group_bytes(row_group: &RowGroupMetaData, projection: &ProjectionMask) -> u64 {
@@ -4561,6 +4614,136 @@ mod tests {
         assert_eq!(diagnostics.row_group_count, 5);
         assert_eq!(diagnostics.peak_inflight, 2);
         assert_eq!(diagnostics.current_inflight, 0);
+    }
+
+    #[tokio::test]
+    async fn split_output_counts_expanded_strings_only_for_selected_leaves() {
+        use super::{projected_byte_array_bytes, ProjectionMask};
+        let value = "x".repeat(4096);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1; 128])) as arrow_array::ArrayRef,
+            ),
+            (
+                "caption",
+                Arc::new(StringArray::from(vec![value.as_str(); 128])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let meta = load_metadata_with_page_index(&data, false);
+        let ids = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [0]);
+        assert_eq!(projected_byte_array_bytes(meta.row_groups(), &ids), 0);
+        assert!(meta.row_group(0).column(1).uncompressed_size() < 128 * 4096);
+        assert_eq!(
+            projected_byte_array_bytes(meta.row_groups(), &ProjectionMask::all()),
+            128 * 4096 + 129 * 4
+        );
+        let column = meta.row_group(0).column(1);
+        for (values, size, expected) in
+            [(0, None, 0), (128, None, u64::MAX), (-1, Some(1), u64::MAX)]
+        {
+            let mut group = meta.row_group(0).clone();
+            group.columns_mut()[1] = column
+                .clone()
+                .into_builder()
+                .set_num_values(values)
+                .set_unencoded_byte_array_data_bytes(size)
+                .build()
+                .unwrap();
+            assert_eq!(
+                projected_byte_array_bytes([&group], &ProjectionMask::all()),
+                expected
+            );
+        }
+
+        let pool = ReadBudget::split_output_pool();
+        let capacity = pool.available_permits();
+        let held = Arc::new(ReadBudget::default().for_split(pool.clone()));
+        let reader = ParquetFormatReader::with_read_budget(held.clone());
+        let size = data.len() as u64;
+        let mut stream = reader
+            .read_batch_stream(
+                Box::new(ConcurrentTrackingFileRead {
+                    data: Bytes::from(data),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    max_in_flight: Arc::new(AtomicUsize::new(0)),
+                }),
+                size,
+                &[
+                    int_field("id"),
+                    DataField::new(
+                        1,
+                        "caption".to_string(),
+                        DataType::VarChar(VarCharType::string_type()),
+                    ),
+                ],
+                None,
+                Some(32),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 32);
+        assert_eq!(pool.available_permits(), capacity - 513);
+        drop(stream);
+        drop(reader);
+        assert_eq!(pool.available_permits(), capacity - 513);
+        drop(held);
+        assert_eq!(pool.available_permits(), capacity);
+    }
+
+    #[tokio::test]
+    async fn split_output_charges_only_the_selected_row_group() {
+        let value = "x".repeat(4096);
+        let batch = RecordBatch::try_from_iter([(
+            "caption",
+            Arc::new(StringArray::from(vec![value.as_str(); 3072])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        for _ in 0..3 {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let pool = ReadBudget::split_output_pool();
+        let capacity = pool.available_permits();
+        let budget = Arc::new(ReadBudget::default().for_split(pool.clone()));
+        let reader = ParquetFormatReader::with_read_budget(budget);
+        let size = data.len() as u64;
+        let mut stream = reader
+            .read_batch_stream(
+                Box::new(ConcurrentTrackingFileRead {
+                    data: Bytes::from(data),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    max_in_flight: Arc::new(AtomicUsize::new(0)),
+                }),
+                size,
+                &[DataField::new(
+                    0,
+                    "caption".into(),
+                    DataType::VarChar(VarCharType::string_type()),
+                )],
+                None,
+                None,
+                Some(vec![RowRange::new(3072, 3072)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 1);
+        // Only the middle group contributes its 12 MiB of strings and 3073 offsets.
+        let expected = (3072usize * 4096 + 3073 * 4).div_ceil(1024);
+        assert_eq!(pool.available_permits(), capacity - expected);
+        assert!(stream.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]

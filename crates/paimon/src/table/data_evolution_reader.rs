@@ -250,6 +250,30 @@ pub(super) fn data_evolution_scan_fields(
 }
 
 impl DataEvolutionReader {
+    // Lockstep readers cannot wait for another input while holding the first reservation.
+    pub(super) fn supports_split_output_budget(split: &DataSplit) -> bool {
+        if split.is_streaming() {
+            return false;
+        }
+        let mut has_parquet = false;
+        for file in split.data_files() {
+            // Match the reader selected for _EXTERNAL_PATH, including dedicated files.
+            let path = split.data_file_path(file);
+            if file.file_name.ends_with(".blob") && path.ends_with(".blob") {
+                continue;
+            }
+            // Sparse reads can switch to a ROW sidecar before Parquet reserves output bytes.
+            if has_parquet
+                || !path.ends_with(".parquet")
+                || file.extra_files.iter().any(|name| name.ends_with(".row"))
+            {
+                return false;
+            }
+            has_parquet = true;
+        }
+        has_parquet
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         file_io: FileIO,
@@ -433,7 +457,11 @@ impl DataEvolutionReader {
             .with_partition_fields(self.partition_fields.clone())
             .with_batch_size(self.batch_size)
             .with_limit(remaining)
-            .with_parquet_read_budget(self.parquet_read_budget.clone())
+            .with_parquet_read_budget(
+                self.parquet_read_budget
+                    .as_ref()
+                    .map(ReadBudget::for_prescan),
+            )
             .with_table_options(Arc::clone(&self.table_options))
             .with_mosaic_prefetch(self.mosaic_prefetch)
             .with_read_timing(self.read_timing.clone());
@@ -1063,7 +1091,11 @@ impl DataEvolutionReader {
         .with_partition_fields(self.partition_fields.clone())
         .with_blob_read_limiter(self.blob_read_limiter.clone())
         .with_batch_size(self.batch_size)
-        .with_parquet_read_budget(self.parquet_read_budget.clone())
+        .with_parquet_read_budget(
+            self.parquet_read_budget
+                .as_ref()
+                .map(ReadBudget::for_prescan),
+        )
         .with_table_options(Arc::clone(&self.table_options))
         .with_mosaic_prefetch(self.mosaic_prefetch);
         let mut stream = prescan.read(splits)?;
@@ -1073,6 +1105,8 @@ impl DataEvolutionReader {
             collect_blob_view_structs(&batch, &self.blob_view_fields, &mut view_structs)?;
         }
 
+        // Release the prescan reservation before waiting on the catalog.
+        drop(stream);
         BlobViewLookup::load(catalog, view_structs).await.map(Some)
     }
 
@@ -1333,7 +1367,7 @@ impl DataEvolutionReader {
                 parquet_read_budget.clone()
             } else {
                 parquet_read_budget.as_ref()
-                    .filter(|budget| budget.has_resources())
+                    .filter(|budget| budget.has_resources() || budget.has_split_output_budget())
                     .map(|budget| Arc::new(budget.without_prefetch()))
             };
             let mut source_streams: Vec<Option<ArrowRecordBatchStream>> = source_plan
@@ -5335,6 +5369,187 @@ mod tests {
             | FieldSource::VectorBunch { .. } => {
                 panic!("expected blob bunch source")
             }
+        }
+    }
+
+    #[test]
+    fn split_output_budget_checks_external_paths() {
+        use crate::table::table_read::tests::{file, split};
+
+        let mut data = file("data.parquet", 0, None);
+        data.external_path = Some("file:/external/data.orc".into());
+        assert!(!DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data.clone()],
+            false
+        )));
+
+        data.external_path = Some("file:/external/data.parquet".into());
+        assert!(DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data.clone()],
+            false
+        )));
+
+        let mut blob = file("payload.blob", 0, None);
+        blob.external_path = Some("file:/external/payload.orc".into());
+        assert!(!DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data, blob],
+            false
+        )));
+    }
+
+    #[test]
+    fn split_output_budget_requires_one_parquet_input_without_row_sidecars() {
+        use crate::table::table_read::tests::{file, split};
+
+        let supports =
+            |files| DataEvolutionReader::supports_split_output_budget(&split(files, false));
+        let mut data = file("data.parquet", 0, None);
+        let blob = file("payload.blob", 0, None);
+        data.extra_files.push("data.index".into());
+        assert!(supports(vec![data.clone(), blob.clone()]));
+        assert!(!supports(vec![
+            data.clone(),
+            file("second.parquet", 0, None)
+        ]));
+        assert!(!supports(vec![file("data.orc", 0, None)]));
+        assert!(!supports(vec![blob.clone()]));
+
+        data.extra_files.push("data.parquet.row".into());
+        assert!(!supports(vec![data, blob]));
+    }
+
+    fn blob_budget_fixture(streaming: bool) -> (tempfile::TempDir, Table, [DataSplit; 2]) {
+        use crate::spec::VarCharType;
+        use arrow_array::StringArray;
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data.parquet");
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "caption",
+                Arc::new(StringArray::from(vec!["a", "b"])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let blob = dir.path().join("blob-part-1.blob");
+        copy_blob_fixture("blob-part-1.blob", &blob);
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("caption", DataType::VarChar(VarCharType::string_type()))
+            .column("payload", DataType::Blob(BlobType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("file").build().unwrap(),
+            Identifier::new("default", "t"),
+            local_file_path(dir.path()),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        fs::copy(&path, dir.path().join("second.parquet")).unwrap();
+        fs::copy(&blob, dir.path().join("second.blob")).unwrap();
+        let make_split = |data_name: &str, blob_name: &str, first_row_id| {
+            DataSplitBuilder::new()
+                .with_snapshot(1)
+                .with_streaming(streaming)
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path(local_file_path(dir.path()))
+                .with_total_buckets(1)
+                .with_data_files(vec![
+                    data_file_meta_with_path(
+                        data_name,
+                        first_row_id,
+                        2,
+                        1,
+                        path.metadata().unwrap().len() as i64,
+                        Some(vec!["id", "caption"]),
+                    ),
+                    data_file_meta_with_path(
+                        blob_name,
+                        first_row_id,
+                        2,
+                        1,
+                        blob.metadata().unwrap().len() as i64,
+                        Some(vec!["payload"]),
+                    ),
+                ])
+                .build()
+                .unwrap()
+        };
+        let splits = [
+            make_split("data.parquet", "blob-part-1.blob", 0),
+            make_split("second.parquet", "second.blob", 2),
+        ];
+        (dir, table, splits)
+    }
+
+    #[tokio::test]
+    async fn split_output_budget_stays_serial_for_ordered_or_streaming_reads() {
+        for (ordered, streaming) in [(true, false), (false, true)] {
+            let (_dir, table, splits) = blob_budget_fixture(streaming);
+            let budget = Arc::new(ReadBudget::default());
+            let read = TableRead::new(&table, table.schema().fields().to_vec(), vec![])
+                .with_parquet_read_budget(Arc::clone(&budget))
+                .with_split_output_budget()
+                .with_parallelism(2)
+                .unwrap()
+                .with_ordered(ordered);
+            let batches = read
+                .to_arrow(&splits)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+            assert!(budget.observed_split_pool().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_output_budget_survives_lockstep_blob_merge() {
+        let (_dir, table, splits) = blob_budget_fixture(false);
+        let capacity = ReadBudget::split_output_pool().available_permits();
+        let budget = Arc::new(ReadBudget::default());
+        for descriptors in ["false", "true"] {
+            let table = table.copy_with_options(HashMap::from([(
+                "blob-as-descriptor".to_string(),
+                descriptors.to_string(),
+            )]));
+            let predicate = PredicateBuilder::new(table.schema().fields())
+                .is_not_null("id")
+                .unwrap();
+            let read = TableRead::new(&table, table.schema().fields().to_vec(), vec![predicate])
+                .with_parquet_read_budget(Arc::clone(&budget))
+                .with_split_output_budget()
+                .with_parallelism(2)
+                .unwrap();
+            let mut stream = read.to_arrow(&splits).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 2);
+                // Pause consumption. Both workers must retain their 1 KiB reservations.
+                let pool = budget.observed_split_pool().unwrap();
+                while pool.available_permits() != capacity - 2 {
+                    tokio::task::yield_now().await;
+                }
+                drop(stream);
+                while pool.available_permits() != capacity {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both splits should reserve output and release it on cancellation");
         }
     }
 

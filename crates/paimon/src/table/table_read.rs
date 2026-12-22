@@ -200,6 +200,17 @@ impl<'a> TableRead<'a> {
         self
     }
 
+    /// Bound estimated Parquet byte-array output for automatic split reads.
+    /// Unsupported layouts and ordered reads stay serial.
+    #[cfg(any(test, feature = "internal-api"))]
+    #[doc(hidden)]
+    pub fn with_split_output_budget(mut self) -> Self {
+        if let TableReadKind::Paimon(read) = &mut self.kind {
+            read.budget_split_output = true;
+        }
+        self
+    }
+
     /// Read independent splits concurrently, with at most one ready batch per worker.
     ///
     /// Applies to [`Self::to_arrow`] and [`Self::to_arrow_with_row_kind`] on
@@ -590,6 +601,7 @@ struct PaimonTableRead<'a> {
     limit: Option<usize>,
     update_read: bool,
     defer_external_blobs: bool,
+    budget_split_output: bool,
 }
 
 // The default is per worker. An explicit limit applies to the entire read,
@@ -691,6 +703,7 @@ impl<'a> PaimonTableRead<'a> {
             limit: None,
             update_read: false,
             defer_external_blobs: false,
+            budget_split_output: false,
         }
     }
 
@@ -772,9 +785,18 @@ impl<'a> PaimonTableRead<'a> {
             self.data_predicates.is_empty() && self.partition_predicate.is_none(),
             resolves_blob,
         );
+        let serial_output = self.budget_split_output
+            && (ordered
+                || !schema.primary_keys().is_empty()
+                || !options.data_evolution_enabled()
+                || self.update_read
+                || grant.is_some()
+                || !splits
+                    .iter()
+                    .all(DataEvolutionReader::supports_split_output_budget));
         // A speculative split can hold shared memory while its output waits
         // for the current split, which may need that memory to proceed.
-        let parallelism = if ordered && budget.has_resources() {
+        let parallelism = if serial_output || (ordered && budget.has_resources()) {
             1
         } else {
             parallelism
@@ -797,16 +819,19 @@ impl<'a> PaimonTableRead<'a> {
                 && super::read_execution::blob_budget_applies_to_splits(&splits, budget)
         });
         let output_budget_active = blob_output_budget.is_some();
-        let file_groups =
-            if options.data_evolution_enabled() && !self.update_read && !budget.has_resources() {
-                super::read_execution::independent_file_groups(
-                    &splits,
-                    parallelism,
-                    blob_output_budget.as_ref(),
-                )
-            } else {
-                None
-            };
+        let file_groups = if options.data_evolution_enabled()
+            && !self.budget_split_output
+            && !self.update_read
+            && !budget.has_resources()
+        {
+            super::read_execution::independent_file_groups(
+                &splits,
+                parallelism,
+                blob_output_budget.as_ref(),
+            )
+        } else {
+            None
+        };
         let work_count = file_groups
             .as_ref()
             .map(super::read_execution::IndependentFilePlan::worker_count)
@@ -845,6 +870,7 @@ impl<'a> PaimonTableRead<'a> {
         budget: Arc<ReadBudget>,
         workers: usize,
     ) -> super::read_execution::SplitReader {
+        let pool = (self.budget_split_output && workers > 1).then(ReadBudget::split_output_pool);
         // The returned streams own their table/configuration; neither this
         // TableRead nor its caller needs to outlive asynchronous execution.
         let table = self.table.clone();
@@ -864,13 +890,16 @@ impl<'a> PaimonTableRead<'a> {
             .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
         let defer_external_blobs = self.defer_external_blobs;
         Arc::new(move |splits, limit| {
+            let split_budget = pool
+                .as_ref()
+                .map(|pool| Arc::new(budget.for_split(Arc::clone(pool))));
             let read = PaimonTableRead {
                 table: &table,
                 read_type: read_type.clone(),
                 data_predicates: data_predicates.clone(),
                 partition_predicate: partition_predicate.clone(),
                 row_filter_factory: row_filter_factory.clone(),
-                parquet_read_budget: Some(Arc::clone(&budget)),
+                parquet_read_budget: Some(Arc::clone(split_budget.as_ref().unwrap_or(&budget))),
                 // The shared budget already carries this read's resources.
                 resources: None,
                 data_file_read_timing: data_file_read_timing.clone(),
@@ -879,12 +908,23 @@ impl<'a> PaimonTableRead<'a> {
                 limit,
                 update_read,
                 defer_external_blobs,
+                budget_split_output: false,
             };
-            if include_row_kind {
+            let stream = if include_row_kind {
                 read.to_arrow_with_row_kind(splits)
             } else {
                 read.to_arrow(splits)
-            }
+            }?;
+            let Some(hold) = split_budget else {
+                return Ok(stream);
+            };
+            Ok(Box::pin(async_stream::try_stream! {
+                let _reservation = hold;
+                let mut stream = stream;
+                while let Some(batch) = stream.next().await {
+                    yield batch?;
+                }
+            }))
         })
     }
 
@@ -1150,6 +1190,7 @@ impl<'a> PaimonTableRead<'a> {
                     limit: remaining,
                     update_read,
                     defer_external_blobs,
+                    budget_split_output: false,
                 };
                 let mut stream = read.to_arrow_with_row_kind(&group)?;
                 while remaining != Some(0) {

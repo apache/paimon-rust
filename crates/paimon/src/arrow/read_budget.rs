@@ -38,6 +38,7 @@ const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
 pub struct ReadBudget {
     parallelism: usize,
     row_groups: Arc<Semaphore>,
+    split_output: Option<Arc<SplitOutput>>,
     // A look-ahead window, independent of shared memory accounting.
     prefetch: Arc<Semaphore>,
     resources: Option<ResourceContext>,
@@ -49,8 +50,20 @@ pub struct ReadBudget {
     diagnostics: Arc<ReadBudgetDiagnostics>,
 }
 
+// One pool per execution. Each split keeps its reservation through its last
+// yield, even if the Parquet decoder has already closed the file.
+const SPLIT_OUTPUT_KIB: u32 = 32 * 1024;
+
+#[derive(Debug)]
+struct SplitOutput {
+    pool: Arc<Semaphore>,
+    permit: tokio::sync::OnceCell<OwnedSemaphorePermit>,
+}
+
 #[derive(Debug)]
 struct ReadBudgetDiagnostics {
+    #[cfg(test)]
+    split_pool: std::sync::Mutex<Option<Arc<Semaphore>>>,
     enabled: AtomicBool,
     row_group_count: AtomicU64,
     projected_bytes_min: AtomicU64,
@@ -63,6 +76,8 @@ struct ReadBudgetDiagnostics {
 impl Default for ReadBudgetDiagnostics {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            split_pool: std::sync::Mutex::new(None),
             enabled: AtomicBool::new(false),
             row_group_count: AtomicU64::new(0),
             projected_bytes_min: AtomicU64::new(u64::MAX),
@@ -126,6 +141,7 @@ impl ReadBudget {
         Ok(Self {
             parallelism,
             row_groups: Arc::new(Semaphore::new(parallelism)),
+            split_output: None,
             prefetch: Arc::new(Semaphore::new(byte_permits as usize)),
             resources: None,
             byte_permits,
@@ -135,6 +151,57 @@ impl ReadBudget {
             oversized_warning_logged: Arc::new(AtomicBool::new(false)),
             diagnostics: Arc::new(ReadBudgetDiagnostics::default()),
         })
+    }
+
+    pub(crate) fn split_output_pool() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(SPLIT_OUTPUT_KIB as usize))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observed_split_pool(&self) -> Option<Arc<Semaphore>> {
+        self.diagnostics.split_pool.lock().unwrap().clone()
+    }
+
+    pub(crate) fn for_split(&self, pool: Arc<Semaphore>) -> Self {
+        #[cfg(test)]
+        {
+            *self.diagnostics.split_pool.lock().unwrap() = Some(Arc::clone(&pool));
+        }
+        Self {
+            split_output: Some(Arc::new(SplitOutput {
+                pool,
+                permit: tokio::sync::OnceCell::new(),
+            })),
+            ..self.without_prefetch()
+        }
+    }
+
+    // A prescan finishes before the output projection is opened. Its narrower
+    // columns must not determine the reservation for the actual output.
+    pub(crate) fn for_prescan(self: &Arc<Self>) -> Arc<Self> {
+        match &self.split_output {
+            Some(output) => Arc::new(self.for_split(Arc::clone(&output.pool))),
+            None => Arc::clone(self),
+        }
+    }
+
+    pub(crate) async fn reserve_split_output(
+        &self,
+        estimate: impl FnOnce() -> u64,
+    ) -> crate::Result<()> {
+        if let Some(output) = &self.split_output {
+            output
+                .permit
+                .get_or_try_init(|| async {
+                    let units = estimate().div_ceil(1024).min(u64::from(SPLIT_OUTPUT_KIB));
+                    Arc::clone(&output.pool)
+                        .acquire_many_owned(units as u32)
+                        .await
+                        .map_err(|_| Self::closed("split output"))
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// Name the table option that set the byte budget, for the oversized warning.
@@ -206,6 +273,10 @@ impl ReadBudget {
             resources: Some(resources),
             ..self.clone()
         }
+    }
+
+    pub(crate) fn has_split_output_budget(&self) -> bool {
+        self.split_output.is_some()
     }
 
     pub(crate) fn has_resources(&self) -> bool {
@@ -341,6 +412,27 @@ impl Drop for ReadPermit {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn split_output_releases_on_drop_and_is_local_to_the_execution() {
+        let budget = ReadBudget::default();
+        let pool = ReadBudget::split_output_pool();
+        let first = budget.for_split(pool.clone());
+        first.reserve_split_output(|| 1025).await.unwrap();
+        assert_eq!(pool.available_permits(), SPLIT_OUTPUT_KIB as usize - 2);
+        let retained = first.clone();
+        drop(first);
+        let second = budget.for_split(pool.clone());
+        let mut wait = Box::pin(second.reserve_split_output(|| u64::MAX));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let other = budget.for_split(ReadBudget::split_output_pool());
+        other.reserve_split_output(|| u64::MAX).await.unwrap();
+        drop(retained);
+        wait.await.unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        drop(second);
+        assert_eq!(pool.available_permits(), SPLIT_OUTPUT_KIB as usize);
+    }
 
     #[tokio::test]
     async fn shared_budget_blocks_until_permits_are_released() {
