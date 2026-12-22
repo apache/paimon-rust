@@ -797,6 +797,18 @@ pub(crate) fn datum_to_scalar(value: Datum, data_type: &ArrowDataType) -> Option
             u8::try_from(precision).ok()?,
             i8::try_from(scale).ok()?,
         )),
+        (
+            Datum::Decimal256 {
+                unscaled,
+                precision,
+                scale,
+            },
+            ArrowDataType::Decimal256(_, _),
+        ) => Some(ScalarValue::Decimal256(
+            Some(unscaled),
+            u8::try_from(precision).ok()?,
+            i8::try_from(scale).ok()?,
+        )),
         // Paimon compares bytes using Java's signed-byte ordering, while Arrow compares
         // binary values using unsigned lexicographic ordering. Publishing the manifest
         // bounds would therefore be unsound for values crossing 0x7f/0x80.

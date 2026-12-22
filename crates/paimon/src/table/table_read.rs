@@ -2832,6 +2832,10 @@ fn scalar_compare(
     compare!(BooleanArray, |a: &BooleanArray, r| a.value(r));
     compare!(Date32Array, |a: &Date32Array, r| a.value(r));
     compare!(Decimal128Array, |a: &Decimal128Array, r| a.value(r));
+    compare!(
+        arrow_array::Decimal256Array,
+        |a: &arrow_array::Decimal256Array, r| a.value(r)
+    );
     compare!(Time32SecondArray, |a: &Time32SecondArray, r| a.value(r));
     compare!(Time32MillisecondArray, |a: &Time32MillisecondArray, r| a
         .value(r));

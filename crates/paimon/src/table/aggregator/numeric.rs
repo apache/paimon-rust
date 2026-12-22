@@ -23,7 +23,7 @@
 //! A Decimal `sum` whose result no
 //! longer fits the declared precision yields a NULL cell, matching Java
 //! `DecimalUtils.add` / `Decimal.fromBigDecimal` (which return null on
-//! precision or backing `i128` overflow rather than throwing).
+//! precision overflow).
 //!
 //! `min` / `max` extend to every ordered Paimon type: numerics, Decimal,
 //! Date, Time, Timestamp, and Char/VarChar.  Comparison is by native value
@@ -38,16 +38,17 @@
 
 use std::sync::Arc;
 
-use arrow_array::builder::Decimal128Builder;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray,
     Time32MillisecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray,
 };
+use arrow_buffer::i256;
+use arrow_data::decimal::is_validate_decimal256_precision as decimal_fits_precision;
 use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 use num_bigint::BigInt;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{Signed, Zero};
 
 use super::{unsupported_type_error, FieldAggregator};
 use crate::spec::DataType;
@@ -65,10 +66,10 @@ enum SumState {
     I64(Option<i64>),
     F32(Option<f32>),
     F64(Option<f64>),
-    Decimal128 {
+    Decimal {
         precision: u8,
         scale: i8,
-        acc: Option<i128>,
+        acc: Option<i256>,
     },
 }
 
@@ -97,7 +98,7 @@ impl SumAgg {
             DataType::BigInt(_) => SumState::I64(None),
             DataType::Float(_) => SumState::F32(None),
             DataType::Double(_) => SumState::F64(None),
-            DataType::Decimal(d) => SumState::Decimal128 {
+            DataType::Decimal(d) => SumState::Decimal {
                 precision: decimal_precision(d.precision(), field_name)?,
                 scale: decimal_scale(d.scale(), field_name)?,
                 acc: None,
@@ -125,7 +126,7 @@ impl FieldAggregator for SumAgg {
             SumState::I64(acc) => *acc = None,
             SumState::F32(acc) => *acc = None,
             SumState::F64(acc) => *acc = None,
-            SumState::Decimal128 { acc, .. } => *acc = None,
+            SumState::Decimal { acc, .. } => *acc = None,
         }
     }
 
@@ -198,8 +199,8 @@ impl FieldAggregator for SumAgg {
                 let v = downcast::<Float64Array>(array, &self.field_name)?.value(row_idx);
                 *acc = Some(acc.map_or(v, |prev| prev + v));
             }
-            SumState::Decimal128 { precision, acc, .. } => {
-                let v = downcast::<Decimal128Array>(array, &self.field_name)?.value(row_idx);
+            SumState::Decimal { precision, acc, .. } => {
+                let v = decimal_value(array, row_idx, &self.field_name)?;
                 let next = match *acc {
                     None => Some(v),
                     Some(prev) => prev.checked_add(v),
@@ -260,10 +261,10 @@ impl FieldAggregator for SumAgg {
                 let value = downcast::<Float64Array>(array, &self.field_name)?.value(row_idx);
                 *acc = Some(acc.unwrap_or(0.0) - value);
             }
-            SumState::Decimal128 { precision, acc, .. } => {
-                let value = downcast::<Decimal128Array>(array, &self.field_name)?.value(row_idx);
+            SumState::Decimal { precision, acc, .. } => {
+                let value = decimal_value(array, row_idx, &self.field_name)?;
                 *acc = acc
-                    .unwrap_or(0)
+                    .unwrap_or(i256::ZERO)
                     .checked_sub(value)
                     .filter(|result| decimal_fits_precision(*result, *precision));
             }
@@ -279,14 +280,14 @@ impl FieldAggregator for SumAgg {
             SumState::I64(acc) => Arc::new(Int64Array::from(vec![*acc])),
             SumState::F32(acc) => Arc::new(Float32Array::from(vec![*acc])),
             SumState::F64(acc) => Arc::new(Float64Array::from(vec![*acc])),
-            SumState::Decimal128 {
+            SumState::Decimal {
                 precision,
                 scale,
                 acc,
             } => {
                 // Java parity: `DecimalUtils.add` -> `Decimal.fromBigDecimal`
                 // returns null when the summed value no longer fits the
-                // declared precision (or the backing i128), so an overflowing
+                // declared precision, so an overflowing
                 // sum yields a NULL cell rather than a silently out-of-range
                 // Decimal.
                 let fitted = acc.filter(|v| decimal_fits_precision(*v, *precision));
@@ -308,10 +309,10 @@ enum ProductState {
     I64(Option<i64>),
     F32(Option<f32>),
     F64(Option<f64>),
-    Decimal128 {
+    Decimal {
         precision: u8,
         scale: i8,
-        acc: Option<i128>,
+        acc: Option<i256>,
     },
 }
 
@@ -340,7 +341,7 @@ impl ProductAgg {
             DataType::BigInt(_) => ProductState::I64(None),
             DataType::Float(_) => ProductState::F32(None),
             DataType::Double(_) => ProductState::F64(None),
-            DataType::Decimal(d) => ProductState::Decimal128 {
+            DataType::Decimal(d) => ProductState::Decimal {
                 precision: decimal_precision(d.precision(), field_name)?,
                 scale: decimal_scale(d.scale(), field_name)?,
                 acc: None,
@@ -368,7 +369,7 @@ impl FieldAggregator for ProductAgg {
             ProductState::I64(acc) => *acc = None,
             ProductState::F32(acc) => *acc = None,
             ProductState::F64(acc) => *acc = None,
-            ProductState::Decimal128 { acc, .. } => *acc = None,
+            ProductState::Decimal { acc, .. } => *acc = None,
         }
     }
 
@@ -441,16 +442,17 @@ impl FieldAggregator for ProductAgg {
                 let v = downcast::<Float64Array>(array, &self.field_name)?.value(row_idx);
                 *acc = Some(acc.map_or(v, |prev| prev * v));
             }
-            ProductState::Decimal128 {
+            ProductState::Decimal {
                 precision,
                 scale,
                 acc,
             } => {
-                let value = downcast::<Decimal128Array>(array, &self.field_name)?.value(row_idx);
+                let value = decimal_value(array, row_idx, &self.field_name)?;
                 *acc = match *acc {
                     None => Some(value),
                     Some(previous) => {
-                        let product = BigInt::from(previous) * BigInt::from(value);
+                        let product = BigInt::from_signed_bytes_le(&previous.to_le_bytes())
+                            * BigInt::from_signed_bytes_le(&value.to_le_bytes());
                         let divisor = BigInt::from(10u8).pow(*scale as u32);
                         rounded_decimal(&product, &divisor, *precision)
                     }
@@ -525,14 +527,14 @@ impl FieldAggregator for ProductAgg {
                     *previous /= value;
                 }
             }
-            ProductState::Decimal128 {
+            ProductState::Decimal {
                 precision,
                 scale,
                 acc,
             } => {
-                let value = downcast::<Decimal128Array>(array, &self.field_name)?.value(row_idx);
+                let value = decimal_value(array, row_idx, &self.field_name)?;
                 if let Some(previous) = *acc {
-                    if value == 0 {
+                    if value == i256::ZERO {
                         return Err(crate::Error::DataInvalid {
                             message: format!(
                                 "product retract divides by zero for '{}'",
@@ -541,8 +543,9 @@ impl FieldAggregator for ProductAgg {
                             source: None,
                         });
                     }
-                    let numerator = BigInt::from(previous) * BigInt::from(10u8).pow(*scale as u32);
-                    let denominator = BigInt::from(value);
+                    let numerator = BigInt::from_signed_bytes_le(&previous.to_le_bytes())
+                        * BigInt::from(10u8).pow(*scale as u32);
+                    let denominator = BigInt::from_signed_bytes_le(&value.to_le_bytes());
                     if !decimal_division_terminates(&numerator, &denominator) {
                         return Err(crate::Error::DataInvalid {
                             message: format!(
@@ -567,7 +570,7 @@ impl FieldAggregator for ProductAgg {
             ProductState::I64(acc) => Arc::new(Int64Array::from(vec![*acc])),
             ProductState::F32(acc) => Arc::new(Float32Array::from(vec![*acc])),
             ProductState::F64(acc) => Arc::new(Float64Array::from(vec![*acc])),
-            ProductState::Decimal128 {
+            ProductState::Decimal {
                 precision,
                 scale,
                 acc,
@@ -576,7 +579,7 @@ impl FieldAggregator for ProductAgg {
     }
 }
 
-fn rounded_decimal(numerator: &BigInt, denominator: &BigInt, precision: u8) -> Option<i128> {
+fn rounded_decimal(numerator: &BigInt, denominator: &BigInt, precision: u8) -> Option<i256> {
     let quotient = numerator / denominator;
     let remainder = numerator % denominator;
     let rounded = if remainder.abs() * 2 >= denominator.abs() {
@@ -589,8 +592,7 @@ fn rounded_decimal(numerator: &BigInt, denominator: &BigInt, precision: u8) -> O
     } else {
         quotient
     };
-    rounded
-        .to_i128()
+    crate::common::decimal::decode_decimal256(&rounded.to_signed_bytes_be())
         .filter(|value| decimal_fits_precision(*value, precision))
 }
 
@@ -627,10 +629,10 @@ enum MinMaxState {
     I64(Option<i64>),
     F32(Option<f32>),
     F64(Option<f64>),
-    Decimal128 {
+    Decimal {
         precision: u8,
         scale: i8,
-        acc: Option<i128>,
+        acc: Option<i256>,
     },
     Date32(Option<i32>),
     /// Paimon `TIME` is encoded as Arrow `Time32(Millisecond)` regardless of
@@ -665,7 +667,7 @@ fn make_minmax_state(
         DataType::BigInt(_) => MinMaxState::I64(None),
         DataType::Float(_) => MinMaxState::F32(None),
         DataType::Double(_) => MinMaxState::F64(None),
-        DataType::Decimal(d) => MinMaxState::Decimal128 {
+        DataType::Decimal(d) => MinMaxState::Decimal {
             precision: decimal_precision(d.precision(), field_name)?,
             scale: decimal_scale(d.scale(), field_name)?,
             acc: None,
@@ -831,7 +833,16 @@ fn agg_minmax(
         MinMaxState::I64(acc) => update_primitive!(acc, Int64Array),
         MinMaxState::F32(acc) => update_float!(acc, Float32Array),
         MinMaxState::F64(acc) => update_float!(acc, Float64Array),
-        MinMaxState::Decimal128 { acc, .. } => update_primitive!(acc, Decimal128Array),
+        MinMaxState::Decimal { acc, .. } => {
+            let v = decimal_value(array, row_idx, field_name)?;
+            *acc = Some(acc.map_or(v, |prev| {
+                if keep_smaller {
+                    prev.min(v)
+                } else {
+                    prev.max(v)
+                }
+            }));
+        }
         MinMaxState::Date32(acc) => update_primitive!(acc, Date32Array),
         MinMaxState::Time32Ms(acc) => update_primitive!(acc, Time32MillisecondArray),
         MinMaxState::Timestamp { unit, acc, .. } => match unit {
@@ -903,7 +914,7 @@ fn minmax_result(state: &MinMaxState, agg_name: &str, field_name: &str) -> crate
         MinMaxState::I64(acc) => Arc::new(Int64Array::from(vec![*acc])),
         MinMaxState::F32(acc) => Arc::new(Float32Array::from(vec![*acc])),
         MinMaxState::F64(acc) => Arc::new(Float64Array::from(vec![*acc])),
-        MinMaxState::Decimal128 {
+        MinMaxState::Decimal {
             precision,
             scale,
             acc,
@@ -944,7 +955,7 @@ fn reset_minmax(state: &mut MinMaxState) {
         MinMaxState::I64(acc) => *acc = None,
         MinMaxState::F32(acc) => *acc = None,
         MinMaxState::F64(acc) => *acc = None,
-        MinMaxState::Decimal128 { acc, .. } => *acc = None,
+        MinMaxState::Decimal { acc, .. } => *acc = None,
         MinMaxState::Date32(acc) => *acc = None,
         MinMaxState::Time32Ms(acc) => *acc = None,
         MinMaxState::Timestamp { acc, .. } => *acc = None,
@@ -1100,38 +1111,42 @@ fn overflow_error(agg_name: &str, field_name: &str) -> crate::Error {
     }
 }
 
-/// Whether `value` (an unscaled Decimal128 raw value) fits within `precision`
-/// decimal digits, i.e. `|value| < 10^precision`. Decimal128 precision is at
-/// most 38, so `10^precision` always fits in `u128`; the `checked_pow` guard
-/// degrades to "fits" only for impossible precisions.
-fn decimal_fits_precision(value: i128, precision: u8) -> bool {
-    10u128
-        .checked_pow(precision as u32)
-        .map(|limit| value.unsigned_abs() < limit)
-        .unwrap_or(true)
+fn decimal_value(array: &dyn Array, row: usize, name: &str) -> crate::Result<i256> {
+    if matches!(array.data_type(), ArrowDataType::Decimal256(..)) {
+        Ok(downcast::<Decimal256Array>(array, name)?.value(row))
+    } else {
+        Ok(i256::from(
+            downcast::<Decimal128Array>(array, name)?.value(row),
+        ))
+    }
 }
 
 fn decimal_array(
     precision: u8,
     scale: i8,
-    value: Option<i128>,
+    value: Option<i256>,
     agg_name: &str,
     field_name: &str,
 ) -> crate::Result<ArrayRef> {
-    let mut builder = Decimal128Builder::with_capacity(1)
-        .with_precision_and_scale(precision, scale)
-        .map_err(|e| crate::Error::DataInvalid {
-            message: format!(
-                "Aggregate function '{agg_name}' failed to build Decimal128 array for \
-                 field '{field_name}': {e}"
-            ),
-            source: Some(Box::new(e)),
-        })?;
-    match value {
-        Some(v) => builder.append_value(v),
-        None => builder.append_null(),
+    let invalid = |e| {
+        crate::Error::DataInvalid {
+        message: format!("Aggregate function '{agg_name}' failed to build decimal array for field '{field_name}': {e}"),
+        source: Some(Box::new(e)),
     }
-    Ok(Arc::new(builder.finish()))
+    };
+    if precision > arrow_schema::DECIMAL128_MAX_PRECISION {
+        Ok(Arc::new(
+            Decimal256Array::from(vec![value])
+                .with_precision_and_scale(precision, scale)
+                .map_err(invalid)?,
+        ))
+    } else {
+        Ok(Arc::new(
+            Decimal128Array::from(vec![value.and_then(i256::to_i128)])
+                .with_precision_and_scale(precision, scale)
+                .map_err(invalid)?,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1260,6 +1275,39 @@ mod tests {
         let a = agg.result().unwrap();
         let v = a.as_any().downcast_ref::<Float64Array>().unwrap().value(0);
         assert!((v - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decimal256_aggregates_keep_full_coefficients() {
+        let ty = DataType::Decimal(DecimalType::new(76, 38).unwrap());
+        let unit = i256::from(10).wrapping_pow(38);
+        let big = i256::from(3) * unit;
+        let values = Decimal256Array::from(vec![big, unit, "9".repeat(76).parse().unwrap()])
+            .with_precision_and_scale(76, 38)
+            .unwrap();
+        let mut sum = sum_agg(ty.clone());
+        let mut product = ProductAgg::new("v", &ty).unwrap();
+        let mut min = min_agg(ty.clone());
+        let mut max = max_agg(ty);
+        let check = |agg: &mut dyn FieldAggregator, expected| {
+            agg.agg(&values, 0).unwrap();
+            agg.agg(&values, 1).unwrap();
+            let out = agg.result().unwrap();
+            assert_eq!(out.data_type(), values.data_type());
+            assert_eq!(
+                out.as_any()
+                    .downcast_ref::<Decimal256Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        };
+        check(&mut sum, big + unit);
+        check(&mut product, big);
+        check(&mut min, unit);
+        check(&mut max, big);
+        sum.agg(&values, 2).unwrap();
+        assert!(sum.result().unwrap().is_null(0));
     }
 
     #[test]

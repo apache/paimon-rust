@@ -113,7 +113,7 @@ file row offsets.
 
 Scans declare DataFusion `Range` partitioning when every table partition key is
 present unchanged in the scan output and uses a supported type: Boolean,
-integers, strings, Date, millisecond Time, or Decimal128. Composite keys use
+integers, strings, Date, millisecond Time, Decimal128, or Decimal256. Composite keys use
 lexicographic order with `ASC NULLS LAST`. Whole splits with equal partition
 keys stay together; adjacent key groups are combined into at most the configured
 `datafusion.execution.target_partitions`. This can avoid exchanges for compatible
@@ -447,7 +447,7 @@ The following SQL data types are supported in CREATE TABLE and mapped to their c
 | `DATE` | DateType | |
 | `TIMESTAMP[(p)]` | TimestampType | Precision p: 0/3/6/9, default 3 |
 | `TIMESTAMP WITH TIME ZONE` | LocalZonedTimestampType | |
-| `DECIMAL(p, s)` | DecimalType | |
+| `DECIMAL(p, s)` | DecimalType | Precision 1–76, scale 0–p. Precisions above 38 use Arrow Decimal256. |
 | `ARRAY<element>` | ArrayType | e.g. `ARRAY<INT>` |
 | `VECTOR<element, n>` | VectorType | Fixed-size vector; `n` is between 1 and 2147483647 |
 | `MAP(key, value)` | MapType | e.g. `MAP(STRING, INT)` |

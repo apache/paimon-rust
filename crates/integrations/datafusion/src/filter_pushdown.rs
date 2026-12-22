@@ -819,22 +819,31 @@ pub(crate) fn scalar_to_datum(scalar: &ScalarValue, data_type: &DataType) -> Opt
         DataType::Time(_) => scalar_to_time_datum(scalar),
         DataType::Timestamp(_) => scalar_to_timestamp_datum(scalar),
         DataType::LocalZonedTimestamp(_) => scalar_to_local_zoned_timestamp_datum(scalar),
-        DataType::Decimal(decimal) => match scalar {
-            ScalarValue::Decimal128(Some(unscaled), precision, scale)
-                if u32::from(*precision) <= decimal.precision() && i32::from(*scale) >= 0 =>
+        DataType::Decimal(decimal) => {
+            let (unscaled, precision, scale) = match scalar {
+                ScalarValue::Decimal128(Some(v), p, s) => ((*v).into(), *p, *s),
+                ScalarValue::Decimal256(Some(v), p, s) => (*v, *p, *s),
+                _ => return None,
+            };
+            if u32::from(precision) > decimal.precision()
+                || u32::try_from(scale).ok()? != decimal.scale()
             {
-                let scale = u32::try_from(i32::from(*scale)).ok()?;
-                if scale != decimal.scale() {
-                    return None;
-                }
-                Some(Datum::Decimal {
-                    unscaled: *unscaled,
+                return None;
+            }
+            Some(if decimal.is_wide() {
+                Datum::Decimal256 {
+                    unscaled,
                     precision: decimal.precision(),
                     scale: decimal.scale(),
-                })
-            }
-            _ => None,
-        },
+                }
+            } else {
+                Datum::Decimal {
+                    unscaled: unscaled.to_i128()?,
+                    precision: decimal.precision(),
+                    scale: decimal.scale(),
+                }
+            })
+        }
         DataType::Binary(_) | DataType::VarBinary(_) => match scalar {
             ScalarValue::Binary(Some(value))
             | ScalarValue::BinaryView(Some(value))

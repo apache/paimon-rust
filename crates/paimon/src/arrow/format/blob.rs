@@ -598,6 +598,23 @@ fn decode_blob_map_keys(keys: &[Bytes], key_type: &DataType) -> crate::Result<Ar
         DataType::Binary(_) | DataType::VarBinary(_) => Ok(Arc::new(
             BinaryArray::from_iter_values(keys.iter().map(|key| key.as_ref())),
         )),
+        DataType::Decimal(decimal) if decimal.is_wide() => {
+            let invalid = || Error::DataInvalid {
+                message: "Invalid MAP<X, BLOB> Decimal256 key".into(),
+                source: None,
+            };
+            let values = keys
+                .iter()
+                .map(|key| crate::common::decimal::decode_decimal256(key).ok_or_else(invalid))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let array = arrow_array::Decimal256Array::from(values)
+                .with_precision_and_scale(decimal.precision() as u8, decimal.scale() as i8)
+                .map_err(|_| invalid())?;
+            array
+                .validate_decimal_precision(decimal.precision() as u8)
+                .map_err(|_| invalid())?;
+            Ok(Arc::new(array))
+        }
         DataType::Decimal(decimal) => {
             let values = keys
                 .iter()
@@ -631,8 +648,9 @@ fn validate_blob_map_key_length(key_type: &DataType, length: u64) -> crate::Resu
         DataType::Int(_) | DataType::Date(_) | DataType::Time(_) => Some(4),
         DataType::BigInt(_) => Some(8),
         DataType::Decimal(decimal) if decimal.precision() <= 18 => Some(8),
-        DataType::Decimal(_) => {
-            if !(1..=16).contains(&length) {
+        DataType::Decimal(decimal) => {
+            let max = if decimal.is_wide() { 32 } else { 16 };
+            if !(1..=max).contains(&length) {
                 return Err(Error::DataInvalid {
                     message: "Invalid MAP<X, BLOB> decimal key".to_string(),
                     source: None,

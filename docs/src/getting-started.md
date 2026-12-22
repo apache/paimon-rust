@@ -148,6 +148,17 @@ of at most a quarter of the limit and closes the row group once its encoded size
 reaches the limit, so large or skewed batches stay close to it. These options
 affect new writes only.
 
+## Decimal precision
+
+`DECIMAL(p, s)` accepts 1 to 76 digits of precision and a scale from 0 to
+`p`. Rust uses Arrow `Decimal128Array` through precision 38 and
+`Decimal256Array` for precisions 39 to 76. Parquet, Avro and ROW support
+the full range. ORC cannot store decimals above precision 38.
+
+Use the column's declared precision and scale for writes, keys and partition
+values. Use `Datum::Decimal` through precision 38 and `Datum::Decimal256`
+above it. Hive bucket hashing supports decimal keys up to precision 38.
+
 ## Map and Multiset Arrow Values
 
 Paimon schemas can declare nullable MAP keys. Rust reads and writes MAP and
