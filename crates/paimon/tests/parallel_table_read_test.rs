@@ -34,7 +34,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -1481,6 +1481,74 @@ async fn managed_pk_blob_splits_read_concurrently_by_default() {
 #[tokio::test]
 async fn optimized_de_blob_splits_read_concurrently_with_explicit_budget() {
     check_parallel_blob_reads("de", Some("4mb")).await;
+}
+
+#[derive(Debug, Default)]
+struct BlobRangeTracker {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl FileBlockCache for BlobRangeTracker {
+    async fn get(&self, path: &str, range: Range<u64>) -> Option<Bytes> {
+        // The middle block of each payload is independent of footer/index reads.
+        if path.ends_with(".blob") && range.start == 64 * 1024 {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        None
+    }
+
+    async fn put(&self, _path: &str, _offset: u64, _data: Bytes) {}
+    async fn invalidate_path(&self, _path: &str) {}
+    async fn invalidate_prefix(&self, _prefix: &str) {}
+}
+
+#[tokio::test]
+async fn explicit_blob_parallelism_is_shared_across_splits() {
+    let payload = vec![7; 256 * 1024];
+    let (io, table) = write_partitioned_blobs("de", 4, &[&payload], 1024, None).await;
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 4);
+    for ordered in [false, true] {
+        let tracker = Arc::new(BlobRangeTracker::default());
+        let gated = Table::new(
+            io.clone()
+                .with_file_block_cache(tracker.clone(), 64 * 1024, "data")
+                .unwrap(),
+            table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            None,
+        );
+        let mut builder = gated.new_read_builder();
+        builder.with_blob_parallelism(1).unwrap();
+        builder.with_filter(
+            PredicateBuilder::new(gated.schema().fields())
+                .is_not_null("id")
+                .unwrap(),
+        );
+        let read = builder.new_read().unwrap().with_parallelism(4).unwrap();
+        let batches = read
+            .with_ordered(ordered)
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(tracker.peak.load(Ordering::SeqCst), 1);
+        let mut rows = batches.iter().flat_map(blob_rows).collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            (0..4)
+                .map(|p| (p, 0, Some(payload.len())))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>) {

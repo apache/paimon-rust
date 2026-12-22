@@ -26,7 +26,6 @@ use super::incremental_scan::{IncrementalScan, IncrementalScanMode};
 use super::partition_filter::PartitionFilter;
 use super::table_read::{configured_parquet_read_budget, TableRead};
 use super::{Table, TableScan};
-use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::resource::ResourceContext;
 use crate::spec::{CoreOptions, DataField, Predicate};
 use crate::table::source::RowRange;
@@ -299,7 +298,7 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    /// Set the maximum number of concurrent BLOB range reads for the resulting read.
+    /// Set the maximum number of concurrent BLOB range reads across split workers.
     pub fn with_blob_parallelism(&mut self, blob_parallelism: usize) -> Result<&mut Self> {
         if blob_parallelism == 0 {
             return Err(Error::DataInvalid {
@@ -405,7 +404,7 @@ struct PaimonReadBuilder<'a> {
     derived_row_ranges: Option<Vec<RowRange>>,
     case_sensitive: bool,
     parquet_read_budget: Option<Arc<crate::arrow::ReadBudget>>,
-    blob_parallelism: usize,
+    blob_parallelism: Option<usize>,
 }
 
 impl<'a> PaimonReadBuilder<'a> {
@@ -421,7 +420,7 @@ impl<'a> PaimonReadBuilder<'a> {
             derived_row_ranges: None,
             case_sensitive: true,
             parquet_read_budget: None,
-            blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
+            blob_parallelism: None,
         }
     }
 
@@ -557,7 +556,7 @@ impl<'a> PaimonReadBuilder<'a> {
     }
 
     fn with_blob_parallelism(&mut self, blob_parallelism: usize) -> &mut Self {
-        self.blob_parallelism = blob_parallelism;
+        self.blob_parallelism = Some(blob_parallelism);
         self
     }
 
@@ -646,11 +645,14 @@ impl<'a> PaimonReadBuilder<'a> {
             Some(budget) => Arc::clone(budget),
             None => configured_parquet_read_budget(self.table)?,
         };
-        TableRead::new(self.table, read_type, self.filter.data_predicates.clone())
+        let read = TableRead::new(self.table, read_type, self.filter.data_predicates.clone())
             .with_partition_predicate(self.filter.partition_predicate.clone())
             .with_parquet_read_budget(parquet_read_budget)
-            .with_blob_parallelism(self.blob_parallelism)
-            .map(|read| read.with_limit(self.limit))
+            .with_limit(self.limit);
+        match self.blob_parallelism {
+            Some(limit) => read.with_blob_parallelism(limit),
+            None => Ok(read),
+        }
     }
 
     /// An explicit selector replaces derived partition pruning. Retain the

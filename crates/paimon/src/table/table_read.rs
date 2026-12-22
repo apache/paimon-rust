@@ -261,7 +261,8 @@ impl<'a> TableRead<'a> {
         })
     }
 
-    /// Set the maximum number of concurrent BLOB range reads for this read.
+    /// Set the maximum number of concurrent BLOB range reads across split workers.
+    /// Workers divide this limit evenly, so some capacity may remain unused.
     pub fn with_blob_parallelism(self, blob_parallelism: usize) -> crate::Result<Self> {
         if blob_parallelism == 0 {
             return Err(crate::Error::DataInvalid {
@@ -573,9 +574,18 @@ struct PaimonTableRead<'a> {
     parquet_read_budget: Option<Arc<ReadBudget>>,
     resources: Option<ResourceContext>,
     data_file_read_timing: Option<Arc<DataFileReadTiming>>,
-    blob_parallelism: usize,
+    blob_parallelism: Option<usize>,
     limit: Option<usize>,
     update_read: bool,
+}
+
+// The default is per worker. An explicit limit applies to the entire read,
+// including when it happens to equal the default.
+fn blob_reads_per_worker(configured: Option<usize>, workers: usize) -> usize {
+    match configured {
+        Some(limit) => (limit.min(MAX_TOTAL_BLOB_READS) / workers).max(1),
+        None => (MAX_TOTAL_BLOB_READS / workers).clamp(1, DEFAULT_BLOB_READ_PARALLELISM),
+    }
 }
 
 fn execution_parallelism(
@@ -612,7 +622,7 @@ impl<'a> PaimonTableRead<'a> {
             parquet_read_budget: None,
             resources: None,
             data_file_read_timing: None,
-            blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
+            blob_parallelism: None,
             limit: None,
             update_read: false,
         }
@@ -678,6 +688,14 @@ impl<'a> PaimonTableRead<'a> {
             !blob_fields.is_empty()
         };
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
+        // Each active BLOB worker needs at least one request slot. Apply the
+        // limit before assigning workers to splits and independent files.
+        let parallelism = match self.blob_parallelism {
+            Some(limit) if !blob_fields.is_empty() => {
+                parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
+            }
+            _ => parallelism,
+        };
         let parallelism = execution_parallelism(
             parallelism,
             self.limit,
@@ -731,9 +749,7 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             budget
         };
-        let blob_parallelism = self
-            .blob_parallelism
-            .min((MAX_TOTAL_BLOB_READS / workers).max(1));
+        let blob_parallelism = blob_reads_per_worker(self.blob_parallelism, workers);
         let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
         Ok(match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
@@ -780,7 +796,7 @@ impl<'a> PaimonTableRead<'a> {
                 // The shared budget already carries this read's resources.
                 resources: None,
                 data_file_read_timing: data_file_read_timing.clone(),
-                blob_parallelism,
+                blob_parallelism: Some(blob_parallelism),
                 limit,
                 update_read,
             };
@@ -866,8 +882,13 @@ impl<'a> PaimonTableRead<'a> {
     }
 
     fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
-        self.blob_parallelism = blob_parallelism;
+        self.blob_parallelism = Some(blob_parallelism);
         self
+    }
+
+    fn blob_parallelism(&self) -> usize {
+        self.blob_parallelism
+            .unwrap_or(DEFAULT_BLOB_READ_PARALLELISM)
     }
 
     fn parquet_read_budget(&self) -> crate::Result<Arc<ReadBudget>> {
@@ -1155,7 +1176,7 @@ impl<'a> PaimonTableRead<'a> {
         let data_predicates = self.data_predicates.clone();
         let partition_predicate = self.partition_predicate.clone();
         let parquet_read_budget = self.parquet_read_budget()?;
-        let blob_parallelism = self.blob_parallelism;
+        let blob_parallelism = self.blob_parallelism();
         if pairs.is_empty() {
             return Ok(Box::pin(stream::empty()));
         }
@@ -1751,7 +1772,7 @@ impl<'a> PaimonTableRead<'a> {
                 BlobViewResolver::new(
                     catalog,
                     core_options.blob_as_descriptor(),
-                    self.blob_parallelism,
+                    self.blob_parallelism(),
                 )
             })
         } else {
@@ -1841,7 +1862,7 @@ impl<'a> PaimonTableRead<'a> {
                 stream,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 self.limit,
             ),
             None => resolve_primary_key_blob_stream(
@@ -1849,7 +1870,7 @@ impl<'a> PaimonTableRead<'a> {
                 &self.read_type,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 None,
             ),
         })
@@ -1919,7 +1940,7 @@ impl<'a> PaimonTableRead<'a> {
                 stream,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 self.limit,
             ));
         }
@@ -1930,7 +1951,7 @@ impl<'a> PaimonTableRead<'a> {
             self.read_type(),
             core_options,
             self.table.file_io.clone(),
-            self.blob_parallelism,
+            self.blob_parallelism(),
             self.limit,
         ))
     }
@@ -2057,7 +2078,7 @@ impl<'a> PaimonTableRead<'a> {
         .with_partition_fields(self.table.schema().partition_fields())
         .with_batch_size(Some(core_options.read_batch_size()?))
         .with_limit(self.limit)
-        .with_blob_parallelism(self.blob_parallelism)
+        .with_blob_parallelism(self.blob_parallelism())
         .with_parquet_read_budget(Some(self.parquet_read_budget()?))
         .with_table_options(self.table.schema().options().clone())
         .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?)
@@ -2085,7 +2106,7 @@ impl<'a> PaimonTableRead<'a> {
         .with_blob_as_descriptor(core_options.blob_as_descriptor())
         .with_file_index_read_enabled(core_options.file_index_read_enabled())
         .with_batch_size(Some(core_options.read_batch_size()?))
-        .with_blob_parallelism(self.blob_parallelism)
+        .with_blob_parallelism(self.blob_parallelism())
         .with_parquet_read_budget(Some(self.parquet_read_budget()?))
         .with_table_options(self.table.schema().options().clone())
         .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?)
@@ -2924,6 +2945,25 @@ fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_blob_limit_is_divided_even_when_it_matches_the_default() {
+        assert_eq!(
+            blob_reads_per_worker(None, 4),
+            DEFAULT_BLOB_READ_PARALLELISM
+        );
+        assert_eq!(
+            blob_reads_per_worker(Some(DEFAULT_BLOB_READ_PARALLELISM), 4),
+            DEFAULT_BLOB_READ_PARALLELISM / 4
+        );
+        assert_eq!(blob_reads_per_worker(Some(5), 2), 2);
+        assert_eq!(blob_reads_per_worker(Some(5), 1), 5);
+        assert_eq!(
+            blob_reads_per_worker(Some(128), 4),
+            MAX_TOTAL_BLOB_READS / 4
+        );
+        assert_eq!(blob_reads_per_worker(None, 32), MAX_TOTAL_BLOB_READS / 32);
+    }
 
     #[test]
     fn split_execution_worker_policy_limits_speculation() {
