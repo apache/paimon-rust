@@ -53,9 +53,25 @@ pub(crate) async fn track_metadata_reads<T>(
         .await
 }
 
+/// The synchronous relation planner may resolve a view on a different thread.
+/// Carry the recursion path in and propagate nested metadata reads back out.
+pub(crate) fn block_on_view_planning(
+    future: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    let path = VIEW_PATH.try_with(Clone::clone).unwrap_or_default();
+    let ((), reads_metadata) = crate::runtime::block_on_with_runtime(
+        VIEW_PATH.scope(path, track_metadata_reads(future)),
+        "view planning thread panicked",
+    )?;
+    if reads_metadata {
+        record_metadata_read();
+    }
+    Ok(())
+}
+
 /// Stored only for SQL temporary views whose planning read partition metadata.
-/// The schema provider resolves these back to ordinary ViewTables before SQL
-/// planning, so optimizers and DML snapshot pinning still see the source scans.
+/// LazyViewTable resolves these anew for each query so the optimizer and DML
+/// snapshot pinning still see the source scans.
 pub(crate) struct MetadataView {
     query: String,
     catalog: String,
