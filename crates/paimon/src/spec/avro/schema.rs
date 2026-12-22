@@ -303,7 +303,7 @@ fn skip_field_inner(
                 }
                 let count = if count < 0 {
                     cursor.skip_long()?;
-                    (-count) as usize
+                    super::decode::neg_count_to_usize(count)?
                 } else {
                     count as usize
                 };
@@ -321,7 +321,7 @@ fn skip_field_inner(
                 }
                 let count = if count < 0 {
                     cursor.skip_long()?;
-                    (-count) as usize
+                    super::decode::neg_count_to_usize(count)?
                 } else {
                     count as usize
                 };
@@ -397,5 +397,20 @@ mod tests {
             }
             _ => panic!("expected record"),
         }
+    }
+
+    #[test]
+    fn test_skip_field_rejects_i64_min_block_count() {
+        // Zigzag(i64::MIN) = u64::MAX (0xFF * 9, 0x01), followed by block byte-size 0 (0x00).
+        let encoded = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00,
+        ];
+        let array_schema = FieldSchema::Array(Box::new(FieldSchema::Null));
+        let mut cursor = super::super::cursor::AvroCursor::new(&encoded);
+        assert!(skip_field(&mut cursor, &array_schema).is_err());
+
+        let map_schema = FieldSchema::Map(Box::new(FieldSchema::Null));
+        let mut cursor = super::super::cursor::AvroCursor::new(&encoded);
+        assert!(skip_field(&mut cursor, &map_schema).is_err());
     }
 }
