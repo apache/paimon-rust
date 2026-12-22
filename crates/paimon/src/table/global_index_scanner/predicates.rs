@@ -196,15 +196,7 @@ pub(super) fn select_entries_for_predicates<'a>(
     entries: &'a [GlobalIndexEntry],
     predicates: &[(PredicateOperator, &[Datum], &DataType)],
 ) -> Vec<&'a GlobalIndexEntry> {
-    let compatible = entries
-        .iter()
-        .filter(|entry| {
-            predicates
-                .iter()
-                .all(|(op, literals, _)| entry_supports_predicate(entry, *op, literals))
-        })
-        .collect::<Vec<_>>();
-
+    let compatible = compatible_entries(entries, predicates);
     if predicates
         .iter()
         .any(|(op, _, _)| *op == PredicateOperator::Contains)
@@ -219,4 +211,18 @@ pub(super) fn select_entries_for_predicates<'a>(
     } else {
         compatible
     }
+}
+
+pub(super) fn compatible_entries<'a>(
+    entries: &'a [GlobalIndexEntry],
+    predicates: &[(PredicateOperator, &[Datum], &DataType)],
+) -> Vec<&'a GlobalIndexEntry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            predicates
+                .iter()
+                .all(|(op, literals, _)| entry_supports_predicate(entry, *op, literals))
+        })
+        .collect()
 }

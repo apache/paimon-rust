@@ -47,8 +47,8 @@ use crate::fm_index::{manifest_row_range, FMReadOptions};
 use crate::io::index_cache::IndexReadContext;
 use crate::io::FileIO;
 use crate::spec::{
-    DataField, DataType, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry,
-    Predicate,
+    DataField, DataType, Datum, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry,
+    Predicate, PredicateOperator,
 };
 use crate::table::RowRange;
 use crate::{Error, Result};
@@ -139,6 +139,8 @@ pub(crate) struct GlobalIndexScanner {
     /// Only ordinary bounded batch scans defer expansion. Search prefilters
     /// need exactness metadata and always use the original range path.
     defer_bitmap_ranges: bool,
+    /// Vector prefilters follow Java's per-range reader budgets and exact string matches.
+    vector_filter: bool,
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
@@ -427,6 +429,7 @@ impl GlobalIndexScanner {
             table_path: table_path.trim_end_matches('/').to_string(),
             global_index_thread_num,
             defer_bitmap_ranges: false,
+            vector_filter: false,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
             index_context,
@@ -583,6 +586,37 @@ impl GlobalIndexScanner {
         )
     }
 
+    fn entries_for_predicates<'a>(
+        &self,
+        entries: &'a [GlobalIndexEntry],
+        predicates: &[(PredicateOperator, &[Datum], &DataType)],
+    ) -> Vec<&'a GlobalIndexEntry> {
+        // A vector search may have disjoint Bitmap and FM partitions.
+        // Preferring FM globally would lose matches in the other partitions.
+        if self.vector_filter {
+            predicates::compatible_entries(entries, predicates)
+        } else {
+            predicates::select_entries_for_predicates(entries, predicates)
+        }
+    }
+
+    /// Vector search only probes scalar indexes overlapping its indexed splits.
+    /// The input ranges are sorted and disjoint.
+    pub(super) fn for_vector_ranges(mut self, ranges: &[RowRange]) -> Self {
+        self.vector_filter = true;
+        for (_, entries) in &mut self.entries_by_field {
+            entries.retain(|entry| {
+                let i = ranges.partition_point(|r| r.to() < entry.row_range_start);
+                ranges
+                    .get(i)
+                    .is_some_and(|r| r.from() <= entry.row_range_end)
+            });
+        }
+        self.entries_by_field
+            .retain(|(_, entries)| !entries.is_empty());
+        self
+    }
+
     /// Scalar candidates and Java's exactness contract for searches which rank
     /// rows before applying the row predicate. The third value lists the rows
     /// that are only candidates; the answer is exact for the rows a caller
@@ -641,10 +675,8 @@ impl GlobalIndexScanner {
                 let Some((_, entries)) = self.indexed_leaf(column, *op, literals) else {
                     return false;
                 };
-                let selected = predicates::select_entries_for_predicates(
-                    entries,
-                    &[(*op, literals.as_slice(), data_type)],
-                );
+                let selected =
+                    self.entries_for_predicates(entries, &[(*op, literals.as_slice(), data_type)]);
                 let covered = crate::table::merge_row_ranges(
                     selected
                         .into_iter()

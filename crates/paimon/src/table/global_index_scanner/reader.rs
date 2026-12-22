@@ -464,6 +464,9 @@ impl GlobalIndexScanner {
         let mut bitmap_total = 0i64;
         let mut btree_valid = true;
         let mut bitmap_valid = true;
+        // Each Java OffsetGlobalIndexReader has its own budget. Files
+        // covering the same row range still share a single limit.
+        let mut bitmap_sizes = std::collections::HashMap::new();
 
         for (entry, selected) in entries.iter().zip(selected) {
             if !selected {
@@ -474,13 +477,17 @@ impl GlobalIndexScanner {
                     plan.selected_btree += 1;
                     btree_valid &= add_file_size(&mut btree_total, entry.file_size);
                 }
-                GlobalIndexFileKind::Bitmap => {
+                GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => {
                     plan.selected_bitmap += 1;
-                    bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
-                }
-                GlobalIndexFileKind::Multivalue => {
-                    plan.selected_bitmap += 1;
-                    bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
+                    if self.vector_filter {
+                        let size = bitmap_sizes
+                            .entry((entry.row_range_start, entry.row_range_end))
+                            .or_default();
+                        bitmap_valid &= add_file_size(size, entry.file_size);
+                        bitmap_total = bitmap_total.max(*size);
+                    } else {
+                        bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
+                    }
                 }
                 GlobalIndexFileKind::FM
                 | GlobalIndexFileKind::RTree

@@ -689,6 +689,121 @@ def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
         assert list(search.execute().row_ids()) == [1]
 
 
+@pytest.mark.parametrize("index_type,other", [
+    ("bitmap", None), ("fm", None), ("bitmap", "btree"), ("bitmap", "fm"),
+])
+def test_partial_or_exact_string_matches(tmp_path, index_type, other):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, embedding FLOAT[], name STRING, pt INT)
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'global-index.filter.refine-from-data'='false',
+        'vector-index.post-filter.candidates-factor'='1', 'fm-index.sa-sample-rate'='1',
+        'fm-index.locate-cost-ratio'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    for pt, kind in enumerate([index_type, other] if other else [index_type]):
+        append(table, id=ints(3 * pt, 3 * pt + 1, 3 * pt + 2),
+               embedding=pa.array([[0, 1], [0.2, 0.8], [1, 0]], pa.list_(pa.float32())),
+               name=pa.array(["aa", "zz", "match" if pt == 0 else "other"]), pt=ints(pt, pt, pt))
+        (table.new_global_index_build_builder().with_index_column("name").with_index_type(kind)
+         .with_partition_filter({"method": "equal", "field": "pt", "literals": [pt]}).execute())
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    if other:
+        table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    cases = [("contains", "atc")]
+    if index_type == "bitmap" and not other:
+        cases.extend([("endsWith", "tch"), ("like", "%atc%")])
+    for op, value in cases:
+        leaf = {"method": op, "field": "name", "literals": [value]}
+        for row_id in ([2, 5] if other else [2]):
+            # A lossy reader on another partition cannot invalidate an
+            # exact match, and its own non-null candidates are not proofs.
+            arm = {"method": "and", "children": [
+                leaf, {"method": "equal", "field": "id", "literals": [row_id]},
+            ]} if other else leaf
+            predicate = {"method": "or", "children": [
+                arm, {"method": "isNull", "field": "embedding"},
+            ]}
+            search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+            assert list(search.execute().row_ids()) == ([2] if row_id == 2 else [])
+
+
+@pytest.mark.parametrize("raw_second", [True, False])
+def test_partial_or_bitmap_budget_per_range(tmp_path, raw_second):
+    from test_row_id_rewrite import append, ints
+
+    # The raw-only range has a larger bitmap than the indexed range's
+    # budget, so it must be excluded even with per-range accounting.
+    shards = [(1, [9, 15, 30]), (4, [5, 25, 45])]
+    table = _bitmap_range_table(tmp_path, [(1, [9, 15, 9])] if raw_second else shards)
+    if raw_second:
+        append(table, id=ints(4, 5, 6),
+               embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
+               pt=ints(0, 0, 0), price=ints(5, 25, 45),
+               tags=pa.array([None, [7], [2]], pa.list_(pa.int32())))
+        table.new_global_index_build_builder().with_index_column("price").with_index_type("bitmap").execute()
+    predicate = {"method": "or", "children": [
+        {"method": "between", "field": "price", "literals": [10, 20]},
+        {"method": "isNull", "field": "embedding"},
+    ]}
+    for mode in ("fast", "full", "detail"):
+        selected = table.copy({"vector-index.search-mode": mode})
+        search = _single(selected).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [1]
+
+
+def test_partial_or_nested_and_inherits_range(tmp_path):
+    table = _bitmap_range_table(tmp_path, [(1, [1, 2, 3]), (4, [9, 15, 9]), (7, [35, 40, 45])])
+    # Only the middle file fits. An unbounded lookup of either leaf declines.
+    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
+    table = table.copy({"bitmap-index.fallback-scan-max-size": f"{min(sizes)} b"})
+    lower = {"method": "greaterOrEqual", "field": "price", "literals": [10]}
+    upper = {"method": "lessOrEqual", "field": "price", "literals": [20]}
+    unknown = {"method": "isNull", "field": "embedding"}
+    by_id = {"method": "equal", "field": "id", "literals": [5]}
+    inner = {"method": "and", "children": [upper, {"method": "or", "children": [by_id, unknown]}]}
+    predicate = {"method": "and", "children": [
+        lower, {"method": "or", "children": [upper, dict(by_id, literals=[99])]},
+        {"method": "or", "children": [inner, unknown]},
+    ]}
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == [4]
+
+
+def test_partial_or_maxsim_trims_each_token_before_union(tmp_path):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, embeddings FLOAT[][])
+        WITH ('bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true',
+        'global-index.enabled'='true', 'vector-index.search-mode'='fast',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    vectors = [[[1, 0], [0.95, 0.2]], [[0, 1]], [[1, 1]]]
+    append(table, id=ints(0, 1, 2), embeddings=pa.array(vectors, pa.list_(pa.list_(pa.float32()))))
+    (table.new_global_index_build_builder().with_index_column("embeddings").with_index_type("ivf-flat")
+     .with_options({"ivf-flat.dimension": "2", "ivf-flat.nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    for value in (999, 2):
+        # Row 2 has the best combined score but loses both token-level top-1 searches.
+        predicate = {"method": "or", "children": [
+            {"method": "equal", "field": "id", "literals": [value]},
+            {"method": "isNotNull", "field": "embeddings"},
+        ]}
+        search = (table.new_vector_search_builder().with_vector_column("embeddings")
+                  .with_multi_vector(vectors=[(1, 0), (0, 1)]).with_limit(1)
+                  .with_option("refine_factor", "1").with_filter(predicate))
+        assert list(search.execute().row_ids()) == [0]
+        plan = search.new_vector_search_scan().scan()
+        result, = _read_with_executor(table, search, plan, False)
+        assert list(result.row_ids()) == [0]
+
+
 def test_centroid_full_text_precedes_top_k(tmp_path):
     import pickle
 

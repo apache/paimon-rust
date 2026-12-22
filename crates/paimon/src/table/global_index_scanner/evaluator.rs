@@ -24,7 +24,7 @@ use super::entry::{
 };
 use super::predicates::{
     entries_support_predicate, is_global_index_supported_op, is_multivalue_predicate,
-    prune_redundant_not_null, select_entries_for_predicates,
+    prune_redundant_not_null,
 };
 use super::query_plan::{
     fallback_plan_evaluates_entry, requires_fallback_scan, EntryQueryPlan, FallbackScanPlan,
@@ -463,7 +463,7 @@ impl GlobalIndexScanner {
                         return Ok(None);
                     };
                     let predicates = [(*op, literals.as_slice(), data_type)];
-                    let selected_entries = select_entries_for_predicates(entries, &predicates);
+                    let selected_entries = self.entries_for_predicates(entries, &predicates);
                     self.evaluate_field(field_id, &selected_entries, &predicates)
                         .await
                 }
@@ -615,12 +615,12 @@ impl GlobalIndexScanner {
                             .map(|(_, tuple)| *tuple)
                             .collect::<Vec<_>>();
                         let mut selected_entries =
-                            select_entries_for_predicates(entries, &selected_predicates);
+                            self.entries_for_predicates(entries, &selected_predicates);
                         if selected_entries.is_empty() {
                             // Each leaf already has an index, but their index families may differ.
                             selected_predicates.truncate(1);
                             selected_entries =
-                                select_entries_for_predicates(entries, &selected_predicates);
+                                self.entries_for_predicates(entries, &selected_predicates);
                         }
                         let group_fully_evaluated = selected_predicates.len() == predicates.len();
                         leaf_futures.push(async move {
@@ -855,22 +855,54 @@ impl GlobalIndexScanner {
 
     async fn evaluate_field(
         &self,
-        _field_id: i32,
+        field_id: i32,
         entries: &[&GlobalIndexEntry],
         predicates: &[PredicateTuple<'_>],
     ) -> Result<Option<GlobalIndexScanResult>> {
-        Ok(self.evaluate_leaf(entries, predicates).await?.map(
-            |(row_ranges, indexed_coverage, fully_evaluated, candidate_ranges)| {
-                GlobalIndexScanResult {
-                    rows: row_ranges,
-                    #[cfg(test)]
-                    evaluated_field_ids: HashSet::from([_field_id]),
-                    indexed_coverage,
-                    fully_evaluated,
-                    candidate_ranges,
-                }
-            },
-        ))
+        let Some((rows, indexed_coverage, mut fully_evaluated, mut candidate_ranges)) =
+            self.evaluate_leaf(entries, predicates).await?
+        else {
+            return Ok(None);
+        };
+        if !rows.is_empty()
+            && predicates.iter().any(|(op, ..)| {
+                matches!(
+                    op,
+                    PredicateOperator::Contains
+                        | PredicateOperator::EndsWith
+                        | PredicateOperator::Like
+                )
+            })
+        {
+            if self.vector_filter {
+                // FilteredRowIdReader considers only readers covering surviving
+                // matches. Keep lossy ranges through subsequent AND intersections.
+                let lossy = self
+                    .entries_for_field(field_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|file| match file.index_type {
+                        GlobalIndexFileKind::Bitmap => false,
+                        GlobalIndexFileKind::FM => predicates.iter().any(|(op, ..)| {
+                            matches!(op, PredicateOperator::EndsWith | PredicateOperator::Like)
+                        }),
+                        _ => true,
+                    })
+                    .map(|file| RowRange::new(file.row_range_start, file.row_range_end));
+                candidate_ranges.extend(lossy);
+                candidate_ranges = candidates_within(candidate_ranges, &rows.ranges);
+            } else {
+                fully_evaluated = false;
+            }
+        }
+        Ok(Some(GlobalIndexScanResult {
+            rows,
+            #[cfg(test)]
+            evaluated_field_ids: HashSet::from([field_id]),
+            indexed_coverage,
+            fully_evaluated,
+            candidate_ranges,
+        }))
     }
 
     async fn first_empty_field_conjunct(
@@ -905,7 +937,7 @@ impl GlobalIndexScanner {
             {
                 query.push(pending.remove(index)?.1);
             }
-            let selected = select_entries_for_predicates(entries, &query);
+            let selected = self.entries_for_predicates(entries, &query);
             if selected.is_empty() {
                 continue;
             }
@@ -1341,21 +1373,6 @@ impl GlobalIndexScanner {
 
         if declined {
             return Ok(None);
-        }
-
-        // Decide exactness here, before combining branches. A lossy string
-        // lookup in a proven-empty AND cannot affect a sibling OR's hits.
-        if !all_ranges.is_empty()
-            && predicates.iter().any(|(op, ..)| {
-                matches!(
-                    op,
-                    PredicateOperator::Contains
-                        | PredicateOperator::EndsWith
-                        | PredicateOperator::Like
-                )
-            })
-        {
-            fully_evaluated = false;
         }
 
         Ok(Some((

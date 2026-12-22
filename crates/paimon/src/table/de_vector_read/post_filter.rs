@@ -222,9 +222,9 @@ async fn proven_rows(
     predicate: &Predicate,
     ranges: &[RowRange],
     non_null: &mut HashMap<i32, RoaringTreemap>,
-    paired: &[(Predicate, RoaringTreemap)],
+    paired: &[(&Predicate, &RoaringTreemap)],
 ) -> crate::Result<Proof> {
-    if let Some((_, hits)) = paired.iter().find(|(arm, _)| arm == predicate) {
+    if let Some(&(_, hits)) = paired.iter().find(|(arm, _)| *arm == predicate) {
         return Ok(Proof::Rows(hits.clone()));
     }
     // Probe complete conjunctions together for bounded ranges and redundant
@@ -270,7 +270,20 @@ async fn proven_rows(
         Conjuncts::default()
     };
     let children = if group { &grouped.children } else { children };
-    let paired = if and { &grouped.paired[..] } else { paired };
+    // A nested AND shadows only the bounds it pairs itself. Keep outer
+    // proofs available without copying potentially large bitmaps.
+    let inherited;
+    let paired = if grouped.paired.is_empty() {
+        paired
+    } else {
+        inherited = grouped
+            .paired
+            .iter()
+            .map(|(p, rows)| (p, rows))
+            .chain(paired.iter().copied())
+            .collect::<Vec<_>>();
+        &inherited
+    };
     let mut deferred = Vec::new();
     let mut exact = None;
     for child in children {

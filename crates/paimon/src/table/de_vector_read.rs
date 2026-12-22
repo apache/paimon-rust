@@ -945,6 +945,7 @@ async fn scalar_matched_row_ids(
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(None);
     };
+    let scanner = scanner.for_vector_ranges(vector_ranges);
     let Some((ranges, exact, candidate_ranges)) =
         scanner.matching_ranges_with_exactness(filter).await?
     else {
@@ -1368,6 +1369,9 @@ async fn evaluate_batch_vector_search_with_executor(
                 .collect::<Vec<_>>();
             localize_shared_include_row_ids(&proven, &ranges)?
         };
+        // Both executors restore work order. Record which MaxSim shards
+        // have an adjacent scalar-only search, even across task windows.
+        let mut paired_shards = Vec::new();
         let mut works = vector_search_plans
             .into_iter()
             .map(|(entry, shared_local_filter)| {
@@ -1499,6 +1503,9 @@ async fn evaluate_batch_vector_search_with_executor(
                     let hits = proven_by_shard.get(index)?.as_ref()?;
                     work.proven_search(hits)
                 });
+                if max_sim && extra.is_some() {
+                    paired_shards.push(index);
+                }
                 std::iter::once(work).chain(extra.map(Ok))
             });
         let results = if let Some(executor) = executor {
@@ -1582,9 +1589,25 @@ async fn evaluate_batch_vector_search_with_executor(
         };
         index_search = index_search_start.map_or(Duration::ZERO, |start| start.elapsed());
         let merge_start = timing_enabled.then(Instant::now);
-        for (per_entry, entry_timing) in results {
+        let mut paired_shards = paired_shards.into_iter().peekable();
+        let mut results = results.into_iter();
+        let mut shard = 0;
+        while let Some((mut per_entry, entry_timing)) = results.next() {
             permit_wait = permit_wait.saturating_add(entry_timing.permit_wait);
             file_reader_open = file_reader_open.saturating_add(entry_timing.file_reader_open);
+            if paired_shards.next_if_eq(&shard).is_some() {
+                let (extra, timing) = results.next().ok_or_else(|| {
+                    crate::table::search_task::invalid("Missing companion vector search result")
+                })?;
+                permit_wait = permit_wait.saturating_add(timing.permit_wait);
+                file_reader_open = file_reader_open.saturating_add(timing.file_reader_open);
+                // Match Java VectorSearchPostFilter: trim each token within
+                // its shard before taking the union for MaxSim reranking.
+                for (hits, additional) in per_entry.iter_mut().zip(extra) {
+                    *hits = hits.or(&additional).top_k(index_search_limit);
+                }
+            }
+            shard += 1;
             for (merged, mut result) in merged.iter_mut().zip(per_entry) {
                 merged.row_ids.append(&mut result.row_ids);
                 merged.scores.append(&mut result.scores);
