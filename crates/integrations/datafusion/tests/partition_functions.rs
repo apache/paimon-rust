@@ -214,6 +214,15 @@ async fn temporary_metadata_views_reject_schema_drift_and_recursive_expansion() 
     )
     .await;
     execute(&ctx, "ALTER TABLE t ADD COLUMN extra INT").await;
+    // Listing the declared columns must not replan a metadata-dependent view.
+    assert_eq!(
+        scalar(
+            &ctx,
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'latest'",
+        )
+        .await,
+        ScalarValue::Int64(Some(2))
+    );
     assert_error(
         &ctx,
         "SELECT * FROM latest",

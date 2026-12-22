@@ -183,7 +183,6 @@ impl SQLContextBuilder {
                 Arc::new(crate::relation_planner::PaimonRelationPlanner::new()),
             ])
             .with_optimizer_rules(crate::lateral_vector_search::optimizer_rules())
-            .with_optimizer_rule(Arc::new(crate::catalog::ViewColumnMetadata))
             .with_query_planner(Arc::new(
                 crate::lateral_vector_search::PaimonQueryPlanner::new(),
             ));
@@ -8447,6 +8446,78 @@ mod tests {
                 "expected error for {clause}, got: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_metadata_does_not_require_a_valid_query() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "broken",
+            "SELECT * FROM missing_source",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        let view = ctx.ctx().table_provider("broken").await.unwrap();
+        assert_eq!(view.table_type(), datafusion::datasource::TableType::View);
+        assert_eq!(view.schema().field(0).name(), "answer");
+        assert_eq!(view.schema().field(0).data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            view.get_table_definition(),
+            Some("SELECT * FROM missing_source")
+        );
+
+        let error = ctx
+            .ctx()
+            .sql("SELECT answer FROM broken")
+            .await
+            .expect_err("a missing dependency must fail during SQL planning");
+        assert!(error.to_string().contains("missing_source"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_can_be_read_as_a_dataframe() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        // Reading a provider directly bypasses the SQL relation planner.
+        let view = ctx.ctx().table_provider("answer_view").await.unwrap();
+        let frame = ctx.ctx().read_table(view).unwrap();
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_is_inlined_without_shadowing_ctes() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        let frame = ctx.sql(
+            "WITH answer_view AS (SELECT answer + 1 AS answer FROM paimon.default.answer_view) \
+             SELECT v.answer FROM answer_view v",
+        ).await.unwrap();
+        // A constant view leaves no scans in the unoptimized logical plan.
+        assert!(!frame
+            .logical_plan()
+            .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+            .unwrap());
+        let batches = frame.collect().await.unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 43     |",
+                "+--------+"
+            ],
+            &batches
+        );
     }
 
     #[tokio::test]
