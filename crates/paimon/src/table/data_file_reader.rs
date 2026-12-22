@@ -1592,7 +1592,6 @@ fn dv_to_non_deleted_ranges(dv: &DeletionVector, row_count: i64) -> Vec<RowRange
     let mut result = Vec::new();
     let mut cursor: i64 = 0;
     for (start, end) in dv.deleted_ranges() {
-        let (start, end) = (i64::from(start), i64::from(end));
         if start >= row_count {
             break;
         }

@@ -700,7 +700,7 @@ impl DataEvolutionDeleteWriter {
                         source: None,
                     }
                 })?;
-            let local_position = u32::try_from(row_id - file_range.first_row_id).map_err(|_| {
+            let local_position = u64::try_from(row_id - file_range.first_row_id).map_err(|_| {
                 crate::Error::DataInvalid {
                     message: format!(
                         "_ROW_ID {row_id} is too large to encode in a deletion vector"
@@ -764,7 +764,7 @@ impl DataEvolutionDeleteWriter {
         for (anchor_file_name, positions) in delete_plan.deletes_by_anchor {
             let bitmap = bitmaps.entry(anchor_file_name).or_default();
             for position in positions {
-                changed |= bitmap.insert(position);
+                changed |= bitmap.insert(position)?;
             }
         }
 
@@ -773,7 +773,7 @@ impl DataEvolutionDeleteWriter {
         }
 
         let new_index_file =
-            deletion_vector_index::write_bucket(&self.table, &partition, bucket, bitmaps).await?;
+            deletion_vector_index::write_vectors(&self.table, &partition, bucket, bitmaps).await?;
         let mut message = CommitMessage::new(partition, bucket, vec![]);
         message.check_from_snapshot = Some(delete_plan.check_from_snapshot);
         message.new_index_files = vec![new_index_file];
@@ -793,7 +793,7 @@ struct DeleteFileRowRange {
 
 struct BucketDeletePlan {
     check_from_snapshot: i64,
-    deletes_by_anchor: HashMap<String, HashSet<u32>>,
+    deletes_by_anchor: HashMap<String, HashSet<u64>>,
 }
 
 fn find_delete_owning_file(

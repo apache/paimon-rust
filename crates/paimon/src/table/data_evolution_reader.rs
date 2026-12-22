@@ -2589,7 +2589,6 @@ fn non_deleted_local_ranges(row_count: i64, deletion_vector: &DeletionVector) ->
     let mut ranges = Vec::new();
     let mut cursor = 0i64;
     for (start, end) in deletion_vector.deleted_ranges() {
-        let (start, end) = (i64::from(start), i64::from(end));
         if start >= row_count {
             break;
         }
