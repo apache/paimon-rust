@@ -524,6 +524,50 @@ def test_files_choose_partition_before_filtering_and_use_branch_schema(tmp_path)
         ("{1}", 1), ("{2}", 1), ("{3}", 0)]
 
 
+@pytest.mark.parametrize("selector,tag", [
+    ("scan.tag-name", "release"), ("scan.version", "release"), ("scan.version", "2"),
+])
+def test_files_branch_resolves_same_tag_on_each_branch(branch_tables, selector, tag):
+    main, blue, _ = branch_tables
+    # main has a later snapshot with partition 'main'. The branch tag's
+    # timestamp must not make that partition visible.
+    main.create_tag(tag, 1)
+    root = Path(main.location())
+    blue_snapshot = root / "branch/branch-blue/snapshot/snapshot-1"
+    snapshot = json.loads(blue_snapshot.read_text())
+    snapshot["timeMillis"] = json.loads((root / "snapshot/snapshot-2").read_text())["timeMillis"] + 1
+    blue_snapshot.write_text(json.dumps(snapshot))
+    blue.create_tag(tag, 1)
+    view = blue.copy({"scan.fallback-branch": "main", selector: tag})
+    assert view.new_system_read("files").read().column("partition").to_pylist() == ["{blue}"]
+
+
+@pytest.mark.parametrize("option", ["scan.primary-branch", "scan.fallback-branch"])
+def test_files_branch_rejects_incompatible_row_type(tmp_path, branch_tables, option):
+    main, _, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t$branch_blue", json.dumps([
+        dict(action="addColumn", fieldNames=["v"], dataType="INT"),
+    ]))
+    with pytest.raises(ValueError, match="same row type"):
+        main.copy({option: "blue"}).new_system_read("files").read()
+
+
+@pytest.mark.parametrize("selector,value", [("scan.watermark", "20"), ("scan.version", "watermark-20")])
+def test_files_branch_resolves_watermarks_independently(branch_tables, selector, value):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    for file, watermark, timestamp in [
+        ("snapshot/snapshot-1", 10, 1000), ("snapshot/snapshot-2", 20, 3000),
+        ("branch/branch-blue/snapshot/snapshot-1", 20, 2000),
+    ]:
+        snapshot = json.loads((root / file).read_text())
+        snapshot.update(watermark=watermark, timeMillis=timestamp)
+        (root / file).write_text(json.dumps(snapshot))
+    view = blue.copy({"scan.fallback-branch": "main", selector: value})
+    assert sorted(view.new_system_read("files").read().column("partition").to_pylist()) == ["{blue}", "{main}"]
+
+
 def test_files_branch_uses_requested_timestamp_and_session_options(tmp_path, branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())

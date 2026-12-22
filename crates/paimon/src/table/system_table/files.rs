@@ -160,17 +160,9 @@ async fn collect_file_rows(
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
-    let options = table.schema().options();
-    let primary = options.get("scan.primary-branch");
-    let fallback = options.get("scan.fallback-branch");
     if !key_ranges {
-        if let Some(branch) = primary.or(fallback) {
-            if primary.is_some() && fallback.is_some() {
-                return Err(super::invalid(
-                    "Cannot set both scan.primary-branch and scan.fallback-branch",
-                ));
-            }
-            return branch_file_rows(table, branch, primary.is_some(), fields, roots).await;
+        if let Some((first, second)) = super::branch_scan::branch_pair(table).await? {
+            return branch_file_rows(table, first, second, fields, roots).await;
         }
     }
     let scan = plan_files(table).await?;
@@ -194,110 +186,21 @@ async fn creation_view(table: &Table, source: &Table) -> Result<(Table, Option<i
 /// bucket, level or residual filters, even when the winning files are filtered out.
 async fn branch_file_rows(
     table: &Table,
-    branch: &str,
-    other_first: bool,
+    first: Table,
+    second: Table,
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> Result<Vec<FileRow>> {
-    // Catalog options and restored schemas can carry a selector without a
-    // cached snapshot. Resolve it once before deriving the other branch's view.
-    let resolved;
-    let table = if table.travel_snapshot.is_none()
-        && table.schema().core_options().has_time_travel_selector()
-    {
-        resolved = table.copy_with_time_travel_strict(HashMap::new()).await?;
-        &resolved
-    } else {
-        table
-    };
     let options = table.schema().core_options();
-    options.validate_scan_options()?;
-    let mut other = table.copy_with_branch(branch).await?;
-    other.schema().core_options().ensure_read_authorized()?;
-    if options.has_incremental_scan() {
-        // Like FallbackReadFileStoreTable, resolve the same event window
-        // independently on each branch, including each branch's latest delta.
-        let window = table
-            .schema()
-            .options()
-            .iter()
-            .filter(|(key, _)| {
-                key.as_str() == "scan.mode" || key.starts_with("incremental-between")
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        other = other.copy_with_options(window);
-    }
-    // Resolve an explicit timestamp on both branches independently. For a
-    // branch-local snapshot ID the selected commit itself defines the cutoff.
-    if let Some(current) = table.travel_snapshot() {
-        // scan.version may already have overridden a same-kind selector.
-        let options = table.schema().options();
-        let cutoff = if options.contains_key(crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION)
-            || options.contains_key(crate::spec::SCAN_TIMESTAMP_OPTION)
-        {
-            match table.schema().core_options().try_time_travel_selector()? {
-                Some(crate::spec::TimeTravelSelector::TimestampMillis(ts)) => ts,
-                _ => current.time_millis() as i64,
-            }
-        } else {
-            current.time_millis() as i64
-        };
-        let manager = other.snapshot_manager();
-        let mut snapshot = manager.earlier_or_equal_time_millis(cutoff).await?;
-        if snapshot.is_none() {
-            if let Some(first) = manager.earliest_snapshot(None).await? {
-                if !table
-                    .schema()
-                    .options()
-                    .get("scan.fallback-branch.allow-earliest-snapshot")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-                {
-                    return Err(super::invalid(format!(
-                        "No snapshot on branch '{branch}' at or before snapshot {}",
-                        current.id()
-                    )));
-                }
-                snapshot = Some(first);
-            }
-        }
-        other = match snapshot {
-            Some(snapshot) => other.copy_with_resolved_snapshot(&snapshot).await?,
-            None => other.copy_with_pinned_snapshot(None),
-        };
-    } else if table.travel_snapshot.is_some() {
-        return Ok(Vec::new());
-    }
     let bucket = options.scan_bucket()?;
-    let captured;
-    let (table, since, other_since) = if options.scan_file_creation_time_millis()?.is_some()
-        || options.scan_creation_time_millis()?.is_some()
-    {
-        let ((current, since), (backup, other_since)) =
-            tokio::try_join!(creation_view(table, table), creation_view(&other, table))?;
-        captured = current;
-        other = backup;
-        (&captured, since, other_since)
-    } else {
-        (table, None, None)
-    };
-    if table.schema().partition_keys() != other.schema().partition_keys()
-        || table
-            .schema()
-            .partition_fields()
-            .iter()
-            .zip(other.schema().partition_fields())
-            .any(|(a, b)| a.data_type() != b.data_type())
-    {
-        return Err(super::invalid(
-            "Incompatible partition keys across branches",
-        ));
-    }
-    let ((first, first_since), (second, second_since)) = if other_first {
-        ((&other, other_since), (table, since))
-    } else {
-        ((table, since), (&other, other_since))
-    };
+    let ((first, first_since), (second, second_since)) =
+        if options.scan_file_creation_time_millis()?.is_some()
+            || options.scan_creation_time_millis()?.is_some()
+        {
+            tokio::try_join!(creation_view(&first, table), creation_view(&second, table))?
+        } else {
+            ((first, None), (second, None))
+        };
     let first_scan = first.new_read_builder().new_scan().with_scan_all_files();
     let second_scan = second.new_read_builder().new_scan().with_scan_all_files();
     let (preferred, remaining) = tokio::try_join!(first_scan.plan(), second_scan.plan())?;
@@ -308,7 +211,7 @@ async fn branch_file_rows(
         .collect();
     let selected = |s: &&DataSplit| bucket.is_none_or(|b| b == s.bucket());
     let mut rows = split_rows(
-        first,
+        &first,
         preferred.splits().iter().filter(selected),
         fields,
         roots,
@@ -320,7 +223,7 @@ async fn branch_file_rows(
         .iter()
         .filter(selected)
         .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
-    rows.extend(split_rows(second, extra, fields, roots, second_since).await?);
+    rows.extend(split_rows(&second, extra, fields, roots, second_since).await?);
     Ok(rows)
 }
 
