@@ -17,11 +17,11 @@
 
 //! Audit scan wrapper: retain row versions and only forward safe pruning.
 
-use super::{TableScan, TableScanKind};
+use super::{ScanTable, TableScan, TableScanKind};
 use crate::spec::MergeEngine;
 use crate::table::kv_file_reader::retain_primary_key_conjuncts;
 use crate::table::merge_tree_split_generator::{merge_tree_split_for_batch, KeyComparator};
-use crate::table::{DataSplit, Plan, ReadBuilder};
+use crate::table::{DataSplit, Plan, ReadBuilder, Table};
 use std::collections::HashMap;
 
 /// Plans current-state audit reads over the wrapped table's files.
@@ -49,7 +49,79 @@ impl<'a> AuditLogScan<'a> {
         Self { scan }
     }
 
+    /// Keep the owning table with each plan so audit readers resolve branch-local
+    /// schema IDs and deletion files against the correct metadata namespace.
+    pub async fn plan_branches(&self) -> crate::Result<Vec<(Table, Plan)>> {
+        let TableScanKind::Paimon(inner) = &self.scan.0 else {
+            return Err(crate::Error::Unsupported {
+                message: "Format tables do not support audit log batch scan".into(),
+            });
+        };
+        let table = &*inner.table;
+        let Some((first, second)) =
+            crate::table::system_table::branch_scan::branch_pair(table).await?
+        else {
+            return Ok(vec![(table.clone(), self.plan().await?)]);
+        };
+        let bucket = table.schema().core_options().scan_bucket()?;
+        // Branch schemas carry independent defaults. Forward read options
+        // that affect file selection and the requested audit metadata.
+        let options = table.schema().options();
+        let overrides = [
+            "scan.creation-time-millis",
+            "scan.file-creation-time-millis",
+            "table-read.sequence-number.enabled",
+        ]
+        .into_iter()
+        .filter_map(|key| options.get(key).map(|v| (key.to_string(), v.clone())))
+        .collect::<HashMap<_, _>>();
+        let first = first.copy_with_options(overrides.clone());
+        let second = second.copy_with_options(overrides);
+        let for_branch = |table: &Table| {
+            let mut scan = inner.clone();
+            // Leave residual filtering to the owning reader after selection.
+            scan.data_predicates.clear();
+            scan.bucket_predicate = None;
+            scan.table = ScanTable::Owned(std::sync::Arc::new(table.clone()));
+            Self {
+                scan: TableScan(TableScanKind::Paimon(scan)),
+            }
+        };
+        let preferred = for_branch(&first);
+        let fallback = for_branch(&second);
+        // As in Java FallbackReadScan, establish ownership before bucket and
+        // value filtering. A filtered-out partition must never reappear.
+        let (preferred, fallback) =
+            tokio::try_join!(preferred.plan_inner(None), fallback.plan_inner(None))?;
+        let owned: std::collections::HashSet<_> = preferred
+            .splits()
+            .iter()
+            .map(|s| s.partition().to_serialized_bytes())
+            .collect();
+        let choose = |plan: Plan, skip_owned: bool| {
+            plan.map_splits(|mut splits| {
+                splits.retain(|s| {
+                    bucket.is_none_or(|b| b == s.bucket())
+                        && !(skip_owned && owned.contains(&s.partition().to_serialized_bytes()))
+                });
+                Ok(splits)
+            })
+        };
+        Ok(vec![
+            (first, choose(preferred, false)?),
+            (second, choose(fallback, true)?),
+        ])
+    }
+
     pub async fn plan(&self) -> crate::Result<Plan> {
+        let bucket = match &self.scan.0 {
+            TableScanKind::Paimon(inner) => inner.table.schema().core_options().scan_bucket()?,
+            _ => None,
+        };
+        self.plan_inner(bucket).await
+    }
+
+    async fn plan_inner(&self, bucket: Option<i32>) -> crate::Result<Plan> {
         let TableScanKind::Paimon(inner) = &self.scan.0 else {
             return Err(crate::Error::Unsupported {
                 message: "Format tables do not support audit log batch scan".to_string(),
@@ -58,7 +130,7 @@ impl<'a> AuditLogScan<'a> {
         let options = inner.table.schema().core_options();
         // Full-file scans normally ignore scan.bucket for maintenance. Audit
         // reads still need the user's bucket selection while retaining L0.
-        let mut plan = match options.scan_bucket()? {
+        let mut plan = match bucket {
             Some(bucket) => self.scan.clone().with_bucket(bucket)?.plan().await?,
             None => self.scan.plan().await?,
         };

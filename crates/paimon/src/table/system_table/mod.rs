@@ -24,6 +24,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
 
+pub(super) mod branch_scan;
 mod branches;
 mod buckets;
 mod consumers;

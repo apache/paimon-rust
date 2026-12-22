@@ -25,6 +25,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::DataField;
 use paimon::table::{AuditLogTable as PaimonAuditLogTable, Table};
@@ -114,31 +115,40 @@ impl TableProvider for AuditLogTable {
             read_builder.with_limit(limit);
         }
         let scan = read_builder.new_audit_scan();
-        let plan = await_with_runtime(scan.plan())
+        let plans = await_with_runtime(scan.plan_branches())
             .await
             .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
-        let scan = PaimonScanBuilder {
-            table: &self.table,
-            schema: &self.schema,
-            plan,
-            projection,
-            pushed_predicate: filter_analysis.pushed_predicate,
-            limit: pushed_limit,
-            target_partitions: state.config_options().execution.target_partitions,
-            filter_exact: false,
-            case_sensitive: true,
+        let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        for (table, plan) in plans {
+            let scan = PaimonScanBuilder {
+                table: &table,
+                schema: &self.schema,
+                plan,
+                projection,
+                pushed_predicate: filter_analysis.pushed_predicate.clone(),
+                limit: pushed_limit,
+                target_partitions: state.config_options().execution.target_partitions,
+                filter_exact: false,
+                case_sensitive: true,
+            }
+            .build_scan(self.fields.clone())?;
+            inputs.push(Arc::new(PaimonAuditLogScan::new(scan, self.binlog)));
         }
-        .build_scan(self.fields.clone())?;
-        Ok(Arc::new(PaimonAuditLogScan::new(scan, self.binlog)))
+        UnionExec::try_new(inputs)
     }
 
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        // A predicate on the output lists cannot be evaluated on scalar data.
-        if self.binlog {
+        // Resolve partition ownership before pruning by value. A predicate
+        // on binlog lists also cannot be evaluated on the scalar inputs.
+        let options = self.table.schema().options();
+        if self.binlog
+            || options.contains_key("scan.primary-branch")
+            || options.contains_key("scan.fallback-branch")
+        {
             return Ok(vec![
                 TableProviderFilterPushDown::Unsupported;
                 filters.len()

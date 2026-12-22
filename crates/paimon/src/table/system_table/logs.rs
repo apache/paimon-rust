@@ -81,27 +81,33 @@ impl SystemRead {
                 .cloned()
                 .collect(),
         );
-        if let Some(limit) = self.limit.filter(|_| self.predicate.is_none()) {
-            builder.with_limit(limit);
-        }
-        let plan = builder.new_audit_scan().plan().await?;
-        builder.with_read_type(fields);
-        let read = AuditLogRead::new(builder.new_read()?)?;
-        let mut stream = if self.name == "binlog" {
-            read.to_binlog_arrow(plan.splits())?
-        } else {
-            read.to_arrow(plan.splits())?
-        };
+        let plans = builder.new_audit_scan().plan_branches().await?;
         let mut remaining = self.limit;
         let mut batches = Vec::new();
-        while let Some(batch) = stream.try_next().await? {
-            let batch = self.finish_batch(batch, projection.as_deref(), remaining)?;
-            remaining = remaining.map(|limit| limit - batch.num_rows());
-            if batch.num_rows() > 0 {
-                batches.push(batch);
+        for (table, plan) in plans {
+            if remaining == Some(0) || plan.splits().is_empty() {
+                continue;
             }
-            if remaining == Some(0) {
-                break;
+            let mut builder = table.new_read_builder();
+            builder.with_read_type(fields.clone());
+            if let Some(limit) = remaining.filter(|_| self.predicate.is_none()) {
+                builder.with_limit(limit);
+            }
+            let read = AuditLogRead::new(builder.new_read()?)?;
+            let mut stream = if self.name == "binlog" {
+                read.to_binlog_arrow(plan.splits())?
+            } else {
+                read.to_arrow(plan.splits())?
+            };
+            while let Some(batch) = stream.try_next().await? {
+                let batch = self.finish_batch(batch, projection.as_deref(), remaining)?;
+                remaining = remaining.map(|limit| limit - batch.num_rows());
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
+                if remaining == Some(0) {
+                    break;
+                }
             }
         }
         arrow_select::concat::concat_batches(&self.schema(), &batches).map_err(arrow_error)

@@ -131,6 +131,46 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
+@pytest.mark.parametrize("option,expected", [
+    ("scan.fallback-branch", [10, 20]), ("scan.primary-branch", [11, 20]),
+])
+def test_log_system_read_selects_partition_before_filter(tmp_path, name, option, expected):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT, pt INT) PARTITIONED BY (pt)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.get_table("default.t").create_branch("backup")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (10, 1)")
+    catalog.alter_table("default.t$branch_backup", json.dumps([
+        dict(action="setOption", key="custom", value="backup"),
+    ]))
+    backup = catalog.get_table("default.t$branch_backup")
+    builder = backup.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch({"id": pa.array([11, 20], pa.int32()), "pt": pa.array([1, 2], pa.int32())}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    catalog.alter_table("default.t", json.dumps([dict(action="setOption", key=option, value="backup")]))
+    table = catalog.get_table("default.t")
+    if name == "binlog":
+        expected = [[v] for v in expected]
+    read = table.new_system_read(name)
+    assert sorted(read.read().column("id").to_pylist()) == expected
+    assert table.new_system_read(name).with_limit(1).read().num_rows == 1
+    future = table.copy({"scan.file-creation-time-millis": "4102444800000"})
+    assert future.new_system_read(name).read().num_rows == 0
+    query = f'SELECT id FROM paimon.default."t${name}"'
+    assert sorted(pa.Table.from_batches(ctx.sql(query)).column("id").to_pylist()) == expected
+    column = "id[1]" if name == "binlog" else "id"
+    hidden = 11 if option == "scan.fallback-branch" else 10
+    assert sum(b.num_rows for b in ctx.sql(f"{query} WHERE {column} = {hidden}")) == 0
+    assert sum(b.num_rows for b in ctx.sql(f"{query} WHERE {column} = 20 LIMIT 1")) == 1
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
 def test_log_system_read(branch_tables, tmp_path, name):
     main, _, empty = branch_tables
     read = main.new_system_read(name)
