@@ -21,7 +21,7 @@ use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
 use super::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
 use super::object_table_read::ObjectTableRead;
-use super::read_builder::{projected_read_field_ids_from_fields, split_scan_predicates};
+use super::read_builder::{projected_read_field_ids_with_predicates, split_scan_predicates};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::MosaicPrefetchOptions;
@@ -667,16 +667,21 @@ impl<'a> PaimonTableRead<'a> {
         let operands = super::query_auth::leaf_names(&self.data_predicates);
         // Captured masks and row policies may introduce hidden BLOB operands.
         if grant.is_none() && (!blob_fields.is_empty() || !views.is_empty()) {
-            // Resolve projection aliases by field ID before comparing names.
-            let projected_ids = projected_read_field_ids_from_fields(&self.read_type);
-            let projected_names: std::collections::HashSet<_> = schema
-                .fields()
-                .iter()
-                .filter(|field| projected_ids.contains(&field.id()))
-                .map(DataField::name)
-                .collect();
-            blob_fields
-                .retain(|name| projected_names.contains(name.as_str()) || operands.contains(name));
+            // A predicate can use an alias while the residual reader resolves
+            // its table index. Use the same field IDs as split planning.
+            if let Some(ids) = projected_read_field_ids_with_predicates(
+                Some(&self.read_type),
+                &self.data_predicates,
+                schema.fields(),
+            ) {
+                let names: std::collections::HashSet<_> = schema
+                    .fields()
+                    .iter()
+                    .filter(|field| ids.contains(&field.id()))
+                    .map(DataField::name)
+                    .collect();
+                blob_fields.retain(|name| names.contains(name.as_str()) || operands.contains(name));
+            }
         }
         if !self.table.has_blob_view_catalog() || !options.blob_view_resolve_enabled() {
             blob_fields.retain(|name| !views.contains(name));

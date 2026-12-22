@@ -1566,6 +1566,38 @@ async fn explicit_blob_parallelism_is_shared_across_splits() {
 }
 
 #[tokio::test]
+async fn aliased_predicate_only_blob_reads_share_the_explicit_limit() {
+    let payload = vec![7; 256 * 1024];
+    let (_, table) = write_partitioned_blobs("de", 4, &[&payload], 1024, None).await;
+    // The predicate keeps the table field index even when its label changes.
+    let mut fields = table.schema().fields().to_vec();
+    fields[2] = fields[2].clone().with_name("alias".into());
+    let predicate = PredicateBuilder::new(&fields).is_not_null("alias").unwrap();
+    for ordered in [false, true] {
+        let (tracked, tracker) = BlobRangeTracker::track(&table, 64 * 1024);
+        let mut builder = tracked.new_read_builder();
+        builder.with_projection(&["id"]).unwrap();
+        builder.with_filter(predicate.clone());
+        builder.with_blob_parallelism(1).unwrap();
+        let plan = builder.new_scan().plan().await.unwrap();
+        assert_eq!(plan.splits().len(), 4);
+        let batches = builder
+            .new_read()
+            .unwrap()
+            .with_parallelism(4)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert_eq!(tracker.peak.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn sequence_number_reads_share_the_blob_index_limit() {
     use arrow_array::Int64Array;
     use common::incremental_helpers::write_batch;

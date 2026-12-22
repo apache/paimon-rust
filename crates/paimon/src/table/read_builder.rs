@@ -602,7 +602,7 @@ impl<'a> PaimonReadBuilder<'a> {
             self.effective_row_ranges(),
         )
         .with_projected_read_field_ids(projected_read_field_ids_with_predicates(
-            &read_type,
+            read_type.as_deref(),
             &data_predicates,
             self.table.schema().fields(),
         ))
@@ -825,7 +825,7 @@ pub(super) fn resolve_projected_fields(
     Ok(resolved)
 }
 
-pub(super) fn projected_read_field_ids_from_fields(fields: &[DataField]) -> HashSet<i32> {
+fn projected_read_field_ids_from_fields(fields: &[DataField]) -> HashSet<i32> {
     fields
         .iter()
         .filter(|field| {
@@ -836,18 +836,12 @@ pub(super) fn projected_read_field_ids_from_fields(fields: &[DataField]) -> Hash
         .collect::<HashSet<_>>()
 }
 
-fn projected_read_field_ids(read_type: &Option<Vec<DataField>>) -> Option<HashSet<i32>> {
-    read_type
-        .as_ref()
-        .map(|fields| projected_read_field_ids_from_fields(fields))
-}
-
-fn projected_read_field_ids_with_predicates(
-    read_type: &Option<Vec<DataField>>,
+pub(super) fn projected_read_field_ids_with_predicates(
+    read_type: Option<&[DataField]>,
     predicates: &[Predicate],
     table_fields: &[DataField],
 ) -> Option<HashSet<i32>> {
-    let mut field_ids = projected_read_field_ids(read_type)?;
+    let mut field_ids = projected_read_field_ids_from_fields(read_type?);
     let mut refs = Vec::new();
     for predicate in predicates {
         crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut refs);
@@ -1220,11 +1214,11 @@ mod tests {
             DataField::new(1, "id".to_string(), DataType::Int(IntType::new())),
             DataField::new(2, "payload".to_string(), DataType::Int(IntType::new())),
         ];
-        let read_type = Some(vec![fields[0].clone()]);
+        let read_type = &fields[..1];
         let predicate = PredicateBuilder::new(&fields).is_null("payload").unwrap();
 
         assert_eq!(
-            super::projected_read_field_ids_with_predicates(&read_type, &[predicate], &fields,),
+            super::projected_read_field_ids_with_predicates(Some(read_type), &[predicate], &fields),
             Some(HashSet::from([1, 2]))
         );
     }
@@ -1512,14 +1506,14 @@ mod tests {
             DataField::new(1, "id".to_string(), DataType::Int(IntType::new())),
             DataField::new(2, "payload".to_string(), DataType::Int(IntType::new())),
         ];
-        let read_type = Some(vec![fields[1].clone()]);
+        let read_type = &fields[1..];
         let row_id = crate::spec::row_id_leaf(
             crate::spec::PredicateOperator::Eq,
             vec![crate::spec::Datum::Long(1)],
         );
 
         assert_eq!(
-            super::projected_read_field_ids_with_predicates(&read_type, &[row_id], &fields),
+            super::projected_read_field_ids_with_predicates(Some(read_type), &[row_id], &fields),
             Some(HashSet::from([2]))
         );
     }
