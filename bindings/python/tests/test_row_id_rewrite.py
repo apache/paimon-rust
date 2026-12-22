@@ -843,6 +843,25 @@ def test_de_diff_unknown_length_opens_http_once(catalog, same):
             thread.join()
 
 
+def test_de_diff_counts_only_live_rows_in_inserted_group(catalog, tmp_path):
+    from pypaimon_rust.datafusion import SQLContext
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'}, {'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2, 3), v=ints(20, 30))
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([1]))
+    assert diff_ids(table, 1, 3) == [3]
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql("SET 'paimon.incremental-between' = '1,3'")
+    ctx.sql("SET 'paimon.incremental-between-scan-mode' = 'diff'")
+    # COUNT(*) alone can be folded to a constant from split statistics.
+    result = pa.Table.from_batches(ctx.sql('SELECT COUNT(*) AS n FROM paimon.d.t'))
+    assert result.column('n').to_pylist() == [1]
+
+
 def test_de_diff_new_deletion_vector_does_not_open_unchanged_blobs(catalog, tmp_path):
     table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'deletion-vectors.enabled': 'true'})
     append(table, id=ints(1, 2), payload=blobs(b'a', b'b'))
