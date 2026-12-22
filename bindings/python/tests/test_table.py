@@ -491,6 +491,65 @@ def test_branch_tags_are_isolated(branch_tables):
         blue.new_read_builder({"scan.tag-name": "main"}).new_scan()
 
 
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_files_optional_branch_absent(branch_tables, key):
+    main, _, _ = branch_tables
+    for branch in ("missing", "  "):
+        view = main.copy({key: branch})
+        assert view.new_system_read("files").read().num_rows == 2
+    with pytest.raises(ValueError, match="does not exist"):
+        main.copy({"branch": "missing"})
+
+
+@pytest.mark.parametrize("tag_on_main", [True, False])
+def test_files_branch_version_resolved_locally(branch_tables, tag_on_main):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    for file, watermark in [("snapshot/snapshot-1", 10), ("snapshot/snapshot-2", 20),
+                            ("branch/branch-blue/snapshot/snapshot-1", 20)]:
+        snapshot = json.loads((root / file).read_text())
+        snapshot["watermark"] = watermark
+        (root / file).write_text(json.dumps(snapshot))
+    (main if tag_on_main else blue).create_tag("watermark-20", 1)
+    view = blue.copy({"scan.fallback-branch": "main", "scan.version": "watermark-20"})
+    assert view.new_system_read("files").read().num_rows == (1 if tag_on_main else 2)
+
+
+def test_files_branch_persisted_tag_is_local(branch_tables, tmp_path):
+    main, blue, _ = branch_tables
+    main.create_tag("release", 1)
+    blue.create_tag("release", 1)
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t$branch_blue", json.dumps([
+        dict(action="setOption", key="scan.tag-name", value="release"),
+    ]))
+    view = catalog.get_table("bdb.t$branch_blue").copy({"scan.fallback-branch": "main"})
+    assert view.new_system_read("files").read().num_rows == 2
+    pinned = view.copy({"scan.tag-name": "release"})
+    assert pinned.new_system_read("files").read().num_rows == 1
+
+
+def test_files_configured_bucket_before_branch_ownership(tmp_path):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt INT, PRIMARY KEY (pt, id) NOT ENFORCED)
+        PARTITIONED BY (pt) WITH ('bucket'='2', 'write-only'='true')""")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    main = catalog.get_table("default.t")
+    main.create_branch("backup")
+    append(main, id=ints(10), pt=ints(1))
+    append(catalog.get_table("default.t$branch_backup"), id=ints(11), pt=ints(1))
+    options = {"scan.fallback-branch": "backup", "scan.bucket": "1"}
+    native = main.copy(options).new_system_read("files").read()
+    for key, value in options.items():
+        ctx.sql(f"SET 'paimon.{key}' = '{value}'")
+    sql = pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.default."t$files"'))
+    for batch in (native, sql):
+        assert batch.column("bucket").to_pylist() == [1]
+
+
 def test_files_choose_partition_before_filtering_and_use_branch_schema(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

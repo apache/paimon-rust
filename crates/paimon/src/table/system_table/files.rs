@@ -170,7 +170,7 @@ async fn collect_file_rows(
 }
 
 /// A partition belongs to one branch. Determine ownership before applying
-/// bucket, level or residual filters, even when the winning files are filtered out.
+/// residual filters, including predicates on the output bucket and level.
 async fn branch_file_rows(
     table: &Table,
     first: Table,
@@ -178,8 +178,6 @@ async fn branch_file_rows(
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> Result<Vec<FileRow>> {
-    let options = table.schema().core_options();
-    let bucket = options.scan_bucket()?;
     // Java lists partitions through each branch's starting scanner. Apply
     // its creation window before ownership, including file-level cutoffs.
     let window = [
@@ -197,26 +195,16 @@ async fn branch_file_rows(
     .collect::<HashMap<_, _>>();
     let first = first.copy_with_options(window.clone());
     let second = second.copy_with_options(window);
-    let first_scan = first.new_read_builder().new_scan().with_scan_all_files();
-    let second_scan = second.new_read_builder().new_scan().with_scan_all_files();
-    let (preferred, remaining) = tokio::try_join!(first_scan.plan(), second_scan.plan())?;
+    let (preferred, remaining) = tokio::try_join!(plan_files(&first), plan_files(&second))?;
     let owned: HashSet<_> = preferred
         .splits()
         .iter()
         .map(|s| s.partition().to_serialized_bytes())
         .collect();
-    let selected = |s: &&DataSplit| bucket.is_none_or(|b| b == s.bucket());
-    let mut rows = split_rows(
-        &first,
-        preferred.splits().iter().filter(selected),
-        fields,
-        roots,
-    )
-    .await?;
+    let mut rows = split_rows(&first, preferred.splits().iter(), fields, roots).await?;
     let extra = remaining
         .splits()
         .iter()
-        .filter(selected)
         .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
     rows.extend(split_rows(&second, extra, fields, roots).await?);
     Ok(rows)

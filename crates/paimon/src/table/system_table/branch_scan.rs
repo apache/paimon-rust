@@ -23,8 +23,12 @@ use std::collections::HashMap;
 pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table, Table)>> {
     let options = table.schema().options();
     let (branch, other_first) = match (
-        options.get("scan.primary-branch"),
-        options.get("scan.fallback-branch"),
+        options
+            .get("scan.primary-branch")
+            .filter(|s| !s.trim().is_empty()),
+        options
+            .get("scan.fallback-branch")
+            .filter(|s| !s.trim().is_empty()),
     ) {
         (None, None) => return Ok(None),
         (Some(branch), None) => (branch, true),
@@ -46,8 +50,22 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
     };
     let options = table.schema().core_options();
     options.validate_scan_options()?;
-    let mut other = table.copy_with_branch(branch).await?;
+    let Some(mut other) = table.try_copy_with_branch(branch, true).await? else {
+        log::warn!(
+            "Ignoring missing read branch '{branch}' for {}",
+            table.identifier().full_name()
+        );
+        return Ok(None);
+    };
     other.schema().core_options().ensure_read_authorized()?;
+    // A configured bucket constrains Java's partition-listing scans too.
+    // A predicate on the output bucket column is still applied afterwards.
+    if table.applied_dynamic_option_keys.contains("scan.bucket") {
+        if let Some(bucket) = table.schema().options().get("scan.bucket") {
+            other =
+                other.copy_with_options(HashMap::from([("scan.bucket".into(), bucket.clone())]));
+        }
+    }
     if options.has_incremental_scan() {
         // Like FallbackReadFileStoreTable, resolve the same event window
         // independently on each branch, including each branch's latest delta.
@@ -64,30 +82,15 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
     }
     if let Some(current) = table.travel_snapshot() {
         let options = table.schema().options();
-        // Like FallbackReadFileStoreTable, preserve tag names on the other
-        // branch. Explicit timestamps must also resolve independently, without
-        // the earliest-snapshot fallback used for translated snapshot IDs.
-        let selector = match options.get("scan.version") {
-            Some(version) if table.tag_manager().get_for_scan(version).await?.is_some() => {
-                Some(("scan.tag-name", version.as_str()))
-            }
-            Some(version) => version
-                .strip_prefix("watermark-")
-                .map(|w| ("scan.watermark", w)),
-            None => [
-                "scan.tag-name",
-                "scan.watermark",
-                crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION,
-                crate::spec::SCAN_TIMESTAMP_OPTION,
-            ]
-            .into_iter()
-            .find_map(|key| options.get(key).map(|value| (key, value.as_str()))),
+        // FileStoreTableFactory forwards dynamic selectors, plus resolved
+        // snapshot IDs. A tag stored in this branch's schema is local to it.
+        let version = options.get("scan.version");
+        let numeric_version = version.filter(|v| v.bytes().all(|b| b.is_ascii_digit()));
+        let numeric_tag = match numeric_version {
+            Some(v) => table.tag_manager().get_for_scan(v).await?.is_some(),
+            None => false,
         };
-        if let Some((key, value)) = selector {
-            other = other
-                .copy_with_time_travel_strict(HashMap::from([(key.into(), value.into())]))
-                .await?;
-        } else {
+        if options.contains_key("scan.snapshot-id") || (numeric_version.is_some() && !numeric_tag) {
             // Only branch-local IDs use the selected commit as the cutoff.
             let cutoff = current.time_millis() as i64;
             let manager = other.snapshot_manager();
@@ -112,6 +115,23 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
                 Some(snapshot) => other.copy_with_resolved_snapshot(&snapshot).await?,
                 None => other.copy_with_pinned_snapshot(None),
             };
+        } else if let Some((key, value)) = [
+            "scan.version",
+            "scan.tag-name",
+            "scan.watermark",
+            crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION,
+            crate::spec::SCAN_TIMESTAMP_OPTION,
+        ]
+        .into_iter()
+        .filter(|key| table.applied_dynamic_option_keys.contains(*key))
+        .find_map(|key| options.get(key).map(|value| (key, value)))
+        {
+            // Resolve nonnumeric versions on each branch independently.
+            // Only a numeric tag must be disambiguated before forwarding.
+            let key = if numeric_tag { "scan.tag-name" } else { key };
+            other = other
+                .copy_with_time_travel_strict(HashMap::from([(key.into(), value.clone())]))
+                .await?;
         }
     } else if table.travel_snapshot.is_some() {
         other = other.copy_with_pinned_snapshot(None);
