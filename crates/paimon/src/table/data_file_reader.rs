@@ -819,13 +819,12 @@ impl DataFileReader {
             } else {
                 target_schema
             };
-            let selected_row_ids = selected_row_ids_for_read(
+            let mut selected_row_ids = selected_row_ids_for_read(
                 projects_row_id,
                 file_meta.first_row_id,
                 row_selection.as_deref(),
             );
-            let mut row_id_cursor = file_meta.first_row_id.unwrap_or(0);
-            let mut row_id_offset = 0usize;
+            let mut row_id_cursor = file_meta.first_row_id;
 
             let mut batch_stream = format_reader.read_batch_stream(
                 file_reader,
@@ -870,13 +869,11 @@ impl DataFileReader {
                 let mut columns: Vec<Arc<dyn arrow_array::Array>> = Vec::with_capacity(target_schema.fields().len());
                 for (i, target_field) in target_schema.fields().iter().enumerate() {
                     if target_field.name() == ROW_ID_FIELD_NAME {
-                        columns.push(row_id_column_for_batch(
-                            file_meta.first_row_id,
+                        columns.push(Arc::new(row_id_column_for_batch(
                             num_rows,
                             &mut row_id_cursor,
-                            selected_row_ids.as_deref(),
-                            &mut row_id_offset,
-                        )?);
+                            selected_row_ids.as_mut(),
+                        )?));
                         continue;
                     }
 
@@ -1625,115 +1622,50 @@ fn intersect_sorted_ranges(a: &[RowRange], b: &[RowRange]) -> Vec<RowRange> {
     result
 }
 
-/// Expand row_ranges into a flat sequence of selected row IDs for a file.
-/// Intended for per-batch _ROW_ID attachment — callers should not pass
-/// whole-file ranges with millions of rows, as this allocates a Vec<i64>
-/// proportional to the selected range size.
-pub(super) fn expand_selected_row_ids(
-    first_row_id: i64,
-    row_count: i64,
-    row_ranges: &[RowRange],
-) -> Vec<i64> {
-    if row_count == 0 {
-        return Vec::new();
-    }
-    let file_end = first_row_id + row_count - 1;
-    let mut ids = Vec::new();
-    for r in row_ranges {
-        let from = r.from().max(first_row_id);
-        let to = r.to().min(file_end);
-        for id in from..=to {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-fn expand_local_selected_row_ids(first_row_id: i64, local_ranges: &[RowRange]) -> Vec<i64> {
-    let mut ids = Vec::new();
-    for range in local_ranges {
-        for local_id in range.from()..=range.to() {
-            ids.push(first_row_id + local_id);
-        }
-    }
-    ids
+/// DE selections are absolute. Format readers pass file-local selections with
+/// the file's first row ID as the offset. Keep even 64-bit DV gaps lazy.
+pub(super) fn selected_row_ids(offset: i64, ranges: Vec<RowRange>) -> impl Iterator<Item = i64> {
+    ranges
+        .into_iter()
+        .flat_map(move |range| (offset + range.from())..=(offset + range.to()))
 }
 
 fn selected_row_ids_for_read(
     projects_row_id: bool,
     first_row_id: Option<i64>,
     row_selection: Option<&[RowRange]>,
-) -> Option<Vec<i64>> {
+) -> Option<impl Iterator<Item = i64>> {
     if !projects_row_id {
         return None;
     }
-    match (first_row_id, row_selection) {
-        (Some(first_row_id), Some(ranges)) => {
-            Some(expand_local_selected_row_ids(first_row_id, ranges))
-        }
-        _ => None,
-    }
+    Some(selected_row_ids(first_row_id?, row_selection?.to_vec()))
 }
 
-fn row_id_column_for_batch(
-    first_row_id: Option<i64>,
+pub(super) fn row_id_column_for_batch(
     num_rows: usize,
-    row_id_cursor: &mut i64,
-    selected_row_ids: Option<&[i64]>,
-    row_id_offset: &mut usize,
-) -> crate::Result<Arc<dyn arrow_array::Array>> {
-    let Some(_) = first_row_id else {
-        return Ok(Arc::new(Int64Array::new_null(num_rows)));
+    row_id_cursor: &mut Option<i64>,
+    selected: Option<&mut impl Iterator<Item = i64>>,
+) -> crate::Result<Int64Array> {
+    let Some(row_id_cursor) = row_id_cursor else {
+        return Ok(Int64Array::new_null(num_rows));
     };
-
-    if let Some(selected_row_ids) = selected_row_ids {
-        let end = *row_id_offset + num_rows;
-        if end > selected_row_ids.len() {
+    if let Some(ids) = selected {
+        let batch_ids = ids.take(num_rows).collect::<Vec<_>>();
+        if batch_ids.len() != num_rows {
             return Err(Error::UnexpectedError {
                 message: format!(
-                    "Row ID offset out of bounds: need {}..{} but selected_row_ids has {} entries",
-                    *row_id_offset,
-                    end,
-                    selected_row_ids.len()
+                    "Row ID selection exhausted: need {num_rows} rows but only {} remain",
+                    batch_ids.len()
                 ),
                 source: None,
             });
         }
-        let batch_ids = &selected_row_ids[*row_id_offset..end];
-        *row_id_offset = end;
-        return Ok(Arc::new(Int64Array::from(batch_ids.to_vec())));
+        return Ok(Int64Array::from(batch_ids));
     }
 
     let start = *row_id_cursor;
-    let end = start + num_rows as i64;
-    *row_id_cursor = end;
-    Ok(Arc::new(Int64Array::from((start..end).collect::<Vec<_>>())))
-}
-
-pub(super) fn attach_row_id(
-    batch: RecordBatch,
-    row_id_index: usize,
-    selected_row_ids: &[i64],
-    row_id_offset: &mut usize,
-    output_schema: &Arc<arrow_schema::Schema>,
-) -> crate::Result<RecordBatch> {
-    let num_rows = batch.num_rows();
-    let end = *row_id_offset + num_rows;
-    if end > selected_row_ids.len() {
-        return Err(Error::UnexpectedError {
-            message: format!(
-                "Row ID offset out of bounds: need {}..{} but selected_row_ids has {} entries",
-                *row_id_offset,
-                end,
-                selected_row_ids.len()
-            ),
-            source: None,
-        });
-    }
-    let batch_ids = &selected_row_ids[*row_id_offset..end];
-    *row_id_offset = end;
-    let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::from(batch_ids.to_vec()));
-    insert_column_at(batch, array, row_id_index, output_schema)
+    *row_id_cursor += num_rows as i64;
+    Ok(Int64Array::from_iter_values(start..*row_id_cursor))
 }
 
 pub(super) fn insert_column_at(
@@ -1757,16 +1689,6 @@ pub(super) fn insert_column_at(
         message: format!("Failed to insert column into RecordBatch: {e}"),
         source: Some(Box::new(e)),
     })
-}
-
-/// Append a null `_ROW_ID` column for files without `first_row_id`.
-pub(super) fn append_null_row_id_column(
-    batch: RecordBatch,
-    insert_index: usize,
-    output_schema: &Arc<arrow_schema::Schema>,
-) -> crate::Result<RecordBatch> {
-    let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::new_null(batch.num_rows()));
-    insert_column_at(batch, array, insert_index, output_schema)
 }
 
 #[cfg(test)]
@@ -2929,18 +2851,18 @@ mod tests {
     #[test]
     fn selected_row_ids_are_built_only_when_projected() {
         let huge_selection = [RowRange::new(0, i64::from(i32::MAX))];
-        assert_eq!(
-            selected_row_ids_for_read(false, Some(10), Some(&huge_selection)),
-            None
-        );
-        assert_eq!(
-            selected_row_ids_for_read(
-                true,
-                Some(10),
-                Some(&[RowRange::new(1, 2), RowRange::new(4, 4)]),
-            ),
-            Some(vec![11, 12, 14])
-        );
+        assert!(selected_row_ids_for_read(false, Some(10), Some(&huge_selection)).is_none());
+        let mut ids = selected_row_ids_for_read(
+            true,
+            Some(10),
+            Some(&[RowRange::new(1, 2), RowRange::new(4, 4)]),
+        )
+        .unwrap();
+        assert_eq!(ids.next(), Some(11));
+        let mut cursor = Some(10);
+        let batch = row_id_column_for_batch(2, &mut cursor, Some(&mut ids)).unwrap();
+        assert_eq!(batch.values().as_ref(), &[12, 14]);
+        assert!(row_id_column_for_batch(1, &mut cursor, Some(&mut ids)).is_err());
     }
 
     #[test]

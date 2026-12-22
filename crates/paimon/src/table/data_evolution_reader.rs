@@ -21,9 +21,8 @@ mod vector_versions;
 
 use super::blob_resolver::BlobReadLimiter;
 use super::data_file_reader::{
-    append_null_row_id_column, attach_row_id, expand_selected_row_ids,
     file_index_selection_to_local_ranges, insert_column_at, project_residual_output,
-    DataFileReadTiming, DataFileReader,
+    row_id_column_for_batch, selected_row_ids, DataFileReadTiming, DataFileReader,
 };
 use super::read_limit::take_limited_batch;
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
@@ -707,26 +706,18 @@ impl DataEvolutionReader {
                                 }
                             }
 
-                            let selected_row_ids = if self.row_id_index.is_some() && has_row_id {
+                            let mut ids = if self.row_id_index.is_some() && has_row_id {
                                 selected_absolute_row_ranges_for_file(
                                     file_meta.first_row_id.unwrap(),
                                     file_meta.row_count,
                                     effective_row_ranges.as_deref(),
                                     deletion_vector.as_deref(),
                                 )?
-                                .map(|ranges| {
-                                    expand_selected_row_ids(
-                                        file_meta.first_row_id.unwrap(),
-                                        file_meta.row_count,
-                                        &ranges,
-                                    )
-                                })
+                                .map(|ranges| selected_row_ids(0, ranges))
                             } else {
                                 None
                             };
-                            let file_base_row_id = file_meta.first_row_id.unwrap_or(0);
-                            let mut row_id_cursor = file_base_row_id;
-                            let mut row_id_offset: usize = 0;
+                            let mut row_id_cursor = file_meta.first_row_id;
 
                             let mut stream = raw_file_reader.clone()
                                 .with_nested_field_enabled(
@@ -747,16 +738,10 @@ impl DataEvolutionReader {
                                 let batch = batch?;
                                 let num_rows = batch.num_rows();
                                 let batch = if let Some(idx) = self.row_id_index {
-                                    if !has_row_id {
-                                        append_null_row_id_column(batch, idx, &self.wide_output_schema)?
-                                    } else if let Some(ref ids) = selected_row_ids {
-                                        attach_row_id(batch, idx, ids, &mut row_id_offset, &self.wide_output_schema)?
-                                    } else {
-                                        let row_ids: Vec<i64> = (row_id_cursor..row_id_cursor + num_rows as i64).collect();
-                                        row_id_cursor += num_rows as i64;
-                                        let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::from(row_ids));
-                                        insert_column_at(batch, array, idx, &self.wide_output_schema)?
-                                    }
+                                    let array = row_id_column_for_batch(
+                                        num_rows, &mut row_id_cursor, ids.as_mut(),
+                                    )?;
+                                    insert_column_at(batch, Arc::new(array), idx, &self.wide_output_schema)?
                                 } else {
                                     batch
                                 };
@@ -861,19 +846,8 @@ impl DataEvolutionReader {
                             None => prepared_group.logical_row_count as usize,
                         };
 
-                        let selected_row_ids = if self.row_id_index.is_some() {
-                            selected_ranges.as_ref().map(|ranges| {
-                                expand_selected_row_ids(
-                                    prepared_group.first_row_id,
-                                    prepared_group.logical_row_count,
-                                    ranges,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        let mut row_id_cursor = prepared_group.first_row_id;
-                        let mut row_id_offset: usize = 0;
+                        let mut ids = selected_ranges.map(|ranges| selected_row_ids(0, ranges));
+                        let mut row_id_cursor = Some(prepared_group.first_row_id);
 
                         let mut merge_stream = self.merge_files_by_columns(
                             &split,
@@ -888,14 +862,10 @@ impl DataEvolutionReader {
                             let batch = batch?;
                             let num_rows = batch.num_rows();
                             let batch = if let Some(idx) = self.row_id_index {
-                                if let Some(ref ids) = selected_row_ids {
-                                    attach_row_id(batch, idx, ids, &mut row_id_offset, &self.wide_output_schema)?
-                                } else {
-                                    let row_ids: Vec<i64> = (row_id_cursor..row_id_cursor + num_rows as i64).collect();
-                                    row_id_cursor += num_rows as i64;
-                                    let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::from(row_ids));
-                                    insert_column_at(batch, array, idx, &self.wide_output_schema)?
-                                }
+                                let array = row_id_column_for_batch(
+                                    num_rows, &mut row_id_cursor, ids.as_mut(),
+                                )?;
+                                insert_column_at(batch, Arc::new(array), idx, &self.wide_output_schema)?
                             } else {
                                 batch
                             };
@@ -4096,6 +4066,31 @@ mod tests {
 
     use blob_test_utils::{write_blob_file, write_blob_file_with_values, BlobFixtureValue};
     use test_utils::{local_file_path, write_int_parquet_file};
+
+    #[test]
+    fn wide_dv_row_ids_are_generated_one_batch_at_a_time() {
+        let high = 1_i64 << 32;
+        let mut dv = DeletionVector::for_file(high + 3);
+        dv.insert(2).unwrap();
+        dv.insert(high as u64).unwrap();
+        let ranges = selected_absolute_row_ranges_for_file(10, high + 3, None, Some(&dv))
+            .unwrap()
+            .unwrap();
+        let mut ids = selected_row_ids(0, ranges);
+        let mut cursor = Some(10);
+        let mut batch = |n| row_id_column_for_batch(n, &mut cursor, Some(&mut ids)).unwrap();
+        assert_eq!(batch(1).values().as_ref(), &[10]);
+        assert_eq!(batch(3).values().as_ref(), &[11, 13, 14]);
+
+        let window = [RowRange::new(high + 9, high + 12)];
+        let ranges = selected_absolute_row_ranges_for_file(10, high + 3, Some(&window), Some(&dv))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected_row_ids(0, ranges).collect::<Vec<_>>(),
+            [high + 9, high + 11, high + 12]
+        );
+    }
 
     #[test]
     fn test_selected_absolute_row_ranges_normalizes_before_intersection() {
