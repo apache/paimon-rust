@@ -17,7 +17,7 @@
 
 //! Mirrors Java [FilesTable](https://github.com/apache/paimon/blob/release-1.4/paimon-core/src/main/java/org/apache/paimon/table/system/FilesTable.java).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField, DataFileMeta, DataType, TableSchema};
@@ -80,18 +80,37 @@ pub(super) fn files_schema() -> SchemaRef {
         .clone()
 }
 
+#[derive(Clone, Copy)]
+struct FileProjection {
+    min_key: bool,
+    max_key: bool,
+    stats: bool,
+}
+
 pub(super) async fn read(
     table: &Table,
     key_ranges: bool,
+    projection: Option<&[usize]>,
     roots: Option<&FilePathRoots>,
 ) -> Result<RecordBatch> {
-    let rows = collect_file_rows(table, !key_ranges, roots).await?;
-
     let schema = if key_ranges {
         key_ranges_schema()
     } else {
         files_schema()
     };
+    // The projection includes columns used only by the residual predicate.
+    let needed = |name: &str| {
+        projection.is_none_or(|indices| indices.iter().any(|&i| schema.field(i).name() == name))
+    };
+    let fields = FileProjection {
+        min_key: needed("min_key"),
+        max_key: needed("max_key"),
+        stats: !key_ranges
+            && (needed("null_value_counts")
+                || needed("min_value_stats")
+                || needed("max_value_stats")),
+    };
+    let rows = collect_file_rows(table, fields, roots).await?;
     let batch = if key_ranges {
         let mut columns = common_file_columns(&rows);
         columns.push(Arc::new(Int64Array::from_iter(
@@ -99,7 +118,7 @@ pub(super) async fn read(
         )));
         super::record_batch(schema.clone(), columns)?
     } else {
-        file_rows_to_record_batch(&rows)?
+        file_rows_to_record_batch(&rows, fields.stats)?
     };
 
     Ok(batch)
@@ -137,13 +156,12 @@ pub(super) async fn plan_files(table: &Table) -> Result<crate::table::Plan> {
 
 async fn collect_file_rows(
     table: &Table,
-    include_stats: bool,
+    fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
     let scan = plan_files(table).await?;
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
-    schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
 
     let mut rows = Vec::new();
     for split in scan.splits() {
@@ -153,7 +171,7 @@ async fn collect_file_rows(
                 split,
                 &partition_fields,
                 &mut schema_cache,
-                include_stats,
+                fields,
                 roots,
             )
             .await?,
@@ -167,21 +185,34 @@ async fn data_split_rows(
     split: &DataSplit,
     partition_fields: &[DataField],
     schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
-    include_stats: bool,
+    fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
     let partition = format_partition(split.partition(), partition_fields)?;
     let mut rows = Vec::with_capacity(split.data_files().len());
     for file in split.data_files() {
-        let file_schema = schema_for_id(table, schema_cache, file.schema_id).await?;
-        let key_fields = key_fields_for_schema(&file_schema);
-        let min_key = format_key(&file.min_key, &key_fields)?;
-        let max_key = format_key(&file.max_key, &key_fields)?;
-        let stats = if include_stats {
-            Some(format_value_stats(table, schema_cache, file).await?)
-        } else {
-            None
-        };
+        let mut min_key = None;
+        let mut max_key = None;
+        let mut stats = None;
+        if fields.min_key || fields.max_key || fields.stats {
+            let schema = schema_for_id(table, schema_cache, file.schema_id).await?;
+            if fields.min_key || fields.max_key {
+                let key_fields = key_fields_for_schema(schema);
+                if fields.min_key {
+                    min_key = format_key(&file.min_key, &key_fields)?;
+                }
+                if fields.max_key {
+                    max_key = format_key(&file.max_key, &key_fields)?;
+                }
+            }
+            if fields.stats {
+                stats = Some(format_file_value_stats(
+                    table.schema().fields(),
+                    schema,
+                    file,
+                )?);
+            }
+        }
 
         rows.push(FileRow {
             partition: partition.clone(),
@@ -207,16 +238,18 @@ async fn data_split_rows(
     Ok(rows)
 }
 
-async fn schema_for_id(
-    table: &Table,
-    schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
+async fn schema_for_id<'a>(
+    table: &'a Table,
+    schema_cache: &'a mut HashMap<i64, Arc<TableSchema>>,
     schema_id: i64,
-) -> crate::Result<Arc<TableSchema>> {
-    if let Some(schema) = schema_cache.get(&schema_id) {
-        return Ok(schema.clone());
+) -> crate::Result<&'a TableSchema> {
+    if schema_id == table.schema().id() {
+        return Ok(table.schema());
     }
-    let schema = table.schema_manager().schema(schema_id).await?;
-    schema_cache.insert(schema_id, schema.clone());
+    let schema = match schema_cache.entry(schema_id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(table.schema_manager().schema(schema_id).await?),
+    };
     Ok(schema)
 }
 
@@ -259,20 +292,11 @@ fn format_key(bytes: &[u8], key_fields: &[DataField]) -> crate::Result<Option<St
     format_row_as_java_array_string(&row, key_fields).map(Some)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct FormattedStats {
     null_value_counts: String,
     min_value_stats: String,
     max_value_stats: String,
-}
-
-async fn format_value_stats(
-    table: &Table,
-    schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
-    file: &DataFileMeta,
-) -> crate::Result<FormattedStats> {
-    let file_schema = schema_for_id(table, schema_cache, file.schema_id).await?;
-    format_file_value_stats(table.schema().fields(), &file_schema, file)
 }
 
 fn format_file_value_stats(
@@ -557,7 +581,7 @@ fn common_file_columns(rows: &[FileRow]) -> Vec<ArrayRef> {
     ]
 }
 
-fn file_rows_to_record_batch(rows: &[FileRow]) -> Result<RecordBatch> {
+fn file_rows_to_record_batch(rows: &[FileRow], include_stats: bool) -> Result<RecordBatch> {
     let n = rows.len();
     let mut null_value_counts = Vec::with_capacity(n);
     let mut min_value_stats = Vec::with_capacity(n);
@@ -570,17 +594,23 @@ fn file_rows_to_record_batch(rows: &[FileRow]) -> Result<RecordBatch> {
     let mut first_row_ids = Vec::with_capacity(n);
     let mut write_cols = ListBuilder::new(StringBuilder::new());
 
+    // SystemRead filters a full-width batch before projecting. Use non-null
+    // placeholders only when no filter or output can observe these columns.
+    let unused = FormattedStats::default();
     for row in rows {
-        let stats = row
-            .stats
-            .as_ref()
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: "Files table requires value statistics".to_string(),
-                source: None,
-            })?;
-        null_value_counts.push(stats.null_value_counts.clone());
-        min_value_stats.push(stats.min_value_stats.clone());
-        max_value_stats.push(stats.max_value_stats.clone());
+        let stats = if include_stats {
+            row.stats
+                .as_ref()
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: "Files table requires value statistics".to_string(),
+                    source: None,
+                })?
+        } else {
+            &unused
+        };
+        null_value_counts.push(stats.null_value_counts.as_str());
+        min_value_stats.push(stats.min_value_stats.as_str());
+        max_value_stats.push(stats.max_value_stats.as_str());
         min_sequence_numbers.push(row.min_sequence_number);
         max_sequence_numbers.push(row.max_sequence_number);
         creation_times.push(row.creation_time);
@@ -761,7 +791,7 @@ mod tests {
         let batch = RecordBatch::try_new(key_ranges_schema(), columns).unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.num_columns(), 11);
-        assert!(file_rows_to_record_batch(&rows).is_err());
+        assert!(file_rows_to_record_batch(&rows, true).is_err());
         assert_eq!(
             java_file_path("file:///tmp/data.parquet"),
             "file:/tmp/data.parquet"

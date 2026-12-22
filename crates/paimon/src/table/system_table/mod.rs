@@ -210,6 +210,7 @@ impl SystemRead {
                 files::read(
                     &self.table,
                     self.name == "file_key_ranges",
+                    needed.as_deref(),
                     self.file_path_roots.as_ref(),
                 )
                 .await?
