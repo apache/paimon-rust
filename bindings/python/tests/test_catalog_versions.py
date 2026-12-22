@@ -302,6 +302,22 @@ def test_model_validation_and_missing_resource(transport):
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize("function", ["sum", "product"])
+def test_rename_preserves_overflow_policy(tmp_path, function):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    suffix = f"{function}.fail-on-overflow"
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[],
+                  options={"bucket": "1", "merge-engine": "aggregation",
+                           "fields.v.aggregate-function": function, f"fields.v.{suffix}": "true"})
+    catalog.create_table("db.t", json.dumps(schema))
+    catalog.alter_table("db.t", json.dumps([dict(action="renameColumn", fieldNames=["v"], newName="amount")]))
+    options = json.loads(catalog.get_table("db.t").schema_json())["options"]
+    assert options[f"fields.amount.{suffix}"] == "true"
+    assert f"fields.v.{suffix}" not in options
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
