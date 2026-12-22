@@ -25,12 +25,11 @@ use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::{
     CatalogProviderList, MemoryCatalogProviderList, SchemaProvider, Session,
 };
-use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{internal_datafusion_err, Result};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::logical_expr::{Expr, LogicalPlan};
-use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 
 use super::PaimonCatalogProvider;
@@ -38,42 +37,69 @@ use super::PaimonCatalogProvider;
 /// DataFusion enumerates columns by calling SchemaProvider::table for every
 /// relation, including unrelated views. Scope metadata resolution to the
 /// columns scan so other relations in the same query still plan normally.
+///
+/// DataFusion optimizes PREPARE before storing the plan, but runs analyzer
+/// rules only at EXECUTE. Bind once here while the original schema is known.
 #[derive(Debug)]
 pub(crate) struct ViewColumnMetadata;
 
-impl AnalyzerRule for ViewColumnMetadata {
+impl OptimizerRule for ViewColumnMetadata {
     fn name(&self) -> &str {
         "paimon_view_column_metadata"
     }
 
-    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        if !config.catalog.information_schema {
-            return Ok(plan);
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        mut plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::TableScan(scan) = &mut plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let name = &scan.table_name;
+        if !name.table().eq_ignore_ascii_case("columns")
+            || name.schema().is_some_and(|s| s != INFORMATION_SCHEMA)
+        {
+            return Ok(Transformed::no(plan));
         }
-        plan.transform_up_with_subqueries(|mut plan| {
-            if let LogicalPlan::TableScan(scan) = &mut plan {
-                let name = &scan.table_name;
-                if name.schema().unwrap_or(&config.catalog.default_schema) == INFORMATION_SCHEMA
-                    && name.table().eq_ignore_ascii_case("columns")
-                    && source_as_provider(&scan.source).is_ok_and(|p| p.is::<StreamingTable>())
-                {
-                    scan.source = provider_as_source(Arc::new(Columns(scan.source.schema())));
-                    return Ok(Transformed::yes(plan));
-                }
-            }
-            Ok(Transformed::no(plan))
-        })
-        .map(|result| result.data)
+        let Ok(source) = source_as_provider(&scan.source) else {
+            return Ok(Transformed::no(plan));
+        };
+        if !source.is::<StreamingTable>() {
+            return Ok(Transformed::no(plan));
+        }
+        let catalog = &config.options().catalog;
+        let binding = if catalog.information_schema
+            && name.schema().unwrap_or(&catalog.default_schema) == INFORMATION_SCHEMA
+        {
+            Columns::Metadata(source.schema())
+        } else {
+            // Keep a user stream named "columns" bound to its source even if
+            // EXECUTE optimizes the plan again under information_schema.
+            Columns::Original(source)
+        };
+        scan.source = provider_as_source(Arc::new(binding));
+        Ok(Transformed::yes(plan))
     }
 }
 
 #[derive(Debug)]
-struct Columns(SchemaRef);
+enum Columns {
+    Metadata(SchemaRef),
+    Original(Arc<dyn TableProvider>),
+}
 
 #[async_trait]
 impl TableProvider for Columns {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.0)
+        match self {
+            Self::Metadata(schema) => Arc::clone(schema),
+            Self::Original(source) => source.schema(),
+        }
     }
 
     fn table_type(&self) -> TableType {
@@ -87,6 +113,9 @@ impl TableProvider for Columns {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Self::Original(source) = self {
+            return source.scan(state, projection, filters, limit).await;
+        }
         // Keep DataFusion's native column formatting and non-Paimon catalogs.
         // The private catalog list is only visible to this metadata stream.
         let catalogs = state.catalog_list();

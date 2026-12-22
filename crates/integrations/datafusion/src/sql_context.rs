@@ -174,7 +174,6 @@ impl SQLContextBuilder {
             .with_config(crate::lateral_vector_search::session_config())
             .with_default_features()
             .with_spark_features()
-            .with_analyzer_rule(Arc::new(crate::catalog::ViewColumnMetadata))
             .with_analyzer_rule(Arc::new(crate::approx_percentile::ValidateParameters))
             .with_analyzer_rule(Arc::new(crate::geospatial::GeoListValues))
             .with_type_planner(Arc::new(crate::geospatial::GeoTypePlanner))
@@ -184,6 +183,7 @@ impl SQLContextBuilder {
                 Arc::new(crate::relation_planner::PaimonRelationPlanner::new()),
             ])
             .with_optimizer_rules(crate::lateral_vector_search::optimizer_rules())
+            .with_optimizer_rule(Arc::new(crate::catalog::ViewColumnMetadata))
             .with_query_planner(Arc::new(
                 crate::lateral_vector_search::PaimonQueryPlanner::new(),
             ));
@@ -8185,6 +8185,79 @@ mod tests {
         assert!(err
             .to_string()
             .contains("declares 1 fields but its query returns 2"));
+    }
+
+    #[tokio::test]
+    async fn prepared_information_schema_columns_keeps_its_binding_after_use() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        let ctx = make_sql_context(catalog).await;
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        // Some SQLContext paths, including primary-key DML, plan via SessionContext.
+        ctx.ctx()
+            .sql("PREPARE meta AS SELECT column_name FROM columns WHERE table_name = 'stale'")
+            .await
+            .unwrap();
+        ctx.set_current_database("default").await.unwrap();
+        let batches = ctx
+            .sql("EXECUTE meta")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+-------------+",
+                "| column_name |",
+                "+-------------+",
+                "| answer      |",
+                "+-------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_stream_named_columns_is_not_information_schema_columns() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        // Both built-ins are StreamingTables. Register a different stream under
+        // the same bare name to verify that EXECUTE keeps the original source.
+        let tables = ctx
+            .ctx()
+            .table_provider("information_schema.tables")
+            .await
+            .unwrap();
+        ctx.register_temp_table("columns", tables).unwrap();
+        ctx.sql(
+            "PREPARE listing AS SELECT table_name FROM columns \
+             WHERE table_catalog = 'paimon' AND table_schema = 'information_schema' \
+             AND table_name = 'tables'",
+        )
+        .await
+        .unwrap();
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql("EXECUTE listing")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+------------+",
+                "| table_name |",
+                "+------------+",
+                "| tables     |",
+                "+------------+"
+            ],
+            &batches
+        );
     }
 
     #[tokio::test]
