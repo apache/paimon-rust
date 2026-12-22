@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::blob_resolver::BlobReadLimiter;
 use super::data_evolution_reader::{BlobViewCatalog, BlobViewResolver, DataEvolutionReader};
 use super::data_file_reader::{DataFileReadTiming, DataFileReader};
 use super::dedicated_format_file_writer::is_blob_or_video_file_name;
@@ -576,6 +577,7 @@ struct PaimonTableRead<'a> {
     resources: Option<ResourceContext>,
     data_file_read_timing: Option<Arc<DataFileReadTiming>>,
     blob_parallelism: Option<usize>,
+    shared_blob_limiter: Option<BlobReadLimiter>,
     limit: Option<usize>,
     update_read: bool,
 }
@@ -675,6 +677,7 @@ impl<'a> PaimonTableRead<'a> {
             resources: None,
             data_file_read_timing: None,
             blob_parallelism: None,
+            shared_blob_limiter: None,
             limit: None,
             update_read: false,
         }
@@ -742,24 +745,11 @@ impl<'a> PaimonTableRead<'a> {
         let resolves_views = !blob_fields.is_disjoint(&views);
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
         let resolves_blob = resolves_views || resolves_blob_payload;
-        // Column-only updates may consult a BLOB index for the sequence
-        // number even when no BLOB value is projected or filtered.
-        let reads_sequence_index = || {
-            options.data_evolution_enabled()
-                && (operands.contains(SEQUENCE_NUMBER_FIELD_NAME)
-                    || self
-                        .read_type
-                        .iter()
-                        .any(|f| f.id() == SEQUENCE_NUMBER_FIELD_ID))
-                && splits.iter().any(DataSplit::needs_blob_sequence_index)
-        };
-        // Each active BLOB worker needs at least one request slot. Apply the
-        // limit before assigning workers to splits and independent files.
+        // Reserve at least one request slot per worker for projected BLOB
+        // ranges before assigning workers to splits and independent files.
         let parallelism = match self.blob_parallelism {
             Some(limit)
-                if resolves_views
-                    || may_read_blob_ranges(self.table, &splits, &blob_fields)
-                    || reads_sequence_index() =>
+                if resolves_views || may_read_blob_ranges(self.table, &splits, &blob_fields) =>
             {
                 parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
             }
@@ -818,8 +808,7 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             budget
         };
-        let blob_parallelism = blob_reads_per_worker(self.blob_parallelism, workers);
-        let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
+        let factory = self.execution_factory(include_row_kind, budget, workers);
         Ok(match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
                 groups,
@@ -843,7 +832,7 @@ impl<'a> PaimonTableRead<'a> {
         &self,
         include_row_kind: bool,
         budget: Arc<ReadBudget>,
-        blob_parallelism: usize,
+        workers: usize,
     ) -> super::read_execution::SplitReader {
         // The returned streams own their table/configuration; neither this
         // TableRead nor its caller needs to outlive asynchronous execution.
@@ -854,6 +843,14 @@ impl<'a> PaimonTableRead<'a> {
         let row_filter_factory = self.row_filter_factory.clone();
         let data_file_read_timing = self.data_file_read_timing.clone();
         let update_read = self.update_read;
+        let blob_parallelism = blob_reads_per_worker(self.blob_parallelism, workers);
+        // Readers can open indexes even without a projected BLOB. When the
+        // workers outnumber request slots, they must borrow slots on demand.
+        let shared_blob_limiter = self
+            .blob_parallelism
+            .map(|limit| limit.min(MAX_TOTAL_BLOB_READS))
+            .filter(|&limit| workers > limit)
+            .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
         Arc::new(move |splits, limit| {
             let read = PaimonTableRead {
                 table: &table,
@@ -866,6 +863,7 @@ impl<'a> PaimonTableRead<'a> {
                 resources: None,
                 data_file_read_timing: data_file_read_timing.clone(),
                 blob_parallelism: Some(blob_parallelism),
+                shared_blob_limiter: shared_blob_limiter.clone(),
                 limit,
                 update_read,
             };
@@ -1117,6 +1115,7 @@ impl<'a> PaimonTableRead<'a> {
         let resources = self.resources.clone();
         let data_file_read_timing = self.data_file_read_timing.clone();
         let blob_parallelism = self.blob_parallelism;
+        let shared_blob_limiter = self.shared_blob_limiter.clone();
         let limit = self.limit;
         let update_read = self.update_read;
         Ok(Box::pin(async_stream::try_stream! {
@@ -1133,6 +1132,7 @@ impl<'a> PaimonTableRead<'a> {
                     resources: resources.clone(),
                     data_file_read_timing: data_file_read_timing.clone(),
                     blob_parallelism,
+                    shared_blob_limiter: shared_blob_limiter.clone(),
                     limit: remaining,
                     update_read,
                 };
@@ -2147,7 +2147,11 @@ impl<'a> PaimonTableRead<'a> {
         .with_partition_fields(self.table.schema().partition_fields())
         .with_batch_size(Some(core_options.read_batch_size()?))
         .with_limit(self.limit)
-        .with_blob_parallelism(self.blob_parallelism())
+        .with_blob_read_limiter(
+            self.shared_blob_limiter
+                .clone()
+                .unwrap_or_else(|| BlobReadLimiter::with_parallelism(self.blob_parallelism())),
+        )
         .with_parquet_read_budget(Some(self.parquet_read_budget()?))
         .with_table_options(self.table.schema().options().clone())
         .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?)

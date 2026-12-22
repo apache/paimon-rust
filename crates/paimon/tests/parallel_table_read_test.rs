@@ -29,7 +29,7 @@ use paimon::spec::{
     BinaryRow, BlobType, DataType, Datum, IntType, PredicateBuilder, Schema, SchemaChange,
     TableSchema,
 };
-use paimon::table::{DataSplitBuilder, Table};
+use paimon::table::{DataSplitBuilder, Plan, Table};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
@@ -1575,24 +1575,28 @@ struct BlobRangeTracker {
     peak: AtomicUsize,
 }
 
+fn with_data_cache(table: &Table, cache: Arc<dyn FileBlockCache>) -> Table {
+    let io = table
+        .file_io()
+        .clone()
+        .with_file_block_cache(cache, 64 * 1024, "data")
+        .unwrap();
+    Table::new(
+        io,
+        table.identifier().clone(),
+        table.location().into(),
+        table.schema().clone(),
+        None,
+    )
+}
+
 impl BlobRangeTracker {
     fn track(table: &Table, block_start: u64) -> (Table, Arc<Self>) {
         let tracker = Arc::new(Self {
             block_start,
             ..Self::default()
         });
-        let io = table
-            .file_io()
-            .clone()
-            .with_file_block_cache(tracker.clone(), 64 * 1024, "data")
-            .unwrap();
-        let tracked = Table::new(
-            io,
-            table.identifier().clone(),
-            table.location().into(),
-            table.schema().clone(),
-            None,
-        );
+        let tracked = with_data_cache(table, tracker.clone());
         (tracked, tracker)
     }
 }
@@ -1705,8 +1709,7 @@ async fn aliased_predicate_only_blob_reads_share_the_explicit_limit() {
     }
 }
 
-#[tokio::test]
-async fn sequence_number_reads_share_the_blob_index_limit() {
+async fn blob_sequence_plans() -> (Table, Plan, Plan) {
     use arrow_array::Int64Array;
     use common::incremental_helpers::write_batch;
 
@@ -1736,31 +1739,73 @@ async fn sequence_number_reads_share_the_blob_index_limit() {
     .unwrap();
     write_batch(&table, &batch).await;
     let mut scan = table.new_stream_scan().unwrap();
-    scan.plan().await.unwrap().unwrap();
+    let initial = scan.plan().await.unwrap().unwrap();
 
-    // A fresh update per read avoids reusing the previous BLOB index cache.
-    for (ordered, predicate_only) in [(false, false), (true, false), (false, true)] {
-        let writer = table.new_write_builder();
-        let mut update = writer
-            .new_data_evolution_writer(vec!["a".into(), "b".into()])
-            .unwrap();
-        let batch = RecordBatch::try_from_iter([
-            (
-                "_ROW_ID",
-                Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
-            ),
-            ("a", values.clone()),
-            ("b", values.clone()),
-        ])
+    let writer = table.new_write_builder();
+    let mut update = writer
+        .new_data_evolution_writer(vec!["a".into(), "b".into()])
         .unwrap();
-        update.add_matched_batch(batch).unwrap();
-        writer
-            .new_commit()
-            .commit(update.prepare_commit().await.unwrap())
-            .await
-            .unwrap();
-        let plan = scan.plan().await.unwrap().unwrap();
-        assert_eq!(plan.splits().len(), 4);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "_ROW_ID",
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("a", values.clone()),
+        ("b", values.clone()),
+    ])
+    .unwrap();
+    update.add_matched_batch(batch).unwrap();
+    writer
+        .new_commit()
+        .commit(update.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.splits().len(), 4);
+    (table, initial, plan)
+}
+
+#[tokio::test]
+async fn blob_sequence_index_does_not_block_an_ordinary_split() {
+    let (table, initial, updates) = blob_sequence_plans().await;
+    // Block the update's BLOB index until a normal split starts reading.
+    let gate = Arc::new(DelayedFirstFile::new(".blob", ".parquet"));
+    let tracked = with_data_cache(&table, gate.clone());
+    let mut builder = tracked.new_read_builder();
+    builder
+        .with_projection(&["id", "_SEQUENCE_NUMBER"])
+        .unwrap();
+    builder.with_blob_parallelism(1).unwrap();
+    let stream = builder
+        .new_read()
+        .unwrap()
+        .with_parallelism(2)
+        .unwrap()
+        .with_ordered(true)
+        .to_arrow(&[updates.splits()[0].clone(), initial.splits()[1].clone()])
+        .unwrap();
+    let batches = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.try_collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the BLOB index limit serialized an unrelated Parquet split")
+    .unwrap();
+    assert!(gate.first_waited.load(Ordering::SeqCst));
+    assert!(gate.later_data_started.load(Ordering::SeqCst));
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+}
+
+#[tokio::test]
+async fn sequence_number_reads_share_the_blob_index_limit() {
+    for (ordered, predicate_only, limit) in [
+        (false, false, 1),
+        (true, false, 1),
+        (false, true, 1),
+        (true, true, 2),
+    ] {
+        // Use a fresh table per read so the index cache starts empty.
+        let (table, _, plan) = blob_sequence_plans().await;
         // Only the index of the first BLOB column supplies sequence numbers.
         let (tracked, tracker) = BlobRangeTracker::track(&table, 0);
         let mut builder = tracked.new_read_builder();
@@ -1774,7 +1819,7 @@ async fn sequence_number_reads_share_the_blob_index_limit() {
         } else {
             builder.with_projection(&["_SEQUENCE_NUMBER"]).unwrap();
         }
-        builder.with_blob_parallelism(1).unwrap();
+        builder.with_blob_parallelism(limit).unwrap();
         let batches = builder
             .new_read()
             .unwrap()
@@ -1787,7 +1832,7 @@ async fn sequence_number_reads_share_the_blob_index_limit() {
             .await
             .unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
-        assert_eq!(tracker.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.peak.load(Ordering::SeqCst), limit);
     }
 }
 
