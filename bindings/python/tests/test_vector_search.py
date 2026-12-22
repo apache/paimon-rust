@@ -594,6 +594,60 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
         search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
         assert list(search.execute().row_ids()) == [2]
 
+    # The tag lookup proves that row 2 has a non-null array even though the
+    # complete conjunction cannot match any row.
+    disjoint = {"method": "and", "children": [member, dict(missing, literals=[1])]}
+    for children in ([disjoint, by_id, unknown], [by_id, disjoint, unknown]):
+        predicate = {"method": "or", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+
+def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], pt INT, price INT, tags INT[])
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    for start, prices in [(1, [1, 15, 30]), (4, [35, 40, 45])]:
+        append(table, id=ints(start, start + 1, start + 2),
+               embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
+               pt=ints(0, 0, 0), price=ints(*prices),
+               tags=pa.array([None, [7], [2]], pa.list_(pa.int32())))
+        table.new_global_index_build_builder().with_index_column("price").with_index_type("bitmap").execute()
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    table.new_global_index_build_builder().with_index_column("tags").with_index_type("multivalue").execute()
+    # The bounded lookup needs just the first shard. The lower bound alone
+    # would require both shards and exceed the fallback budget.
+    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
+    assert len(sizes) == 2
+    table = table.copy({"bitmap-index.fallback-scan-max-size": f"{max(sizes)} b",
+                        "global-index.filter.refine-from-data": "false"})
+    either = {"method": "or", "children": [
+        {"method": "equal", "field": "id", "literals": [2]},
+        {"method": "isNull", "field": "embedding"},
+    ]}
+    lower = {"method": "greaterOrEqual", "field": "price", "literals": [10]}
+    upper = {"method": "lessOrEqual", "field": "price", "literals": [20]}
+    between = {"method": "between", "field": "price", "literals": [10, 20]}
+    partial = {"method": "or", "children": [upper, {"method": "isNull", "field": "embedding"}]}
+    guarded = [lower, upper, {"method": "isNotNull", "field": "tags"},
+               {"method": "or", "children": [
+                   {"method": "arrayContains", "field": "tags", "literals": [7]},
+                   {"method": "isNull", "field": "embedding"},
+               ]}]
+    for children in ([between, either], [lower, either, upper], [lower, partial], guarded):
+        predicate = {"method": "and", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [1]
+
 
 def test_centroid_full_text_precedes_top_k(tmp_path):
     import pickle

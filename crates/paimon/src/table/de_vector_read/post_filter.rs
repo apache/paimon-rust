@@ -16,8 +16,9 @@
 // under the License.
 
 use super::{intersect_sorted_ranges, scalar_row_ids, GlobalIndexScanner, Predicate, RowRange};
+use crate::spec::{DataType, PredicateOperator};
 use roaring::RoaringTreemap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn contains_or(predicate: &Predicate) -> bool {
     match predicate {
@@ -89,6 +90,73 @@ impl Proof {
     }
 }
 
+async fn exact_rows(
+    scanner: &GlobalIndexScanner,
+    predicate: &Predicate,
+    ranges: &[RowRange],
+) -> crate::Result<Option<RoaringTreemap>> {
+    let Some((matches, true, candidates)) =
+        scanner.matching_ranges_with_exactness(predicate).await?
+    else {
+        return Ok(None);
+    };
+    let matches = intersect_sorted_ranges(&matches, ranges);
+    let mut rows = scalar_row_ids(&matches)?;
+    rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &candidates))?;
+    Ok(Some(rows))
+}
+
+fn range_bound(predicate: &Predicate) -> Option<(usize, bool)> {
+    let Predicate::Leaf { index, op, .. } = predicate else {
+        return None;
+    };
+    match op {
+        PredicateOperator::Gt | PredicateOperator::GtEq => Some((*index, true)),
+        PredicateOperator::Lt | PredicateOperator::LtEq => Some((*index, false)),
+        _ => None,
+    }
+}
+
+// Keep bounded lookups together: a one-sided bitmap scan may exceed the
+// budget even though the corresponding interval fits in one shard.
+fn grouped_conjuncts(children: &[Predicate]) -> Vec<Predicate> {
+    let (mut branches, terms): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|child| {
+        contains_or(child)
+            || matches!(
+                child,
+                Predicate::Leaf {
+                    op: PredicateOperator::IsNotNull,
+                    data_type: DataType::Array(_),
+                    ..
+                }
+            )
+    });
+    let bounds = terms.iter().filter_map(range_bound).collect::<HashSet<_>>();
+    let mut scalar = Vec::new();
+    for term in terms {
+        if let Some((field, lower)) = range_bound(&term) {
+            let opposite = (field, !lower);
+            if !bounds.contains(&opposite) {
+                // Distribute an open bound over one matching OR. The other
+                // arms must also satisfy it, even if their index is unrelated.
+                if let Some(Predicate::Or(arms)) = branches.iter_mut().find(|branch| {
+                    matches!(branch, Predicate::Or(arms) if arms.iter().any(|arm| range_bound(arm) == Some(opposite)))
+                }) {
+                    *arms = std::mem::take(arms).into_iter()
+                        .map(|arm| Predicate::and(vec![term.clone(), arm]))
+                        .collect();
+                    continue;
+                }
+            }
+        }
+        scalar.push(term);
+    }
+    if !scalar.is_empty() {
+        branches.push(Predicate::and(scalar));
+    }
+    branches
+}
+
 async fn proven_rows(
     scanner: &GlobalIndexScanner,
     predicate: &Predicate,
@@ -97,17 +165,27 @@ async fn proven_rows(
 ) -> crate::Result<Proof> {
     // Probe complete conjunctions together for bounded ranges and redundant
     // null checks. Candidate-only rows cannot establish non-nullness.
-    if !contains_or(predicate) {
-        if let Some((matches, true, candidates)) =
-            scanner.matching_ranges_with_exactness(predicate).await?
-        {
-            let matches = intersect_sorted_ranges(&matches, ranges);
-            let mut rows = scalar_row_ids(&matches)?;
-            rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &candidates))?;
+    let has_or = contains_or(predicate);
+    if !has_or {
+        if let Some(rows) = exact_rows(scanner, predicate, ranges).await? {
             if !non_null.is_empty() {
                 for field in scanner.required_non_null_fields(predicate) {
                     if let Some(known) = non_null.get_mut(&field) {
                         *known |= &rows;
+                    }
+                }
+                // The AND intersection can discard rows for which a single
+                // indexed leaf proves a guard in another arm. Never add these
+                // extra rows to the conjunction itself.
+                if let Predicate::And(children) = predicate {
+                    for leaf in children {
+                        for field in scanner.required_non_null_fields(leaf) {
+                            if let Some(known) = non_null.get_mut(&field) {
+                                if let Some(hits) = exact_rows(scanner, leaf, ranges).await? {
+                                    *known |= hits;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -121,6 +199,13 @@ async fn proven_rows(
             .unwrap_or_else(|| Proof::Rows(RoaringTreemap::new())));
     };
     let and = matches!(predicate, Predicate::And(_));
+    let grouped;
+    let children = if and && has_or {
+        grouped = grouped_conjuncts(children);
+        &grouped
+    } else {
+        children
+    };
     let mut deferred = Vec::new();
     let mut exact = None;
     for child in children {

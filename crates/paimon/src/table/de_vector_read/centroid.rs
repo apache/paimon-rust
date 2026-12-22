@@ -175,8 +175,15 @@ pub(super) async fn execute_work(
     range_read_limiter: RangeReadLimiter,
     batch_parallelism: usize,
 ) -> Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
-    let allow_buffered_read =
-        work.queries.len() > 1 || work.filter.is_some() || work.centroid_filter.is_some();
+    // A proven OR arm carries its filter entirely in the included row IDs,
+    // including after the task has been serialized and restored.
+    let allow_buffered_read = work.queries.len() > 1
+        || work.filter.is_some()
+        || work.centroid_filter.is_some()
+        || work
+            .queries
+            .iter()
+            .any(|query| query.effective_include_row_ids().is_some());
     if work.centroid_files.is_empty() {
         if Descriptor::is_wrapped(&work.entry.index_file) || work.centroid_filter.is_some() {
             return Err(centroid_index::invalid(
