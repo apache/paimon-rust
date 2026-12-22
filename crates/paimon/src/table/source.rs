@@ -784,6 +784,22 @@ impl DataSplit {
         Ok(Cow::Owned(ordered))
     }
 
+    // A normal file supplies the sequence for its entire group. A single
+    // dedicated file can use its own sequence without opening the index.
+    pub(super) fn needs_blob_sequence_index(&self) -> bool {
+        let is_blob = |file: &DataFileMeta| is_blob_or_video_file_name(&file.file_name);
+        let files = self.data_files();
+        files.len() > 1
+            && files.iter().any(is_blob)
+            && group_by_overlapping_row_id(files.to_vec())
+                .iter()
+                .any(|group| {
+                    group.len() > 1
+                        && !group.iter().any(is_data_evolution_normal_file)
+                        && group.iter().any(is_blob)
+                })
+    }
+
     pub(super) fn has_unanchored_vectors(&self) -> bool {
         let is_vector = |file: &DataFileMeta| is_vector_store_file_name(&file.file_name);
         let files = self.data_files();

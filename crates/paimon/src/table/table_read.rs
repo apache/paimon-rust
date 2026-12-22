@@ -688,10 +688,21 @@ impl<'a> PaimonTableRead<'a> {
             !blob_fields.is_empty()
         };
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
+        // Column-only updates may consult a BLOB index for the sequence
+        // number even when no BLOB value is projected or filtered.
+        let reads_sequence_index = || {
+            options.data_evolution_enabled()
+                && (operands.contains(SEQUENCE_NUMBER_FIELD_NAME)
+                    || self
+                        .read_type
+                        .iter()
+                        .any(|f| f.id() == SEQUENCE_NUMBER_FIELD_ID))
+                && splits.iter().any(DataSplit::needs_blob_sequence_index)
+        };
         // Each active BLOB worker needs at least one request slot. Apply the
         // limit before assigning workers to splits and independent files.
         let parallelism = match self.blob_parallelism {
-            Some(limit) if !blob_fields.is_empty() => {
+            Some(limit) if !blob_fields.is_empty() || reads_sequence_index() => {
                 parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
             }
             _ => parallelism,

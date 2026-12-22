@@ -1485,15 +1485,37 @@ async fn optimized_de_blob_splits_read_concurrently_with_explicit_budget() {
 
 #[derive(Debug, Default)]
 struct BlobRangeTracker {
+    block_start: u64,
     active: AtomicUsize,
     peak: AtomicUsize,
+}
+
+impl BlobRangeTracker {
+    fn track(table: &Table, block_start: u64) -> (Table, Arc<Self>) {
+        let tracker = Arc::new(Self {
+            block_start,
+            ..Self::default()
+        });
+        let io = table
+            .file_io()
+            .clone()
+            .with_file_block_cache(tracker.clone(), 64 * 1024, "data")
+            .unwrap();
+        let tracked = Table::new(
+            io,
+            table.identifier().clone(),
+            table.location().into(),
+            table.schema().clone(),
+            None,
+        );
+        (tracked, tracker)
+    }
 }
 
 #[async_trait::async_trait]
 impl FileBlockCache for BlobRangeTracker {
     async fn get(&self, path: &str, range: Range<u64>) -> Option<Bytes> {
-        // The middle block of each payload is independent of footer/index reads.
-        if path.ends_with(".blob") && range.start == 64 * 1024 {
+        if path.ends_with(".blob") && range.start == self.block_start {
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
             tokio::task::yield_now().await;
@@ -1510,20 +1532,12 @@ impl FileBlockCache for BlobRangeTracker {
 #[tokio::test]
 async fn explicit_blob_parallelism_is_shared_across_splits() {
     let payload = vec![7; 256 * 1024];
-    let (io, table) = write_partitioned_blobs("de", 4, &[&payload], 1024, None).await;
+    let (_, table) = write_partitioned_blobs("de", 4, &[&payload], 1024, None).await;
     let plan = table.new_read_builder().new_scan().plan().await.unwrap();
     assert_eq!(plan.splits().len(), 4);
     for ordered in [false, true] {
-        let tracker = Arc::new(BlobRangeTracker::default());
-        let gated = Table::new(
-            io.clone()
-                .with_file_block_cache(tracker.clone(), 64 * 1024, "data")
-                .unwrap(),
-            table.identifier().clone(),
-            table.location().into(),
-            table.schema().clone(),
-            None,
-        );
+        // The middle block of each payload is independent of footer/index reads.
+        let (gated, tracker) = BlobRangeTracker::track(&table, 64 * 1024);
         let mut builder = gated.new_read_builder();
         builder.with_blob_parallelism(1).unwrap();
         builder.with_filter(
@@ -1548,6 +1562,92 @@ async fn explicit_blob_parallelism_is_shared_across_splits() {
                 .map(|p| (p, 0, Some(payload.len())))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[tokio::test]
+async fn sequence_number_reads_share_the_blob_index_limit() {
+    use arrow_array::Int64Array;
+    use common::incremental_helpers::write_batch;
+
+    let schema = Schema::builder()
+        .column("p", DataType::Int(IntType::new()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("a", DataType::Blob(BlobType::new()))
+        .column("b", DataType::Blob(BlobType::new()))
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .partition_keys(["p"])
+        .build()
+        .unwrap();
+    let (io, table) = memory_table("memory:/blob_sequence", TableSchema::new(0, &schema));
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    let values = Arc::new(LargeBinaryArray::from(vec![b"x".as_slice(); 4])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "p",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("id", Arc::new(Int32Array::from(vec![0; 4])) as ArrayRef),
+        ("a", values.clone()),
+        ("b", values.clone()),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.plan().await.unwrap().unwrap();
+
+    // A fresh update per read avoids reusing the previous BLOB index cache.
+    for (ordered, predicate_only) in [(false, false), (true, false), (false, true)] {
+        let writer = table.new_write_builder();
+        let mut update = writer
+            .new_data_evolution_writer(vec!["a".into(), "b".into()])
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "_ROW_ID",
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            ("a", values.clone()),
+            ("b", values.clone()),
+        ])
+        .unwrap();
+        update.add_matched_batch(batch).unwrap();
+        writer
+            .new_commit()
+            .commit(update.prepare_commit().await.unwrap())
+            .await
+            .unwrap();
+        let plan = scan.plan().await.unwrap().unwrap();
+        assert_eq!(plan.splits().len(), 4);
+        // Only the index of the first BLOB column supplies sequence numbers.
+        let (tracked, tracker) = BlobRangeTracker::track(&table, 0);
+        let mut builder = tracked.new_read_builder();
+        if predicate_only {
+            builder.with_projection(&["_ROW_ID"]).unwrap();
+            builder.with_filter(
+                PredicateBuilder::new(&tracked.schema().fields_with_read_metadata())
+                    .is_not_null("_SEQUENCE_NUMBER")
+                    .unwrap(),
+            );
+        } else {
+            builder.with_projection(&["_SEQUENCE_NUMBER"]).unwrap();
+        }
+        builder.with_blob_parallelism(1).unwrap();
+        let batches = builder
+            .new_read()
+            .unwrap()
+            .with_parallelism(4)
+            .unwrap()
+            .with_ordered(ordered)
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert_eq!(tracker.peak.load(Ordering::SeqCst), 1);
     }
 }
 
