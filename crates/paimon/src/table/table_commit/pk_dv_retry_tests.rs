@@ -65,7 +65,7 @@ mod pk_dv_retry {
             .await
             .unwrap()
             .unwrap();
-        crate::table::deletion_vector_index::read_bucket(
+        let (vectors, files) = crate::table::deletion_vector_index::read_bucket(
             table,
             &EMPTY_SERIALIZED_ROW,
             0,
@@ -73,7 +73,12 @@ mod pk_dv_retry {
             None,
         )
         .await
-        .unwrap()
+        .unwrap();
+        let masks = vectors
+            .into_iter()
+            .map(|(name, vector)| (name, vector.to_bitmap().unwrap()))
+            .collect();
+        (masks, files)
     }
 
     async fn replace_vectors(table: &Table, masks: &[(&str, &[u32])]) {

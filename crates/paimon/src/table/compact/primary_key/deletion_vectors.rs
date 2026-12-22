@@ -104,12 +104,11 @@ async fn read_bitmap(
     reference: Option<&VectorReference>,
 ) -> Result<RoaringBitmap> {
     match reference {
-        Some(reference) => Ok(DeletionVectorFactory::read(
-            table.file_io(),
-            &resolve_vector(table, path, reference),
-        )
-        .await?
-        .to_bitmap()),
+        Some(reference) => {
+            DeletionVectorFactory::read(table.file_io(), &resolve_vector(table, path, reference))
+                .await?
+                .to_bitmap()
+        }
         None => Ok(RoaringBitmap::new()),
     }
 }
@@ -321,7 +320,7 @@ pub(in crate::table) async fn validate_dependencies(
                 &resolve_vector(table, &path, reference),
             )
             .await?;
-            if !vector.to_bitmap().is_disjoint(&positions) {
+            if !vector.to_bitmap()?.is_disjoint(&positions) {
                 return Err(super::super::invalid(
                     "Lookup dependency deletion vectors changed; create a new plan",
                 ));

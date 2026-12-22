@@ -114,14 +114,14 @@ impl TableCommit {
                 );
                 let dv = DeletionVectorFactory::read(self.table.file_io(), &file).await?;
                 for (from, to) in dv.deleted_ranges() {
-                    if i64::from(to) > end - start {
+                    if to > end - start {
                         return Err(Error::DataInvalid {
                             message: format!("Deletion vector exceeds data file '{name}'"),
                             source: None,
                         });
                     }
-                    let from = start + i64::from(from);
-                    let to = start + i64::from(to);
+                    let from = start + from;
+                    let to = start + to;
                     ranges = &ranges[ranges.partition_point(|range| range.to() < from)..];
                     for range in ranges.iter().take_while(|range| range.from() <= to) {
                         deleted.insert_range(
