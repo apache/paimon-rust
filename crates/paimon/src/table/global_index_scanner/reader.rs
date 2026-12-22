@@ -485,7 +485,7 @@ impl GlobalIndexScanner {
                 | GlobalIndexFileKind::RTree
                 | GlobalIndexFileKind::FullText => continue,
             };
-            if self.search_filter {
+            if self.search_ranges.is_some() {
                 let size = sizes
                     .entry((btree, entry.row_range_start, entry.row_range_end))
                     .or_default();

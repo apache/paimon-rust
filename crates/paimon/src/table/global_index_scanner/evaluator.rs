@@ -869,11 +869,16 @@ impl GlobalIndexScanner {
         entries: &[&GlobalIndexEntry],
         predicates: &[PredicateTuple<'_>],
     ) -> Result<Option<GlobalIndexScanResult>> {
-        let Some((rows, indexed_coverage, mut fully_evaluated, candidate_ranges)) =
+        let Some((mut rows, indexed_coverage, mut fully_evaluated, candidate_ranges)) =
             self.evaluate_leaf(entries, predicates).await?
         else {
             return Ok(None);
         };
+        // Apply visibility before combining branches. A deleted-only AND
+        // must not make a sibling OR match on the same BTree shard lossy.
+        if let Some(live) = &self.search_ranges {
+            rows.ranges = intersect_sorted_ranges(&rows.ranges, live);
+        }
         let mut string_candidates = Vec::new();
         if !rows.is_empty()
             && predicates.iter().any(|(op, ..)| {
@@ -885,7 +890,7 @@ impl GlobalIndexScanner {
                 )
             })
         {
-            if self.search_filter {
+            if self.search_ranges.is_some() {
                 // FilteredRowIdReader considers only readers covering surviving
                 // matches. Keep lossy ranges through subsequent AND intersections.
                 let lossy = self

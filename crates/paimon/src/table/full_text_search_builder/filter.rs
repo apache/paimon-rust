@@ -223,7 +223,7 @@ pub(super) async fn matching_indexed_rows(
                 scanner
                     .with_field_options(evaluation.table_options, &scalar_entries)?
                     .for_search_ranges(&covered_ranges)
-                    .indexed_predicate_matches(filter, &covered_ranges)
+                    .indexed_predicate_matches(filter)
                     .await?
             }
             None => None,

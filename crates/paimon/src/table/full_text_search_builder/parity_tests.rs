@@ -787,6 +787,11 @@ async fn string_exactness_depends_on_shards_with_surviving_hits() {
         .commit(delete.prepare_commit().await.unwrap())
         .await
         .unwrap();
+    let other = Predicate::or(vec![by_id(5), pb.equal("id", Datum::Int(7)).unwrap()]);
+    assert_eq!(
+        ids(query(&table).with_filter(other).execute().await.unwrap()),
+        [7]
+    );
     let filter = Predicate::and(vec![
         contains,
         pb.is_in("id", vec![Datum::Int(1), Datum::Int(5)]).unwrap(),

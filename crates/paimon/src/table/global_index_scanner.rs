@@ -140,7 +140,7 @@ pub(crate) struct GlobalIndexScanner {
     /// need exactness metadata and always use the original range path.
     defer_bitmap_ranges: bool,
     /// Search prefilters follow Java's per-range reader budgets and exact string matches.
-    search_filter: bool,
+    search_ranges: Option<Vec<RowRange>>,
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
@@ -429,7 +429,7 @@ impl GlobalIndexScanner {
             table_path: table_path.trim_end_matches('/').to_string(),
             global_index_thread_num,
             defer_bitmap_ranges: false,
-            search_filter: false,
+            search_ranges: None,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
             index_context,
@@ -593,7 +593,7 @@ impl GlobalIndexScanner {
     ) -> Vec<&'a GlobalIndexEntry> {
         // A search may have disjoint Bitmap and FM partitions.
         // Preferring FM globally would lose matches in the other partitions.
-        if self.search_filter {
+        if self.search_ranges.is_some() {
             predicates::compatible_entries(entries, predicates)
         } else {
             predicates::select_entries_for_predicates(entries, predicates)
@@ -603,28 +603,30 @@ impl GlobalIndexScanner {
     /// Search only probes scalar indexes overlapping its indexed splits.
     /// The input ranges are sorted and disjoint.
     pub(super) fn for_search_ranges(mut self, ranges: &[RowRange]) -> Self {
-        self.search_filter = true;
+        self.search_ranges = Some(ranges.to_vec());
         for (_, entries) in &mut self.entries_by_field {
-            entries
-                .retain(|entry| Self::overlaps(ranges, entry.row_range_start, entry.row_range_end));
+            entries.retain(|entry| {
+                let i = ranges.partition_point(|r| r.to() < entry.row_range_start);
+                ranges
+                    .get(i)
+                    .is_some_and(|r| r.from() <= entry.row_range_end)
+            });
         }
         self.entries_by_field
             .retain(|(_, entries)| !entries.is_empty());
         self
     }
 
-    fn overlaps(ranges: &[RowRange], start: i64, end: i64) -> bool {
-        let i = ranges.partition_point(|r| r.to() < start);
-        ranges.get(i).is_some_and(|r| r.from() <= end)
-    }
-
-    #[cfg(test)]
+    /// Scalar candidates and Java's exactness contract for searches which rank
+    /// rows before applying the row predicate. The third value lists the rows
+    /// that are only candidates; the answer is exact for the rows a caller
+    /// keeps only if `exact` is true and none of them fall in those ranges.
     pub(super) async fn matching_ranges_with_exactness(
         &self,
         predicate: &Predicate,
     ) -> Result<Option<(Vec<RowRange>, bool, Vec<RowRange>)>> {
         Ok(self
-            .indexed_predicate_matches(predicate, &[RowRange::new(0, i64::MAX)])
+            .indexed_predicate_matches(predicate)
             .await?
             .map(|matches| (matches.ranges, matches.exact, matches.candidate_ranges)))
     }
@@ -632,21 +634,15 @@ impl GlobalIndexScanner {
     pub(super) async fn indexed_predicate_matches(
         &self,
         predicate: &Predicate,
-        live_ranges: &[RowRange],
     ) -> Result<Option<IndexedPredicateMatches>> {
         let Some(result) = self.evaluate(predicate).await? else {
             return Ok(None);
         };
-        // A scalar shard can span both live and deleted rows. Only a surviving
-        // string candidate makes the whole search prefilter inexact.
         let exact = result.fully_evaluated
-            && (result.string_candidates.is_empty() || {
-                let live_hits = intersect_sorted_ranges(&result.rows.ranges, live_ranges);
-                !result
-                    .string_candidates
-                    .iter()
-                    .any(|r| Self::overlaps(&live_hits, r.from(), r.to()))
-            });
+            && !result
+                .string_candidates
+                .iter()
+                .any(|r| result.rows.intersects(r.from(), r.to()));
         Ok(Some(IndexedPredicateMatches {
             ranges: result.rows.ranges,
             indexed_coverage: result.indexed_coverage,
