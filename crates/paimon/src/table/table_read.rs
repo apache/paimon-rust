@@ -17,6 +17,7 @@
 
 use super::data_evolution_reader::{BlobViewCatalog, BlobViewResolver, DataEvolutionReader};
 use super::data_file_reader::{DataFileReadTiming, DataFileReader};
+use super::dedicated_format_file_writer::is_blob_or_video_file_name;
 use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
 use super::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
@@ -693,6 +694,18 @@ impl<'a> PaimonTableRead<'a> {
             !blob_fields.is_empty()
         };
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
+        // PK descriptors are stored in the ordinary data files. Only dedicated
+        // BLOB/video files need index reads to return non-view descriptors.
+        let reads_descriptor_index = || {
+            !blob_fields.is_empty()
+                && splits.iter().flat_map(DataSplit::data_files).any(|file| {
+                    is_blob_or_video_file_name(&file.file_name)
+                        || file
+                            .external_path
+                            .as_deref()
+                            .is_some_and(is_blob_or_video_file_name)
+                })
+        };
         // Column-only updates may consult a BLOB index for the sequence
         // number even when no BLOB value is projected or filtered.
         let reads_sequence_index = || {
@@ -707,7 +720,7 @@ impl<'a> PaimonTableRead<'a> {
         // Each active BLOB worker needs at least one request slot. Apply the
         // limit before assigning workers to splits and independent files.
         let parallelism = match self.blob_parallelism {
-            Some(limit) if !blob_fields.is_empty() || reads_sequence_index() => {
+            Some(limit) if resolves_blob || reads_descriptor_index() || reads_sequence_index() => {
                 parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
             }
             _ => parallelism,

@@ -1038,13 +1038,16 @@ struct ConcurrentPkFiles {
     first_file: String,
     first_waited: AtomicBool,
     later_started: AtomicBool,
+    blob_read: AtomicBool,
     release: Notify,
 }
 
 #[async_trait::async_trait]
 impl FileBlockCache for ConcurrentPkFiles {
     async fn get(&self, path: &str, _range: Range<u64>) -> Option<Bytes> {
-        if path.ends_with(".parquet") {
+        if path.ends_with(".blob") {
+            self.blob_read.store(true, Ordering::SeqCst);
+        } else if path.ends_with(".parquet") {
             if path.ends_with(&self.first_file) {
                 self.first_waited.store(true, Ordering::SeqCst);
                 let released = self.release.notified();
@@ -1475,12 +1478,17 @@ fn blob_rows(batch: &RecordBatch) -> Vec<(i32, i32, Option<usize>)> {
 
 #[tokio::test]
 async fn managed_pk_blob_splits_read_concurrently_by_default() {
-    check_parallel_blob_reads("pk", None).await;
+    check_parallel_blob_reads("pk", None, false).await;
+}
+
+#[tokio::test]
+async fn explicit_blob_limit_keeps_pk_descriptor_reads_parallel() {
+    check_parallel_blob_reads("pk", None, true).await;
 }
 
 #[tokio::test]
 async fn optimized_de_blob_splits_read_concurrently_with_explicit_budget() {
-    check_parallel_blob_reads("de", Some("4mb")).await;
+    check_parallel_blob_reads("de", Some("4mb"), false).await;
 }
 
 #[derive(Debug, Default)]
@@ -1527,6 +1535,29 @@ impl FileBlockCache for BlobRangeTracker {
     async fn put(&self, _path: &str, _offset: u64, _data: Bytes) {}
     async fn invalidate_path(&self, _path: &str) {}
     async fn invalidate_prefix(&self, _prefix: &str) {}
+}
+
+#[tokio::test]
+async fn explicit_blob_limit_still_applies_to_dedicated_descriptor_indexes() {
+    let (_, table) = write_partitioned_blobs("de", 4, &[b"data"], 1024, None).await;
+    let table = table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+    let (tracked, tracker) = BlobRangeTracker::track(&table, 0);
+    let mut builder = tracked.new_read_builder();
+    builder.with_blob_parallelism(1).unwrap();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 4);
+    let batches = builder
+        .new_read()
+        .unwrap()
+        .with_parallelism(4)
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(tracker.peak.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1683,9 +1714,14 @@ async fn sequence_number_reads_share_the_blob_index_limit() {
     }
 }
 
-async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>) {
+async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>, descriptors: bool) {
     let (io, table) =
         write_partitioned_blobs(mode, 2, &[b"hello", b"world!"], 2048, output_budget).await;
+    let table = if descriptors {
+        table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into())
+    } else {
+        table
+    };
     let plan = table.new_read_builder().new_scan().plan().await.unwrap();
     let splits = plan.splits();
     assert_eq!(splits.len(), 2);
@@ -1728,6 +1764,7 @@ async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>) {
             first_file: parquet_names[0].clone(),
             first_waited: AtomicBool::new(false),
             later_started: AtomicBool::new(false),
+            blob_read: AtomicBool::new(false),
             release: Notify::new(),
         });
         let io = io
@@ -1741,8 +1778,11 @@ async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>) {
             schema,
             None,
         );
-        let output = read_table
-            .new_read_builder()
+        let mut builder = read_table.new_read_builder();
+        if descriptors {
+            builder.with_blob_parallelism(1).unwrap();
+        }
+        let output = builder
             .new_read()
             .unwrap()
             .with_parallelism(2)
@@ -1772,6 +1812,20 @@ async fn check_parallel_blob_reads(mode: &str, output_budget: Option<&str>) {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        if descriptors {
+            assert!(!gate.blob_read.load(Ordering::SeqCst));
+            let mut lengths = payloads
+                .iter()
+                .map(|bytes| {
+                    paimon::spec::BlobDescriptor::deserialize(bytes)
+                        .unwrap()
+                        .length()
+                })
+                .collect::<Vec<_>>();
+            lengths.sort_unstable();
+            assert_eq!(lengths, [5, 5, 6, 6]);
+            continue;
+        }
         payloads.sort();
         assert_eq!(
             payloads,
