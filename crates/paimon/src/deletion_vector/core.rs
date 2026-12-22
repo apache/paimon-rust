@@ -57,8 +57,16 @@ impl DeletionVector {
     /// Create a new DeletionVector from a RoaringBitmap
     pub fn from_bitmap(bitmap: RoaringBitmap) -> Self {
         Self {
+            wide: bitmap.max().is_some_and(|p| p > i32::MAX as u32),
             bitmap: Arc::new(RoaringTreemap::from_bitmaps([(0, bitmap)])),
-            wide: false,
+        }
+    }
+
+    /// Java v1 checks even non-deleted positions against the signed int limit.
+    pub(crate) fn for_file(row_count: i64) -> Self {
+        Self {
+            wide: row_count > i64::from(i32::MAX),
+            ..Self::empty()
         }
     }
 
@@ -75,7 +83,7 @@ impl DeletionVector {
                 source: None,
             });
         }
-        self.wide |= position > u32::MAX as u64;
+        self.wide |= position > i32::MAX as u64;
         Ok(Arc::make_mut(&mut self.bitmap).insert(position))
     }
 
@@ -644,6 +652,30 @@ mod tests {
         let err = DeletionVector::read_from_bytes(&bytes, Some(bytes.len() as u64))
             .expect_err("a truncated payload must be rejected");
         assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[test]
+    fn java_signed_position_limit_selects_bitmap64() {
+        let mut small = DeletionVector::for_file(i64::from(i32::MAX));
+        small.insert(7).unwrap();
+        assert!(!small.wide);
+        let mut large = DeletionVector::for_file(3_000_000_000);
+        large.insert(7).unwrap();
+        assert_eq!(
+            large.serialize_to_bytes().unwrap(),
+            java_bitmap64_bytes(&[&[7]], false)
+        );
+        let mut inserted = DeletionVector::empty();
+        inserted.insert(2_500_000_000).unwrap();
+        let imported = DeletionVector::from_bitmap(RoaringBitmap::from([2_500_000_000]));
+        for mask in [inserted, imported] {
+            let bytes = mask.serialize_to_bytes().unwrap();
+            assert_eq!(bytes, java_bitmap64_bytes(&[&[2_500_000_000]], false));
+            assert_eq!(
+                mask.serialized_length(&bytes).unwrap() as usize,
+                bytes.len()
+            );
+        }
     }
 
     #[test]

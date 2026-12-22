@@ -164,7 +164,7 @@ pub(super) async fn read_containers(
         .collect()
 }
 
-async fn read_vectors(
+pub(super) async fn read_vectors(
     table: &Table,
     partition: &[u8],
     bucket: i32,

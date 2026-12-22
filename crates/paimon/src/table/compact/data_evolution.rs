@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use indexmap::IndexMap;
-use roaring::RoaringBitmap;
 
 use super::{invalid, BucketFiles, CompactContext, CompactTask};
+use crate::deletion_vector::DeletionVector;
 use crate::resource::ResourceContext;
 use crate::spec::{
     CoreOptions, DataField, DataFileMeta, DataType, FileKind, IndexManifestEntry, ManifestEntry,
@@ -142,11 +142,10 @@ pub(super) fn row_range(files: &[DataFileMeta]) -> Result<(i64, i64)> {
 
 fn output_range(files: &[DataFileMeta], deletion_vectors_enabled: bool) -> Result<(i64, i64)> {
     let (first, last) = row_range(files)?;
-    // The current Rust DV writer addresses local positions with u32. Merging
-    // otherwise deletable groups must not make later DELETEs unrepresentable.
+    // Keep the existing per-output-file limit for DV-enabled compaction.
     if deletion_vectors_enabled && last - first > i64::from(u32::MAX) {
         return Err(Error::Unsupported {
-            message: "Data-evolution compaction with deletion vectors cannot produce more than 4294967296 physical row slots in one file; 64-bit deletion-vector writing is not supported".into(),
+            message: "Data-evolution compaction with deletion vectors cannot produce more than 4294967296 physical row slots in one file".into(),
         });
     }
     Ok((first, last))
@@ -670,7 +669,7 @@ pub(super) fn deletion_vector_anchors(before: &[DataFileMeta]) -> Result<HashSet
 pub(super) fn remap_deletion_vectors(
     before: &[DataFileMeta],
     after: &[DataFileMeta],
-    vectors: &mut IndexMap<String, RoaringBitmap>,
+    vectors: &mut IndexMap<String, DeletionVector>,
 ) -> Result<bool> {
     let mut moved = false;
     for group in group_by_overlapping_row_id(before.to_vec()) {
@@ -680,13 +679,13 @@ pub(super) fn remap_deletion_vectors(
         };
         moved = true;
         let old_first = anchor.first_row_id.unwrap();
-        for position in bitmap {
-            if i64::from(position) >= anchor.row_count {
+        for position in bitmap.deleted_ranges().flat_map(|(start, end)| start..=end) {
+            if position >= anchor.row_count {
                 return Err(invalid(
                     "Deletion vector position is outside its compact input",
                 ));
             }
-            let absolute = old_first + i64::from(position);
+            let absolute = old_first + position;
             let output = after
                 .iter()
                 .find(|file| {
@@ -694,12 +693,11 @@ pub(super) fn remap_deletion_vectors(
                         .is_some_and(|(start, end)| start <= absolute && absolute <= end)
                 })
                 .ok_or_else(|| invalid("Compacted files do not cover a deleted row ID"))?;
-            let relative = u32::try_from(absolute - output.first_row_id.unwrap())
-                .map_err(|_| invalid("Compacted deletion vector position exceeds u32::MAX"))?;
+            let relative = (absolute - output.first_row_id.unwrap()) as u64;
             vectors
                 .entry(output.file_name.clone())
-                .or_default()
-                .insert(relative);
+                .or_insert_with(|| DeletionVector::for_file(output.row_count))
+                .insert(relative)?;
         }
     }
     Ok(moved)
@@ -808,6 +806,81 @@ mod tests {
         assert!(row_range(&[file("a", i64::MAX, 1, 1)]).is_err());
     }
 
+    #[tokio::test]
+    async fn deletion_vector_remap_preserves_unrelated_wide_anchor() {
+        use crate::spec::{
+            CommitKind, IndexManifest, IntType, Schema, Snapshot, TableSchema, EMPTY_SERIALIZED_ROW,
+        };
+        use crate::table::{deletion_vector_index, maintenance_test_utils};
+
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .option("deletion-vectors.enabled", "true")
+            .option("bucket", "-1")
+            .build()
+            .unwrap();
+        let (table, _) = maintenance_test_utils::table(TableSchema::new(0, &schema)).await;
+        let partition = EMPTY_SERIALIZED_ROW.clone();
+        let high = (1u64 << 32) + 7;
+        let first = high as i64 + 1;
+        let mut untouched = DeletionVector::empty();
+        untouched.insert(high).unwrap();
+        let mut small = DeletionVector::empty();
+        small.insert(1).unwrap();
+        let masks = IndexMap::from([("a".into(), untouched), ("c".into(), small)]);
+        let index_file = deletion_vector_index::write_vectors(&table, &partition, 0, masks)
+            .await
+            .unwrap();
+        let entry = IndexManifestEntry {
+            version: 1,
+            kind: FileKind::Add,
+            partition: partition.clone(),
+            bucket: 0,
+            index_file,
+        };
+        let path = table.snapshot_manager().manifest_path("index-manifest");
+        IndexManifest::write(table.file_io(), &path, &[entry])
+            .await
+            .unwrap();
+        let latest = Snapshot::builder()
+            .version(3)
+            .id(1)
+            .schema_id(0)
+            .base_manifest_list("base".into())
+            .delta_manifest_list("delta".into())
+            .index_manifest(Some("index-manifest".into()))
+            .commit_user("test".into())
+            .commit_identifier(1)
+            .commit_kind(CommitKind::APPEND)
+            .time_millis(1)
+            .build();
+        // Only b and c are compacted. Their container also holds a's wide mask.
+        let entry = |kind, file| ManifestEntry::new(kind, partition.clone(), 0, -1, file, 2);
+        let delta = [
+            entry(FileKind::Delete, file("b", first, 2, 1)),
+            entry(FileKind::Delete, file("c", first + 2, 2, 1)),
+            entry(FileKind::Add, file("bc", first, 4, 2)),
+        ];
+        let indexes = super::super::deletion_vectors::rewrite_indexes(
+            &table,
+            &latest,
+            &delta,
+            &[],
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let vectors = deletion_vector_index::read_vectors(&table, &partition, 0, &indexes)
+            .await
+            .unwrap();
+        assert_eq!(vectors["a"].iter().collect::<Vec<_>>(), [high]);
+        assert_eq!(vectors["bc"].iter().collect::<Vec<_>>(), [3]);
+        assert!(!vectors.contains_key("c"));
+    }
+
     #[test]
     fn dv_output_range_keeps_every_row_addressable_after_compaction() {
         let mut options = HashMap::from([
@@ -820,7 +893,7 @@ mod tests {
         let planner = DataEvolutionCompactPlanner::new(&CoreOptions::new(&options)).unwrap();
         let error = planner.plan(too_wide.clone()).unwrap_err();
         assert!(matches!(error, Error::Unsupported { .. }));
-        assert!(error.to_string().contains("64-bit deletion-vector writing"));
+        assert!(error.to_string().contains("4294967296 physical row slots"));
         let at_limit = vec![file("a", 0, max_rows - 1, 1), file("b", max_rows - 1, 1, 1)];
         assert_eq!(planner.plan(at_limit).unwrap().len(), 1);
         options.insert("deletion-vectors.enabled".into(), "false".into());

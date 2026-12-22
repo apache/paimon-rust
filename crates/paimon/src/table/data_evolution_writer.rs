@@ -26,7 +26,7 @@
 //! This separation allows callers to compose multiple operations into a single commit,
 //! similar to Iceberg's Transaction/Action pattern.
 
-use crate::deletion_vector::DeletionVectorFactory;
+use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, BinaryRow, CoreOptions, DataField, DataFileMeta, DataType, PartitionComputer,
@@ -693,13 +693,12 @@ impl DataEvolutionDeleteWriter {
 
         let mut deletes_by_bucket: BTreeMap<(Vec<u8>, i32), BucketDeletePlan> = BTreeMap::new();
         for row_id in &self.row_ids {
-            let (file_pos, file_range) =
-                find_delete_owning_file(&file_index, *row_id).ok_or_else(|| {
-                    crate::Error::DataInvalid {
-                        message: format!("No file found for _ROW_ID {row_id}"),
-                        source: None,
-                    }
-                })?;
+            let file_range = find_delete_owning_file(&file_index, *row_id).ok_or_else(|| {
+                crate::Error::DataInvalid {
+                    message: format!("No file found for _ROW_ID {row_id}"),
+                    source: None,
+                }
+            })?;
             let local_position = u64::try_from(row_id - file_range.first_row_id).map_err(|_| {
                 crate::Error::DataInvalid {
                     message: format!(
@@ -719,9 +718,11 @@ impl DataEvolutionDeleteWriter {
             entry.check_from_snapshot = entry.check_from_snapshot.min(file_range.snapshot_id);
             entry
                 .deletes_by_anchor
-                .entry(file_index[file_pos].anchor_file_name.clone())
-                .or_default()
-                .insert(local_position);
+                .entry(file_range.anchor_file_name.clone())
+                .or_insert_with(|| {
+                    DeletionVector::for_file(file_range.last_row_id - file_range.first_row_id + 1)
+                })
+                .insert(local_position)?;
         }
 
         let mut messages = Vec::new();
@@ -763,9 +764,9 @@ impl DataEvolutionDeleteWriter {
 
         for (anchor_file_name, positions) in delete_plan.deletes_by_anchor {
             let bitmap = bitmaps.entry(anchor_file_name).or_default();
-            for position in positions {
-                changed |= bitmap.insert(position)?;
-            }
+            let previous = bitmap.cardinality();
+            bitmap.merge(&positions);
+            changed |= bitmap.cardinality() != previous;
         }
 
         if !changed {
@@ -793,13 +794,13 @@ struct DeleteFileRowRange {
 
 struct BucketDeletePlan {
     check_from_snapshot: i64,
-    deletes_by_anchor: HashMap<String, HashSet<u64>>,
+    deletes_by_anchor: HashMap<String, DeletionVector>,
 }
 
 fn find_delete_owning_file(
     file_index: &[DeleteFileRowRange],
     row_id: i64,
-) -> Option<(usize, &DeleteFileRowRange)> {
+) -> Option<&DeleteFileRowRange> {
     let pos = file_index.partition_point(|f| f.first_row_id <= row_id);
     if pos == 0 {
         return None;
@@ -807,7 +808,7 @@ fn find_delete_owning_file(
     let idx = pos - 1;
     let candidate = &file_index[idx];
     if row_id <= candidate.last_row_id {
-        Some((idx, candidate))
+        Some(candidate)
     } else {
         None
     }
