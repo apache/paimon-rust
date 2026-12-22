@@ -29,6 +29,7 @@ mod buckets;
 mod consumers;
 mod file_indexes;
 mod files;
+mod logs;
 mod manifests;
 mod options;
 mod partitions;
@@ -39,6 +40,8 @@ mod table_indexes;
 mod tags;
 
 const NAMES: &[&str] = &[
+    "audit_log",
+    "binlog",
     "branches",
     "buckets",
     "consumers",
@@ -54,11 +57,12 @@ const NAMES: &[&str] = &[
     "tags",
 ];
 
-/// Reads a small metadata table in one batch using the resolved table environment.
+/// Reads a system table in one batch using the resolved table environment.
 #[derive(Debug, Clone)]
 pub struct SystemRead {
     table: Table,
     name: &'static str,
+    full_schema: SchemaRef,
     fields: Vec<DataField>,
     projection: Option<Vec<usize>>,
     predicate: Option<Predicate>,
@@ -82,29 +86,37 @@ impl SystemRead {
                     "System table '{name}' requires a catalog or is unknown"
                 ))
             })?;
-        let fields = schema_for_name(name)
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let id = if name == "snapshots" && field.name() == "writer_version" {
-                    15
-                } else {
-                    index as i32
-                };
-                Ok(DataField::new(
-                    id,
-                    field.name().clone(),
-                    crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
-                ))
-            })
-            .collect::<Result<_>>()?;
+        let (fields, full_schema) = if matches!(name, "audit_log" | "binlog") {
+            logs::schema(&table, name == "binlog")?
+        } else {
+            let schema = schema_for_name(name);
+            let fields = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let id = if name == "snapshots" && field.name() == "writer_version" {
+                        15
+                    } else {
+                        index as i32
+                    };
+                    Ok(DataField::new(
+                        id,
+                        field.name().clone(),
+                        crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+
+            (fields, schema)
+        };
         let file_path_roots =
             catalog_location.map(|location| files::FilePathRoots::new(&table, location));
         Ok(Self {
             table,
             name,
             fields,
+            full_schema,
             projection: None,
             predicate: None,
             limit: None,
@@ -130,7 +142,7 @@ impl SystemRead {
 
     /// Declared output schema, including an explicitly empty projection.
     pub fn schema(&self) -> SchemaRef {
-        let schema = schema_for_name(self.name);
+        let schema = self.full_schema.clone();
         match &self.projection {
             Some(indices) => Arc::new(Schema::new(
                 indices
@@ -144,7 +156,7 @@ impl SystemRead {
 
     /// Select output columns by name. An empty list selects zero columns.
     pub fn with_projection(&mut self, columns: &[&str]) -> Result<&mut Self> {
-        let schema = schema_for_name(self.name);
+        let schema = self.full_schema.clone();
         self.projection = Some(
             columns
                 .iter()
@@ -166,26 +178,27 @@ impl SystemRead {
         self
     }
 
-    /// Materialize metadata once per call. The returned batch is independent of
+    /// Materialize the system table once per call. The returned batch is independent of
     /// the catalog and file IO, and retains its declared schema even when empty.
     pub async fn read(&self) -> Result<RecordBatch> {
         if self.limit == Some(0) {
             return Ok(RecordBatch::new_empty(self.schema()));
+        }
+        if matches!(self.name, "audit_log" | "binlog") {
+            return self.read_log().await;
         }
         let mut needed = self.projection.clone();
         if let (Some(indices), Some(predicate)) = (&mut needed, &self.predicate) {
             let mut leaves = Vec::new();
             crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut leaves);
             for (column, _) in leaves {
-                let index = schema_for_name(self.name)
-                    .index_of(column)
-                    .map_err(arrow_error)?;
+                let index = self.full_schema.index_of(column).map_err(arrow_error)?;
                 if !indices.contains(&index) {
                     indices.push(index);
                 }
             }
         }
-        let mut batch = match self.name {
+        let batch = match self.name {
             "branches" => {
                 branches::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -231,6 +244,10 @@ impl SystemRead {
             "tags" => tags::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?,
             _ => unreachable!("validated system-table name"),
         };
+        self.finish_batch(batch, self.limit)
+    }
+
+    fn finish_batch(&self, mut batch: RecordBatch, limit: Option<usize>) -> Result<RecordBatch> {
         if let Some(predicate) = &self.predicate {
             let mask = crate::arrow::residual::evaluate_predicates_mask(
                 &batch,
@@ -245,7 +262,7 @@ impl SystemRead {
         if let Some(indices) = &self.projection {
             batch = batch.project(indices).map_err(arrow_error)?;
         }
-        if let Some(limit) = self.limit {
+        if let Some(limit) = limit {
             batch = batch.slice(0, limit.min(batch.num_rows()));
         }
         Ok(batch)

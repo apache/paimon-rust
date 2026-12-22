@@ -45,6 +45,7 @@ type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
 const TABLES: &[(&str, Builder)] = &[
     ("aggregation_fields", aggregation_fields::build),
     ("audit_log", audit_log::build),
+    ("binlog", |table| metadata::build(table, "binlog")),
     ("branches", |table| metadata::build(table, "branches")),
     ("buckets", |table| metadata::build(table, "buckets")),
     ("consumers", |table| metadata::build(table, "consumers")),
@@ -70,6 +71,7 @@ const TABLES: &[(&str, Builder)] = &[
 const SYSTEM_TABLE_NAMES: &[&str] = &[
     "aggregation_fields",
     "audit_log",
+    "binlog",
     "branches",
     "buckets",
     "consumers",

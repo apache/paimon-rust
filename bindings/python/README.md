@@ -132,6 +132,11 @@ a captured empty table, even if later writes publish a newer snapshot.
 
 ### Native Read / Write
 
+`table.new_system_read("audit_log")` exposes current-state rows with their
+`rowkind`. The batch `binlog` view wraps each data column in a singleton array
+and keeps `rowkind` and the optional sequence number scalar. Use `with_limit`
+to bound the materialized result.
+
 Beyond SQL, you can use the lower-level read and write APIs directly from Python.
 Time travel is supported via the `options` dict on `new_read_builder`.
 

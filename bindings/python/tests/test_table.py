@@ -82,6 +82,28 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_system_read(branch_tables, tmp_path, name):
+    main, _, empty = branch_tables
+    read = main.new_system_read(name)
+    batch = read.read()
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    sql = pa.Table.from_batches(ctx.sql(f'SELECT * FROM paimon.bdb."t${name}"'))
+
+    def by_id(row):
+        return row["id"]
+
+    assert sorted(batch.to_pylist(), key=by_id) == sorted(sql.to_pylist(), key=by_id)
+    expected = [1, 2] if name == "audit_log" else [[1], [2]]
+    assert sorted(batch.column("id").to_pylist()) == expected
+    read.with_filter({"method": "equal", "field": "rowkind", "literals": ["+I"]})
+    limited = read.with_projection(["dt"]).with_limit(1).read()
+    assert limited.num_rows == 1 and limited.schema.names == ["dt"]
+    assert empty.new_system_read(name).read().schema == batch.schema
+    assert main.new_system_read(name).with_projection([]).read().num_rows == 2
+
+
 def test_branch_rollback_only_cleans_selected_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
