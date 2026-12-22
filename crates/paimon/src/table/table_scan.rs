@@ -67,6 +67,7 @@ use std::sync::Arc;
 
 #[path = "audit_log_table/scan.rs"]
 mod audit;
+mod de_diff;
 pub use audit::AuditLogScan;
 
 #[path = "table_scan/restore_splits.rs"]
@@ -2208,6 +2209,9 @@ impl<'a> PaimonTableScan<'a> {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
+            if incremental.is_de_diff() {
+                return Ok((incremental.plan_de_diff(stats).await?, None));
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }

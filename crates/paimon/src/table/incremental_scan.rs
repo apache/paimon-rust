@@ -136,9 +136,9 @@ pub enum IncrementalScanMode {
     /// Resolve to [`Delta`](Self::Delta) when `changelog-producer=none`,
     /// otherwise to [`Changelog`](Self::Changelog).
     Auto,
-    /// Diff before/after snapshot states for PK tables.
+    /// Diff before/after snapshot states. Combined DE plans select changed end rows.
     ///
-    /// Phase 1 supports only `merge-engine=deduplicate`. Planning compares the
+    /// PK Diff supports only `merge-engine=deduplicate`. Planning compares the
     /// full table state at `start_exclusive` vs `end_inclusive` and yields
     /// per-(partition, bucket) [`IncrementalSplit::DiffPair`] units.
     Diff,
@@ -505,9 +505,8 @@ impl<'a> IncrementalScan<'a> {
     /// This is the bridge used by readers which already consume
     /// [`DataSplit`]s. Delta keeps its cross-snapshot packing semantics;
     /// Changelog packs physical changelog files across snapshots while preserving
-    /// every row kind. `Auto` resolves from `changelog-producer`. Diff cannot be
-    /// represented by an ordinary split list because each unit contains a
-    /// before/after pair.
+    /// every row kind. `Auto` resolves from `changelog-producer`. Data Evolution
+    /// Diff returns changed end rows. PK Diff requires before/after split pairs.
     pub async fn plan_combined(&self) -> crate::Result<Plan> {
         let mut stats = ScanStats {
             limit: self.scan.limit_hint(),
@@ -515,6 +514,10 @@ impl<'a> IncrementalScan<'a> {
         };
         let mode = self.mode;
         if mode == IncrementalScanMode::Diff {
+            if self.table.schema().core_options().data_evolution_enabled() {
+                let plan = self.plan_de_diff(&mut stats).await?;
+                return Ok(plan.with_scan_stats(stats));
+            }
             return Err(crate::Error::Unsupported {
                 message: "Combined incremental planning does not support Diff mode; Diff requires before/after split pairs".into(),
             });
@@ -552,11 +555,43 @@ impl<'a> IncrementalScan<'a> {
         self.plan_combined().await
     }
 
+    pub(super) fn is_de_diff(&self) -> bool {
+        self.mode == IncrementalScanMode::Diff
+            && self.table.schema().core_options().data_evolution_enabled()
+    }
+
+    pub(super) async fn plan_de_diff(&self, stats: &mut ScanStats) -> crate::Result<Plan> {
+        // Comparing all fields requires unrestricted access even if the output
+        // projects only one column. A masked field must not leak through row IDs.
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
+        self.validate_snapshot_range(self.mode).await?;
+        if self.start_exclusive == self.end_inclusive {
+            return Ok(Plan::new(Vec::new()).with_snapshot_id(self.end_inclusive));
+        }
+        let before = self
+            .snapshot_manager
+            .get_snapshot(self.start_exclusive)
+            .await?;
+        let after = self
+            .snapshot_manager
+            .get_snapshot(self.end_inclusive)
+            .await?;
+        self.scan.plan_de_diff(&before, &after, stats).await
+    }
+
     /// Row and file scans share the event sources of the already resolved range.
     pub(super) async fn selected_event_manifest_lists(
         &self,
     ) -> crate::Result<(Snapshot, Vec<(String, Option<i64>)>)> {
         let mode = self.mode;
+        if mode == IncrementalScanMode::Diff {
+            return Err(crate::Error::Unsupported {
+                message: "DIFF selects snapshot rows and has no event manifest list".into(),
+            });
+        }
         // Row positions and shuffled chunks refer to one APPEND-delta row
         // space. Changelog supports Java's file/bucket shard selection only.
         if mode == IncrementalScanMode::Changelog
