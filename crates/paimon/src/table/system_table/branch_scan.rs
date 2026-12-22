@@ -65,7 +65,8 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
     if let Some(current) = table.travel_snapshot() {
         let options = table.schema().options();
         // Like FallbackReadFileStoreTable, preserve tag names on the other
-        // branch. Even a numeric version can refer to a tag on this branch.
+        // branch. Explicit timestamps must also resolve independently, without
+        // the earliest-snapshot fallback used for translated snapshot IDs.
         let selector = match options.get("scan.version") {
             Some(version) if table.tag_manager().get_for_scan(version).await?.is_some() => {
                 Some(("scan.tag-name", version.as_str()))
@@ -73,9 +74,14 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             Some(version) => version
                 .strip_prefix("watermark-")
                 .map(|w| ("scan.watermark", w)),
-            None => ["scan.tag-name", "scan.watermark"]
-                .into_iter()
-                .find_map(|key| options.get(key).map(|value| (key, value.as_str()))),
+            None => [
+                "scan.tag-name",
+                "scan.watermark",
+                crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION,
+                crate::spec::SCAN_TIMESTAMP_OPTION,
+            ]
+            .into_iter()
+            .find_map(|key| options.get(key).map(|value| (key, value.as_str()))),
         };
         if let Some((key, value)) = selector {
             other = other
@@ -83,16 +89,7 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
                 .await?;
         } else {
             // Only branch-local IDs use the selected commit as the cutoff.
-            let cutoff = if options.contains_key(crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION)
-                || options.contains_key(crate::spec::SCAN_TIMESTAMP_OPTION)
-            {
-                match table.schema().core_options().try_time_travel_selector()? {
-                    Some(crate::spec::TimeTravelSelector::TimestampMillis(ts)) => ts,
-                    _ => current.time_millis() as i64,
-                }
-            } else {
-                current.time_millis() as i64
-            };
+            let cutoff = current.time_millis() as i64;
             let manager = other.snapshot_manager();
             let mut snapshot = manager.earlier_or_equal_time_millis(cutoff).await?;
             if snapshot.is_none() {

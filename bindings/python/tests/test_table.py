@@ -171,6 +171,26 @@ def test_log_system_read_selects_partition_before_filter(tmp_path, name, option,
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_system_read_branch_timestamp_rejects_future_snapshot(branch_tables, name):
+    main, _, _ = branch_tables
+    cutoff = main.latest_snapshot().commit_time_ms()
+    path = Path(main.location()) / "branch/branch-blue/snapshot/snapshot-1"
+    snapshot = json.loads(path.read_text())
+    snapshot["timeMillis"] = cutoff + 1000
+    path.write_text(json.dumps(snapshot))
+    options = {"scan.fallback-branch": "blue", "scan.fallback-branch.allow-earliest-snapshot": "true"}
+
+    def read(selector):
+        return main.copy({**options, **selector}).new_system_read(name).read()
+
+    # An explicit timestamp applies to each branch. Only an ID translated
+    # from the main branch may opt in to the other branch's first snapshot.
+    assert read({"scan.snapshot-id": "2"}).num_rows == 2
+    with pytest.raises(ValueError, match="No snapshot found with timestamp"):
+        read({"scan.timestamp-millis": str(cutoff)})
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
 def test_log_system_read(branch_tables, tmp_path, name):
     main, _, empty = branch_tables
     read = main.new_system_read(name)
