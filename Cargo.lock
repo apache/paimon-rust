@@ -5261,9 +5261,9 @@ dependencies = [
 
 [[package]]
 name = "paimon-vindex-core"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c17442460f95709968b242a266fa0eb72332f5d8fb4b5412a2e569e9dac3292d"
+checksum = "127424e0df9ef3d9981e49a826353d4c0552fe80132c3d14f8ac03df58d9588a"
 dependencies = [
  "half",
  "matrixmultiply",
