@@ -603,7 +603,7 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
         assert list(search.execute().row_ids()) == [2]
 
 
-def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
+def _bitmap_range_table(tmp_path, shards):
     from test_row_id_rewrite import append, ints
 
     ctx = SQLContext()
@@ -614,7 +614,7 @@ def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
         'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
         'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
-    for start, prices in [(1, [1, 15, 30]), (4, [35, 40, 45])]:
+    for start, prices in shards:
         append(table, id=ints(start, start + 1, start + 2),
                embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
                pt=ints(0, 0, 0), price=ints(*prices),
@@ -624,12 +624,52 @@ def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
      .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
     table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
     table.new_global_index_build_builder().with_index_column("tags").with_index_type("multivalue").execute()
+    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
+    assert len(sizes) == len(shards)
+    return table.copy({"bitmap-index.fallback-scan-max-size": f"{max(sizes)} b",
+                       "global-index.filter.refine-from-data": "false"})
+
+
+@pytest.mark.parametrize("case", ["siblings", "reversed", "closed", "guard", "between_guard"])
+def test_partial_or_shares_bounded_hits_across_branches(tmp_path, case):
+    # Only the middle shard fits a bounded probe. Either one-sided scan
+    # exceeds the budget. Row 4 is outside the ANN candidate window.
+    table = _bitmap_range_table(tmp_path, [(1, [1, 2, 3]), (4, [9, 15, 30]), (7, [35, 40, 45])])
+
+    def leaf(field, op, *values):
+        return {"field": field, "method": op, "literals": list(values)}
+
+    def both(*arms):
+        return {"method": "and", "children": list(arms)}
+
+    def either(*arms):
+        return {"method": "or", "children": list(arms)}
+
+    unknown = leaf("embedding", "isNull")
+    lower = leaf("price", "greaterOrEqual", 10)
+    upper = leaf("price", "lessOrEqual", 20)
+    first = either(upper, unknown)
+    second = either(leaf("price", "lessOrEqual", 14), leaf("id", "equal", 5))
+    guard = leaf("tags", "isNotNull")
+    member = both(leaf("tags", "arrayContains", 7), leaf("id", "equal", 1))
+    predicate = {
+        "siblings": both(lower, first, second),
+        "reversed": both(lower, second, first),
+        "closed": both(leaf("price", "between", 10, 25), first),
+        "guard": either(both(lower, upper, guard), member, unknown),
+        "between_guard": either(both(leaf("price", "between", 10, 20), guard), member, unknown),
+    }[case]
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == [4]
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1]]).with_limit(1).with_filter(predicate))
+    assert list(batch.execute()[0].row_ids()) == [4]
+
+
+def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
     # The bounded lookup needs just the first shard. The lower bound alone
     # would require both shards and exceed the fallback budget.
-    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
-    assert len(sizes) == 2
-    table = table.copy({"bitmap-index.fallback-scan-max-size": f"{max(sizes)} b",
-                        "global-index.filter.refine-from-data": "false"})
+    table = _bitmap_range_table(tmp_path, [(1, [1, 15, 30]), (4, [35, 40, 45])])
     either = {"method": "or", "children": [
         {"method": "equal", "field": "id", "literals": [2]},
         {"method": "isNull", "field": "embedding"},

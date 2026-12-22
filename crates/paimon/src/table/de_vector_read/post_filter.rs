@@ -18,7 +18,7 @@
 use super::{intersect_sorted_ranges, scalar_row_ids, GlobalIndexScanner, Predicate, RowRange};
 use crate::spec::{DataType, PredicateOperator};
 use roaring::RoaringTreemap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn contains_or(predicate: &Predicate) -> bool {
     match predicate {
@@ -40,7 +40,7 @@ pub(super) async fn proven_matches(
     }
     let mut non_null = HashMap::new();
     collect_guards(scanner, predicate, &mut non_null);
-    let proof = proven_rows(scanner, predicate, ranges, &mut non_null).await?;
+    let proof = proven_rows(scanner, predicate, ranges, &mut non_null, &[]).await?;
     Ok(proof.resolve(&non_null))
 }
 
@@ -117,44 +117,104 @@ fn range_bound(predicate: &Predicate) -> Option<(usize, bool)> {
     }
 }
 
-// Keep bounded lookups together: a one-sided bitmap scan may exceed the
-// budget even though the corresponding interval fits in one shard.
-fn grouped_conjuncts(children: &[Predicate]) -> Vec<Predicate> {
-    let (mut branches, terms): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|child| {
-        contains_or(child)
-            || matches!(
-                child,
-                Predicate::Leaf {
-                    op: PredicateOperator::IsNotNull,
-                    data_type: DataType::Array(_),
-                    ..
+fn separate_branch(child: &Predicate) -> bool {
+    matches!(
+        child,
+        Predicate::Or(_)
+            | Predicate::Leaf {
+                op: PredicateOperator::IsNotNull,
+                data_type: DataType::Array(_),
+                ..
+            }
+    )
+}
+
+// A bounded scan proves both leaves even when a one-sided scan exceeds
+// the bitmap budget. Like Java pairRangeBounds, share hits across sibling
+// ORs, but retain an independent check for every outer constraint.
+#[derive(Default)]
+struct Conjuncts {
+    children: Vec<Predicate>,
+    paired: Vec<(Predicate, RoaringTreemap)>,
+    open: Vec<(Predicate, RoaringTreemap)>,
+}
+
+async fn grouped_conjuncts(
+    scanner: &GlobalIndexScanner,
+    children: &[Predicate],
+    ranges: &[RowRange],
+) -> crate::Result<Conjuncts> {
+    let mut group = Conjuncts::default();
+    let mut terms = Vec::new();
+    for child in children {
+        if separate_branch(child) {
+            group.children.push(child.clone());
+        } else if let Predicate::Leaf {
+            op: PredicateOperator::Between,
+            literals,
+            column,
+            index,
+            data_type,
+        } = child
+        {
+            // withFilter may have folded two outer bounds into BETWEEN.
+            for (op, literal) in [PredicateOperator::GtEq, PredicateOperator::LtEq]
+                .into_iter()
+                .zip(literals)
+            {
+                terms.push(Predicate::Leaf {
+                    column: column.clone(),
+                    index: *index,
+                    data_type: data_type.clone(),
+                    op,
+                    literals: vec![literal.clone()],
+                });
+            }
+        } else {
+            terms.push(child.clone());
+        }
+    }
+    for branch in &group.children {
+        if let Predicate::Or(arms) = branch {
+            for arm in arms {
+                if range_bound(arm).is_some() && !group.paired.iter().any(|(p, _)| p == arm) {
+                    group.paired.push((arm.clone(), RoaringTreemap::new()));
                 }
-            )
-    });
-    let bounds = terms.iter().filter_map(range_bound).collect::<HashSet<_>>();
+            }
+        }
+    }
+    let bounds = terms.iter().filter_map(range_bound).collect::<Vec<_>>();
     let mut scalar = Vec::new();
     for term in terms {
         if let Some((field, lower)) = range_bound(&term) {
-            let opposite = (field, !lower);
-            if !bounds.contains(&opposite) {
-                // Distribute an open bound over one matching OR. The other
-                // arms must also satisfy it, even if their index is unrelated.
-                if let Some(Predicate::Or(arms)) = branches.iter_mut().find(|branch| {
-                    matches!(branch, Predicate::Or(arms) if arms.iter().any(|arm| range_bound(arm) == Some(opposite)))
-                }) {
-                    *arms = std::mem::take(arms).into_iter()
-                        .map(|arm| Predicate::and(vec![term.clone(), arm]))
-                        .collect();
-                    continue;
+            let opposite = Some((field, !lower));
+            let mut confirmed = None;
+            for (arm, known) in &mut group.paired {
+                if range_bound(arm) == opposite {
+                    let both = Predicate::and(vec![term.clone(), arm.clone()]);
+                    let rows = exact_rows(scanner, &both, ranges)
+                        .await?
+                        .unwrap_or_default();
+                    *known |= &rows;
+                    if !bounds.contains(&(field, !lower)) {
+                        *confirmed.get_or_insert_with(RoaringTreemap::new) |= rows;
+                    }
                 }
+            }
+            if let Some(known) = confirmed {
+                group.open.push((term, known));
+                continue;
             }
         }
         scalar.push(term);
     }
+    group.paired.retain(|(arm, _)| {
+        range_bound(arm).is_some_and(|(field, lower)| bounds.contains(&(field, !lower)))
+    });
     if !scalar.is_empty() {
-        branches.push(Predicate::and(scalar));
+        group.children.push(Predicate::and(scalar));
     }
-    branches
+    Ok(group)
 }
 
 async fn proven_rows(
@@ -162,11 +222,16 @@ async fn proven_rows(
     predicate: &Predicate,
     ranges: &[RowRange],
     non_null: &mut HashMap<i32, RoaringTreemap>,
+    paired: &[(Predicate, RoaringTreemap)],
 ) -> crate::Result<Proof> {
+    if let Some((_, hits)) = paired.iter().find(|(arm, _)| arm == predicate) {
+        return Ok(Proof::Rows(hits.clone()));
+    }
     // Probe complete conjunctions together for bounded ranges and redundant
     // null checks. Candidate-only rows cannot establish non-nullness.
-    let has_or = contains_or(predicate);
-    if !has_or {
+    let group =
+        matches!(predicate, Predicate::And(children) if children.iter().any(separate_branch));
+    if !group && !contains_or(predicate) {
         if let Some(rows) = exact_rows(scanner, predicate, ranges).await? {
             if !non_null.is_empty() {
                 for field in scanner.required_non_null_fields(predicate) {
@@ -199,17 +264,17 @@ async fn proven_rows(
             .unwrap_or_else(|| Proof::Rows(RoaringTreemap::new())));
     };
     let and = matches!(predicate, Predicate::And(_));
-    let grouped;
-    let children = if and && has_or {
-        grouped = grouped_conjuncts(children);
-        &grouped
+    let grouped = if group {
+        grouped_conjuncts(scanner, children, ranges).await?
     } else {
-        children
+        Conjuncts::default()
     };
+    let children = if group { &grouped.children } else { children };
+    let paired = if and { &grouped.paired[..] } else { paired };
     let mut deferred = Vec::new();
     let mut exact = None;
     for child in children {
-        match Box::pin(proven_rows(scanner, child, ranges, non_null)).await? {
+        match Box::pin(proven_rows(scanner, child, ranges, non_null, paired)).await? {
             Proof::Rows(mut rows) => {
                 if let Some(previous) = exact {
                     if and {
@@ -225,6 +290,23 @@ async fn proven_rows(
             }
             proof => deferred.push(proof),
         }
+    }
+    // An unrelated arm (e.g. an independent B-tree match) can admit
+    // rows outside the bounded hits. Probe the outer leaf only then.
+    for (bound, mut confirmed) in grouped.open {
+        if exact
+            .as_ref()
+            .is_some_and(|rows| rows.is_subset(&confirmed))
+        {
+            continue;
+        }
+        if let Some(rows) = exact_rows(scanner, &bound, ranges).await? {
+            confirmed |= rows;
+        }
+        if let Some(previous) = exact {
+            confirmed &= previous;
+        }
+        exact = Some(confirmed);
     }
     if deferred.is_empty() {
         return Ok(Proof::Rows(exact.unwrap_or_default()));
