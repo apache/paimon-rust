@@ -640,10 +640,13 @@ impl GlobalIndexScanner {
         // A scalar shard can span both live and deleted rows. Only a surviving
         // string candidate makes the whole search prefilter inexact.
         let exact = result.fully_evaluated
-            && !result
-                .string_candidates
-                .iter()
-                .any(|r| Self::overlaps(live_ranges, r.from(), r.to()));
+            && (result.string_candidates.is_empty() || {
+                let live_hits = intersect_sorted_ranges(&result.rows.ranges, live_ranges);
+                !result
+                    .string_candidates
+                    .iter()
+                    .any(|r| Self::overlaps(&live_hits, r.from(), r.to()))
+            });
         Ok(Some(IndexedPredicateMatches {
             ranges: result.rows.ranges,
             indexed_coverage: result.indexed_coverage,

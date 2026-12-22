@@ -87,8 +87,8 @@ pub(super) struct GlobalIndexScanResult {
     /// ranges and negations with every non-null row. Callers check this against
     /// the rows they actually use.
     pub(super) candidate_ranges: Vec<RowRange>,
-    /// A surviving lossy string reader makes the whole prefilter inexact.
-    /// Keep its ranges until AND intersections have removed unrelated shards.
+    /// Shards of lossy string readers used by nonempty branches. Java checks
+    /// these against the final matches, after all AND and OR operations.
     pub(super) string_candidates: Vec<RowRange>,
 }
 
@@ -119,7 +119,6 @@ impl GlobalIndexScanResult {
             self.string_candidates.clear();
         } else {
             self.candidate_ranges = candidates_within(self.candidate_ranges, &self.rows.ranges);
-            self.string_candidates = candidates_within(self.string_candidates, &self.rows.ranges);
         }
         self
     }
@@ -901,7 +900,7 @@ impl GlobalIndexScanner {
                         _ => true,
                     })
                     .map(|file| RowRange::new(file.row_range_start, file.row_range_end));
-                string_candidates = candidates_within(lossy.collect(), &rows.ranges);
+                string_candidates.extend(lossy);
             } else {
                 fully_evaluated = false;
             }

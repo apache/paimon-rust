@@ -746,6 +746,12 @@ async fn string_exactness_depends_on_shards_with_surviving_hits() {
         (by_id(1), vec![1]),
         (by_id(5), vec![]),
         (contains.clone(), vec![]),
+        // Both arms contribute. Java checks the active string predicate
+        // against all surviving rows, including the BTree shard at id 5.
+        (
+            Predicate::or(vec![by_id(1), pb.equal("id", Datum::Int(5)).unwrap()]),
+            vec![],
+        ),
         (
             Predicate::or(vec![by_id(99), pb.equal("id", Datum::Int(1)).unwrap()]),
             vec![1],
