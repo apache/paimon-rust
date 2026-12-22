@@ -154,7 +154,20 @@ async fn collect_file_rows(
         }
     }
     let scan = plan_files(table).await?;
-    split_rows(table, scan.splits().iter(), include_stats, roots).await
+    split_rows(table, scan.splits().iter(), include_stats, roots, None).await
+}
+
+// A creation timestamp either selects a snapshot or filters files at the
+// captured head. Defer the latter until after partition ownership is known.
+async fn creation_view(table: &Table, source: &Table) -> Result<(Table, Option<i64>)> {
+    let (snapshot, since) = crate::table::time_travel::apply_creation_time(
+        table,
+        source.schema().core_options(),
+        table.resolve_read_snapshot().await?,
+    )
+    .await?;
+    // A creation-time filter changes the scan window, not the read schema.
+    Ok((table.copy_with_pinned_snapshot(snapshot.as_ref()), since))
 }
 
 /// A partition belongs to one branch. Determine ownership before applying
@@ -176,19 +189,23 @@ async fn branch_file_rows(
     } else {
         table
     };
+    let options = table.schema().core_options();
+    options.validate_scan_options()?;
     let mut other = table.copy_with_branch(branch).await?;
     other.schema().core_options().ensure_read_authorized()?;
-    if table.schema().partition_keys() != other.schema().partition_keys()
-        || table
+    if options.has_incremental_scan() {
+        // Like FallbackReadFileStoreTable, resolve the same event window
+        // independently on each branch, including each branch's latest delta.
+        let window = table
             .schema()
-            .partition_fields()
+            .options()
             .iter()
-            .zip(other.schema().partition_fields())
-            .any(|(a, b)| a.data_type() != b.data_type())
-    {
-        return Err(super::invalid(
-            "Incompatible partition keys across branches",
-        ));
+            .filter(|(key, _)| {
+                key.as_str() == "scan.mode" || key.starts_with("incremental-between")
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        other = other.copy_with_options(window);
     }
     // Resolve an explicit timestamp on both branches independently. For a
     // branch-local snapshot ID the selected commit itself defines the cutoff.
@@ -223,16 +240,43 @@ async fn branch_file_rows(
                 snapshot = Some(first);
             }
         }
-        other = other.copy_with_pinned_snapshot(snapshot.as_ref());
+        other = match snapshot {
+            Some(snapshot) => other.copy_with_resolved_snapshot(&snapshot).await?,
+            None => other.copy_with_pinned_snapshot(None),
+        };
     } else if table.travel_snapshot.is_some() {
         return Ok(Vec::new());
     }
-    let (first, second) = if other_first {
-        (&other, table)
+    let bucket = options.scan_bucket()?;
+    let captured;
+    let (table, since, other_since) = if options.scan_file_creation_time_millis()?.is_some()
+        || options.scan_creation_time_millis()?.is_some()
+    {
+        let ((current, since), (backup, other_since)) =
+            tokio::try_join!(creation_view(table, table), creation_view(&other, table))?;
+        captured = current;
+        other = backup;
+        (&captured, since, other_since)
     } else {
-        (table, &other)
+        (table, None, None)
     };
-    let bucket = table.schema().core_options().scan_bucket()?;
+    if table.schema().partition_keys() != other.schema().partition_keys()
+        || table
+            .schema()
+            .partition_fields()
+            .iter()
+            .zip(other.schema().partition_fields())
+            .any(|(a, b)| a.data_type() != b.data_type())
+    {
+        return Err(super::invalid(
+            "Incompatible partition keys across branches",
+        ));
+    }
+    let ((first, first_since), (second, second_since)) = if other_first {
+        ((&other, other_since), (table, since))
+    } else {
+        ((table, since), (&other, other_since))
+    };
     let first_scan = first.new_read_builder().new_scan().with_scan_all_files();
     let second_scan = second.new_read_builder().new_scan().with_scan_all_files();
     let (preferred, remaining) = tokio::try_join!(first_scan.plan(), second_scan.plan())?;
@@ -247,6 +291,7 @@ async fn branch_file_rows(
         preferred.splits().iter().filter(selected),
         true,
         roots,
+        first_since,
     )
     .await?;
     let extra = remaining
@@ -254,7 +299,7 @@ async fn branch_file_rows(
         .iter()
         .filter(selected)
         .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
-    rows.extend(split_rows(second, extra, true, roots).await?);
+    rows.extend(split_rows(second, extra, true, roots, second_since).await?);
     Ok(rows)
 }
 
@@ -263,7 +308,9 @@ async fn split_rows<'a>(
     splits: impl Iterator<Item = &'a DataSplit>,
     include_stats: bool,
     roots: Option<&FilePathRoots>,
+    since: Option<i64>,
 ) -> Result<Vec<FileRow>> {
+    let zone = since.map(|_| jiff::tz::TimeZone::system());
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
     schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
@@ -278,6 +325,7 @@ async fn split_rows<'a>(
                 &mut schema_cache,
                 include_stats,
                 roots,
+                since.zip(zone.as_ref()),
             )
             .await?,
         );
@@ -292,10 +340,24 @@ async fn data_split_rows(
     schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
     include_stats: bool,
     roots: Option<&FilePathRoots>,
+    creation_filter: Option<(i64, &jiff::tz::TimeZone)>,
 ) -> crate::Result<Vec<FileRow>> {
     let partition = format_partition(split.partition(), partition_fields)?;
     let mut rows = Vec::with_capacity(split.data_files().len());
     for file in split.data_files() {
+        if let Some((since, zone)) = creation_filter {
+            let time = file
+                .creation_time_epoch_millis_in_zone(zone)?
+                .ok_or_else(|| {
+                    super::invalid(format!(
+                        "Missing creation time for data file '{}'",
+                        file.file_name
+                    ))
+                })?;
+            if time < since {
+                continue;
+            }
+        }
         let file_schema = schema_for_id(table, schema_cache, file.schema_id).await?;
         let key_fields = key_fields_for_schema(&file_schema);
         let min_key = format_key(&file.min_key, &key_fields)?;

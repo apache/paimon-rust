@@ -543,6 +543,53 @@ def test_files_branch_uses_requested_timestamp_and_session_options(tmp_path, bra
         ctx.sql(f"RESET 'paimon.{option}'")
 
 
+@pytest.mark.parametrize("branch", ["scan.primary-branch", "scan.fallback-branch"])
+def test_files_branch_creation_filter_and_incremental_windows(branch_tables, tmp_path, branch):
+    main, blue, _ = branch_tables
+    for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
+        options = {branch: "blue", key: "4102444800000"}
+        assert main.copy(options).new_system_read("files").read().num_rows == 0
+    for window, expected in [
+        ({"incremental-between": "0,1"}, ["{blue}"]),
+        ({"scan.mode": "latest-delta"}, ["{blue}", "{main}"]),
+    ]:
+        selected = main.copy({branch: "blue", **window})
+        assert sorted(selected.new_system_read("files").read().column("partition").to_pylist()) == expected
+    selected = blue.copy({branch: "main", "incremental-between": "0,1"})
+    assert selected.new_system_read("files").read().column("partition").to_pylist() == ["{blue}"]
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql(f"SET 'paimon.{branch}' = 'blue'")
+    ctx.sql("SET 'paimon.scan.file-creation-time-millis' = '4102444800000'")
+    assert sum(b.num_rows for b in ctx.sql('SELECT * FROM paimon.bdb."t$files"')) == 0
+
+
+def test_files_branch_historical_stats_use_snapshot_column_names(branch_tables, tmp_path):
+    main, blue, _ = branch_tables
+    when = json.loads((Path(main.location()) / "snapshot" / "snapshot-2").read_text())["timeMillis"]
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="new_id"),
+    ]))
+    options = {"scan.timestamp-millis": str(when)}
+    expected = catalog.get_table("bdb.t").copy(options).new_system_read("files").read()
+    actual = blue.copy({**options, "scan.fallback-branch": "main"}).new_system_read("files").read()
+
+    def stats(batch):
+        return {row["partition"]: row["min_value_stats"] for row in batch.to_pylist()}
+
+    assert stats(actual) == stats(expected)
+    assert stats(actual)["{main}"] == "{dt=main, id=2}"
+
+    main = catalog.get_table("bdb.t")
+    creation = {"scan.creation-time-millis": str(when)}
+    direct = main.copy(creation).new_system_read("files").read()
+    fallback = main.copy({**creation, "scan.fallback-branch": "empty"})
+    assert stats(fallback.new_system_read("files").read()) == stats(direct)
+    assert stats(direct)["{main}"] == "{dt=main, new_id=2}"
+
+
 def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, branch_tables):
     _, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
