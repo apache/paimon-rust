@@ -2519,13 +2519,15 @@ fn shifted_deletion_vector_for_file(
         return Ok(Some(context.deletion_vector.clone()));
     }
 
-    let file_end = file_first_row_id + file.row_count - 1;
+    // The file's rows as positions of the anchor's deletion vector.
+    let start = (file_first_row_id - context.first_row_id).max(0);
+    let end = file_first_row_id + file.row_count - 1 - context.first_row_id;
+    if end < start {
+        return Ok(None);
+    }
     let mut bitmap = RoaringBitmap::new();
-    for deleted in context.deletion_vector.iter() {
+    for deleted in context.deletion_vector.deleted_in(start as u64, end as u64) {
         let row_id = context.first_row_id + deleted as i64;
-        if row_id < file_first_row_id || row_id > file_end {
-            continue;
-        }
         let local = u32::try_from(row_id - file_first_row_id).map_err(|_| Error::DataInvalid {
             message: format!(
                 "Deleted row id {row_id} cannot be represented as a local deletion-vector position for file '{}'",
@@ -8912,6 +8914,34 @@ mod tests {
             .sequence_groups()
             .map(|files| files.iter().map(|file| file.file_name.as_str()).collect())
             .collect()
+    }
+
+    #[test]
+    fn shifted_deletion_vector_keeps_the_rows_of_the_file() {
+        let deleted = [0u32, 5, 9, 10, 15, 19, 25];
+        let context = DeletionVectorContext {
+            first_row_id: 100,
+            deletion_vector: Arc::new(DeletionVector::from_bitmap(deleted.into_iter().collect())),
+        };
+        let local = |first_row_id: i64, row_count: i64| {
+            shifted_deletion_vector_for_file(
+                &data_file("f", first_row_id, row_count, 1, None),
+                Some(&context),
+            )
+            .unwrap()
+            .map(|dv| dv.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            local(100, 30),
+            Some(deleted.iter().map(|&p| p as u64).collect())
+        );
+        assert_eq!(local(110, 10), Some(vec![0, 5, 9]));
+        assert_eq!(local(111, 9), Some(vec![4, 8]));
+        assert_eq!(local(95, 10), Some(vec![5]));
+        assert_eq!(local(120, 5), None);
+        assert_eq!(local(126, 10), None);
+        assert_eq!(local(80, 10), None);
+        assert_eq!(local(110, 0), None);
     }
 
     fn data_file(
