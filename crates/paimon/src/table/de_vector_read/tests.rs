@@ -2410,7 +2410,14 @@ impl crate::table::SearchTaskExecutor for WireSearchExecutor {
             if value["kind"] == "vector-index-filtered" {
                 // This fixture requests K=1 with refine_factor=2: transport
                 // the original result limit, not the enlarged index limit.
-                assert_eq!(value["payload"]["top_ks"], serde_json::json!([1, 1]));
+                let count = value["payload"]["queries"]["queries"]
+                    .as_array()
+                    .unwrap()
+                    .len();
+                assert_eq!(
+                    value["payload"]["top_ks"],
+                    serde_json::json!(vec![1; count])
+                );
             }
             if matches!(
                 value["kind"].as_str(),
@@ -2475,6 +2482,49 @@ async fn scheduled_unevaluable_scalar_filter_keeps_vector_index() {
         .unwrap()
         .iter()
         .any(|kind| kind == "vector-index-filtered"));
+}
+
+#[test]
+fn proven_or_search_preserves_buffered_reads_without_tokio() {
+    use crate::table::de_vector_scan::DeVectorScan;
+    use crate::table::vector_scan::Scan;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let table = runtime.block_on(de_vector_table());
+    let filter = Predicate::or(vec![
+        id_gt_filter(&table, 1),
+        crate::spec::PredicateBuilder::new(table.schema().fields())
+            .is_null("embedding")
+            .unwrap(),
+    ]);
+    let plan = runtime
+        .block_on(DeVectorScan::new(&table, Some(&filter), None, None).plan())
+        .unwrap();
+    let single = DeVectorRead::new(
+        "embedding",
+        &[&[1.0, 0.0]],
+        1,
+        &HashMap::from([("refine_factor".into(), "2".into())]),
+    )
+    .unwrap();
+    let executor = WireSearchExecutor {
+        table: table.clone(),
+        kinds: std::sync::Mutex::new(Vec::new()),
+        fail: false,
+    };
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    for scheduled in [false, true] {
+        let results = futures::executor::block_on(single.read_with_executor(
+            plan.clone(),
+            scheduled.then_some(&executor as &dyn SearchTaskExecutor),
+        ))
+        .unwrap();
+        assert_eq!(results[0].row_ids().unwrap().row_ids, vec![2]);
+    }
+    // The filtered task reuses its loaded index for any extra exact search.
+    let kinds = executor.kinds.lock().unwrap();
+    assert!(kinds.iter().any(|kind| kind == "vector-index-filtered"));
+    assert!(!kinds.iter().any(|kind| kind == "vector-index"));
 }
 
 #[test]

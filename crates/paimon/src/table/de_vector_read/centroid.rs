@@ -16,9 +16,8 @@
 // under the License.
 
 use super::{
-    execute_vector_file_probes, execute_vector_file_work, matching_row_ids_for_filter, post_filter,
-    sorted_row_ids_to_row_ranges, IndexSearchTiming, RangeReadLimiter, RawVectorMetric,
-    VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
+    execute_vector_file_probes, execute_vector_file_work, post_filter, IndexSearchTiming,
+    RangeReadLimiter, RawVectorMetric, VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
 };
 use crate::spec::{IndexManifestEntry, VectorIndexOptions};
 use crate::table::centroid_index::{self, Descriptor, Generation, Role, Router};
@@ -175,8 +174,15 @@ pub(super) async fn execute_work(
     range_read_limiter: RangeReadLimiter,
     batch_parallelism: usize,
 ) -> Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
-    let allow_buffered_read =
-        work.queries.len() > 1 || work.filter.is_some() || work.centroid_filter.is_some();
+    // A proven OR arm carries its filter entirely in the included row IDs,
+    // including after the task has been serialized and restored.
+    let allow_buffered_read = work.queries.len() > 1
+        || work.filter.is_some()
+        || work.centroid_filter.is_some()
+        || work
+            .queries
+            .iter()
+            .any(|query| query.effective_include_row_ids().is_some());
     if work.centroid_files.is_empty() {
         if Descriptor::is_wrapped(&work.entry.index_file) || work.centroid_filter.is_some() {
             return Err(centroid_index::invalid(
@@ -341,26 +347,43 @@ pub(super) async fn execute_work(
         .chunks(batch_size)
         .zip(targets.chunks(batch_size))
     {
-        let candidates = search.execute_batch(queries, &mut timing).await?;
+        let mut candidates = search.execute_batch(queries, &mut timing).await?;
+        let from = meta.row_range_start as u64;
+        if let Some(extra) =
+            post_filter::additional_queries(queries, targets, work.proven.as_ref(), |i, ids| {
+                let hits = &candidates[i].row_ids;
+                hits.len() as u64 >= ids.len() && {
+                    let found: RoaringTreemap = hits.iter().copied().collect();
+                    ids.iter().all(|id| found.contains(from + id))
+                }
+            })
+        {
+            let additional = search.execute_batch(&extra, &mut timing).await?;
+            for (hits, more) in candidates.iter_mut().zip(additional) {
+                *hits = hits.or(&more);
+            }
+        }
         let candidate_ids: RoaringTreemap = candidates
             .iter()
             .flat_map(|hits| hits.row_ids.iter().copied())
             .collect();
-        let matching = if candidate_ids.is_empty() {
-            candidate_ids
-        } else {
-            let ranges = sorted_row_ids_to_row_ranges(candidate_ids.iter())?;
-            matching_row_ids_for_filter(table, &predicate, Some(ranges)).await?
-        };
+        let matching = post_filter::matching_candidates(
+            table,
+            &predicate,
+            from,
+            work.proven.as_deref(),
+            candidate_ids,
+        )
+        .await?;
         results.extend(candidates.into_iter().zip(targets).map(|(hits, &target)| {
             let (ids, scores) = hits
                 .row_ids
                 .into_iter()
                 .zip(hits.scores)
                 .filter(|(id, _)| matching.contains(*id))
-                .take(target)
                 .unzip();
-            ScoredRowIds::new(ids, scores)
+            // A hit returned by both searches occupies only one Top-K slot.
+            ScoredRowIds::new(ids, scores).top_k(target)
         }));
     }
     Ok((results, timing))
@@ -536,6 +559,7 @@ impl RoutedSearch<'_> {
                         }
                     }
                     let shard = VectorIndexWork {
+                        proven: None,
                         entry: entry.clone(),
                         centroid_files: vec![],
                         centroid_filter: None,
