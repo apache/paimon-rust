@@ -65,8 +65,7 @@ pub fn split_output_requirements(
         return requirements;
     }
     let fields = read.read_type().iter().chain(&predicate_fields);
-    let mut checked_schemas = HashSet::new();
-    let mut partial_rows = HashSet::new();
+    let mut partial_rows_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
     for file in splits.iter().flat_map(DataSplit::data_files) {
         // A sparse ROW sidecar can decode unprojected columns.
         if file.extra_files.iter().any(|name| name.ends_with(".row")) {
@@ -79,20 +78,7 @@ pub fn split_output_requirements(
         if !path.ends_with(".parquet") {
             return SplitOutputRequirements::Unbudgeted;
         }
-        // An evolved STRING can come from an ARRAY of numbers, for example.
-        // Its rendered bytes are absent from the Parquet byte-array statistics.
-        if file.schema_id != schema.id() && checked_schemas.insert(file.schema_id) {
-            let Some(source) = read.table().schema_manager().cached_schema(file.schema_id) else {
-                return SplitOutputRequirements::Unbudgeted;
-            };
-            for field in fields.clone() {
-                if let Some(stored) = source.fields().iter().find(|f| f.id() == field.id()) {
-                    if stored.data_type() != field.data_type() {
-                        return SplitOutputRequirements::Unbudgeted;
-                    }
-                }
-            }
-        }
+        let partial_rows = partial_rows_by_schema.entry(file.schema_id).or_default();
         for path in file.write_cols.iter().flatten() {
             if let Some((root, _)) = path.split_once('.') {
                 partial_rows.insert(root);
@@ -101,6 +87,30 @@ pub fn split_output_requirements(
     }
 
     let sources: HashMap<_, _> = schema.fields().iter().map(|f| (f.id(), f)).collect();
+    let mut partial_rows = partial_rows_by_schema
+        .remove(&schema.id())
+        .unwrap_or_default();
+    for (schema_id, roots) in partial_rows_by_schema {
+        let Some(source) = read.table().schema_manager().cached_schema(schema_id) else {
+            return SplitOutputRequirements::Unbudgeted;
+        };
+        for field in fields.clone() {
+            let Some(stored) = source.fields().iter().find(|f| f.id() == field.id()) else {
+                continue;
+            };
+            // Compare full types before checking the projection below. A pruned
+            // ROW preserves its leaves, but an ARRAY cast to STRING can produce
+            // bytes absent from the Parquet byte-array statistics.
+            let current = sources.get(&field.id()).copied().unwrap_or(field);
+            if stored.data_type() != current.data_type() {
+                return SplitOutputRequirements::Unbudgeted;
+            }
+            // write_cols uses the name at write time, even after a rename.
+            if roots.contains(stored.name()) {
+                partial_rows.insert(current.name());
+            }
+        }
+    }
     let partition_keys = schema.partition_keys();
     for field in fields {
         let Some(source) = sources.get(&field.id()) else {
@@ -168,7 +178,7 @@ mod tests {
     use crate::io::FileIOBuilder;
     use crate::spec::{
         ArrayType, BlobType, FloatType, IntType, MapType, PredicateBuilder, RowType, Schema,
-        TableSchema, VarBinaryType, VarCharType,
+        SchemaChange, TableSchema, VarBinaryType, VarCharType,
     };
     use crate::table::table_read::tests::{file, split};
     use crate::table::Table;
@@ -201,9 +211,10 @@ mod tests {
     }
 
     fn project_child<'a>(table: &'a Table, child: &str) -> TableRead<'a> {
+        let root = table.schema().fields()[2].name();
         let fields = crate::spec::project_read_type(
             table.schema().fields(),
-            &[vec!["image".into()], vec!["extra".into(), child.into()]],
+            &[vec!["image".into()], vec![root.into(), child.into()]],
         )
         .unwrap();
         table
@@ -326,9 +337,58 @@ mod tests {
             update.max_sequence_number = 1;
             let full = split(vec![base.clone()], false);
             assert_eq!(split_output_requirements(&read, &[full]), FixedWidth);
-            let updated = split(vec![base, update], false);
-            assert_eq!(split_output_requirements(&read, &[updated]), expected);
+            let updated = [split(vec![base, update], false)];
+            assert_eq!(split_output_requirements(&read, &updated), expected);
+
+            // The historical write_cols still says "extra.caption" after a rename.
+            let schema = table
+                .schema()
+                .apply_changes(vec![SchemaChange::rename_column(
+                    "extra".into(),
+                    "renamed".into(),
+                )])
+                .unwrap();
+            let renamed = table.copy_with_resolved_schema(schema, "main").unwrap();
+            renamed
+                .schema_manager()
+                .cache_resolved_schema(table.schema().clone());
+            let read = project_child(&renamed, "score");
+            assert_eq!(split_output_requirements(&read, &updated), expected);
         }
+    }
+
+    #[test]
+    fn unrelated_schema_addition_preserves_nested_projection_requirements() {
+        let old = table(DataType::Row(RowType::new(vec![
+            DataField::new(3, "score".into(), DataType::Int(IntType::new())),
+            DataField::new(4, "caption".into(), string()),
+        ])));
+        let schema = old
+            .schema()
+            .apply_changes(vec![SchemaChange::add_column(
+                "unrelated".into(),
+                DataType::Int(IntType::new()),
+            )])
+            .unwrap();
+        let current = old.copy_with_resolved_schema(schema, "main").unwrap();
+        let splits = [split(
+            vec![file("data.parquet", 0, None), file("image.blob", 0, None)],
+            false,
+        )];
+        let inspect = |table: &Table, child| {
+            let predicate = PredicateBuilder::new(table.schema().fields())
+                .is_not_null("id")
+                .unwrap();
+            let read = project_child(table, child).with_filter(predicate);
+            split_output_requirements(&read, &splits)
+        };
+        assert_eq!(inspect(&old, "score"), FixedWidth);
+        assert_eq!(inspect(&current, "score"), Unbudgeted);
+        current
+            .schema_manager()
+            .cache_resolved_schema(old.schema().clone());
+        assert_eq!(inspect(&current, "score"), FixedWidth);
+        assert_eq!(inspect(&current, "caption"), ParquetStrings);
     }
 
     #[test]
@@ -338,7 +398,7 @@ mod tests {
         ))));
         let schema = old
             .schema()
-            .apply_changes(vec![crate::spec::SchemaChange::update_column_type(
+            .apply_changes(vec![SchemaChange::update_column_type(
                 "extra".into(),
                 string(),
             )])
