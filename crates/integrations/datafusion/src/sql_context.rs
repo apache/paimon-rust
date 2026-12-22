@@ -5427,7 +5427,21 @@ fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
                         val_start + version.len()
                     };
 
-                    let (table_start, table_name) = time_travel_table_before(&sql[..kw_start]);
+                    let (mut table_start, mut table_name) =
+                        time_travel_table_before(&sql[..kw_start]);
+                    // Include an optional FOR in the replacement range. Only
+                    // consume a standalone token following a table reference.
+                    if table_name.eq_ignore_ascii_case("FOR")
+                        && sql[..kw_start].ends_with(char::is_whitespace)
+                    {
+                        let previous = time_travel_table_before(&sql[..table_start]);
+                        if !previous.1.is_empty()
+                            && !previous.1.eq_ignore_ascii_case("FROM")
+                            && !previous.1.eq_ignore_ascii_case("JOIN")
+                        {
+                            (table_start, table_name) = previous;
+                        }
+                    }
 
                     if !table_name.is_empty() {
                         results.push(VersionAsOfInfo {
@@ -12224,6 +12238,27 @@ mod tests {
         assert_eq!(infos[0].table_name, "t1");
         assert_eq!(infos[1].version, "2");
         assert_eq!(infos[1].table_name, "t2");
+    }
+
+    #[test]
+    fn test_for_version_as_of_rewrite_range() {
+        let sql = r#"SELECT 'FOR VERSION AS OF 3' FROM db."t$branch_rt$files" fOr
+                      VERSION AS OF 'tag' AS a JOIN "for" VERSION AS OF 2 AS b ON true"#;
+        let infos = extract_all_version_as_of(sql);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].table_name, r#"db."t$branch_rt$files""#);
+        assert_eq!(infos[0].version, "tag");
+        assert_eq!(infos[1].table_name, r#""for""#);
+        let mut rewritten = sql.to_string();
+        for info in infos.iter().rev() {
+            rewritten.replace_range(info.clause_range.0..info.clause_range.1, "tmp");
+        }
+        assert_eq!(
+            rewritten,
+            "SELECT 'FOR VERSION AS OF 3' FROM tmp AS a JOIN tmp AS b ON true"
+        );
+        let infos = extract_all_version_as_of("SELECT * FROM for VERSION AS OF 1");
+        assert_eq!(infos[0].table_name, "for");
     }
 
     #[test]
