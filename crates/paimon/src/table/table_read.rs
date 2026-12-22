@@ -589,6 +589,57 @@ fn blob_reads_per_worker(configured: Option<usize>, workers: usize) -> usize {
     }
 }
 
+// A projected BLOB can be entirely absent from these splits. Conversely, a
+// reused scan plan can include dedicated files for other BLOB columns.
+fn may_read_blob_ranges(
+    table: &Table,
+    splits: &[DataSplit],
+    fields: &std::collections::HashSet<String>,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let schema = table.schema();
+    let options = schema.core_options();
+    // PK readers resolve descriptors after merging. Only Data Evolution
+    // separates ordinary managed BLOBs from inline descriptors.
+    if !options.blob_as_descriptor()
+        && (!options.data_evolution_enabled() || !schema.primary_keys().is_empty())
+    {
+        return true;
+    }
+    let inline = options.blob_descriptor_fields();
+    let resolve_inline = !options.blob_as_descriptor() && !fields.is_disjoint(&inline);
+    splits.iter().flat_map(DataSplit::data_files).any(|file| {
+        let dedicated = is_blob_or_video_file_name(&file.file_name)
+            || file
+                .external_path
+                .as_deref()
+                .is_some_and(is_blob_or_video_file_name);
+        if !dedicated && !resolve_inline {
+            return false;
+        }
+        let Some(columns) = &file.write_cols else {
+            return true;
+        };
+        let needed = |name: &str| fields.contains(name) && (dedicated || inline.contains(name));
+        if file.schema_id == schema.id() {
+            return columns.iter().any(|name| needed(name));
+        }
+        // write_cols uses historical names. Never skip a possible request
+        // when the file schema is unavailable or a path cannot be resolved.
+        let Some(source) = table.schema_manager().cached_schema(file.schema_id) else {
+            return true;
+        };
+        super::data_evolution_reader::resolve_field_ids(file, source.fields()).map_or(true, |ids| {
+            schema
+                .fields()
+                .iter()
+                .any(|field| ids.contains(&field.id()) && needed(field.name()))
+        })
+    })
+}
+
 fn execution_parallelism(
     parallelism: usize,
     limit: Option<usize>,
@@ -688,24 +739,9 @@ impl<'a> PaimonTableRead<'a> {
             blob_fields.retain(|name| !views.contains(name));
         }
         // View descriptors still require upstream resolution in descriptor mode.
-        let resolves_blob = if options.blob_as_descriptor() {
-            !blob_fields.is_disjoint(&views)
-        } else {
-            !blob_fields.is_empty()
-        };
+        let resolves_views = !blob_fields.is_disjoint(&views);
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
-        // PK descriptors are stored in the ordinary data files. Only dedicated
-        // BLOB/video files need index reads to return non-view descriptors.
-        let reads_descriptor_index = || {
-            !blob_fields.is_empty()
-                && splits.iter().flat_map(DataSplit::data_files).any(|file| {
-                    is_blob_or_video_file_name(&file.file_name)
-                        || file
-                            .external_path
-                            .as_deref()
-                            .is_some_and(is_blob_or_video_file_name)
-                })
-        };
+        let resolves_blob = resolves_views || resolves_blob_payload;
         // Column-only updates may consult a BLOB index for the sequence
         // number even when no BLOB value is projected or filtered.
         let reads_sequence_index = || {
@@ -720,7 +756,11 @@ impl<'a> PaimonTableRead<'a> {
         // Each active BLOB worker needs at least one request slot. Apply the
         // limit before assigning workers to splits and independent files.
         let parallelism = match self.blob_parallelism {
-            Some(limit) if resolves_blob || reads_descriptor_index() || reads_sequence_index() => {
+            Some(limit)
+                if resolves_views
+                    || may_read_blob_ranges(self.table, &splits, &blob_fields)
+                    || reads_sequence_index() =>
+            {
                 parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
             }
             _ => parallelism,
@@ -2992,6 +3032,46 @@ pub(super) mod tests {
             MAX_TOTAL_BLOB_READS / 4
         );
         assert_eq!(blob_reads_per_worker(None, 32), MAX_TOTAL_BLOB_READS / 32);
+    }
+
+    #[test]
+    fn blob_range_limit_follows_historical_field_ids() {
+        // Imported schemas can reuse a historical column name for another ID.
+        let schema = |id, first, second| {
+            let blob = DataType::Blob(crate::spec::BlobType::new());
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column(first, blob.clone())
+                .column(second, blob)
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .option("blob-as-descriptor", "true")
+                .build()
+                .unwrap();
+            TableSchema::new(id, &schema)
+        };
+        let old = schema(0, "original", "other");
+        let current = schema(1, "renamed", "original");
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "blob_ranges"),
+            "memory:/blob_ranges".into(),
+            current,
+            None,
+        );
+        let mut data = file("data.blob", 0, None);
+        data.write_cols = Some(vec!["original".into()]);
+        let splits = [split(vec![data], false)];
+        let other = ["original".to_string()].into();
+        // Without a cached schema we cannot rule out a rename.
+        assert!(may_read_blob_ranges(&table, &splits, &other));
+        table.schema_manager().cache_resolved_schema(old);
+        assert!(!may_read_blob_ranges(&table, &splits, &other));
+        assert!(may_read_blob_ranges(
+            &table,
+            &splits,
+            &["renamed".to_string()].into()
+        ));
     }
 
     #[test]
