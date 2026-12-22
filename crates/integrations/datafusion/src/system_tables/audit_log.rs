@@ -36,22 +36,40 @@ use crate::runtime::await_with_runtime;
 use crate::table::{datafusion_arrow_schema, PaimonScanBuilder};
 
 pub(super) fn build(table: Table) -> DFResult<Arc<dyn TableProvider>> {
+    build_log(table, false)
+}
+
+pub(super) fn build_binlog(table: Table) -> DFResult<Arc<dyn TableProvider>> {
+    build_log(table, true)
+}
+
+fn build_log(table: Table, binlog: bool) -> DFResult<Arc<dyn TableProvider>> {
     let fields = PaimonAuditLogTable::new(table.clone())
         .fields()
         .map_err(to_datafusion_error)?;
-    let schema = datafusion_arrow_schema(&fields, true)?;
+    // Plan reads against the scalar audit fields even when the output uses lists.
+    let schema = if binlog {
+        let read = table
+            .new_system_read("binlog")
+            .map_err(to_datafusion_error)?;
+        datafusion_arrow_schema(&read.read_type(), true)?
+    } else {
+        datafusion_arrow_schema(&fields, true)?
+    };
     Ok(Arc::new(AuditLogTable {
         table,
         fields,
         schema,
+        binlog,
     }))
 }
 
 #[derive(Debug)]
-struct AuditLogTable {
+pub(super) struct AuditLogTable {
     table: Table,
     fields: Vec<DataField>,
     schema: SchemaRef,
+    binlog: bool,
 }
 
 #[async_trait]
@@ -112,13 +130,20 @@ impl TableProvider for AuditLogTable {
             case_sensitive: true,
         }
         .build_scan(self.fields.clone())?;
-        Ok(Arc::new(PaimonAuditLogScan::new(scan)))
+        Ok(Arc::new(PaimonAuditLogScan::new(scan, self.binlog)))
     }
 
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        // A predicate on the output lists cannot be evaluated on scalar data.
+        if self.binlog {
+            return Ok(vec![
+                TableProviderFilterPushDown::Unsupported;
+                filters.len()
+            ]);
+        }
         let read_builder = self.table.new_read_builder();
         Ok(filters
             .iter()

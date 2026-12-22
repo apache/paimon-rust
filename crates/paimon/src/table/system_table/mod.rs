@@ -30,6 +30,7 @@ mod consumers;
 mod file_indexes;
 mod files;
 mod logs;
+pub(super) use logs::binlog_stream;
 mod manifests;
 mod options;
 mod partitions;
@@ -184,9 +185,6 @@ impl SystemRead {
         if self.limit == Some(0) {
             return Ok(RecordBatch::new_empty(self.schema()));
         }
-        if matches!(self.name, "audit_log" | "binlog") {
-            return self.read_log().await;
-        }
         let mut needed = self.projection.clone();
         if let (Some(indices), Some(predicate)) = (&mut needed, &self.predicate) {
             let mut leaves = Vec::new();
@@ -199,6 +197,7 @@ impl SystemRead {
             }
         }
         let batch = match self.name {
+            "audit_log" | "binlog" => return self.read_log(needed).await,
             "branches" => {
                 branches::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -244,10 +243,15 @@ impl SystemRead {
             "tags" => tags::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?,
             _ => unreachable!("validated system-table name"),
         };
-        self.finish_batch(batch, self.limit)
+        self.finish_batch(batch, self.projection.as_deref(), self.limit)
     }
 
-    fn finish_batch(&self, mut batch: RecordBatch, limit: Option<usize>) -> Result<RecordBatch> {
+    fn finish_batch(
+        &self,
+        mut batch: RecordBatch,
+        projection: Option<&[usize]>,
+        limit: Option<usize>,
+    ) -> Result<RecordBatch> {
         if let Some(predicate) = &self.predicate {
             let mask = crate::arrow::residual::evaluate_predicates_mask(
                 &batch,
@@ -259,7 +263,7 @@ impl SystemRead {
             batch =
                 arrow_select::filter::filter_record_batch(&batch, &mask).map_err(arrow_error)?;
         }
-        if let Some(indices) = &self.projection {
+        if let Some(indices) = projection {
             batch = batch.project(indices).map_err(arrow_error)?;
         }
         if let Some(limit) = limit {

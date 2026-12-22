@@ -78,6 +78,19 @@ impl<'a> AuditLogRead<'a> {
         })
     }
 
+    /// Read the batch binlog view, wrapping each projected data value in a singleton list.
+    pub fn to_binlog_arrow(&self, splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+        if splits.iter().any(DataSplit::is_streaming) {
+            return Err(crate::Error::Unsupported {
+                message: "Streaming binlog update pairs require a changelog reader".into(),
+            });
+        }
+        crate::table::system_table::binlog_stream(
+            self.to_arrow(splits)?,
+            self.read.read_type.clone(),
+        )
+    }
+
     fn read_splits(
         read: &PaimonTableRead<'_>,
         data_splits: &[DataSplit],

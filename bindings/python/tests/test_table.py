@@ -150,6 +150,46 @@ def test_log_system_read(branch_tables, tmp_path, name):
     assert limited.num_rows == 1 and limited.schema.names == ["dt"]
     assert empty.new_system_read(name).read().schema == batch.schema
     assert main.new_system_read(name).with_projection([]).read().num_rows == 2
+    assert read.with_projection(["id", "rowkind", "id"]).read().schema.names == [
+        "id", "rowkind", "id",
+    ]
+    if name == "binlog":
+        rows = ctx.sql('SELECT dt FROM paimon.bdb."t$binlog" WHERE id[1] = 2 LIMIT 1')
+        assert pa.Table.from_batches(rows).to_pylist() == [{"dt": ["main"]}]
+    else:
+        read.with_filter({"method": "equal", "field": "dt", "literals": ["main"]})
+        assert read.with_projection(["id"]).read().to_pylist() == [{"id": 2}]
+    ctx.sql("SET 'paimon.scan.snapshot-id' = '1'")
+    pinned = pa.Table.from_batches(ctx.sql(f'SELECT id FROM paimon.bdb."t${name}"'))
+    assert pinned.column("id").to_pylist() == expected[:1]
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_system_read_skips_unprojected_blob(tmp_path, name):
+    from test_blob_uri_reader import descriptor
+    from test_row_id_rewrite import append, blobs, ints, make_table
+
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    table = make_table(catalog, {"id": "INT", "payload": "BLOB"},
+                       {"blob-descriptor-field": "payload"})
+    # The descriptor cannot be opened. It should never be resolved for this query.
+    append(table, id=ints(1), payload=blobs(descriptor(0, 5)))
+    expected = [1] if name == "audit_log" else [[1]]
+    read = table.new_system_read(name).with_projection(["id"])
+    read.with_filter({"method": "equal", "field": "rowkind", "literals": ["+I"]})
+    assert read.read().column("id").to_pylist() == expected
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    query = f'SELECT id FROM paimon.d."t${name}" LIMIT 1'
+    assert pa.Table.from_batches(ctx.sql(query)).column("id").to_pylist() == expected
+    if name == "binlog":
+        plan = pa.Table.from_batches(ctx.sql("EXPLAIN " + query)).column("plan").to_pylist()
+        assert any("PaimonBinlogScan" in line and "projection=[id], limit=1" in line
+                   for line in plan)
+        filtered = ctx.sql('SELECT count(*) FROM paimon.d."t$binlog" WHERE id[1] = 1')
+        assert pa.Table.from_batches(filtered).column(0).to_pylist() == [1]
 
 
 def test_log_system_read_keeps_null_elements_and_sequence(tmp_path):
@@ -166,6 +206,8 @@ def test_log_system_read_keeps_null_elements_and_sequence(tmp_path):
     assert audit["value_col"] is None
     assert binlog["value_col"] == [None]
     assert binlog["_SEQUENCE_NUMBER"] == audit["_SEQUENCE_NUMBER"]
+    counts = ctx.sql('SELECT count(value_col) AS lists, count(*) AS n FROM paimon.logs."t$binlog"')
+    assert pa.Table.from_batches(counts).to_pylist() == [{"lists": 1, "n": 1}]
 
 
 def test_table_from_path_reads_typed_options_from_python(branch_tables):

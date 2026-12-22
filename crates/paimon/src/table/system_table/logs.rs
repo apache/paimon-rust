@@ -17,11 +17,11 @@
 
 //! Current-state audit and binlog views share the audit scan and its merge semantics.
 
-use super::{arrow_error, invalid, SystemRead};
-use crate::spec::{ArrayType, DataField, DataType};
-use crate::table::{AuditLogTable, Table};
+use super::{arrow_error, SystemRead};
+use crate::spec::{ArrayType, DataField, DataType, ROW_KIND_FIELD_ID, SEQUENCE_NUMBER_FIELD_ID};
+use crate::table::{ArrowRecordBatchStream, AuditLogRead, AuditLogTable, Table};
 use crate::Result;
-use arrow_array::{ListArray, RecordBatch};
+use arrow_array::{ListArray, RecordBatch, RecordBatchOptions};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 use futures::TryStreamExt;
@@ -30,35 +30,66 @@ use std::sync::Arc;
 pub(super) fn schema(table: &Table, binlog: bool) -> Result<(Vec<DataField>, SchemaRef)> {
     let mut fields = AuditLogTable::new(table.clone()).fields()?;
     if binlog {
-        let special = fields.len() - table.schema().fields().len();
-        for field in &mut fields[special..] {
+        wrap_data_fields(&mut fields)?;
+    }
+    let schema = crate::arrow::build_target_arrow_schema(&fields)?;
+    Ok((fields, schema))
+}
+
+fn is_data_field(field: &DataField) -> bool {
+    !matches!(field.id(), ROW_KIND_FIELD_ID | SEQUENCE_NUMBER_FIELD_ID)
+}
+
+fn wrap_data_fields(fields: &mut [DataField]) -> Result<()> {
+    for field in fields {
+        if is_data_field(field) {
             let element = field.data_type().copy_with_nullable(true)?;
             *field = field
                 .clone()
                 .with_data_type(DataType::Array(ArrayType::new(element)));
         }
     }
-    let schema = crate::arrow::build_target_arrow_schema(&fields)?;
-    Ok((fields, schema))
+    Ok(())
 }
 
 impl SystemRead {
-    pub(super) async fn read_log(&self) -> Result<RecordBatch> {
-        let audit = AuditLogTable::new(self.table.clone());
-        let plan = audit.new_scan().plan().await?;
-        if self.name == "binlog" && plan.splits().iter().any(|split| split.is_streaming()) {
-            return Err(crate::Error::Unsupported {
-                message: "Streaming binlog update pairs require a changelog reader".into(),
-            });
+    pub(super) async fn read_log(&self, needed: Option<Vec<usize>>) -> Result<RecordBatch> {
+        let mut fields = AuditLogTable::new(self.table.clone()).fields()?;
+        // Read each projected or filtered column once. Restore duplicates and
+        // caller order after the residual has consumed its extra columns.
+        let projection = needed.map(|mut indices| {
+            indices.sort_unstable();
+            indices.dedup();
+            fields = indices.iter().map(|&i| fields[i].clone()).collect();
+            self.projection
+                .iter()
+                .flatten()
+                .map(|i| indices.binary_search(i).unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut builder = self.table.new_read_builder();
+        builder.with_read_type(
+            fields
+                .iter()
+                .filter(|f| is_data_field(f))
+                .cloned()
+                .collect(),
+        );
+        if let Some(limit) = self.limit.filter(|_| self.predicate.is_none()) {
+            builder.with_limit(limit);
         }
-        let mut stream = audit.new_read()?.to_arrow(plan.splits())?;
+        let plan = builder.new_audit_scan().plan().await?;
+        builder.with_read_type(fields);
+        let read = AuditLogRead::new(builder.new_read()?)?;
+        let mut stream = if self.name == "binlog" {
+            read.to_binlog_arrow(plan.splits())?
+        } else {
+            read.to_arrow(plan.splits())?
+        };
         let mut remaining = self.limit;
         let mut batches = Vec::new();
-        while let Some(mut batch) = stream.try_next().await? {
-            if self.name == "binlog" {
-                batch = self.binlog_batch(batch)?;
-            }
-            let batch = self.finish_batch(batch, remaining)?;
+        while let Some(batch) = stream.try_next().await? {
+            let batch = self.finish_batch(batch, projection.as_deref(), remaining)?;
             remaining = remaining.map(|limit| limit - batch.num_rows());
             if batch.num_rows() > 0 {
                 batches.push(batch);
@@ -69,22 +100,31 @@ impl SystemRead {
         }
         arrow_select::concat::concat_batches(&self.schema(), &batches).map_err(arrow_error)
     }
+}
 
-    // Java BinlogTable wraps each data value (even null) in a singleton array
-    // for batch splits. The row kind and optional sequence number stay scalar.
-    fn binlog_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        let mut columns = batch.columns().to_vec();
-        let special = self.fields.len() - self.table.schema().fields().len();
-        let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, batch.num_rows()));
-        for (index, column) in columns.iter_mut().enumerate().skip(special) {
-            let ArrowType::List(element) = self.full_schema.field(index).data_type() else {
-                return Err(invalid("Expected binlog array field"));
-            };
-            *column = Arc::new(
-                ListArray::try_new(element.clone(), offsets.clone(), column.clone(), None)
-                    .map_err(arrow_error)?,
-            );
+// Java BinlogTable wraps each data value (even null) in a singleton array.
+pub(in crate::table) fn binlog_stream(
+    stream: ArrowRecordBatchStream,
+    mut fields: Vec<DataField>,
+) -> Result<ArrowRecordBatchStream> {
+    wrap_data_fields(&mut fields)?;
+    let schema = crate::arrow::build_target_arrow_schema(&fields)?;
+    Ok(Box::pin(stream.and_then(move |batch| {
+        let schema = schema.clone();
+        async move {
+            let mut columns = batch.columns().to_vec();
+            let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, batch.num_rows()));
+            for (field, column) in schema.fields().iter().zip(&mut columns) {
+                let ArrowType::List(element) = field.data_type() else {
+                    continue;
+                };
+                *column = Arc::new(
+                    ListArray::try_new(element.clone(), offsets.clone(), column.clone(), None)
+                        .map_err(arrow_error)?,
+                );
+            }
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(schema, columns, &options).map_err(arrow_error)
         }
-        RecordBatch::try_new(self.full_schema.clone(), columns).map_err(arrow_error)
-    }
+    })))
 }
