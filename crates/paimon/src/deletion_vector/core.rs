@@ -107,10 +107,17 @@ impl DeletionVector {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.bitmap
-            .bitmaps()
-            .map(|(_, bitmap)| crate::common::roaring_bitmap_retained_bytes(bitmap))
-            .sum()
+        // RoaringTreemap stores the high words in a BTreeMap. Even a single
+        // v1 mask allocates a full leaf. Charge an upper estimate of one node
+        // per occupied bucket: 11 entries, 12 child links and 3 metadata words.
+        const NODE_BYTES: usize =
+            11 * std::mem::size_of::<(u32, RoaringBitmap)>() + 15 * std::mem::size_of::<usize>();
+        let arc_bytes = std::mem::size_of::<RoaringTreemap>() + 2 * std::mem::size_of::<usize>();
+        self.bitmap.bitmaps().fold(arc_bytes, |bytes, (_, bitmap)| {
+            bytes
+                .saturating_add(NODE_BYTES)
+                .saturating_add(crate::common::roaring_bitmap_retained_bytes(bitmap))
+        })
     }
 
     /// Number of deleted positions in this vector.
@@ -652,6 +659,20 @@ mod tests {
         let err = DeletionVector::read_from_bytes(&bytes, Some(bytes.len() as u64))
             .expect_err("a truncated payload must be rejected");
         assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[test]
+    fn retained_bytes_includes_the_tree_for_small_and_wide_vectors() {
+        // A B-tree leaf alone holds eleven values and keys, even when only
+        // one slot is occupied. The bitmap's container storage is separate.
+        let leaf = 11 * (std::mem::size_of::<u32>() + std::mem::size_of::<RoaringBitmap>());
+        let mask = DeletionVector::from_bitmap(RoaringBitmap::from([37]));
+        let inner = crate::common::roaring_bitmap_retained_bytes(mask.bitmap());
+        assert!(mask.retained_bytes() >= leaf + inner);
+        let mut wide = mask.clone();
+        wide.insert((1u64 << 32) + 37).unwrap();
+        assert!(wide.retained_bytes() >= leaf + 2 * inner);
+        assert!(wide.retained_bytes() > mask.retained_bytes());
     }
 
     #[test]
