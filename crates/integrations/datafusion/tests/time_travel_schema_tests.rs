@@ -172,6 +172,23 @@ async fn test_for_version_as_of_in_subquery_and_join() {
 }
 
 #[tokio::test]
+async fn test_for_version_as_of_skips_comments_without_losing_filter() {
+    let (_tmp, ctx) = setup_evolved_table().await;
+    for sql in [
+        "SELECT * FROM t -- snapshot of t\nFOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t /* snapshot */ FOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t FOR /* snapshot */ VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t/* 快照 */FOR/**/VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM paimon./**/default/**/.t FOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t /* outer /* inner */ t */ FOR VERSION AS OF 1 WHERE id = 1",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(column_names(&batches), vec!["id", "name"], "{sql}");
+        assert_eq!(total_rows(&batches), 1, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn test_version_as_of_uses_snapshot_schema() {
     let (_tmp, sql_context) = setup_evolved_table().await;
 

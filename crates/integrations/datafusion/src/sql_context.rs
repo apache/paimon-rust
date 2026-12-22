@@ -5351,114 +5351,74 @@ fn contains_time_travel_keyword(sql: &str) -> bool {
 /// Extract **all** `VERSION AS OF <n>` or `VERSION AS OF '<tag>'` clauses from a
 /// SQL string, skipping quoted strings, identifiers, and comments.
 fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut results = Vec::new();
+    use datafusion::sql::sqlparser::tokenizer::Location;
 
-    while i < len {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                // Skip a quoted string or identifier, including doubled quotes.
-                i += 1;
-                while i < len {
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < len && bytes[i] == quote {
-                            i += 1; // escaped quote
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                // Skip line comment
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Skip block comment
-                i += 2;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {
-                if i + 14 <= len && bytes[i..i + 14].eq_ignore_ascii_case(b"version as of ") {
-                    let kw_start = i;
-                    let val_start = i + 14;
-                    let remaining = &sql[val_start..];
+    let Ok(mut tokens) = Tokenizer::new(&GenericDialect, sql).tokenize_with_location() else {
+        return Vec::new();
+    };
+    // Comments are whitespace, including between components of a qualified name.
+    tokens.retain(|t| !matches!(t.token, Token::Whitespace(_)));
+    let keyword = |i: usize, k| matches!(&tokens[i].token, Token::Word(w) if w.keyword == k);
 
-                    // Parse either a quoted tag name or a numeric snapshot ID
-                    let version = if let Some(after_quote) = remaining.strip_prefix('\'') {
-                        // Tag name: VERSION AS OF 'tagname'
-                        if let Some(close_quote) = after_quote.find('\'') {
-                            after_quote[..close_quote].to_string()
-                        } else {
-                            i += 1;
-                            continue;
-                        }
-                    } else {
-                        // Numeric snapshot ID: VERSION AS OF 1
-                        let v: String = remaining
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect();
-                        if v.is_empty() {
-                            i += 1;
-                            continue;
-                        }
-                        v
-                    };
-
-                    let is_quoted = remaining.starts_with('\'');
-                    let val_end = if is_quoted {
-                        val_start + version.len() + 2 // 2 quotes
-                    } else {
-                        val_start + version.len()
-                    };
-
-                    let (mut table_start, mut table_name) =
-                        time_travel_table_before(&sql[..kw_start]);
-                    // Include an optional FOR in the replacement range. Only
-                    // consume a standalone token following a table reference.
-                    if table_name.eq_ignore_ascii_case("FOR")
-                        && sql[..kw_start].ends_with(char::is_whitespace)
-                    {
-                        let previous = time_travel_table_before(&sql[..table_start]);
-                        if !previous.1.is_empty()
-                            && !previous.1.eq_ignore_ascii_case("FROM")
-                            && !previous.1.eq_ignore_ascii_case("JOIN")
-                        {
-                            (table_start, table_name) = previous;
-                        }
-                    }
-
-                    if !table_name.is_empty() {
-                        results.push(VersionAsOfInfo {
-                            table_name: table_name.to_string(),
-                            version,
-                            clause_range: (table_start, val_end),
-                        });
-                    }
-
-                    i = val_end;
-                } else {
-                    i += 1;
-                }
+    // Token locations count characters. Walk the original SQL once, in clause
+    // order, so the replacement ranges are byte offsets and keep exact quoting.
+    let mut location = Location::new(1, 1);
+    let mut chars = sql.chars();
+    let mut offset = |target: Location| {
+        while location < target {
+            match chars.next() {
+                Some('\n') => location = Location::new(location.line + 1, 1),
+                Some(_) => location.column += 1,
+                None => break,
             }
         }
-    }
+        sql.len() - chars.as_str().len()
+    };
 
+    let mut results = Vec::new();
+    for i in 1..tokens.len().saturating_sub(3) {
+        if !keyword(i, Keyword::VERSION)
+            || !keyword(i + 1, Keyword::AS)
+            || !keyword(i + 2, Keyword::OF)
+        {
+            continue;
+        }
+        let value = &tokens[i + 3];
+        let version = match &value.token {
+            Token::SingleQuotedString(tag) => tag.clone(),
+            Token::Number(n, false) if n.bytes().all(|c| c.is_ascii_digit()) => n.clone(),
+            _ => continue,
+        };
+
+        // FOR can itself be a table name, e.g. FROM for or JOIN db.for.
+        let mut last = i - 1;
+        if keyword(last, Keyword::FOR) && last > 0 {
+            let prev = last - 1;
+            let qualified = prev > 0 && tokens[prev - 1].token == Token::Period;
+            if matches!(tokens[prev].token, Token::Word(_))
+                && (qualified || !(keyword(prev, Keyword::FROM) || keyword(prev, Keyword::JOIN)))
+            {
+                last = prev;
+            }
+        }
+        if !matches!(tokens[last].token, Token::Word(_)) {
+            continue;
+        }
+        let mut first = last;
+        while first >= 2
+            && tokens[first - 1].token == Token::Period
+            && matches!(tokens[first - 2].token, Token::Word(_))
+        {
+            first -= 2;
+        }
+        let start = offset(tokens[first].span.start);
+        let end = offset(tokens[last].span.end);
+        results.push(VersionAsOfInfo {
+            table_name: sql[start..end].to_string(),
+            version,
+            clause_range: (start, offset(value.span.end)),
+        });
+    }
     results
 }
 
@@ -12257,8 +12217,16 @@ mod tests {
             rewritten,
             "SELECT 'FOR VERSION AS OF 3' FROM tmp AS a JOIN tmp AS b ON true"
         );
-        let infos = extract_all_version_as_of("SELECT * FROM for VERSION AS OF 1");
-        assert_eq!(infos[0].table_name, "for");
+        for sql in [
+            "SELECT * FROM for VERSION AS OF 1",
+            "SELECT * FROM /* hint */ for VERSION AS OF 1",
+            "SELECT * FROM t JOIN -- hint\nfor VERSION AS OF 1 ON true",
+        ] {
+            let infos = extract_all_version_as_of(sql);
+            assert_eq!(infos[0].table_name, "for", "{sql}");
+        }
+        let infos = extract_all_version_as_of("SELECT * FROM db.join FOR VERSION AS OF 1");
+        assert_eq!(infos[0].table_name, "db.join");
     }
 
     #[test]
