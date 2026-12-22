@@ -3973,12 +3973,17 @@ impl VectorIndexWork {
     fn proven_search(&self, hits: &RoaringTreemap) -> Option<Self> {
         self.filter.as_ref()?;
         let mut queries = self.queries.clone();
-        let hits = Arc::new(hits.clone());
+        let shared =
+            shared_batch_include_row_ids(&queries).map(|include| Arc::new(include.as_ref() & hits));
+        let mut unrestricted = None;
         let mut any = false;
         for query in &mut queries {
-            let selected = match query.effective_include_row_ids() {
-                Some(include) => Arc::new(include & hits.as_ref()),
-                None => Arc::clone(&hits),
+            let selected = match (&shared, query.effective_include_row_ids()) {
+                (Some(rows), _) => Arc::clone(rows),
+                (None, Some(include)) => Arc::new(include & hits),
+                (None, None) => {
+                    Arc::clone(unrestricted.get_or_insert_with(|| Arc::new(hits.clone())))
+                }
             };
             any |= !selected.is_empty();
             query.set_shared_include_row_ids(selected);

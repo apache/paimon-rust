@@ -37,48 +37,119 @@ pub(super) async fn proven_matches(
     if !contains_or(predicate) {
         return Ok(RoaringTreemap::new());
     }
-    proven_rows(scanner, predicate, ranges).await
+    let mut non_null = HashMap::new();
+    collect_guards(scanner, predicate, &mut non_null);
+    let proof = proven_rows(scanner, predicate, ranges, &mut non_null).await?;
+    Ok(proof.resolve(&non_null))
+}
+
+fn collect_guards(
+    scanner: &GlobalIndexScanner,
+    predicate: &Predicate,
+    non_null: &mut HashMap<i32, RoaringTreemap>,
+) {
+    match predicate {
+        Predicate::And(children) | Predicate::Or(children) => {
+            for child in children {
+                collect_guards(scanner, child, non_null);
+            }
+        }
+        _ => {
+            if let Some(field) = scanner.not_null_guard(predicate) {
+                non_null.entry(field).or_default();
+            }
+        }
+    }
+}
+
+// A later sibling can prove a non-null check in an earlier OR arm. Defer
+// only expressions with unresolved guards until all index probes finish.
+enum Proof {
+    Rows(RoaringTreemap),
+    Guard(i32),
+    And(Vec<Proof>),
+    Or(Vec<Proof>),
+}
+
+impl Proof {
+    fn resolve(self, non_null: &HashMap<i32, RoaringTreemap>) -> RoaringTreemap {
+        match self {
+            Self::Rows(rows) => rows,
+            Self::Guard(field) => non_null[&field].clone(),
+            Self::And(children) => children
+                .into_iter()
+                .map(|p| p.resolve(non_null))
+                .reduce(|a, b| a & b)
+                .unwrap_or_default(),
+            Self::Or(children) => children
+                .into_iter()
+                .map(|p| p.resolve(non_null))
+                .fold(RoaringTreemap::new(), |a, b| a | b),
+        }
+    }
 }
 
 async fn proven_rows(
     scanner: &GlobalIndexScanner,
     predicate: &Predicate,
     ranges: &[RowRange],
-) -> crate::Result<RoaringTreemap> {
-    match predicate {
-        Predicate::Or(children) => {
-            let mut hits = RoaringTreemap::new();
-            for child in children {
-                hits |= Box::pin(proven_rows(scanner, child, ranges)).await?;
-            }
-            Ok(hits)
-        }
-        Predicate::And(children) => {
-            let mut hits = None;
-            for child in children {
-                let mut rows = Box::pin(proven_rows(scanner, child, ranges)).await?;
-                if let Some(previous) = hits {
-                    rows &= previous;
-                }
-                if rows.is_empty() {
-                    return Ok(rows);
-                }
-                hits = Some(rows);
-            }
-            Ok(hits.unwrap_or_default())
-        }
-        _ => {
-            let Some((matches, true, candidates)) =
-                scanner.matching_ranges_with_exactness(predicate).await?
-            else {
-                return Ok(RoaringTreemap::new());
-            };
+    non_null: &mut HashMap<i32, RoaringTreemap>,
+) -> crate::Result<Proof> {
+    // Probe complete conjunctions together for bounded ranges and redundant
+    // null checks. Candidate-only rows cannot establish non-nullness.
+    if !contains_or(predicate) {
+        if let Some((matches, true, candidates)) =
+            scanner.matching_ranges_with_exactness(predicate).await?
+        {
             let matches = intersect_sorted_ranges(&matches, ranges);
             let mut rows = scalar_row_ids(&matches)?;
             rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &candidates))?;
-            Ok(rows)
+            if !non_null.is_empty() {
+                for field in scanner.required_non_null_fields(predicate) {
+                    if let Some(known) = non_null.get_mut(&field) {
+                        *known |= &rows;
+                    }
+                }
+            }
+            return Ok(Proof::Rows(rows));
         }
     }
+    let (Predicate::And(children) | Predicate::Or(children)) = predicate else {
+        return Ok(scanner
+            .not_null_guard(predicate)
+            .map(Proof::Guard)
+            .unwrap_or_else(|| Proof::Rows(RoaringTreemap::new())));
+    };
+    let and = matches!(predicate, Predicate::And(_));
+    let mut deferred = Vec::new();
+    let mut exact = None;
+    for child in children {
+        match Box::pin(proven_rows(scanner, child, ranges, non_null)).await? {
+            Proof::Rows(mut rows) => {
+                if let Some(previous) = exact {
+                    if and {
+                        rows &= previous;
+                    } else {
+                        rows |= previous;
+                    }
+                }
+                if and && rows.is_empty() && non_null.is_empty() {
+                    return Ok(Proof::Rows(rows));
+                }
+                exact = Some(rows);
+            }
+            proof => deferred.push(proof),
+        }
+    }
+    if deferred.is_empty() {
+        return Ok(Proof::Rows(exact.unwrap_or_default()));
+    }
+    deferred.extend(exact.map(Proof::Rows));
+    Ok(if and {
+        Proof::And(deferred)
+    } else {
+        Proof::Or(deferred)
+    })
 }
 
 const CANDIDATES_FACTOR: &str = "vector-index.post-filter.candidates-factor";

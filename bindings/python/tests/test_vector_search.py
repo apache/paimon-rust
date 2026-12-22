@@ -526,6 +526,75 @@ def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
         assert [list(result.row_ids()) for result in results] == [[2], [2]]
 
 
+def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
+    import json
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], tags INT[], pt INT)
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch({
+            "id": pa.array([0, 1, 2], pa.int32()),
+            "embedding": pa.array([[0, 1], [0.2, 0.8], [1, 0]], pa.list_(pa.float32())),
+            "tags": pa.array([None, [2], [7]], pa.list_(pa.int32())),
+            "pt": pa.array([0, 0, 0], pa.int32()),
+        }))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("tags").with_index_type("multivalue").execute()
+    member = {"method": "arrayContains", "field": "tags", "literals": [7]}
+    present = {"method": "isNotNull", "field": "tags"}
+    missing = {"method": "equal", "field": "id", "literals": [999]}
+    either = {"method": "or", "children": [member, missing]}
+    guarded = {"method": "and", "children": [present, either]}
+    nested = {"method": "or", "children": [{"method": "and", "children": [present, member]}, missing]}
+    for predicate in (guarded, nested):
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(guarded)
+             .with_partition_filter({"method": "equal", "field": "pt", "literals": [0]}))
+    plan = batch.new_vector_search_scan().scan()
+    filter_counts = []
+
+    def execute(context, tasks):
+        for task in tasks:
+            payload = json.loads(task)["task"]["payload"]
+            filter_counts.append(len(payload["queries"]["filters"]))
+        return [table._execute_search_task(task, context) for task in tasks]
+
+    results = batch.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+    assert [list(result.row_ids()) for result in results] == [[2], [2]]
+    assert filter_counts == [1, 1]
+
+    # The indexed id arm cannot discharge the guard for its NULL array.
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    either["children"] = [member, dict(missing, literals=[0]), {"method": "isNull", "field": "embedding"}]
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(guarded)
+    assert list(search.execute().row_ids()) == [2]
+
+    # Evidence may come from a different OR, in either traversal order.
+    unknown = {"method": "isNull", "field": "embedding"}
+    by_tag = {"method": "or", "children": [member, unknown]}
+    by_id = {"method": "and", "children": [present, dict(missing, literals=[2])]}
+    guarded_id = {"method": "or", "children": [by_id, unknown]}
+    for children in ([by_tag, guarded_id], [guarded_id, by_tag]):
+        predicate = {"method": "and", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+
 def test_centroid_full_text_precedes_top_k(tmp_path):
     import pickle
 
