@@ -21,7 +21,7 @@ use crate::spec::{DataField, DataType};
 use crate::table::data_evolution_reader::data_evolution_scan_fields;
 use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
 use crate::table::{DataSplit, TableRead};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Additional split output retained alongside scalar BLOBs. The caller must
 /// account for BLOB payloads separately. The most restrictive field wins.
@@ -56,8 +56,15 @@ pub fn split_output_requirements(
         return SplitOutputRequirements::Unbudgeted;
     }
 
-    let fields =
-        data_evolution_scan_fields(read.read_type(), schema.fields(), read.data_predicates());
+    // A BLOB prescan starts with just _ROW_ID. Resolve its predicates
+    // independently so a pruned output ROW cannot hide a full predicate ROW.
+    let predicate_fields = data_evolution_scan_fields(&[], schema.fields(), read.data_predicates());
+    let mut requirements =
+        field_requirements(read.read_type()).max(field_requirements(&predicate_fields));
+    if requirements == SplitOutputRequirements::Unbudgeted {
+        return requirements;
+    }
+    let fields = read.read_type().iter().chain(&predicate_fields);
     let mut checked_schemas = HashSet::new();
     let mut partial_rows = HashSet::new();
     for file in splits.iter().flat_map(DataSplit::data_files) {
@@ -78,7 +85,7 @@ pub fn split_output_requirements(
             let Some(source) = read.table().schema_manager().cached_schema(file.schema_id) else {
                 return SplitOutputRequirements::Unbudgeted;
             };
-            for field in &fields {
+            for field in fields.clone() {
                 if let Some(stored) = source.fields().iter().find(|f| f.id() == field.id()) {
                     if stored.data_type() != field.data_type() {
                         return SplitOutputRequirements::Unbudgeted;
@@ -93,11 +100,26 @@ pub fn split_output_requirements(
         }
     }
 
-    // Each sibling provider can contribute a physical child to determine
-    // parent nullness. Bound the possible anchors by the complete source ROW.
-    let mut requirements = field_requirements(&fields);
-    for source in schema.fields() {
-        if partial_rows.contains(source.name()) && fields.iter().any(|f| f.id() == source.id()) {
+    let sources: HashMap<_, _> = schema.fields().iter().map(|f| (f.id(), f)).collect();
+    let partition_keys = schema.partition_keys();
+    for field in fields {
+        let Some(source) = sources.get(&field.id()) else {
+            continue;
+        };
+        // An explicit read type can request a cast even for current files.
+        // Pruning a ROW or widening nullability still preserves its leaves.
+        if !crate::table::query_auth::contains_field(source, field) {
+            return SplitOutputRequirements::Unbudgeted;
+        }
+        // Partition strings are repeated from the split for every row.
+        // They are absent from the physical Parquet projection.
+        if matches!(source.data_type(), DataType::Char(_) | DataType::VarChar(_))
+            && partition_keys.iter().any(|key| key == source.name())
+        {
+            return SplitOutputRequirements::Unbudgeted;
+        }
+        // A sibling provider can supply a hidden child for parent nullness.
+        if partial_rows.contains(source.name()) {
             if let DataType::Row(row) = source.data_type() {
                 requirements = requirements.max(field_requirements(row.fields()));
             }
@@ -152,10 +174,15 @@ mod tests {
     use crate::table::Table;
 
     fn table(extra: DataType) -> Table {
+        table_with_partitions(extra, &[])
+    }
+
+    fn table_with_partitions(extra: DataType, keys: &[&str]) -> Table {
         let schema = Schema::builder()
             .column("id", DataType::Int(IntType::new()))
             .column("image", DataType::Blob(BlobType::new()))
             .column("extra", extra)
+            .partition_keys(keys.iter().copied())
             .option("data-evolution.enabled", "true")
             .option("row-tracking.enabled", "true")
             .build()
@@ -184,6 +211,79 @@ mod tests {
             .with_read_type(fields)
             .new_read()
             .unwrap()
+    }
+
+    #[test]
+    fn blob_prescan_reads_the_whole_row_for_a_parent_predicate() {
+        let mut data = file("data.parquet", 0, None);
+        data.first_row_id = Some(0);
+        let mut image = file("image.blob", 0, None);
+        image.first_row_id = Some(0);
+        image.write_cols = Some(vec!["image".into()]);
+        let splits = [split(vec![data, image], false)];
+        for (ty, expected) in [
+            (string(), ParquetStrings),
+            (
+                DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
+                Unbudgeted,
+            ),
+        ] {
+            let table = table(DataType::Row(RowType::new(vec![
+                DataField::new(3, "score".into(), DataType::Int(IntType::new())),
+                DataField::new(4, "details".into(), ty),
+            ])));
+            let predicates = PredicateBuilder::new(table.schema().fields());
+            let read = project_child(&table, "score");
+            let narrow = read
+                .clone()
+                .with_filter(predicates.is_not_null("id").unwrap());
+            assert_eq!(split_output_requirements(&narrow, &splits), FixedWidth);
+            let parent = read.with_filter(predicates.is_not_null("extra").unwrap());
+            assert_eq!(split_output_requirements(&parent, &splits), expected);
+        }
+    }
+
+    #[test]
+    fn explicit_cast_in_the_current_schema_needs_separate_accounting() {
+        let table = table(DataType::Array(ArrayType::new(DataType::Int(
+            IntType::new(),
+        ))));
+        let fields = table.schema().fields();
+        let read = table
+            .new_read_builder()
+            .with_read_type(vec![
+                fields[1].clone(),
+                fields[2].clone().with_data_type(string()),
+            ])
+            .new_read()
+            .unwrap();
+        let splits = [split(
+            vec![file("data.parquet", 0, None), file("image.blob", 0, None)],
+            false,
+        )];
+        assert_eq!(split_output_requirements(&read, &splits), Unbudgeted);
+    }
+
+    #[test]
+    fn partition_strings_are_materialized_outside_parquet() {
+        let table = table_with_partitions(string(), &["id", "extra"]);
+        let splits = [split(
+            vec![file("data.parquet", 0, None), file("image.blob", 0, None)],
+            false,
+        )];
+        let mut builder = table.new_read_builder();
+        builder.with_projection(&["id", "image"]).unwrap();
+        let narrow = builder.new_read().unwrap();
+        assert_eq!(split_output_requirements(&narrow, &splits), FixedWidth);
+        let fields = table.schema().fields();
+        builder.with_read_type(vec![
+            fields[1].clone(),
+            fields[2].clone().with_name("alias".into()),
+        ]);
+        assert_eq!(
+            split_output_requirements(&builder.new_read().unwrap(), &splits),
+            Unbudgeted
+        );
     }
 
     #[test]
