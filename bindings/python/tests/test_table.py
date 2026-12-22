@@ -475,6 +475,39 @@ def test_branch_tags_are_isolated(branch_tables):
         blue.new_read_builder({"scan.tag-name": "main"}).new_scan()
 
 
+def test_files_choose_partition_before_filtering_and_use_branch_schema(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, pt INT) PARTITIONED BY (pt)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    main = catalog.get_table("db.t")
+    main.create_branch("backup")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (10, 1), (30, 3)")
+    catalog.alter_table("db.t$branch_backup", json.dumps([dict(action="setOption", key="custom", value="1")]))
+    backup = catalog.get_table("db.t$branch_backup")
+    builder = backup.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch({"id": pa.array([11, 20], pa.int32()), "pt": pa.array([1, 2], pa.int32())}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    def files(option):
+        return main.copy({option: "backup"}).new_system_read("files")
+
+    reader = files("scan.fallback-branch").with_projection(["partition", "min_value_stats"])
+    reader.with_filter({"field": "schema_id", "method": "equal", "literals": [1]})
+    rows = reader.read().to_pylist()
+    assert [r["partition"] for r in rows] == ["{2}"]
+    assert "id=20" in rows[0]["min_value_stats"]
+    primary = files("scan.primary-branch").with_projection(["partition", "schema_id"]).read()
+    assert sorted(zip(primary.column(0).to_pylist(), primary.column(1).to_pylist())) == [
+        ("{1}", 1), ("{2}", 1), ("{3}", 0)]
+
+
 def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, branch_tables):
     _, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})

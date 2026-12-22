@@ -17,7 +17,7 @@
 
 //! Mirrors Java [FilesTable](https://github.com/apache/paimon/blob/release-1.4/paimon-core/src/main/java/org/apache/paimon/table/system/FilesTable.java).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField, DataFileMeta, DataType, TableSchema};
@@ -140,13 +140,115 @@ async fn collect_file_rows(
     include_stats: bool,
     roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {
+    let options = table.schema().options();
+    let primary = options.get("scan.primary-branch");
+    let fallback = options.get("scan.fallback-branch");
+    if include_stats {
+        if let Some(branch) = primary.or(fallback) {
+            if primary.is_some() && fallback.is_some() {
+                return Err(super::invalid(
+                    "Cannot set both scan.primary-branch and scan.fallback-branch",
+                ));
+            }
+            return branch_file_rows(table, branch, primary.is_some(), roots).await;
+        }
+    }
     let scan = plan_files(table).await?;
+    split_rows(table, scan.splits().iter(), include_stats, roots).await
+}
+
+/// A partition belongs to one branch. Determine ownership before applying
+/// bucket, level or residual filters, even when the winning files are filtered out.
+async fn branch_file_rows(
+    table: &Table,
+    branch: &str,
+    other_first: bool,
+    roots: Option<&FilePathRoots>,
+) -> Result<Vec<FileRow>> {
+    let mut other = table.copy_with_branch(branch).await?;
+    other.schema().core_options().ensure_read_authorized()?;
+    if table.schema().partition_keys() != other.schema().partition_keys()
+        || table
+            .schema()
+            .partition_fields()
+            .iter()
+            .zip(other.schema().partition_fields())
+            .any(|(a, b)| a.data_type() != b.data_type())
+    {
+        return Err(super::invalid(
+            "Incompatible partition keys across branches",
+        ));
+    }
+    // Snapshot IDs are local to each branch. A pinned view must never pick
+    // up a later commit from the other branch.
+    if let Some(current) = table.travel_snapshot() {
+        let manager = other.snapshot_manager();
+        let mut snapshot = manager
+            .earlier_or_equal_time_millis(current.time_millis() as i64)
+            .await?;
+        if snapshot.is_none() {
+            if let Some(first) = manager.earliest_snapshot(None).await? {
+                if !table
+                    .schema()
+                    .options()
+                    .get("scan.fallback-branch.allow-earliest-snapshot")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                {
+                    return Err(super::invalid(format!(
+                        "No snapshot on branch '{branch}' at or before snapshot {}",
+                        current.id()
+                    )));
+                }
+                snapshot = Some(first);
+            }
+        }
+        other = other.copy_with_pinned_snapshot(snapshot.as_ref());
+    } else if table.travel_snapshot.is_some() {
+        return Ok(Vec::new());
+    }
+    let (first, second) = if other_first {
+        (&other, table)
+    } else {
+        (table, &other)
+    };
+    let bucket = table.schema().core_options().scan_bucket()?;
+    let first_scan = first.new_read_builder().new_scan().with_scan_all_files();
+    let second_scan = second.new_read_builder().new_scan().with_scan_all_files();
+    let (preferred, remaining) = tokio::try_join!(first_scan.plan(), second_scan.plan())?;
+    let owned: HashSet<_> = preferred
+        .splits()
+        .iter()
+        .map(|s| s.partition().to_serialized_bytes())
+        .collect();
+    let selected = |s: &&DataSplit| bucket.is_none_or(|b| b == s.bucket());
+    let mut rows = split_rows(
+        first,
+        preferred.splits().iter().filter(selected),
+        true,
+        roots,
+    )
+    .await?;
+    let extra = remaining
+        .splits()
+        .iter()
+        .filter(selected)
+        .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
+    rows.extend(split_rows(second, extra, true, roots).await?);
+    Ok(rows)
+}
+
+async fn split_rows<'a>(
+    table: &Table,
+    splits: impl Iterator<Item = &'a DataSplit>,
+    include_stats: bool,
+    roots: Option<&FilePathRoots>,
+) -> Result<Vec<FileRow>> {
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
     schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
 
     let mut rows = Vec::new();
-    for split in scan.splits() {
+    for split in splits {
         rows.extend(
             data_split_rows(
                 table,
