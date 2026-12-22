@@ -23,7 +23,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
-use paimon::spec::{DataType, Datum, IntType, Schema, TableSchema};
+use paimon::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema};
 use paimon::table::{BranchManager, CommitMessage, Table};
 
 fn batch(extra: bool, values: &[[i32; 4]]) -> RecordBatch {
@@ -288,6 +288,59 @@ async fn captured_empty_writer_keeps_its_empty_read_view() {
                 .schema_id(),
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn branch_file_metadata_only_requires_schemas_for_keys_and_stats() {
+    for mode in ["append", "de", "pk"] {
+        let (main, _, _) = evolved(&format!("memory:/file_metadata_{mode}"), mode).await;
+        let snapshot = main.snapshot_manager().get_snapshot(2).await.unwrap();
+        main.tag_manager().create("base", &snapshot).await.unwrap();
+        BranchManager::new(main.file_io().clone(), main.location().into())
+            .create_branch_from_tag("dev", "base")
+            .await
+            .unwrap();
+        let path = main.schema_manager().with_branch("dev").schema_path(0);
+        main.file_io().delete_file(&path).await.unwrap();
+        let branch = main.copy_with_branch("dev").await.unwrap();
+
+        for name in ["files", "file_key_ranges"] {
+            let mut read = branch.new_system_read(name).unwrap();
+            let predicates = PredicateBuilder::new(read.full_row_type().fields());
+            read.with_filter(predicates.equal("schema_id", Datum::Long(0)).unwrap())
+                .unwrap();
+            read.with_projection(&["file_path", "record_count", "first_row_id"])
+                .unwrap();
+            let batch = read.read().await.unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.schema(), read.schema());
+            read.with_projection(&[]).unwrap();
+            assert_eq!(read.read().await.unwrap().num_rows(), 1);
+
+            // The main branch still has schema 0. It cannot be used here.
+            read.with_projection(&["min_key"]).unwrap();
+            assert!(read
+                .read()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("schema-0"));
+            read.with_projection(&["record_count"]).unwrap();
+            let column = if name == "files" {
+                "max_value_stats"
+            } else {
+                "max_key"
+            };
+            read.with_filter(predicates.is_not_null(column).unwrap())
+                .unwrap();
+            assert!(read
+                .read()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("schema-0"));
+        }
     }
 }
 
