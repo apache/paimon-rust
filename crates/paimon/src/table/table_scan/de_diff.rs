@@ -91,6 +91,14 @@ impl TableScan<'_> {
         // A dropped column can be the only field in a changed file. Retain the
         // complete manifest until we have checked comparison compatibility.
         let mut source = builder.new_scan().with_projected_read_field_ids(None);
+        // Both endpoints must see only this worker's buckets before any
+        // payload comparison. DE sharding keeps a bucket together.
+        if let Some((index, count)) = scan.shard() {
+            source = source.with_shard(index, count)?;
+        }
+        if let Some(bucket) = scan.selected_bucket()? {
+            source = source.with_bucket(bucket)?;
+        }
         if let TableScanKind::Paimon(source) = &mut source.0 {
             source.partition_filter = scan.partition_filter.clone();
         }
@@ -405,10 +413,12 @@ fn changed_groups(
         };
         if *old_range == range
             && old.data_files() == split.data_files()
-            // Split packing can represent an untouched group with either
-            // no deletion array or one empty slot per file.
+            // An initial DV can only remove rows. Only replacing or
+            // clearing a previous DV can restore a row in unchanged files.
             && (0..split.data_files().len()).all(|i| {
-                old.deletion_file_for_data_file_index(i) == split.deletion_file_for_data_file_index(i)
+                old.deletion_file_for_data_file_index(i).is_none_or(|previous| {
+                    Some(previous) == split.deletion_file_for_data_file_index(i)
+                })
             })
         {
             continue;
@@ -531,6 +541,25 @@ impl RowComparison {
                 || self.videos.contains(name)
                 || self.descriptors.contains(name)
             {
+                let raw_a = crate::table::row_sidecar::is_blob_data(a.schema_ref().field(column));
+                let raw_b = crate::table::row_sidecar::is_blob_data(b.schema_ref().field(column));
+                if raw_a && raw_b {
+                    if left.slice(i, 1) != right.slice(j, 1) {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if raw_a || raw_b {
+                    let (data, reference) = if raw_a {
+                        (blob_bytes(a, column, i)?, self.blob(b, column, j).await?)
+                    } else {
+                        (blob_bytes(b, column, j)?, self.blob(a, column, i).await?)
+                    };
+                    if !equal_materialized(data, reference).await? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 let left = self.blob(a, column, i).await?;
                 let right = self.blob(b, column, j).await?;
                 if !self.equal_blobs(left, right).await? {
@@ -549,15 +578,9 @@ impl RowComparison {
         column: usize,
         row: usize,
     ) -> Result<Option<ComparisonBlob>> {
-        let values = batch
-            .column(column)
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .ok_or_else(|| invalid("DE DIFF expects a binary BLOB column"))?;
-        if values.is_null(row) {
+        let Some(bytes) = blob_bytes(batch, column, row)? else {
             return Ok(None);
-        }
-        let bytes = values.value(row);
+        };
         if self.views.contains(batch.schema_ref().field(column).name()) {
             let catalog = self
                 .catalog
@@ -617,41 +640,51 @@ impl RowComparison {
     }
 }
 
-async fn payload_range(blob: &ComparisonBlob) -> Result<(UriInput, u64, u64)> {
-    let input = UriInput::new(&blob.io, blob.payload.uri())?;
-    let range = blob.payload.range_spec()?;
-    let start = range.offset();
-    let length = match range.length() {
-        Some(length) => length,
-        None => input.size().await?.saturating_sub(start),
-    };
-    start
-        .checked_add(length)
-        .ok_or_else(|| invalid("BLOB payload range overflows u64"))?;
-    Ok((input, start, length))
+fn blob_bytes(batch: &RecordBatch, column: usize, row: usize) -> Result<Option<&[u8]>> {
+    let values = batch
+        .column(column)
+        .as_any()
+        .downcast_ref::<LargeBinaryArray>()
+        .ok_or_else(|| invalid("DE DIFF expects a binary BLOB column"))?;
+    Ok((!values.is_null(row)).then(|| values.value(row)))
 }
 
-// Compare bounded chunks and retain a single HTTP response per payload.
-async fn equal_payloads(a: &ComparisonBlob, b: &ComparisonBlob) -> Result<bool> {
-    let ((left, x, len), (right, y, other)) = tokio::try_join!(payload_range(a), payload_range(b))?;
-    if len != other || len == 0 {
-        return Ok(len == other);
+fn payload_chunks(blob: &ComparisonBlob) -> Result<impl Stream<Item = Result<bytes::Bytes>>> {
+    let input = UriInput::new(&blob.io, blob.payload.uri())?;
+    let range = blob.payload.range_spec()?;
+    Ok(input.payload_chunks(range.offset(), range.length(), 1024 * 1024))
+}
+
+async fn equal_materialized(
+    data: Option<&[u8]>,
+    reference: Option<ComparisonBlob>,
+) -> Result<bool> {
+    let (mut data, reference) = match (data, reference) {
+        (Some(bytes), Some(reference)) => (bytes, reference),
+        (None, None) => return Ok(true),
+        _ => return Ok(false),
+    };
+    if reference.payload.length() >= 0 && reference.payload.length() as usize != data.len() {
+        return Ok(false);
     }
-    let (left, right) = tokio::try_join!(
-        left.reader_for_range(x..x + len),
-        right.reader_for_range(y..y + len)
-    )?;
-    let mut pos = 0u64;
-    while pos < len {
-        let end = pos.saturating_add(1024 * 1024).min(len);
-        let (a, b) = tokio::try_join!(left.read(x + pos..x + end), right.read(y + pos..y + end))?;
-        if a.len() as u64 != end - pos || b.len() as u64 != end - pos {
-            return Err(invalid("Unexpected EOF comparing BLOB payloads"));
-        }
-        if a != b {
+    let mut chunks = Box::pin(payload_chunks(&reference)?);
+    while let Some(bytes) = chunks.try_next().await? {
+        let Some(rest) = data.strip_prefix(bytes.as_ref()) else {
             return Ok(false);
-        }
-        pos = end;
+        };
+        data = rest;
     }
-    Ok(true)
+    Ok(data.is_empty())
+}
+
+async fn equal_payloads(a: &ComparisonBlob, b: &ComparisonBlob) -> Result<bool> {
+    let mut left = Box::pin(payload_chunks(a)?);
+    let mut right = Box::pin(payload_chunks(b)?);
+    loop {
+        match tokio::try_join!(left.try_next(), right.try_next())? {
+            (None, None) => return Ok(true),
+            (Some(a), Some(b)) if a == b => {}
+            _ => return Ok(false),
+        }
+    }
 }

@@ -768,3 +768,89 @@ def test_rewrite_rejects_duplicate_updates_to_the_same_row(catalog):
     with pytest.raises(ValueError, match='duplicate UPDATE'):
         builder.new_commit().commit(first + second)
     assert table.latest_snapshot().id() == before
+
+
+@pytest.mark.parametrize('sidecars', ['both', 'before', 'after'])
+@pytest.mark.parametrize('contents', ['plain', 'descriptor', 'equal'])
+def test_de_diff_row_sidecar_blob_bytes(catalog, tmp_path, sidecars, contents):
+    from test_blob_uri_reader import _reference
+
+    source = tmp_path / 'source'
+    source.write_bytes(b'abcabc')
+    if contents == 'descriptor':
+        # Distinct raw payloads which would point to identical data if decoded again.
+        left, right = (_reference(source.as_uri(), offset, 3) for offset in (0, 3))
+    else:
+        left, right = b'abc', b'abc' if contents == 'equal' else b'def'
+    payload = tmp_path / 'payload'
+    payload.write_bytes(left + right)
+    first, second = (_reference(payload.as_uri(), offset, len(left)) for offset in (0, len(left)))
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {
+        'blob-descriptor-field': 'payload', 'data-evolution.row-sidecar.enabled': 'true',
+        'data-evolution.row-sidecar.max-selection-ratio': '1'})
+    plain = table.copy({'data-evolution.row-sidecar.enabled': 'false'})
+    append(plain if sidecars == 'after' else table, id=ints(1, 2), payload=blobs(first, first))
+    commit, messages = stage(plain if sidecars == 'before' else table, (0, {'payload': blobs(second)}))
+    commit.commit(messages)
+    assert len(list(tmp_path.rglob('*.row'))) == (2 if sidecars == 'both' else 1)
+    builder = table.new_read_builder().with_projection(['id']).with_row_ranges([(0, 0)])
+    plan = builder.new_incremental_scan(1, 2, 'diff').plan()
+    actual = [row['id'] for b in builder.new_read().read(plan.splits()) for row in b.to_pylist()]
+    assert actual == ([] if contents == 'equal' else [1])
+
+
+def test_de_diff_skips_unowned_bucket(catalog):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 4)))
+    commit, messages = stage(table, (0, {'payload': blobs(descriptor(4, 4))}))
+    commit.commit(messages)
+    builder = table.new_read_builder().with_projection(['id'])
+    assert not builder.new_incremental_scan(1, 2, 'diff').with_shard(1, 2).plan().splits()
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_de_diff_unknown_length_opens_http_once(catalog, same):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from test_blob_uri_reader import _reference
+
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path in calls else 200)
+            calls.append(self.path)
+            self.end_headers()
+            self.wfile.write(b'x' * (1024 * 1024 + 3))
+            self.wfile.write(b'a' if same or self.path == '/a' else b'b')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            a, b = (_reference(f'http://127.0.0.1:{server.server_port}/{name}', 3) for name in 'ab')
+            table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'blob-descriptor-field': 'payload'})
+            append(table, id=ints(1), payload=blobs(a))
+            commit, messages = stage(table, (0, {'payload': blobs(b)}))
+            commit.commit(messages)
+            assert diff_ids(table, 1, 2) == ([] if same else [1])
+            assert sorted(calls) == ['/a', '/b']
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_de_diff_new_deletion_vector_does_not_open_unchanged_blobs(catalog, tmp_path):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1, 2), payload=blobs(b'a', b'b'))
+    old, = tmp_path.rglob('*.blob')
+    append(table, id=ints(3), payload=blobs(b'c'))
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([0]))
+    commit, messages = stage(table, (2, {'payload': blobs(b'd')}))
+    commit.commit(messages)
+    old.unlink()
+    assert diff_ids(table, 2, 4) == [3]

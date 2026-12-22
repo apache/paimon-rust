@@ -926,11 +926,18 @@ impl DataEvolutionReader {
     /// Restore the original top-level prefix and nested projection after the
     /// residual has evaluated against complete ROW inputs.
     fn project_output(&self, filtered: RecordBatch) -> crate::Result<RecordBatch> {
+        // DIFF needs to tell materialized ROW payloads from references,
+        // even when their bytes happen to encode a valid descriptor.
+        let schema = if self.defer_external_blobs {
+            super::row_sidecar::propagate_blob_data(&self.output_schema, &filtered)
+        } else {
+            self.output_schema.clone()
+        };
         project_residual_output(
             filtered,
             &self.wide_file_read_type,
             &self.output_read_type,
-            self.output_schema.clone(),
+            schema,
         )
     }
 
