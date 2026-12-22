@@ -988,6 +988,15 @@ impl DataSplit {
             return None;
         }
         if let Some(ranges) = &self.row_ranges {
+            // As in Java IndexedSplit, a DV's cardinality cannot tell us
+            // which deleted rows overlap the selected ranges.
+            if self
+                .data_deletion_files
+                .as_ref()
+                .is_some_and(|files| files.iter().any(Option::is_some))
+            {
+                return None;
+            }
             return Some(ranges.iter().map(RowRange::count).sum());
         }
         if !self.row_counts_known() {
@@ -3129,8 +3138,21 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(split.row_count(), 7);
-        assert_eq!(split.merged_row_count(), Some(7));
+        // The second file has a DV. Its overlap with the selected ranges is unknown.
+        assert_eq!(split.merged_row_count(), None);
+        assert_eq!(split.row_count_for_limit(), None);
         assert_eq!(split.serialize_split_v1().unwrap(), expected);
+    }
+
+    #[test]
+    fn indexed_split_with_only_empty_deletion_slots_has_exact_count() {
+        let split = v1_data_split_builder()
+            .with_data_deletion_files(vec![None, None])
+            .with_row_ranges(vec![RowRange::new(1, 4), RowRange::new(11, 13)])
+            .build()
+            .unwrap();
+        assert_eq!(split.merged_row_count(), Some(7));
+        assert_eq!(split.row_count_for_limit(), Some(7));
     }
 
     #[test]

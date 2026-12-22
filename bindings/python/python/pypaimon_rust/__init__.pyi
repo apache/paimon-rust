@@ -427,8 +427,10 @@ class ReadBuilder:
 
         ``mode`` accepts ``delta``, ``changelog`` or ``auto``. Delta reads APPEND
         manifests; changelog reads physical changelog manifests; auto follows the
-        table's changelog-producer option. Diff is not representable as one
-        split list and is rejected. Snapshot IDs are used, not timestamps. The
+        table's changelog-producer option. Data Evolution tables also support
+        ``diff``, which returns inserted or changed rows visible at the end.
+        Comparison uses all data columns before projection and filtering.
+        Snapshot IDs are used, not timestamps. The
         end snapshot must exist. Row-position slicing and sharding use the
         combined delta batch as their position space.
         """

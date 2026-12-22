@@ -67,6 +67,7 @@ use std::sync::Arc;
 
 #[path = "audit_log_table/scan.rs"]
 mod audit;
+mod de_diff;
 pub use audit::AuditLogScan;
 
 #[path = "table_scan/restore_splits.rs"]
@@ -1464,6 +1465,7 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: None,
+                    ranges_from_index: false,
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
@@ -1536,6 +1538,7 @@ impl<'a> TableScan<'a> {
                             snapshot_mode: None,
                             snapshot_levels: None,
                             global_index_result: None,
+                            ranges_from_index: false,
                         }));
                     }
                 }
@@ -1564,7 +1567,8 @@ impl<'a> TableScan<'a> {
     }
 
     pub(super) fn has_global_index_result(&self) -> bool {
-        matches!(&self.0, TableScanKind::Paimon(scan) if scan.global_index_result().is_some())
+        matches!(&self.0, TableScanKind::Paimon(scan) if scan.split_selection.as_deref()
+            .is_some_and(|s| s.global_index_result.is_some() || s.ranges_from_index))
     }
 
     pub(super) fn attach_global_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -1613,6 +1617,10 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: scan.global_index_result().cloned(),
+                    ranges_from_index: scan
+                        .split_selection
+                        .as_deref()
+                        .is_some_and(|s| s.ranges_from_index),
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
@@ -1893,6 +1901,8 @@ struct ScanSplitSelection {
     snapshot_mode: Option<SnapshotScanMode>,
     snapshot_levels: Option<std::ops::RangeInclusive<i32>>,
     global_index_result: Option<GlobalIndexResult>,
+    // Tag windows can resolve to DIFF after authorization converted the result to ranges.
+    ranges_from_index: bool,
 }
 
 // A stream scan owns its table so clients can retain the scan across polls.
@@ -1962,6 +1972,10 @@ impl<'a> PaimonTableScan<'a> {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
+        } else if options.has_incremental_scan()
+            && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
+        {
+            Some("DIFF cannot combine with supplied index results")
         } else {
             if result.is_split_result() && self.table.schema().primary_keys().is_empty() {
                 Some("Split-based global-index results require a primary-key table")
@@ -2113,7 +2127,9 @@ impl<'a> PaimonTableScan<'a> {
     /// This replaces any existing row_ranges. Typically used to inject
     /// results from global index lookups. An empty vector selects no rows.
     pub fn with_row_ranges(mut self, ranges: Vec<RowRange>) -> Self {
-        self.row_ranges = Some(ranges);
+        // Direct TableScan callers bypass ReadBuilder. DIFF and other range
+        // intersections require ordered, disjoint intervals on both sides.
+        self.row_ranges = Some(merge_row_ranges(ranges));
         self
     }
 
@@ -2208,6 +2224,9 @@ impl<'a> PaimonTableScan<'a> {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
+            if incremental.is_de_diff() {
+                return Ok((incremental.plan_de_diff(stats).await?, None));
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }
@@ -2389,8 +2408,9 @@ impl<'a> PaimonTableScan<'a> {
                 Some(ranges) => {
                     let mut scan = self.clone();
                     scan.row_ranges = Some(ranges);
-                    // The selection is now an ordinary row-ID restriction.
-                    scan.split_selection.as_mut().unwrap().global_index_result = None;
+                    let selection = scan.split_selection.as_mut().unwrap();
+                    selection.global_index_result = None;
+                    selection.ranges_from_index = true;
                     Cow::Owned(scan)
                 }
                 _ => Cow::Borrowed(self),
@@ -4724,6 +4744,18 @@ mod tests {
             table_schema,
             None,
         )
+    }
+
+    #[test]
+    fn test_direct_scan_normalizes_ranges_before_diff_pruning() {
+        let table = limit_test_table();
+        let scan = PaimonTableScan::new(&table, None, Vec::new(), None, None, None)
+            .with_row_ranges(vec![
+                RowRange::new(1, 1),
+                RowRange::new(0, 0),
+                RowRange::new(1, 2),
+            ]);
+        assert_eq!(scan.row_ranges, Some(vec![RowRange::new(0, 2)]));
     }
 
     #[test]

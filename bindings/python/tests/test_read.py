@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -1861,6 +1861,60 @@ def test_incremental_changelog_keeps_filter_projection_and_validates_mode():
         for mode, message in (("diff", "before/after"), ("unknown", "expected")):
             with pytest.raises(ValueError, match=message):
                 table.new_read_builder().new_incremental_scan(0, 2, mode)
+
+
+def test_de_snapshot_diff(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.changes")
+    ctx.sql("""CREATE TABLE paimon.changes.t (id INT, name STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'deletion-vectors.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.changes.t (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("changes.t")
+
+    def update(ids, names):
+        builder = table.new_batch_write_builder()
+        writer = builder.new_update().with_update_type(["id"]).new_update_by_row_id()
+        messages = writer.update_columns(pa.table({"_ROW_ID": ids, "name": names}), ["name"])
+        builder.new_commit().commit(messages)
+
+    update([0, 1, 3], ["A", "B", "D"])
+    update([0, 2], ["a", "C"])
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([2]))
+    ctx.sql("INSERT INTO paimon.changes.t (id, name) VALUES (5, 'e')")
+
+    def ids(builder, scan):
+        plan = scan.plan()
+        assert plan.snapshot_id() == 5
+        splits = [Split.deserialize(split.serialize()) for split in plan.splits()]
+        return sorted(value for batch in builder.new_read().read(splits)
+                      for value in batch.column("id").to_pylist())
+
+    # The changed column is absent from the output. Rows 1 and 3 were
+    # subsequently restored and deleted, respectively.
+    reader = table.new_read_builder().with_projection(["id"])
+    assert ids(reader, reader.new_incremental_scan(1, 5, "diff")) == [2, 4, 5]
+    assert ids(reader, reader.new_incremental_scan(4, 5, "diff")) == [5]
+    assert reader.new_incremental_scan(3, 4, "diff").plan().splits() == []
+    assert reader.new_incremental_scan(5, 5, "diff").plan().splits() == []
+    with pytest.raises(ValueError, match="out of available range"):
+        reader.new_incremental_scan(0, 5, "diff").plan()
+    configured = table.new_read_builder({
+        "incremental-between": "1,5", "incremental-between-scan-mode": "DIFF",
+    }).with_projection(["id"])
+    configured.with_filter({"method": "greaterThan", "field": "id", "literals": [2]})
+    assert ids(configured, configured.new_scan()) == [4, 5]
+    with pytest.raises(ValueError, match="plan_all.*DIFF"):
+        reader.new_incremental_scan(1, 4, "diff").plan_all()
+    for scan in (reader.new_incremental_scan(1, 5, "diff"),
+                 reader.new_incremental_scan(5, 5, "diff"), configured.new_scan()):
+        with pytest.raises(NotImplementedError, match="supplied index results"):
+            scan.with_global_index_result(GlobalIndexResult.from_row_ranges([(0, 0)])).plan()
+    selected = table.new_read_builder().with_projection(["id"])
+    selected.with_filter({"method": "equal", "field": "_ROW_ID", "literals": [1]})
+    assert ids(selected, selected.new_incremental_scan(1, 5, "diff")) == [2]
 
 
 def _make_de_position_table(warehouse):

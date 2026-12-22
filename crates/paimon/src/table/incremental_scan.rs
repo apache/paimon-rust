@@ -18,13 +18,26 @@
 use super::{DataSplit, GlobalIndexResult, Plan, ScanStats, SnapshotManager, Table, TableScan};
 use crate::spec::{CommitKind, CoreOptions, Snapshot};
 
+// Tag snapshots can outlive their snapshot files. A timestamp before the
+// first commit has no left endpoint and selects the complete end state.
+struct DiffEndpoints {
+    before: Option<Snapshot>,
+    after: Snapshot,
+}
+
+enum Window {
+    Ids(i64, i64),
+    Diff(Box<DiffEndpoints>),
+}
+
 /// Java IncrementalDeltaStartingScanner.betweenTimestamps. Resolve both bounds
 /// once; readers consume the resulting plan and never reselect a source window.
 async fn timestamp_snapshot_range(
     manager: &SnapshotManager,
     start: i64,
     end: i64,
-) -> crate::Result<Option<(i64, i64)>> {
+    mode: IncrementalScanMode,
+) -> crate::Result<Option<Window>> {
     let Some(latest) = manager.get_latest_snapshot().await? else {
         return Ok(None);
     };
@@ -43,15 +56,24 @@ async fn timestamp_snapshot_range(
     // Fast-forward can leave a prefix of old snapshots on disk. Search the
     // same retained history for both bounds, including ties at EARLIEST.
     let ids = manager.retained_ids(earliest.id(), latest.id()).await?;
-    let start_id = manager
-        .earlier_or_equal_in(&ids, start)
-        .await?
-        .map_or(earliest.id() - 1, |snapshot| snapshot.id());
-    let end_id = manager
+    let before = manager.earlier_or_equal_in(&ids, start).await?;
+    let after = manager
         .earlier_or_equal_in(&ids, end)
         .await?
-        .map_or(latest.id(), |snapshot| snapshot.id());
-    Ok(Some((start_id, end_id)))
+        .unwrap_or(latest);
+    if mode == IncrementalScanMode::Diff {
+        // IncrementalDiffStartingScanner.betweenTimestamps uses the earliest
+        // retained state as the baseline once the first snapshot has expired.
+        let before = before.or((earliest.id() != 1).then_some(earliest));
+        return Ok(Some(Window::Diff(Box::new(DiffEndpoints {
+            before,
+            after,
+        }))));
+    }
+    Ok(Some(Window::Ids(
+        before.map_or(earliest.id() - 1, |s| s.id()),
+        after.id(),
+    )))
 }
 
 /// Java AbstractDataTableScan resolves a pair of tags before parsing numeric
@@ -60,7 +82,8 @@ async fn snapshot_or_tag_range(
     table: &Table,
     start: &str,
     end: &str,
-) -> crate::Result<Option<(i64, i64)>> {
+    mode: IncrementalScanMode,
+) -> crate::Result<Option<Window>> {
     let tags = table.tag_manager();
     let invalid = |message| crate::Error::DataInvalid {
         message,
@@ -80,11 +103,34 @@ async fn snapshot_or_tag_range(
                 if to.id() < from.id() {
                     return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
                 }
+                let evolution = table.schema().core_options().data_evolution_enabled();
                 if to.id() == from.id() {
+                    // Java Snapshot.equals ignores legacy logOffsets but
+                    // retains operation and refresh progress.
+                    if evolution
+                        && (!to.has_same_read_metadata(&from)
+                            || to.operation() != from.operation()
+                            || to.refresh_state() != from.refresh_state())
+                    {
+                        return Err(invalid(
+                            "Tags refer to different snapshots with the same ID.".into(),
+                        ));
+                    }
                     return Ok(None);
+                }
+                if evolution {
+                    return Ok(Some(Window::Diff(Box::new(DiffEndpoints {
+                        before: Some(from),
+                        after: to,
+                    }))));
                 }
                 return Err(crate::Error::Unsupported {
                     message: "Incremental diff between tags needs before/after splits. Set incremental-between-tag-to-snapshot=true to read events.".into(),
+                });
+            }
+            if mode == IncrementalScanMode::Diff {
+                return Err(crate::Error::Unsupported {
+                    message: "Unsupported incremental scan mode DIFF for tag event ranges".into(),
                 });
             }
             (from.id(), to.id())
@@ -116,7 +162,7 @@ async fn snapshot_or_tag_range(
     if start_id < earliest - 1 || end_id > latest {
         return Err(invalid(format!("The specified scan snapshotId range [{start_id}, {end_id}] is out of available snapshotId range [{earliest}, {latest}].")));
     }
-    Ok(Some((start_id, end_id)))
+    Ok(Some(Window::Ids(start_id, end_id)))
 }
 
 /// Batch incremental scan mode.
@@ -136,9 +182,9 @@ pub enum IncrementalScanMode {
     /// Resolve to [`Delta`](Self::Delta) when `changelog-producer=none`,
     /// otherwise to [`Changelog`](Self::Changelog).
     Auto,
-    /// Diff before/after snapshot states for PK tables.
+    /// Diff before/after snapshot states. Combined DE plans select changed end rows.
     ///
-    /// Phase 1 supports only `merge-engine=deduplicate`. Planning compares the
+    /// PK Diff supports only `merge-engine=deduplicate`. Planning compares the
     /// full table state at `start_exclusive` vs `end_inclusive` and yields
     /// per-(partition, bucket) [`IncrementalSplit::DiffPair`] units.
     Diff,
@@ -363,6 +409,7 @@ pub struct IncrementalScan<'a> {
     mode: IncrementalScanMode,
     start_exclusive: i64,
     end_inclusive: i64,
+    diff_endpoints: Option<Box<DiffEndpoints>>,
 }
 
 impl<'a> IncrementalScan<'a> {
@@ -382,15 +429,28 @@ impl<'a> IncrementalScan<'a> {
                 .await?
                 .map(|id| Self::new(table, scan, IncrementalScanMode::Delta, id - 1, id)));
         }
+        let mode = options.incremental_event_mode()?;
         let range = if let Some((start, end)) = options.incremental_between()? {
-            snapshot_or_tag_range(table, start, end).await?
+            snapshot_or_tag_range(table, start, end, mode).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
-            timestamp_snapshot_range(&table.snapshot_manager(), start, end).await?
+            timestamp_snapshot_range(&table.snapshot_manager(), start, end, mode).await?
         } else {
             None
         };
-        let mode = options.incremental_event_mode()?;
-        Ok(range.map(|(start, end)| Self::new(table, scan, mode, start, end)))
+        Ok(range.map(|window| match window {
+            Window::Ids(start, end) => Self::new(table, scan, mode, start, end),
+            Window::Diff(endpoints) => {
+                let mut result = Self::new(
+                    table,
+                    scan,
+                    IncrementalScanMode::Diff,
+                    endpoints.before.as_ref().map_or(0, Snapshot::id),
+                    endpoints.after.id(),
+                );
+                result.diff_endpoints = Some(endpoints);
+                result
+            }
+        }))
     }
 
     /// A resolved event range can be empty even when the end ID is known.
@@ -422,6 +482,7 @@ impl<'a> IncrementalScan<'a> {
             scan,
             snapshot_manager,
             mode: mode.resolve(table),
+            diff_endpoints: None,
             start_exclusive,
             end_inclusive,
         }
@@ -462,6 +523,11 @@ impl<'a> IncrementalScan<'a> {
     /// batch. Unlike PK split results, this must retain the snapshot window.
     /// Use [`Self::plan_combined`] to retain aligned scores on the final splits.
     pub fn with_global_index_result(mut self, result: GlobalIndexResult) -> crate::Result<Self> {
+        if self.is_de_diff() {
+            return Err(crate::Error::Unsupported {
+                message: "DE DIFF cannot combine with supplied index results".into(),
+            });
+        }
         if result.is_split_result() {
             return Err(crate::Error::Unsupported {
                 message: "Split-based results require an ordinary batch scan".into(),
@@ -505,9 +571,8 @@ impl<'a> IncrementalScan<'a> {
     /// This is the bridge used by readers which already consume
     /// [`DataSplit`]s. Delta keeps its cross-snapshot packing semantics;
     /// Changelog packs physical changelog files across snapshots while preserving
-    /// every row kind. `Auto` resolves from `changelog-producer`. Diff cannot be
-    /// represented by an ordinary split list because each unit contains a
-    /// before/after pair.
+    /// every row kind. `Auto` resolves from `changelog-producer`. Data Evolution
+    /// Diff returns changed end rows. PK Diff requires before/after split pairs.
     pub async fn plan_combined(&self) -> crate::Result<Plan> {
         let mut stats = ScanStats {
             limit: self.scan.limit_hint(),
@@ -515,6 +580,10 @@ impl<'a> IncrementalScan<'a> {
         };
         let mode = self.mode;
         if mode == IncrementalScanMode::Diff {
+            if self.table.schema().core_options().data_evolution_enabled() {
+                let plan = self.plan_de_diff(&mut stats).await?;
+                return Ok(plan.with_scan_stats(stats));
+            }
             return Err(crate::Error::Unsupported {
                 message: "Combined incremental planning does not support Diff mode; Diff requires before/after split pairs".into(),
             });
@@ -552,11 +621,49 @@ impl<'a> IncrementalScan<'a> {
         self.plan_combined().await
     }
 
+    pub(super) fn is_de_diff(&self) -> bool {
+        self.mode == IncrementalScanMode::Diff
+            && self.table.schema().core_options().data_evolution_enabled()
+    }
+
+    pub(super) async fn plan_de_diff(&self, stats: &mut ScanStats) -> crate::Result<Plan> {
+        // Comparing all fields requires unrestricted access even if the output
+        // projects only one column. A masked field must not leak through row IDs.
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
+        if let Some(endpoints) = &self.diff_endpoints {
+            return self
+                .scan
+                .plan_de_diff(endpoints.before.as_ref(), &endpoints.after, stats)
+                .await;
+        }
+        self.validate_snapshot_range(self.mode).await?;
+        if self.start_exclusive == self.end_inclusive {
+            return Ok(Plan::new(Vec::new()).with_snapshot_id(self.end_inclusive));
+        }
+        let before = self
+            .snapshot_manager
+            .get_snapshot(self.start_exclusive)
+            .await?;
+        let after = self
+            .snapshot_manager
+            .get_snapshot(self.end_inclusive)
+            .await?;
+        self.scan.plan_de_diff(Some(&before), &after, stats).await
+    }
+
     /// Row and file scans share the event sources of the already resolved range.
     pub(super) async fn selected_event_manifest_lists(
         &self,
     ) -> crate::Result<(Snapshot, Vec<(String, Option<i64>)>)> {
         let mode = self.mode;
+        if mode == IncrementalScanMode::Diff {
+            return Err(crate::Error::Unsupported {
+                message: "DIFF selects snapshot rows and has no event manifest list".into(),
+            });
+        }
         // Row positions and shuffled chunks refer to one APPEND-delta row
         // space. Changelog supports Java's file/bucket shard selection only.
         if mode == IncrementalScanMode::Changelog

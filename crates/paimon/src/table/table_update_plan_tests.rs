@@ -80,6 +80,43 @@ fn update_batch(row_id: i64) -> RecordBatch {
 }
 
 #[tokio::test]
+async fn de_diff_can_merge_multiple_row_groups_with_a_small_prefetch_budget() {
+    let table = table("de_diff_prefetch")
+        .await
+        .copy_with_options(std::collections::HashMap::from([
+            ("file.block-size".into(), "16 kb".into()),
+            ("read.batch-size".into(), "64".into()),
+            ("read.parquet.row-group.parallelism".into(), "2".into()),
+            (
+                "read.parquet.row-group.max-inflight-bytes".into(),
+                "1 mb".into(),
+            ),
+        ]));
+    append_values(&table, (0..65536).collect()).await;
+    let builder = table.new_write_builder();
+    let deletes = builder
+        .new_update()
+        .unwrap()
+        .delete_by_row_id([15])
+        .await
+        .unwrap();
+    builder.new_commit().commit(deletes).await.unwrap();
+    let scan = table.new_read_builder().new_incremental_scan(
+        crate::table::IncrementalScanMode::Diff,
+        3,
+        4,
+    );
+    let plan = tokio::time::timeout(std::time::Duration::from_secs(20), scan.plan_combined())
+        .await
+        .expect("DIFF cursors blocked on shared prefetch permits")
+        .unwrap();
+    assert!(
+        plan.splits().is_empty(),
+        "deletes alone produce no end rows"
+    );
+}
+
+#[tokio::test]
 async fn planned_shards_keep_complete_groups_and_snapshot_without_manifest_rescan() {
     use futures::TryStreamExt;
 
