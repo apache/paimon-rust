@@ -2521,12 +2521,10 @@ fn proven_or_search_preserves_buffered_reads_without_tokio() {
         .unwrap();
         assert_eq!(results[0].row_ids().unwrap().row_ids, vec![2]);
     }
-    assert!(executor
-        .kinds
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|kind| kind == "vector-index"));
+    // The filtered task reuses its loaded index for any extra exact search.
+    let kinds = executor.kinds.lock().unwrap();
+    assert!(kinds.iter().any(|kind| kind == "vector-index-filtered"));
+    assert!(!kinds.iter().any(|kind| kind == "vector-index"));
 }
 
 #[test]

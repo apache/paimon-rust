@@ -461,6 +461,7 @@ async fn execute_vector_file_probes(
                     })?
                     .clone(),
                 predicate: predicate.clone(),
+                proven: work.proven,
                 from: row_range_start as u64,
                 to: global_meta.row_range_end as u64,
                 targets,
@@ -697,8 +698,9 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
         let source = source.take();
         let metrics = context.metrics.clone();
         let metric_file = context.metric_file.clone();
+        let proven = filter.proven.clone();
         let task = move || {
-            let rows = reader.visit_batch_vector_search_validated(
+            let mut rows = reader.visit_batch_vector_search_validated(
                 &batch,
                 |_| {
                     source.ok_or_else(|| {
@@ -709,11 +711,36 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                     metrics.check(&metric_file, RawVectorMetric::from_vindex(metadata.metric))
                 },
             )?;
-            Ok((rows, reader))
+            if rows.len() != targets.len() {
+                return Err(crate::table::search_task::invalid(
+                    "Vector index returned wrong query count",
+                ));
+            }
+            if let Some(extra) =
+                post_filter::additional_queries(&batch, &targets, proven.as_ref(), |i, ids| {
+                    rows[i].as_ref().is_some_and(|scores| {
+                        scores.len() as u64 >= ids.len()
+                            && ids.iter().all(|id| scores.contains_key(&id))
+                    })
+                })
+            {
+                let additional = reader.search_loaded_batch(&extra, None)?;
+                if additional.len() != rows.len() {
+                    return Err(crate::table::search_task::invalid(
+                        "Vector index returned wrong query count",
+                    ));
+                }
+                for (hits, more) in rows.iter_mut().zip(additional) {
+                    if let Some(more) = more {
+                        hits.get_or_insert_with(HashMap::new).extend(more);
+                    }
+                }
+            }
+            Ok((rows, reader, targets))
         };
         // Keep the loaded reader between chunks, but release its search permit
         // before awaiting scalar I/O. Each input query belongs to one chunk.
-        let (rows, retained_reader) = if let Some(guard) = first_guard.take() {
+        let (rows, retained_reader, targets) = if let Some(guard) = first_guard.take() {
             execute_global_index_with_guard("vindex post-filter search failed", guard, task).await?
         } else {
             let permit = acquire_process_global_search_permit(filter.concurrency).await?;
@@ -721,11 +748,6 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                 .await?
         };
         reader = retained_reader;
-        if rows.len() != targets.len() {
-            return Err(crate::table::search_task::invalid(
-                "Vector index returned wrong query count",
-            ));
-        }
         let mut candidates = RoaringTreemap::new();
         for scores in rows.iter().flatten() {
             for &id in scores.keys() {
@@ -740,16 +762,14 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                 candidates.insert(global);
             }
         }
-        let matched = if candidates.is_empty() {
-            candidates
-        } else {
-            matching_row_ids_for_filter(
-                &filter.table,
-                &filter.predicate,
-                Some(sorted_row_ids_to_row_ranges(candidates.iter())?),
-            )
-            .await?
-        };
+        let matched = post_filter::matching_candidates(
+            &filter.table,
+            &filter.predicate,
+            filter.from,
+            filter.proven.as_deref(),
+            candidates,
+        )
+        .await?;
         for (scores, target) in rows.into_iter().zip(targets) {
             results.push(scores.map(|mut scores| {
                 scores.retain(|id, _| matched.contains(filter.from + id));
@@ -833,6 +853,7 @@ struct VectorIndexSearchContext {
 }
 
 struct VectorIndexPostFilter {
+    proven: Option<Arc<RoaringTreemap>>,
     table: Table,
     predicate: Predicate,
     from: u64,
@@ -1228,7 +1249,31 @@ async fn evaluate_batch_vector_search_with_executor(
             })
             .collect(),
     );
+    let deletion_vector_start = timing_enabled.then(Instant::now);
+    let deleted_row_index = if core_options.deletion_vectors_enabled() {
+        match evaluation.table {
+            Some(table) => {
+                let ranges = if sources.is_some() {
+                    super::search_scan_split::deleted_row_ranges_for_search_sources(table).await?
+                } else {
+                    deleted_row_ranges_for_data_evolution_dvs(table, index_entries).await?
+                };
+                (!ranges.is_empty()).then(|| RowRangeIndex::create(ranges))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let deletion_vector = deletion_vector_start.map_or(Duration::ZERO, |start| start.elapsed());
+
     let regular_ranges = super::source::exclude_row_ranges(&vector_ranges, &centroid_filter_ranges);
+    // Java only probes scalar index files intersecting live vector rows.
+    // A fully deleted range must not veto a lookup in another range.
+    let regular_ranges = match &deleted_row_index {
+        Some(deleted) => super::source::exclude_row_ranges(&regular_ranges, deleted.ranges()),
+        None => regular_ranges,
+    };
     let before_scalar_filter = (!centroid_filters.is_empty()).then(|| indexed_searches.clone());
     if let Some(filter) = scalar_filter
         .as_ref()
@@ -1267,24 +1312,6 @@ async fn evaluate_batch_vector_search_with_executor(
             None => post_filter_predicate = evaluation.filter.cloned(),
         }
     }
-
-    let deletion_vector_start = timing_enabled.then(Instant::now);
-    let deleted_row_index = if core_options.deletion_vectors_enabled() {
-        match evaluation.table {
-            Some(table) => {
-                let ranges = if sources.is_some() {
-                    super::search_scan_split::deleted_row_ranges_for_search_sources(table).await?
-                } else {
-                    deleted_row_ranges_for_data_evolution_dvs(table, index_entries).await?
-                };
-                (!ranges.is_empty()).then(|| RowRangeIndex::create(ranges))
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-    let deletion_vector = deletion_vector_start.map_or(Duration::ZERO, |start| start.elapsed());
 
     let max_limit = vector_searches
         .iter()
@@ -1354,9 +1381,8 @@ async fn evaluate_batch_vector_search_with_executor(
         let (batch_index_parallelism, range_read_concurrency) =
             vindex_concurrency_limits(&core_options, vector_entries.len(), concurrency)?;
         let range_read_limiter = RangeReadLimiter::new(range_read_concurrency);
-        // Localize once for the batch. The companion searches use the same
-        // index and query constraints as the post-filtered jobs. Top-K merges
-        // duplicate row IDs before ranking, including for remote executors.
+        // Keep the proof with its shard so the worker can skip covered
+        // searches and avoid fetching already confirmed rows.
         let proven_by_shard = if proven.is_empty() {
             Vec::new()
         } else {
@@ -1369,12 +1395,11 @@ async fn evaluate_batch_vector_search_with_executor(
                 .collect::<Vec<_>>();
             localize_shared_include_row_ids(&proven, &ranges)?
         };
-        // Both executors restore work order. Record which MaxSim shards
-        // have an adjacent scalar-only search, even across task windows.
-        let mut paired_shards = Vec::new();
+        let mut proofs = proven_by_shard.into_iter();
         let mut works = vector_search_plans
             .into_iter()
             .map(|(entry, shared_local_filter)| {
+                let proven = proofs.next().flatten().map(Arc::new);
                 let name = entry.index_file.file_name.as_str();
                 let centroid_files: Vec<_> = centroid_files
                     .remove(name)
@@ -1484,6 +1509,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     }
                 }
                 Ok::<_, crate::Error>(VectorIndexWork {
+                    proven,
                     entry: entry.clone(),
                     centroid_files,
                     centroid_filter,
@@ -1496,17 +1522,6 @@ async fn evaluate_batch_vector_search_with_executor(
                     },
                     filter,
                 })
-            })
-            .enumerate()
-            .flat_map(|(index, work)| {
-                let extra = work.as_ref().ok().and_then(|work| {
-                    let hits = proven_by_shard.get(index)?.as_ref()?;
-                    work.proven_search(hits)
-                });
-                if max_sim && extra.is_some() {
-                    paired_shards.push(index);
-                }
-                std::iter::once(work).chain(extra.map(Ok))
             });
         let results = if let Some(executor) = executor {
             let table = evaluation.table.ok_or_else(|| {
@@ -1520,7 +1535,14 @@ async fn evaluate_batch_vector_search_with_executor(
                     let work = work?;
                     metric_files
                         .push(VectorMetricCheck::file_key(&work.entry.index_file).to_owned());
+                    let mut proven = Vec::new();
+                    if let Some(ids) = work.proven {
+                        ids.serialize_into(&mut proven).map_err(|error| {
+                            crate::table::search_task::invalid(error.to_string())
+                        })?;
+                    }
                     let work = VectorIndexTask {
+                        proven,
                         entry: work.entry,
                         centroid_files: work.centroid_files,
                         centroid_filter: work.centroid_filter,
@@ -1589,25 +1611,9 @@ async fn evaluate_batch_vector_search_with_executor(
         };
         index_search = index_search_start.map_or(Duration::ZERO, |start| start.elapsed());
         let merge_start = timing_enabled.then(Instant::now);
-        let mut paired_shards = paired_shards.into_iter().peekable();
-        let mut results = results.into_iter();
-        let mut shard = 0;
-        while let Some((mut per_entry, entry_timing)) = results.next() {
+        for (per_entry, entry_timing) in results {
             permit_wait = permit_wait.saturating_add(entry_timing.permit_wait);
             file_reader_open = file_reader_open.saturating_add(entry_timing.file_reader_open);
-            if paired_shards.next_if_eq(&shard).is_some() {
-                let (extra, timing) = results.next().ok_or_else(|| {
-                    crate::table::search_task::invalid("Missing companion vector search result")
-                })?;
-                permit_wait = permit_wait.saturating_add(timing.permit_wait);
-                file_reader_open = file_reader_open.saturating_add(timing.file_reader_open);
-                // Match Java VectorSearchPostFilter: trim each token within
-                // its shard before taking the union for MaxSim reranking.
-                for (hits, additional) in per_entry.iter_mut().zip(extra) {
-                    *hits = hits.or(&additional).top_k(index_search_limit);
-                }
-            }
-            shard += 1;
             for (merged, mut result) in merged.iter_mut().zip(per_entry) {
                 merged.row_ids.append(&mut result.row_ids);
                 merged.scores.append(&mut result.scores);
@@ -1854,6 +1860,8 @@ pub(super) async fn scalar_unindexed_ranges(
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(Vec::new());
     };
+    // Coverage and execution must agree on compatible readers and budgets.
+    let scanner = scanner.for_vector_ranges(&data_ranges);
     if !scanner.has_partial_leaf_coverage(filter, search_mode, evaluation.next_row_id, &data_ranges)
     {
         return Ok(Vec::new());
@@ -3970,6 +3978,8 @@ impl TaskVectorQueries {
 }
 #[derive(Serialize, Deserialize)]
 struct VectorIndexTask {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proven: Vec<u8>,
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
@@ -3983,6 +3993,7 @@ struct VectorIndexTask {
     top_ks: Vec<usize>,
 }
 struct VectorIndexWork {
+    proven: Option<Arc<RoaringTreemap>>,
     entry: IndexManifestEntry,
     centroid_files: Vec<IndexManifestEntry>,
     centroid_filter: Option<centroid::ScalarWork>,
@@ -3990,37 +4001,6 @@ struct VectorIndexWork {
     resolved: crate::spec::VectorIndexOptions,
     filter: Option<Predicate>,
     top_ks: Vec<usize>,
-}
-
-impl VectorIndexWork {
-    fn proven_search(&self, hits: &RoaringTreemap) -> Option<Self> {
-        self.filter.as_ref()?;
-        let mut queries = self.queries.clone();
-        let shared =
-            shared_batch_include_row_ids(&queries).map(|include| Arc::new(include.as_ref() & hits));
-        let mut unrestricted = None;
-        let mut any = false;
-        for query in &mut queries {
-            let selected = match (&shared, query.effective_include_row_ids()) {
-                (Some(rows), _) => Arc::clone(rows),
-                (None, Some(include)) => Arc::new(include & hits),
-                (None, None) => {
-                    Arc::clone(unrestricted.get_or_insert_with(|| Arc::new(hits.clone())))
-                }
-            };
-            any |= !selected.is_empty();
-            query.set_shared_include_row_ids(selected);
-        }
-        any.then(|| Self {
-            entry: self.entry.clone(),
-            centroid_files: self.centroid_files.clone(),
-            centroid_filter: None,
-            queries,
-            resolved: self.resolved.clone(),
-            filter: None,
-            top_ks: Vec::new(),
-        })
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4148,6 +4128,15 @@ pub(super) async fn execute_search_task(
             let (results, _) = centroid::execute_work(
                 evaluation,
                 VectorIndexWork {
+                    proven: if work.proven.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(
+                            RoaringTreemap::deserialize_from(work.proven.as_slice()).map_err(
+                                |error| crate::table::search_task::invalid(error.to_string()),
+                            )?,
+                        ))
+                    },
                     entry: work.entry,
                     centroid_files: work.centroid_files,
                     centroid_filter: work.centroid_filter,

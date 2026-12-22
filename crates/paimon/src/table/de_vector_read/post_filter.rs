@@ -19,6 +19,65 @@ use super::{intersect_sorted_ranges, scalar_row_ids, GlobalIndexScanner, Predica
 use crate::spec::{DataType, PredicateOperator};
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{
+    matching_row_ids_for_filter, shared_batch_include_row_ids, sorted_row_ids_to_row_ranges, Table,
+    VectorSearch,
+};
+
+/// Only search the exact subset when at least one query missed an eligible
+/// row. Share the bitmap across the batch whenever the query constraints allow.
+pub(super) fn additional_queries(
+    queries: &[VectorSearch],
+    targets: &[usize],
+    proven: Option<&Arc<RoaringTreemap>>,
+    covered: impl Fn(usize, &RoaringTreemap) -> bool,
+) -> Option<Vec<VectorSearch>> {
+    let hits = proven?;
+    let shared = shared_batch_include_row_ids(queries)
+        .map(|include| Arc::new(include.as_ref() & hits.as_ref()));
+    let mut needed = false;
+    let mut extra = queries.to_vec();
+    for (i, query) in extra.iter_mut().enumerate() {
+        let selected = match (&shared, query.effective_include_row_ids()) {
+            (Some(rows), _) => Arc::clone(rows),
+            (None, Some(include)) => Arc::new(include & hits.as_ref()),
+            (None, None) => Arc::clone(hits),
+        };
+        needed |= !selected.is_empty() && !covered(i, &selected);
+        query.limit = targets[i];
+        query.set_shared_include_row_ids(selected);
+    }
+    needed.then_some(extra)
+}
+
+/// Candidates use global row IDs. Proofs are local to the indexed range.
+pub(super) async fn matching_candidates(
+    table: &Table,
+    predicate: &Predicate,
+    from: u64,
+    proven: Option<&RoaringTreemap>,
+    candidates: RoaringTreemap,
+) -> crate::Result<RoaringTreemap> {
+    let mut matched = RoaringTreemap::new();
+    let unknown = candidates.iter().filter(|&id| {
+        if proven.is_some_and(|hits| {
+            id.checked_sub(from)
+                .is_some_and(|local| hits.contains(local))
+        }) {
+            matched.insert(id);
+            false
+        } else {
+            true
+        }
+    });
+    let ranges = sorted_row_ids_to_row_ranges(unknown)?;
+    if !ranges.is_empty() {
+        matched |= matching_row_ids_for_filter(table, predicate, Some(ranges)).await?;
+    }
+    Ok(matched)
+}
 
 fn contains_or(predicate: &Predicate) -> bool {
     match predicate {
@@ -373,6 +432,30 @@ pub(super) fn batch_size(candidate_limit: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_exact_search_only_when_every_query_covers_its_eligible_hits() {
+        let hits = Arc::new([2, 5].into_iter().collect::<RoaringTreemap>());
+        let mut query = VectorSearch::new(vec![0.0, 1.0], 10, "embedding".into()).unwrap();
+        query.set_shared_include_row_ids(Arc::new([2].into_iter().collect()));
+        let queries = [query.clone(), query];
+        let covered = additional_queries(&queries, &[1, 1], Some(&hits), |_, ids| {
+            ids.len() == 1 && ids.contains(2)
+        });
+        assert!(covered.is_none());
+        let extra = additional_queries(&queries, &[1, 1], Some(&hits), |i, _| i == 0).unwrap();
+        for query in extra {
+            assert_eq!(query.limit, 1);
+            assert_eq!(
+                query
+                    .effective_include_row_ids()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+    }
 
     #[test]
     fn batches_bound_candidate_maps_without_reducing_query_limits() {

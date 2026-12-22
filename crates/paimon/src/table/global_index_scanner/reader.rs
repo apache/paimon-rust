@@ -466,32 +466,33 @@ impl GlobalIndexScanner {
         let mut bitmap_valid = true;
         // Each Java OffsetGlobalIndexReader has its own budget. Files
         // covering the same row range still share a single limit.
-        let mut bitmap_sizes = std::collections::HashMap::new();
+        let mut sizes = std::collections::HashMap::new();
 
         for (entry, selected) in entries.iter().zip(selected) {
             if !selected {
                 continue;
             }
-            match entry.index_type {
+            let (total, valid, btree) = match entry.index_type {
                 GlobalIndexFileKind::BTree => {
                     plan.selected_btree += 1;
-                    btree_valid &= add_file_size(&mut btree_total, entry.file_size);
+                    (&mut btree_total, &mut btree_valid, true)
                 }
                 GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => {
                     plan.selected_bitmap += 1;
-                    if self.vector_filter {
-                        let size = bitmap_sizes
-                            .entry((entry.row_range_start, entry.row_range_end))
-                            .or_default();
-                        bitmap_valid &= add_file_size(size, entry.file_size);
-                        bitmap_total = bitmap_total.max(*size);
-                    } else {
-                        bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
-                    }
+                    (&mut bitmap_total, &mut bitmap_valid, false)
                 }
                 GlobalIndexFileKind::FM
                 | GlobalIndexFileKind::RTree
-                | GlobalIndexFileKind::FullText => {}
+                | GlobalIndexFileKind::FullText => continue,
+            };
+            if self.vector_filter {
+                let size = sizes
+                    .entry((btree, entry.row_range_start, entry.row_range_end))
+                    .or_default();
+                *valid &= add_file_size(size, entry.file_size);
+                *total = (*total).max(*size);
+            } else {
+                *valid &= add_file_size(total, entry.file_size);
             }
         }
 
