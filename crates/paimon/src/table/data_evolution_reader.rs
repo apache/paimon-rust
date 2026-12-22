@@ -26,7 +26,6 @@ use super::data_file_reader::{
     DataFileReadTiming, DataFileReader,
 };
 use super::read_limit::take_limited_batch;
-use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::FilePredicates;
 use crate::arrow::format::MosaicPrefetchOptions;
 use crate::arrow::ReadBudget;
@@ -179,7 +178,7 @@ pub(super) fn read_blob_compaction(
         Some(batch_size),
         file_io,
         true,
-        DEFAULT_BLOB_READ_PARALLELISM,
+        BlobReadLimiter::new(),
         true,
         None,
     )
@@ -216,7 +215,6 @@ pub(crate) struct DataEvolutionReader {
     blob_view_resolve_enabled: bool,
     blob_view_catalog: Option<BlobViewCatalog>,
     blob_read_limiter: BlobReadLimiter,
-    blob_parallelism: usize,
     batch_size: Option<usize>,
     limit: Option<usize>,
     parquet_read_budget: Option<Arc<ReadBudget>>,
@@ -301,7 +299,6 @@ impl DataEvolutionReader {
             blob_view_resolve_enabled,
             blob_view_catalog,
             blob_read_limiter: BlobReadLimiter::new(),
-            blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
             batch_size: None,
             limit: None,
             parquet_read_budget: None,
@@ -321,10 +318,8 @@ impl DataEvolutionReader {
         self
     }
 
-    pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
-        debug_assert!(blob_parallelism > 0);
-        self.blob_read_limiter = BlobReadLimiter::with_parallelism(blob_parallelism);
-        self.blob_parallelism = blob_parallelism;
+    pub(super) fn with_blob_read_limiter(mut self, limiter: BlobReadLimiter) -> Self {
+        self.blob_read_limiter = limiter;
         self
     }
 
@@ -591,7 +586,7 @@ impl DataEvolutionReader {
             )
             .with_partition_fields(self.partition_fields.clone())
             .with_batch_size(batch_size)
-            .with_blob_parallelism(self.blob_parallelism)
+            .with_blob_parallelism(self.blob_read_limiter.parallelism())
             .with_parquet_read_budget(self.parquet_read_budget.clone())
             .with_table_options(Arc::clone(&self.table_options))
             .with_mosaic_prefetch(self.mosaic_prefetch)
@@ -1071,6 +1066,7 @@ impl DataEvolutionReader {
             None,
         )?
         .with_partition_fields(self.partition_fields.clone())
+        .with_blob_read_limiter(self.blob_read_limiter.clone())
         .with_batch_size(self.batch_size)
         .with_parquet_read_budget(self.parquet_read_budget.clone())
         .with_table_options(Arc::clone(&self.table_options))
@@ -1274,7 +1270,7 @@ impl DataEvolutionReader {
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
         let blob_as_descriptor = self.blob_as_descriptor;
-        let blob_parallelism = self.blob_parallelism;
+        let blob_read_limiter = self.blob_read_limiter.clone();
         let batch_size = self.effective_batch_size();
         let parquet_read_budget = self.parquet_read_budget.clone();
         let table_options = Arc::clone(&self.table_options);
@@ -1359,7 +1355,7 @@ impl DataEvolutionReader {
                             table_fields.clone(),
                             batch_size,
                             blob_as_descriptor,
-                            blob_parallelism,
+                            blob_read_limiter.clone(),
                             source_parquet_read_budget.clone(),
                             Arc::clone(&table_options),
                             nested_enabled,
@@ -2101,7 +2097,7 @@ fn open_source_stream(
     table_fields: Vec<DataField>,
     batch_size: Option<usize>,
     blob_as_descriptor: bool,
-    blob_parallelism: usize,
+    blob_read_limiter: BlobReadLimiter,
     parquet_read_budget: Option<Arc<ReadBudget>>,
     table_options: Arc<HashMap<String, String>>,
     nested_field_enabled: bool,
@@ -2141,7 +2137,7 @@ fn open_source_stream(
                 batch_size,
                 file_io,
                 blob_as_descriptor,
-                blob_parallelism,
+                blob_read_limiter,
                 CoreOptions::new(&table_options).blob_read_verify_crc()?,
                 anchor_deletion_vector.cloned(),
             );
@@ -2160,7 +2156,7 @@ fn open_source_stream(
     )
     .with_batch_size(batch_size)
     .with_blob_as_descriptor(blob_as_descriptor)
-    .with_blob_parallelism(blob_parallelism)
+    .with_blob_parallelism(blob_read_limiter.parallelism())
     .with_parquet_read_budget(parquet_read_budget)
     .with_table_options(table_options)
     .with_nested_field_enabled(nested_field_enabled)

@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::blob_resolver::BlobReadLimiter;
 use super::data_evolution_reader::{BlobViewCatalog, BlobViewResolver, DataEvolutionReader};
 use super::data_file_reader::{DataFileReadTiming, DataFileReader};
+use super::dedicated_format_file_writer::is_blob_or_video_file_name;
 use super::format_table_read::FormatTableRead;
 use super::incremental_scan::{IncrementalPlan, IncrementalScanMode, IncrementalSplit};
 use super::kv_file_reader::{KeyValueFileReader, KeyValueReadConfig};
 use super::object_table_read::ObjectTableRead;
-use super::read_builder::{projected_read_field_ids_from_fields, split_scan_predicates};
+use super::read_builder::{projected_read_field_ids_with_predicates, split_scan_predicates};
 use super::{ArrowRecordBatchStream, Table};
 use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::MosaicPrefetchOptions;
@@ -261,7 +263,8 @@ impl<'a> TableRead<'a> {
         })
     }
 
-    /// Set the maximum number of concurrent BLOB range reads for this read.
+    /// Set the maximum number of concurrent BLOB range reads across split workers.
+    /// Workers divide this limit evenly, so some capacity may remain unused.
     pub fn with_blob_parallelism(self, blob_parallelism: usize) -> crate::Result<Self> {
         if blob_parallelism == 0 {
             return Err(crate::Error::DataInvalid {
@@ -573,9 +576,70 @@ struct PaimonTableRead<'a> {
     parquet_read_budget: Option<Arc<ReadBudget>>,
     resources: Option<ResourceContext>,
     data_file_read_timing: Option<Arc<DataFileReadTiming>>,
-    blob_parallelism: usize,
+    blob_parallelism: Option<usize>,
+    shared_blob_limiter: Option<BlobReadLimiter>,
     limit: Option<usize>,
     update_read: bool,
+}
+
+// The default is per worker. An explicit limit applies to the entire read,
+// including when it happens to equal the default.
+fn blob_reads_per_worker(configured: Option<usize>, workers: usize) -> usize {
+    match configured {
+        Some(limit) => (limit.min(MAX_TOTAL_BLOB_READS) / workers).max(1),
+        None => (MAX_TOTAL_BLOB_READS / workers).clamp(1, DEFAULT_BLOB_READ_PARALLELISM),
+    }
+}
+
+// A projected BLOB can be entirely absent from these splits. Conversely, a
+// reused scan plan can include dedicated files for other BLOB columns.
+fn may_read_blob_ranges(
+    table: &Table,
+    splits: &[DataSplit],
+    fields: &std::collections::HashSet<String>,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let schema = table.schema();
+    let options = schema.core_options();
+    // PK readers resolve descriptors after merging. Only Data Evolution
+    // separates ordinary managed BLOBs from inline descriptors.
+    if !options.blob_as_descriptor()
+        && (!options.data_evolution_enabled() || !schema.primary_keys().is_empty())
+    {
+        return true;
+    }
+    let inline = options.blob_descriptor_fields();
+    let resolve_inline = !options.blob_as_descriptor() && !fields.is_disjoint(&inline);
+    splits.iter().flat_map(DataSplit::data_files).any(|file| {
+        let dedicated = is_blob_or_video_file_name(&file.file_name)
+            || file
+                .external_path
+                .as_deref()
+                .is_some_and(is_blob_or_video_file_name);
+        if !dedicated && !resolve_inline {
+            return false;
+        }
+        let Some(columns) = &file.write_cols else {
+            return true;
+        };
+        let needed = |name: &str| fields.contains(name) && (dedicated || inline.contains(name));
+        if file.schema_id == schema.id() {
+            return columns.iter().any(|name| needed(name));
+        }
+        // write_cols uses historical names. Never skip a possible request
+        // when the file schema is unavailable or a path cannot be resolved.
+        let Some(source) = table.schema_manager().cached_schema(file.schema_id) else {
+            return true;
+        };
+        super::data_evolution_reader::resolve_field_ids(file, source.fields()).map_or(true, |ids| {
+            schema
+                .fields()
+                .iter()
+                .any(|field| ids.contains(&field.id()) && needed(field.name()))
+        })
+    })
 }
 
 fn execution_parallelism(
@@ -612,7 +676,8 @@ impl<'a> PaimonTableRead<'a> {
             parquet_read_budget: None,
             resources: None,
             data_file_read_timing: None,
-            blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
+            blob_parallelism: None,
+            shared_blob_limiter: None,
             limit: None,
             update_read: false,
         }
@@ -657,27 +722,39 @@ impl<'a> PaimonTableRead<'a> {
         let operands = super::query_auth::leaf_names(&self.data_predicates);
         // Captured masks and row policies may introduce hidden BLOB operands.
         if grant.is_none() && (!blob_fields.is_empty() || !views.is_empty()) {
-            // Resolve projection aliases by field ID before comparing names.
-            let projected_ids = projected_read_field_ids_from_fields(&self.read_type);
-            let projected_names: std::collections::HashSet<_> = schema
-                .fields()
-                .iter()
-                .filter(|field| projected_ids.contains(&field.id()))
-                .map(DataField::name)
-                .collect();
-            blob_fields
-                .retain(|name| projected_names.contains(name.as_str()) || operands.contains(name));
+            // A predicate can use an alias while the residual reader resolves
+            // its table index. Use the same field IDs as split planning.
+            if let Some(ids) = projected_read_field_ids_with_predicates(
+                Some(&self.read_type),
+                &self.data_predicates,
+                schema.fields(),
+            ) {
+                let names: std::collections::HashSet<_> = schema
+                    .fields()
+                    .iter()
+                    .filter(|field| ids.contains(&field.id()))
+                    .map(DataField::name)
+                    .collect();
+                blob_fields.retain(|name| names.contains(name.as_str()) || operands.contains(name));
+            }
         }
         if !self.table.has_blob_view_catalog() || !options.blob_view_resolve_enabled() {
             blob_fields.retain(|name| !views.contains(name));
         }
         // View descriptors still require upstream resolution in descriptor mode.
-        let resolves_blob = if options.blob_as_descriptor() {
-            !blob_fields.is_disjoint(&views)
-        } else {
-            !blob_fields.is_empty()
-        };
+        let resolves_views = !blob_fields.is_disjoint(&views);
         let resolves_blob_payload = !options.blob_as_descriptor() && !blob_fields.is_empty();
+        let resolves_blob = resolves_views || resolves_blob_payload;
+        // Reserve at least one request slot per worker for projected BLOB
+        // ranges before assigning workers to splits and independent files.
+        let parallelism = match self.blob_parallelism {
+            Some(limit)
+                if resolves_views || may_read_blob_ranges(self.table, &splits, &blob_fields) =>
+            {
+                parallelism.min(limit).min(MAX_TOTAL_BLOB_READS)
+            }
+            _ => parallelism,
+        };
         let parallelism = execution_parallelism(
             parallelism,
             self.limit,
@@ -731,10 +808,7 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             budget
         };
-        let blob_parallelism = self
-            .blob_parallelism
-            .min((MAX_TOTAL_BLOB_READS / workers).max(1));
-        let factory = self.execution_factory(include_row_kind, budget, blob_parallelism);
+        let factory = self.execution_factory(include_row_kind, budget, workers);
         Ok(match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
                 groups,
@@ -758,7 +832,7 @@ impl<'a> PaimonTableRead<'a> {
         &self,
         include_row_kind: bool,
         budget: Arc<ReadBudget>,
-        blob_parallelism: usize,
+        workers: usize,
     ) -> super::read_execution::SplitReader {
         // The returned streams own their table/configuration; neither this
         // TableRead nor its caller needs to outlive asynchronous execution.
@@ -769,6 +843,14 @@ impl<'a> PaimonTableRead<'a> {
         let row_filter_factory = self.row_filter_factory.clone();
         let data_file_read_timing = self.data_file_read_timing.clone();
         let update_read = self.update_read;
+        let blob_parallelism = blob_reads_per_worker(self.blob_parallelism, workers);
+        // Readers can open indexes even without a projected BLOB. When the
+        // workers outnumber request slots, they must borrow slots on demand.
+        let shared_blob_limiter = self
+            .blob_parallelism
+            .map(|limit| limit.min(MAX_TOTAL_BLOB_READS))
+            .filter(|&limit| workers > limit)
+            .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
         Arc::new(move |splits, limit| {
             let read = PaimonTableRead {
                 table: &table,
@@ -780,7 +862,8 @@ impl<'a> PaimonTableRead<'a> {
                 // The shared budget already carries this read's resources.
                 resources: None,
                 data_file_read_timing: data_file_read_timing.clone(),
-                blob_parallelism,
+                blob_parallelism: Some(blob_parallelism),
+                shared_blob_limiter: shared_blob_limiter.clone(),
                 limit,
                 update_read,
             };
@@ -866,8 +949,13 @@ impl<'a> PaimonTableRead<'a> {
     }
 
     fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
-        self.blob_parallelism = blob_parallelism;
+        self.blob_parallelism = Some(blob_parallelism);
         self
+    }
+
+    fn blob_parallelism(&self) -> usize {
+        self.blob_parallelism
+            .unwrap_or(DEFAULT_BLOB_READ_PARALLELISM)
     }
 
     fn parquet_read_budget(&self) -> crate::Result<Arc<ReadBudget>> {
@@ -1027,6 +1115,7 @@ impl<'a> PaimonTableRead<'a> {
         let resources = self.resources.clone();
         let data_file_read_timing = self.data_file_read_timing.clone();
         let blob_parallelism = self.blob_parallelism;
+        let shared_blob_limiter = self.shared_blob_limiter.clone();
         let limit = self.limit;
         let update_read = self.update_read;
         Ok(Box::pin(async_stream::try_stream! {
@@ -1043,6 +1132,7 @@ impl<'a> PaimonTableRead<'a> {
                     resources: resources.clone(),
                     data_file_read_timing: data_file_read_timing.clone(),
                     blob_parallelism,
+                    shared_blob_limiter: shared_blob_limiter.clone(),
                     limit: remaining,
                     update_read,
                 };
@@ -1155,7 +1245,7 @@ impl<'a> PaimonTableRead<'a> {
         let data_predicates = self.data_predicates.clone();
         let partition_predicate = self.partition_predicate.clone();
         let parquet_read_budget = self.parquet_read_budget()?;
-        let blob_parallelism = self.blob_parallelism;
+        let blob_parallelism = self.blob_parallelism();
         if pairs.is_empty() {
             return Ok(Box::pin(stream::empty()));
         }
@@ -1751,7 +1841,7 @@ impl<'a> PaimonTableRead<'a> {
                 BlobViewResolver::new(
                     catalog,
                     core_options.blob_as_descriptor(),
-                    self.blob_parallelism,
+                    self.blob_parallelism(),
                 )
             })
         } else {
@@ -1841,7 +1931,7 @@ impl<'a> PaimonTableRead<'a> {
                 stream,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 self.limit,
             ),
             None => resolve_primary_key_blob_stream(
@@ -1849,7 +1939,7 @@ impl<'a> PaimonTableRead<'a> {
                 &self.read_type,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 None,
             ),
         })
@@ -1919,7 +2009,7 @@ impl<'a> PaimonTableRead<'a> {
                 stream,
                 core_options,
                 self.table.file_io.clone(),
-                self.blob_parallelism,
+                self.blob_parallelism(),
                 self.limit,
             ));
         }
@@ -1930,7 +2020,7 @@ impl<'a> PaimonTableRead<'a> {
             self.read_type(),
             core_options,
             self.table.file_io.clone(),
-            self.blob_parallelism,
+            self.blob_parallelism(),
             self.limit,
         ))
     }
@@ -2057,7 +2147,11 @@ impl<'a> PaimonTableRead<'a> {
         .with_partition_fields(self.table.schema().partition_fields())
         .with_batch_size(Some(core_options.read_batch_size()?))
         .with_limit(self.limit)
-        .with_blob_parallelism(self.blob_parallelism)
+        .with_blob_read_limiter(
+            self.shared_blob_limiter
+                .clone()
+                .unwrap_or_else(|| BlobReadLimiter::with_parallelism(self.blob_parallelism())),
+        )
         .with_parquet_read_budget(Some(self.parquet_read_budget()?))
         .with_table_options(self.table.schema().options().clone())
         .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?)
@@ -2085,7 +2179,7 @@ impl<'a> PaimonTableRead<'a> {
         .with_blob_as_descriptor(core_options.blob_as_descriptor())
         .with_file_index_read_enabled(core_options.file_index_read_enabled())
         .with_batch_size(Some(core_options.read_batch_size()?))
-        .with_blob_parallelism(self.blob_parallelism)
+        .with_blob_parallelism(self.blob_parallelism())
         .with_parquet_read_budget(Some(self.parquet_read_budget()?))
         .with_table_options(self.table.schema().options().clone())
         .with_mosaic_prefetch(configured_mosaic_prefetch(self.table)?)
@@ -2924,6 +3018,65 @@ fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_blob_limit_is_divided_even_when_it_matches_the_default() {
+        assert_eq!(
+            blob_reads_per_worker(None, 4),
+            DEFAULT_BLOB_READ_PARALLELISM
+        );
+        assert_eq!(
+            blob_reads_per_worker(Some(DEFAULT_BLOB_READ_PARALLELISM), 4),
+            DEFAULT_BLOB_READ_PARALLELISM / 4
+        );
+        assert_eq!(blob_reads_per_worker(Some(5), 2), 2);
+        assert_eq!(blob_reads_per_worker(Some(5), 1), 5);
+        assert_eq!(
+            blob_reads_per_worker(Some(128), 4),
+            MAX_TOTAL_BLOB_READS / 4
+        );
+        assert_eq!(blob_reads_per_worker(None, 32), MAX_TOTAL_BLOB_READS / 32);
+    }
+
+    #[test]
+    fn blob_range_limit_follows_historical_field_ids() {
+        // Imported schemas can reuse a historical column name for another ID.
+        let schema = |id, first, second| {
+            let blob = DataType::Blob(crate::spec::BlobType::new());
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column(first, blob.clone())
+                .column(second, blob)
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .option("blob-as-descriptor", "true")
+                .build()
+                .unwrap();
+            TableSchema::new(id, &schema)
+        };
+        let old = schema(0, "original", "other");
+        let current = schema(1, "renamed", "original");
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "blob_ranges"),
+            "memory:/blob_ranges".into(),
+            current,
+            None,
+        );
+        let mut data = file("data.blob", 0, None);
+        data.write_cols = Some(vec!["original".into()]);
+        let splits = [split(vec![data], false)];
+        let other = ["original".to_string()].into();
+        // Without a cached schema we cannot rule out a rename.
+        assert!(may_read_blob_ranges(&table, &splits, &other));
+        table.schema_manager().cache_resolved_schema(old);
+        assert!(!may_read_blob_ranges(&table, &splits, &other));
+        assert!(may_read_blob_ranges(
+            &table,
+            &splits,
+            &["renamed".to_string()].into()
+        ));
+    }
 
     #[test]
     fn split_execution_worker_policy_limits_speculation() {
