@@ -28,6 +28,12 @@ use futures::TryStreamExt;
 use std::sync::Arc;
 
 pub(super) fn schema(table: &Table, binlog: bool) -> Result<(Vec<DataField>, SchemaRef)> {
+    // Reject event windows before the audit planner merges versions of a key.
+    if binlog && table.schema().core_options().has_incremental_scan() {
+        return Err(crate::Error::Unsupported {
+            message: "Streaming binlog update pairs require a changelog reader".into(),
+        });
+    }
     let mut fields = AuditLogTable::new(table.clone()).fields()?;
     if binlog {
         wrap_data_fields(&mut fields)?;

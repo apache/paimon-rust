@@ -192,6 +192,44 @@ def test_log_system_read_skips_unprojected_blob(tmp_path, name):
         assert pa.Table.from_batches(filtered).column(0).to_pylist() == [1]
 
 
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_system_read_respects_selected_bucket(tmp_path, name):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT PRIMARY KEY) WITH ('bucket' = '1')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    for bucket, count in [(1, 0), (0, 1)]:
+        selected = table.copy({"scan.bucket": str(bucket)})
+        assert selected.new_system_read(name).read().num_rows == count
+        ctx.sql(f"SET 'paimon.scan.bucket' = '{bucket}'")
+        result = ctx.sql(f'SELECT id FROM paimon.default."t${name}"')
+        assert sum(batch.num_rows for batch in result) == count
+
+
+def test_log_system_read_rejects_first_row_incremental_binlog(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT PRIMARY KEY, v STRING)
+        WITH ('bucket' = '1', 'merge-engine' = 'first-row', 'write-only' = 'true')""")
+    for value in ("a", "b"):
+        ctx.sql(f"INSERT INTO paimon.default.t VALUES (1, '{value}')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    assert table.new_system_read("binlog").read().column("v").to_pylist() == [["a"]]
+    for window in ("0,2", "1,2"):
+        selected = table.copy({"incremental-between": window, "incremental-between-scan-mode": "delta"})
+        with pytest.raises(NotImplementedError, match="changelog reader"):
+            selected.new_system_read("binlog").read()
+    events = table.copy({"incremental-between": "0,2", "incremental-between-scan-mode": "delta"})
+    assert sorted(events.new_system_read("audit_log").read().column("v").to_pylist()) == ["a", "b"]
+    ctx.sql("SET 'paimon.incremental-between' = '0,2'")
+    ctx.sql("SET 'paimon.incremental-between-scan-mode' = 'delta'")
+    result = ctx.sql('SELECT v FROM paimon.default."t$audit_log"')
+    assert sorted(pa.Table.from_batches(result).column("v").to_pylist()) == ["a", "b"]
+    with pytest.raises(ValueError, match="changelog reader"):
+        ctx.sql('SELECT v FROM paimon.default."t$binlog"')
+
+
 def test_log_system_read_keeps_null_elements_and_sequence(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

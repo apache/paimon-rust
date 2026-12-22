@@ -55,8 +55,18 @@ impl<'a> AuditLogScan<'a> {
                 message: "Format tables do not support audit log batch scan".to_string(),
             });
         };
-        let mut plan = self.scan.plan().await?;
         let options = inner.table.schema().core_options();
+        // Full-file scans normally ignore scan.bucket for maintenance. Audit
+        // reads still need the user's bucket selection while retaining L0.
+        let mut plan = match options.scan_bucket()? {
+            Some(bucket) => self.scan.clone().with_bucket(bucket)?.plan().await?,
+            None => self.scan.plan().await?,
+        };
+        // Incremental splits already describe physical events. Regrouping by
+        // key would collapse versions and lose the streaming marker.
+        if plan.splits().iter().all(DataSplit::is_streaming) {
+            return Ok(plan);
+        }
         let engine = options.merge_engine()?;
         // Ordinary first-row and DV scans pack files without a key merge. Audit
         // reads need the existing merge-tree planner to retain overlapping versions.
