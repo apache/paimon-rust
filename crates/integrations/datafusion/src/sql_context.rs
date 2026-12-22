@@ -174,6 +174,7 @@ impl SQLContextBuilder {
             .with_config(crate::lateral_vector_search::session_config())
             .with_default_features()
             .with_spark_features()
+            .with_analyzer_rule(Arc::new(crate::catalog::ViewColumnMetadata))
             .with_analyzer_rule(Arc::new(crate::approx_percentile::ValidateParameters))
             .with_analyzer_rule(Arc::new(crate::geospatial::GeoListValues))
             .with_type_planner(Arc::new(crate::geospatial::GeoTypePlanner))
@@ -5695,7 +5696,15 @@ mod tests {
     #[async_trait]
     impl Catalog for MockCatalog {
         async fn list_databases(&self) -> paimon::Result<Vec<String>> {
-            Ok(vec![])
+            Ok(self
+                .views
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| id.database().to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect())
         }
         async fn create_database(
             &self,
@@ -8114,6 +8123,68 @@ mod tests {
         assert!(error
             .to_string()
             .contains("view column list has 2 columns but query produces 1 columns"));
+    }
+
+    #[tokio::test]
+    async fn information_schema_columns_uses_declared_view_fields() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        add_bigint_view(&catalog, "other", "missing_source", "SELECT * FROM missing");
+        let ctx = make_sql_context(catalog).await;
+        let batches = ctx
+            .sql(
+                "SELECT table_name, column_name FROM paimon.information_schema.columns \
+                 WHERE table_schema IN ('default', 'other') ORDER BY table_name",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+----------------+-------------+",
+                "| table_name     | column_name |",
+                "+----------------+-------------+",
+                "| answer_view    | answer      |",
+                "| missing_source | answer      |",
+                "| stale          | answer      |",
+                "+----------------+-------------+",
+            ],
+            &batches
+        );
+
+        // The ordinary view in the same plan must still execute its definition.
+        let batches = ctx
+            .sql(
+                "SELECT v.answer FROM information_schema.columns c \
+                 CROSS JOIN paimon.default.answer_view v \
+                 WHERE c.table_schema = 'default' AND c.table_name = 'answer_view'",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 42     |",
+                "+--------+"
+            ],
+            &batches
+        );
+
+        let err = ctx
+            .sql("SELECT * FROM paimon.other.stale")
+            .await
+            .expect_err("direct reads must still validate the view");
+        assert!(err
+            .to_string()
+            .contains("declares 1 fields but its query returns 2"));
     }
 
     #[tokio::test]

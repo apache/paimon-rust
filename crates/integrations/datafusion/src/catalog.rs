@@ -44,6 +44,9 @@ use crate::system_tables;
 use crate::table::{ObjectTableProvider, PaimonTableProvider};
 use crate::{BlobReaderRegistry, DynamicOptions};
 
+mod columns;
+pub(crate) use columns::ViewColumnMetadata;
+
 pub(crate) type SessionStateProvider = Arc<dyn Fn() -> Option<SessionState> + Send + Sync>;
 
 /// Engine registry shared between the catalog provider and its schema
@@ -382,6 +385,7 @@ pub fn register_catalog_table_engine(
 /// [`register_catalog_table_engine`]. A plain `SessionContext` querying Paimon
 /// tables directly must install it with
 /// `ctx.register_relation_planner(Arc::new(PaimonRelationPlanner::new()))`.
+#[derive(Clone)]
 pub struct PaimonCatalogProvider {
     catalog_name: Option<String>,
     /// Reference to the Paimon catalog.
@@ -398,6 +402,7 @@ pub struct PaimonCatalogProvider {
     temp_tables: Arc<RwLock<HashMap<String, Arc<MemorySchemaProvider>>>>,
     blob_reader_registry: BlobReaderRegistry,
     session_state: Option<SessionStateProvider>,
+    view_metadata_only: bool,
     schema_force_view_types: bool,
     /// Engines for table types served elsewhere, keyed by declared
     /// [`PaimonTableType`]. Same poison-recovery stance as `temp_tables`.
@@ -426,6 +431,7 @@ impl PaimonCatalogProvider {
             temp_tables: Arc::new(RwLock::new(HashMap::new())),
             blob_reader_registry,
             session_state,
+            view_metadata_only: false,
             schema_force_view_types: true,
             table_engines: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -504,6 +510,7 @@ impl PaimonCatalogProvider {
         let blob_reader_registry = self.blob_reader_registry.clone();
         let catalog_name = self.catalog_name.clone();
         let session_state = self.session_state.clone();
+        let view_metadata_only = self.view_metadata_only;
         let schema_force_view_types = self.schema_force_view_types;
         let name = name.to_string();
 
@@ -525,6 +532,7 @@ impl PaimonCatalogProvider {
                             blob_reader_registry,
                             session_state,
                         )
+                        .with_view_metadata_only(view_metadata_only)
                         .with_schema_force_view_types(schema_force_view_types)
                         .with_table_engines(Arc::clone(&table_engines)),
                     ) as Arc<dyn SchemaProvider>),
@@ -540,6 +548,7 @@ impl PaimonCatalogProvider {
                                     blob_reader_registry,
                                     session_state,
                                 )
+                                .with_view_metadata_only(view_metadata_only)
                                 .with_schema_force_view_types(schema_force_view_types)
                                 .with_table_engines(Arc::clone(&table_engines)),
                             ) as Arc<dyn SchemaProvider>)
@@ -803,6 +812,7 @@ pub struct PaimonSchemaProvider {
     temp_provider: Option<Arc<MemorySchemaProvider>>,
     /// Table types populated together with `table_names` for metadata-only lookups.
     catalog_table_types: RwLock<HashMap<String, TableType>>,
+    view_metadata_only: bool,
     blob_reader_registry: BlobReaderRegistry,
     session_state: Option<SessionStateProvider>,
     schema_force_view_types: bool,
@@ -837,11 +847,17 @@ impl PaimonSchemaProvider {
             dynamic_options,
             temp_provider,
             catalog_table_types: RwLock::new(HashMap::new()),
+            view_metadata_only: false,
             blob_reader_registry,
             session_state,
             schema_force_view_types: true,
             table_engines: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn with_view_metadata_only(mut self, enabled: bool) -> Self {
+        self.view_metadata_only = enabled;
+        self
     }
 
     fn with_schema_force_view_types(mut self, schema_force_view_types: bool) -> Self {
@@ -873,7 +889,7 @@ impl PaimonSchemaProvider {
     ) -> DFResult<Option<Arc<dyn TableProvider>>> {
         if let Some(temp) = &self.temp_provider {
             if let Some(table) = temp.table(name).await? {
-                if allow_views {
+                if allow_views && !self.view_metadata_only {
                     if let Some(view) =
                         table.downcast_ref::<crate::partition_functions::MetadataView>()
                     {
@@ -888,6 +904,7 @@ impl PaimonSchemaProvider {
         }
 
         let object = system_tables::parse_object_name_for_datafusion(name)?;
+        let view_metadata_only = self.view_metadata_only;
         let system_name = object.system_table().map(str::to_string);
 
         let catalog = Arc::clone(&self.catalog);
@@ -1083,6 +1100,12 @@ impl PaimonSchemaProvider {
                         | Err(paimon::Error::Unsupported { .. }) => return Ok(None),
                         Err(error) => return Err(to_datafusion_error(error)),
                     };
+                    if view_metadata_only {
+                        let schema = paimon::arrow::build_target_arrow_schema(view.schema().fields())
+                            .map_err(to_datafusion_error)?;
+                        return Ok(Some(Arc::new(datafusion::datasource::empty::EmptyTable::new(schema))
+                            as Arc<dyn TableProvider>));
+                    }
                     let catalog_name = catalog_name.ok_or_else(|| {
                         plan_datafusion_err!(
                             "REST catalog view '{}' requires a session-aware catalog provider",
