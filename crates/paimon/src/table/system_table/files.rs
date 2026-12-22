@@ -162,50 +162,45 @@ async fn collect_file_rows(
 ) -> crate::Result<Vec<FileRow>> {
     if !key_ranges {
         if let Some((first, second)) = super::branch_scan::branch_pair(table).await? {
-            return branch_file_rows(table, first, second, fields, roots).await;
+            return branch_file_rows(first, second, fields, roots).await;
         }
     }
     let scan = plan_files(table).await?;
     split_rows(table, scan.splits().iter(), fields, roots).await
 }
 
-/// A partition belongs to one branch. Determine ownership before applying
+/// Determine which partitions each branch lists before applying
 /// residual filters, including predicates on the output bucket and level.
 async fn branch_file_rows(
-    table: &Table,
     first: Table,
     second: Table,
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> Result<Vec<FileRow>> {
-    // Java lists partitions through each branch's starting scanner. Apply
-    // its creation window before ownership, including file-level cutoffs.
-    let window = [
-        "scan.creation-time-millis",
-        "scan.file-creation-time-millis",
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        table
-            .schema()
-            .options()
-            .get(key)
-            .map(|v| (key.to_owned(), v.clone()))
-    })
-    .collect::<HashMap<_, _>>();
-    let first = first.copy_with_options(window.clone());
-    let second = second.copy_with_options(window);
     let (preferred, remaining) = tokio::try_join!(plan_files(&first), plan_files(&second))?;
-    let owned: HashSet<_> = preferred
-        .splits()
-        .iter()
-        .map(|s| s.partition().to_serialized_bytes())
-        .collect();
-    let mut rows = split_rows(&first, preferred.splits().iter(), fields, roots).await?;
+    // Java lists visible partitions before FilesSplit disables the level
+    // filter. Keep L0 files in listed partitions without letting them claim
+    // a partition that has no visible file on that branch.
+    let listed = |table: &Table, splits: &[DataSplit]| {
+        let skip_l0 = super::branch_scan::skip_level_zero(table);
+        splits
+            .iter()
+            .filter(|s| !skip_l0 || s.data_files().iter().any(|f| f.level > 0))
+            .map(|s| s.partition().to_serialized_bytes())
+            .collect::<HashSet<_>>()
+    };
+    let owned = listed(&first, preferred.splits());
+    let mut fallback = listed(&second, remaining.splits());
+    fallback.retain(|p| !owned.contains(p));
+    let visible = preferred.splits().iter().filter(|s| {
+        let p = s.partition().to_serialized_bytes();
+        owned.contains(&p) || fallback.contains(&p)
+    });
+    let mut rows = split_rows(&first, visible, fields, roots).await?;
     let extra = remaining
         .splits()
         .iter()
-        .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
+        .filter(|s| fallback.contains(&s.partition().to_serialized_bytes()));
     rows.extend(split_rows(&second, extra, fields, roots).await?);
     Ok(rows)
 }

@@ -550,6 +550,96 @@ def test_files_configured_bucket_before_branch_ownership(tmp_path):
         assert batch.column("bucket").to_pylist() == [1]
 
 
+def test_files_branch_restored_tag_window(branch_tables):
+    from test_row_id_rewrite import append, ints
+
+    main, _, backup = branch_tables
+    for value in (3, 4):
+        append(backup, id=ints(value), dt=pa.array([str(value)]))
+    for table in (main, backup):
+        table.create_tag("start", 1)
+        table.create_tag("end", 2)
+    schema = json.loads(main.schema_json())
+    schema["options"].update({
+        "scan.fallback-branch": "empty",
+        "incremental-between": "start,end",
+        "incremental-between-tag-to-snapshot": "true",
+        "incremental-between-scan-mode": "delta",
+    })
+    view = main.copy_with_resolved_schema(json.dumps(schema))
+    rows = view.new_system_read("files").read()
+    assert sorted(rows.column("partition").to_pylist()) == ["{4}", "{main}"]
+
+
+@pytest.mark.parametrize("key,value,expected", [
+    ("scan.creation-time-millis", "4102444800000", [3, 4]),
+    ("scan.file-creation-time-millis", "4102444800000", [3, 4]),
+    ("incremental-between", "0,1", [1, 3, 4]),
+    ("scan.mode", "latest-delta", [2, 3, 4]),
+])
+def test_files_branch_persisted_window_stays_local(branch_tables, tmp_path, key, value, expected):
+    from test_row_id_rewrite import append, ints
+
+    _, _, backup = branch_tables
+    for value_id in (3, 4):
+        append(backup, id=ints(value_id), dt=pa.array([str(value_id)]))
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t", json.dumps([dict(action="setOption", key=key, value=value)]))
+    main = catalog.get_table("bdb.t")
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("SET 'paimon.scan.fallback-branch' = 'empty'")
+    native = main.copy({"scan.fallback-branch": "empty"}).new_system_read("files").read()
+    sql = pa.Table.from_batches(ctx.sql('SELECT partition FROM paimon.bdb."t$files"'))
+    partitions = {1: "{blue}", 2: "{main}", 3: "{3}", 4: "{4}"}
+    expected = sorted(partitions[i] for i in expected)
+    for batch in (native, sql):
+        assert sorted(batch.column("partition").to_pylist()) == expected
+
+
+def test_files_branch_uses_fallback_tag_schema(branch_tables, tmp_path):
+    from test_row_id_rewrite import append, ints
+
+    main, _, backup = branch_tables
+    append(backup, id=ints(3), dt=pa.array(["extra"]))
+    backup.create_tag("release", 1)
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t$branch_empty", json.dumps([
+        dict(action="addColumn", fieldNames=["extra"], dataType="INT"),
+        dict(action="setOption", key="scan.tag-name", value="release"),
+    ]))
+    selected = main.copy({"scan.fallback-branch": "empty"})
+    rows = selected.new_system_read("files").read().to_pylist()
+    assert sorted(r["partition"] for r in rows) == ["{blue}", "{extra}", "{main}"]
+    assert next(r["min_value_stats"] for r in rows if r["partition"] == "{extra}") == "{dt=extra, id=3}"
+
+
+@pytest.mark.parametrize("option", ["'merge-engine'='first-row'", "'deletion-vectors.enabled'='true'"])
+def test_files_branch_level_zero_does_not_claim_partition(tmp_path, option):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql(f"""CREATE TABLE paimon.default.t (id INT, pt INT, PRIMARY KEY (pt, id) NOT ENFORCED)
+        PARTITIONED BY (pt) WITH ('bucket'='1', 'write-only'='true', {option})""")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path), "local-cache.enabled": "true"})
+    main = catalog.get_table("default.t")
+    main.create_branch("backup")
+    backup = catalog.get_table("default.t$branch_backup")
+    append(main, id=ints(11), pt=ints(1))
+    append(main, id=ints(31), pt=ints(1))
+    main.new_compact_builder().execute()
+    append(backup, id=ints(21, 22), pt=ints(1, 2))
+    selected = main.copy({"scan.primary-branch": "backup"})
+    ctx.sql("SET 'paimon.scan.primary-branch' = 'backup'")
+    native = selected.new_system_read("files").read()
+    sql = pa.Table.from_batches(ctx.sql('SELECT partition, level FROM paimon.default."t$files"'))
+    for batch in (native, sql):
+        # Only partition 1 is visible. Files from both levels are listed there.
+        assert sorted((r["partition"], r["level"] > 0) for r in batch.to_pylist()) == [
+            ("{1}", False), ("{1}", True)]
+
+
 def test_files_choose_partition_before_filtering_and_use_branch_schema(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
