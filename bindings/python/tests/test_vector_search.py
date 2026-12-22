@@ -500,6 +500,32 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(explicit)) == 1
 
 
+def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
+    table = _create_de_table(tmp_path, "'ivf-flat.metric'='l2', 'scalar-index.search-mode'='fast', "
+                             "'vector-index.post-filter.candidates-factor'='1'")
+    _write(table, [0, 1, 2], [[0, 1], [0.2, 0.8], [1, 0]], [0, 0, 0])
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    indexed = {"method": "equal", "field": "id", "literals": [2]}
+    missing = {"method": "isNull", "field": "embedding"}
+    either = {"method": "or", "children": [indexed, missing]}
+
+    def search(predicate):
+        return (_single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate))
+
+    assert list(search(either).execute().row_ids()) == [2]
+    guarded = {"method": "and", "children": [either, dict(indexed, literals=[1])]}
+    assert not search(guarded).execute().row_ids()
+    nearer = {"method": "or", "children": [indexed, dict(missing, method="isNotNull")]}
+    assert list(search(nearer).execute().row_ids()) == [0]
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(either))
+    plan = batch.new_vector_search_scan().scan()
+    for results in [batch.execute(), _read_with_executor(table, batch, plan, True)]:
+        assert [list(result.row_ids()) for result in results] == [[2], [2]]
+
+
 def test_centroid_full_text_precedes_top_k(tmp_path):
     import pickle
 

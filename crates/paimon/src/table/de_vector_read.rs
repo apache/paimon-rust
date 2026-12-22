@@ -936,6 +936,7 @@ async fn scalar_matched_row_ids(
     entries: &[IndexManifestEntry],
     vector_ranges: &[RowRange],
     filter: &Predicate,
+    proven: &mut RoaringTreemap,
 ) -> crate::Result<Option<RoaringTreemap>> {
     let evaluation = VectorSearchEvaluation {
         filter: Some(filter),
@@ -947,6 +948,7 @@ async fn scalar_matched_row_ids(
     let Some((ranges, exact, candidate_ranges)) =
         scanner.matching_ranges_with_exactness(filter).await?
     else {
+        *proven = post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         return Ok(None);
     };
     let ranges = intersect_sorted_ranges(&ranges, vector_ranges);
@@ -964,6 +966,7 @@ async fn scalar_matched_row_ids(
         return Ok(Some(matched));
     }
     if !CoreOptions::new(evaluation.table_options).global_index_filter_refine_from_data() {
+        matched |= post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         log::warn!("Scalar global index only provides candidates for {filter:?}; global-index.filter.refine-from-data is false, so indexed candidates are excluded");
         return Ok(Some(matched));
     }
@@ -1179,6 +1182,7 @@ async fn evaluate_batch_vector_search_with_executor(
         post_filter::candidates_factor(&effective_options)?;
     }
     let mut post_filter_predicate = None;
+    let mut proven = RoaringTreemap::new();
     // Partition predicates have already pruned manifest entries. They do not
     // make an otherwise exact scalar lookup candidate-only.
     let scalar_filter = evaluation.filter.and_then(|filter| match evaluation.table {
@@ -1239,7 +1243,14 @@ async fn evaluate_batch_vector_search_with_executor(
                 })?;
             Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges.clone())).await?)
         } else {
-            scalar_matched_row_ids(evaluation, index_entries, &regular_ranges, filter).await?
+            scalar_matched_row_ids(
+                evaluation,
+                index_entries,
+                &regular_ranges,
+                filter,
+                &mut proven,
+            )
+            .await?
         };
         match matches {
             Some(row_ids) => {
@@ -1342,6 +1353,21 @@ async fn evaluate_batch_vector_search_with_executor(
         let (batch_index_parallelism, range_read_concurrency) =
             vindex_concurrency_limits(&core_options, vector_entries.len(), concurrency)?;
         let range_read_limiter = RangeReadLimiter::new(range_read_concurrency);
+        // Localize once for the batch. The companion searches use the same
+        // index and query constraints as the post-filtered jobs. Top-K merges
+        // duplicate row IDs before ranking, including for remote executors.
+        let proven_by_shard = if proven.is_empty() {
+            Vec::new()
+        } else {
+            let ranges = vector_search_plans
+                .iter()
+                .map(|(entry, _)| {
+                    let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+                    (meta.row_range_start, meta.row_range_end)
+                })
+                .collect::<Vec<_>>();
+            localize_shared_include_row_ids(&proven, &ranges)?
+        };
         let mut works = vector_search_plans
             .into_iter()
             .map(|(entry, shared_local_filter)| {
@@ -1466,6 +1492,14 @@ async fn evaluate_batch_vector_search_with_executor(
                     },
                     filter,
                 })
+            })
+            .enumerate()
+            .flat_map(|(index, work)| {
+                let extra = work.as_ref().ok().and_then(|work| {
+                    let hits = proven_by_shard.get(index)?.as_ref()?;
+                    work.proven_search(hits)
+                });
+                std::iter::once(work).chain(extra.map(Ok))
             });
         let results = if let Some(executor) = executor {
             let table = evaluation.table.ok_or_else(|| {
@@ -3934,6 +3968,33 @@ struct VectorIndexWork {
     filter: Option<Predicate>,
     top_ks: Vec<usize>,
 }
+
+impl VectorIndexWork {
+    fn proven_search(&self, hits: &RoaringTreemap) -> Option<Self> {
+        self.filter.as_ref()?;
+        let mut queries = self.queries.clone();
+        let hits = Arc::new(hits.clone());
+        let mut any = false;
+        for query in &mut queries {
+            let selected = match query.effective_include_row_ids() {
+                Some(include) => Arc::new(include & hits.as_ref()),
+                None => Arc::clone(&hits),
+            };
+            any |= !selected.is_empty();
+            query.set_shared_include_row_ids(selected);
+        }
+        any.then(|| Self {
+            entry: self.entry.clone(),
+            centroid_files: self.centroid_files.clone(),
+            centroid_filter: None,
+            queries,
+            resolved: self.resolved.clone(),
+            filter: None,
+            top_ks: Vec::new(),
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct VectorRowsTask {
     splits: Vec<crate::table::DataSplit>,

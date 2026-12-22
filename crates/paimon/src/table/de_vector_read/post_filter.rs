@@ -15,7 +15,71 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::{intersect_sorted_ranges, scalar_row_ids, GlobalIndexScanner, Predicate, RowRange};
+use roaring::RoaringTreemap;
 use std::collections::HashMap;
+
+fn contains_or(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::Or(_) => true,
+        Predicate::And(children) => children.iter().any(contains_or),
+        _ => false,
+    }
+}
+
+/// A partial OR cannot restrict ANN candidates, but its exact arms can
+/// independently prove hits. Every enclosing AND must also be satisfied.
+pub(super) async fn proven_matches(
+    scanner: &GlobalIndexScanner,
+    predicate: &Predicate,
+    ranges: &[RowRange],
+) -> crate::Result<RoaringTreemap> {
+    if !contains_or(predicate) {
+        return Ok(RoaringTreemap::new());
+    }
+    proven_rows(scanner, predicate, ranges).await
+}
+
+async fn proven_rows(
+    scanner: &GlobalIndexScanner,
+    predicate: &Predicate,
+    ranges: &[RowRange],
+) -> crate::Result<RoaringTreemap> {
+    match predicate {
+        Predicate::Or(children) => {
+            let mut hits = RoaringTreemap::new();
+            for child in children {
+                hits |= Box::pin(proven_rows(scanner, child, ranges)).await?;
+            }
+            Ok(hits)
+        }
+        Predicate::And(children) => {
+            let mut hits = None;
+            for child in children {
+                let mut rows = Box::pin(proven_rows(scanner, child, ranges)).await?;
+                if let Some(previous) = hits {
+                    rows &= previous;
+                }
+                if rows.is_empty() {
+                    return Ok(rows);
+                }
+                hits = Some(rows);
+            }
+            Ok(hits.unwrap_or_default())
+        }
+        _ => {
+            let Some((matches, true, candidates)) =
+                scanner.matching_ranges_with_exactness(predicate).await?
+            else {
+                return Ok(RoaringTreemap::new());
+            };
+            let matches = intersect_sorted_ranges(&matches, ranges);
+            let mut rows = scalar_row_ids(&matches)?;
+            rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &candidates))?;
+            Ok(rows)
+        }
+    }
+}
 
 const CANDIDATES_FACTOR: &str = "vector-index.post-filter.candidates-factor";
 
