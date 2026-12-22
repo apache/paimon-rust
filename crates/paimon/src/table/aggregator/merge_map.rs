@@ -45,6 +45,7 @@ pub(crate) struct MergeMapAgg {
     entry_fields: Fields,
     ordered: bool,
     timestamp_index: Option<usize>,
+    overwrite_on_equal_ts: bool,
     seen_input: bool,
     normalized: bool,
     entries: Vec<(ArrayRef, ArrayRef)>,
@@ -80,6 +81,7 @@ impl MergeMapAgg {
             entry_fields: entry_fields.clone(),
             ordered,
             timestamp_index: None,
+            overwrite_on_equal_ts: false,
             seen_input: false,
             normalized: false,
             entries: Vec::new(),
@@ -128,6 +130,9 @@ impl MergeMapAgg {
         };
         let mut result = Self::new(field_name, data_type)?;
         result.timestamp_index = Some(timestamp_index);
+        result.overwrite_on_equal_ts = options
+            .get(&format!("fields.{field_name}.overwrite-on-equal-ts"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
         // Keytime merges remove entries for NULL values and keep comparing keys.
         result.key_encoder = None;
         Ok(result)
@@ -250,7 +255,9 @@ impl MergeMapAgg {
             None => self.entries.push((key, value)),
             Some(index) => {
                 let old_timestamp = self.timestamp(self.entries[index].1.as_ref())?;
-                if old_timestamp.is_none_or(|old| new_timestamp > old) {
+                if old_timestamp.is_none_or(|old| {
+                    new_timestamp > old || (self.overwrite_on_equal_ts && new_timestamp == old)
+                }) {
                     self.entries[index].1 = value;
                 }
             }
@@ -310,7 +317,7 @@ impl MergeMapAgg {
             } else {
                 // Java's default aggReversed calls agg(older, accumulator).
                 // Start with the older map, then apply the current values as
-                // the incoming map so timestamp ties keep the older entry.
+                // the incoming map so both directions apply the same tie rule.
                 let current = std::mem::replace(&mut self.entries, incoming);
                 self.normalized = false;
                 self.normalize();
