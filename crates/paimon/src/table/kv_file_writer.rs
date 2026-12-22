@@ -40,8 +40,8 @@ use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::managed_blob_writer::ManagedBlobWriteState;
 use crate::table::prepared_files::PreparedFiles;
 use crate::table::sort_merge::{
-    AggregateMergeFunction, BufferedBatch, FirstRowMergeFunction, MergeFunction, MergeResult,
-    MergeRow, PartialUpdateMergeFunction,
+    AggregateMergeFunction, BufferedBatch, FirstRowMergeFunction, FlushMerge, MergeFunction,
+    MergeResult, MergeRow, PartialUpdateMergeFunction,
 };
 use crate::Result;
 use arrow_array::{Array, BooleanArray, Int64Array, Int8Array, RecordBatch, UInt32Array};
@@ -330,19 +330,19 @@ impl KeyValueFileWriter {
         //   PartialUpdate → per column, keep the latest non-null value
         //   SparseUpdate  → per column, keep the latest supplied value
         //   Aggregation   → apply per-field aggregators in sequence order
-        // Rows that removed a key before the same flush added it again.
-        let mut reset_indices = Vec::new();
+        // Rows kept as they are, one file per position in their key group.
+        let mut kept_layers = Vec::new();
         let (data_batch, data_seq, data_indices): (_, Arc<dyn Array>, _) = match self
             .config
             .merge_engine
         {
             MergeEngine::PartialUpdate => {
-                let (merged, merged_seq, resets) = self.merge_partial_update_rows_with_resets(
+                let (merged, merged_seq, kept) = self.merge_partial_update_rows_with_kept(
                     &combined,
                     seq_array.as_ref(),
                     &sorted_indices,
                 )?;
-                reset_indices = resets;
+                kept_layers = kept;
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
@@ -371,14 +371,14 @@ impl KeyValueFileWriter {
             }
         };
 
-        // A file holds one row per key, so the removing rows go to their own
-        // file. Their lower sequence numbers order them before the merged rows.
-        if !reset_indices.is_empty() {
+        // A file holds one row per key, so each position of the kept rows of
+        // a key gets its own file. Reads order them by sequence number.
+        for layer in kept_layers {
             let files = self
                 .write_indexed_files(
                     &combined,
                     seq_array.as_ref(),
-                    &UInt32Array::from(reset_indices),
+                    &UInt32Array::from(layer),
                     false,
                 )
                 .await?;
@@ -731,23 +731,23 @@ impl KeyValueFileWriter {
         seq_array: &dyn Array,
         sorted_indices: &UInt32Array,
     ) -> Result<(RecordBatch, Arc<dyn Array>)> {
-        let (merged, merged_seq, resets) =
-            self.merge_partial_update_rows_with_resets(batch, seq_array, sorted_indices)?;
-        assert!(resets.is_empty(), "unexpected reset rows {resets:?}");
+        let (merged, merged_seq, kept) =
+            self.merge_partial_update_rows_with_kept(batch, seq_array, sorted_indices)?;
+        assert!(kept.is_empty(), "unexpected kept rows {kept:?}");
         Ok((merged, merged_seq))
     }
 
     /// Merge each key group with the same function used by scans and compaction.
     /// The buffer is already sorted by PK, user sequence, and auto sequence, so
     /// equal-sequence MergeRows retain that established order. Also returns
-    /// the rows that removed a key the group then added again, see
+    /// the rows kept as they are, by their position in their key group, see
     /// `PartialUpdateMergeFunction::merge_flush_group`.
-    fn merge_partial_update_rows_with_resets(
+    fn merge_partial_update_rows_with_kept(
         &self,
         batch: &RecordBatch,
         seq_array: &dyn Array,
         sorted_indices: &UInt32Array,
-    ) -> Result<(RecordBatch, Arc<dyn Array>, Vec<u32>)> {
+    ) -> Result<MergedWithKept> {
         let schema = batch.schema();
         let value_kind_idx = schema
             .fields()
@@ -802,7 +802,7 @@ impl KeyValueFileWriter {
         let mut merged = MergedRows::default();
         let mut merged_kinds = Vec::new();
         let mut last_indices = Vec::new();
-        let mut reset_indices = Vec::new();
+        let mut kept_layers: Vec<Vec<u32>> = Vec::new();
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
@@ -818,25 +818,55 @@ impl KeyValueFileWriter {
                 start = end;
                 continue;
             }
-            let (result, reset) = merge.merge_flush_group(
+            let (merged_end, result) = match merge.merge_flush_group(
                 &rows[start..end],
                 &buffers,
                 &output_indices,
                 &output_schema,
-            )?;
-            if let Some(reset) = reset {
-                reset_indices.push(sorted_indices.value(start + reset));
-            }
+            )? {
+                FlushMerge::Merged(result) => (end, Some(result)),
+                FlushMerge::KeepFrom(keep) => {
+                    let prefix_end = start + keep;
+                    for (layer, position) in (prefix_end..end).enumerate() {
+                        if kept_layers.len() == layer {
+                            kept_layers.push(Vec::new());
+                        }
+                        kept_layers[layer].push(sorted_indices.value(position));
+                    }
+                    match keep {
+                        0 => (prefix_end, None),
+                        1 => {
+                            merged.keep(rows[start].row_idx);
+                            merged_kinds.push(rows[start].value_kind);
+                            last_indices.push(sorted_indices.value(start));
+                            (prefix_end, None)
+                        }
+                        _ => (
+                            prefix_end,
+                            Some(merge.merge_unreduced(
+                                &rows[start..prefix_end],
+                                &buffers,
+                                &output_indices,
+                                &output_schema,
+                            )?),
+                        ),
+                    }
+                }
+            };
+            let Some(result) = result else {
+                start = end;
+                continue;
+            };
             match result {
                 MergeResult::MaterializedRow(row) => {
                     merged.push(row);
                     merged_kinds.push(RowKind::Insert as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
+                    last_indices.push(sorted_indices.value(merged_end - 1));
                 }
                 MergeResult::MaterializedRetractRow(row, kind) => {
                     merged.push(row);
                     merged_kinds.push(kind as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
+                    last_indices.push(sorted_indices.value(merged_end - 1));
                 }
                 MergeResult::Omit => {}
                 MergeResult::SourceRow { .. } => {
@@ -865,7 +895,7 @@ impl KeyValueFileWriter {
         let merged_seq =
             arrow_select::take::take(seq_array, &UInt32Array::from(last_indices), None)
                 .map_err(arrow_error)?;
-        Ok((merged, merged_seq, reset_indices))
+        Ok((merged, merged_seq, kept_layers))
     }
 
     /// Convert the primary-key columns into arrow-row `Rows` so same-key rows
@@ -1016,6 +1046,10 @@ impl KeyValueFileWriter {
 }
 
 /// Build the physical schema: [_SEQUENCE_NUMBER, _VALUE_KIND, user_cols (excluding _VALUE_KIND)...]
+/// Merged rows with their sequence numbers, and the indices of the rows kept
+/// as they are, by their position in their key group.
+type MergedWithKept = (RecordBatch, Arc<dyn Array>, Vec<Vec<u32>>);
+
 pub(crate) fn build_physical_schema(user_schema: &ArrowSchema) -> Arc<ArrowSchema> {
     let mut physical_fields: Vec<Arc<ArrowField>> = Vec::new();
     physical_fields.push(Arc::new(ArrowField::new(
@@ -2099,11 +2133,11 @@ mod tests {
 
     #[test]
     fn test_flush_partial_update_sequence_group_delete_preserves_tombstone() {
-        for (direction, sequences, expected_kind) in [
-            ("ascending", vec![10, 20], 3),
-            ("descending", vec![20, 10], 3),
-            ("descending", vec![10, 20], 0),
-            ("descending", vec![10, 10], 3),
+        for (direction, sequences, removes) in [
+            ("ascending", vec![10, 20], true),
+            ("descending", vec![20, 10], true),
+            ("descending", vec![10, 20], false),
+            ("descending", vec![10, 10], true),
         ] {
             let schema = Arc::new(ArrowSchema::new(vec![
                 ArrowField::new("id", ArrowDataType::Int32, false),
@@ -2136,23 +2170,20 @@ mod tests {
             let writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
-            let (merged, _) = writer
-                .merge_partial_update_rows(
+            let (merged, _, kept) = writer
+                .merge_partial_update_rows_with_kept(
                     &batch,
                     &Int64Array::from(vec![0, 1]),
                     &UInt32Array::from(vec![0, 1]),
                 )
                 .unwrap();
+            // The INSERT is merged, and a removing DELETE is written as it
+            // is after it.
             assert_eq!(merged.num_rows(), 1);
-            assert_eq!(
-                merged
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<Int8Array>()
-                    .unwrap()
-                    .value(0),
-                expected_kind
-            );
+            let kinds = merged.column(2).as_any().downcast_ref::<Int8Array>();
+            assert_eq!(kinds.unwrap().value(0), 0);
+            let expected: Vec<Vec<u32>> = if removes { vec![vec![1]] } else { vec![] };
+            assert_eq!(kept, expected);
         }
     }
 

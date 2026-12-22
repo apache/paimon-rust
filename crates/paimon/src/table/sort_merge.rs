@@ -171,8 +171,14 @@ struct MergeMode {
     pick: bool,
     /// Only check that the rows are supported.
     validate_only: bool,
-    /// Start the aggregates empty after the first row that removes the row.
-    restart_aggregates_after_reset: bool,
+}
+
+/// What [`PartialUpdateMergeFunction::merge_flush_group`] returns.
+pub(crate) enum FlushMerge {
+    /// The group as one row.
+    Merged(MergeResult),
+    /// Merge only the rows before this index, and keep the others as they are.
+    KeepFrom(usize),
 }
 
 /// What [`MergeFunction::merge_picked`] returns.
@@ -804,48 +810,32 @@ impl PartialUpdateMergeFunction {
     }
 
     /// Merges a key group of the write buffer. When a DELETE removed the row
-    /// under `partial-update.remove-record-on-sequence-group` and later rows
-    /// added it again, one row cannot carry that reset: merged again with
-    /// earlier files, an INSERT would add to their state. Then this returns
-    /// the index of the removing row, to be written as it is, and a result
-    /// that holds only what the rows after it changed.
+    /// under `partial-update.remove-record-on-sequence-group`, one row cannot
+    /// say how the group combines with earlier files: whether the DELETE
+    /// resets the row there depends on their sequence, and the rows after it
+    /// may not fit one row. Then this returns the index of the first removing
+    /// row instead, and the rows from it on are written as they are.
     pub(super) fn merge_flush_group(
         &self,
         rows: &[MergeRow],
         batch_buffer: &[BufferedBatch],
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
-    ) -> crate::Result<(MergeResult, Option<usize>)> {
+    ) -> crate::Result<FlushMerge> {
         let mut reset = None;
-        let result = Self::unpicked(self.merge_rows(
-            rows,
-            batch_buffer,
-            source_output_col_indices,
-            output_schema,
-            MergeMode::default(),
-            &mut reset,
-        )?)?;
-        match reset {
-            Some(reset) if matches!(result, MergeResult::MaterializedRow(_)) => {
-                let after_reset = self.merge_rows(
-                    &rows[reset..],
-                    batch_buffer,
-                    source_output_col_indices,
-                    output_schema,
-                    MergeMode {
-                        restart_aggregates_after_reset: true,
-                        ..MergeMode::default()
-                    },
-                    &mut None,
-                );
-                // A required aggregate that no later row fed has no value of
-                // its own. Keep the one merged row then.
-                match after_reset.and_then(Self::unpicked) {
-                    Ok(after_reset) => Ok((after_reset, Some(reset))),
-                    Err(_) => Ok((result, None)),
-                }
-            }
-            _ => Ok((result, None)),
+        let result = self
+            .merge_rows(
+                rows,
+                batch_buffer,
+                source_output_col_indices,
+                output_schema,
+                MergeMode::default(),
+                &mut reset,
+            )
+            .and_then(Self::unpicked);
+        match (reset, result) {
+            (Some(reset), _) => Ok(FlushMerge::KeepFrom(reset)),
+            (None, result) => result.map(FlushMerge::Merged),
         }
     }
 
@@ -873,8 +863,8 @@ impl PartialUpdateMergeFunction {
         .map(|_| ())
     }
 
-    /// `last_reset` is set to the index of the last row that removed the row
-    /// under `partial-update.remove-record-on-sequence-group`.
+    /// `first_reset` is set to the index of the first row that removed the
+    /// row under `partial-update.remove-record-on-sequence-group`.
     fn merge_rows(
         &self,
         rows: &[MergeRow],
@@ -882,12 +872,11 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
         mode: MergeMode,
-        last_reset: &mut Option<usize>,
+        first_reset: &mut Option<usize>,
     ) -> crate::Result<PickedMerge> {
         let MergeMode {
             pick,
             validate_only,
-            restart_aggregates_after_reset,
         } = mode;
         if rows.is_empty() {
             return Err(Error::UnexpectedError {
@@ -1016,17 +1005,7 @@ impl PartialUpdateMergeFunction {
                                     source_output_col_indices,
                                 )?;
                                 group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
-                                if restart_aggregates_after_reset && last_reset.is_none() {
-                                    // The removing row is written on its own
-                                    // and seeds the aggregates when read.
-                                    for aggregator in aggregators
-                                        .iter_mut()
-                                        .flat_map(|guard| guard.iter_mut().flatten())
-                                    {
-                                        aggregator.reset();
-                                    }
-                                }
-                                *last_reset = Some(row_idx);
+                                first_reset.get_or_insert(row_idx);
                                 continue 'rows;
                             }
                         }

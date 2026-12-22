@@ -362,7 +362,11 @@ async fn checked_sum_update_pair_of_the_minimum() {
 }
 
 async fn decimal_table(precision: u32) -> Table {
-    let schema = Schema::builder()
+    decimal_table_with(precision, &[]).await
+}
+
+async fn decimal_table_with(precision: u32, options: &[(&str, &str)]) -> Table {
+    let mut schema = Schema::builder()
         .primary_key(["id"])
         .option("bucket", "1")
         .option("merge-engine", "partial-update")
@@ -373,9 +377,11 @@ async fn decimal_table(precision: u32) -> Table {
             "amount",
             DataType::Decimal(DecimalType::new(precision, 0).unwrap()),
         )
-        .column("seq", DataType::Int(IntType::new()))
-        .build()
-        .unwrap();
+        .column("seq", DataType::Int(IntType::new()));
+    for (key, value) in options {
+        schema = schema.option(*key, *value);
+    }
+    let schema = schema.build().unwrap();
     let path = format!("memory:/pu-first-retract-decimal-{}", uuid::Uuid::new_v4());
     let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
     setup_dirs(&file_io, &path).await;
@@ -616,6 +622,93 @@ async fn removing_delete_and_insert_in_one_commit() {
             assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
             write(&table, &[(UpdateAfter, 1, Some(9))], false).await;
             assert_eq!(amounts(&table).await, vec![Some(amount + 1)], "{case}");
+        }
+    }
+}
+
+const REMOVE_ON_SEQ: [(&str, &str); 3] = [
+    ("bucket", "1"),
+    ("write-only", "true"),
+    ("partial-update.remove-record-on-sequence-group", "seq"),
+];
+
+/// The rows after a removing DELETE are kept as they are when the flush
+/// writes them, so their sum need not fit the type on its own.
+#[tokio::test]
+async fn removing_delete_whose_later_rows_overflow_alone() {
+    let rows = [(Delete, 900, 2), (UpdateBefore, 600, 3), (Insert, -600, 4)];
+    for together in [true, false] {
+        let table = decimal_table_with(3, &REMOVE_ON_SEQ).await;
+        write_decimal(&table, 3, &[(Insert, 10, 1)]).await;
+        if together {
+            write_decimal(&table, 3, &rows).await;
+        } else {
+            for row in rows {
+                write_decimal(&table, 3, &[row]).await;
+            }
+        }
+        assert_eq!(
+            decimal_amounts(&table).await,
+            vec![Some(-300)],
+            "{together}"
+        );
+        compact(&table).await;
+        assert_eq!(
+            decimal_amounts(&table).await,
+            vec![Some(-300)],
+            "{together}"
+        );
+    }
+}
+
+/// A DELETE that removes the row within a flush may not remove it after an
+/// earlier file with a higher sequence, so the rows before it are kept.
+#[tokio::test]
+async fn delete_that_cannot_reset_earlier_files() {
+    let cases: [(&[Row], i64); 4] = [
+        (
+            &[
+                (Insert, 4, Some(2)),
+                (Delete, 5, Some(3)),
+                (Insert, 7, Some(11)),
+            ],
+            16,
+        ),
+        (&[(Insert, 4, Some(2)), (Delete, 5, Some(3))], 9),
+        (
+            &[
+                (Insert, 4, Some(2)),
+                (Insert, 1, Some(3)),
+                (Delete, 5, Some(4)),
+                (Insert, 7, Some(11)),
+            ],
+            17,
+        ),
+        (
+            &[
+                (Delete, 1, Some(2)),
+                (Insert, 4, Some(3)),
+                (Delete, 5, Some(4)),
+                (Insert, 7, Some(11)),
+            ],
+            15,
+        ),
+    ];
+    for (rows, amount) in cases {
+        for together in [true, false] {
+            let table = table_with(false, &REMOVE_ON_SEQ).await;
+            write(&table, &[(Insert, 10, Some(10))], false).await;
+            if together {
+                write(&table, rows, false).await;
+            } else {
+                for row in rows {
+                    write(&table, &[*row], false).await;
+                }
+            }
+            let case = format!("{rows:?}, together={together}");
+            assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
+            compact(&table).await;
+            assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
         }
     }
 }
