@@ -273,6 +273,16 @@ impl PyTable {
         format!("{}.{}", id.database(), id.object())
     }
 
+    /// Preserve the database boundary and selected branch for catalog calls.
+    fn identifier_parts(&self) -> PyResult<(String, String)> {
+        let id = self
+            .inner
+            .identifier()
+            .with_branch(self.inner.branch())
+            .map_err(to_py_err)?;
+        Ok((id.database().to_owned(), id.object().to_owned()))
+    }
+
     /// Branch whose schema, snapshots, and tags this table reads.
     fn branch(&self) -> &str {
         self.inner.branch()

@@ -87,6 +87,10 @@ does: they restrict statements delegated to DataFusion, but not statements Paimo
 handles itself, such as `DELETE`, `UPDATE` or `DROP TABLE` on a Paimon table.
 `MERGE INTO` uses DataFusion's native planner and honors the DML restriction.
 
+For a catalog table, `catalog.get_table(table.identifier_parts())` reloads the
+same database, table and branch. The tuple keeps dots in either name intact.
+`table.identifier()` continues to return the display string.
+
 ### Native Vector Search
 
 A table with an existing vector column can search through the Rust core without

@@ -385,6 +385,7 @@ def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
         for kwargs in ({}, {"branch": "blue"}):
             table = restore(**kwargs)
             assert (table.identifier(), table.branch()) == ("b.db.t.with.dots", "blue")
+            assert table.identifier_parts() == ("b.db", "t.with.dots$branch_blue")
             assert table.latest_snapshot().id() == 1
         for branch in ("main", "other"):
             with pytest.raises(ValueError, match="conflicts"):
@@ -651,6 +652,9 @@ def test_tuple_identifier_preserves_dots_and_branch(branch_tables, branch):
     catalog = PaimonCatalog({"warehouse": str(warehouse)})
     name = "table.with.dots" + ("$branch_" + branch if branch else "")
     table = catalog.get_table(("namespace.database", name))
+    assert table.identifier_parts() == ("namespace.database", name)
+    reloaded = catalog.get_table(table.identifier_parts())
+    assert (reloaded.location(), reloaded.branch()) == (table.location(), table.branch())
     assert table.branch() == (branch or "main")
     assert table.location() == str(database / "table.with.dots")
     builder = table.new_read_builder()

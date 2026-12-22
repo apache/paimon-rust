@@ -183,7 +183,7 @@ impl Identifier {
     }
 
     /// Java's Identifier(database, tableName, branch) for branch-scoped metadata.
-    pub(crate) fn with_branch(&self, branch: &str) -> Result<Self> {
+    pub fn with_branch(&self, branch: &str) -> Result<Self> {
         validate_branch_name(branch)?;
         let table = self.parsed_object_name()?.table;
         let object = if branch == DEFAULT_MAIN_BRANCH {
