@@ -82,6 +82,22 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
+def test_physical_files_size_matches_sql(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    sql = pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.bdb."t$physical_files_size"'))
+    native = main.new_system_read("physical_files_size").read()
+    assert native.schema == sql.schema
+    assert native.to_pylist() == sql.to_pylist()
+    assert native.column("data_file_count").to_pylist() == [2]
+    assert native.column("data_file_size")[0].as_py() > 0
+    read = main.new_system_read("physical_files_size").with_projection(["index_file_size"])
+    read.with_filter({"method": "equal", "field": "data_file_count", "literals": [0]})
+    assert read.read().num_rows == 0
+    assert main.new_system_read("physical_files_size").with_projection([]).read().num_rows == 1
+
+
 def test_branch_rollback_only_cleans_selected_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())

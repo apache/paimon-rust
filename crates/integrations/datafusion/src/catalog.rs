@@ -25,7 +25,7 @@ use std::sync::RwLock;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, MemorySchemaProvider, SchemaProvider};
 use datafusion::common::{plan_datafusion_err, Column};
-use datafusion::datasource::{TableProvider, TableType};
+use datafusion::datasource::{TableProvider, TableType, ViewTable};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{expr_fn::cast, Expr, LogicalPlan, LogicalPlanBuilder};
@@ -39,6 +39,7 @@ use paimon::catalog::{Catalog, Identifier, View};
 use paimon::spec::TableType as PaimonTableType;
 
 use crate::error::to_datafusion_error;
+use crate::partition_functions::MetadataView;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::system_tables;
 use crate::table::{ObjectTableProvider, PaimonTableProvider};
@@ -372,11 +373,11 @@ pub fn register_catalog_table_engine(
 /// This provider uses lazy loading - databases and tables are fetched
 /// on-demand from the catalog, ensuring data is always fresh.
 ///
-/// # Table-version clauses
+/// # SQL planning
 ///
-/// SQL queries using `VERSION`/`TIMESTAMP AS OF` need
+/// Inlining REST views and handling `VERSION`/`TIMESTAMP AS OF` require
 /// [`PaimonRelationPlanner`](crate::PaimonRelationPlanner) installed on the
-/// session; DataFusion's default planner drops the clause before this crate
+/// session. DataFusion's default planner drops the version clause before this crate
 /// sees it, so the query would read current data. [`SQLContext`](crate::SQLContext)
 /// installs it, as does
 /// [`register_catalog_table_engine`]. A plain `SessionContext` querying Paimon
@@ -874,13 +875,15 @@ impl PaimonSchemaProvider {
         if let Some(temp) = &self.temp_provider {
             if let Some(table) = temp.table(name).await? {
                 if allow_views {
-                    if let Some(view) =
-                        table.downcast_ref::<crate::partition_functions::MetadataView>()
-                    {
-                        let state = self.session_state.as_ref().and_then(|provider| provider()).ok_or_else(|| {
-                            plan_datafusion_err!("DataFusion session is unavailable while planning temporary view '{name}'")
-                        })?;
-                        return Ok(Some(Arc::new(Box::pin(view.resolve(&state)).await?)));
+                    if let Ok(view) = Arc::downcast::<MetadataView>(table.clone()) {
+                        // Each lookup must rebind partition metadata independently.
+                        return Ok(Some(Arc::new(LazyViewTable::new(
+                            ViewDefinition::Temporary {
+                                name: name.to_string(),
+                                view,
+                            },
+                            self.session_state.clone(),
+                        ))));
                     }
                 }
                 return Ok(Some(table));
@@ -1083,45 +1086,16 @@ impl PaimonSchemaProvider {
                         | Err(paimon::Error::Unsupported { .. }) => return Ok(None),
                         Err(error) => return Err(to_datafusion_error(error)),
                     };
-                    let catalog_name = catalog_name.ok_or_else(|| {
-                        plan_datafusion_err!(
-                            "REST catalog view '{}' requires a session-aware catalog provider",
-                            identifier.full_name()
-                        )
-                    })?;
-                    validate_view_dependencies(&catalog, &catalog_name, &view)
-                        .await?;
-                    let mut state = session_state
-                        .and_then(|provider| provider())
-                        .ok_or_else(|| {
-                            plan_datafusion_err!(
-                                "DataFusion session is unavailable while planning REST catalog view '{}'",
-                                identifier.full_name()
-                            )
-                        })?;
-                    state.config_mut().options_mut().catalog.default_catalog =
-                        catalog_name.clone();
-                    state.config_mut().options_mut().catalog.default_schema =
-                        identifier.database().to_string();
-                    let catalogs =
-                        HashMap::from([(catalog_name.clone(), Arc::clone(&catalog))]);
-                    let query = crate::sql_function::expand_sql(
-                        &state,
-                        view.query_for("datafusion"),
-                        &catalogs,
-                        &catalog_name,
-                        identifier.database(),
-                    )
-                    .await?;
-                    let plan = crate::read_files::sql(
-                        &datafusion::prelude::SessionContext::new_with_state(state),
-                        &query,
-                        datafusion::execution::context::SQLOptions::new(),
-                    ).await?.into_unoptimized_plan();
-                    let plan = enforce_view_schema(plan, &view)?;
-                    Ok(Some(Arc::new(datafusion::datasource::ViewTable::new(
-                        plan,
-                        Some(query),
+                    let schema = paimon::arrow::build_target_arrow_schema(view.schema().fields())
+                        .map_err(to_datafusion_error)?;
+                    Ok(Some(Arc::new(LazyViewTable::new(
+                        ViewDefinition::Rest {
+                            view: Box::new(view),
+                            schema,
+                            catalog,
+                            catalog_name,
+                        },
+                        session_state,
                     )) as Arc<dyn TableProvider>))
                 }
                 Err(e) => Err(to_datafusion_error(e)),
@@ -1382,6 +1356,157 @@ impl SchemaProvider for PaimonSchemaProvider {
             },
             "paimon catalog access thread panicked",
         )
+    }
+}
+
+/// Catalog enumeration needs only the declared fields. The relation planner
+/// resolves the query once per provider before DataFusion asks for its plan.
+pub(crate) struct LazyViewTable {
+    definition: ViewDefinition,
+    session_state: Option<SessionStateProvider>,
+    resolved: tokio::sync::OnceCell<ViewTable>,
+}
+
+enum ViewDefinition {
+    Rest {
+        view: Box<View>,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        catalog: Arc<dyn Catalog>,
+        catalog_name: Option<String>,
+    },
+    Temporary {
+        name: String,
+        view: Arc<MetadataView>,
+    },
+}
+
+impl Debug for LazyViewTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyViewTable")
+            .field("view", &self.name())
+            .finish()
+    }
+}
+
+impl LazyViewTable {
+    fn new(definition: ViewDefinition, session_state: Option<SessionStateProvider>) -> Self {
+        Self {
+            definition,
+            session_state,
+            resolved: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match &self.definition {
+            ViewDefinition::Rest { view, .. } => view.full_name(),
+            ViewDefinition::Temporary { name, .. } => name.clone(),
+        }
+    }
+
+    pub(crate) fn resolve_for_planning(self: Arc<Self>) -> DFResult<()> {
+        if self.resolved.initialized() {
+            return Ok(());
+        }
+        crate::partition_functions::block_on_view_planning(async move {
+            self.resolve().await.map(|_| ())
+        })
+    }
+
+    async fn resolve(&self) -> DFResult<&ViewTable> {
+        self.resolved.get_or_try_init(|| self.plan_view()).await
+    }
+
+    async fn plan_view(&self) -> DFResult<ViewTable> {
+        let mut state = self
+            .session_state
+            .as_ref()
+            .and_then(|provider| provider())
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "DataFusion session is unavailable while planning view '{}'",
+                    self.name()
+                )
+            })?;
+        let (view, catalog, catalog_name) = match &self.definition {
+            ViewDefinition::Temporary { view, .. } => return view.resolve(&state).await,
+            ViewDefinition::Rest {
+                view,
+                catalog,
+                catalog_name,
+                ..
+            } => (view, catalog, catalog_name),
+        };
+        let catalog_name = catalog_name.as_ref().ok_or_else(|| {
+            plan_datafusion_err!(
+                "REST catalog view '{}' requires a session-aware catalog provider",
+                view.full_name()
+            )
+        })?;
+        validate_view_dependencies(catalog, catalog_name, view).await?;
+        let database = view.identifier().database();
+        let defaults = &mut state.config_mut().options_mut().catalog;
+        defaults.default_catalog = catalog_name.clone();
+        defaults.default_schema = database.to_string();
+        let catalogs = HashMap::from([(catalog_name.clone(), Arc::clone(catalog))]);
+        let query = crate::sql_function::expand_sql(
+            &state,
+            view.query_for("datafusion"),
+            &catalogs,
+            catalog_name,
+            database,
+        )
+        .await?;
+        let plan = crate::read_files::sql(
+            &SessionContext::new_with_state(state),
+            &query,
+            datafusion::execution::context::SQLOptions::new(),
+        )
+        .await?
+        .into_unoptimized_plan();
+        Ok(ViewTable::new(
+            enforce_view_schema(plan, view)?,
+            Some(query),
+        ))
+    }
+}
+
+#[async_trait]
+impl TableProvider for LazyViewTable {
+    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+        match &self.definition {
+            ViewDefinition::Rest { schema, .. } => Arc::clone(schema),
+            ViewDefinition::Temporary { view, .. } => view.schema(),
+        }
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    fn get_table_definition(&self) -> Option<&str> {
+        match &self.definition {
+            ViewDefinition::Rest { view, .. } => Some(view.query_for("datafusion")),
+            ViewDefinition::Temporary { view, .. } => view.get_table_definition(),
+        }
+    }
+
+    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, LogicalPlan>> {
+        self.resolved.get()?.get_logical_plan()
+    }
+
+    // DataFrame reads can bypass the SQL relation planner.
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.resolve()
+            .await?
+            .scan(state, projection, filters, limit)
+            .await
     }
 }
 

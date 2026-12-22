@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Time-travel planning for Paimon tables and registered engines.
+//! REST view and time-travel planning for Paimon tables and registered engines.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -34,12 +34,12 @@ use datafusion::sql::sqlparser::ast::{self, TableFactor, TableVersion};
 use paimon::spec::{SCAN_TIMESTAMP_MILLIS_OPTION, SCAN_VERSION_OPTION};
 
 use crate::catalog::{
-    parse_engine_snapshot_id, EngineTimeTravel, ReadOnlyTableProvider,
+    parse_engine_snapshot_id, EngineTimeTravel, LazyViewTable, ReadOnlyTableProvider,
     UnavailableEngineTableProvider,
 };
 use crate::table::{ObjectTableProvider, PaimonTableProvider};
 
-/// Resolves Paimon time travel, and registered engine snapshot IDs and timestamps.
+/// Resolves REST views, Paimon time travel, and registered engine snapshot IDs and timestamps.
 #[derive(Debug)]
 pub struct PaimonRelationPlanner;
 
@@ -64,21 +64,36 @@ impl RelationPlanner for PaimonRelationPlanner {
         let TableFactor::Table {
             ref name,
             ref version,
+            args: None,
             ..
         } = relation
         else {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
 
+        let table_ref = context.object_name_to_table_reference(name.clone())?;
+        // Only inspect the preloaded source. CTEs may have no catalog entry.
+        let provider = match context
+            .context_provider()
+            .get_table_source(table_ref.clone())
+            .and_then(|source| source_as_provider(&source))
+        {
+            Ok(provider) => provider,
+            Err(_) if version.is_none() => {
+                return Ok(RelationPlanning::Original(Box::new(relation)))
+            }
+            Err(error) => return Err(error),
+        };
+
+        // get_logical_plan cannot return errors. Resolve here, then let
+        // DataFusion apply CTE precedence, aliases and view inlining.
+        if let Ok(view) = Arc::downcast::<LazyViewTable>(provider.clone()) {
+            view.resolve_for_planning()?;
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        }
         let Some(version) = version else {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
-
-        let table_ref = object_name_to_table_reference(name, context)?;
-        let source = context
-            .context_provider()
-            .get_table_source(table_ref.clone())?;
-        let provider = source_as_provider(&source)?;
 
         if let Some(unavailable) = provider.downcast_ref::<UnavailableEngineTableProvider>() {
             return Err(unavailable.unavailable_error());
@@ -160,40 +175,6 @@ fn plan_scan(
     Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
         plan, alias,
     ))))
-}
-
-/// Convert a sqlparser `ObjectName` to a DataFusion `TableReference`.
-fn object_name_to_table_reference(
-    name: &ast::ObjectName,
-    context: &mut dyn RelationPlannerContext,
-) -> DFResult<TableReference> {
-    let idents: Vec<String> = name
-        .0
-        .iter()
-        .map(|part| {
-            let ident = part.as_ident().ok_or_else(|| {
-                datafusion::error::DataFusionError::Plan(format!(
-                    "Expected simple identifier in table reference, got: {part}"
-                ))
-            })?;
-            Ok(context.normalize_ident(ident.clone()))
-        })
-        .collect::<DFResult<_>>()?;
-    match idents.len() {
-        1 => Ok(TableReference::bare(idents[0].clone())),
-        2 => Ok(TableReference::partial(
-            idents[0].clone(),
-            idents[1].clone(),
-        )),
-        3 => Ok(TableReference::full(
-            idents[0].clone(),
-            idents[1].clone(),
-            idents[2].clone(),
-        )),
-        _ => Err(datafusion::error::DataFusionError::Plan(format!(
-            "Unsupported table reference: {name}"
-        ))),
-    }
 }
 
 /// Resolve `VERSION AS OF <expr>` into `scan.version` option.

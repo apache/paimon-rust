@@ -5351,100 +5351,74 @@ fn contains_time_travel_keyword(sql: &str) -> bool {
 /// Extract **all** `VERSION AS OF <n>` or `VERSION AS OF '<tag>'` clauses from a
 /// SQL string, skipping quoted strings, identifiers, and comments.
 fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut results = Vec::new();
+    use datafusion::sql::sqlparser::tokenizer::Location;
 
-    while i < len {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                // Skip a quoted string or identifier, including doubled quotes.
-                i += 1;
-                while i < len {
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < len && bytes[i] == quote {
-                            i += 1; // escaped quote
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                // Skip line comment
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Skip block comment
-                i += 2;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {
-                if i + 14 <= len && bytes[i..i + 14].eq_ignore_ascii_case(b"version as of ") {
-                    let kw_start = i;
-                    let val_start = i + 14;
-                    let remaining = &sql[val_start..];
+    let Ok(mut tokens) = Tokenizer::new(&GenericDialect, sql).tokenize_with_location() else {
+        return Vec::new();
+    };
+    // Comments are whitespace, including between components of a qualified name.
+    tokens.retain(|t| !matches!(t.token, Token::Whitespace(_)));
+    let keyword = |i: usize, k| matches!(&tokens[i].token, Token::Word(w) if w.keyword == k);
 
-                    // Parse either a quoted tag name or a numeric snapshot ID
-                    let version = if let Some(after_quote) = remaining.strip_prefix('\'') {
-                        // Tag name: VERSION AS OF 'tagname'
-                        if let Some(close_quote) = after_quote.find('\'') {
-                            after_quote[..close_quote].to_string()
-                        } else {
-                            i += 1;
-                            continue;
-                        }
-                    } else {
-                        // Numeric snapshot ID: VERSION AS OF 1
-                        let v: String = remaining
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect();
-                        if v.is_empty() {
-                            i += 1;
-                            continue;
-                        }
-                        v
-                    };
-
-                    let is_quoted = remaining.starts_with('\'');
-                    let val_end = if is_quoted {
-                        val_start + version.len() + 2 // 2 quotes
-                    } else {
-                        val_start + version.len()
-                    };
-
-                    let (table_start, table_name) = time_travel_table_before(&sql[..kw_start]);
-
-                    if !table_name.is_empty() {
-                        results.push(VersionAsOfInfo {
-                            table_name: table_name.to_string(),
-                            version,
-                            clause_range: (table_start, val_end),
-                        });
-                    }
-
-                    i = val_end;
-                } else {
-                    i += 1;
-                }
+    // Token locations count characters. Walk the original SQL once, in clause
+    // order, so the replacement ranges are byte offsets and keep exact quoting.
+    let mut location = Location::new(1, 1);
+    let mut chars = sql.chars();
+    let mut offset = |target: Location| {
+        while location < target {
+            match chars.next() {
+                Some('\n') => location = Location::new(location.line + 1, 1),
+                Some(_) => location.column += 1,
+                None => break,
             }
         }
-    }
+        sql.len() - chars.as_str().len()
+    };
 
+    let mut results = Vec::new();
+    for i in 1..tokens.len().saturating_sub(3) {
+        if !keyword(i, Keyword::VERSION)
+            || !keyword(i + 1, Keyword::AS)
+            || !keyword(i + 2, Keyword::OF)
+        {
+            continue;
+        }
+        let value = &tokens[i + 3];
+        let version = match &value.token {
+            Token::SingleQuotedString(tag) => tag.clone(),
+            Token::Number(n, false) if n.bytes().all(|c| c.is_ascii_digit()) => n.clone(),
+            _ => continue,
+        };
+
+        // FOR can itself be a table name, e.g. FROM for or JOIN db.for.
+        let mut last = i - 1;
+        if keyword(last, Keyword::FOR) && last > 0 {
+            let prev = last - 1;
+            let qualified = prev > 0 && tokens[prev - 1].token == Token::Period;
+            if matches!(tokens[prev].token, Token::Word(_))
+                && (qualified || !(keyword(prev, Keyword::FROM) || keyword(prev, Keyword::JOIN)))
+            {
+                last = prev;
+            }
+        }
+        if !matches!(tokens[last].token, Token::Word(_)) {
+            continue;
+        }
+        let mut first = last;
+        while first >= 2
+            && tokens[first - 1].token == Token::Period
+            && matches!(tokens[first - 2].token, Token::Word(_))
+        {
+            first -= 2;
+        }
+        let start = offset(tokens[first].span.start);
+        let end = offset(tokens[last].span.end);
+        results.push(VersionAsOfInfo {
+            table_name: sql[start..end].to_string(),
+            version,
+            clause_range: (start, offset(value.span.end)),
+        });
+    }
     results
 }
 
@@ -5695,7 +5669,15 @@ mod tests {
     #[async_trait]
     impl Catalog for MockCatalog {
         async fn list_databases(&self) -> paimon::Result<Vec<String>> {
-            Ok(vec![])
+            Ok(self
+                .views
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| id.database().to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect())
         }
         async fn create_database(
             &self,
@@ -8117,6 +8099,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn information_schema_columns_uses_declared_view_fields() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        add_bigint_view(&catalog, "other", "missing_source", "SELECT * FROM missing");
+        let ctx = make_sql_context(catalog).await;
+        let batches = ctx
+            .sql(
+                "SELECT table_name, column_name FROM paimon.information_schema.columns \
+                 WHERE table_schema IN ('default', 'other') ORDER BY table_name",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+----------------+-------------+",
+                "| table_name     | column_name |",
+                "+----------------+-------------+",
+                "| answer_view    | answer      |",
+                "| missing_source | answer      |",
+                "| stale          | answer      |",
+                "+----------------+-------------+",
+            ],
+            &batches
+        );
+
+        // The ordinary view in the same plan must still execute its definition.
+        let batches = ctx
+            .sql(
+                "SELECT v.answer FROM information_schema.columns c \
+                 CROSS JOIN paimon.default.answer_view v \
+                 WHERE c.table_schema = 'default' AND c.table_name = 'answer_view'",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 42     |",
+                "+--------+"
+            ],
+            &batches
+        );
+
+        let err = ctx
+            .sql("SELECT * FROM paimon.other.stale")
+            .await
+            .expect_err("direct reads must still validate the view");
+        assert!(err
+            .to_string()
+            .contains("declares 1 fields but its query returns 2"));
+    }
+
+    #[tokio::test]
+    async fn prepared_information_schema_columns_keeps_its_binding_after_use() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        let ctx = make_sql_context(catalog).await;
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        // Some SQLContext paths, including primary-key DML, plan via SessionContext.
+        ctx.ctx()
+            .sql("PREPARE meta AS SELECT column_name FROM columns WHERE table_name = 'stale'")
+            .await
+            .unwrap();
+        ctx.set_current_database("default").await.unwrap();
+        let batches = ctx
+            .sql("EXECUTE meta")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+-------------+",
+                "| column_name |",
+                "+-------------+",
+                "| answer      |",
+                "+-------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_stream_named_columns_is_not_information_schema_columns() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        // Both built-ins are StreamingTables. Register a different stream under
+        // the same bare name to verify that EXECUTE keeps the original source.
+        let tables = ctx
+            .ctx()
+            .table_provider("information_schema.tables")
+            .await
+            .unwrap();
+        ctx.register_temp_table("columns", tables).unwrap();
+        ctx.sql(
+            "PREPARE listing AS SELECT table_name FROM columns \
+             WHERE table_catalog = 'paimon' AND table_schema = 'information_schema' \
+             AND table_name = 'tables'",
+        )
+        .await
+        .unwrap();
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql("EXECUTE listing")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+------------+",
+                "| table_name |",
+                "+------------+",
+                "| tables     |",
+                "+------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
     async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
         let catalog = Arc::new(MockCatalog::new());
         add_bigint_view(
@@ -8303,6 +8420,78 @@ mod tests {
                 "expected error for {clause}, got: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_metadata_does_not_require_a_valid_query() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "broken",
+            "SELECT * FROM missing_source",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        let view = ctx.ctx().table_provider("broken").await.unwrap();
+        assert_eq!(view.table_type(), datafusion::datasource::TableType::View);
+        assert_eq!(view.schema().field(0).name(), "answer");
+        assert_eq!(view.schema().field(0).data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            view.get_table_definition(),
+            Some("SELECT * FROM missing_source")
+        );
+
+        let error = ctx
+            .ctx()
+            .sql("SELECT answer FROM broken")
+            .await
+            .expect_err("a missing dependency must fail during SQL planning");
+        assert!(error.to_string().contains("missing_source"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_can_be_read_as_a_dataframe() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        // Reading a provider directly bypasses the SQL relation planner.
+        let view = ctx.ctx().table_provider("answer_view").await.unwrap();
+        let frame = ctx.ctx().read_table(view).unwrap();
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_is_inlined_without_shadowing_ctes() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        let frame = ctx.sql(
+            "WITH answer_view AS (SELECT answer + 1 AS answer FROM paimon.default.answer_view) \
+             SELECT v.answer FROM answer_view v",
+        ).await.unwrap();
+        // A constant view leaves no scans in the unoptimized logical plan.
+        assert!(!frame
+            .logical_plan()
+            .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+            .unwrap());
+        let batches = frame.collect().await.unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 43     |",
+                "+--------+"
+            ],
+            &batches
+        );
     }
 
     #[tokio::test]
@@ -12224,6 +12413,35 @@ mod tests {
         assert_eq!(infos[0].table_name, "t1");
         assert_eq!(infos[1].version, "2");
         assert_eq!(infos[1].table_name, "t2");
+    }
+
+    #[test]
+    fn test_for_version_as_of_rewrite_range() {
+        let sql = r#"SELECT 'FOR VERSION AS OF 3' FROM db."t$branch_rt$files" fOr
+                      VERSION AS OF 'tag' AS a JOIN "for" VERSION AS OF 2 AS b ON true"#;
+        let infos = extract_all_version_as_of(sql);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].table_name, r#"db."t$branch_rt$files""#);
+        assert_eq!(infos[0].version, "tag");
+        assert_eq!(infos[1].table_name, r#""for""#);
+        let mut rewritten = sql.to_string();
+        for info in infos.iter().rev() {
+            rewritten.replace_range(info.clause_range.0..info.clause_range.1, "tmp");
+        }
+        assert_eq!(
+            rewritten,
+            "SELECT 'FOR VERSION AS OF 3' FROM tmp AS a JOIN tmp AS b ON true"
+        );
+        for sql in [
+            "SELECT * FROM for VERSION AS OF 1",
+            "SELECT * FROM /* hint */ for VERSION AS OF 1",
+            "SELECT * FROM t JOIN -- hint\nfor VERSION AS OF 1 ON true",
+        ] {
+            let infos = extract_all_version_as_of(sql);
+            assert_eq!(infos[0].table_name, "for", "{sql}");
+        }
+        let infos = extract_all_version_as_of("SELECT * FROM db.join FOR VERSION AS OF 1");
+        assert_eq!(infos[0].table_name, "db.join");
     }
 
     #[test]

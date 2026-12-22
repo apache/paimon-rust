@@ -32,6 +32,7 @@ mod files;
 mod manifests;
 mod options;
 mod partitions;
+mod physical_files_size;
 mod row_string_cast;
 mod schemas;
 mod snapshots;
@@ -48,6 +49,7 @@ const NAMES: &[&str] = &[
     "manifests",
     "options",
     "partitions",
+    "physical_files_size",
     "schemas",
     "snapshots",
     "table_indexes",
@@ -208,6 +210,7 @@ impl SystemRead {
                 files::read(
                     &self.table,
                     self.name == "file_key_ranges",
+                    needed.as_deref(),
                     self.file_path_roots.as_ref(),
                 )
                 .await?
@@ -219,6 +222,7 @@ impl SystemRead {
                 options::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
             "partitions" => partitions::read(&self.table, needed.as_deref()).await?,
+            "physical_files_size" => physical_files_size::read(&self.table).await?,
             "schemas" => {
                 schemas::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -301,6 +305,7 @@ fn schema_for_name(name: &str) -> SchemaRef {
         "manifests" => manifests::manifests_schema(),
         "options" => options::options_schema(),
         "partitions" => partitions::partitions_schema(),
+        "physical_files_size" => physical_files_size::schema(),
         "schemas" => schemas::schemas_schema(),
         "snapshots" => snapshots::snapshots_schema(),
         "table_indexes" => table_indexes::table_indexes_schema(),

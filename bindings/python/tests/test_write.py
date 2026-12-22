@@ -48,6 +48,42 @@ def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
 
 
+@pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
+def test_merge_map_keytime_after_rename(tmp_path, overwrite, expected):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    value = dict(type="ROW", fields=[dict(id=2, name="ts", type="STRING"), dict(id=3, name="v", type="STRING")])
+    mapping = dict(type="MAP", key="STRING NOT NULL", value=value)
+    options = {"bucket": "1", "merge-engine": "aggregation", "fields.m.ts-field": "ts",
+               "fields.m.aggregate-function": "merge_map_with_keytime"}
+    if overwrite is not None:
+        options["fields.m.overwrite-on-equal-ts"] = overwrite
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="m", type=mapping)],
+                  primaryKeys=["id"], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    catalog.alter_table("db.t", json.dumps([dict(action="renameColumn", fieldNames=["m"], newName="attrs")]))
+    table = catalog.get_table("db.t")
+    renamed = json.loads(table.schema_json())["options"]
+    assert renamed["fields.attrs.ts-field"] == "ts"
+    assert renamed.get("fields.attrs.overwrite-on-equal-ts") == overwrite
+    assert not any(key.startswith("fields.m.") for key in renamed)
+
+    arrow_type = pa.map_(pa.string(), pa.struct([("ts", pa.string()), ("v", pa.string())]))
+    for payload in ["old", "new"]:
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            entry = [("key", {"ts": "10", "v": payload})]
+            writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "attrs": pa.array([entry], arrow_type)}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    read = table.new_read_builder()
+    result = pa.Table.from_batches(read.new_read().read(read.new_scan().plan().splits()))
+    assert result["attrs"].to_pylist() == [[("key", {"ts": "10", "v": expected})]]
+
+
 def test_write_commit_read_roundtrip():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = _make_empty_table(warehouse)
