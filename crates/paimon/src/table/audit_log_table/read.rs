@@ -78,6 +78,19 @@ impl<'a> AuditLogRead<'a> {
         })
     }
 
+    /// Read the batch binlog view, wrapping each projected data value in a singleton list.
+    pub fn to_binlog_arrow(&self, splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+        if splits.iter().any(DataSplit::is_streaming) {
+            return Err(crate::Error::Unsupported {
+                message: "Streaming binlog update pairs require a changelog reader".into(),
+            });
+        }
+        crate::table::system_table::binlog_stream(
+            self.to_arrow(splits)?,
+            self.read.read_type.clone(),
+        )
+    }
+
     fn read_splits(
         read: &PaimonTableRead<'_>,
         data_splits: &[DataSplit],
@@ -116,10 +129,10 @@ impl<'a> AuditLogRead<'a> {
             let core_options = read.table.schema().core_options();
             let merge_engine = core_options.merge_engine()?;
             let data_splits = read.matching_splits(data_splits)?;
-            let (raw_splits, merge_splits): (Vec<_>, Vec<_>) = data_splits
-                .iter()
-                .cloned()
-                .partition(|split| audit_raw_convertible(split, merge_engine));
+            let (raw_splits, merge_splits): (Vec<_>, Vec<_>) =
+                data_splits.iter().cloned().partition(|split| {
+                    split.is_streaming() || audit_raw_convertible(split, merge_engine)
+                });
             let parquet_read_budget = read.parquet_read_budget()?;
             let raw_stream = DataFileReader::new(
                 read.table.file_io.clone(),

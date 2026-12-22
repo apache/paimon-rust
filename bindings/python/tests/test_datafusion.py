@@ -103,6 +103,7 @@ def test_missing_sql_snapshot_has_diagnostic(golden_warehouse, selector, message
         ("*", "$partitions"),
         ("*", "$files"),
         ("*", "$audit_log"),
+        ("*", "$binlog"),
     ],
 )
 def test_missing_snapshot_in_other_sql_scans_has_diagnostic(tmp_path, projection, suffix):

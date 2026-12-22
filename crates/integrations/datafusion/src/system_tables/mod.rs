@@ -44,6 +44,7 @@ type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
 const TABLES: &[(&str, Builder)] = &[
     ("aggregation_fields", aggregation_fields::build),
     ("audit_log", audit_log::build),
+    ("binlog", audit_log::build_binlog),
     ("branches", |table| metadata::build(table, "branches")),
     ("buckets", |table| metadata::build(table, "buckets")),
     ("consumers", |table| metadata::build(table, "consumers")),
@@ -71,6 +72,7 @@ const TABLES: &[(&str, Builder)] = &[
 const SYSTEM_TABLE_NAMES: &[&str] = &[
     "aggregation_fields",
     "audit_log",
+    "binlog",
     "branches",
     "buckets",
     "consumers",
@@ -115,6 +117,7 @@ pub(crate) fn is_registered(name: &str) -> bool {
 /// having its time-travel clause silently dropped.
 pub(crate) fn is_system_table_provider(provider: &dyn TableProvider) -> bool {
     provider.is::<metadata::MetadataTableProvider>()
+        || provider.is::<audit_log::AuditLogTable>()
         || provider.is::<aggregation_fields::AggregationFieldsTable>()
         || provider.is::<partitions::PartitionsTable>()
         || provider.is::<referenced_files_size::ReferencedFilesSizeTable>()
@@ -161,13 +164,12 @@ pub(crate) async fn load(
     if !is_registered(&system_name) {
         return Ok(None);
     }
-    if system_name.eq_ignore_ascii_case("audit_log")
+    if (system_name.eq_ignore_ascii_case("audit_log") || system_name.eq_ignore_ascii_case("binlog"))
         && paimon::spec::CoreOptions::new(&dynamic_options).table_read_sequence_number_enabled()
     {
-        return Err(DataFusionError::Plan(
-            "table-read.sequence-number.enabled is not supported by dynamic options for $audit_log"
-                .to_string(),
-        ));
+        return Err(DataFusionError::Plan(format!(
+            "table-read.sequence-number.enabled is not supported by dynamic options for ${system_name}"
+        )));
     }
     paimon::spec::CoreOptions::new(&dynamic_options)
         .ensure_read_authorized()
@@ -187,6 +189,11 @@ pub(crate) async fn load(
     if system_name.eq_ignore_ascii_case("audit_log") && !dynamic_options.is_empty() {
         table = table
             .copy_with_time_travel(dynamic_options)
+            .await
+            .map_err(to_datafusion_error)?;
+    } else if system_name.eq_ignore_ascii_case("binlog") && !dynamic_options.is_empty() {
+        table = table
+            .copy_with_time_travel_strict(dynamic_options)
             .await
             .map_err(to_datafusion_error)?;
     }

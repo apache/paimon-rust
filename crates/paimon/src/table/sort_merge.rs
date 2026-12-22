@@ -438,6 +438,7 @@ impl MergeFunction for FirstRowMergeFunction {
 /// and skip field-level retractions for that record.
 #[derive(Debug)]
 pub(crate) struct PartialUpdateMergeFunction {
+    audit_read: bool,
     ignore_delete: bool,
     reduce_singletons: bool,
     remove_record_on_delete: bool,
@@ -552,6 +553,7 @@ impl PartialUpdateMergeFunction {
         Ok(Self {
             ignore_delete: CoreOptions::new(table_options).ignore_delete(),
             reduce_singletons: reduces_singletons(table_options),
+            audit_read: false,
             remove_record_on_delete: PartialUpdateConfig::new(table_options)
                 .remove_record_on_delete(),
             sequence_group_partial_delete: HashSet::new(),
@@ -665,6 +667,7 @@ impl PartialUpdateMergeFunction {
         Ok(Self {
             ignore_delete: CoreOptions::new(table_options).ignore_delete(),
             reduce_singletons: reduces_singletons(table_options),
+            audit_read: false,
             remove_record_on_delete: config.remove_record_on_delete(),
             sequence_group_partial_delete,
             sequence_group_enabled,
@@ -718,6 +721,11 @@ impl MergeFunction for PartialUpdateMergeFunction {
 }
 
 impl PartialUpdateMergeFunction {
+    pub(super) fn for_audit_read(mut self) -> Self {
+        self.audit_read = true;
+        self
+    }
+
     pub(super) fn merge_unreduced(
         &self,
         rows: &[MergeRow],
@@ -888,6 +896,11 @@ impl PartialUpdateMergeFunction {
                     continue;
                 }
                 if self.remove_record_on_delete {
+                    // Java's batch log keeps the previous value for UPDATE_BEFORE.
+                    // The sequence already advanced. Only DELETE removes the row.
+                    if self.audit_read && kind == RowKind::UpdateBefore {
+                        continue;
+                    }
                     current_delete_row = true;
                     if kind == RowKind::Delete {
                         meet_delete = true;

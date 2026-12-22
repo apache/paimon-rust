@@ -3018,7 +3018,9 @@ mod tests {
         for audit in [false, true] {
             let (_dir, scan, estimate) = memory_scan_fixture();
             let plan: Arc<dyn ExecutionPlan> = if audit {
-                Arc::new(super::super::audit_log::PaimonAuditLogScan::new(scan))
+                Arc::new(super::super::audit_log::PaimonAuditLogScan::new(
+                    scan, false,
+                ))
             } else {
                 Arc::new(scan)
             };

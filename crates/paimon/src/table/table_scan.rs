@@ -941,7 +941,7 @@ fn should_use_global_index_row_range_optimization(
         && has_data_predicates
 }
 
-fn should_skip_level_zero_for_scan(
+pub(super) fn should_skip_level_zero_for_scan(
     scan_all_files: bool,
     has_primary_keys: bool,
     deletion_vectors_enabled: bool,
