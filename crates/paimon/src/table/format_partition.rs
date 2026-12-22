@@ -303,7 +303,10 @@ pub fn parse_format_partition_value(value: &str, data_type: &DataType) -> Option
         DataType::Double(_) => parse_java_float(value, false).ok().map(Datum::Double),
         DataType::Char(_) | DataType::VarChar(_) => Some(Datum::String(value.to_string())),
         DataType::Date(_) => parse_partition_date(value).map(Datum::Date),
-        DataType::Time(_) | DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_) => {
+        DataType::Decimal(_)
+        | DataType::Time(_)
+        | DataType::Timestamp(_)
+        | DataType::LocalZonedTimestamp(_) => {
             parse_partition_spec_value(value, data_type).ok().flatten()
         }
         _ => None,
@@ -343,7 +346,8 @@ pub fn format_partition_value(
                 format_partition_date(*value)
             }
         }
-        (Datum::Time(_), DataType::Time(_))
+        (Datum::Decimal { .. } | Datum::Decimal256 { .. }, DataType::Decimal(_))
+        | (Datum::Time(_), DataType::Time(_))
         | (Datum::Timestamp { .. }, DataType::Timestamp(_))
         | (Datum::LocalZonedTimestamp { .. }, DataType::LocalZonedTimestamp(_)) => {
             // Writer, scan pruning and commit must agree on the same path,

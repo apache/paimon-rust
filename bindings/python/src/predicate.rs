@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::error::to_py_err;
+use arrow::datatypes::i256;
 use paimon::spec::{
     DataField, DataType, Datum, DecimalType, Predicate, PredicateBuilder, TableSchema,
 };
@@ -276,7 +277,7 @@ fn local_zoned_timestamp_datum(value: &Bound<'_, PyAny>) -> PyResult<Datum> {
     Ok(Datum::LocalZonedTimestamp { millis, nanos })
 }
 
-/// Convert a `decimal.Decimal` or `int` literal into `Datum::Decimal` at the
+/// Convert a `decimal.Decimal` or `int` literal into a decimal datum at the
 /// column's precision and scale.
 ///
 /// The conversion is exact: values that would need rounding at the column's
@@ -290,35 +291,40 @@ fn decimal_datum(value: &Bound<'_, PyAny>, dec: &DecimalType) -> PyResult<Datum>
         return Err(PyValueError::new_err("bool is not a valid decimal literal"));
     }
 
-    let unscaled = if value.is_instance_of::<PyInt>() {
-        let v: i128 = value.extract().map_err(|_| {
-            PyValueError::new_err("int literal out of supported range for Decimal field")
-        })?;
-        v.checked_mul(10i128.pow(scale)).ok_or_else(|| {
-            PyValueError::new_err("int literal out of supported range for Decimal field")
-        })?
+    let decimal_cls = value.py().import("decimal")?.getattr("Decimal")?;
+    let value = if value.is_instance_of::<PyInt>() {
+        decimal_cls.call1((value,))?
+    } else if value.is_instance(&decimal_cls)? {
+        value.clone()
     } else {
-        let decimal_cls = value.py().import("decimal")?.getattr("Decimal")?;
-        if !value.is_instance(&decimal_cls)? {
-            return Err(PyValueError::new_err(
-                "expected a decimal.Decimal or int literal for Decimal field (float is \
-                 not an exact decimal value)",
-            ));
-        }
-        decimal_to_unscaled(value, scale)?
+        return Err(PyValueError::new_err(
+            "expected a decimal.Decimal or int literal for Decimal field (float is not an exact decimal value)",
+        ));
     };
+    let unscaled = decimal_to_unscaled(&value, scale)?;
+    decimal_coefficient(unscaled, precision, scale)
+}
 
-    // 10^precision fits i128 for the supported precision range (<= 38).
-    if unscaled.unsigned_abs() >= 10u128.pow(precision) {
+fn decimal_coefficient(unscaled: i256, precision: u32, scale: u32) -> PyResult<Datum> {
+    let bound = i256::from(10).wrapping_pow(precision);
+    if unscaled <= -bound || unscaled >= bound {
         return Err(PyValueError::new_err(format!(
             "decimal literal does not fit DECIMAL({precision}, {scale})"
         )));
     }
-    Ok(Datum::Decimal {
-        unscaled,
-        precision,
-        scale,
-    })
+    if precision > DecimalType::MAX_DECIMAL128_PRECISION {
+        Ok(Datum::Decimal256 {
+            unscaled,
+            precision,
+            scale,
+        })
+    } else {
+        Ok(Datum::Decimal {
+            unscaled: unscaled.as_i128(),
+            precision,
+            scale,
+        })
+    }
 }
 
 /// Predicate literals are values to compare, not values to store in the column.
@@ -386,11 +392,7 @@ fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<D
     let start = digits.iter().position(|d| *d != 0).unwrap_or(digits.len());
     let mut digits = &digits[start..];
     if digits.is_empty() {
-        return Ok(Datum::Decimal {
-            unscaled: 0,
-            precision: column.precision(),
-            scale: column.scale(),
-        });
+        return decimal_coefficient(i256::ZERO, column.precision(), column.scale());
     }
     while digits.last() == Some(&0) {
         digits = &digits[..digits.len() - 1];
@@ -402,24 +404,25 @@ fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<D
     let precision = (digits.len() as i64)
         .saturating_add(exponent.max(0))
         .max(scale);
-    if precision > 38 || scale > 38 {
+    if precision > i64::from(DecimalType::MAX_PRECISION) {
         return Err(PyValueError::new_err(
             "decimal predicate literal exceeds Java DECIMAL precision",
         ));
     }
-    let magnitude = digits.iter().fold(0_i128, |v, d| v * 10 + i128::from(*d))
-        * 10_i128.pow(exponent.max(0) as u32);
-    Ok(Datum::Decimal {
-        unscaled: if sign == 1 { -magnitude } else { magnitude },
-        precision: precision as u32,
-        scale: scale as u32,
-    })
+    let magnitude = digits.iter().fold(i256::ZERO, |v, d| {
+        v * i256::from(10) + i256::from(*d as i32)
+    }) * i256::from(10).wrapping_pow(exponent.max(0) as u32);
+    decimal_coefficient(
+        if sign == 1 { -magnitude } else { magnitude },
+        precision as u32,
+        scale as u32,
+    )
 }
 
 /// Rescale a finite `decimal.Decimal` to `scale` exactly via `as_tuple()`
 /// (sign, digits, exponent), avoiding Decimal arithmetic whose context
 /// precision could silently round.
-fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i128> {
+fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i256> {
     let tuple = value.call_method0("as_tuple")?;
     let sign: u8 = tuple.getattr("sign")?.extract()?;
     // For NaN/Infinity the exponent is a string ('n'/'N'/'F') and extraction fails.
@@ -427,39 +430,33 @@ fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i128> {
         PyValueError::new_err("non-finite Decimal (NaN/Infinity) is not a valid literal")
     })?;
     let digits: Vec<u32> = tuple.getattr("digits")?.extract()?;
+    // Zero needs no rescaling. Keep the exponent limit for stored literals.
+    if digits == [0] && exponent <= i64::from(DecimalType::MAX_PRECISION) {
+        return Ok(i256::ZERO);
+    }
 
     let overflow =
         || PyValueError::new_err("decimal literal out of supported range for Decimal field");
-    let mut magnitude: i128 = 0;
-    for d in digits {
-        magnitude = magnitude
-            .checked_mul(10)
-            .and_then(|m| m.checked_add(d as i128))
-            .ok_or_else(overflow)?;
-    }
-
-    // value = ±magnitude * 10^exponent; unscaled = ±magnitude * 10^(exponent + scale).
-    let shift = exponent + scale as i64;
-    let magnitude = if shift >= 0 {
-        u32::try_from(shift)
-            .ok()
-            .filter(|s| *s <= 38)
-            .and_then(|s| magnitude.checked_mul(10i128.pow(s)))
-            .ok_or_else(overflow)?
-    } else if magnitude == 0 {
-        0
-    } else {
-        let down = u32::try_from(-shift).ok().filter(|s| *s <= 38).ok_or_else(
-            // More than 38 digits would have to be truncated; magnitude != 0
-            // means that is always lossy.
-            || rounding_error(scale),
-        )?;
-        let divisor = 10i128.pow(down);
-        if magnitude % divisor != 0 {
+    let shift = exponent
+        .checked_add(i64::from(scale))
+        .ok_or_else(overflow)?;
+    let mut digits = digits.as_slice();
+    if shift < 0 {
+        let kept = digits.len().saturating_sub(shift.unsigned_abs() as usize);
+        if digits[kept..].iter().any(|d| *d != 0) {
             return Err(rounding_error(scale));
         }
-        magnitude / divisor
-    };
+        digits = &digits[..kept];
+    }
+    let zeros = u32::try_from(shift.max(0)).map_err(|_| overflow())?;
+    if zeros > DecimalType::MAX_PRECISION
+        || digits.len() > (DecimalType::MAX_PRECISION - zeros) as usize
+    {
+        return Err(overflow());
+    }
+    let magnitude = digits.iter().fold(i256::ZERO, |n, d| {
+        n * i256::from(10) + i256::from(*d as i32)
+    }) * i256::from(10).wrapping_pow(zeros);
     Ok(if sign == 1 { -magnitude } else { magnitude })
 }
 
@@ -1805,7 +1802,22 @@ value = datetime.datetime(2024, 1, 1, tzinfo=FloatingTz())",
                     scale: 0
                 }
             );
-            for text in ["1E-39", "1E+38"] {
+            for text in ["1E-76", "1E+75"] {
+                assert!(matches!(
+                    predicate_datum(&py_decimal(py, text), &decimal_type(10, 2)).unwrap(),
+                    Datum::Decimal256 { .. }
+                ));
+            }
+            let max = "9".repeat(76);
+            assert_eq!(
+                py_to_datum(&py_decimal(py, &max), &decimal_type(76, 0)).unwrap(),
+                Datum::Decimal256 {
+                    unscaled: max.parse().unwrap(),
+                    precision: 76,
+                    scale: 0
+                }
+            );
+            for text in ["1E-77", "1E+76"] {
                 assert!(predicate_datum(&py_decimal(py, text), &decimal_type(10, 2)).is_err());
             }
         });
@@ -1917,6 +1929,22 @@ value = datetime.datetime(2024, 1, 1, tzinfo=FloatingTz())",
                     scale: 2,
                 }
             );
+        });
+    }
+
+    #[test]
+    fn decimal_zero_fits_full_scale_partition_values() {
+        Python::attach(|py| {
+            let zero = 0i64.into_pyobject(py).unwrap();
+            for precision in [38, 76] {
+                let ty = decimal_type(precision, precision);
+                let expected = decimal_coefficient(i256::ZERO, precision, precision).unwrap();
+                assert_eq!(py_to_datum(&zero, &ty).unwrap(), expected);
+                for text in ["0", "0E+1"] {
+                    assert_eq!(py_to_datum(&py_decimal(py, text), &ty).unwrap(), expected);
+                }
+                assert!(py_to_datum(&py_decimal(py, "1"), &ty).is_err());
+            }
         });
     }
 

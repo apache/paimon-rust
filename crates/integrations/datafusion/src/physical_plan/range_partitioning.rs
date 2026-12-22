@@ -181,6 +181,7 @@ fn supported_type(data_type: &DataType) -> bool {
             | DataType::Date32
             | DataType::Time32(TimeUnit::Millisecond)
             | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
     )
 }
 

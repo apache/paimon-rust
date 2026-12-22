@@ -62,12 +62,13 @@ fn mapped_value(data_type: &DataType, datum: &Datum) -> Option<i64> {
         (
             DataType::Decimal(data_type),
             Datum::Decimal {
-                unscaled,
-                precision,
-                scale,
+                precision, scale, ..
+            }
+            | Datum::Decimal256 {
+                precision, scale, ..
             },
         ) if *precision == data_type.precision() && *scale == data_type.scale() => {
-            i64::try_from(*unscaled).ok()
+            i64::try_from(datum.decimal_parts()?.0.to_i128()?).ok()
         }
         (DataType::Timestamp(data_type), Datum::Timestamp { millis, nanos }) => {
             timestamp_value(data_type.precision(), *millis, *nanos)

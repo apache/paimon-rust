@@ -5233,7 +5233,10 @@ fn datum_to_constant_array(
             Datum::Double(v) => Ok(Arc::new(Float64Array::from(vec![*v; num_rows]))),
             Datum::String(v) => Ok(Arc::new(StringArray::from(vec![v.as_str(); num_rows]))),
             Datum::Date(v) => Ok(Arc::new(Date32Array::from(vec![*v; num_rows]))),
-            Datum::Timestamp { .. } | Datum::LocalZonedTimestamp { .. } | Datum::Decimal { .. } => {
+            Datum::Timestamp { .. }
+            | Datum::LocalZonedTimestamp { .. }
+            | Datum::Decimal { .. }
+            | Datum::Decimal256 { .. } => {
                 let arrow_type =
                     paimon::arrow::paimon_type_to_arrow(data_type).map_err(to_datafusion_error)?;
                 crate::physical_plan::scan::datum_to_scalar(d.clone(), &arrow_type)

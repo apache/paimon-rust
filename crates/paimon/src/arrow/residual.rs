@@ -513,12 +513,13 @@ pub(crate) fn evaluate_exact_leaf_predicate(
     // (e.g. `d > 1.05` on a DECIMAL(_,1) column). Route all decimal value
     // comparisons through a row-wise `datum_cmp` path that is exact for any scale
     // combination. IsNull/IsNotNull carry no literal and stay on the generic path.
-    if matches!(array.data_type(), arrow_schema::DataType::Decimal128(_, _))
-        && !matches!(
-            op,
-            PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
-        )
-    {
+    if matches!(
+        array.data_type(),
+        arrow_schema::DataType::Decimal128(_, _) | arrow_schema::DataType::Decimal256(_, _)
+    ) && !matches!(
+        op,
+        PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
+    ) {
         return evaluate_decimal_leaf(array, op, literals).map(sanitize_filter_mask);
     }
     match op {
@@ -945,7 +946,7 @@ fn evaluate_array_element_equality(
     }
 }
 
-/// Evaluate a value comparison on a Decimal128 column using Paimon's by-value
+/// Evaluate a value comparison on a decimal column using Paimon's by-value
 /// decimal semantics (`datum_cmp`), which normalizes across scales. This is
 /// exact for any (column scale, literal scale) combination and any comparison
 /// operator, including finer-scale literals that cannot be represented at the
@@ -956,31 +957,43 @@ fn evaluate_decimal_leaf(
     op: PredicateOperator,
     literals: &[Datum],
 ) -> Result<BooleanArray, ArrowError> {
+    use arrow_schema::DataType as ArrowType;
+    macro_rules! evaluate {
+        ($ty:ty, $datum:ident, $scale:expr) => {{
+            let scale = u32::try_from(*$scale).map_err(|_| {
+                ArrowError::ComputeError("negative decimal scale is not supported".to_string())
+            })?;
+            let values = array.as_any().downcast_ref::<$ty>().ok_or_else(|| {
+                ArrowError::ComputeError("decimal predicate expects a decimal column".to_string())
+            })?;
+            evaluate_decimal_values(
+                values.iter().map(|v| {
+                    v.map(|unscaled| Datum::$datum {
+                        unscaled,
+                        precision: u32::from(values.precision()),
+                        scale,
+                    })
+                }),
+                op,
+                literals,
+            )
+        }};
+    }
+    match array.data_type() {
+        ArrowType::Decimal128(_, s) => evaluate!(Decimal128Array, Decimal, s),
+        ArrowType::Decimal256(_, s) => evaluate!(arrow_array::Decimal256Array, Decimal256, s),
+        _ => Err(ArrowError::ComputeError("expected decimal column".into())),
+    }
+}
+
+fn evaluate_decimal_values(
+    decimals: impl ExactSizeIterator<Item = Option<Datum>>,
+    op: PredicateOperator,
+    literals: &[Datum],
+) -> Result<BooleanArray, ArrowError> {
     use std::cmp::Ordering;
-
-    let decimals = array
-        .as_any()
-        .downcast_ref::<Decimal128Array>()
-        .ok_or_else(|| {
-            ArrowError::ComputeError("decimal predicate expects a Decimal128 column".to_string())
-        })?;
-    let col_scale = match array.data_type() {
-        arrow_schema::DataType::Decimal128(_, s) => u32::try_from(*s).map_err(|_| {
-            ArrowError::ComputeError("negative decimal scale is not supported".to_string())
-        })?,
-        _ => unreachable!("guarded by caller"),
-    };
-
-    // Compare one column value (as a Datum::Decimal at the column scale) against a
-    // literal Datum. `precision` is irrelevant to `datum_cmp` (it compares by
-    // value), so any value is fine.
-    let cmp = |v: i128, lit: &Datum| -> Result<Ordering, ArrowError> {
-        let cell = Datum::Decimal {
-            unscaled: v,
-            precision: 38,
-            scale: col_scale,
-        };
-        crate::spec::datum_cmp(&cell, lit).ok_or_else(|| {
+    let cmp = |cell: &Datum, lit: &Datum| -> Result<Ordering, ArrowError> {
+        crate::spec::datum_cmp(cell, lit).ok_or_else(|| {
             ArrowError::ComputeError(
                 "decimal column compared against a non-decimal literal".to_string(),
             )
@@ -989,7 +1002,7 @@ fn evaluate_decimal_leaf(
 
     let require_decimal = |lit: &Datum| -> Result<(), ArrowError> {
         match lit {
-            Datum::Decimal { .. } => Ok(()),
+            Datum::Decimal { .. } | Datum::Decimal256 { .. } => Ok(()),
             _ => Err(ArrowError::ComputeError(
                 "decimal column compared against a non-decimal literal".to_string(),
             )),
@@ -997,12 +1010,11 @@ fn evaluate_decimal_leaf(
     };
 
     let mut builder = Vec::with_capacity(decimals.len());
-    for i in 0..decimals.len() {
-        if decimals.is_null(i) {
+    for cell in decimals {
+        let Some(v) = cell.as_ref() else {
             builder.push(None);
             continue;
-        }
-        let v = decimals.value(i);
+        };
         let keep = match op {
             PredicateOperator::Eq
             | PredicateOperator::NotEq

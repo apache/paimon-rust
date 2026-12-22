@@ -222,6 +222,10 @@ async fn orc_bounded_strings_use_java_character_widths() {
 #[test]
 fn orc_rejects_incompatible_logical_types_before_opening_files() {
     for ty in [
+        DataType::Decimal(crate::spec::DecimalType::new(39, 0).unwrap()),
+        DataType::Array(ArrayType::new(DataType::Decimal(
+            crate::spec::DecimalType::new(76, 38).unwrap(),
+        ))),
         DataType::Vector(VectorType::try_new(true, 2, DataType::Float(FloatType::new())).unwrap()),
         DataType::Variant(VariantType::new()),
         DataType::Geometry(crate::spec::GeometryType::default()),

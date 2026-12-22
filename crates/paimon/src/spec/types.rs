@@ -1099,18 +1099,21 @@ impl FromStr for DecimalType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(DecimalType {
-            nullable,
-            precision,
-            scale,
-        })
+        Self::with_nullable(nullable, precision, scale)
     }
 }
 
 impl DecimalType {
     pub const MIN_PRECISION: u32 = 1;
 
-    pub const MAX_PRECISION: u32 = 38;
+    pub const MAX_DECIMAL128_PRECISION: u32 = 38;
+
+    pub const MAX_PRECISION: u32 = 76;
+
+    /// Precisions above 38 use Arrow Decimal256 and 32-byte BinaryRow slots.
+    pub fn is_wide(&self) -> bool {
+        self.precision > Self::MAX_DECIMAL128_PRECISION
+    }
 
     pub const DEFAULT_PRECISION: u32 = 10;
 
