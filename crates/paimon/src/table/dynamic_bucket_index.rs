@@ -887,7 +887,14 @@ impl DynamicBucketIndex {
             if let Some(index_manifest_name) = snapshot.index_manifest() {
                 let manifest_dir = snapshot_manager.manifest_dir();
                 let index_manifest_path = format!("{manifest_dir}/{index_manifest_name}");
-                IndexManifest::read(self.table.file_io(), &index_manifest_path).await?
+                IndexManifest::read_filtered(
+                    self.table.file_io(),
+                    &index_manifest_path,
+                    false,
+                    false,
+                    |candidate| Ok(candidate.index_type == HASH_INDEX),
+                )
+                .await?
             } else {
                 Vec::new()
             }

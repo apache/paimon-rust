@@ -162,8 +162,45 @@ where
     decode_manifest_streaming(&mut block_iter, &writer_schema, filter)
 }
 
-pub(crate) use index_manifest_entry_decode::SlimIndexManifestEntry;
+pub(crate) use index_manifest_entry_decode::{IndexManifestEntryCandidate, SlimIndexManifestEntry};
 pub(crate) use manifest_entry_decode::SlimManifestEntry;
+
+/// Decode `IndexManifestEntry` records from Avro OCF bytes with optional early
+/// filtering and optional skipping of deletion-vector ranges.
+pub(crate) fn from_index_manifest_bytes_filtered<F>(
+    bytes: &[u8],
+    only_add: bool,
+    need_dv_ranges: bool,
+    mut keep: Option<&mut F>,
+) -> crate::Result<Vec<crate::spec::IndexManifestEntry>>
+where
+    F: FnMut(&IndexManifestEntryCandidate<'_>) -> crate::Result<bool>,
+{
+    let mut cache = SchemaCache::new();
+    let (header, mut block_iter) = parse_ocf_streaming(bytes)?;
+    let writer_schema = cache.get_or_parse(&header.schema_json)?;
+
+    let mut results = Vec::new();
+    while let Some(block) = block_iter.next_block()? {
+        if keep.is_none() {
+            results.reserve(block.object_count);
+        }
+        let mut cursor = AvroCursor::new(&block.data);
+        for _ in 0..block.object_count {
+            if let Some(entry) = index_manifest_entry_decode::decode_index_manifest_entry_filtered(
+                &mut cursor,
+                &writer_schema,
+                writer_schema.is_union_wrapped,
+                only_add,
+                need_dv_ranges,
+                keep.as_deref_mut(),
+            )? {
+                results.push(entry);
+            }
+        }
+    }
+    Ok(results)
+}
 
 /// Visit every entry of a manifest file as a borrowed [`SlimManifestEntry`].
 ///

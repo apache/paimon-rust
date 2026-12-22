@@ -710,13 +710,19 @@ async fn try_stat_file_size(file_io: &FileIO, path: &str) -> crate::Result<i64> 
     }
 }
 
-/// Read an index manifest file. Returns (entries, file_size_in_bytes).
+/// Read an index manifest file without decoding deletion-vector ranges.
+/// Returns (entries, file_size_in_bytes).
 async fn try_read_index_manifest_with_size(
     file_io: &FileIO,
     path: &str,
 ) -> crate::Result<(Vec<crate::spec::IndexManifestEntry>, i64)> {
-    match IndexManifest::read_with_size(file_io, path).await {
-        Ok(result) => Ok(result),
+    let input_file = file_io.new_input(path)?;
+    match input_file.read().await {
+        Ok(content) => {
+            let size = content.len() as i64;
+            let entries = IndexManifest::read_from_bytes_projected(&content, false, false)?;
+            Ok((entries, size))
+        }
         Err(crate::Error::IoUnexpected { ref source, .. })
             if source.kind() == opendal::ErrorKind::NotFound =>
         {

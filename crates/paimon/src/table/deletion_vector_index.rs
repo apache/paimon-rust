@@ -125,21 +125,23 @@ pub(super) async fn read_bucket(
         table.location().trim_end_matches('/'),
         index_manifest_name
     );
-    let index_entries = IndexManifest::read(table.file_io(), &manifest_path).await?;
+    let index_entries =
+        IndexManifest::read_filtered(table.file_io(), &manifest_path, true, true, |candidate| {
+            Ok(candidate.bucket == bucket
+                && candidate.partition == partition
+                && candidate.index_type == DELETION_VECTORS_INDEX_TYPE)
+        })
+        .await?;
     let containers = index_entries
         .into_iter()
         .filter(|entry| {
-            entry.kind == FileKind::Add
-                && entry.bucket == bucket
-                && entry.partition == partition
-                && entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE
-                && selected_files.is_none_or(|files| {
-                    entry
-                        .index_file
-                        .deletion_vectors_ranges
-                        .as_ref()
-                        .is_some_and(|ranges| ranges.keys().any(|name| files.contains(name)))
-                })
+            selected_files.is_none_or(|files| {
+                entry
+                    .index_file
+                    .deletion_vectors_ranges
+                    .as_ref()
+                    .is_some_and(|ranges| ranges.keys().any(|name| files.contains(name)))
+            })
         })
         .collect::<Vec<_>>();
     let bitmaps = read_vectors(table, partition, bucket, &containers).await?;

@@ -140,6 +140,67 @@ impl IndexManifest {
         crate::spec::avro::from_avro_bytes_fast(bytes)
     }
 
+    /// Read index manifest entries from a file without a row filter, decoding
+    /// deletion-vector range maps in place in a single pass when `need_dv_ranges`
+    /// is true or skipping them when false.
+    pub(crate) async fn read_projected(
+        file_io: &FileIO,
+        path: &str,
+        only_add: bool,
+        need_dv_ranges: bool,
+    ) -> Result<Vec<IndexManifestEntry>> {
+        let input_file = file_io.new_input(path)?;
+        let content = input_file.read().await?;
+        Self::read_from_bytes_projected(&content, only_add, need_dv_ranges)
+    }
+
+    /// Read index manifest entries from Avro-encoded bytes without a row filter.
+    pub(crate) fn read_from_bytes_projected(
+        bytes: &[u8],
+        only_add: bool,
+        need_dv_ranges: bool,
+    ) -> Result<Vec<IndexManifestEntry>> {
+        crate::spec::avro::from_index_manifest_bytes_filtered::<
+            fn(&crate::spec::avro::IndexManifestEntryCandidate<'_>) -> Result<bool>,
+        >(bytes, only_add, need_dv_ranges, None)
+    }
+
+    /// Read index manifest entries from a file with early filtering and optional
+    /// skipping of deletion-vector range maps.
+    pub(crate) async fn read_filtered<F>(
+        file_io: &FileIO,
+        path: &str,
+        only_add: bool,
+        need_dv_ranges: bool,
+        keep: F,
+    ) -> Result<Vec<IndexManifestEntry>>
+    where
+        F: FnMut(&crate::spec::avro::IndexManifestEntryCandidate<'_>) -> Result<bool>,
+    {
+        let input_file = file_io.new_input(path)?;
+        let content = input_file.read().await?;
+        Self::read_from_bytes_filtered(&content, only_add, need_dv_ranges, keep)
+    }
+
+    /// Read index manifest entries from Avro-encoded bytes with early filtering
+    /// and optional skipping of deletion-vector range maps.
+    pub(crate) fn read_from_bytes_filtered<F>(
+        bytes: &[u8],
+        only_add: bool,
+        need_dv_ranges: bool,
+        mut keep: F,
+    ) -> Result<Vec<IndexManifestEntry>>
+    where
+        F: FnMut(&crate::spec::avro::IndexManifestEntryCandidate<'_>) -> Result<bool>,
+    {
+        crate::spec::avro::from_index_manifest_bytes_filtered(
+            bytes,
+            only_add,
+            need_dv_ranges,
+            Some(&mut keep),
+        )
+    }
+
     /// Write index manifest entries to a file.
     pub async fn write(file_io: &FileIO, path: &str, entries: &[IndexManifestEntry]) -> Result<()> {
         Self::write_with_compression(
@@ -849,5 +910,370 @@ mod tests {
             None
         );
         assert_eq!(decoded[0].index_file.external_path, None);
+    }
+
+    #[test]
+    fn test_read_from_bytes_filtered_all_dv_writer_schema_variants() {
+        for nullable_items in [false, true] {
+            for has_cardinality in [false, true] {
+                let mut schema: serde_json::Value =
+                    serde_json::from_str(INDEX_MANIFEST_ENTRY_SCHEMA).unwrap();
+                let items = &mut schema["fields"][8]["type"][1]["items"];
+                let mut record = items[1].clone();
+                if !has_cardinality {
+                    record["fields"].as_array_mut().unwrap().pop();
+                }
+                *items = if nullable_items {
+                    serde_json::json!(["null", record])
+                } else {
+                    record
+                };
+
+                let deleted_dv = IndexManifestEntry {
+                    version: 1,
+                    kind: FileKind::Delete,
+                    partition: vec![0; 12],
+                    bucket: 0,
+                    index_file: IndexFileMeta {
+                        index_type: "DELETION_VECTORS".into(),
+                        file_name: "index-del".into(),
+                        file_size: 80,
+                        row_count: 1,
+                        deletion_vectors_ranges: Some(IndexMap::from([(
+                            "data-del.parquet".into(),
+                            DeletionVectorMeta {
+                                offset: 1,
+                                length: 12,
+                                cardinality: has_cardinality.then_some(2),
+                            },
+                        )])),
+                        external_path: None,
+                        global_index_meta: None,
+                    },
+                };
+                let add_dv_b0 = IndexManifestEntry {
+                    version: 1,
+                    kind: FileKind::Add,
+                    partition: vec![0; 12],
+                    bucket: 0,
+                    index_file: IndexFileMeta {
+                        index_type: "DELETION_VECTORS".into(),
+                        file_name: "index-b0".into(),
+                        file_size: 100,
+                        row_count: 2,
+                        deletion_vectors_ranges: Some(IndexMap::from([
+                            (
+                                "data-0.parquet".into(),
+                                DeletionVectorMeta {
+                                    offset: 1,
+                                    length: 26,
+                                    cardinality: has_cardinality.then_some(3),
+                                },
+                            ),
+                            (
+                                "data-1.parquet".into(),
+                                DeletionVectorMeta {
+                                    offset: 31,
+                                    length: 22,
+                                    cardinality: None,
+                                },
+                            ),
+                        ])),
+                        external_path: Some("s3://bucket/index-b0".into()),
+                        global_index_meta: None,
+                    },
+                };
+                let add_global = global_index_entry(Some(vec![1, 2, 3]));
+                let add_dv_b1 = IndexManifestEntry {
+                    version: 1,
+                    kind: FileKind::Add,
+                    partition: vec![0; 12],
+                    bucket: 1,
+                    index_file: IndexFileMeta {
+                        index_type: "DELETION_VECTORS".into(),
+                        file_name: "index-b1".into(),
+                        file_size: 120,
+                        row_count: 1,
+                        deletion_vectors_ranges: Some(IndexMap::from([(
+                            "data-b1.parquet".into(),
+                            DeletionVectorMeta {
+                                offset: 5,
+                                length: 16,
+                                cardinality: has_cardinality.then_some(5),
+                            },
+                        )])),
+                        external_path: None,
+                        global_index_meta: None,
+                    },
+                };
+                let entries = vec![
+                    deleted_dv.clone(),
+                    add_dv_b0.clone(),
+                    add_global.clone(),
+                    add_dv_b1.clone(),
+                ];
+                let bytes = crate::spec::to_avro_bytes(&schema.to_string(), &entries).unwrap();
+
+                // only_add=true, need_dv_ranges=false skips Delete and omits DV ranges.
+                let without_dv =
+                    IndexManifest::read_from_bytes_filtered(&bytes, true, false, |_| Ok(true))
+                        .unwrap();
+                assert_eq!(without_dv.len(), 3);
+                for (actual, expected) in
+                    without_dv.iter().zip([&add_dv_b0, &add_global, &add_dv_b1])
+                {
+                    let mut expected_no_dv = expected.clone();
+                    expected_no_dv.index_file.deletion_vectors_ranges = None;
+                    assert_eq!(
+                        actual, &expected_no_dv,
+                        "nullable_items={nullable_items}, has_cardinality={has_cardinality}"
+                    );
+                }
+
+                // Unfiltered single-pass projected decode preserves DV ranges when requested
+                // and skips Delete entries.
+                let projected_with_dv =
+                    IndexManifest::read_from_bytes_projected(&bytes, true, true).unwrap();
+                assert_eq!(
+                    projected_with_dv,
+                    vec![add_dv_b0.clone(), add_global.clone(), add_dv_b1.clone()],
+                    "nullable_items={nullable_items}, has_cardinality={has_cardinality}"
+                );
+                let projected_without_dv =
+                    IndexManifest::read_from_bytes_projected(&bytes, true, false).unwrap();
+                assert_eq!(projected_without_dv, without_dv);
+
+                // only_add=true, need_dv_ranges=true filtering to global index entries.
+                let only_global =
+                    IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| {
+                        Ok(c.index_field_id.is_some())
+                    })
+                    .unwrap();
+                assert_eq!(only_global, vec![add_global.clone()]);
+
+                // Bookmark rewind decodes DV ranges for surviving DV entries, with partition + bucket.
+                let only_b1 = IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| {
+                    Ok(c.bucket == 1 && c.partition == add_dv_b1.partition.as_slice())
+                })
+                .unwrap();
+                assert_eq!(only_b1, vec![add_dv_b1.clone()]);
+
+                // only_add=false exposes `kind` so callers can match or reject Delete entries.
+                let only_delete =
+                    IndexManifest::read_from_bytes_filtered(&bytes, false, true, |c| {
+                        Ok(c.kind == FileKind::Delete)
+                    })
+                    .unwrap();
+                assert_eq!(only_delete, vec![deleted_dv]);
+
+                // Errors returned by `keep` propagate immediately.
+                let err = IndexManifest::read_from_bytes_filtered(&bytes, false, true, |c| {
+                    if c.kind == FileKind::Delete {
+                        return Err(crate::Error::DataInvalid {
+                            message: "unexpected delete".into(),
+                            source: None,
+                        });
+                    }
+                    Ok(true)
+                })
+                .unwrap_err();
+                assert!(matches!(err, crate::Error::DataInvalid { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_from_bytes_filtered_skips_dv_ranges_without_decoding_strings() {
+        let marker = "BAD_DV_F0_MARKER";
+        let dv_entry = IndexManifestEntry {
+            version: 1,
+            kind: FileKind::Add,
+            partition: vec![0; 12],
+            bucket: 0,
+            index_file: IndexFileMeta {
+                index_type: "DELETION_VECTORS".into(),
+                file_name: "index-dv".into(),
+                file_size: 64,
+                row_count: 1,
+                deletion_vectors_ranges: Some(IndexMap::from([(
+                    marker.into(),
+                    DeletionVectorMeta {
+                        offset: 1,
+                        length: 10,
+                        cardinality: Some(1),
+                    },
+                )])),
+                external_path: None,
+                global_index_meta: None,
+            },
+        };
+        let global_entry = global_index_entry(None);
+        let mut bytes = crate::spec::to_avro_bytes_with_compression(
+            INDEX_MANIFEST_ENTRY_SCHEMA,
+            &[dv_entry.clone(), global_entry.clone()],
+            "null",
+        )
+        .unwrap();
+
+        // Corrupt f0 string bytes in-place with invalid UTF-8 (same length so Avro framing stays valid).
+        let pos = bytes
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .expect("marker must appear in uncompressed OCF block");
+        bytes[pos..pos + marker.len()].fill(0xFF);
+
+        // Full decode must fail on invalid UTF-8 inside f0.
+        assert!(IndexManifest::read_from_bytes(&bytes).is_err());
+
+        // need_dv_ranges=false skips DV ranges without decoding f0 strings (projected & filtered).
+        let skipped_projected =
+            IndexManifest::read_from_bytes_projected(&bytes, true, false).unwrap();
+        assert_eq!(skipped_projected.len(), 2);
+        assert_eq!(
+            skipped_projected[0].index_file.deletion_vectors_ranges,
+            None
+        );
+        assert_eq!(skipped_projected[1], global_entry);
+        assert!(IndexManifest::read_from_bytes_projected(&bytes, true, true).is_err());
+
+        let skipped =
+            IndexManifest::read_from_bytes_filtered(&bytes, true, false, |_| Ok(true)).unwrap();
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[0].index_file.deletion_vectors_ranges, None);
+        assert_eq!(skipped[1], global_entry);
+
+        // need_dv_ranges=true still skips DV ranges on filtered-out entries.
+        let global_only = IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| {
+            Ok(c.index_field_id.is_some())
+        })
+        .unwrap();
+        assert_eq!(global_only, vec![global_entry]);
+
+        // Matching the corrupted DV entry with need_dv_ranges=true rewinds and triggers UTF-8 validation.
+        assert!(
+            IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| {
+                Ok(c.index_type == "DELETION_VECTORS")
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_read_from_bytes_filtered_reordered_union_wrapped_and_multiblock() {
+        let mut record_schema: serde_json::Value =
+            serde_json::from_str(INDEX_MANIFEST_ENTRY_SCHEMA).unwrap();
+        let fields = record_schema["fields"].as_array_mut().unwrap();
+        // Reverse field order so `_GLOBAL_INDEX` precedes `_DELETIONS_VECTORS_RANGES`
+        // and `_KIND` appears after `_DELETIONS_VECTORS_RANGES`, and add an unknown field.
+        fields.reverse();
+        fields.insert(
+            2,
+            serde_json::json!({"name": "_FUTURE_EXTRA", "type": ["null", "string"], "default": null}),
+        );
+        let union_schema = serde_json::json!(["null", record_schema]);
+        let schema = Schema::parse_str(&union_schema.to_string()).unwrap();
+
+        let dv_block1 = IndexManifestEntry {
+            version: 1,
+            kind: FileKind::Add,
+            partition: vec![0; 12],
+            bucket: 1,
+            index_file: IndexFileMeta {
+                index_type: "DELETION_VECTORS".into(),
+                file_name: "dv-b1".into(),
+                file_size: 40,
+                row_count: 1,
+                deletion_vectors_ranges: Some(IndexMap::from([(
+                    "data-b1.parquet".into(),
+                    DeletionVectorMeta {
+                        offset: 2,
+                        length: 14,
+                        cardinality: Some(4),
+                    },
+                )])),
+                external_path: None,
+                global_index_meta: None,
+            },
+        };
+        let del_block1 = IndexManifestEntry {
+            kind: FileKind::Delete,
+            index_file: IndexFileMeta {
+                file_name: "dv-deleted".into(),
+                ..dv_block1.index_file.clone()
+            },
+            ..dv_block1.clone()
+        };
+        let dv_block2 = IndexManifestEntry {
+            bucket: 2,
+            index_file: IndexFileMeta {
+                file_name: "dv-b2".into(),
+                deletion_vectors_ranges: Some(IndexMap::from([(
+                    "data-b2.parquet".into(),
+                    DeletionVectorMeta {
+                        offset: 8,
+                        length: 22,
+                        cardinality: None,
+                    },
+                )])),
+                ..dv_block1.index_file.clone()
+            },
+            ..dv_block1.clone()
+        };
+        let global_block2 = global_index_entry(Some(vec![7, 8]));
+
+        let to_union_record = |entry: &IndexManifestEntry| {
+            let mut val = to_value(entry).unwrap();
+            match val {
+                Value::Map(ref mut map) => {
+                    map.insert(
+                        "_FUTURE_EXTRA".into(),
+                        Value::Union(1, Box::new(Value::String("ignored".into()))),
+                    );
+                }
+                Value::Record(ref mut rec_fields) => {
+                    rec_fields.push((
+                        "_FUTURE_EXTRA".into(),
+                        Value::Union(1, Box::new(Value::String("ignored".into()))),
+                    ));
+                }
+                other => panic!("expected map or record, got {other:?}"),
+            }
+            Value::Union(1, Box::new(val)).resolve(&schema).unwrap()
+        };
+
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(to_union_record(&dv_block1)).unwrap();
+        writer.append(to_union_record(&del_block1)).unwrap();
+        writer.flush().unwrap();
+        writer.append(to_union_record(&dv_block2)).unwrap();
+        writer.append(to_union_record(&global_block2)).unwrap();
+        let bytes = writer.into_inner().unwrap();
+
+        // Multi-block bookmark rewind and single-pass projected decode both skip Delete
+        // even when `_KIND` trails DV ranges.
+        let all_live_projected =
+            IndexManifest::read_from_bytes_projected(&bytes, true, true).unwrap();
+        assert_eq!(
+            all_live_projected,
+            vec![dv_block1.clone(), dv_block2.clone(), global_block2.clone()]
+        );
+
+        let all_live =
+            IndexManifest::read_from_bytes_filtered(&bytes, true, true, |_| Ok(true)).unwrap();
+        assert_eq!(
+            all_live,
+            vec![dv_block1.clone(), dv_block2.clone(), global_block2.clone()]
+        );
+
+        let block2_dv =
+            IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| Ok(c.bucket == 2))
+                .unwrap();
+        assert_eq!(block2_dv, vec![dv_block2]);
+
+        let only_global = IndexManifest::read_from_bytes_filtered(&bytes, true, true, |c| {
+            Ok(c.index_field_id.is_some())
+        })
+        .unwrap();
+        assert_eq!(only_global, vec![global_block2]);
     }
 }

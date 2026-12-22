@@ -30,9 +30,17 @@ impl<'a> AvroCursor<'a> {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    #[inline]
+    pub(crate) fn fork_at(&self, pos: usize) -> Self {
+        debug_assert!(pos <= self.data.len());
+        Self {
+            data: self.data,
+            pos,
+        }
     }
 
     #[inline]

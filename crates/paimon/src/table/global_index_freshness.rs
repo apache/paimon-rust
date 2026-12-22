@@ -270,7 +270,13 @@ pub(super) async fn indexed_columns_unchanged(
         return Ok(true);
     };
     let path = table.snapshot_manager().manifest_path(manifest);
-    let entries = IndexManifest::read(table.file_io(), &path).await?;
+    let entries = IndexManifest::read_filtered(table.file_io(), &path, true, false, |candidate| {
+        Ok(
+            normalize_queryable_global_index_type(candidate.index_type).is_some()
+                && candidate.index_field_id.is_some(),
+        )
+    })
+    .await?;
     let fields = table.schema().fields();
     let partition_fields = table.schema().partition_fields();
     let mut indexes = Vec::new();

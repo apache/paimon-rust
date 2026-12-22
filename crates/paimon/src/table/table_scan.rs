@@ -680,15 +680,63 @@ fn scan_predicate_field_ids(predicates: &[Predicate], schema_fields: &[DataField
         .collect()
 }
 
+fn retain_index_manifest_kind_and_type(
+    kind: FileKind,
+    index_type: &str,
+    global_index_needed: bool,
+    deletion_vectors_needed: bool,
+) -> bool {
+    kind == FileKind::Add
+        && ((deletion_vectors_needed && index_type == DELETION_VECTORS_INDEX_TYPE)
+            || (global_index_needed && normalize_scan_index_type(index_type).is_some()))
+}
+
+#[cfg(test)]
 fn retain_index_manifest_entry(
     entry: &IndexManifestEntry,
     global_index_needed: bool,
     deletion_vectors_needed: bool,
 ) -> bool {
-    entry.kind == FileKind::Add
-        && ((deletion_vectors_needed && entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
-            || (global_index_needed
-                && normalize_scan_index_type(&entry.index_file.index_type).is_some()))
+    retain_index_manifest_kind_and_type(
+        entry.kind,
+        &entry.index_file.index_type,
+        global_index_needed,
+        deletion_vectors_needed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retain_index_manifest_candidate(
+    kind: FileKind,
+    partition: &[u8],
+    index_type: &str,
+    index_field_id: Option<i32>,
+    global_index_needed: bool,
+    deletion_vectors_needed: bool,
+    partition_filter: Option<&PartitionFilter>,
+    predicate_field_ids: &HashSet<i32>,
+) -> crate::Result<bool> {
+    if !retain_index_manifest_kind_and_type(
+        kind,
+        index_type,
+        global_index_needed,
+        deletion_vectors_needed,
+    ) {
+        return Ok(false);
+    }
+    if let Some(filter) = partition_filter {
+        if !filter.matches_entry(partition)? {
+            return Ok(false);
+        }
+    }
+    if normalize_scan_index_type(index_type).is_none() {
+        return Ok(true);
+    }
+    let Some(field_id) = index_field_id else {
+        // Keep malformed entries so the scanner can preserve fail-loud validation.
+        return Ok(true);
+    };
+    Ok(predicate_field_ids.contains(&field_id))
 }
 
 fn retain_index_manifest_entry_for_scan(
@@ -698,22 +746,20 @@ fn retain_index_manifest_entry_for_scan(
     partition_filter: Option<&PartitionFilter>,
     predicate_field_ids: &HashSet<i32>,
 ) -> crate::Result<bool> {
-    if !retain_index_manifest_entry(entry, global_index_needed, deletion_vectors_needed) {
-        return Ok(false);
-    }
-    if let Some(filter) = partition_filter {
-        if !filter.matches_entry(&entry.partition)? {
-            return Ok(false);
-        }
-    }
-    if normalize_scan_index_type(&entry.index_file.index_type).is_none() {
-        return Ok(true);
-    }
-    let Some(global_index) = entry.index_file.global_index_meta.as_ref() else {
-        // Keep malformed entries so the scanner can preserve fail-loud validation.
-        return Ok(true);
-    };
-    Ok(predicate_field_ids.contains(&global_index.index_field_id))
+    retain_index_manifest_candidate(
+        entry.kind,
+        &entry.partition,
+        &entry.index_file.index_type,
+        entry
+            .index_file
+            .global_index_meta
+            .as_ref()
+            .map(|meta| meta.index_field_id),
+        global_index_needed,
+        deletion_vectors_needed,
+        partition_filter,
+        predicate_field_ids,
+    )
 }
 
 /// A deletion-vector entry whose on-disk path is not resolved yet.
@@ -2775,27 +2821,61 @@ impl<'a> PaimonTableScan<'a> {
                 .data_predicates
                 .iter()
                 .any(Predicate::contains_text_match);
-        let mut entries = Vec::new();
         let mut index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
-        for entry in IndexManifest::read(self.table.file_io(), &path).await? {
-            if !full_text_needed
-                && entry
-                    .index_file
-                    .index_type
-                    .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+        let entries = if deletion_vectors_needed && self.partition_filter.is_none() {
+            // Every live deletion-vector entry survives when there is no partition filter,
+            // so decode DV ranges in place in a single pass instead of bookmarking & rewinding.
+            let mut entries = Vec::new();
+            for entry in
+                IndexManifest::read_projected(self.table.file_io(), &path, true, true).await?
             {
-                continue;
+                if !full_text_needed
+                    && entry
+                        .index_file
+                        .index_type
+                        .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                {
+                    continue;
+                }
+                if retain_index_manifest_entry_for_scan(
+                    &entry,
+                    global_index_needed,
+                    deletion_vectors_needed,
+                    self.partition_filter.as_ref(),
+                    &predicate_field_ids,
+                )? {
+                    entries.push(entry);
+                }
             }
-            if retain_index_manifest_entry_for_scan(
-                &entry,
-                global_index_needed,
+            entries
+        } else {
+            IndexManifest::read_filtered(
+                self.table.file_io(),
+                &path,
+                true,
                 deletion_vectors_needed,
-                self.partition_filter.as_ref(),
-                &predicate_field_ids,
-            )? {
-                entries.push(entry);
-            }
-        }
+                |candidate| {
+                    if !full_text_needed
+                        && candidate
+                            .index_type
+                            .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                    {
+                        return Ok(false);
+                    }
+                    retain_index_manifest_candidate(
+                        candidate.kind,
+                        candidate.partition,
+                        candidate.index_type,
+                        candidate.index_field_id,
+                        global_index_needed,
+                        deletion_vectors_needed,
+                        self.partition_filter.as_ref(),
+                        &predicate_field_ids,
+                    )
+                },
+            )
+            .await?
+        };
         Ok(Some(index_schema.filter_entries(entries).await))
     }
 
