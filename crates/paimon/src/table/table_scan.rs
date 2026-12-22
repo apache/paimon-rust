@@ -41,6 +41,7 @@ use super::stats_filter::{
 };
 use super::{find_field_id_by_name, Table};
 use crate::io::FileIO;
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
     DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
@@ -2853,7 +2854,11 @@ impl<'a> PaimonTableScan<'a> {
                 self.table.file_io(),
                 &path,
                 true,
-                deletion_vectors_needed,
+                if deletion_vectors_needed {
+                    DvReadMode::FilterByLocation
+                } else {
+                    DvReadMode::Skip
+                },
                 |candidate| {
                     if !full_text_needed
                         && candidate

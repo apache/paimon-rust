@@ -32,7 +32,7 @@ impl AvroRecordDecode for IndexManifestEntry {
         // The generic OCF decoder already consumed the top-level union.
         decode_index_manifest_entry_filtered::<
             fn(&IndexManifestEntryCandidate<'_>) -> crate::Result<bool>,
-        >(cursor, writer_schema, false, false, true, None)?
+        >(cursor, writer_schema, false, false, DvReadMode::Read, None)?
         .ok_or_else(|| crate::Error::UnexpectedError {
             message: "unfiltered index manifest decode unexpectedly returned None".into(),
             source: None,
@@ -49,21 +49,47 @@ pub(crate) struct IndexManifestEntryCandidate<'a> {
     pub index_field_id: Option<i32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DvReadMode {
+    Skip,
+    Read,
+    /// For DELETION_VECTORS only, the filter can decide from the kind, partition,
+    /// bucket and index type without waiting for the global index field ID.
+    FilterByLocation,
+}
+
+impl DvReadMode {
+    pub(super) fn for_schema(self, schema: &WriterSchema) -> Self {
+        if self == Self::FilterByLocation {
+            // A writer can reorder fields. Defer filtering if any input is still
+            // unread at the first range array. Missing fields use their defaults.
+            let mut saw_ranges = false;
+            for field in &schema.fields {
+                match field.name.as_str() {
+                    "_DELETIONS_VECTORS_RANGES" | "_DELETION_VECTORS_RANGES" => saw_ranges = true,
+                    "_KIND" | "_PARTITION" | "_BUCKET" | "_INDEX_TYPE" if saw_ranges => {
+                        return Self::Read;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self
+    }
+}
+
 /// Decode an `IndexManifestEntry` with optional zero-copy early filtering and
 /// optional skipping of `_DELETIONS_VECTORS_RANGES`.
 ///
-/// `_GLOBAL_INDEX` appears after `_DELETIONS_VECTORS_RANGES` in the Avro wire
-/// schema. When `keep` is `Some` and `need_dv_ranges` is true, deletion-vector
-/// ranges are skipped during the main pass and only decoded via a forked cursor
-/// if the entry survives `keep`. When `keep` is `None` and `need_dv_ranges` is
-/// true, deletion-vector ranges are decoded in place in a single pass.
+/// Decode ranges in place when the filter can decide before the array.
+/// Otherwise bookmark them until the complete candidate is available.
 pub(crate) fn decode_index_manifest_entry_filtered<'a, F>(
     cursor: &mut AvroCursor<'a>,
     writer_schema: &WriterSchema,
     is_union_wrapped: bool,
     only_add: bool,
-    need_dv_ranges: bool,
-    keep: Option<&mut F>,
+    dv_mode: DvReadMode,
+    mut keep: Option<&mut F>,
 ) -> crate::Result<Option<IndexManifestEntry>>
 where
     F: FnMut(&IndexManifestEntryCandidate<'_>) -> crate::Result<bool>,
@@ -134,13 +160,26 @@ where
             "_FILE_SIZE" => file_size = read_long_field(cursor, field.nullable)?,
             "_ROW_COUNT" => row_count = read_long_field(cursor, field.nullable)?,
             "_DELETIONS_VECTORS_RANGES" | "_DELETION_VECTORS_RANGES" => {
-                if need_dv_ranges && keep.is_none() {
+                if dv_mode == DvReadMode::FilterByLocation && index_type == "DELETION_VECTORS" {
+                    // Consume the callback for this entry only. A retained array
+                    // can now be decoded without first walking it to skip it.
+                    if let Some(filter) = keep.take() {
+                        discard = !filter(&IndexManifestEntryCandidate {
+                            kind,
+                            partition,
+                            bucket,
+                            index_type,
+                            index_field_id: None,
+                        })?;
+                    }
+                }
+                if discard || dv_mode == DvReadMode::Skip {
+                    skip_nullable_field(cursor, &field.schema, field.nullable)?;
+                } else if keep.is_none() {
                     deletion_vectors_ranges =
                         decode_nullable_dv_ranges(cursor, field.nullable, &field.schema)?;
                 } else {
-                    if need_dv_ranges {
-                        dv_bookmark = Some((cursor.position(), field.nullable, &field.schema));
-                    }
+                    dv_bookmark = Some((cursor.position(), field.nullable, &field.schema));
                     skip_nullable_field(cursor, &field.schema, field.nullable)?;
                 }
             }
@@ -483,4 +522,36 @@ fn decode_nullable_int_array(
         }
     }
     Ok(Some(ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_dv_ranges_are_decoded_on_the_main_cursor() {
+        let schema = WriterSchema::parse(
+            r#"{"type":"record","name":"entry","fields":[
+                {"name":"_INDEX_TYPE","type":"string"},
+                {"name":"_DELETION_VECTORS_RANGES","type":{"type":"array","items":{
+                    "type":"record","name":"range","fields":[{"name":"f0","type":"string"}]
+                }}}
+            ]}"#,
+        )
+        .unwrap();
+        // One range with invalid UTF-8. An in-place decode stops at the file name.
+        // Skipping and rewinding would already have consumed the array terminator.
+        let mut cursor = AvroCursor::new(b"\x20DELETION_VECTORS\x02\x02\xff\x00");
+        let err = decode_index_manifest_entry_filtered(
+            &mut cursor,
+            &schema,
+            false,
+            true,
+            DvReadMode::FilterByLocation.for_schema(&schema),
+            Some(&mut |_: &IndexManifestEntryCandidate<'_>| Ok(true)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"));
+        assert_eq!(cursor.remaining(), 1);
+    }
 }

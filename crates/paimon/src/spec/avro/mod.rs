@@ -162,7 +162,9 @@ where
     decode_manifest_streaming(&mut block_iter, &writer_schema, filter)
 }
 
-pub(crate) use index_manifest_entry_decode::{IndexManifestEntryCandidate, SlimIndexManifestEntry};
+pub(crate) use index_manifest_entry_decode::{
+    DvReadMode, IndexManifestEntryCandidate, SlimIndexManifestEntry,
+};
 pub(crate) use manifest_entry_decode::SlimManifestEntry;
 
 /// Decode `IndexManifestEntry` records from Avro OCF bytes with optional early
@@ -170,7 +172,7 @@ pub(crate) use manifest_entry_decode::SlimManifestEntry;
 pub(crate) fn from_index_manifest_bytes_filtered<F>(
     bytes: &[u8],
     only_add: bool,
-    need_dv_ranges: bool,
+    dv_mode: DvReadMode,
     mut keep: Option<&mut F>,
 ) -> crate::Result<Vec<crate::spec::IndexManifestEntry>>
 where
@@ -179,6 +181,7 @@ where
     let mut cache = SchemaCache::new();
     let (header, mut block_iter) = parse_ocf_streaming(bytes)?;
     let writer_schema = cache.get_or_parse(&header.schema_json)?;
+    let dv_mode = dv_mode.for_schema(&writer_schema);
 
     let mut results = Vec::new();
     while let Some(block) = block_iter.next_block()? {
@@ -192,7 +195,7 @@ where
                 &writer_schema,
                 writer_schema.is_union_wrapped,
                 only_add,
-                need_dv_ranges,
+                dv_mode,
                 keep.as_deref_mut(),
             )? {
                 results.push(entry);

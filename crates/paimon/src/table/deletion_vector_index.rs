@@ -25,6 +25,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     bucket_path, BinaryRow, CoreOptions, DeletionVectorMeta, FileKind, IndexFileMeta,
     IndexManifest, IndexManifestEntry, PartitionComputer, Snapshot, EMPTY_BINARY_ROW,
@@ -125,13 +126,18 @@ pub(super) async fn read_bucket(
         table.location().trim_end_matches('/'),
         index_manifest_name
     );
-    let index_entries =
-        IndexManifest::read_filtered(table.file_io(), &manifest_path, true, true, |candidate| {
+    let index_entries = IndexManifest::read_filtered(
+        table.file_io(),
+        &manifest_path,
+        true,
+        DvReadMode::FilterByLocation,
+        |candidate| {
             Ok(candidate.bucket == bucket
                 && candidate.partition == partition
                 && candidate.index_type == DELETION_VECTORS_INDEX_TYPE)
-        })
-        .await?;
+        },
+    )
+    .await?;
     let containers = index_entries
         .into_iter()
         .filter(|entry| {

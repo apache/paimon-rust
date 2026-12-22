@@ -26,6 +26,7 @@ use super::global_index_types::normalize_queryable_global_index_type;
 use super::key_normalization::canonical_partition_key;
 use super::source::exclude_row_ranges;
 use super::{DataSplit, RowRange, Table};
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     BinaryRow, DataEvolutionIndexSourceMeta, DataField, DataFileMeta, FileKind,
     GlobalIndexColumnUpdateAction, IndexManifest, IndexManifestEntry, ManifestEntry, Snapshot,
@@ -270,12 +271,18 @@ pub(super) async fn indexed_columns_unchanged(
         return Ok(true);
     };
     let path = table.snapshot_manager().manifest_path(manifest);
-    let entries = IndexManifest::read_filtered(table.file_io(), &path, true, false, |candidate| {
-        Ok(
-            normalize_queryable_global_index_type(candidate.index_type).is_some()
-                && candidate.index_field_id.is_some(),
-        )
-    })
+    let entries = IndexManifest::read_filtered(
+        table.file_io(),
+        &path,
+        true,
+        DvReadMode::Skip,
+        |candidate| {
+            Ok(
+                normalize_queryable_global_index_type(candidate.index_type).is_some()
+                    && candidate.index_field_id.is_some(),
+            )
+        },
+    )
     .await?;
     let fields = table.schema().fields();
     let partition_fields = table.schema().partition_fields();

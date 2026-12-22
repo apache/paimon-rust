@@ -21,6 +21,7 @@
 //! and per-partition index (`PartitionIndex`) used by both dynamic and cross-partition modes.
 
 use crate::io::{FileIO, FileRead};
+use crate::spec::avro::DvReadMode;
 use crate::spec::MAX_DYNAMIC_BUCKETS;
 use crate::spec::{
     batch_hash_codes, batch_to_serialized_bytes, bucket_path_under, BinaryRow, CoreOptions,
@@ -891,7 +892,7 @@ impl DynamicBucketIndex {
                     self.table.file_io(),
                     &index_manifest_path,
                     false,
-                    false,
+                    DvReadMode::Skip,
                     |candidate| Ok(candidate.index_type == HASH_INDEX),
                 )
                 .await?
