@@ -17,7 +17,7 @@
 
 //! Mirrors Java [FilesTable](https://github.com/apache/paimon/blob/release-1.4/paimon-core/src/main/java/org/apache/paimon/table/system/FilesTable.java).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField, DataFileMeta, DataType, TableSchema};
@@ -162,7 +162,6 @@ async fn collect_file_rows(
     let scan = plan_files(table).await?;
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
-    schema_cache.insert(table.schema().id(), Arc::new(table.schema().clone()));
 
     let mut rows = Vec::new();
     for split in scan.splits() {
@@ -198,7 +197,7 @@ async fn data_split_rows(
         if fields.min_key || fields.max_key || fields.stats {
             let schema = schema_for_id(table, schema_cache, file.schema_id).await?;
             if fields.min_key || fields.max_key {
-                let key_fields = key_fields_for_schema(&schema);
+                let key_fields = key_fields_for_schema(schema);
                 if fields.min_key {
                     min_key = format_key(&file.min_key, &key_fields)?;
                 }
@@ -209,7 +208,7 @@ async fn data_split_rows(
             if fields.stats {
                 stats = Some(format_file_value_stats(
                     table.schema().fields(),
-                    &schema,
+                    schema,
                     file,
                 )?);
             }
@@ -239,16 +238,18 @@ async fn data_split_rows(
     Ok(rows)
 }
 
-async fn schema_for_id(
-    table: &Table,
-    schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
+async fn schema_for_id<'a>(
+    table: &'a Table,
+    schema_cache: &'a mut HashMap<i64, Arc<TableSchema>>,
     schema_id: i64,
-) -> crate::Result<Arc<TableSchema>> {
-    if let Some(schema) = schema_cache.get(&schema_id) {
-        return Ok(schema.clone());
+) -> crate::Result<&'a TableSchema> {
+    if schema_id == table.schema().id() {
+        return Ok(table.schema());
     }
-    let schema = table.schema_manager().schema(schema_id).await?;
-    schema_cache.insert(schema_id, schema.clone());
+    let schema = match schema_cache.entry(schema_id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(table.schema_manager().schema(schema_id).await?),
+    };
     Ok(schema)
 }
 

@@ -18,11 +18,14 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch};
+use bytes::Bytes;
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
+use paimon::io::FileBlockCache;
 use paimon::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema};
 use paimon::table::{BranchManager, CommitMessage, Table};
 
@@ -291,8 +294,48 @@ async fn captured_empty_writer_keeps_its_empty_read_view() {
     }
 }
 
+// Always miss and record the first block of each completed schema read.
+// A single file read can issue multiple cache lookups.
+#[derive(Debug, Default)]
+struct SchemaReads(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl FileBlockCache for SchemaReads {
+    async fn get(&self, _path: &str, _range: Range<u64>) -> Option<Bytes> {
+        None
+    }
+
+    async fn put(&self, path: &str, offset: u64, _data: Bytes) {
+        if offset == 0 && path.contains("/schema/schema-") {
+            self.0.lock().unwrap().push(path.to_owned());
+        }
+    }
+
+    async fn invalidate_path(&self, _path: &str) {}
+    async fn invalidate_prefix(&self, _prefix: &str) {}
+}
+
+// A fresh schema manager keeps earlier projections from warming the cache.
+fn track_schema_reads(table: &Table) -> (Table, Arc<SchemaReads>) {
+    let reads = Arc::new(SchemaReads::default());
+    let io = table
+        .file_io()
+        .clone()
+        .with_file_block_cache(reads.clone(), 64 * 1024, "meta")
+        .unwrap();
+    let table = Table::from_resolved_schema(
+        io,
+        table.identifier().clone(),
+        table.location().into(),
+        table.schema().clone(),
+        table.branch(),
+    )
+    .unwrap();
+    (table, reads)
+}
+
 #[tokio::test]
-async fn branch_file_metadata_only_requires_schemas_for_keys_and_stats() {
+async fn files_and_key_ranges_skip_unneeded_schema_reads() {
     for mode in ["append", "de", "pk"] {
         let (main, _, _) = evolved(&format!("memory:/file_metadata_{mode}"), mode).await;
         let snapshot = main.snapshot_manager().get_snapshot(2).await.unwrap();
@@ -301,45 +344,46 @@ async fn branch_file_metadata_only_requires_schemas_for_keys_and_stats() {
             .create_branch_from_tag("dev", "base")
             .await
             .unwrap();
-        let path = main.schema_manager().with_branch("dev").schema_path(0);
-        main.file_io().delete_file(&path).await.unwrap();
         let branch = main.copy_with_branch("dev").await.unwrap();
 
-        for name in ["files", "file_key_ranges"] {
-            let mut read = branch.new_system_read(name).unwrap();
-            let predicates = PredicateBuilder::new(read.full_row_type().fields());
-            read.with_filter(predicates.equal("schema_id", Datum::Long(0)).unwrap())
-                .unwrap();
-            read.with_projection(&["file_path", "record_count", "first_row_id"])
-                .unwrap();
-            let batch = read.read().await.unwrap();
-            assert_eq!(batch.num_rows(), 1);
-            assert_eq!(batch.schema(), read.schema());
-            read.with_projection(&[]).unwrap();
-            assert_eq!(read.read().await.unwrap().num_rows(), 1);
-
-            // The main branch still has schema 0. It cannot be used here.
-            read.with_projection(&["min_key"]).unwrap();
-            assert!(read
-                .read()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("schema-0"));
-            read.with_projection(&["record_count"]).unwrap();
-            let column = if name == "files" {
-                "max_value_stats"
-            } else {
-                "max_key"
-            };
-            read.with_filter(predicates.is_not_null(column).unwrap())
-                .unwrap();
-            assert!(read
-                .read()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("schema-0"));
+        for (name, bound) in [("files", "max_value_stats"), ("file_key_ranges", "max_key")] {
+            let metadata = &["file_path", "record_count", "first_row_id"][..];
+            for (columns, filter, expected_reads) in [
+                (metadata, "schema_id", 0),
+                (&[], "schema_id", 0),
+                (&["min_key"], "schema_id", 1),
+                (&[bound], "schema_id", 1),
+                (&["min_key", bound], "schema_id", 1),
+                (&["record_count"], bound, 1),
+            ] {
+                let (table, reads) = track_schema_reads(&branch);
+                let mut read = table.new_system_read(name).unwrap();
+                let predicates = PredicateBuilder::new(read.full_row_type().fields());
+                let predicate = if filter == "schema_id" {
+                    predicates.equal(filter, Datum::Long(0)).unwrap()
+                } else {
+                    predicates.is_not_null(filter).unwrap()
+                };
+                read.with_filter(predicate).unwrap();
+                read.with_projection(columns).unwrap();
+                let batch = read.read().await.unwrap();
+                assert_eq!(batch.schema(), read.schema());
+                if filter == "schema_id" {
+                    assert_eq!(batch.num_rows(), 1);
+                }
+                let paths = reads.0.lock().unwrap();
+                assert_eq!(
+                    paths.len(),
+                    expected_reads,
+                    "{mode} {name} {columns:?} {filter}: {paths:?}"
+                );
+                for path in paths.iter() {
+                    assert!(
+                        path.ends_with("/branch/branch-dev/schema/schema-0"),
+                        "{path}"
+                    );
+                }
+            }
         }
     }
 }
