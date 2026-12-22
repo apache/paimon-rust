@@ -130,7 +130,11 @@ async fn test_time_travel_on_quoted_table_name_with_spaces() {
     }
 
     for separator in [" ", "\u{00a0}"] {
-        for clause in ["VERSION AS OF 1", "TIMESTAMP AS OF '2099-01-01 00:00:00'"] {
+        for clause in [
+            "VERSION AS OF 1",
+            "FOR VERSION AS OF 1",
+            "TIMESTAMP AS OF '2099-01-01 00:00:00'",
+        ] {
             let sql = format!(r#"SELECT id FROM{separator}paimon.default."with space" {clause}"#);
             let batches = sql_context
                 .sql(&sql)
@@ -147,6 +151,40 @@ async fn test_time_travel_on_quoted_table_name_with_spaces() {
                 .unwrap();
             assert_eq!(ids.value(0), 8, "{sql}");
         }
+    }
+}
+
+#[tokio::test]
+async fn test_for_version_as_of_in_subquery_and_join() {
+    let (_tmp, ctx) = setup_evolved_table().await;
+    let batches = ctx
+        .sql(
+            "SELECT a.*, b.age FROM (SELECT * FROM paimon.default.t FOR VERSION AS OF 1) a \
+             JOIN paimon.default.t FOR VERSION AS OF 2 b ON a.id = b.id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(column_names(&batches), vec!["id", "name", "age"]);
+    assert_eq!(total_rows(&batches), 3);
+}
+
+#[tokio::test]
+async fn test_for_version_as_of_skips_comments_without_losing_filter() {
+    let (_tmp, ctx) = setup_evolved_table().await;
+    for sql in [
+        "SELECT * FROM t -- snapshot of t\nFOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t /* snapshot */ FOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t FOR /* snapshot */ VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t/* 快照 */FOR/**/VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM paimon./**/default/**/.t FOR VERSION AS OF 1 WHERE id = 1",
+        "SELECT * FROM t /* outer /* inner */ t */ FOR VERSION AS OF 1 WHERE id = 1",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(column_names(&batches), vec!["id", "name"], "{sql}");
+        assert_eq!(total_rows(&batches), 1, "{sql}");
     }
 }
 

@@ -3820,8 +3820,11 @@ Paimon supports time travel queries to read historical data.
 
 ### By Snapshot ID
 
+`FOR VERSION AS OF` is an alias for `VERSION AS OF` for both snapshot IDs and tag names.
+
 ```sql
 SELECT * FROM paimon.default.my_table VERSION AS OF 1;
+SELECT * FROM paimon.default.my_table FOR VERSION AS OF 1;
 ```
 
 ### By Tag Name
