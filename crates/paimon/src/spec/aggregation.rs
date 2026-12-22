@@ -298,7 +298,7 @@ fn parse_field_scoped_option_key(key: &str) -> Option<(&str, FieldScopedOptionKi
 /// `SchemaManager.applyRenameColumnsToOptions` (Java's case-2 list; the
 /// aggregation/partial-update engines do not accept every entry at create
 /// time, but the keys can still arrive in Java-written metadata).
-const FIELD_SCOPED_RENAMEABLE_SUFFIXES: [&str; 7] = [
+const FIELD_SCOPED_RENAMEABLE_SUFFIXES: &[&str] = &[
     AGG_FUNCTION_SUFFIX,
     IGNORE_RETRACT_SUFFIX,
     DISTINCT_SUFFIX,
@@ -306,6 +306,8 @@ const FIELD_SCOPED_RENAMEABLE_SUFFIXES: [&str; 7] = [
     MAP_STORAGE_LAYOUT_SUFFIX,
     MAP_SHARED_SHREDDING_MAX_COLUMNS_SUFFIX,
     MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY_SUFFIX,
+    ".sum.fail-on-overflow",
+    ".product.fail-on-overflow",
 ];
 
 /// Field-scoped option suffixes whose key may contain a comma-separated field list.
@@ -1011,6 +1013,8 @@ mod tests {
             ("fields.a.aggregate-function", "sum"),
             ("fields.a.ignore-retract", "true"),
             ("fields.a.distinct", "true"),
+            ("fields.a.sum.fail-on-overflow", "true"),
+            ("fields.a.product.fail-on-overflow", "false"),
             ("fields.a.list-agg-delimiter", ";"),
             ("fields.a.map.storage-layout", "shared-shredding"),
             ("fields.a.map.shared-shredding.max-columns", "64"),
@@ -1031,6 +1035,8 @@ mod tests {
             ("aggregate-function", "sum"),
             ("ignore-retract", "true"),
             ("distinct", "true"),
+            ("sum.fail-on-overflow", "true"),
+            ("product.fail-on-overflow", "false"),
             ("list-agg-delimiter", ";"),
             ("map.storage-layout", "shared-shredding"),
             ("map.shared-shredding.max-columns", "64"),
