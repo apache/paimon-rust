@@ -82,28 +82,6 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
-@pytest.mark.parametrize("name", ["audit_log", "binlog"])
-def test_log_system_read(branch_tables, tmp_path, name):
-    main, _, empty = branch_tables
-    read = main.new_system_read(name)
-    batch = read.read()
-    ctx = SQLContext()
-    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
-    sql = pa.Table.from_batches(ctx.sql(f'SELECT * FROM paimon.bdb."t${name}"'))
-
-    def by_id(row):
-        return row["id"]
-
-    assert sorted(batch.to_pylist(), key=by_id) == sorted(sql.to_pylist(), key=by_id)
-    expected = [1, 2] if name == "audit_log" else [[1], [2]]
-    assert sorted(batch.column("id").to_pylist()) == expected
-    read.with_filter({"method": "equal", "field": "rowkind", "literals": ["+I"]})
-    limited = read.with_projection(["dt"]).with_limit(1).read()
-    assert limited.num_rows == 1 and limited.schema.names == ["dt"]
-    assert empty.new_system_read(name).read().schema == batch.schema
-    assert main.new_system_read(name).with_projection([]).read().num_rows == 2
-
-
 def test_branch_rollback_only_cleans_selected_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
@@ -150,6 +128,44 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_system_read(branch_tables, tmp_path, name):
+    main, _, empty = branch_tables
+    read = main.new_system_read(name)
+    batch = read.read()
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    sql = pa.Table.from_batches(ctx.sql(f'SELECT * FROM paimon.bdb."t${name}"'))
+
+    def by_id(row):
+        return row["id"]
+
+    assert sorted(batch.to_pylist(), key=by_id) == sorted(sql.to_pylist(), key=by_id)
+    expected = [1, 2] if name == "audit_log" else [[1], [2]]
+    assert sorted(batch.column("id").to_pylist()) == expected
+    read.with_filter({"method": "equal", "field": "rowkind", "literals": ["+I"]})
+    limited = read.with_projection(["dt"]).with_limit(1).read()
+    assert limited.num_rows == 1 and limited.schema.names == ["dt"]
+    assert empty.new_system_read(name).read().schema == batch.schema
+    assert main.new_system_read(name).with_projection([]).read().num_rows == 2
+
+
+def test_log_system_read_keeps_null_elements_and_sequence(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.logs")
+    ctx.sql("""CREATE TABLE paimon.logs.t (id INT PRIMARY KEY, value_col STRING)
+        WITH ('bucket' = '1', 'table-read.sequence-number.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.logs.t VALUES (1, 'before')")
+    ctx.sql("INSERT INTO paimon.logs.t VALUES (1, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("logs.t")
+    audit, = table.new_system_read("audit_log").read().to_pylist()
+    binlog, = table.new_system_read("binlog").read().to_pylist()
+    assert audit["value_col"] is None
+    assert binlog["value_col"] == [None]
+    assert binlog["_SEQUENCE_NUMBER"] == audit["_SEQUENCE_NUMBER"]
 
 
 def test_table_from_path_reads_typed_options_from_python(branch_tables):
