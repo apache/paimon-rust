@@ -130,6 +130,10 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `table.new_system_read("physical_files_size").read()` to count manifest,
+data and index files and their bytes on storage, including files outside the
+current snapshot. This reads the storage inventory for the table.
+
 ### Native Read / Write
 
 Beyond SQL, you can use the lower-level read and write APIs directly from Python.
