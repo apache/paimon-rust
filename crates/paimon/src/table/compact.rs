@@ -24,7 +24,7 @@ pub(super) mod data_evolution;
 pub(super) mod deletion_vectors;
 pub(super) mod primary_key;
 use deletion_vectors::DeletionVectorUpdate;
-pub(super) use primary_key::lookup::values_equal;
+pub(super) use primary_key::lookup::diff_values_equal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

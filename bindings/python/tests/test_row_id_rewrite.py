@@ -120,13 +120,18 @@ def test_de_diff_checks_reassignment_history_after_compaction(catalog, has_plan)
         diff_ids(Table.from_path(table.location(), options={}), 1, 3)
 
 
-def test_de_diff_compares_map_entries_by_key(catalog):
-    table = make_table(catalog, {'id': 'INT', 'm': {
-        'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT',
-    }})
+@pytest.mark.parametrize('nested', [False, True])
+def test_de_diff_compares_map_entries_by_key(catalog, nested):
+    kind = {'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT'}
+    if nested:
+        kind = {'type': 'ARRAY', 'element': kind}
+    table = make_table(catalog, {'id': 'INT', 'm': kind})
 
     def as_map(*entries):
-        return pa.array([list(entries)], pa.map_(pa.string(), pa.int32()))
+        dtype = pa.map_(pa.string(), pa.int32())
+        if nested:
+            return pa.array([[list(entries)]], pa.list_(dtype))
+        return pa.array([list(entries)], dtype)
 
     append(table, id=ints(1), m=as_map(('a', 1), ('b', 2)))
     commit, messages = stage(table, (0, {'m': as_map(('b', 2), ('a', 1))}))
@@ -135,6 +140,45 @@ def test_de_diff_compares_map_entries_by_key(catalog):
     commit, messages = stage(table, (0, {'m': as_map(('b', 3), ('a', 1))}))
     commit.commit(messages)
     assert diff_ids(table, 1, 3) == [1]
+
+
+def test_de_diff_compares_nested_map_keys(catalog):
+    key = {'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT', 'nullable': False}
+    table = make_table(catalog, {'id': 'INT', 'm': {'type': 'MAP', 'key': key, 'value': 'INT'}})
+
+    def as_map(*entries):
+        return pa.array([[(list(entries), 3)]], pa.map_(pa.map_(pa.string(), pa.int32()), pa.int32()))
+
+    append(table, id=ints(1), m=as_map(('a', 1), ('b', 2)))
+    commit, messages = stage(table, (0, {'m': as_map(('b', 2), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    commit, messages = stage(table, (0, {'m': as_map(('b', 5), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 3) == [1]
+
+
+@pytest.mark.parametrize('change', ['drop', 'recreate', 'widen', 'add', 'rename'])
+def test_de_diff_validates_schema_before_comparison_projection(catalog, change):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'old': 'INT'})
+    append(table, id=ints(1), v=ints(10), old=ints(7))
+    drop = dict(action='dropColumn', fieldNames=['old'])
+    changes = {
+        'drop': [drop],
+        'recreate': [drop, dict(action='addColumn', fieldNames=['old'], dataType='INT')],
+        'widen': [dict(action='updateColumnType', fieldNames=['old'], newDataType='BIGINT')],
+        'add': [dict(action='addColumn', fieldNames=['new'], dataType='INT')],
+        'rename': [dict(action='renameColumn', fieldNames=['old'], newName='new')],
+    }
+    catalog.alter_table('d.t', json.dumps(changes[change]))
+    table = catalog.get_table('d.t')
+    commit, messages = stage(table, (0, {'v': ints(11)}))
+    commit.commit(messages)
+    if change in ('add', 'rename'):
+        assert diff_ids(table, 1, 2) == [1]
+    else:
+        with pytest.raises(ValueError, match='incompatible schemas'):
+            diff_ids(table, 1, 2)
 
 
 def test_de_diff_avoids_unprojected_insert_payloads(catalog):
@@ -148,6 +192,21 @@ def test_de_diff_avoids_unprojected_insert_payloads(catalog):
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(builder.new_update().delete_by_row_id([1]))
     assert diff_ids(table, 1, 3) == [3]
+    # Only visibility changed. Comparing row IDs needs no payload reader.
+    assert diff_ids(table, 2, 3) == []
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_skips_unchanged_blob_on_partial_update(catalog, as_descriptor):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1, 2), v=ints(10, 20),
+           payload=blobs(descriptor(0, 5), descriptor(5, 5)))
+    commit, messages = stage(table, (0, {'v': ints(11)}))
+    commit.commit(messages)
+    assert diff_ids(table.copy({'blob-as-descriptor': as_descriptor}), 1, 2) == [1]
 
 
 def test_de_diff_compares_blob_values_before_descriptor_projection(catalog):

@@ -22,7 +22,7 @@ use super::{
     TableScan, TableScanKind, ROW_ID_FIELD_NAME,
 };
 use crate::spec::{CommitKind, ManifestList};
-use crate::table::compact::values_equal;
+use crate::table::compact::diff_values_equal;
 use crate::table::row_id_predicate::intersect_sorted_ranges;
 use crate::table::source::{column_update_range, merge_row_ranges};
 use crate::table::table_read::configured_parquet_read_budget;
@@ -30,7 +30,7 @@ use crate::table::{ArrowRecordBatchStream, Table};
 use crate::{Error, Result};
 use arrow_array::{Array, Int64Array, RecordBatch};
 use futures::{Stream, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 impl TableScan<'_> {
@@ -85,6 +85,19 @@ impl TableScan<'_> {
         check_stable_row_ids(&table, before, after, &left, &right).await?;
         let (left, right, mut changed) = changed_groups(left, right);
         if !right.is_empty() {
+            let fields = comparison_fields(&table, &left, &right).await?;
+            if !fields.is_empty() && before.schema_id() != after.schema_id() {
+                check_comparison_schema(&table, before.schema_id()).await?;
+            }
+            let mut columns = table
+                .schema()
+                .fields()
+                .iter()
+                .filter(|field| fields.contains(&field.id()))
+                .map(|field| field.name())
+                .collect::<Vec<_>>();
+            columns.push(ROW_ID_FIELD_NAME);
+            builder.with_projection(&columns)?;
             // One input can hold every prefetch permit while the merge waits
             // for the other input. Keep both ordered cursors demand-driven.
             let budget = configured_parquet_read_budget(&table)?;
@@ -104,6 +117,77 @@ impl TableScan<'_> {
         let plan = output.plan_snapshot(after, fields.as_ref(), stats).await?;
         output.finish_plan(plan).await
     }
+}
+
+// Java validates the full schema before narrowing the comparison projection.
+// With the end schema, a newly added field must read as null on the old side.
+async fn check_comparison_schema(table: &Table, start_id: i64) -> Result<()> {
+    let start = table.schema_manager().schema(start_id).await?;
+    let mut old = start
+        .fields()
+        .iter()
+        .map(|f| (f.id(), f.data_type()))
+        .collect::<HashMap<_, _>>();
+    let compatible = table
+        .schema()
+        .fields()
+        .iter()
+        .all(|field| match old.remove(&field.id()) {
+            Some(data_type) => data_type == field.data_type(),
+            None => {
+                field.data_type().is_nullable()
+                    && field.default_value().is_none()
+                    && field.generation_expression().is_none()
+            }
+        });
+    if !compatible || !old.is_empty() {
+        return Err(invalid(
+            "Data Evolution DIFF cannot compare incompatible schemas",
+        ));
+    }
+    Ok(())
+}
+
+// As in SnapshotReaderImpl.collectComparisonFields, a removed update can
+// expose an older value. Compare columns written by either added or removed
+// files, leaving unchanged payloads (including remote blobs) unopened.
+async fn comparison_fields(
+    table: &Table,
+    left: &[DataSplit],
+    right: &[DataSplit],
+) -> Result<HashSet<i32>> {
+    let mut previous = HashMap::new();
+    for split in left {
+        for file in split.data_files() {
+            previous.insert((split.bucket_path(), file.file_name.as_str()), file);
+        }
+    }
+    let mut changed = Vec::new();
+    for split in right {
+        for file in split.data_files() {
+            let key = (split.bucket_path(), file.file_name.as_str());
+            if previous.get(&key) == Some(&file) {
+                previous.remove(&key);
+            } else {
+                changed.push(file);
+            }
+        }
+    }
+    let mut cache = super::DataFileFieldIdsCache::new();
+    let mut fields = HashSet::new();
+    for file in changed.into_iter().chain(previous.into_values()) {
+        fields.extend(
+            super::data_file_field_ids(
+                table.schema().id(),
+                table.schema().fields(),
+                table.schema_manager(),
+                file,
+                &mut cache,
+            )
+            .await?,
+        );
+    }
+    Ok(fields)
 }
 
 // Split packing and physical boundaries can change between endpoints.
@@ -302,7 +386,7 @@ async fn changed_rows(
                     .columns()
                     .iter()
                     .zip(batch.columns())
-                    .all(|(a, b)| values_equal(&a.slice(*pos, 1), &b.slice(index, 1)))
+                    .all(|(a, b)| diff_values_equal(&a.slice(*pos, 1), &b.slice(index, 1)))
             {
                 continue;
             }

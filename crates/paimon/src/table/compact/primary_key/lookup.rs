@@ -180,7 +180,17 @@ fn contains_float(data_type: &ArrowType) -> bool {
 
 /// Java compares Maps by key and nested rows field by field. Binary arrays
 /// retain their physical shortcut unless a floating-point descendant disables it.
-pub(in crate::table) fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool {
+fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool {
+    compare_values::<false>(left, right)
+}
+
+/// RowDiffSplit uses InternalRowUtils.equals, which visits every array element
+/// so that even nested maps compare by key regardless of their physical order.
+pub(in crate::table) fn diff_values_equal(left: &ArrayRef, right: &ArrayRef) -> bool {
+    compare_values::<true>(left, right)
+}
+
+fn compare_values<const RECURSIVE_ARRAYS: bool>(left: &ArrayRef, right: &ArrayRef) -> bool {
     if left.to_data() == right.to_data() {
         return true;
     }
@@ -202,24 +212,26 @@ pub(in crate::table) fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool 
                     .downcast_ref::<MapArray>()
                     .unwrap()
                     .value(row);
-                map_entries_equal(&left, &right)
+                map_entries_equal::<RECURSIVE_ARRAYS>(&left, &right)
             }
             ArrowType::Struct(_) => left
                 .as_struct()
                 .columns()
                 .iter()
                 .zip(right.as_struct().columns())
-                .all(|(left, right)| values_equal(&left.slice(row, 1), &right.slice(row, 1))),
-            kind if contains_float(kind) => match kind {
-                ArrowType::List(_) => values_equal(
+                .all(|(left, right)| {
+                    compare_values::<RECURSIVE_ARRAYS>(&left.slice(row, 1), &right.slice(row, 1))
+                }),
+            kind if RECURSIVE_ARRAYS || contains_float(kind) => match kind {
+                ArrowType::List(_) => compare_values::<RECURSIVE_ARRAYS>(
                     &left.as_list::<i32>().value(row),
                     &right.as_list::<i32>().value(row),
                 ),
-                ArrowType::LargeList(_) => values_equal(
+                ArrowType::LargeList(_) => compare_values::<RECURSIVE_ARRAYS>(
                     &left.as_list::<i64>().value(row),
                     &right.as_list::<i64>().value(row),
                 ),
-                ArrowType::FixedSizeList(_, _) => values_equal(
+                ArrowType::FixedSizeList(_, _) => compare_values::<RECURSIVE_ARRAYS>(
                     &left.as_fixed_size_list().value(row),
                     &right.as_fixed_size_list().value(row),
                 ),
@@ -234,18 +246,28 @@ pub(in crate::table) fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool 
     true
 }
 
-fn map_entries_equal(left: &arrow_array::StructArray, right: &arrow_array::StructArray) -> bool {
+fn map_entries_equal<const RECURSIVE_ARRAYS: bool>(
+    left: &arrow_array::StructArray,
+    right: &arrow_array::StructArray,
+) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let encoded = RowConverter::new(vec![SortField::new(left.column(0).data_type().clone())])
-        .and_then(|converter| {
-            Ok((
-                converter.convert_columns(&[left.column(0).clone()])?,
-                converter.convert_columns(&[right.column(0).clone()])?,
-            ))
-        })
-        .ok();
+    // Arrow's row encoding preserves entry order for nested map keys.
+    // DIFF must compare those keys with the same recursion as their values.
+    let key_type = left.column(0).data_type();
+    let encoded = if RECURSIVE_ARRAYS && key_type.is_nested() {
+        None
+    } else {
+        RowConverter::new(vec![SortField::new(key_type.clone())])
+            .and_then(|converter| {
+                Ok((
+                    converter.convert_columns(&[left.column(0).clone()])?,
+                    converter.convert_columns(&[right.column(0).clone()])?,
+                ))
+            })
+            .ok()
+    };
     let mut by_key = HashMap::<Vec<u8>, Vec<usize>>::new();
     if let Some((_, keys)) = &encoded {
         for row in 0..right.len() {
@@ -268,11 +290,11 @@ fn map_entries_equal(left: &arrow_array::StructArray, right: &arrow_array::Struc
         let found = candidates.iter().copied().find(|&other| {
             !matched[other]
                 && (encoded.is_some()
-                    || values_equal(
+                    || compare_values::<RECURSIVE_ARRAYS>(
                         &left.column(0).slice(row, 1),
                         &right.column(0).slice(other, 1),
                     ))
-                && values_equal(
+                && compare_values::<RECURSIVE_ARRAYS>(
                     &left.column(1).slice(row, 1),
                     &right.column(1).slice(other, 1),
                 )
