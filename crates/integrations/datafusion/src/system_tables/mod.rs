@@ -34,7 +34,6 @@ mod aggregation_fields;
 mod audit_log;
 mod metadata;
 mod partitions;
-mod physical_files_size;
 mod referenced_files_size;
 
 type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
@@ -57,7 +56,9 @@ const TABLES: &[(&str, Builder)] = &[
     }),
     ("manifests", |table| metadata::build(table, "manifests")),
     ("options", |table| metadata::build(table, "options")),
-    ("physical_files_size", physical_files_size::build),
+    ("physical_files_size", |table| {
+        metadata::build(table, "physical_files_size")
+    }),
     ("referenced_files_size", referenced_files_size::build),
     ("schemas", |table| metadata::build(table, "schemas")),
     ("snapshots", |table| metadata::build(table, "snapshots")),
@@ -116,7 +117,6 @@ pub(crate) fn is_system_table_provider(provider: &dyn TableProvider) -> bool {
     provider.is::<metadata::MetadataTableProvider>()
         || provider.is::<aggregation_fields::AggregationFieldsTable>()
         || provider.is::<partitions::PartitionsTable>()
-        || provider.is::<physical_files_size::PhysicalFilesSizeTable>()
         || provider.is::<referenced_files_size::ReferencedFilesSizeTable>()
 }
 
