@@ -21,6 +21,19 @@ use super::entry::{GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
 use crate::spec::{DataField, DataType, Datum, Predicate, PredicateOperator};
 use std::collections::HashSet;
 
+impl super::GlobalIndexScanner {
+    pub(in crate::table) fn not_null_guard(&self, predicate: &Predicate) -> Option<i32> {
+        match null_check_field(predicate, &self.schema_fields) {
+            Some((field, PredicateOperator::IsNotNull)) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub(in crate::table) fn required_non_null_fields(&self, predicate: &Predicate) -> HashSet<i32> {
+        required_non_null_fields(predicate, &self.schema_fields)
+    }
+}
+
 /// Drop null checks already implied by another conjunct before choosing index lookups.
 pub(super) fn prune_redundant_not_null(conjuncts: &mut Vec<Predicate>, fields: &[DataField]) {
     if !conjuncts.iter().any(|predicate| {
@@ -183,15 +196,7 @@ pub(super) fn select_entries_for_predicates<'a>(
     entries: &'a [GlobalIndexEntry],
     predicates: &[(PredicateOperator, &[Datum], &DataType)],
 ) -> Vec<&'a GlobalIndexEntry> {
-    let compatible = entries
-        .iter()
-        .filter(|entry| {
-            predicates
-                .iter()
-                .all(|(op, literals, _)| entry_supports_predicate(entry, *op, literals))
-        })
-        .collect::<Vec<_>>();
-
+    let compatible = compatible_entries(entries, predicates);
     if predicates
         .iter()
         .any(|(op, _, _)| *op == PredicateOperator::Contains)
@@ -206,4 +211,18 @@ pub(super) fn select_entries_for_predicates<'a>(
     } else {
         compatible
     }
+}
+
+pub(super) fn compatible_entries<'a>(
+    entries: &'a [GlobalIndexEntry],
+    predicates: &[(PredicateOperator, &[Datum], &DataType)],
+) -> Vec<&'a GlobalIndexEntry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            predicates
+                .iter()
+                .all(|(op, literals, _)| entry_supports_predicate(entry, *op, literals))
+        })
+        .collect()
 }

@@ -163,6 +163,7 @@ async fn run_queries(
             row_range: None,
         },
         VectorIndexWork {
+            proven: None,
             entry: entries[0].clone(),
             centroid_files: entries.to_vec(),
             centroid_filter: None,
