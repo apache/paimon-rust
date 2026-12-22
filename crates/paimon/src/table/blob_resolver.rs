@@ -411,7 +411,7 @@ fn blob_error_with_context(
     }
 }
 
-/// Shared admission control for external descriptor metadata and range reads.
+/// Shared admission control for BLOB indexes, descriptor metadata and range reads.
 ///
 /// The byte semaphore budgets active range I/O only. A single range larger than
 /// the budget consumes every byte permit and runs alone, but can still allocate
@@ -440,6 +440,14 @@ impl BlobReadLimiter {
             BLOB_DESCRIPTOR_READ_MAX_IN_FLIGHT_BYTES,
             BLOB_DESCRIPTOR_READ_BYTE_UNIT,
         )
+    }
+
+    /// Bound requests across workers while preserving each worker's fanout.
+    pub(super) fn for_workers(request_limit: usize, per_worker: usize) -> Self {
+        Self {
+            parallelism: per_worker,
+            ..Self::with_parallelism(request_limit)
+        }
     }
 
     pub(crate) fn parallelism(&self) -> usize {
@@ -486,7 +494,11 @@ impl BlobReadLimiter {
         Ok((request_permit, byte_permit))
     }
 
-    async fn acquire_request(&self, uri: &str, operation: &str) -> Result<OwnedSemaphorePermit> {
+    pub(super) async fn acquire_request(
+        &self,
+        uri: &str,
+        operation: &str,
+    ) -> Result<OwnedSemaphorePermit> {
         self.requests
             .clone()
             .acquire_owned()
