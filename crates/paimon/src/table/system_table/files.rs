@@ -166,20 +166,7 @@ async fn collect_file_rows(
         }
     }
     let scan = plan_files(table).await?;
-    split_rows(table, scan.splits().iter(), fields, roots, None).await
-}
-
-// A creation timestamp either selects a snapshot or filters files at the
-// captured head. Defer the latter until after partition ownership is known.
-async fn creation_view(table: &Table, source: &Table) -> Result<(Table, Option<i64>)> {
-    let (snapshot, since) = crate::table::time_travel::apply_creation_time(
-        table,
-        source.schema().core_options(),
-        table.resolve_read_snapshot().await?,
-    )
-    .await?;
-    // A creation-time filter changes the scan window, not the read schema.
-    Ok((table.copy_with_pinned_snapshot(snapshot.as_ref()), since))
+    split_rows(table, scan.splits().iter(), fields, roots).await
 }
 
 /// A partition belongs to one branch. Determine ownership before applying
@@ -193,14 +180,23 @@ async fn branch_file_rows(
 ) -> Result<Vec<FileRow>> {
     let options = table.schema().core_options();
     let bucket = options.scan_bucket()?;
-    let ((first, first_since), (second, second_since)) =
-        if options.scan_file_creation_time_millis()?.is_some()
-            || options.scan_creation_time_millis()?.is_some()
-        {
-            tokio::try_join!(creation_view(&first, table), creation_view(&second, table))?
-        } else {
-            ((first, None), (second, None))
-        };
+    // Java lists partitions through each branch's starting scanner. Apply
+    // its creation window before ownership, including file-level cutoffs.
+    let window = [
+        "scan.creation-time-millis",
+        "scan.file-creation-time-millis",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        table
+            .schema()
+            .options()
+            .get(key)
+            .map(|v| (key.to_owned(), v.clone()))
+    })
+    .collect::<HashMap<_, _>>();
+    let first = first.copy_with_options(window.clone());
+    let second = second.copy_with_options(window);
     let first_scan = first.new_read_builder().new_scan().with_scan_all_files();
     let second_scan = second.new_read_builder().new_scan().with_scan_all_files();
     let (preferred, remaining) = tokio::try_join!(first_scan.plan(), second_scan.plan())?;
@@ -215,7 +211,6 @@ async fn branch_file_rows(
         preferred.splits().iter().filter(selected),
         fields,
         roots,
-        first_since,
     )
     .await?;
     let extra = remaining
@@ -223,7 +218,7 @@ async fn branch_file_rows(
         .iter()
         .filter(selected)
         .filter(|s| !owned.contains(&s.partition().to_serialized_bytes()));
-    rows.extend(split_rows(&second, extra, fields, roots, second_since).await?);
+    rows.extend(split_rows(&second, extra, fields, roots).await?);
     Ok(rows)
 }
 
@@ -232,9 +227,7 @@ async fn split_rows<'a>(
     splits: impl Iterator<Item = &'a DataSplit>,
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
-    since: Option<i64>,
 ) -> Result<Vec<FileRow>> {
-    let zone = since.map(|_| jiff::tz::TimeZone::system());
     let partition_fields = table.schema().partition_fields();
     let mut schema_cache = HashMap::new();
 
@@ -248,7 +241,6 @@ async fn split_rows<'a>(
                 &mut schema_cache,
                 fields,
                 roots,
-                since.zip(zone.as_ref()),
             )
             .await?,
         );
@@ -263,24 +255,10 @@ async fn data_split_rows(
     schema_cache: &mut HashMap<i64, Arc<TableSchema>>,
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
-    creation_filter: Option<(i64, &jiff::tz::TimeZone)>,
 ) -> crate::Result<Vec<FileRow>> {
     let partition = format_partition(split.partition(), partition_fields)?;
     let mut rows = Vec::with_capacity(split.data_files().len());
     for file in split.data_files() {
-        if let Some((since, zone)) = creation_filter {
-            let time = file
-                .creation_time_epoch_millis_in_zone(zone)?
-                .ok_or_else(|| {
-                    super::invalid(format!(
-                        "Missing creation time for data file '{}'",
-                        file.file_name
-                    ))
-                })?;
-            if time < since {
-                continue;
-            }
-        }
         let mut min_key = None;
         let mut max_key = None;
         let mut stats = None;

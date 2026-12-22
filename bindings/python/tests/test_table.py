@@ -568,6 +568,40 @@ def test_files_branch_resolves_watermarks_independently(branch_tables, selector,
     assert sorted(view.new_system_read("files").read().column("partition").to_pylist()) == ["{blue}", "{main}"]
 
 
+def test_files_branch_timestamp_rejects_future_snapshot(branch_tables):
+    main, _, _ = branch_tables
+    cutoff = main.latest_snapshot().commit_time_ms()
+    path = Path(main.location()) / "branch/branch-blue/snapshot/snapshot-1"
+    snapshot = json.loads(path.read_text())
+    snapshot["timeMillis"] = cutoff + 1000
+    path.write_text(json.dumps(snapshot))
+    options = {"scan.fallback-branch": "blue", "scan.fallback-branch.allow-earliest-snapshot": "true"}
+
+    def read(selector):
+        return main.copy({**options, **selector}).new_system_read("files").read()
+
+    # An explicit timestamp applies to each branch. Only an ID translated
+    # from the main branch may opt in to the other branch's first snapshot.
+    assert read({"scan.snapshot-id": "2"}).num_rows == 2
+    with pytest.raises(ValueError, match="No snapshot found with timestamp"):
+        read({"scan.timestamp-millis": str(cutoff)})
+
+
+def test_files_branch_creation_window_precedes_partition_choice(branch_tables):
+    import time
+    from test_row_id_rewrite import append, ints
+
+    main, _, backup = branch_tables
+    cutoff = main.latest_snapshot().commit_time_ms() + 1
+    # Write after the main commit, including a newer file in the same partition.
+    time.sleep(0.01)
+    append(backup, id=ints(11, 20), dt=pa.array(["main", "extra"]))
+    expected = sorted(backup.new_system_read("files").read().column("file_path").to_pylist())
+    for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
+        selected = main.copy({"scan.fallback-branch": "empty", key: str(cutoff)})
+        assert sorted(selected.new_system_read("files").read().column("file_path").to_pylist()) == expected
+
+
 def test_files_branch_uses_requested_timestamp_and_session_options(tmp_path, branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
