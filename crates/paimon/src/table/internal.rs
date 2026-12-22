@@ -22,6 +22,9 @@
 //! global result coordination. Writer adapters forward their existing commit
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
+mod split_output;
+pub use split_output::{split_output_requirements, SplitOutputRequirements};
+
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,

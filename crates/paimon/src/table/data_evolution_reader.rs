@@ -223,6 +223,32 @@ pub(crate) struct DataEvolutionReader {
     read_timing: Option<Arc<DataFileReadTiming>>,
 }
 
+// A merge cursor can retain every field read for a residual predicate across
+// yields, even after projecting that field out of the final output.
+pub(super) fn data_evolution_scan_fields(
+    read_type: &[DataField],
+    table_fields: &[DataField],
+    predicates: &[Predicate],
+) -> Vec<DataField> {
+    let file_read_type: Vec<DataField> = read_type
+        .iter()
+        .filter(|f| f.name() != ROW_ID_FIELD_NAME)
+        .cloned()
+        .collect();
+    if predicates.is_empty() {
+        return file_read_type;
+    }
+
+    // Nested predicates widen the complete ROW. Their root indices refer to
+    // the table schema, including columns outside the requested projection.
+    let file_predicates = FilePredicates {
+        predicates: predicates.to_vec(),
+        row_filter_factory: None,
+        file_fields: table_fields.to_vec(),
+    };
+    crate::arrow::residual::widen_scan_fields(&file_read_type, Some(&file_predicates))
+}
+
 impl DataEvolutionReader {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -239,28 +265,13 @@ impl DataEvolutionReader {
         blob_view_catalog: Option<BlobViewCatalog>,
     ) -> crate::Result<Self> {
         let projected_row_id_index = read_type.iter().position(|f| f.name() == ROW_ID_FIELD_NAME);
-        let file_read_type: Vec<DataField> = read_type
-            .iter()
-            .filter(|f| f.name() != ROW_ID_FIELD_NAME)
-            .cloned()
-            .collect();
         let output_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
-
-        // Widen predicate ROW inputs as well as extra top-level columns. The
-        // root positions remain stable; project_output restores the original
-        // nested fields after filtering. Predicate leaf indices
-        // point into the table schema, so `file_fields` = `table_fields`.
-        let file_predicates = (!predicates.is_empty()).then(|| FilePredicates {
-            predicates: predicates.clone(),
-            row_filter_factory: None,
-            file_fields: table_fields.clone(),
-        });
         let wide_file_read_type =
-            crate::arrow::residual::widen_scan_fields(&file_read_type, file_predicates.as_ref());
+            data_evolution_scan_fields(&read_type, &table_fields, &predicates);
         // Wide batches at the _ROW_ID attach point: original read_type columns
         // (caller order, _ROW_ID at row_id_index) followed by the extras. A
-        // projected row_id_index is <= file_read_type.len(), so inserting
-        // _ROW_ID never displaces a trailing extra column.
+        // projected row_id_index falls within the original projection, so
+        // inserting _ROW_ID never displaces a trailing extra column.
         let mut wide_read_type = wide_file_read_type.clone();
         if let Some(index) = projected_row_id_index {
             wide_read_type.insert(index, read_type[index].clone());

@@ -199,7 +199,10 @@ pub(crate) fn historical_rule_fields(
     Ok(fields)
 }
 
-fn contains_field(wide: &crate::spec::DataField, narrow: &crate::spec::DataField) -> bool {
+pub(super) fn contains_field(
+    wide: &crate::spec::DataField,
+    narrow: &crate::spec::DataField,
+) -> bool {
     if let (crate::spec::DataType::Map(map), crate::spec::DataType::Row(row)) =
         (wide.data_type(), narrow.data_type())
     {
