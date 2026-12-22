@@ -165,6 +165,17 @@ async fn branch_file_rows(
     other_first: bool,
     roots: Option<&FilePathRoots>,
 ) -> Result<Vec<FileRow>> {
+    // Catalog options and restored schemas can carry a selector without a
+    // cached snapshot. Resolve it once before deriving the other branch's view.
+    let resolved;
+    let table = if table.travel_snapshot.is_none()
+        && table.schema().core_options().has_time_travel_selector()
+    {
+        resolved = table.copy_with_time_travel_strict(HashMap::new()).await?;
+        &resolved
+    } else {
+        table
+    };
     let mut other = table.copy_with_branch(branch).await?;
     other.schema().core_options().ensure_read_authorized()?;
     if table.schema().partition_keys() != other.schema().partition_keys()
@@ -179,13 +190,23 @@ async fn branch_file_rows(
             "Incompatible partition keys across branches",
         ));
     }
-    // Snapshot IDs are local to each branch. A pinned view must never pick
-    // up a later commit from the other branch.
+    // Resolve an explicit timestamp on both branches independently. For a
+    // branch-local snapshot ID the selected commit itself defines the cutoff.
     if let Some(current) = table.travel_snapshot() {
+        // scan.version may already have overridden a same-kind selector.
+        let options = table.schema().options();
+        let cutoff = if options.contains_key(crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION)
+            || options.contains_key(crate::spec::SCAN_TIMESTAMP_OPTION)
+        {
+            match table.schema().core_options().try_time_travel_selector()? {
+                Some(crate::spec::TimeTravelSelector::TimestampMillis(ts)) => ts,
+                _ => current.time_millis() as i64,
+            }
+        } else {
+            current.time_millis() as i64
+        };
         let manager = other.snapshot_manager();
-        let mut snapshot = manager
-            .earlier_or_equal_time_millis(current.time_millis() as i64)
-            .await?;
+        let mut snapshot = manager.earlier_or_equal_time_millis(cutoff).await?;
         if snapshot.is_none() {
             if let Some(first) = manager.earliest_snapshot(None).await? {
                 if !table

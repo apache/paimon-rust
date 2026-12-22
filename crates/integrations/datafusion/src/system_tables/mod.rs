@@ -184,7 +184,12 @@ pub(crate) async fn load(
                 .map_err(to_datafusion_error)?;
         }
     }
-    if system_name.eq_ignore_ascii_case("audit_log") && !dynamic_options.is_empty() {
+    if system_name.eq_ignore_ascii_case("files") && !dynamic_options.is_empty() {
+        table = table
+            .copy_with_time_travel_strict(dynamic_options)
+            .await
+            .map_err(to_datafusion_error)?;
+    } else if system_name.eq_ignore_ascii_case("audit_log") && !dynamic_options.is_empty() {
         table = table
             .copy_with_time_travel(dynamic_options)
             .await

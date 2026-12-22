@@ -508,6 +508,41 @@ def test_files_choose_partition_before_filtering_and_use_branch_schema(tmp_path)
         ("{1}", 1), ("{2}", 1), ("{3}", 0)]
 
 
+def test_files_branch_uses_requested_timestamp_and_session_options(tmp_path, branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    for directory, number, timestamp in [
+        (root, 1, 1000), (root, 2, 2000), (root / "branch/branch-blue", 1, 1000)
+    ]:
+        path = directory / "snapshot" / f"snapshot-{number}"
+        snapshot = json.loads(path.read_text())
+        snapshot["timeMillis"] = timestamp
+        path.write_text(json.dumps(snapshot))
+
+    def partitions(options):
+        read = blue.copy({"scan.fallback-branch": "main", **options}).new_system_read("files")
+        return sorted(read.read().column("partition").to_pylist())
+
+    assert partitions({"scan.snapshot-id": "1"}) == ["{blue}"]
+    assert partitions({"scan.version": "1", "scan.snapshot-id": "2"}) == ["{blue}"]
+    assert partitions({"scan.timestamp-millis": "2000"}) == ["{blue}", "{main}"]
+    schema = json.loads(blue.schema_json())
+    schema["options"].update({"scan.fallback-branch": "main", "scan.timestamp-millis": "1500"})
+    restored = blue.copy_with_resolved_schema(json.dumps(schema))
+    assert restored.new_system_read("files").read().column("partition").to_pylist() == ["{blue}"]
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    query = 'SELECT partition FROM paimon.bdb."t$branch_blue$files"'
+    for option in ("scan.primary-branch", "scan.fallback-branch"):
+        ctx.sql(f"SET 'paimon.{option}' = 'main'")
+        ctx.sql("SET 'paimon.scan.timestamp-millis' = '1500'")
+        assert pa.Table.from_batches(ctx.sql(query)).num_rows == 1
+        ctx.sql("SET 'paimon.scan.timestamp-millis' = '2000'")
+        assert pa.Table.from_batches(ctx.sql(query)).num_rows == 2
+        ctx.sql(f"RESET 'paimon.{option}'")
+
+
 def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, branch_tables):
     _, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
