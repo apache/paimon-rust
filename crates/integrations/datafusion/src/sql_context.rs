@@ -5669,7 +5669,15 @@ mod tests {
     #[async_trait]
     impl Catalog for MockCatalog {
         async fn list_databases(&self) -> paimon::Result<Vec<String>> {
-            Ok(vec![])
+            Ok(self
+                .views
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| id.database().to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect())
         }
         async fn create_database(
             &self,
@@ -8091,6 +8099,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn information_schema_columns_uses_declared_view_fields() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        add_bigint_view(&catalog, "other", "missing_source", "SELECT * FROM missing");
+        let ctx = make_sql_context(catalog).await;
+        let batches = ctx
+            .sql(
+                "SELECT table_name, column_name FROM paimon.information_schema.columns \
+                 WHERE table_schema IN ('default', 'other') ORDER BY table_name",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+----------------+-------------+",
+                "| table_name     | column_name |",
+                "+----------------+-------------+",
+                "| answer_view    | answer      |",
+                "| missing_source | answer      |",
+                "| stale          | answer      |",
+                "+----------------+-------------+",
+            ],
+            &batches
+        );
+
+        // The ordinary view in the same plan must still execute its definition.
+        let batches = ctx
+            .sql(
+                "SELECT v.answer FROM information_schema.columns c \
+                 CROSS JOIN paimon.default.answer_view v \
+                 WHERE c.table_schema = 'default' AND c.table_name = 'answer_view'",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 42     |",
+                "+--------+"
+            ],
+            &batches
+        );
+
+        let err = ctx
+            .sql("SELECT * FROM paimon.other.stale")
+            .await
+            .expect_err("direct reads must still validate the view");
+        assert!(err
+            .to_string()
+            .contains("declares 1 fields but its query returns 2"));
+    }
+
+    #[tokio::test]
+    async fn prepared_information_schema_columns_keeps_its_binding_after_use() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        let ctx = make_sql_context(catalog).await;
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        // Some SQLContext paths, including primary-key DML, plan via SessionContext.
+        ctx.ctx()
+            .sql("PREPARE meta AS SELECT column_name FROM columns WHERE table_name = 'stale'")
+            .await
+            .unwrap();
+        ctx.set_current_database("default").await.unwrap();
+        let batches = ctx
+            .sql("EXECUTE meta")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+-------------+",
+                "| column_name |",
+                "+-------------+",
+                "| answer      |",
+                "+-------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_stream_named_columns_is_not_information_schema_columns() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        // Both built-ins are StreamingTables. Register a different stream under
+        // the same bare name to verify that EXECUTE keeps the original source.
+        let tables = ctx
+            .ctx()
+            .table_provider("information_schema.tables")
+            .await
+            .unwrap();
+        ctx.register_temp_table("columns", tables).unwrap();
+        ctx.sql(
+            "PREPARE listing AS SELECT table_name FROM columns \
+             WHERE table_catalog = 'paimon' AND table_schema = 'information_schema' \
+             AND table_name = 'tables'",
+        )
+        .await
+        .unwrap();
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql("EXECUTE listing")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+------------+",
+                "| table_name |",
+                "+------------+",
+                "| tables     |",
+                "+------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
     async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
         let catalog = Arc::new(MockCatalog::new());
         add_bigint_view(
@@ -8277,6 +8420,78 @@ mod tests {
                 "expected error for {clause}, got: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_metadata_does_not_require_a_valid_query() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "broken",
+            "SELECT * FROM missing_source",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        let view = ctx.ctx().table_provider("broken").await.unwrap();
+        assert_eq!(view.table_type(), datafusion::datasource::TableType::View);
+        assert_eq!(view.schema().field(0).name(), "answer");
+        assert_eq!(view.schema().field(0).data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            view.get_table_definition(),
+            Some("SELECT * FROM missing_source")
+        );
+
+        let error = ctx
+            .ctx()
+            .sql("SELECT answer FROM broken")
+            .await
+            .expect_err("a missing dependency must fail during SQL planning");
+        assert!(error.to_string().contains("missing_source"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_can_be_read_as_a_dataframe() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        // Reading a provider directly bypasses the SQL relation planner.
+        let view = ctx.ctx().table_provider("answer_view").await.unwrap();
+        let frame = ctx.ctx().read_table(view).unwrap();
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_is_inlined_without_shadowing_ctes() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        let frame = ctx.sql(
+            "WITH answer_view AS (SELECT answer + 1 AS answer FROM paimon.default.answer_view) \
+             SELECT v.answer FROM answer_view v",
+        ).await.unwrap();
+        // A constant view leaves no scans in the unoptimized logical plan.
+        assert!(!frame
+            .logical_plan()
+            .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+            .unwrap());
+        let batches = frame.collect().await.unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 43     |",
+                "+--------+"
+            ],
+            &batches
+        );
     }
 
     #[tokio::test]
