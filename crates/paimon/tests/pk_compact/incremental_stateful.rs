@@ -619,7 +619,8 @@ async fn stateful_reset_on_delete_preserves_tombstones_and_only_uses_incremental
         }
         write_batch(&table, &batch(vec![42], 7, 40)).await;
         let expected = rows(&table).await;
-        assert_eq!(expected[42], (42, 12));
+        // Java PR 10952: the insert after the DELETE starts a new aggregate.
+        assert_eq!(expected[42], (42, 7));
         compact(&table).await;
         assert_eq!(rows(&table).await, expected);
         if producer == "lookup" {
@@ -631,7 +632,7 @@ async fn stateful_reset_on_delete_preserves_tombstones_and_only_uses_incremental
                 .unwrap();
             assert_eq!(
                 events(&table, end, final_id).await,
-                vec![("+I".into(), 42, 12)]
+                vec![("+I".into(), 42, 7)]
             );
         }
     }
