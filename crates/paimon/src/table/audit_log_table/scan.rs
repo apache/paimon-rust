@@ -85,29 +85,26 @@ impl<'a> AuditLogScan<'a> {
             });
         };
         let table = &*inner.table;
-        let Some((first, second)) =
+        let Some((mut first, mut second)) =
             crate::table::system_table::branch_scan::branch_pair(table).await?
         else {
             return Ok(vec![(table.clone(), self.plan().await?)]);
         };
-        // Branch schemas carry independent defaults. Forward read options
-        // that affect file selection and the requested audit metadata.
-        let options = table.schema().options();
-        let overrides = [
-            "scan.creation-time-millis",
-            "scan.file-creation-time-millis",
-            "table-read.sequence-number.enabled",
-        ]
-        .into_iter()
-        .filter_map(|key| options.get(key).map(|v| (key.to_string(), v.clone())))
-        .collect::<HashMap<_, _>>();
-        let first = first.copy_with_options(overrides.clone());
-        let second = second.copy_with_options(overrides);
+        // Keep the requested audit metadata consistent across branch readers.
+        let key = "table-read.sequence-number.enabled";
+        if let Some(enabled) = table.schema().options().get(key) {
+            let metadata = HashMap::from([(key.to_owned(), enabled.clone())]);
+            first = first.copy_with_options(metadata.clone());
+            second = second.copy_with_options(metadata);
+        }
         let for_branch = |table: &Table| {
             let mut scan = inner.clone();
             // Leave residual filtering to the owning reader after selection.
             scan.data_predicates.clear();
             scan.bucket_predicate = None;
+            // A preferred branch with only unmerged L0 files must not hide
+            // the other branch's visible rows. Incremental scans keep L0.
+            scan.scan_all_files = !crate::table::system_table::branch_scan::skip_level_zero(table);
             scan.table = ScanTable::Owned(std::sync::Arc::new(table.clone()));
             Self {
                 // A projected ID from the original branch can refer to a

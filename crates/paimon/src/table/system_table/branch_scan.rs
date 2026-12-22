@@ -20,6 +20,30 @@ use crate::table::Table;
 use crate::Result;
 use std::collections::HashMap;
 
+// Partition ownership uses the batch scan's level visibility, even
+// when the system table subsequently enumerates all file levels.
+pub(in crate::table) fn skip_level_zero(table: &Table) -> bool {
+    let options = table.schema().core_options();
+    !options.has_incremental_scan()
+        && crate::table::table_scan::should_skip_level_zero_for_scan(
+            false,
+            !table.schema().primary_keys().is_empty(),
+            options.deletion_vectors_enabled(),
+            options.deletion_vectors_merge_on_read(),
+            options.merge_engine(),
+        )
+}
+
+// Both catalogs and restored tables may carry a branch-local selector
+// without its resolved snapshot and historical field definitions.
+async fn resolve_view(table: Table) -> Result<Table> {
+    if table.travel_snapshot.is_none() && table.schema().core_options().has_time_travel_selector() {
+        table.copy_with_time_travel_strict(HashMap::new()).await
+    } else {
+        Ok(table)
+    }
+}
+
 pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table, Table)>> {
     let options = table.schema().options();
     let (branch, other_first) = match (
@@ -39,15 +63,7 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             ))
         }
     };
-    // Catalog options and restored schemas can carry a selector without a
-    // cached snapshot. Resolve it once before deriving the other branch's view.
-    let table = if table.travel_snapshot.is_none()
-        && table.schema().core_options().has_time_travel_selector()
-    {
-        table.copy_with_time_travel_strict(HashMap::new()).await?
-    } else {
-        table.clone()
-    };
+    let table = resolve_view(table.clone()).await?;
     let options = table.schema().core_options();
     options.validate_scan_options()?;
     let Some(mut other) = table.try_copy_with_branch(branch, true).await? else {
@@ -58,27 +74,26 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
         return Ok(None);
     };
     other.schema().core_options().ensure_read_authorized()?;
-    // A configured bucket constrains Java's partition-listing scans too.
-    // A predicate on the output bucket column is still applied afterwards.
-    if table.applied_dynamic_option_keys.contains("scan.bucket") {
-        if let Some(bucket) = table.schema().options().get("scan.bucket") {
-            other =
-                other.copy_with_options(HashMap::from([("scan.bucket".into(), bucket.clone())]));
-        }
-    }
-    if options.has_incremental_scan() {
-        // Like FallbackReadFileStoreTable, resolve the same event window
-        // independently on each branch, including each branch's latest delta.
-        let window = table
-            .schema()
-            .options()
-            .iter()
-            .filter(|(key, _)| {
-                key.as_str() == "scan.mode" || key.starts_with("incremental-between")
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        other = other.copy_with_options(window);
+    // FileStoreTableFactory forwards dynamic read options. A persisted
+    // bucket, creation cutoff or incremental window stays on its own branch.
+    let window = options.incremental_or_creation_time_option();
+    let overrides = table
+        .schema()
+        .options()
+        .iter()
+        .filter(|(key, _)| {
+            table.applied_dynamic_option_keys.contains(*key)
+                && (key.as_str() == "scan.bucket"
+                    || window.is_some_and(|selector| {
+                        key.as_str() == selector
+                            || key.as_str() == "scan.mode"
+                            || key.starts_with("incremental-between")
+                    }))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<HashMap<_, _>>();
+    if !overrides.is_empty() {
+        other = other.copy_with_options(overrides);
     }
     if let Some(current) = table.travel_snapshot() {
         let options = table.schema().options();
@@ -137,6 +152,7 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
         other = other.copy_with_pinned_snapshot(None);
     }
 
+    let other = resolve_view(other).await?;
     // Java validates row types by position, ignoring outer nullability.
     if !matches!(
         other.travel_snapshot,

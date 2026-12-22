@@ -58,13 +58,16 @@ pub(in crate::table) fn new_merge_function(
         .map(|&index| fields[index].clone())
         .collect();
     let inner: Box<dyn MergeFunction> = match engine {
-        MergeEngine::PartialUpdate => Box::new(PartialUpdateMergeFunction::new_with_schema(
-            options,
-            &config.table_name,
-            &config.table_fields,
-            &value_fields,
-            &config.table_primary_keys,
-        )?),
+        MergeEngine::PartialUpdate => Box::new(
+            PartialUpdateMergeFunction::new_with_schema(
+                options,
+                &config.table_name,
+                &config.table_fields,
+                &value_fields,
+                &config.table_primary_keys,
+            )?
+            .for_audit_read(),
+        ),
         MergeEngine::Aggregation => Box::new(AggregateMergeFunction::new(
             options,
             &config.table_name,
@@ -76,7 +79,6 @@ pub(in crate::table) fn new_merge_function(
     };
     Ok(Box::new(AuditValueMergeFunction {
         inner,
-        reduce_singletons: super::super::sort_merge::reduces_singletons(options),
         ignore_delete: engine == MergeEngine::PartialUpdate
             && CoreOptions::new(options).ignore_delete(),
         value_projection,
@@ -110,7 +112,6 @@ impl MergeFunction for AuditSparseMergeFunction {
 // drop these rows, but both batch log views expose them.
 struct AuditValueMergeFunction {
     inner: Box<dyn MergeFunction>,
-    reduce_singletons: bool,
     ignore_delete: bool,
     value_projection: Vec<usize>,
     value_schema: SchemaRef,
@@ -125,14 +126,14 @@ impl MergeFunction for AuditValueMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
     ) -> crate::Result<MergeResult> {
-        if !self.reduce_singletons {
-            if let [row] = rows {
-                RowKind::from_value(row.value_kind)?;
-                return Ok(MergeResult::SourceRow {
-                    batch_idx: row.batch_idx,
-                    row_idx: row.row_idx,
-                });
-            }
+        // Java's batch reducer passes a lone version through unchanged,
+        // even when a lookup changelog producer is configured for writes.
+        if let [row] = rows {
+            RowKind::from_value(row.value_kind)?;
+            return Ok(MergeResult::SourceRow {
+                batch_idx: row.batch_idx,
+                row_idx: row.row_idx,
+            });
         }
         let indices: Vec<_> = self
             .value_projection

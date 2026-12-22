@@ -868,17 +868,11 @@ impl KeyValueFileReader {
         let num_keys = key_fields.len();
         let mut reorder_map: Vec<usize> = vec![0; self.config.read_type.len()];
         for (out_idx, field) in self.config.read_type.iter().enumerate() {
-            if key_names.contains(field.name()) {
-                // Find position in key_fields
-                let key_pos = key_fields
-                    .iter()
-                    .position(|kf| kf.name() == field.name())
-                    .unwrap();
+            // Branch projections can retain a logical name for a renamed
+            // field. Match keys by ID just like values.
+            if let Some(key_pos) = key_fields.iter().position(|kf| kf.id() == field.id()) {
                 reorder_map[out_idx] = key_pos;
             } else {
-                // Find position in value_fields
-                // The internal field may use the current table name while the
-                // requested output retains a historical name for the same ID.
                 let val_pos = value_fields
                     .iter()
                     .position(|vf| vf.id() == field.id())

@@ -956,7 +956,11 @@ impl Table {
         let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
         let mut applied_dynamic_option_keys = HashSet::new();
         if options_only {
-            for key in SCAN_SELECTORS.iter().copied().chain(["scan.bucket"]) {
+            for key in SCAN_SELECTORS.iter().copied().chain([
+                "scan.bucket",
+                "incremental-between-scan-mode",
+                "incremental-between-tag-to-snapshot",
+            ]) {
                 if let Some(value) = schema.options().get(key) {
                     if self.applied_dynamic_option_keys.contains(key)
                         || self.schema.options().get(key) != Some(value)
