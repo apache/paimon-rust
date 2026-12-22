@@ -822,6 +822,14 @@ impl PyTableScan {
     /// Return a split Plan including L0 and all matching data-evolution column files.
     /// Scan filters and limits remain in effect; requires unrestricted query authorization.
     fn plan_all(&self, py: Python<'_>) -> PyResult<PyPlan> {
+        if self
+            .incremental_scan
+            .is_some_and(|scan| scan.mode == IncrementalScanMode::Diff)
+        {
+            return Err(PyValueError::new_err(
+                "plan_all cannot apply DIFF row selection. Use plan() instead",
+            ));
+        }
         py.detach(|| {
             runtime().block_on(async {
                 self.core_scan()?

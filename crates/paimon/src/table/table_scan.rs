@@ -1963,6 +1963,10 @@ impl<'a> PaimonTableScan<'a> {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
+        } else if options.has_incremental_scan()
+            && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
+        {
+            Some("DIFF cannot combine with supplied index results")
         } else {
             if result.is_split_result() && self.table.schema().primary_keys().is_empty() {
                 Some("Split-based global-index results require a primary-key table")

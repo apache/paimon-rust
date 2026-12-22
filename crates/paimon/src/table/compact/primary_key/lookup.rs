@@ -180,7 +180,7 @@ fn contains_float(data_type: &ArrowType) -> bool {
 
 /// Java compares Maps by key and nested rows field by field. Binary arrays
 /// retain their physical shortcut unless a floating-point descendant disables it.
-fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool {
+pub(in crate::table) fn values_equal(left: &ArrayRef, right: &ArrayRef) -> bool {
     if left.to_data() == right.to_data() {
         return true;
     }

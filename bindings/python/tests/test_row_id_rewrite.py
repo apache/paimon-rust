@@ -85,6 +85,79 @@ def rows(table):
     return pa.Table.from_batches(list(stream)).sort_by('id').to_pylist()
 
 
+def diff_ids(table, start, end):
+    builder = table.new_read_builder().with_projection(['id'])
+    plan = builder.new_incremental_scan(start, end, 'diff').plan()
+    return [value for batch in builder.new_read().read(plan.splits())
+            for value in batch.column('id').to_pylist()]
+
+
+@pytest.mark.parametrize('has_plan', [True, False])
+def test_de_diff_checks_reassignment_history_after_compaction(catalog, has_plan):
+    from pathlib import Path
+    from pypaimon_rust import Table
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(1))
+    append(table, id=ints(2))
+    compact(table)
+    assert diff_ids(table, 1, 3) == [2]
+
+    # The compacted file no longer shares a name with the original. Simulate
+    # both forms of reassignment in the intermediate snapshot header.
+    snapshots = Path(table.location()) / 'snapshot'
+    path = snapshots / 'snapshot-2'
+    snapshot = json.loads(path.read_text())
+    if has_plan:
+        snapshot['properties'] = {'row-id-reassign.plan': 'plan-file'}
+    else:
+        first = json.loads((snapshots / 'snapshot-1').read_text())
+        snapshot.update(commitKind='OVERWRITE', deltaRecordCount=0,
+                        deltaManifestList=first['baseManifestList'],
+                        deltaManifestListSize=first.get('baseManifestListSize'))
+    path.write_text(json.dumps(snapshot))
+    with pytest.raises(ValueError, match='row ID reassignment'):
+        diff_ids(Table.from_path(table.location(), options={}), 1, 3)
+
+
+def test_de_diff_compares_map_entries_by_key(catalog):
+    table = make_table(catalog, {'id': 'INT', 'm': {
+        'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT',
+    }})
+
+    def as_map(*entries):
+        return pa.array([list(entries)], pa.map_(pa.string(), pa.int32()))
+
+    append(table, id=ints(1), m=as_map(('a', 1), ('b', 2)))
+    commit, messages = stage(table, (0, {'m': as_map(('b', 2), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    commit, messages = stage(table, (0, {'m': as_map(('b', 3), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 3) == [1]
+
+
+def test_de_diff_avoids_unprojected_insert_payloads(catalog):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload', 'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 5)))
+    append(table, id=ints(2, 3), payload=blobs(descriptor(5, 5), descriptor(10, 5)))
+    assert diff_ids(table, 1, 2) == [2, 3]
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([1]))
+    assert diff_ids(table, 1, 3) == [3]
+
+
+def test_de_diff_compares_blob_values_before_descriptor_projection(catalog):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'})
+    append(table, id=ints(1), payload=blobs(b'abc'))
+    commit, messages = stage(table, (0, {'payload': blobs(b'abc')}))
+    commit.commit(messages)
+    assert diff_ids(table.copy({'blob-as-descriptor': 'true'}), 1, 2) == []
+
+
 def rewrite_text_column(catalog, tmp_path, fmt, kind, dtype, neighbors, update):
     table = make_table(catalog, {'id': 'INT', 'v': kind},
                        {'file.format': fmt, 'file.compression': 'none'})

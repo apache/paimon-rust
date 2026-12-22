@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -1906,6 +1906,12 @@ def test_de_snapshot_diff(tmp_path):
     }).with_projection(["id"])
     configured.with_filter({"method": "greaterThan", "field": "id", "literals": [2]})
     assert ids(configured, configured.new_scan()) == [4, 5]
+    with pytest.raises(ValueError, match="plan_all.*DIFF"):
+        reader.new_incremental_scan(1, 4, "diff").plan_all()
+    for scan in (reader.new_incremental_scan(1, 5, "diff"),
+                 reader.new_incremental_scan(5, 5, "diff"), configured.new_scan()):
+        with pytest.raises(NotImplementedError, match="supplied index results"):
+            scan.with_global_index_result(GlobalIndexResult.from_row_ranges([(0, 0)])).plan()
     selected = table.new_read_builder().with_projection(["id"])
     selected.with_filter({"method": "equal", "field": "_ROW_ID", "literals": [1]})
     assert ids(selected, selected.new_incremental_scan(1, 5, "diff")) == [2]

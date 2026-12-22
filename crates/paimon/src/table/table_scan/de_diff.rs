@@ -21,12 +21,16 @@ use super::{
     group_by_overlapping_row_id, DataSplit, Plan, RowRange, ScanStats, Snapshot, SnapshotScanMode,
     TableScan, TableScanKind, ROW_ID_FIELD_NAME,
 };
+use crate::spec::{CommitKind, ManifestList};
+use crate::table::compact::values_equal;
 use crate::table::row_id_predicate::intersect_sorted_ranges;
-use crate::table::source::column_update_range;
-use crate::table::ArrowRecordBatchStream;
+use crate::table::source::{column_update_range, merge_row_ranges};
+use crate::table::table_read::configured_parquet_read_budget;
+use crate::table::{ArrowRecordBatchStream, Table};
 use crate::{Error, Result};
 use arrow_array::{Array, Int64Array, RecordBatch};
 use futures::{Stream, TryStreamExt};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 impl TableScan<'_> {
@@ -53,7 +57,14 @@ impl TableScan<'_> {
 
         // Use the end schema on both sides. Output projection, predicates and
         // limits belong only to the final scan, never to the comparison.
-        let table = scan.table.copy_with_resolved_snapshot(after).await?;
+        let mut table = scan.table.copy_with_resolved_snapshot(after).await?;
+        if table.schema().core_options().blob_as_descriptor() {
+            // Rewriting identical bytes can change the descriptor's physical location.
+            table = table.copy_with_options(HashMap::from([(
+                "blob-as-descriptor".into(),
+                "false".into(),
+            )]));
+        }
         let mut builder = table.new_read_builder();
         let mut names = table
             .schema()
@@ -70,9 +81,18 @@ impl TableScan<'_> {
         let right = source
             .plan_selected_snapshot(after.clone(), SnapshotScanMode::All)
             .await?;
-        let (left, right) = changed_groups(groups(left)?, groups(right)?);
-        let read = builder.new_read()?.with_parallelism(1)?.with_ordered(true);
-        let mut changed = changed_rows(read.to_arrow(&left)?, read.to_arrow(&right)?).await?;
+        let (left, right) = (groups(left)?, groups(right)?);
+        check_stable_row_ids(&table, before, after, &left, &right).await?;
+        let (left, right, mut changed) = changed_groups(left, right);
+        if !right.is_empty() {
+            // One input can hold every prefetch permit while the merge waits
+            // for the other input. Keep both ordered cursors demand-driven.
+            let budget = configured_parquet_read_budget(&table)?;
+            builder.with_parquet_read_budget(Arc::new(budget.without_prefetch()));
+            let read = builder.new_read()?.with_parallelism(1)?.with_ordered(true);
+            changed.extend(changed_rows(read.to_arrow(&left)?, read.to_arrow(&right)?).await?);
+        }
+        let mut changed = merge_row_ranges(changed);
         if let Some(ranges) = &scan.row_ranges {
             changed = intersect_sorted_ranges(&changed, ranges);
         }
@@ -105,21 +125,119 @@ fn groups(plan: Plan) -> Result<Vec<(RowRange, DataSplit)>> {
     Ok(groups)
 }
 
+// Shared immutable files prove stability even when intermediate snapshots
+// have expired. Only inspect snapshot headers when that proof is incomplete.
+async fn check_stable_row_ids(
+    table: &Table,
+    before: &Snapshot,
+    after: &Snapshot,
+    left: &[(RowRange, DataSplit)],
+    right: &[(RowRange, DataSplit)],
+) -> Result<()> {
+    let unstable = || invalid("Cannot rule out row ID reassignment in Data Evolution DIFF");
+    let start = before.next_row_id().ok_or_else(unstable)?;
+    let end = after.next_row_id().ok_or_else(unstable)?;
+    if end < start {
+        return Err(unstable());
+    }
+    let mut live = HashMap::new();
+    for (_, split) in right {
+        for file in split.data_files() {
+            live.insert(
+                (split.bucket_path(), file.file_name.as_str()),
+                file.row_id_range(),
+            );
+        }
+    }
+    let mut shared = Vec::new();
+    for (_, split) in left {
+        for file in split.data_files() {
+            if let Some(range) = live.get(&(split.bucket_path(), file.file_name.as_str())) {
+                let (from, to) = file.row_id_range().ok_or_else(unstable)?;
+                if *range != Some((from, to)) {
+                    return Err(unstable());
+                }
+                shared.push(RowRange::new(from, to));
+            }
+        }
+    }
+    if start == end
+        || merge_row_ranges(shared)
+            == merge_row_ranges(left.iter().map(|(r, _)| r.clone()).collect())
+    {
+        return Ok(());
+    }
+
+    let manager = table.snapshot_manager();
+    let mut current = after.clone();
+    while current.id() > before.id() {
+        if current
+            .properties()
+            .is_some_and(|p| p.contains_key("row-id-reassign.plan"))
+        {
+            return Err(unstable());
+        }
+        let previous = if current.id() == before.id() + 1 {
+            before.clone()
+        } else {
+            manager
+                .try_get_snapshot(current.id() - 1)
+                .await?
+                .ok_or_else(unstable)?
+        };
+        let prev = previous.next_row_id().ok_or_else(unstable)?;
+        let next = current.next_row_id().ok_or_else(unstable)?;
+        if prev > next || (*current.commit_kind() == CommitKind::COMPACT && prev != next) {
+            return Err(unstable());
+        }
+        // Older reassignments can replace the base manifest without setting
+        // a plan property. A subsequent compaction may hide the original names.
+        if prev < next
+            && *current.commit_kind() == CommitKind::OVERWRITE
+            && current.delta_record_count().is_none_or(|count| count == 0)
+        {
+            let path = manager.manifest_path(current.delta_manifest_list());
+            if ManifestList::read_with_size(
+                table.file_io(),
+                &path,
+                current.delta_manifest_list_size(),
+            )
+            .await?
+            .is_empty()
+            {
+                return Err(unstable());
+            }
+        }
+        current = previous;
+    }
+    Ok(())
+}
+
 // Identical immutable file groups, including their deletion masks, need no I/O.
 fn changed_groups(
     mut left: Vec<(RowRange, DataSplit)>,
     right: Vec<(RowRange, DataSplit)>,
-) -> (Vec<DataSplit>, Vec<DataSplit>) {
+) -> (Vec<DataSplit>, Vec<DataSplit>, Vec<RowRange>) {
     let mut changed = Vec::new();
+    let mut inserted = Vec::new();
     let mut ranges = Vec::new();
     for (range, split) in right {
-        if let Ok(i) = left.binary_search_by_key(&range.from(), |(r, _)| r.from()) {
-            let old = &left[i].1;
-            if old.data_files() == split.data_files()
-                && old.data_deletion_files() == split.data_deletion_files()
-            {
-                continue;
-            }
+        let pos = left.partition_point(|(old, _)| old.to() < range.from());
+        let Some((old_range, old)) = left.get(pos).filter(|(r, _)| r.from() <= range.to()) else {
+            // All visible rows are new. The final scan applies deletion vectors
+            // and projection without opening unrequested columns here.
+            inserted.push(range);
+            continue;
+        };
+        if *old_range == range
+            && old.data_files() == split.data_files()
+            // Split packing can represent an untouched group with either
+            // no deletion array or one empty slot per file.
+            && (0..split.data_files().len()).all(|i| {
+                old.deletion_file_for_data_file_index(i) == split.deletion_file_for_data_file_index(i)
+            })
+        {
+            continue;
         }
         ranges.push(range);
         changed.push(split);
@@ -128,7 +246,11 @@ fn changed_groups(
         let pos = ranges.partition_point(|r| r.to() < range.from());
         ranges.get(pos).is_some_and(|r| r.from() <= range.to())
     });
-    (left.into_iter().map(|(_, split)| split).collect(), changed)
+    (
+        left.into_iter().map(|(_, split)| split).collect(),
+        changed,
+        inserted,
+    )
 }
 
 fn invalid(message: &str) -> Error {
@@ -180,7 +302,7 @@ async fn changed_rows(
                     .columns()
                     .iter()
                     .zip(batch.columns())
-                    .all(|(a, b)| a.slice(*pos, 1).as_ref() == b.slice(index, 1).as_ref())
+                    .all(|(a, b)| values_equal(&a.slice(*pos, 1), &b.slice(index, 1)))
             {
                 continue;
             }
