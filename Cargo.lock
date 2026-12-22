@@ -5181,7 +5181,8 @@ dependencies = [
 [[package]]
 name = "paimon-ftindex-core"
 version = "0.3.0"
-source = "git+https://github.com/apache/paimon-full-text?rev=ad299fd8751b723c6ad78b5bfe039bc35d3d964d#ad299fd8751b723c6ad78b5bfe039bc35d3d964d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8151dc78981d9081d46eed681d9df6c2ff517d73062cfb3011a93cfd27ee8d8"
 dependencies = [
  "icu_segmenter",
  "levenshtein_automata",
